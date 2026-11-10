@@ -2,7 +2,6 @@
 
 #include <limits>
 
-#include <ATen/cuda/CUDAContext.h>
 #include <torch/python.h>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>

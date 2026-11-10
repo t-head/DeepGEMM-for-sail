@@ -3,7 +3,6 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
-#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAFunctions.h>
 
 #include "../jit_kernels/impls/v41f_qkv_lora.hpp"
@@ -58,7 +57,7 @@ static void v41f_qkv_lora(const ScaledTensor& x, const ScaledTensor& qkv_weight,
                 cache.stride(0) % 4 == 0 && reinterpret_cast<uintptr_t>(cache.data_ptr()) % 4 == 0,
                 "cache must be a [pages, slots_per_page, 1, 528] byte view with aligned pages");
 
-    const auto* properties = at::cuda::getCurrentDeviceProperties();
+    const auto properties = device_runtime->get_prop();
     const bool tuned = !get_env<int>("DG_V41F_QKV_LORA_GENERAL", 0);
     const int num_sms = get_num_sms();
     const bool cooperative_supported = properties->cooperativeLaunch && properties->multiProcessorCount >= num_sms;

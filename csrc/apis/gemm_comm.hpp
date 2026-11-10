@@ -1,6 +1,7 @@
 #pragma once
 
 #include <tuple>
+#include <c10/cuda/CUDAFunctions.h>
 
 #include "../jit_kernels/impls/bf16_gemm_comm.hpp"
 #include "../jit_kernels/impls/fp8_blockwise_gemm_comm.hpp"
@@ -15,7 +16,7 @@ struct GemmRSContext {
           buffer(buffer.value_or(torch::Tensor{})), state(state.value_or(torch::Tensor{})) {}
 
     void validate(const GemmRSShape& shape, const torch::Tensor& input, bool launch = true) const {
-        TORCH_CHECK(input.get_device() == device && at::cuda::current_device() == device,
+        TORCH_CHECK(input.get_device() == device && c10::cuda::current_device() == device,
                     "GEMM/RS requires the workspace device to be current");
         TORCH_CHECK(shape.m <= max_rows && shape.n <= max_cols, "operand shape exceeds GEMM/RS workspace capacity");
         if (world > 1) {

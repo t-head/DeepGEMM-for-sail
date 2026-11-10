@@ -33,7 +33,7 @@ inline Fp8GemmRSConfig get_blockwise_gemm_rs_config(int m, int n, int k, int wor
     }
     const GemmRSSmemBudget memory;
     const int64_t weight_bytes = int64_t(n) * k;
-    const int64_t l2 = at::cuda::getCurrentDeviceProperties()->l2CacheSize;
+    const int64_t l2 = device_runtime->get_l2_cache_size();
     const bool cached_weights = weight_bytes <= l2;
     auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
     validate_gemm_rs_tile({bm, bn, bk, wm, wn, stages});

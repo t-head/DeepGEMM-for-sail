@@ -16,7 +16,7 @@ class Fp8BlockwiseGemmRSRuntime final : public LaunchRuntime<Fp8BlockwiseGemmRSR
     static auto compile_key(const Args& args) {
         return std::make_tuple(FP8GemmRuntime::compile_key({args.launch_info, args.launch_args, args.kernel_params}),
                                args.m, args.rank, args.world,
-                               at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
+                               device_runtime->get_prop()->multiProcessorCount);
     }
 
     static std::string generate_impl(const Args& args) {

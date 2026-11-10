@@ -90,7 +90,7 @@ inline auto launch_bf16_gemm_rs(const torch::Tensor &a, const torch::Tensor &b, 
     validate_bf16_gemm_rs_config(config);
     TORCH_CHECK(wk >= 64 && wk % 64 == 0 && bk % wk == 0 && (is_ppu1v5_device() || wk == bk), "invalid BF16 warp K");
     TORCH_CHECK(int64_t(bm / wm) * (bn / wn) * (bk / wk) * 32 <=
-                    at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock,
+                    device_runtime->get_prop()->maxThreadsPerBlock,
                 "BF16 GEMM/RS warp K exceeds block capacity");
     using Stride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
     const auto sa = cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(m, k, 1));

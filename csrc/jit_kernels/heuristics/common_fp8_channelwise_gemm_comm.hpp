@@ -43,7 +43,7 @@ inline Fp8GemmRSConfig get_channelwise_gemm_rs_config(int m, int n, int k, int w
         }
     }
     auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
-    const auto* properties = at::cuda::getCurrentDeviceProperties();
+    const auto properties = device_runtime->get_prop();
     const GemmRSSmemBudget memory;
     const auto capacity = memory.capacity;
     const int64_t weight_bytes = int64_t(n) * k;

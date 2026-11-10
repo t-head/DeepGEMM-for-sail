@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <limits>
 #include <utility>
-#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAFunctions.h>
 #include <torch/python.h>
 
 #include "../jit_kernels/impls/v41f_wv_o_proj.hpp"
@@ -19,7 +19,7 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
     constexpr auto fp32 = torch::kFloat32;
     const auto device = x.first.device();
     TORCH_CHECK(x.first.is_cuda() && x.first.dim() == 3, "v41f_wv_o_proj: expected a device context tensor");
-    TORCH_CHECK(device.index() == at::cuda::current_device(),
+    TORCH_CHECK(device.index() == c10::cuda::current_device(),
                 "v41f_wv_o_proj: operands must be on the current device");
     const auto m = x.first.size(0);
     TORCH_CHECK(m <= std::numeric_limits<int>::max() / 8192, "v41f_wv_o_proj: too many tokens");

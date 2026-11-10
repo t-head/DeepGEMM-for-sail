@@ -294,7 +294,7 @@ static bool use_phase_barrier(const MegaMhcConfig& c) {
 // replays sharing a capture stream must remain serialized on that stream.
 static int* mega_mhc_counters(int64_t count, int64_t base_reserve, int64_t phase_splits,
                               const torch::TensorOptions& options) {
-    const auto stream = at::cuda::getCurrentCUDAStream();
+    const auto stream = c10::cuda::getCurrentCUDAStream();
     constexpr int64_t kMaxPhaseSplits = 256;
     constexpr int64_t kDefaultCap = 64;
     static std::unordered_map<c10::cuda::CUDAStream, std::vector<torch::Tensor>> counters;
@@ -360,7 +360,7 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
         : nullptr;
     MegaMhcRuntime::Args args{plan.config, plan.launch_args, kernel_args};
     const int num_sms = plan.num_sms;
-    const auto* prop = at::cuda::getCurrentDeviceProperties();
+    const auto prop = device_runtime->get_prop();
     std::array<PreparedMegaMhc, 3> kernels;
     int num_kernels = 0;
     if (!args.config.tc01) {

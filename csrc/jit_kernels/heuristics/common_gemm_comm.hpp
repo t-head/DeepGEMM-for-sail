@@ -55,7 +55,7 @@ inline const char* gemm_rs_tile_error(const GemmCommTile& tile, bool channelwise
     if (std::min({bm, bn, bk, wm, wn}) <= 0 || bm % wm || bn % wn ||
             wm % 16 || wn % 16 || (bk != 64 && bk != 128 && bk != 256) || stages < 2)
         return "invalid GEMM/RS tile geometry; requires BK64/128/256 and at least two stages";
-    const auto* properties = at::cuda::getCurrentDeviceProperties();
+    const auto properties = device_runtime->get_prop();
     const int64_t threads = int64_t(bm / wm) * (bn / wn) * 32;
     if (threads < (channelwise ? 64 : 128) || threads > properties->maxThreadsPerBlock)
         return "GEMM/RS requires at least two channelwise or four blockwise warps and a valid block size";
@@ -85,7 +85,7 @@ inline std::optional<GemmCommTile> get_gemm_comm_tile(const std::optional<GemmCo
 }
 
 inline int64_t gemm_comm_smem_capacity() {
-    const auto* properties = at::cuda::getCurrentDeviceProperties();
+    const auto properties = device_runtime->get_prop();
     return std::max(properties->sharedMemPerBlock, properties->sharedMemPerBlockOptin);
 }
 
@@ -126,7 +126,7 @@ inline bool gemm_rs_tile_spill_ok(int wm, int wn, int total_warps, int epilogue_
 }
 
 inline int gemm_rs_resident_blocks(int warp_m, int warp_n, int warps, int bytes, int epilogue_regs = 0) {
-    const auto* properties = at::cuda::getCurrentDeviceProperties();
+    const auto properties = device_runtime->get_prop();
     int blocks = std::min(int(gemm_comm_smem_capacity() / bytes),
                          properties->maxThreadsPerMultiProcessor / (32 * warps));
     while (blocks > 1 && !gemm_rs_tile_spill_ok(warp_m, warp_n, warps * blocks, epilogue_regs))
@@ -211,7 +211,7 @@ inline void adapt_partial_r4_fp8_tile(GemmCommTileConfig& config, int m, int n, 
     const int warps = (bm / 16) * (next_bn / 16);
     const auto next_smem = shared_size(bm, next_bn, next_stages);
     if (std::get<0>(next_smem) <= gemm_comm_smem_capacity() / blocks &&
-            warps * blocks * 32 <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerMultiProcessor) {
+            warps * blocks * 32 <= device_runtime->get_prop()->maxThreadsPerMultiProcessor) {
         bn = next_bn;
         wm = wn = 16;
         stages = next_stages;
@@ -301,7 +301,7 @@ inline void adapt_gemm_rs_m_tile(GemmCommTileConfig& config, int m, int n, int k
             while (columns >= 128 && (columns & (columns - 1)) == 0 &&
                     (ceil_div(n, columns) < parallel_tiles ||
                      int64_t(rows / warp_m) * (columns / warp_n) * 32 >
-                         at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock)) {
+                         device_runtime->get_prop()->maxThreadsPerBlock)) {
                 columns /= 2;
                 warp_n = std::max(16, warp_n / 2);
             }
@@ -311,7 +311,7 @@ inline void adapt_gemm_rs_m_tile(GemmCommTileConfig& config, int m, int n, int k
     }
     const int64_t threads = int64_t(rows / warp_m) * (columns / warp_n) * 32;
     if (columns % warp_n != 0 || threads < minimum_warps * 32 ||
-            threads > at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock ||
+            threads > device_runtime->get_prop()->maxThreadsPerBlock ||
             int64_t(rows) * columns * 2 > gemm_comm_smem_capacity())
         return;
     const auto candidate = shared_size(rows, columns, input_stages);
