@@ -49,6 +49,19 @@ struct Epilogue {
   static constexpr int kMmasPerWarpN  = WARP_N / kMmaN;
   static constexpr bool kIsAlignedN   = IsAlignedN;
 
+  // C and D share a contiguous row layout. Only the with-C specialization
+  // issues this read, after the caller's row and pair bounds checks.
+  template <bool WithC>
+  static __device__ __forceinline__ void store_pair(
+      StorageType* dst, Element* d, Element const* c, float hi, float lo) {
+    if constexpr (WithC) {
+      auto offset = dst - reinterpret_cast<StorageType*>(d);
+      const auto src = *reinterpret_cast<PackedType const*>(c + offset);
+      ElemTraits::add_pair(src, lo, hi);
+    }
+    *reinterpret_cast<PackedType*>(dst) = ElemTraits::cvt_pack(hi, lo);
+  }
+
   /// Store one warp's accumulator tile to global memory D.
   ///   - m_offset/n_offset : tile origin in the output matrix
   ///   - warp_row/warp_col : warp position within the tile
@@ -56,10 +69,13 @@ struct Epilogue {
   ///   - ptr_D / ldd       : output base pointer and leading dimension
   ///   - max_row / max_col : output extents (M, N) for boundary checks
   ///   - accum             : per-thread accumulator fragment
+  template <bool WithC = false>
   static __device__ __forceinline__ void store(
       int m_offset, int n_offset, int warp_row, int warp_col, int lane,
       Element* ptr_D, int ldd, int max_row, int max_col,
-      float const (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
+      float const (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
+      Element const* ptr_C = nullptr) {
+    static_assert(!WithC || UsePackedStore, "With-C requires pair-aligned C/D and even N");
     const int t_row = lane / kThreadsCol;  // 0..kThreadsRow-1
     const int t_col = lane % kThreadsCol;  // 0..kThreadsCol-1
 
@@ -130,10 +146,8 @@ struct Epilogue {
           StorageType* mma_n_ptr = mma_m_base;
           #pragma unroll
           for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-            *reinterpret_cast<PackedType*>(mma_n_ptr) =
-                ElemTraits::cvt_pack(accum[mma_m][mma_n][1], accum[mma_m][mma_n][0]);
-            *reinterpret_cast<PackedType*>(mma_n_ptr + kHalfMmaN) =
-                ElemTraits::cvt_pack(accum[mma_m][mma_n][5], accum[mma_m][mma_n][4]);
+            store_pair<WithC>(mma_n_ptr, ptr_D, ptr_C, accum[mma_m][mma_n][1], accum[mma_m][mma_n][0]);
+            store_pair<WithC>(mma_n_ptr + kHalfMmaN, ptr_D, ptr_C, accum[mma_m][mma_n][5], accum[mma_m][mma_n][4]);
             mma_n_ptr += kMmaN;
           }
         }
@@ -143,10 +157,8 @@ struct Epilogue {
           StorageType* mma_n_ptr = mma_m_base;
           #pragma unroll
           for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-            *reinterpret_cast<PackedType*>(mma_n_ptr + row_half_stride) =
-                ElemTraits::cvt_pack(accum[mma_m][mma_n][3], accum[mma_m][mma_n][2]);
-            *reinterpret_cast<PackedType*>(mma_n_ptr + row_half_stride + kHalfMmaN) =
-                ElemTraits::cvt_pack(accum[mma_m][mma_n][7], accum[mma_m][mma_n][6]);
+            store_pair<WithC>(mma_n_ptr + row_half_stride, ptr_D, ptr_C, accum[mma_m][mma_n][3], accum[mma_m][mma_n][2]);
+            store_pair<WithC>(mma_n_ptr + row_half_stride + kHalfMmaN, ptr_D, ptr_C, accum[mma_m][mma_n][7], accum[mma_m][mma_n][6]);
             mma_n_ptr += kMmaN;
           }
         }
@@ -181,32 +193,92 @@ struct Epilogue {
 
             // d[0],d[1] -> (row0, col0:col0+kVecWidth-1)  -- packed store
             if (row0_valid && c0) {
-              *reinterpret_cast<PackedType*>(mma_n_ptr) =
-                  ElemTraits::cvt_pack(accum[mma_m][mma_n][1], accum[mma_m][mma_n][0]);
+              store_pair<WithC>(mma_n_ptr, ptr_D, ptr_C, accum[mma_m][mma_n][1], accum[mma_m][mma_n][0]);
             }
 
             // d[4],d[5] -> (row0, colHalf:colHalf+kVecWidth-1)
             if (row0_valid && ch) {
-              *reinterpret_cast<PackedType*>(mma_n_ptr + kHalfMmaN) =
-                  ElemTraits::cvt_pack(accum[mma_m][mma_n][5], accum[mma_m][mma_n][4]);
+              store_pair<WithC>(mma_n_ptr + kHalfMmaN, ptr_D, ptr_C, accum[mma_m][mma_n][5], accum[mma_m][mma_n][4]);
             }
 
             // d[2],d[3] -> (rowHalf, col0:col0+kVecWidth-1)
             if (rowHalf_valid && c0) {
-              *reinterpret_cast<PackedType*>(mma_n_ptr + row_half_stride) =
-                  ElemTraits::cvt_pack(accum[mma_m][mma_n][3], accum[mma_m][mma_n][2]);
+              store_pair<WithC>(mma_n_ptr + row_half_stride, ptr_D, ptr_C, accum[mma_m][mma_n][3], accum[mma_m][mma_n][2]);
             }
 
             // d[6],d[7] -> (rowHalf, colHalf:colHalf+kVecWidth-1)
             if (rowHalf_valid && ch) {
-              *reinterpret_cast<PackedType*>(mma_n_ptr + row_half_stride + kHalfMmaN) =
-                  ElemTraits::cvt_pack(accum[mma_m][mma_n][7], accum[mma_m][mma_n][6]);
+              store_pair<WithC>(mma_n_ptr + row_half_stride + kHalfMmaN, ptr_D, ptr_C, accum[mma_m][mma_n][7], accum[mma_m][mma_n][6]);
             }
 
             mma_n_ptr += kMmaN;  // column increment (kMmaN elements)
           }
         }
         mma_m_base += mma_m_stride;  // row increment
+      }
+    }
+  }
+
+  // ReadGlobalC is false after shared C has already been added to accum.
+  // Otherwise the ordinary pair store reads C immediately before writing D.
+  template <bool ReadGlobalC>
+  static __device__ __forceinline__ void store_with_c(
+      int m_offset, int n_offset, int warp_row, int warp_col, int lane,
+      Element* ptr_D, int ldd, int max_row, int max_col,
+      float const (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
+      Element const* ptr_C = nullptr) {
+    if constexpr (!ReadGlobalC && std::is_same_v<Element, cutlass::bfloat16_t> &&
+                  kIsAlignedN && kMmasPerWarpN % 2 == 0) {
+      if (reinterpret_cast<uintptr_t>(ptr_D) % 16 == 0 && ldd % 8 == 0) {
+        store_bf16_vector(m_offset, n_offset, warp_row, warp_col, lane, ptr_D, ldd, max_row, accum);
+        return;
+      }
+    }
+    store<ReadGlobalC>(m_offset, n_offset, warp_row, warp_col, lane,
+                      ptr_D, ldd, max_row, max_col, accum, ptr_C);
+  }
+
+ private:
+  static __device__ __forceinline__ uint2 pack_bf16_quartet(
+      float const (&values)[8], int half, int lane) {
+    const uint32_t left = ElemTraits::cvt_pack(values[2 * half + 1], values[2 * half]);
+    const uint32_t right = ElemTraits::cvt_pack(values[2 * half + 5], values[2 * half + 4]);
+    const bool odd = (lane & 1) != 0;
+    const uint32_t peer = __shfl_xor_sync(0xffffffffu, odd ? left : right, 1);
+    return odd ? uint2{peer, right} : uint2{left, peer};
+  }
+
+  // C has been added in FP32. The caller guarantees full N tiles and aligned D rows.
+  // Keep all lanes in the exchange, including lanes outside an M tail.
+  static __device__ __forceinline__ void store_bf16_vector(
+      int m0, int n0, int warp_row, int warp_col, int lane,
+      Element* d, int stride, int m,
+      float const (&acc)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
+    static_assert(std::is_same_v<Element, cutlass::bfloat16_t>);
+    static_assert(kMmaM == 16 && kMmaN == 16 &&
+                  kThreadsCol == 4 && kColsPerThread == 2 && kAccumPerThread == 8);
+    static_assert(kMmasPerWarpN % 2 == 0);
+    const int row_origin = m0 + warp_row * WARP_M + lane / 4;
+    const int col_origin = n0 + warp_col * WARP_N;
+    #pragma unroll
+    for (int i = 0; i < kMmasPerWarpM; ++i) {
+      #pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int row = row_origin + i * 16 + half * 8;
+        #pragma unroll
+        for (int j = 0; j < kMmasPerWarpN; j += 2) {
+          const uint2 first = pack_bf16_quartet(acc[i][j], half, lane);
+          const uint2 second = pack_bf16_quartet(acc[i][j + 1], half, lane);
+          const bool upper_atom = (lane & 2) != 0;
+          const uint2 send = upper_atom ? first : second;
+          const uint2 peer{__shfl_xor_sync(0xffffffffu, send.x, 2),
+                           __shfl_xor_sync(0xffffffffu, send.y, 2)};
+          const uint4 value = upper_atom ? uint4{peer.x, peer.y, second.x, second.y}
+                                        : uint4{first.x, first.y, peer.x, peer.y};
+          const int col = col_origin + j * 16 + (lane & 3) * 8;
+          if (row < m)
+            *reinterpret_cast<uint4*>(d + int64_t(row) * stride + col) = value;
+        }
       }
     }
   }
