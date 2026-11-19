@@ -153,7 +153,7 @@ static void launch_gemm(typename Runtime::Args& args, int expected_m) {
     args.launch_args.grid_dim.x = info.num_sms * blocks;
     if constexpr (Runtime::kIsLinear1) {
         if (args.split_sync)
-            launch_dispatch_prepare<false>({
+            launch_dispatch_prepare<layout::MegaMoEStorageFormat::MXFP4>({
                 info.k * 2, info.n / 2, info.block_m, info.num_groups, Runtime::kRanks,
                 info.topk, info.routes, args.launch_args, args.scheduler,
                 args.launch_args.grid_dim.x - info.copy_blocks});

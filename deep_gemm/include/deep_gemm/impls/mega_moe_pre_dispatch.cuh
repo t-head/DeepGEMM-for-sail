@@ -6,6 +6,7 @@
 
 #include <deep_gemm/common/exception.cuh>
 #include <deep_gemm/impls/mega_moe_io.cuh>
+#include <deep_gemm/layout/mega_moe.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/utils.cuh>
 
@@ -125,7 +126,7 @@ __device__ __forceinline__ void quantize_fp4_token(
 }
 
 // Quantize locally and stage routes for publication during Stage 1.
-template <bool Int8, int Hidden, int TopK, uint32_t NumExperts,
+template <layout::MegaMoEStorageFormat Format, int Hidden, int TopK, uint32_t NumExperts,
           typename TopkIdx, bool kInputAligned, uint32_t Threads = 256>
 __global__ void mega_moe_pre_dispatch(
     const __ppu_bfloat16* __restrict__ input,    // [num_tokens, Hidden]
@@ -134,7 +135,9 @@ __global__ void mega_moe_pre_dispatch(
     uint8_t* data, void* scales, int64_t* ids, float* weights,
     uint32_t num_tokens, uint32_t capacity) {
 
-    static_assert(Hidden >= 1024 && Hidden % 512 == 0);
+    static_assert(Format == layout::MegaMoEStorageFormat::BF16
+                  ? Hidden >= 256 && Hidden % 256 == 0
+                  : Hidden >= 1024 && Hidden % 512 == 0);
     static_assert(TopK >= 1 && TopK <= 32 && NumExperts > 0);
     static_assert(Threads >= 256 && Threads <= 512 && Threads % 32 == 0);
     const uint32_t token = blockIdx.x;
@@ -146,7 +149,7 @@ __global__ void mega_moe_pre_dispatch(
         return;
     }
 
-    if ((Int8 ? tid < TopK : warp == (Threads - 32) / 32 && lane < TopK)) {
+    if ((Format != layout::MegaMoEStorageFormat::MXFP4 ? tid < TopK : warp == (Threads - 32) / 32 && lane < TopK)) {
         const uint32_t slot = token * TopK + lane;
         const int64_t expert = static_cast<int64_t>(topk_ids[slot]);
         const bool valid = expert >= 0 && uint64_t(expert) < NumExperts;
@@ -154,7 +157,11 @@ __global__ void mega_moe_pre_dispatch(
         weights[slot] = valid ? topk_weights[slot] : 0.0f;
     }
     const auto* row = input + static_cast<int64_t>(token) * Hidden;
-    if constexpr (Int8) {
+    if constexpr (Format == layout::MegaMoEStorageFormat::BF16) {
+        auto* dst = reinterpret_cast<int4*>(data) + uint64_t(token) * (Hidden / 8);
+        for (uint32_t i = tid; i < Hidden / 8; i += Threads)
+            dst[i] = tix::load_bf16x8<kInputAligned>(row + i * 8);
+    } else if constexpr (Format == layout::MegaMoEStorageFormat::INT8) {
         static_assert(Threads == 256);
         quantize_int8_token<Hidden, kInputAligned>(
             row, data + uint64_t(token) * Hidden, static_cast<float*>(scales) + token);

@@ -126,11 +126,11 @@ inline int get_kernel_occupancy(const std::shared_ptr<KernelRuntime>& runtime,
     return blocks;
 }
 
-template <bool Int8>
-class MegaMoEDispatchPrepareRuntime final : public LaunchRuntime<MegaMoEDispatchPrepareRuntime<Int8>> {
+template <layout::MegaMoEStorageFormat Format>
+class MegaMoEDispatchPrepareRuntime final : public LaunchRuntime<MegaMoEDispatchPrepareRuntime<Format>> {
 public:
     static constexpr const char* kName = "mega_moe_dispatch_sync";
-    using SchedulerArguments = sched::MegaMoESchedulerArgumentsT<std::conditional_t<Int8, float, uint16_t>>;
+    using SchedulerArguments = sched::MegaMoESchedulerArgumentsT<std::conditional_t<Format == layout::MegaMoEStorageFormat::MXFP4, uint16_t, float>>;
     struct Args {
         int hidden, intermediate, block_m, groups, ranks, topk;
         Stage1RoutePolicy routes;
@@ -142,14 +142,14 @@ public:
     static std::string generate_impl(const Args& a) {
         return fmt::format(R"(
 #include <deep_gemm/impls/mega_moe_dispatch.cuh>
-using Kernel = deep_gemm::MegaMoEDispatchPrepare<{},{},{},{},{},{},{},{},{},static_cast<deep_gemm::Stage1RoutePolicy>({})>;
+using Kernel = deep_gemm::MegaMoEDispatchPrepare<static_cast<deep_gemm::layout::MegaMoEStorageFormat>({}),{},{},{},{},{},{},{},{},static_cast<deep_gemm::Stage1RoutePolicy>({})>;
 static_assert(sizeof(Kernel::Arguments) == {});
 extern "C" __global__ __launch_bounds__({}) void mega_moe_dispatch_sync(
         Kernel::Arguments scheduler, uint32_t num_compute_ctas) {{
     extern __shared__ char smem[];
     Kernel::run(scheduler, smem, num_compute_ctas);
 }}
-)", Int8, a.hidden, a.intermediate, a.block_m, a.groups, a.ranks, a.topk,
+)", static_cast<int>(Format), a.hidden, a.intermediate, a.block_m, a.groups, a.ranks, a.topk,
             a.launch_args.block_dim.x, a.launch_args.smem_size, static_cast<int>(a.routes),
             sizeof(a.scheduler), a.launch_args.block_dim.x);
     }
@@ -159,17 +159,17 @@ extern "C" __global__ __launch_bounds__({}) void mega_moe_dispatch_sync(
     }
 };
 
-template <bool Int8>
-static void launch_dispatch_prepare(typename MegaMoEDispatchPrepareRuntime<Int8>::Args args) {
-    using Runtime = MegaMoEDispatchPrepareRuntime<Int8>;
+template <layout::MegaMoEStorageFormat Format>
+static void launch_dispatch_prepare(typename MegaMoEDispatchPrepareRuntime<Format>::Args args) {
+    using Runtime = MegaMoEDispatchPrepareRuntime<Format>;
     args.launch_args.smem_size = std::max(args.launch_args.smem_size,
         expert_metadata_smem_bytes(args.groups, args.ranks));
     const auto runtime = compiler->build(Runtime::kName, Runtime::generate(args));
     Runtime::launch(runtime, args);
 }
 
-template <bool Int8>
-class MegaMoEPreDispatchRuntime final : public LaunchRuntime<MegaMoEPreDispatchRuntime<Int8>> {
+template <layout::MegaMoEStorageFormat Format>
+class MegaMoEPreDispatchRuntime final : public LaunchRuntime<MegaMoEPreDispatchRuntime<Format>> {
 public:
     static constexpr const char* kName = "mega_moe_pre_dispatch";
     struct Args {
@@ -190,9 +190,9 @@ public:
 #include <deep_gemm/impls/mega_moe_pre_dispatch.cuh>
 using TopkIdx = {};
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_pre_dispatch<{}, {}, {}, {}, TopkIdx, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_pre_dispatch<static_cast<deep_gemm::layout::MegaMoEStorageFormat>({}), {}, {}, {}, TopkIdx, {}, {}>);
 }}
-)", args.topk_idx.scalar_type() == torch::kInt32 ? "int32_t" : "int64_t", Int8,
+)", args.topk_idx.scalar_type() == torch::kInt32 ? "int32_t" : "int64_t", static_cast<int>(Format),
     args.hidden, args.num_topk, args.num_experts, is_bf16x8_aligned(args.hidden_states), args.launch_args.block_dim.x);
     }
 
@@ -203,14 +203,14 @@ static void __instantiate_kernel() {{
     }
 };
 
-template <bool Int8>
+template <layout::MegaMoEStorageFormat Format>
 static void mega_moe_pre_dispatch_impl(
     const torch::Tensor& hidden_states, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
     const torch::Tensor& data, const torch::Tensor& scales, const torch::Tensor& ids, const torch::Tensor& weights,
     int num_experts) {
-    using Runtime = MegaMoEPreDispatchRuntime<Int8>;
+    using Runtime = MegaMoEPreDispatchRuntime<Format>;
     const int hidden = hidden_states.size(1), num_topk = topk_idx.size(1);
-    const int threads = Int8 ? 256 : fp4_pre_dispatch_threads(hidden);
+    const int threads = Format == layout::MegaMoEStorageFormat::MXFP4 ? fp4_pre_dispatch_threads(hidden) : 256;
     typename Runtime::Args args{hidden, num_topk, num_experts,
         {dim3(1), dim3(threads), 0}, hidden_states.data_ptr(), topk_idx, topk_weights.data_ptr<float>(),
         data.data_ptr(), scales.data_ptr(), ids.data_ptr<int64_t>(), weights.data_ptr<float>(),

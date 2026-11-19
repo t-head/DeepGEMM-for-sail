@@ -34,15 +34,27 @@ struct MegaMoEScaleFormat {
     }
 };
 
+// Fused FP4/INT8 schedulers distinguish their buffers by scale type. Split
+// preparation also handles BF16, which shares the INT8 scheduler ABI but has no scales.
+template <class Scheduler, class = void>
+struct Stage1Buffers {
+    using Scale = typename Scheduler::Arguments::ScaleType;
+    using type = std::conditional_t<std::is_same_v<Scale, float>, layout::Int8MegaMoEBuffer, layout::MegaMoEBuffer>;
+};
+
+template <class Scheduler>
+struct Stage1Buffers<Scheduler, std::void_t<typename Scheduler::BufferLayout>> {
+    using type = typename Scheduler::BufferLayout;
+};
+
 template <class Scheduler>
 struct Stage1RouteLayout {
-    using Arguments = typename Scheduler::Arguments;
-    static constexpr bool kInt8 = std::is_same_v<typename Arguments::ScaleType, float>;
-    static constexpr uint32_t kHidden = Scheduler::SHAPE_K * (kInt8 ? 1 : 2);
-    using ScaleFormat = MegaMoEScaleFormat<kInt8>;
-    using Vector = typename ScaleFormat::Vector;
-    static constexpr uint32_t kVectors = ScaleFormat::vectors(kHidden);
-    using Buffers = layout::MegaMoEBufferLayout<kInt8>;
+    using Buffers = typename Stage1Buffers<Scheduler>::type;
+    static constexpr bool kPackedFp4 = Buffers::kFormat == layout::MegaMoEStorageFormat::MXFP4;
+    static constexpr uint32_t kHidden = Scheduler::SHAPE_K * (kPackedFp4 ? 2 : 1);
+    using Vector = typename MegaMoEScaleFormat<!kPackedFp4>::Vector;
+    // BF16 publishes route slots and counts only. Its scale row has zero bytes.
+    static constexpr uint32_t kVectors = Buffers::Storage::scale_bytes(kHidden) / sizeof(Vector);
 };
 
 // The owner builds rank prefixes and expert layouts for copy and compute.
@@ -53,7 +65,7 @@ __device__ __forceinline__ void prepare_stage1_metadata(
     char* smem, uint32_t generation, uint32_t capacity, uint32_t num_compute_ctas = 0) {
     constexpr uint32_t BlockM = Scheduler::BLOCK_M, NumRanks = Scheduler::kNumRanks;
     constexpr uint32_t NumLocalExperts = Scheduler::kNumGroups;
-    constexpr bool ReshapeSfa = !Stage1RouteLayout<Scheduler>::kInt8;
+    constexpr bool ReshapeSfa = Stage1RouteLayout<Scheduler>::kPackedFp4;
     auto* smem_workspace = reinterpret_cast<uint32_t*>(smem);
     auto* __restrict__ local_pushed_counts =
         layout::bank_data<uint32_t>(buffers.staging_counts, signals, generation & 1u);
@@ -414,13 +426,15 @@ __device__ __forceinline__ void publish_stage1_routes(
         publish_routes_by_token<Scheduler, Threads, MetadataCTAs>(sched, smem, generation, capacity);
 }
 
-template <bool Int8, int Hidden, int Intermediate, int BlockM, int Groups, int Ranks,
+template <layout::MegaMoEStorageFormat Format, int Hidden, int Intermediate, int BlockM, int Groups, int Ranks,
           int TopK, int Threads, int SharedBytes, Stage1RoutePolicy Routes>
 struct MegaMoEDispatchPrepare {
-    using Arguments = sched::MegaMoESchedulerArgumentsT<std::conditional_t<Int8, float, uint16_t>>;
+    using BufferLayout = layout::MegaMoEBufferLayout<Format>;
+    static constexpr bool PackedFp4 = Format == layout::MegaMoEStorageFormat::MXFP4;
+    using Arguments = sched::MegaMoESchedulerArgumentsT<std::conditional_t<PackedFp4, uint16_t, float>>;
     static constexpr int kNumRanks = Ranks, kNumGroups = Groups;
     static constexpr int kNumTopK = TopK;
-    static constexpr int SHAPE_N = Intermediate * 2, SHAPE_K = Int8 ? Hidden : Hidden / 2;
+    static constexpr int SHAPE_N = Intermediate * 2, SHAPE_K = PackedFp4 ? Hidden / 2 : Hidden;
     static constexpr int BLOCK_M = BlockM;
     static_assert(SharedBytes >= expert_metadata_smem_bytes(Groups, Ranks));
 
@@ -436,7 +450,7 @@ struct MegaMoEDispatchPrepare {
         __syncthreads();
         // Only the last publisher waits, so pending CTAs can always run.
         if (*last) {
-            const layout::MegaMoEBufferLayout<Int8> buffers(
+            const BufferLayout buffers(
                 Ranks, Ranks * Groups, capacity, TopK, Hidden, Intermediate, sched.staging);
             prepare_stage1_metadata<MegaMoEDispatchPrepare, Threads>(
                 sched, signals, buffers, smem, generation, capacity, num_compute_ctas);
