@@ -1,11 +1,13 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include <cutlass/arch/arch.h>
 #include <cutlass/arch/memory_ppu.h>
 #include <deep_gemm/cute_free/arch/ppu_common.cuh>
 #include <deep_gemm/common/math.cuh>
+#include <deep_gemm/cute_free/epilogue/shared_c_tile.cuh>
 
 namespace deep_gemm {
 namespace mainloop {
@@ -47,8 +49,11 @@ template <typename Element,
           typename MmaAtom,
           int BLOCK_M, int BLOCK_N, int BLOCK_K,
           int WARP_M, int WARP_N, int WARP_K, int STAGES,
-          bool DenseS2Opt, bool OverlapPrologue, class BlockSync = DefaultBlockSync>
+          bool DenseS2Opt, bool OverlapPrologue, class BlockSync = DefaultBlockSync,
+          bool UseCPrefetchPipeline = false, typename COutput = Element,
+          bool PrefetchCInPrologue = false>
 struct Mainloop {
+  static_assert(!PrefetchCInPrologue || UseCPrefetchPipeline, "C prefill requires paired A/B stages");
   // ---- Constants derived from the MMA atom + tile config ----
   static constexpr int kMmaM = MmaAtom::kMmaM;
   static constexpr int kMmaN = MmaAtom::kMmaN;
@@ -102,12 +107,31 @@ struct Mainloop {
   static constexpr int kWarpKOffsetA   = kWarpKSubTiles * S2RAtomA::kSubTileStride16B;
   static constexpr int kWarpKOffsetB   = kWarpKSubTiles * S2RAtomB::kSubTileStride16B;
 
-  // A/B-side parameters only (decoupled from the kernel's full Params).
+  // Only the with-C specialization rotates adjacent A/B slots so its
+  // final live slot sits after a contiguous retired prefix.
+  static __device__ __forceinline__ Element* a_slot(char* smem, int slot) {
+    constexpr int stride = (UseCPrefetchPipeline ? BLOCK_M + BLOCK_N : BLOCK_M) * BLOCK_K;
+    return reinterpret_cast<Element*>(smem) + slot * stride;
+  }
+  static __device__ __forceinline__ Element* b_slot(char* smem, int slot) {
+    if constexpr (UseCPrefetchPipeline) return a_slot(smem, slot) + BLOCK_M * BLOCK_K;
+    return reinterpret_cast<Element*>(smem) + STAGES * BLOCK_M * BLOCK_K + slot * BLOCK_N * BLOCK_K;
+  }
+
+  struct EmptyCPrefetchParams {};
+  struct CPrefetchParams {
+    COutput const* source;
+    char* shared;
+  };
+
+  // C state exists only in the independent-C specialization. The original
+  // A/B parameters and every no-C pipeline operation remain unchanged.
   struct Params {
     Element const* ptr_A;
     Element const* ptr_B;
     int M, N, K;
     int lda, ldb;
+    std::conditional_t<UseCPrefetchPipeline, CPrefetchParams, EmptyCPrefetchParams> c;
   };
 
   // Number of k_pairs: each pair does 2 consecutive k_steps, matching cutlass3's
@@ -147,6 +171,31 @@ struct Mainloop {
     }
   }
 
+  // Warp 0 copies C into an unused or retired A/B slot. The caller owns the
+  // slot and commits its async group, even when the slot lies beyond C.
+  static __device__ __forceinline__ void issue_c_slot(
+      Element* slot, Params const& params, int m_offset, int n_offset) {
+    constexpr int strip = 128 / sizeof(COutput);
+    constexpr int strips_per_slot = (BLOCK_M + BLOCK_N) * BLOCK_K * sizeof(Element) / (BLOCK_M * 128);
+    const int first_col = [&] {
+      if constexpr (PrefetchCInPrologue) {
+        const uint32_t offset = arch::smem_ptr_to_uint(slot) - arch::smem_ptr_to_uint(params.c.shared);
+        return int(offset / (BLOCK_M * sizeof(COutput)));
+      } else {
+        return int((reinterpret_cast<char*>(slot) - params.c.shared) / (BLOCK_M * sizeof(COutput)));
+      }
+    }();
+    auto* destination = reinterpret_cast<COutput*>(slot);
+    #pragma unroll
+    for (int i = 0; i < strips_per_slot; ++i) {
+      const int col = first_col + i * strip;
+      if (col < BLOCK_N)
+        epilogue::SharedCTile<COutput, BLOCK_M, strip>::template load_async<(BLOCK_N % strip != 0)>(
+            destination + i * strip * BLOCK_M, params.c.source,
+            params.M, params.N, m_offset, n_offset + col, n_offset + BLOCK_N);
+    }
+  }
+
   /// G2S issue point, shared by both unroll shapes. Placed after the MMA of step
   /// kKStepsPerWarp-2 and before the cross-tile prefetch of step kKStepsPerWarp-1,
   /// with the wait schedule kept isomorphic to cutlass3 (see do_k_pair).
@@ -172,6 +221,13 @@ struct Mainloop {
       if (warp_id == 0) {
         G2SAtomA::load(g2s_smem_a, params.ptr_A, params.M, params.lda, m_offset, k_offset_next);
         G2SAtomB::load(g2s_smem_b, params.ptr_B, params.N, params.ldb, n_offset, k_offset_next);
+      }
+    }
+    else if constexpr (UseCPrefetchPipeline) {
+      if (params.c.source && warp_id == 0) {
+        // This slot's final S2R has completed before the barrier above. Reuse
+        // precisely the copy slot that would otherwise receive the next A/B tile.
+        issue_c_slot(g2s_smem_a, params, m_offset, n_offset);
       }
     }
     // Fence stays UNCONDITIONAL: it creates an empty async group in the drain phase so
@@ -206,11 +262,8 @@ struct Mainloop {
     } else {
       // Cross-tile prefetch: load step 0 from the NEXT stage (matches cutlass3's
       // circular (k_block+1) % K_BLOCK_MAX indexing at the last k_block).
-      Element const* next_stage_a =
-          reinterpret_cast<Element const*>(smem) + next_stage * BLOCK_M * BLOCK_K;
-      Element const* next_stage_b =
-          reinterpret_cast<Element const*>(smem)
-          + STAGES * BLOCK_M * BLOCK_K + next_stage * BLOCK_N * BLOCK_K;
+      Element const* next_stage_a = a_slot(smem, next_stage);
+      Element const* next_stage_b = b_slot(smem, next_stage);
       const arch::TsmBase next_base_a = arch::smem_ptr_to_tsm_base(next_stage_a, warp_coord_a);
       const arch::TsmBase next_base_b = arch::smem_ptr_to_tsm_base(next_stage_b, warp_coord_b);
       #pragma unroll
@@ -421,11 +474,8 @@ struct Mainloop {
       uint32_t (&a_reg)[2][kMmasPerWarpM][4],
       uint32_t (&b_reg)[2][kMmasPerWarpN][4]) {
 
-    Element const* stage_a =
-        reinterpret_cast<Element const*>(smem) + stage * BLOCK_M * BLOCK_K;
-    Element const* stage_b =
-        reinterpret_cast<Element const*>(smem)
-        + STAGES * BLOCK_M * BLOCK_K + stage * BLOCK_N * BLOCK_K;
+    Element const* stage_a = a_slot(smem, stage);
+    Element const* stage_b = b_slot(smem, stage);
 
     static constexpr int kCoordScale = kSwzlW * (int)sizeof(Element) / 16;
 
@@ -472,6 +522,40 @@ struct Mainloop {
     }
   }
 
+  // Issue logical prologue stages in their original order. UseCPrefetchPipeline maps each
+  // logical stage to the paired, rotated A/B slot; the caller owns completion.
+  static __device__ __forceinline__ int issue_prologue(
+      Params const& params, char* smem, int warp_id, int m_offset, int n_offset,
+      int total_k_tiles, int first_stage) {
+    int k_tile_to_load = 0;
+    #pragma unroll
+    for (int s = 0; s < STAGES && k_tile_to_load < total_k_tiles; ++s) {
+      if (warp_id == 0) {
+        const int slot = UseCPrefetchPipeline ? (first_stage + s) % STAGES : s;
+        G2SAtomA::load(a_slot(smem, slot), params.ptr_A,
+                       params.M, params.lda, m_offset, k_tile_to_load * BLOCK_K);
+        G2SAtomB::load(b_slot(smem, slot), params.ptr_B,
+                       params.N, params.ldb, n_offset, k_tile_to_load * BLOCK_K);
+      }
+      cutlass::arch::cp_async_fence();
+      ++k_tile_to_load;
+    }
+    if constexpr (PrefetchCInPrologue) {
+      // Short K uses the final physical slots. Append one C group for each
+      // unused prefix slot so wait<STAGES-1> can release the first A/B tile
+      // while these C transfers remain in flight. Keep empty groups as well.
+      if (params.c.source && total_k_tiles > 0 && total_k_tiles < STAGES) {
+        #pragma unroll
+        for (int slot = 0; slot < STAGES - total_k_tiles; ++slot) {
+          if (warp_id == 0)
+            issue_c_slot(a_slot(smem, slot), params, m_offset, n_offset);
+          cutlass::arch::cp_async_fence();
+        }
+      }
+    }
+    return k_tile_to_load;
+  }
+
   struct NoProgress {
     __device__ __forceinline__ void progress() const {}
   };
@@ -488,32 +572,42 @@ struct Mainloop {
 
     int total_k_tiles = math::ceil_div(params.K, BLOCK_K);
 
-    // Smem base pointers
-    Element* smem_a = reinterpret_cast<Element*>(smem);
-    Element* smem_b = smem_a + STAGES * BLOCK_M * BLOCK_K;
+    const int first_stage = UseCPrefetchPipeline ? (STAGES - total_k_tiles % STAGES) % STAGES : 0;
 
-    // Prologue: fill STAGES tiles (overlap variant starts from stage 1).
-    int k_tile_to_load = OverlapPrologue ? 1 : 0;
-    int s_start = OverlapPrologue ? 1 : 0;
-    #pragma unroll
-    for (int s = s_start; s < STAGES && k_tile_to_load < total_k_tiles; ++s) {
-      if (warp_id == 0) {
-        G2SAtomA::load(smem_a + s * BLOCK_M * BLOCK_K, params.ptr_A,
-                       params.M, params.lda, m_offset, k_tile_to_load * BLOCK_K);
-        G2SAtomB::load(smem_b + s * BLOCK_N * BLOCK_K, params.ptr_B,
-                       params.N, params.ldb, n_offset, k_tile_to_load * BLOCK_K);
+    int k_tile_to_load;
+    if constexpr (UseCPrefetchPipeline) {
+      k_tile_to_load = issue_prologue(params, smem, warp_id, m_offset, n_offset,
+                                     total_k_tiles, first_stage);
+    } else {
+      // Retain the original noC prologue body for executable-byte stability.
+      k_tile_to_load = OverlapPrologue ? 1 : 0;
+      int s_start = OverlapPrologue ? 1 : 0;
+      #pragma unroll
+      for (int s = s_start; s < STAGES && k_tile_to_load < total_k_tiles; ++s) {
+        if (warp_id == 0) {
+          const int slot = UseCPrefetchPipeline ? (first_stage + s) % STAGES : s;
+          G2SAtomA::load(a_slot(smem, slot), params.ptr_A,
+                         params.M, params.lda, m_offset, k_tile_to_load * BLOCK_K);
+          G2SAtomB::load(b_slot(smem, slot), params.ptr_B,
+                         params.N, params.ldb, n_offset, k_tile_to_load * BLOCK_K);
+        }
+        cutlass::arch::cp_async_fence();
+        ++k_tile_to_load;
       }
-      cutlass::arch::cp_async_fence();
-      ++k_tile_to_load;
     }
-    if (k_tile_to_load >= STAGES) {
+    if constexpr (PrefetchCInPrologue) {
+      if (params.c.source || k_tile_to_load >= STAGES)
+        cutlass::arch::cp_async_wait<STAGES - 1>();
+      else
+        cutlass::arch::cp_async_wait<0>();
+    } else if (k_tile_to_load >= STAGES) {
       cutlass::arch::cp_async_wait<STAGES - 1>();
     } else {
       cutlass::arch::cp_async_wait<0>();
     }
     BlockSync::sync();
 
-    int read_stage = 0;
+    int read_stage = first_stage;
 
     uint32_t a_reg[2][kMmasPerWarpM][4];
     uint32_t b_reg[2][kMmasPerWarpN][4];
@@ -524,8 +618,7 @@ struct Mainloop {
 
       mma_tile(read_stage, warp_row, warp_col, warp_k, smem, accum,
                warp_id, issue_g2s,
-               smem_a + read_stage * BLOCK_M * BLOCK_K,
-               smem_b + read_stage * BLOCK_N * BLOCK_K,
+               a_slot(smem, read_stage), b_slot(smem, read_stage),
                params, m_offset, n_offset, k_tile_to_load * BLOCK_K,
                /*skip_preload=*/ (k_iter > 0),
                /*next_stage=*/ next_read_stage,
