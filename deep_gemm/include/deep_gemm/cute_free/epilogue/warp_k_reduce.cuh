@@ -43,7 +43,12 @@ struct WarpKReduce {
                 "WarpKReduce: mainloop SMEM cannot hold all K partials at once. "
                 "Reduce WarpOnK, or implement the sequential/chunked strategy.");
 
+  struct DefaultBlockSync {
+    static __device__ __forceinline__ void sync() { __syncthreads(); }
+  };
+
   /// Reduce `accum` across warp_k into warp_k == 0. No-op when kWarpsK == 1.
+  template <class BlockSync = DefaultBlockSync>
   static __device__ __forceinline__ void run(
       float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
       float* smem, int warp_mn, int warp_k, int lane) {
@@ -64,7 +69,7 @@ struct WarpKReduce {
           }
         }
       }
-      __syncthreads();
+      BlockSync::sync();
 
       if (warp_k == 0) {
         #pragma unroll
@@ -85,7 +90,7 @@ struct WarpKReduce {
       }
       // Barrier before the caller's epilogue: warp_k>0 groups must not race ahead
       // into the next scheduler tile and overwrite SMEM while warp_k==0 still reads.
-      __syncthreads();
+      BlockSync::sync();
     }
   }
 };

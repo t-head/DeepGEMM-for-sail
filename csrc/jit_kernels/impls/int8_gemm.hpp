@@ -139,7 +139,10 @@ public:
                                info.dense_s2_opt, is_aligned_n, info.kernel_name);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(const Args& args,
+                                     const char* header = "deep_gemm/impls/int8_densegemm_cutlass3.cuh",
+                                     const char* kernel = "cutlass::gemm::kernel::DenseGemmKernel",
+                                     const char* min_blocks = "GemmOcc::kMinBlocksPerMultiprocessor") {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
         // IsAlignedN is derived from the runtime problem N and block_n (n % block_n == 0),
@@ -149,7 +152,7 @@ public:
         const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
         const bool is_aligned_n = (shape_n % args.launch_info.block_n == 0);
         return fmt::format(R"(
-#include <deep_gemm/impls/int8_densegemm_cutlass3.cuh>
+#include <{15}>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{
 using namespace cute;
@@ -233,7 +236,7 @@ using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     IsAlignedN>;
 
 using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
-using GemmKernel = cutlass::gemm::kernel::DenseGemmKernel<
+using GemmKernel = {16}<
     Shape<int,int,int,int>,
     CollectiveMainloop,
     CollectiveEpilogue,
@@ -249,7 +252,7 @@ using GemmOcc = GemmOccModel<BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, 
                             false, kVregOverhead>;
 
 extern "C"
-__launch_bounds__(GemmKernel::MaxThreadsPerBlock, GemmOcc::kMinBlocksPerMultiprocessor)
+__launch_bounds__(GemmKernel::MaxThreadsPerBlock, {17})
 __global__ void {10}(
   typename GemmKernel::Params params
 ) {{
@@ -270,7 +273,8 @@ __global__ void {10}(
                        args.launch_info.dense_s2_opt,
                        is_aligned_n ? "true" : "false",
                        args.launch_info.kernel_name,
-                       hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu);
+                       hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
+                       header, kernel, min_blocks);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {

@@ -10,6 +10,11 @@
 namespace deep_gemm {
 namespace mainloop {
 
+struct DefaultBlockSync {
+  static __device__ __forceinline__ void sync() { __syncthreads(); }
+  static __device__ __forceinline__ void join_input_stage() { sync(); }
+};
+
 // =============================================================================
 // Mainloop: the collective K-pipeline of the cute-free GEMM kernel.
 //
@@ -42,7 +47,7 @@ template <typename Element,
           typename MmaAtom,
           int BLOCK_M, int BLOCK_N, int BLOCK_K,
           int WARP_M, int WARP_N, int WARP_K, int STAGES,
-          bool DenseS2Opt, bool OverlapPrologue>
+          bool DenseS2Opt, bool OverlapPrologue, class BlockSync = DefaultBlockSync>
 struct Mainloop {
   // ---- Constants derived from the MMA atom + tile config ----
   static constexpr int kMmaM = MmaAtom::kMmaM;
@@ -155,13 +160,13 @@ struct Mainloop {
     if constexpr (DenseS2Opt) {
       if constexpr (STAGES > 2) {
         cutlass::arch::cp_async_wait<STAGES - 2>();
-        __syncthreads();
+        BlockSync::join_input_stage();
       } else {
-        __syncthreads();
+        BlockSync::join_input_stage();
       }
     } else {
       cutlass::arch::cp_async_wait<STAGES - 2>();
-      __syncthreads();
+      BlockSync::join_input_stage();
     }
     if (issue_g2s) {
       if (warp_id == 0) {
@@ -180,7 +185,7 @@ struct Mainloop {
       // reading -- in flight. That surviving group is the DMA/MMA overlap a
       // wait<0> drain throws away.
       cutlass::arch::cp_async_wait<1>();
-      __syncthreads();
+      BlockSync::join_input_stage();
     }
   }
 
@@ -467,13 +472,19 @@ struct Mainloop {
     }
   }
 
+  struct NoProgress {
+    __device__ __forceinline__ void progress() const {}
+  };
+
   /// Run the whole K-pipeline for one output tile: prologue + mainloop.
+  template <class Progress = NoProgress>
   static __device__ __forceinline__ void run(
       Params const& params,
       char* smem,
       int warp_id, int warp_row, int warp_col, int warp_k,
       int m_offset, int n_offset,
-      float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
+      float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
+      Progress const& progress = Progress{}) {
 
     int total_k_tiles = math::ceil_div(params.K, BLOCK_K);
 
@@ -500,7 +511,7 @@ struct Mainloop {
     } else {
       cutlass::arch::cp_async_wait<0>();
     }
-    __syncthreads();
+    BlockSync::sync();
 
     int read_stage = 0;
 
@@ -519,13 +530,14 @@ struct Mainloop {
                /*skip_preload=*/ (k_iter > 0),
                /*next_stage=*/ next_read_stage,
                a_reg, b_reg);
+      progress.progress();
 
       if (issue_g2s) ++k_tile_to_load;
       if (++read_stage >= STAGES) read_stage = 0;
     }
 
     cutlass::arch::cp_async_wait<0>();
-    __syncthreads();
+    BlockSync::sync();
   }
 
   /// Issue stage-0 G2S for a single tile. Called by the kernel's overlap loop.
