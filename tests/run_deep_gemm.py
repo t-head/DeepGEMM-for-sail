@@ -119,6 +119,14 @@ def run_gemm_reduce_scatter(args):
     return replay_case(args, check_accuracy=get_acc_check())
 
 
+def run_mega_moe(args):
+    if os.environ.get("HGGC_WARM_UP") or not get_acc_check() or get_benchmark():
+        raise ValueError("MegaMoE format replay runs complete correctness checks; "
+                         "use tests/bench_mega_moe.py for timing")
+    from test_mega_moe_precisions import replay_nvfp4_mega_moe
+    return replay_nvfp4_mega_moe(args)
+
+
 def call_test_func(gemm_type, func_args):
     if gemm_type == "DenseFused":
         from dense_gemm_case import run_checkin
@@ -152,6 +160,7 @@ def call_test_func(gemm_type, func_args):
         "V41fQkvLora": run_v41f_qkv_lora,
         "V41fWvOProj": run_v41f_wv_o_proj,
         "GemmReduceScatter": run_gemm_reduce_scatter,
+        "MegaMoE": run_mega_moe,
     }
 
     if gemm_type in supported_call_funcs.keys():
