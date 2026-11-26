@@ -7,7 +7,7 @@
 
 namespace deep_gemm::mega {
 
-enum class Precision { W4A16, W4A8, FP8Channelwise, FP8Blockwise };
+enum class Precision { W4A16, W4A8, FP8Channelwise, FP8Blockwise, W4A4 };
 using Tile = std::array<int, 6>; // BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, stages
 
 struct TuningWorkload {
@@ -57,7 +57,7 @@ struct TuningEntry {
     int ranks, experts, topk, hidden, intermediate;
     const char* activation;
     std::initializer_list<TuningCase> cases;
-    // Only the W4A8 profiles use their existing measured token buckets.
+    // Profiles may use measured token buckets with inclusive upper bounds.
     // Inputs above the final bound fall back to the family selector.
     bool token_buckets = false;
 };
@@ -88,7 +88,16 @@ inline TuningConfig select_tuning(const TuningWorkload& w) {
     static const Tile w4a8_g2_medium{32, 512, 128, 32, 64, 3};
     static const Tile w4a8_g2_large{64, 512, 128, 64, 64, 3};
     static const Tile w4a8_native160{160, 256, 128, 160, 32, 3};
+    // W4A4 BLOCK_K counts packed FP4 bytes, matching its native selector.
+    static const Tile w4a4_qwen38_g2_decode{16, 128, 64, 16, 64, 3};
     static const TuningEntry entries[] = {
+        {"qwen38_flash", P::W4A4, 4, 512, 10, 2560, 640, "swiglu",
+         {{0},
+          {8, {}, {w4a4_qwen38_g2_decode}},
+          {16, {}, {w4a4_qwen38_g2_decode}},
+          {32, {{}, {}, 8}, {w4a4_qwen38_g2_decode}},
+          {64, {{}, {}, 8}, {w4a4_qwen38_g2_decode}},
+          {128, {{}, {}, 8}}}, true},
         {"kimi_k3", P::W4A8, 8, 896, 16, 3584, 3072, "situ",
          {{4, {w4a8_g1_decode}, {w4a8_g2_decode}},
           {8, {w4a8_g1_decode}, {w4a8_g2_decode3}},
