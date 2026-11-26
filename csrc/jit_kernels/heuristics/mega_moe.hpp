@@ -246,10 +246,18 @@ static MegaMoEL1Config get_l1_config(
 }
 
 static MegaMoEL2Config get_l2_config(
-    int shape_m, int expected_m, int n, int k, int num_experts_per_rank, int num_sms) {
+    int shape_m, int expected_m, int n, int k, int num_experts_per_rank, int num_sms,
+    const std::optional<Tile>& tile = std::nullopt) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 128));
+    if (tile) {
+        const auto [bm, bn, bk, wm, wn, stages] = *tile;
+        DG_HOST_ASSERT(bm > 0 && bn > 0 && bk > 0 && wm > 0 && wn > 0 && stages > 0);
+        config = {num_sms, bm, bn, bk, wm, wn, stages,
+            std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+                stages, bm, bn, wm, wn, bk, n, false, false))};
+    }
     // Scatter uses b32x2 bulk stores for BN128 and b32x4 for BN256.
     // The owner protocol lets each reader match its writer's layout.
     const int old_wn = config.warp_n;
@@ -265,17 +273,45 @@ static MegaMoEL2Config get_l2_config(
     return {config};
 }
 
-static MegaMoEConfig get_mega_moe_config(
+inline TuningConfig tuning_config(const TuningWorkload& workload) {
+    return select_tuning(workload);
+}
+
+static const char* gated_activation_name(GatedActivation activation) {
+    switch (activation) {
+        case GatedActivation::SwiGLU: return "swiglu";
+        case GatedActivation::SiTU: return "situ";
+        case GatedActivation::SwiGLUStep: return "swiglu_step";
+        case GatedActivation::SwiGLUOAI: return "swiglu_oai";
+    }
+    DG_HOST_UNREACHABLE("Unsupported MegaMoE activation");
+}
+
+static const MegaMoEConfig& get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
-    int hidden, int intermediate_hidden, int expected_m, int num_sms) {
-    return {
+    int hidden, int intermediate_hidden, int expected_m, int num_sms,
+    int num_tokens, int num_topk, GatedActivation activation) {
+    auto key = std::make_tuple(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
+                               hidden, intermediate_hidden, expected_m, num_sms,
+                               num_tokens, num_topk, activation);
+    static thread_local std::map<decltype(key), MegaMoEConfig> cache;
+    if (const auto found = cache.find(key); found != cache.end())
+        return found->second;
+
+    const auto tuning = tuning_config(
+        {Precision::W4A4, num_ranks, num_ranks * num_experts_per_rank, num_topk,
+         hidden, intermediate_hidden, num_tokens, gated_activation_name(activation)});
+    MegaMoEConfig config{
         get_l1_config(expected_m * num_experts_per_rank,
             intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
             num_sms, num_ranks, expected_m),
         get_l2_config(num_ranks * num_max_tokens_per_rank, expected_m,
             hidden, intermediate_hidden / 2, num_experts_per_rank,
-            num_sms)
+            num_sms, tuning.gemm2.tile)
     };
+    if (const int pull = tuning.gemm1.pull_ctas.value_or(0); pull > 0 && pull < num_sms)
+        config.l1.copy_blocks = pull;
+    return cache.emplace(std::move(key), config).first->second;
 }
 
 // Split-copy uses eight vector-CU warps independently of the MMA tile width.
@@ -418,10 +454,6 @@ inline int channel_pull_group_size(const Gemm1Config& c, int expected_rows) {
 }
 
 using Config = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
-inline TuningConfig tuning_config(const TuningWorkload& workload) {
-    return select_tuning(workload);
-}
-
 inline int threads(int bm, int bn, int wm, int wn) {
     TORCH_CHECK(wm > 0 && wn > 0 && bm % wm == 0 && bn % wn == 0, "Invalid MegaMoE warp tile");
     return bm / wm * (bn / wn) * 32;

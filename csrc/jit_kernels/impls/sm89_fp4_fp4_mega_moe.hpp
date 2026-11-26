@@ -288,8 +288,9 @@ static void sm89_fp4_fp4_mega_moe(
     float activation_clamp, int expected_m, GatedActivation activation,
     float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
-    const auto config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
-                                            hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms());
+    const auto& config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
+                                             hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
+                                             num_tokens, num_topk, activation);
     const auto& l1_config = config.l1;
     const auto& l2_config = config.l2;
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
