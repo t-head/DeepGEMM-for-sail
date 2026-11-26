@@ -296,6 +296,16 @@ def _process_group(request=None):
         raise RuntimeError(message)
     previous_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        with _distributed_group(request) as group:
+            yield group
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+
+
+@contextmanager
+def _distributed_group(request=None):
+    """Share the communicator without changing other replay cases' TF32 settings."""
     owned = not dist.is_initialized()
     store = None
     if owned:
@@ -320,7 +330,6 @@ def _process_group(request=None):
             dist.destroy_process_group()
         if store is not None:
             store.cleanup()
-        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
 
 
 @pytest.fixture(scope="session")

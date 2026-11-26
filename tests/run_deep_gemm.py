@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import os
 import gc
 import sys
@@ -128,6 +129,14 @@ def run_all_gather_gemm(args):
     return replay_case(args, check_accuracy=get_acc_check())
 
 
+def run_mega_moe(args):
+    if os.environ.get("HGGC_WARM_UP") or not get_acc_check() or get_benchmark():
+        raise ValueError("MegaMoE format replay runs complete correctness checks; "
+                         "use tests/bench_mega_moe.py for timing")
+    from test_mega_moe_precisions import replay_nvfp4_mega_moe
+    return replay_nvfp4_mega_moe(args)
+
+
 def call_test_func(gemm_type, func_args):
     if gemm_type == "DenseFused":
         from dense_gemm_case import run_checkin
@@ -162,6 +171,7 @@ def call_test_func(gemm_type, func_args):
         "V41fWvOProj": run_v41f_wv_o_proj,
         "GemmReduceScatter": run_gemm_reduce_scatter,
         "AllGatherGemm": run_all_gather_gemm,
+        "MegaMoE": run_mega_moe,
     }
 
     if gemm_type in supported_call_funcs.keys():
@@ -219,25 +229,36 @@ if __name__ == '__main__':
     total = len(dg_cases)
     failures = []
     skipped = []
-    for idx, one_case in enumerate(dg_cases):
-        print(f'Profiling {idx + 1}/{total}')
-        print(f'case info:{one_case}')
-        supported, reason = device_version_supported(one_case)
-        if not supported:
-            skipped.append((idx + 1, reason))
-            if args.require_supported:
-                failures.append((idx + 1, reason))
-            print(f"> Skipped (device version gate): {reason}\n", flush=True)
-            continue
-        try:
-            call_test_func(one_case['gemm_type'], one_case)
-        except (Exception, SystemExit) as e:
-            failures.append((idx + 1, str(e)))
-            print(f"❌ Test {idx + 1} failed with error: {e}")
-            del e  # release traceback-held tensors immediately
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+    # Reinitializing the communicator between records can leave ranks on different rendezvous IDs.
+    share_moe_group = (get_acc_check() and not get_benchmark() and int(os.getenv('WORLD_SIZE', '1')) > 1
+                       and sum(case['gemm_type'] == 'MegaMoE' for case in dg_cases) > 1)
+    with ExitStack() as stack:
+        for idx, one_case in enumerate(dg_cases):
+            print(f'Profiling {idx + 1}/{total}')
+            print(f'case info:{one_case}')
+            supported, reason = device_version_supported(one_case)
+            if not supported:
+                skipped.append((idx + 1, reason))
+                if args.require_supported:
+                    failures.append((idx + 1, reason))
+                print(f"> Skipped (device version gate): {reason}\n", flush=True)
+                continue
+            shared_moe = share_moe_group and one_case['gemm_type'] == 'MegaMoE'
+            try:
+                if shared_moe and not torch.distributed.is_initialized():
+                    from test_mega_moe import _distributed_group
+                    stack.enter_context(_distributed_group())
+                call_test_func(one_case['gemm_type'], one_case)
+            except (Exception, SystemExit) as e:
+                if shared_moe:
+                    # Let torchrun stop peers instead of entering the next collective on one rank.
+                    raise
+                failures.append((idx + 1, str(e)))
+                print(f"❌ Test {idx + 1} failed with error: {e}")
+                del e  # release traceback-held tensors immediately
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     executed = total - len(skipped)
     print(f"Summary: total={total}, executed={executed}, skipped={len(skipped)}, failures={len(failures)}, warm_up={warm_up}")
