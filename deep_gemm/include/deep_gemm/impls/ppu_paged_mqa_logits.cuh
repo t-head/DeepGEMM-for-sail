@@ -622,15 +622,9 @@ public:
                 __ppu_sched_bound();
                 // fma2 phase: issue all __hfma2
                 deep_gemm::fma2_phase_weights<kTotalTransforms>(cvt_buf, weights, sum_0, sum_1);
-                __ppu_bfloat16 v_0_bf = __hadd(__low2bfloat16(sum_0), __high2bfloat16(sum_0));
-                __ppu_bfloat16 v_1_bf = __hadd(__low2bfloat16(sum_1), __high2bfloat16(sum_1));
-
-                // Apply per-token KV scale
-                v_0_bf = __hmul(v_0_bf, (__ppu_bfloat16)scale_kv_0);
-                v_1_bf = __hmul(v_1_bf, (__ppu_bfloat16)scale_kv_1);
-
-                // Packed cross-lane reduction
-                __ppu_bfloat162 packed = deep_gemm::shfl_xor_reduce_bf16x2({v_0_bf, v_1_bf});
+                const auto columns = deep_gemm::sum_bf16_head_pairs(sum_0, sum_1);
+                const __ppu_bfloat162 kv_scale = {(__ppu_bfloat16)scale_kv_0, (__ppu_bfloat16)scale_kv_1};
+                const auto packed = deep_gemm::shfl_xor_reduce_bf16x2(__hmul2(columns, kv_scale));
 
                 // Store into the global memory
                 auto kv_offset = (q_idx * kNextN + warp_q_idx) * params.logits_stride + kv_idx * BLOCK_KV;

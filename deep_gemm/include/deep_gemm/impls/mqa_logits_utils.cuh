@@ -170,10 +170,10 @@ __ppu_bfloat162 shfl_xor_reduce_bf16x2(__ppu_bfloat162 packed) {
 template <int kTotalTransforms, typename AccTensor>
 __forceinline__ __device__
 void cvt_accum_to_bf16x2_buf(const AccTensor& accum, int m,
-                              uint32_t (&cvt_buf)[kTotalTransforms]) {
+                              uint32_t (&cvt_buf)[kTotalTransforms], int first_n = 0) {
     #pragma unroll
     for (int idx = 0; idx < kTotalTransforms; idx++) {
-        int n = idx / 4;
+        int n = first_n + idx / 4;
         int sub = idx % 4;
         int j = sub * 2;
         cvt_buf[idx] = tix::cvt_rte_bf16x2_f32_relu(accum(j + 1, m, n), accum(j, m, n));
@@ -402,15 +402,38 @@ __ppu_bfloat16 bf16_epilogue_reduce_wq2(const AccTensor& accum, int m, uint32_t 
     return query ? __high2bfloat16(totals) : __low2bfloat16(totals);
 }
 
+template <int kRowStride, typename ScaleSource, typename ScaleFragment>
+__forceinline__ __device__
+void load_fp4_kv_scale_group(const ScaleSource& source, ScaleFragment& fragment, int group, int stage) {
+    CUTE_STATIC_ASSERT_V(cute::size<2>(fragment) == cute::_2{});
+    // Each KV row contains both K halves as consecutive UE8M0 halfwords.
+    const auto* rows = reinterpret_cast<const uint32_t*>(&source(0, group, 0, stage));
+    const uint32_t row0 = rows[0];
+    const uint32_t row1 = rows[kRowStride];
+    fragment(0, group, 0) = __byte_perm(row0, row1, 0x5410);
+    fragment(0, group, 1) = __byte_perm(row0, row1, 0x7632);
+}
+
+__forceinline__ __device__
+__ppu_bfloat162 sum_bf16_head_pairs(__ppu_bfloat162 column0, __ppu_bfloat162 column1) {
+    // Pack the same head position from both KV columns, then add the head pairs.
+    const uint32_t a = reinterpret_cast<const uint32_t&>(column0);
+    const uint32_t b = reinterpret_cast<const uint32_t&>(column1);
+    const uint32_t lo = __byte_perm(a, b, 0x5410);
+    const uint32_t hi = __byte_perm(a, b, 0x7632);
+    return __hadd2(reinterpret_cast<const __ppu_bfloat162&>(lo),
+                   reinterpret_cast<const __ppu_bfloat162&>(hi));
+}
+
 // FP4 fma2 phase: weight access via tCrW tensor (no arch branching)
 template <int kTotalTransforms, typename TCrW>
 __forceinline__ __device__
 void fma2_phase_tCrW(uint32_t (&cvt_buf)[kTotalTransforms],
                       const TCrW& tCrW,
-                      __ppu_bfloat162& sum_0, __ppu_bfloat162& sum_1) {
+                      __ppu_bfloat162& sum_0, __ppu_bfloat162& sum_1, int first_n = 0) {
     #pragma unroll
     for (int idx = 0; idx < kTotalTransforms; idx++) {
-        int n = idx / 4;
+        int n = first_n + idx / 4;
         int sub = idx % 4;
         int j = sub * 2;
         __ppu_bfloat162 a = reinterpret_cast<__ppu_bfloat162&>(cvt_buf[idx]);
@@ -497,9 +520,9 @@ __forceinline__ __device__ void warp_interleave_start(int warp_group_id, int thr
 }
 
 template <bool WarpInterleaving>
-__forceinline__ __device__ void warp_interleave_sync(int warp_group_id, int thread_count) {
+__forceinline__ __device__ void warp_interleave_sync(int warp_group_id, int) {
     if constexpr (WarpInterleaving) {
-        __ppu_barrier_sync(5 + warp_group_id, thread_count);
+        __ppu_barrier_sync_nocnt(5 + warp_group_id, 0);
     }
 }
 
@@ -514,7 +537,7 @@ template <bool WarpInterleaving>
 __forceinline__ __device__ void warp_interleave_end(int warp_group_id, int thread_count) {
     if constexpr (WarpInterleaving) {
         if (warp_group_id == 0) {
-            __ppu_barrier_sync(5, thread_count);
+            __ppu_barrier_sync(5, thread_count, 0);
         }
     }
 }

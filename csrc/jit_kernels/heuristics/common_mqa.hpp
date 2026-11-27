@@ -520,10 +520,14 @@ static MqaLogitsConfig get_best_configs(torch::ScalarType qk_dtype, int seq_len_
 
     if (is_fp4) {
         // FP4 DSA is BF16-only with H32/H64; AVG returned above.
+        // Each warp handles 64 query-head rows in both head configurations.
+        config.block_qh = 256;
+        config.warp_qh = 64;
+        config.block_q = config.block_qh / num_heads;
         config.block_kv = 256;
         config.warp_kv = 64;
         config.num_q_stages = 1;
-        config.num_kv_stages = num_heads == 64 ? 4 : 3;
+        config.num_kv_stages = 3;
     } else {
         config.num_q_stages = 1;
         config.num_kv_stages = 3;
