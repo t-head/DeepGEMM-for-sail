@@ -25,6 +25,7 @@ SCRIPT_SUITES = {
     'ZW-810E': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py -k bf16',
         '-P -m pytest -q -s --disable-warnings -x tests/test_gemm_bf16xfp32.py',
+        '-P -m pytest -q -s --disable-warnings -x tests/test_grouped_gemv_small_k_race.py',
     ],
     'ZW-M890P': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py',
