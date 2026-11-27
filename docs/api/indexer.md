@@ -118,9 +118,8 @@ int32 `[Q,1]`, and block tables have one int32 row per query with unit column
 stride. On M890, both weighted and AVG paged MQA support page size 32 or
 any positive multiple of 64 (for example 192, 256, 512 or 1024). On 810E,
 weighted paged MQA supports positive multiples of 64. There is no fixed
-128-token page-size cap. The
-compute tile remains 64 rows, so larger pages do not increase tile resources;
-the alignment ensures each tile load stays within one physical page.
+128-token page-size cap. Larger pages do not increase tile resources.
+For pages of 64 or more tokens, tile loads remain within a physical page.
 810E page32 is rejected by metadata generation and compute due to an
 actlize TSM cross-cube addressing issue. Logits have logical shape
 `[Q,max_context_len]`. INT8 and legacy FP8 take Q values directly; MXFP4
@@ -148,8 +147,9 @@ compatibility fallback or automatic shape inference. Pass the same current
 SM count to metadata generation and execution.
 
 Pass matching `indices` to metadata and logits. Weighted MXFP4 requires them.
-FP8 H8 groups queries when IDs are supplied and schedules each query independently
-with `indices=None`. FP8 and INT8 H32/H64 accept optional IDs and always schedule per query.
+FP8 H8/H32/H64 use a shared request-grouped backend when IDs are supplied
+and schedule each query independently with `indices=None`.
+INT8 H32/H64 accept optional IDs and schedule per query.
 Metadata is opaque; do not construct or modify its internal format.
 
 On M890, metadata generated with MXFP4 DSA indices schedules consecutive
@@ -161,6 +161,18 @@ The implementation uses a fixed capacity of 128
 query/head rows (four queries for H32, two for H64), masks incomplete blocks,
 and reuses KV data across query blocks of a run. Use a unique ID per query for
 independent per-query scheduling in weighted MXFP4.
+
+For grouped FP8, metadata has shape `[num_sms * tb_per_cu + 1, 2]`, with
+`tb_per_cu` selected from H, D and page size as M890's scheduling capacity.
+Execution may coalesce adjacent scheduling ranges into fewer CTAs.
+With enough query rows and short KV, execution may instead use independent
+query workers while retaining the same metadata interface.
+Unlike [upstream SM100](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/csrc/apis/attention.hpp), do not assume `[num_sms+1,2]`.
+If preallocating, use `torch.empty_like` on metadata generated with matching
+`metadata_extra`, page size, `num_sms` and presence of `indices`. Copies and
+views passed to logits must preserve its exact shape. Regenerate metadata
+when indices or lengths change; capture generation and any copy before logits
+for graph replay.
 
 ### Request indices and MTP / ragged integration
 
@@ -178,12 +190,13 @@ MTP. For MXFP4, Q is `(int8[Q,1,H,64], int32[Q,1,H])`, weights are BF16 `[Q,H]`,
 context lengths are int32 `[Q,1]`. Do not put the MTP count in Q's second
 dimension or in `metadata_extra[0]`.
 
-For FP8 H8 and weighted MXFP4, consecutive equal IDs identify a request run
-for KV reuse. Separate requests must never be combined just because their context
+For FP8 H8/H32/H64 and weighted MXFP4, consecutive equal IDs identify a request run
+with a shared KV page mapping. Separate requests must never be combined just because their context
 lengths match. Nonconsecutive occurrences of the same ID form separate runs;
 the scheduler does not sort rows. Every block-table row in a request run must
-refer to the same KV page mapping. Each output row uses its own context length.
-FP8 H8 accepts lengths in any order. MXFP4 uses the last length as the run's
+refer to the same KV page mapping through the run's maximum context, including
+pages beyond that query's own context length. Each output row uses its own context length.
+FP8 accepts lengths in any order. MXFP4 uses the last length as the run's
 KV bound, so the caller must place the maximum length last.
 The block table remains **per query**, `[Q,max_pages]`, even with repeated IDs.
 
