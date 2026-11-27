@@ -475,6 +475,7 @@ public:
         uint32_t issued_table_row = 0, issued_context = 0;
         uint32_t issued_q_span = kNextN;
         uint32_t issued_q_shift = 0;
+        ElementLogits* output_base_cached = params.logits;
         uint32_t output_row_cached = 0;
         uint32_t output_context_cached = 0;
         bool output_valid_cached = false;
@@ -671,25 +672,30 @@ public:
             cp_async_fence();
         };
 
-        // Load KV (A + SFA) from smem to vreg — all M blocks for one k_block (float path)
-        auto load_kv_s2r = [&](int k_block) {
-            auto source_a = smem_thr_copy_A.partition_S(make_mix_tensor_like(sA_full(_, _, _, read_kv_slot_cached)));
-            auto sf = recast<uint16_t>(sSFA_full(_, _, _, read_kv_slot_cached));
-            auto source_sf = smem_thr_copy_SFA.partition_S(make_tensor(sf.data(), SFATransLayout{}));
-            copy(smem_tiled_copy_A, source_a(_, _, k_block, (kReuseRequest ? smem_pipe_read_kv : smem_pipe_read_kv * request_pack + (kGrouped ? warp_n_idx / output_q_span_cached : 0))), tCrA_copy_view(_, _, k_block));
-            copy(smem_tiled_copy_SFA, source_sf(_, _, k_block, (kReuseRequest ? smem_pipe_read_kv : smem_pipe_read_kv * request_pack + (kGrouped ? warp_n_idx / output_q_span_cached : 0))), tCrSFA_copy_view(_, _, k_block));
+        auto kv_stage = [&]() {
+            if constexpr (kReuseRequest) return smem_pipe_read_kv;
+            return smem_pipe_read_kv * request_pack + (kGrouped ? warp_n_idx / output_q_span_cached : 0);
         };
 
-        // Load KV (A / SFA) from smem to vreg — single m_block for one k_block (bf16 path)
-        auto load_kv_a_s2r_mblock = [&](int k_block, int m_block) {
-            auto source = smem_thr_copy_A.partition_S(make_mix_tensor_like(sA_full(_, _, _, read_kv_slot_cached)));
-            copy(smem_tiled_copy_A, source(_, m_block, k_block, (kReuseRequest ? smem_pipe_read_kv : smem_pipe_read_kv * request_pack + (kGrouped ? warp_n_idx / output_q_span_cached : 0))), tCrA_copy_view(_, m_block, k_block));
-        };
-
-        auto load_kv_sfa_s2r_mblock = [&](int k_block, int m_block) {
+        auto load_kv_sfa_s2r_group = [&](int group) {
             auto sf = recast<uint16_t>(sSFA_full(_, _, _, read_kv_slot_cached));
             auto source = smem_thr_copy_SFA.partition_S(make_tensor(sf.data(), SFATransLayout{}));
-            copy(smem_tiled_copy_SFA, source(_, m_block, k_block, (kReuseRequest ? smem_pipe_read_kv : smem_pipe_read_kv * request_pack + (kGrouped ? warp_n_idx / output_q_span_cached : 0))), tCrSFA_copy_view(_, m_block, k_block));
+            deep_gemm::load_fp4_kv_scale_group<InstM / 2>(source, tCrSFA, group, kv_stage());
+        };
+
+        // Load all M blocks for one K half. The first half loads scales for both.
+        auto load_kv_s2r = [&](auto k_block) {
+            auto source = smem_thr_copy_A.partition_S(make_mix_tensor_like(sA_full(_, _, _, read_kv_slot_cached)));
+            copy(smem_tiled_copy_A, source(_, _, k_block, kv_stage()), tCrA_copy_view(_, _, k_block));
+            if constexpr (k_block == 0) {
+                constexpr int scale_groups = size<1>(tCrSFA);
+                for_each(make_int_sequence<scale_groups>{}, load_kv_sfa_s2r_group);
+            }
+        };
+
+        auto load_kv_a_s2r_mblock = [&](int k_block, int m_block) {
+            auto source = smem_thr_copy_A.partition_S(make_mix_tensor_like(sA_full(_, _, _, read_kv_slot_cached)));
+            copy(smem_tiled_copy_A, source(_, m_block, k_block, kv_stage()), tCrA_copy_view(_, m_block, k_block));
         };
 
         // Reuse each lane's Q-row output bases across the KV tile's M blocks.
@@ -819,12 +825,8 @@ public:
                     __ppu_sched_bound();
                     // fma2 phase: issue all __hfma2
                     deep_gemm::fma2_phase_tCrW<kTotalTransforms>(cvt_buf, tCrW, sum_0, sum_1);
-                    // Intra-thread reduction in bfloat16
-                    __ppu_bfloat16 v_0_bf = __hadd(__low2bfloat16(sum_0), __high2bfloat16(sum_0));
-                    __ppu_bfloat16 v_1_bf = __hadd(__low2bfloat16(sum_1), __high2bfloat16(sum_1));
-
-                    // Cross-lane reduction: pack v_0/v_1 into bfloat162 for single 32-bit shuffle
-                    __ppu_bfloat162 packed = deep_gemm::shfl_xor_reduce_bf16x2({v_0_bf, v_1_bf});
+                    const auto packed = deep_gemm::shfl_xor_reduce_bf16x2(
+                        deep_gemm::sum_bf16_head_pairs(sum_0, sum_1));
                     if constexpr (kGrouped) {
                         // A quad has identical reduced values. Lanes 0/1 own
                         // the low/high KV row; lanes 2/3 do not duplicate stores.
@@ -847,9 +849,7 @@ public:
             __ppu_sched_bound();
             __ppu_bfloat162 sum0 = {0, 0}, sum1 = {0, 0};
             deep_gemm::fma2_phase_tCrW<Transforms>(converted, tCrW, sum0, sum1);
-            const __ppu_bfloat16 v0 = __hadd(__low2bfloat16(sum0), __high2bfloat16(sum0));
-            const __ppu_bfloat16 v1 = __hadd(__low2bfloat16(sum1), __high2bfloat16(sum1));
-            return deep_gemm::shfl_xor_reduce_bf16x2({v0, v1});
+            return deep_gemm::shfl_xor_reduce_bf16x2(deep_gemm::sum_bf16_head_pairs(sum0, sum1));
         };
 
         auto store_reduced_grouped_pair = [&](uint32_t kv, auto pair,
@@ -857,13 +857,12 @@ public:
             if (!output_valid_cached) return;
             const uint32_t base_column = kv * BLOCK_KV + warp_offset;
             const bool full = base_column + WARP_M <= output_context_cached;
-            const uint64_t row = uint64_t(output_row_cached) * params.logits_stride;
             const auto packed = (lane_idx & 2) ? high : low;
             const auto value = r_mine ? __high2bfloat16(packed) : __low2bfloat16(packed);
             const uint32_t column = base_column + (2 * pair) * InstM +
                 ((lane_idx & 2) ? InstM : 0) + v_offset_mine;
-            if (full) params.logits[row + column] = value;
-            else if (column < output_context_cached) params.logits[row + column] = value;
+            if (full) output_base_cached[column] = value;
+            else if (column < output_context_cached) output_base_cached[column] = value;
         };
         auto store_grouped_pair = [&](uint32_t kv, auto pair) {
             if (!output_valid_cached) return;
@@ -923,10 +922,13 @@ public:
                 const uint32_t q_lane = kReuseRequest ? request_q_lane : (FoldSingleQ ? 0 : warp_n_idx & (output_q_span_cached - 1));
                 output_row_cached = (kStaticRequest ? request_source_q : group_desc(q).source_q) + q_lane;
                 output_valid_cached = q_lane < output_q_count_cached;
+                output_base_cached = params.logits + uint64_t(output_row_cached) * params.logits_stride;
                 kv_group_offset_cached = warp_group_idx + (kReuseRequest ? 0 : warp_n_idx >> q_shift) * kNumMathWarpGroups;
                 read_kv_slot_cached = warp_group_idx;
                 output_context_cached = output_valid_cached
                     ? __ldg(params.context_lens + output_row_cached) : 0;
+                if constexpr (!kReuseRequest)
+                    output_context_cached = min(output_context_cached, first.context_len);
             }
             if constexpr (kNumQStages > 1 && !kReuseRequest) {
                 if (scheduler.exist_q_idx(next_q_idx(q_idx))) {
@@ -971,17 +973,14 @@ public:
                 constexpr int m_group = M_BLOCK / size<1>(tCrSFA);
                 constexpr int n_group = N_BLOCK / size<1>(tCrSFB);
                 constexpr bool ReusePackedSFA = M_BLOCK == 4 && size<1>(tCrSFA) == 1;
-                if constexpr (ReusePackedSFA) {
-                    for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
-                        load_kv_sfa_s2r_mblock(k_block, 0);
-                    });
-                }
+                if constexpr (ReusePackedSFA) load_kv_sfa_s2r_group(0);
                 for_each(make_int_sequence<FoldSingleQ ? 1 : M_BLOCK / 2>{}, [&](auto pair) {
                     auto compute_reduce_mblock = [&](auto m_block) {
                         clear(accum);
                         for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
                             load_kv_a_s2r_mblock(k_block, m_block);
-                            if constexpr (!ReusePackedSFA) load_kv_sfa_s2r_mblock(k_block, m_block);
+                            if constexpr (!ReusePackedSFA && k_block == 0 && m_block % m_group == 0)
+                                load_kv_sfa_s2r_group(m_block / m_group);
                             for_each(make_int_sequence<N_BLOCK>{}, [&](auto n_block) {
                                 Tensor scales = make_tensor<uint32_t>(Int<4>{});
                                 scales[0] = tCrSFA(_, _, k_block)[m_block / m_group];
@@ -1022,14 +1021,12 @@ public:
             } else { // Interleaved mma and epilogue
                 constexpr int m_group = M_BLOCK / size<1>(tCrSFA);
                 constexpr int n_group = N_BLOCK / size<1>(tCrSFB);
-                constexpr bool kReusePackedSFA = M_BLOCK == 4 and size<1>(tCrSFA) == 1;
                 for_each(make_int_sequence<M_BLOCK>{}, [&](auto m_block) {
                     if constexpr(m_block > 0) deep_gemm::warp_interleave_sync<WarpInterleaving>(warp_group_id, MaxThreadsPerBlock);
                     for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
                         load_kv_a_s2r_mblock(k_block, m_block);
-                        if constexpr (!kReusePackedSFA or m_block == 0) {
-                            load_kv_sfa_s2r_mblock(k_block, m_block);
-                        }
+                        if constexpr (k_block == 0 && m_block % m_group == 0)
+                            load_kv_sfa_s2r_group(m_block / m_group);
                         for_each(make_int_sequence<N_BLOCK>{}, [&](auto n_block) {
                             Tensor s = make_tensor<uint32_t>(Int<4>{});
                             MMA_Atom<MmaInst> mma_atom;
@@ -1053,7 +1050,7 @@ public:
         };
 
         auto request_kv_sync = [&]() {
-            if constexpr (kReuseRequest && kNumQStages == 2 && kNumHeads == 32)
+            if constexpr (kReuseRequest && kNumQStages == 2)
                 cutlass::arch::NamedBarrier::sync(WarpOnGroup * 32, warp_group_idx);
             else __syncthreads();
         };
@@ -1145,7 +1142,9 @@ public:
                         };
                         compute_current_q(recycle_kv);
                     });
-                    request_kv_sync();
+                    // H64 uses warp-group waits before KV recycle and before
+                    // the next cluster reads its first staged tile.
+                    if constexpr (kNumHeads != 64) request_kv_sync();
                 };
                 if constexpr (kStaticRequest) {
                     constexpr uint32_t Blocks = kRequestValid1 ? 2 : 1;
@@ -1246,10 +1245,28 @@ public:
             reinterpret_cast<const deep_gemm::FP4VarlenCTAStart*>(p.schedule_meta),
             p.indices, p.context_lens, p.batch_size};
         Kernel op;
+        auto run_single = [&](deep_gemm::FP4VarlenQBlock first, uint32_t begin, uint32_t end) {
+            // Limit both the KV loads and the logits stores in the last packed step.
+            first.context_len = min(first.context_len, end * BK);
+            const uint32_t span = deep_gemm::fp4_varlen_q_span<BQ>(first.valid_q);
+            auto run = [&](auto q_span) {
+                op.run_task(p, smem, 0, begin, end, 0,
+                            q_span, cute::false_type{}, Int<0>{}, Int<0>{}, first);
+            };
+            if (span == 1) run(Int<1>{});
+            else if (span == 2) run(Int<2>{});
+            else if constexpr (BQ == 4) run(Int<4>{});
+        };
         scheduler.for_each_task(
             [&](deep_gemm::FP4VarlenQBlock first, deep_gemm::FP4VarlenQBlock second,
                 uint32_t begin, uint32_t end) {
                 const uint32_t count0 = first.valid_q, count1 = second.valid_q;
+                if constexpr (BQ == 2) {
+                    if (!count1) {
+                        run_single(first, begin, end);
+                        return;
+                    }
+                }
                 const uint32_t blocks = count1 ? 2 : 1;
                 auto run_request = [&](auto valid0, auto valid1) {
                     op.run_task(p, smem, 0, begin, end, blocks,
@@ -1260,18 +1277,12 @@ public:
                     else if (count0 == 3 && count1 == 2) run_request(Int<3>{}, Int<2>{});
                     else if (count0 == 3 && count1 == 3) run_request(Int<3>{}, Int<3>{});
                     else run_request(Int<0>{}, Int<0>{});
-                } else run_request(Int<0>{}, Int<0>{});
-            },
-            [&](deep_gemm::FP4VarlenQBlock first, uint32_t begin, uint32_t end) {
-                const uint32_t span = deep_gemm::fp4_varlen_q_span<BQ>(first.valid_q);
-                auto run = [&](auto q_span) {
-                    op.run_task(p, smem, 0, begin, end, 0,
-                                q_span, cute::false_type{}, Int<0>{}, Int<0>{}, first);
-                };
-                if (span == 1) run(Int<1>{});
-                else if (span == 2) run(Int<2>{});
-                else if constexpr (BQ == 4) run(Int<4>{});
-            });
+                } else {
+                    // A two-block H64 window starts with two queries.
+                    if (count1 == 1) run_request(Int<2>{}, Int<1>{});
+                    else run_request(Int<2>{}, Int<2>{});
+                }
+            }, run_single);
     }
 };
 } // namespace cutlass::gemm::kernel
