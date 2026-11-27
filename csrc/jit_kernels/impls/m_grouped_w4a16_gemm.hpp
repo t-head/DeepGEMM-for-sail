@@ -242,6 +242,17 @@ static void m_grouped_gemm_w4a16_common(W4A16Type w4a16_type, GemmType gemm_type
     if (is_mma) {
         // w4fa16_mma is only supported on PPU1.5
         DG_HOST_ASSERT(is_ppu1v5_device());
+    } else {
+        TORCH_CHECK(config.block_m <= 96 && config.warp_m <= 96,
+                    "W4A16 VALU supports block_m and warp_m up to 96");
+        if (config.block_m > 64 || config.warp_m > 64)
+            TORCH_CHECK((config.block_m == 80 || config.block_m == 96) && config.block_m == config.warp_m &&
+                        config.block_k == config.warp_k && config.n_expand == 1,
+                        "W4A16 VALU large M tiles require matching block_m and warp_m of 80 or 96, "
+                        "matching block_k and warp_k, and n_expand=1");
+        if (gemm_type == GemmType::MGroupedFused)
+            TORCH_CHECK(config.block_k > 0 && k % config.block_k == 0,
+                        "W4A16 VALU Fused requires K divisible by block_k");
     }
 
     DG_HOST_ASSERT(config.warp_n == 64);
@@ -283,6 +294,9 @@ static void m_grouped_gemm_w4a16_common(W4A16Type w4a16_type, GemmType gemm_type
     int32_t* m_rows_ptr = m_rows.data_ptr<int32_t>();
 
     if (gemm_type == GemmType::MGroupedFused) {
+        if (!is_mma)
+            TORCH_CHECK(sorted_token_ids.dim() == 2 && sorted_token_ids.size(1) == config.block_m,
+                        "Routing metadata block_m must match the W4A16 VALU GEMM config");
         const W4A16GemmArguments<FusedSchedulerArguments> kernel_params{
             ptr_a,
             ptr_b,
