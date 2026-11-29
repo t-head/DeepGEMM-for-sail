@@ -45,6 +45,11 @@ SCRIPT_SUITES = {
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_partial_scores '
         'tests/test_mega_gate.py::test_mega_gate_api_contract',
     ],
+    'ZW-M890P-GemmAG': [
+        f'-m torch.distributed.run --standalone --nproc-per-node={tp} '
+        f'tests/test_all_gather_gemm.py --smoke --output results/gemm_ag_tp{tp}.json'
+        for tp in (2, 4, 8)
+    ],
     'ZW-M890P-GemmRS': [
         f'-m torch.distributed.run --standalone --nproc-per-node={tp} tests/test_gemm_comm.py --smoke'
         for tp in (1, 2, 4, 8)
@@ -430,9 +435,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.suite in SCRIPT_SUITES and args.suite not in SUITES:
         gemm_rs = args.suite == 'ZW-M890P-GemmRS'
-        if args.phase == 'compile' and not gemm_rs:
+        gemm_ag = args.suite == 'ZW-M890P-GemmAG'
+        if args.phase == 'compile' and not (gemm_rs or gemm_ag):
             parser.error('Script suites run compilation and correctness together; use --phase all or run')
         cases = SCRIPT_SUITES[args.suite]
+        if gemm_ag and args.phase == 'compile':
+            cases = [spec.replace('--smoke', '--smoke --compile-only').replace('gemm_ag_tp', 'gemm_ag_compile_tp')
+                     for spec in cases]
         if args.list:
             print('\n'.join(f'{i}: {sys.executable} {spec}' for i, spec in enumerate(cases, 1)))
             return 0
@@ -440,7 +449,7 @@ def main(argv=None):
         if gemm_rs and args.phase in ('all', 'compile'):
             warmup = [spec for tp in (2, 4, 8) for spec in gemm_rs_smoke_cases(tp)]
             results = execute(warmup, args.compile_workers, args.log_dir.resolve(), args.timeout, 'compile')
-        if args.phase != 'compile' and not any(result.error for result in results):
+        if (gemm_ag or args.phase != 'compile') and not any(result.error for result in results):
             results.extend(execute_scripts(cases, args.log_dir.resolve(), args.timeout))
         write_report(results, args.output_xml)
         return int(any(result.error for result in results))

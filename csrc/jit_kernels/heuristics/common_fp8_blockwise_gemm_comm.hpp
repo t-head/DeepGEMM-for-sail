@@ -636,4 +636,321 @@ inline Fp8GemmRSConfig get_blockwise_gemm_rs_config(int m, int n, int k, int wor
     return finish();
 }
 
+
+template <class Select>
+inline GemmCommTileConfig refine_blockwise_ag_tile(const Fp8GemmAGResources& r,
+        GemmCommTileConfig config, const Select& select) {
+    const auto& [m, n, k, world, cus] = r;
+    // The native wave selector can add a repeated weight traversal on a
+    // partial row grid. Compare the ordinary dense tile before packet layout.
+    const auto dense = deep_gemm_fp8_common::get_best_configs_dense(m, n, k, 1, cus);
+    if (r.cost(dense) < 0.97 * r.cost(config)) config = dense;
+    const auto [initial_sms, initial_m, initial_n, initial_k, initial_wm, initial_wn, initial_stages, initial_smem] = config;
+    if (k / initial_k > 2 * initial_stages) {
+        const double initial_cost = r.cost(config);
+        for (int tm : {3 * initial_m / 2, 2 * initial_m}) {
+            // A larger math tile must not replace an aligned packet transfer
+            // with the more expensive native-scale communication layout.
+            if (r.rows() % initial_m == 0 && r.rows() % tm != 0) continue;
+            const int twm = tm / (initial_m / initial_wm);
+            if (tm > 512 || twm % 16 || twm > 128 ||
+                    !r.fits_registers(twm, initial_wn, 2, (tm / twm) * (initial_n / initial_wn))) continue;
+            auto candidate = r.tile(select, tm, initial_n, initial_k, twm, initial_wn, initial_stages);
+            if (candidate && r.cost(*candidate) < 0.97 * initial_cost && r.cost(*candidate) < r.cost(config))
+                config = *candidate;
+        }
+    }
+    // Preserve output area and warp fragments while balancing the A/B
+    // input box. Fewer operand bytes can improve an otherwise identical
+    // resident math wave without adding producer or protocol variants.
+    const GemmCommTileConfig input_box = config;
+    const auto& [box_cus, box_m, box_n, box_k, box_wm, box_wn, box_stages, box_smem] = input_box;
+    for (int tm : {box_m / 2, 2 * box_m}) {
+        if (m < box_m || tm <= 0 || box_m * box_n % tm) continue;
+        if (r.rows() % box_m == 0 && r.rows() % tm) continue;
+        const int tn = box_m * box_n / tm;
+        if (tm > 512 || tn > 512 || ceil_div(m, tm) * tm > ceil_div(m, box_m) * box_m)
+            continue;
+        const double margin = tm + tn < box_m + box_n ? 1.0 : 0.97;
+        if (auto candidate = r.tile(select, tm, tn, box_k, box_wm, box_wn, box_stages))
+            if (r.tiles(*candidate) <= r.tiles(input_box) && r.cost(*candidate) < margin * r.cost(config))
+                config = *candidate;
+    }
+    return config;
+}
+
+template <class Select>
+inline Fp8GemmAGConfig make_blockwise_ag_packed(const Fp8GemmAGResources& r,
+        GemmCommTileConfig math, const Select& select) {
+    const auto& [m, n, k, world, cus] = r;
+    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = math;
+    // Releasing a stage cannot add a resident block to a grid that
+    // already occupies fewer CUs than the available compute budget.
+    const int warps = r.warps(math);
+    const bool column_reuse = k <= 512 && bk == 128 && n % (4 * bn) == 0;
+    if (k / bk <= 2 * stages && stages > 2 && r.tiles(math) > cus &&
+            (column_reuse || r.fits_registers(wm, wn, 2, 2 * warps)))
+        if (auto candidate = r.tile(select, bm, bn, bk, wm, wn, 2)) math = *candidate;
+    // Each producer warp quantizes four K128 groups. Fill the native
+    // input window without scheduling producer waves that have no work.
+    const int needed = ceil_div(r.rows() * (k / 512), warps * stages);
+    // A partial owner within one compute wave can consume one producer wave while
+    // computing. Two producer waves leave no additional K work to issue.
+    const bool compact_second_wave = r.rows() < bm && r.tiles(math) <= cus && bk == 128 &&
+        stages == 4 && needed > cus && needed <= 2 * cus;
+    const int actors = compact_second_wave ? cus :
+        std::min(8 * cus, std::max(cus, ceil_div(needed, cus) * cus));
+    auto plan = Fp8GemmAGConfig::peer(math, Fp8GemmAGProducer::Packed, 1, 0, actors);
+    plan.native_mma = true;
+    return plan;
+}
+
+// Trim a mostly padded M tile only when the resulting grid can still
+// amortize the producer. A wider grid can instead carry complete scale stripes.
+template <class Select>
+inline Fp8GemmAGConfig select_blockwise_ag_small_wave(const Fp8GemmAGResources& r,
+        const GemmCommTileConfig& config, const Select& select) {
+    const auto& [m, n, k, world, cus] = r;
+    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    const int tm = ceil_div(m, 16) * 16;
+    if (2 * m > bm || tm > 64) return make_blockwise_ag_packed(r, config, select);
+
+    auto compact = r.tile(select, tm, 128, bk, 16, 32, stages);
+    if (!compact) return make_blockwise_ag_packed(r, config, select);
+    const int tiles = r.tiles(*compact);
+    if (m >= wm && r.tiles(config) <= cus && tiles > cus)
+        return make_blockwise_ag_packed(r, config, select);
+
+    // Each producer warp quantizes four K128 groups per round.
+    const int quant_rounds = ceil_div(r.rows() * (k / 512), r.warps(*compact));
+    if (tiles + world <= cus && quant_rounds <= stages && (k / bk < 4 * stages || 2 * tiles < cus))
+        return Fp8GemmAGConfig::peer(*compact, Fp8GemmAGProducer::Peer);
+    if (tiles <= cus) return make_blockwise_ag_packed(r, *compact, select);
+    if (r.rows() % 4) return make_blockwise_ag_packed(r, config, select);
+
+    // CE needs no producer reservation. Compare a wider column tile.
+    if (auto wider = r.tile(select, tm, 256, bk, 16, 32, stages);
+            wider && r.cost(*wider) < 0.99 * r.cost(*compact))
+        compact = wider;
+    auto plan = Fp8GemmAGConfig::packet(*compact, r.rows());
+    plan.padding = k > 4096 ? 256 : 128;
+    plan.scale_stripes = true;
+    return plan;
+}
+
+template <class Select>
+inline void refine_blockwise_ag_short_pipeline(const Fp8GemmAGResources& r, const GemmCommTileConfig& native,
+        GemmCommTileConfig& config, const Select& select) {
+    const auto& [m, n, k, world, cus] = r;
+    auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    const int tm = std::min(bm, r.rows() <= 128 ? 64 : 128), twm = std::min(32, tm / 2);
+    const bool column_reuse = k <= 512 && bk == 128 && n % (4 * bn) == 0;
+    // A shallower input pipe needs either N reuse or another resident
+    // register budget. Otherwise retain the native pipeline as a candidate.
+    const bool keep_pipeline = stages > 2 && !column_reuse &&
+        !r.fits_registers(wm, wn, 2, 2 * r.warps(config));
+    const int base_tiles = r.tiles(config);
+    const double base_cost = double(ceil_div(base_tiles, cus)) * bm * bn * (1.0 + 1.0 / stages) +
+        16.0 * base_tiles * (bm + bn) / cus;
+    double best = keep_pipeline ? 0.97 * base_cost : std::numeric_limits<double>::infinity();
+    double reference = std::numeric_limits<double>::infinity();
+    for (int tn : {128, 256, 384}) {
+        const int tiles = ceil_div(m, tm) * ceil_div(n, tn);
+        const int depth = tn > 128 && 4 * ceil_div(n, tn) <= cus && tiles <= 8 * cus && n % tn == 0 ? 3 : 2;
+        if (depth == 2 && k <= 512 && n % (4 * tn)) continue;
+        auto candidate = r.tile(select, tm, tn, bk, twm, tn / 4, depth);
+        if (!candidate) continue;
+        const int reuse = depth == 2 && k <= 512 ? 4 : 1, expanded = ceil_div(m, tm) * ceil_div(n, reuse * tn);
+        const double cost = double(ceil_div(expanded, cus)) * tm * reuse * tn * (1.0 + 1.0 / depth) +
+            16.0 * expanded * (tm + reuse * tn) / cus;
+        if (reference == std::numeric_limits<double>::infinity()) reference = cost;
+        if (cost < best && (tn == 128 || cost < 0.97 * reference)) {
+            best = cost;
+            config = *candidate;
+        }
+    }
+    const bool reuse_columns = stages == 2 && bk == 128 && k <= 512 && n % (4 * bn) == 0;
+    const int expanded = ceil_div(m, bm) * ceil_div(n, (reuse_columns ? 4 : 1) * bn);
+    sms = std::min(cus, std::max(std::get<0>(native), ceil_div(expanded, ceil_div(expanded, cus))));
+}
+
+template <class Select>
+inline Fp8GemmAGConfig select_blockwise_ag_transport(const Fp8GemmAGResources& r,
+        const GemmCommTileConfig& native, const Select& select) {
+    const auto& [m, n, k, world, cus] = r;
+    const int64_t fanout_bytes = int64_t(world - 1) * r.rows() * k;
+    auto config = native;
+    auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    const int count = r.tiles(config), warps = r.warps(config);
+    const auto peer_wave = [&] {
+        const int tiles = r.tiles(config), output_warps = r.warps(config);
+        // Small fanouts retain the inexpensive packed producer. Beyond the
+        // existing byte budget, charge every destination to its input window.
+        const int destinations = fanout_bytes <= Fp8GemmAGResources::ce_transfer_bytes ? 1 : world;
+        // Packed native math can use otherwise idle CUs as producers. Its
+        // launch grid is not limited to the number of output tiles.
+        const int producers = std::min(cus, ceil_div(r.rows() * (k / 512), output_warps));
+        const int producer_slots = std::max(tiles, producers);
+        const auto rounds = ceil_div(int64_t(r.rows()) * (k / 512) * destinations,
+                                     int64_t(producer_slots) * output_warps);
+        return tiles <= cus && rounds <= stages &&
+            m <= fp8_ag_native_mma_m_limit(world, k);
+    };
+    // Split K only when the complete peer fan-in leaves enough idle CUs.
+    if (m <= 256 && n <= 4096 && bk == 128 && warps >= 4 && 2 * count <= cus) {
+        const int parts = gemm_comm_floor_power_of_two(std::min({8, cus / count, k / (bk * stages)}));
+        if (parts > 1 && (parts > 2 || !peer_wave()) && k % (bk * parts) == 0) {
+            auto plan = Fp8GemmAGConfig::peer(config, Fp8GemmAGProducer::Packed, 1, 0, std::min({cus, 16, std::max(4, r.rows())}));
+            plan.split_k_parts = parts;
+            return plan;
+        }
+    }
+    // Long narrow dots can amortize larger warp fragments while retaining
+    // at least four output warps and the native input/scale storage. Apply
+    // this before peer admission so its quantization budget uses the final
+    // warp count, including on an underfilled math grid.
+    if (wm == 16 && wn == 16 && bm % 32 == 0 && bn % 32 == 0 && m >= 32 &&
+            warps >= 16 && k / bk >= 4 * stages) {
+        if (auto candidate = r.tile(select, bm, bn, bk, 2 * wm, 2 * wn, stages))
+            config = *candidate;
+    }
+    // Scale packets must contain complete rank-local M tiles. Retain the
+    // native fused layout when a partial owner cannot repay the extra tiling.
+    if (r.rows() >= 128 && r.rows() % bm) {
+        const int aligned = gemm_comm_floor_power_of_two(std::min(bm, r.rows())), row_warps = bm / wm;
+        if (r.rows() % aligned == 0 && aligned % row_warps == 0 && aligned / row_warps >= 16) {
+            auto candidate = r.tile(select, aligned, bn, bk, aligned / row_warps, wn, stages);
+            if (candidate) {
+                // A short owner has no complete native prefetch window. Its
+                // combined activation/scale packet can repay a small math premium;
+                // longer owners must retain the usual compute-cost improvement.
+                const bool short_owner = r.rows() >= bm && r.rows() < bm * stages;
+                if (r.cost(*candidate) >= (short_owner ? 1.03 : 0.97) * r.cost(config)) {
+                    // Amortize an owner's one predicated tail across complete
+                    // input windows instead of shrinking every native M tile.
+                    const int owner_tiles = world * ceil_div(r.rows(), bm);
+                    if (r.rows() % 32 == 0 && r.rows() >= bm * stages &&
+                            owner_tiles == ceil_div(m, bm)) {
+                        auto plan = Fp8GemmAGConfig::packet(native, r.rows());
+                        plan.rank_packet = true;
+                        return plan;
+                    }
+                    return Fp8GemmAGConfig::native(native, r.rows(), true);
+                }
+                config = *candidate;
+            }
+        }
+    }
+    // A single nonlocal owner wave may benefit more from the existing CE
+    // quantization stage than from alternating packed producer/consumer
+    // windows. Restrict this to long-K, one-wave, wide projections; short-K
+    // and ragged TP4 shards retain the packed-peer plans.
+    const auto& [native_sms, native_bm, native_bn, native_bk, native_wm, native_wn, native_stages, native_smem] = native;
+    const bool packed_wave = peer_wave();
+    if (!packed_wave && m > 128 && native_bm <= 128 && native_bn == 256 && n >= 1024 &&
+        r.rows() <= native_bm && k / native_bk >= 4 * native_stages &&
+        r.tiles(native) <= native_sms && (world == 8 || r.rows() % native_bm == 0))
+        return Fp8GemmAGConfig::native(native, std::min(r.rows(), 256), r.rows() >= 32);
+    if (m <= 128 || packed_wave)
+        return select_blockwise_ag_small_wave(r, config, select);
+    const bool short_pipeline = k / bk <= 2 * stages;
+    // Keep the existing peer producer for bounded, complete scale panels.
+    if (!short_pipeline && r.rows() >= 64 && r.rows() < bm && (bm & (bm - 1)) && r.rows() % 32 == 0)
+        return fanout_bytes <= Fp8GemmAGResources::ce_transfer_bytes
+            ? make_blockwise_ag_packed(r, native, select) : Fp8GemmAGConfig::native(native, r.rows(), true);
+    if (short_pipeline) refine_blockwise_ag_short_pipeline(r, native, config, select);
+    // Two input stages reuse each A panel across four native N tiles. Use
+    // that resident compute wave before widening the CE math box; preserve
+    // established two-stage CE plans and multi-wave prefill grids.
+    if (short_pipeline && stages > 2 && std::get<3>(native) == 128 &&
+            n % (4 * std::get<2>(native)) == 0 && r.tiles(native) > cus &&
+            ceil_div(m, std::get<1>(native)) * ceil_div(n, 4 * std::get<2>(native)) <= cus &&
+            m <= fp8_ag_native_mma_m_limit(world, k)) {
+        const auto& [cu, tm, tn, tk, twm, twn, depth, bytes] = native;
+        if (r.fits_registers(twm, twn, 2, (tm / twm) * (tn / twn)))
+            if (auto shallow = r.tile(select, tm, tn, tk, twm, twn, 2)) return make_blockwise_ag_packed(r, *shallow, select);
+    }
+    // A stripe transfer must contain whole scale panels, including a short
+    // final owner. Otherwise the bounded native producer handles ragged rows.
+    const int padding = k > 4096 ? 256 : 128, panel_rows = 32;
+    const int stripe_rows = std::gcd(r.rows(), panel_rows);
+    const bool stripes = !short_pipeline && r.rows() < 128 && stripe_rows >= 4 &&
+        bm % stripe_rows == 0 && (r.rows() < panel_rows || r.rows() % panel_rows == 0) &&
+        r.warps(config) >= 4 && bk % 128 == 0;
+    const bool rank = r.rows() % bm == 0 && bm % 32 == 0 && !stripes;
+    if (!rank && !stripes) {
+        // A predicated tail shares the last scale panel and its peer schedule.
+        if (int64_t(world - 1) * (r.rows() / panel_rows * panel_rows) * k <= Fp8GemmAGResources::ce_transfer_bytes &&
+                m <= fp8_ag_native_mma_m_limit(world, k)) {
+            const bool restored_reuse = short_pipeline && k <= 512 && stages == 2 &&
+                n % (4 * std::get<2>(native)) != 0 && n % (4 * bn) == 0 &&
+                ceil_div(m, bm) * ceil_div(n, 4 * bn) <= cus;
+            return make_blockwise_ag_packed(r, short_pipeline && !restored_reuse ? native : config, select);
+        }
+        return Fp8GemmAGConfig::native(config, std::min(r.rows(), 256), r.rows() >= 32);
+    }
+    // Preserve native output reuse: another input stage must not halve the
+    // GEMM column tile just to match the number of peer ranks.
+    const int target_chunk = rank ? ceil_div(std::max(256, bm), bm) * bm : std::max(256, bm);
+    const int chunk = std::min(r.rows(), target_chunk);
+    if (!short_pipeline) sms = cus;
+    auto plan = Fp8GemmAGConfig::packet(config, chunk);
+    plan.rank_packet = rank;
+    plan.late_wait = rank && stages >= 4 && (r.tiles(config) <= cus || (native_wm & (native_wm - 1)) == 0);
+    if (short_pipeline) plan.chunk_rows = r.transfer_rows(bm);
+    else if (rank && r.rows() <= 256 && r.tiles(config) <= 2 * cus &&
+             2 * (r.rows() / bm) * ceil_div(n, bn) <= cus)
+        plan.chunk_rows = std::min(r.rows(), ceil_div(std::max(128, bm), bm) * bm);
+    if (stripes) {
+        plan.padding = padding; plan.scale_stripes = true;
+    }
+    return plan;
+}
+
+inline Fp8GemmAGConfig select_blockwise_gemm_ag_config(int m, int n, int k, int world) {
+    const int cus = get_num_sms();
+    const Fp8GemmAGResources r{m, n, k, world, cus};
+    if (auto required = fp8_ag_required_native_layout(r)) return *required;
+    const auto select = [&](const GemmCommTileConfig& config) {
+        return get_fp8_gemm_ag_native_config(m, n, k, world, false, config);
+    };
+    const auto config = get_fp8_gemm_ag_native_config(m, n, k, world, false, std::nullopt);
+    const auto refined = refine_blockwise_ag_tile(r, config, select);
+    auto plan = select_blockwise_ag_transport(r, refined, select);
+    // A packed producer handles four K128 groups per window. For bounded
+    // dots, compare the native pipeline before alternating short peer stages.
+    // A single producer window needs more rows to amortize publication;
+    // aligned single-window shards retain peer column reuse.
+    const int windows = k / 512;
+    const int scale_lines = std::max(2, 4 / windows);
+    const bool ragged_native = r.rows() >= std::get<1>(config) && r.rows() % std::get<1>(config) != 0;
+    const auto pipeline_cost = [&](const GemmCommTileConfig& tile) {
+        return r.cost(tile) * (1.0 + 1.0 / std::get<6>(tile));
+    };
+    // The packed native producer may share a multi-wave math grid when
+    // its complete peer fanout fits inside the native input window. Count
+    // only resident CUs, rather than crediting later math waves as producers.
+    const int producer_rounds = ceil_div(int64_t(r.rows()) * windows * world, int64_t(cus) * r.warps(config));
+    const bool native_competitive = plan.config && !plan.late_wait &&
+        pipeline_cost(config) <= 1.03 * pipeline_cost(*plan.config);
+    if (native_competitive && m > 128 &&
+            (plan.family != Fp8GemmAGFamily::Peer || plan.native_mma) &&
+            ceil_div(r.tiles(config), cus) <= std::get<6>(config) &&
+            producer_rounds < std::get<6>(config) &&
+            m <= fp8_ag_native_mma_m_limit(world, k)) {
+        auto packed = Fp8GemmAGConfig::peer(config, Fp8GemmAGProducer::Packed, 1, 0, cus);
+        packed.native_mma = true;
+        return packed;
+    }
+    if (native_competitive && windows <= 3 && (windows > 1 || ragged_native) &&
+            int64_t(r.rows()) * (k / 128) >= int64_t(world) * scale_lines * 32 &&
+            r.tiles(config) > cus)
+        return Fp8GemmAGConfig::native(std::nullopt, r.rows(), true);
+    // Absorb a sub-MMA owner tail instead of issuing a tiny second DMA.
+    if (plan.family == Fp8GemmAGFamily::Native && r.rows() > plan.chunk_rows &&
+            r.rows() - plan.chunk_rows < 16)
+        plan.chunk_rows = r.rows();
+    return plan;
+}
+
 } // namespace deep_gemm::gemm_comm
