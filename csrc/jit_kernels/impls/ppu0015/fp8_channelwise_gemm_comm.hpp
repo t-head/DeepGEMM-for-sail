@@ -26,6 +26,10 @@ class Fp8ChannelwiseGemmRSRuntime final : public LaunchRuntime<Fp8ChannelwiseGem
         source.header = "deep_gemm/gemm_comm/fp8_channelwise_gemm_comm.cuh";
         source.kernel = "gemm_comm::Fp8ChannelwiseGemmRS";
         source.min_blocks = "GemmKernel::MinBlocksPerMultiprocessor";
+        if (Native::needs_fp8_promotion(args)) {
+            source.dispatch = "cutlass::gemm::Fp8ChannelwiseMainloop";
+            source.dispatch_arguments = ", cutlass::gemm::Fp8Promotion<>, gemm_comm::Fp8ChannelwiseRSPolicy";
+        }
         return gemm_rs_defines(args, args.shared_packets) +
                fmt::format("#define DG_GEMM_RS_WHOLE_OWNER_TILES {}\n", int(args.whole_owner_tiles)) +
                Native::generate_base_impl(args, source);
@@ -58,7 +62,7 @@ inline auto make_channelwise_gemm_args(const std::pair<torch::Tensor, torch::Ten
 
 inline auto launch_channelwise_gemm_rs(const std::pair<torch::Tensor, torch::Tensor>& a,
                                        const std::pair<torch::Tensor, torch::Tensor>& b, const torch::Tensor& out,
-                                       const torch::Tensor& state, GemmRSShape shape, int rank, int world,
+                                       const torch::Tensor& state, GemmCommShape shape, int rank, int world,
                                        const Fp8GemmRSConfig& config, bool launch = true) {
     const auto [m, n, k] = shape;
     validate_gemm_rs_config(config, true);
@@ -77,8 +81,8 @@ inline auto launch_channelwise_gemm_rs(const std::pair<torch::Tensor, torch::Ten
     return inspect_or_launch_gemm_rs<Runtime>(plan, launch, kernel_config.shared_packets);
 }
 
-inline void fp8_channelwise_gemm_rs(const GemmRSFp8Operand& a, const GemmRSFp8Operand& b, const torch::Tensor& out,
-                                    const torch::Tensor& state, GemmRSShape shape, int rank, int world,
+inline void fp8_channelwise_gemm_rs(const GemmCommFp8Operand& a, const GemmCommFp8Operand& b, const torch::Tensor& out,
+                                    const torch::Tensor& state, GemmCommShape shape, int rank, int world,
                                     GemmRSConfigCache& configs) {
     if (world == 1) {
         const auto [m, n, k] = shape;
@@ -86,7 +90,43 @@ inline void fp8_channelwise_gemm_rs(const GemmRSFp8Operand& a, const GemmRSFp8Op
         return;
     }
     launch_channelwise_gemm_rs(a, b, out, state, shape, rank, world,
-                               configs.get(GemmRSKind::FP8Channelwise, shape, world).first);
+                               get_gemm_rs_config(configs, GemmCommKind::FP8Channelwise, shape, world).first);
+}
+
+
+using Fp8ChannelwiseGemmAGRuntime = Fp8GemmAGRuntime<PPU0015_DenseINT8GemmCutlass3Runtime, true>;
+
+inline auto prepare_channelwise_gemm_ag_kernel(const std::pair<torch::Tensor, torch::Tensor>& a,
+                                               const std::pair<torch::Tensor, torch::Tensor>& b,
+                                               const torch::Tensor& out, const Fp8GemmAGWorkspace& workspace) {
+    const int m = workspace.m, rank = workspace.rank, world = workspace.world;
+    const auto& config = workspace.config;
+    const auto& operation = workspace.operation;
+    const auto& state = workspace.state;
+    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    const auto& geometry = workspace.geometry;
+    const auto& protocol = workspace.protocol;
+    const int n = workspace.n, k = workspace.k;
+    using Native = PPU0015_DenseINT8GemmCutlass3Runtime;
+    using Runtime = Fp8ChannelwiseGemmAGRuntime;
+    auto native_args = make_channelwise_gemm_args(a, b, out, m, sms);
+    if (protocol.packet) {
+        const int64_t pitch = k + geometry.padding;
+        native_args.mainloopargs.stride_A = cute::make_stride(pitch, cute::Int<1>{}, m * pitch);
+    }
+    // The native two-stage load schedule is valid for complete K tiles.
+    // Select it from the pipeline contract, without a second shape policy.
+    const bool dense_s2 = !protocol.quantize && stages == 2 && bk >= 128 && k % bk == 0;
+    Native::Args base{.launch_info = {bm, bn, bk, wm, wn, bk / operation.warp_k, dense_s2, stages, "Normal", "Default",
+                                      "ppu0015_fp8_channelwise_all_gather_gemm", false},
+                      .launch_args = {dim3(geometry.resident_sms), dim3(geometry.warps * 32), std::get<0>(smem)},
+                      .kernel_params = Native::to_underlying_arguments_rtc(native_args, state.data_ptr()),
+                      .type_info = "cutlass::float_e4m3_t"};
+    typename Runtime::Args args{base, m, n, k, rank, world, geometry.padding, operation, protocol};
+    auto kernel = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
+    args.launch_args.grid_dim.x = get_gemm_comm_grid(kernel, args.launch_args, geometry.math_tiles);
+    TORCH_CHECK(int(args.launch_args.grid_dim.x) > geometry.comm_ctas, "FP8 AllGather kernel cannot reside");
+    return GemmCommLaunchPlan<Runtime>{std::move(args), std::move(kernel), sms};
 }
 
 } // namespace deep_gemm::gemm_comm
