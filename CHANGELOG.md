@@ -8,6 +8,11 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
+- **Mega Gate softmax scoring**: `bf16_mega_gate` adds `scoring_func="softmax"`
+  on Zhenwu 810E and 890P, supporting both unbiased routing (direct top-K on
+  FP32 logits followed by K-way softmax) and biased / `image_bias` routing
+  (warp-level full-row softmax before adding bias).
+
 - **BF16 x FP32 dense GEMM**: adds `bf16xfp32_gemm_nt` (alias `gemm_bf16xfp32`). Computes
   `D = x @ (w_high + w_low * scale)^T` on the
   BF16 matrix units with FP32 accumulation, where the FP32 weight is supplied

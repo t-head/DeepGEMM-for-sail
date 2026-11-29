@@ -110,6 +110,8 @@ MegaGate,data_type:bf16,num_tokens:8192,hidden:5120,num_routed_experts:384,num_t
 MegaGate,data_type:bf16,num_tokens:32,hidden:5120,num_routed_experts:128,num_topk:3,with_bias:0,with_physical_map:0
 MegaGate,data_type:bf16,num_tokens:8192,hidden:5120,num_routed_experts:128,num_topk:3
 MegaGate,data_type:bf16,num_tokens:128,hidden:6144,num_routed_experts:256,num_topk:8,scoring_func:sigmoid,with_mask:1,with_unmapped_topk_idx:1,with_fix_routing_mask:1,with_force_random:1
+MegaGate,data_type:bf16,num_tokens:64,hidden:2560,num_routed_experts:512,num_topk:10,scoring_func:softmax,with_bias:0,with_physical_map:0
+MegaGate,data_type:bf16,num_tokens:128,hidden:2560,num_routed_experts:256,num_topk:8,scoring_func:softmax,with_bias:1,with_mask:1,with_unmapped_topk_idx:1,with_fix_routing_mask:1,with_force_random:1
 
 # ============ BatchGemm ============
 

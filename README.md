@@ -540,10 +540,14 @@ selects the top-K experts using the scores plus optional bias. The selected
 unbiased scores are normalized and scaled to produce routing weights; expert
 indices can optionally be mapped from logical to physical IDs.
 
-Two scoring functions are supported: `scoring_func="sqrtsoftplus"` (default),
-which applies `sqrt(softplus(x))`, and `scoring_func="sigmoid"`. If sigmoid scores round
-to the same FP32 value and their biases are equal, the smaller expert ID wins.
-Both scoring modes use the same BF16 GEMM backend.
+Three scoring functions are supported: `scoring_func="sqrtsoftplus"` (default),
+which applies `sqrt(softplus(x))`, `scoring_func="sigmoid"`, and
+`scoring_func="softmax"`. If sigmoid scores round to the same FP32 value and
+their biases are equal, the smaller expert ID wins. For `softmax`, unbiased
+routing ranks directly on FP32 logits and normalizes over the selected K logits,
+whereas biased routing computes full-row FP32 softmax before adding bias and
+ranking (so explicit all-zero bias can differ on underflowed FP32 ties). All
+three scoring modes use the same BF16 GEMM backend.
 
 The outputs are INT64 indices and FP32 weights, each shaped `[T, K]`. When
 shared experts are included as routed experts, each output is `[T, K + S]`,

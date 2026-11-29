@@ -3843,7 +3843,7 @@ def test_mega_gate(args):
     if args['data_type'] != torch.bfloat16:
         raise ValueError('MegaGate only supports data_type:bf16')
     scoring_func = args.get('scoring_func', 'sqrtsoftplus')
-    if scoring_func not in ('sqrtsoftplus', 'sigmoid'):
+    if scoring_func not in ('sqrtsoftplus', 'sigmoid', 'softmax'):
         raise ValueError(f'Unsupported MegaGate scoring_func: {scoring_func}')
     if get_acc_check() and get_ref_backend() != 'device':
         raise ValueError("MegaGate accuracy checks require --ref_backend=device")

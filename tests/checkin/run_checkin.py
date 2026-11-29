@@ -36,6 +36,7 @@ SCRIPT_SUITES = {
         'tests/test_mega_gate.py::test_mega_gate_scoring_modes '
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_infinite_logits '
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_routing_controls '
+        'tests/test_mega_gate.py::test_mega_gate_softmax_routing_controls '
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_partial_scores '
         'tests/test_mega_gate.py::test_mega_gate_api_contract',
     ],
