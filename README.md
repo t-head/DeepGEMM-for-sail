@@ -113,6 +113,10 @@ Then, import `deep_gemm` in your Python project, and enjoy!
 
 ## Interfaces
 
+BF16 and FP8 activation AllGather + column-parallel QKV GEMM are described in
+[the AllGather guide](docs/ALL_GATHER_GEMM.md), including workspace lifetimes,
+Graph capture, supported dispatch and complete-operator benchmarks.
+
 #### Notices
 
 This library focuses on high-performance tensor cell kernels and related LLM computation primitives. GEMM-family interfaces only support the NT format (non-transposed LHS and transposed RHS), and expect contiguous inputs with scaling factors in the layout required by the corresponding quantization recipe (for example, the blockwise FP8 recipe expects a transposed LHS scaling factor). If the layout does not match, the interfaces will fix it up internally with a set of slow PyTorch operations. For transposition or other quantization casting operations, please implement or fuse them into prior kernels independently. While the library provides some simple PyTorch utility functions, these may result in slower performance, but our primary focus is on optimizing the core kernels themselves.

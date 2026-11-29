@@ -42,6 +42,10 @@ from .gemm_comm import (
     get_workspace_for_gemm_reduce_scatter,
     fp8_gemm_nt_reduce_scatter,
     bf16_gemm_nt_reduce_scatter,
+    GemmAllGatherWorkspace,
+    get_workspace_for_all_gather_gemm,
+    fp8_all_gather_gemm_nt,
+    bf16_all_gather_gemm_nt,
 )
 
 # acblasLt GEMMs
