@@ -45,6 +45,11 @@ SCRIPT_SUITES = {
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_partial_scores '
         'tests/test_mega_gate.py::test_mega_gate_api_contract',
     ],
+    'ZW-M890P-GemmAG': [
+        f'-m torch.distributed.run --standalone --nproc-per-node={tp} '
+        f'tests/test_all_gather_gemm.py --smoke --output results/gemm_ag_tp{tp}.json'
+        for tp in (2, 4, 8)
+    ],
     'ZW-M890P-GemmRS': [
         f'-m torch.distributed.run --standalone --nproc-per-node={tp} tests/test_gemm_comm.py --smoke'
         for tp in (1, 2, 4, 8)

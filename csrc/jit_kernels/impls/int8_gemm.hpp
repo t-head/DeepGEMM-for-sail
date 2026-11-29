@@ -128,21 +128,56 @@ public:
                 hw_info,   args.scheduler, workspace};
     }
 
+    // The additional FP32 accumulator makes wide warp tiles spill on PPU0015.
+    // Apply only to automatic FP8 selection; caller configs and runtime LUTs win.
+    template <typename Config>
+    static Config constrain_fp8_promotion_config(Config config, int k, int m, int n) {
+        const auto refine = [k](Config candidate) {
+            auto& [sms, bm, bn, bk, wm, wn, stages, smem] = candidate;
+            if (k > 4096 && wm * wn > 2048) {
+                bm = std::min(bm, 128);
+                wm = bm % 32 == 0 ? 32 : 16;
+                smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
+            }
+            return candidate;
+        };
+        config = refine(config);
+        const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+        if ((bm / wm) * (bn / wn) > deep_gemm_adaptive::MAX_WARPS_PER_BLOCK) {
+            // Reducing WM for FP32 promotion can invalidate an adaptive warp
+            // grid. Reuse the ordinary dense selector for this automatic call.
+            config = refine(deep_gemm_int8::get_best_configs_dense_ppu1v5(m, n, k, 1, get_num_sms()));
+        }
+        TORCH_CHECK((std::get<1>(config) / std::get<4>(config)) *
+                    (std::get<2>(config) / std::get<5>(config)) <= deep_gemm_adaptive::MAX_WARPS_PER_BLOCK,
+                    "automatic FP8 promotion tile exceeds the CTA thread limit");
+        return config;
+    }
+
+    static bool needs_fp8_promotion(const Args& args) {
+        return args.type_info == "cutlass::float_e4m3_t" && cute::get<2>(args.kernel_params.problem_shape) > 4096;
+    }
+
     // Keep this key in sync with the arguments formatted by generate_impl below.
-    // Raw N only affects code through its tile alignment; M, K and all pointers are
-    // runtime arguments. PpuHwParams and the generated include hash are immutable.
+    // N affects tile alignment; K selects long-dot FP8 promotion. M and pointers
+    // remain runtime arguments. Hardware constants and include hashes are immutable.
     static auto compile_key(const Args& args) {
         const auto& info = args.launch_info;
         const bool is_aligned_n = cute::get<1>(args.kernel_params.problem_shape) % info.block_n == 0;
         return std::make_tuple(args.type_info, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
-                               info.dense_s2_opt, is_aligned_n, info.kernel_name);
+                               info.dense_s2_opt, is_aligned_n, info.kernel_name, needs_fp8_promotion(args));
     }
 
-    static std::string generate_impl(const Args& args,
-                                     const char* header = "deep_gemm/impls/int8_densegemm_cutlass3.cuh",
-                                     const char* kernel = "cutlass::gemm::kernel::DenseGemmKernel",
-                                     const char* min_blocks = "GemmOcc::kMinBlocksPerMultiprocessor") {
+    // Native defaults; communication policies are supplied by derived runtimes.
+    struct SourceConfig {
+        std::string header = "deep_gemm/impls/int8_densegemm_cutlass3.cuh";
+        std::string kernel = "cutlass::gemm::kernel::DenseGemmKernel", kernel_arguments, declarations;
+        std::string dispatch = "cutlass::gemm::MainloopPPUAiuA8W8", dispatch_arguments;
+        std::string min_blocks = "GemmOcc::kMinBlocksPerMultiprocessor";
+    };
+
+    static std::string generate_base_impl(const Args &args, const SourceConfig &source) {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
         // IsAlignedN is derived from the runtime problem N and block_n (n % block_n == 0),
@@ -157,6 +192,7 @@ public:
 namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
+{16}
 
 // Injected device hardware constants (host-side hggcDeviceGetAttribute query).
 constexpr int kHwTsmPerCu         = {11};
@@ -203,7 +239,7 @@ using TiledMma = TiledMMA<
     Tile<Int<WarpOnM * 16>, Int<WarpOnN * 16>, Int<WarpOnK * 32>>>;
 
 using KernelSchedule = cutlass::gemm::KernelAiuMultistage;
-using DispatchPolicy = cutlass::gemm::MainloopPPUAiuA8W8<STAGES, KernelSchedule, kDenseS2Opt>;
+using DispatchPolicy = {19}<{20}STAGES, KernelSchedule, kDenseS2Opt>;
 
 static constexpr bool TransA = false;
 static constexpr bool TransB = false;
@@ -236,7 +272,7 @@ using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     IsAlignedN>;
 
 using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
-using GemmKernel = {16}<
+using GemmKernel = {17}<{18}
     Shape<int,int,int,int>,
     CollectiveMainloop,
     CollectiveEpilogue,
@@ -252,7 +288,7 @@ using GemmOcc = GemmOccModel<BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, 
                             false, kVregOverhead>;
 
 extern "C"
-__launch_bounds__(GemmKernel::MaxThreadsPerBlock, {17})
+__launch_bounds__(GemmKernel::MaxThreadsPerBlock, {21})
 __global__ void {10}(
   typename GemmKernel::Params params
 ) {{
@@ -262,19 +298,46 @@ __global__ void {10}(
 }}
 }}
 )",
-                       args.type_info,
-                       args.launch_info.block_m,
-                       args.launch_info.block_n,
-                       args.launch_info.block_k,
-                       args.launch_info.warp_m,
-                       args.launch_info.warp_n,
-                       args.launch_info.warp_k,
-                       args.launch_info.num_stages,
-                       args.launch_info.dense_s2_opt,
-                       is_aligned_n ? "true" : "false",
-                       args.launch_info.kernel_name,
-                       hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-                       header, kernel, min_blocks);
+                           args.type_info, args.launch_info.block_m, args.launch_info.block_n, args.launch_info.block_k,
+                           args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.warp_k,
+                           args.launch_info.num_stages, args.launch_info.dense_s2_opt, is_aligned_n ? "true" : "false",
+                           args.launch_info.kernel_name, hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu,
+                           hw.total_vreg_per_cu, source.header, source.declarations, source.kernel,
+                           source.kernel_arguments, source.dispatch, source.dispatch_arguments, source.min_blocks);
+    }
+
+    static std::string generate_base_impl(const Args &args) { return generate_base_impl(args, SourceConfig{}); }
+
+    static std::string generate_impl(const Args& args, const char* header,
+                                     const char* kernel,
+                                     const char* min_blocks = "GemmOcc::kMinBlocksPerMultiprocessor") {
+        SourceConfig source;
+        source.header = header;
+        source.kernel = kernel;
+        source.min_blocks = min_blocks;
+        return generate_base_impl(args, source);
+    }
+
+    static std::string generate_impl(const Args& args) {
+        SourceConfig source;
+        // Standalone long-dot accuracy correction, independent of communication.
+        if (needs_fp8_promotion(args)) {
+            source.header = "deep_gemm/gemm_comm/fp8_channelwise_gemm_comm.cuh";
+            source.dispatch = "cutlass::gemm::GemmCommMainloopPPUAiuA8W8";
+            source.dispatch_arguments = "gemm_comm::Fp8GemmNoAG, ";
+        }
+        return generate_base_impl(args, source);
+    }
+
+    // Standalone promoted FP8 binds a different mainloop header. The default
+    // LaunchRuntime hash is process-stable only for a fixed include list.
+    static std::string generate(const Args& args) {
+        auto code = generate_impl(args);
+        IncludeParser parser;
+        auto source = fmt::format("// Includes' hash value: {}\n{}", parser.get_hash_value(code), code);
+        if (get_env<int>("DG_JIT_DEBUG"))
+            printf("Generated kernel code:\n%s\n", source.c_str());
+        return source;
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -707,11 +770,18 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         // warp_k/dense_s2_opt selection is applied here.
         const auto lut_kind = deep_gemm_int8::get_a8w8_lut_kind(lhs.scalar_type());
         bool from_runtime_lut = false;
-        auto [ns, bm, bn, bk, wm, wn, nst, sc] = deep_gemm_int8::get_best_configs(
+        auto base_config = deep_gemm_int8::get_best_configs(
             m, n, k, 1, num_sms, GemmType::Normal, 256, lut_kind, &from_runtime_lut);
+        bool promotion_tile_adjusted = false;
+        if (lhs.scalar_type() == at::ScalarType::Float8_e4m3fn && is_ppu1v5_device() && !from_runtime_lut) {
+            const auto adjusted = DenseINT8GemmCutlass3Runtime::constrain_fp8_promotion_config(base_config, k, m, n);
+            promotion_tile_adjusted = adjusted != base_config;
+            base_config = adjusted;
+        }
+        auto [ns, bm, bn, bk, wm, wn, nst, sc] = base_config;
         int warp_k = bk;  // default: WarpOnK=1
         bool dense_s2_opt = false;
-        if (!from_runtime_lut && is_ppu1v5_device() &&
+        if (!from_runtime_lut && !promotion_tile_adjusted && is_ppu1v5_device() &&
             deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {
             dense_s2_opt = true;
             // warp_k remains = block_k (WarpOnK=1 for INT8; adaptive warp_k TODO)

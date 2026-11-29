@@ -102,4 +102,77 @@ inline void fp8_blockwise_gemm_rs(const GemmRSFp8Operand& a, const GemmRSFp8Oper
                              configs.get(GemmRSKind::FP8Blockwise, shape, world).first);
 }
 
+
+using Fp8BlockwiseGemmAGRuntime = Fp8GemmAGRuntime<FP8GemmRuntime, false>;
+
+inline auto prepare_blockwise_gemm_ag_kernel(const std::pair<torch::Tensor, torch::Tensor>& a,
+                                               const std::pair<torch::Tensor, torch::Tensor>& b,
+                                               const torch::Tensor& out, const Fp8GemmAGWorkspace& workspace) {
+    const int m = workspace.m, rank = workspace.rank, world = workspace.world;
+    const auto& config = workspace.config;
+    const auto& operation = workspace.operation;
+    const auto& state = workspace.state;
+    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    const Fp8GemmAGProtocol protocol(operation, false, workspace.k);
+    const auto [n, k, rows, warps, padding, tiles, quant_tasks, comm_ctas, resident_sms, math_tiles] =
+        resolve_fp8_gemm_ag_launch(a, b, out, state, m, rank, world, false, config, operation);
+    using Native = FP8GemmRuntime;
+    using Runtime = Fp8BlockwiseGemmAGRuntime;
+    using Stride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
+    const auto sa = cute::make_stride(protocol.packet ? a.first.stride(0) : int64_t(k), cute::Int<1>{},
+                                     int64_t(m) * (protocol.packet ? a.first.stride(0) : k));
+    const auto sb = cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(n, k, 1));
+    const auto sd = cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(m, n, 1));
+    using ScaleConfig = Native::ScaleConfig;
+    const auto la = ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(m, n, k, 1));
+    const auto lb = ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(m, n, k, 1));
+    Native::GemmArguments native_args{
+        .mode = cutlass::gemm::GemmUniversalMode::kGemm, .problem_shape = {m, n, k, 1},
+        .mainloopargs = {reinterpret_cast<cutlass::float_e4m3_t *>(a.first.data_ptr()), sa,
+                         reinterpret_cast<cutlass::float_e4m3_t *>(b.first.data_ptr()), sb, 4,
+                         a.second.data_ptr<float>(), la, b.second.data_ptr<float>(), lb},
+        .epilogueargs = {{1, 0}, nullptr, sd, reinterpret_cast<cutlass::bfloat16_t *>(out.data_ptr()), sd},
+        .hw_info = {0, sms},
+        // Reuse the native L2 swizzle over padded owner tiles. Device input
+        // and output predicates retain each owner's actual row extent.
+        .scheduler = {uint32_t(protocol.tile_packet && rows % bm ? world * ceil_div(rows, bm) * bm : m), nullptr},
+        .signal = nullptr};
+    Native::Args base{.launch_info = {bm, bn, bk, wm, wn, 1, stages, "Normal", "Default", "fp8_deep_gemm_all_gather", false},
+                      .launch_args = {dim3(resident_sms), dim3((bm / wm) * (bn / wn) * 32), std::get<0>(smem)},
+                      .kernel_params = Native::to_underlying_arguments_rtc(native_args, state.data_ptr())};
+    typename Runtime::Args args{base, m, n, k, rank, world, padding, operation};
+    auto kernel = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
+    const int work = Runtime::use_ce_column_reuse(args) ? tiles / Runtime::ce_column_expand(args) : math_tiles;
+    const int grid = get_gemm_comm_grid(kernel, args.launch_args, work);
+    args.launch_args.grid_dim.x = grid;
+    if (operation.native_mma) {
+        auto producers = args.launch_args;
+        producers.grid_dim.x = get_num_sms();
+        const int tasks = std::max(grid, std::min(operation.producer_ctas, quant_tasks));
+        args.launch_args.grid_dim.x = std::min(get_gemm_comm_grid(kernel, producers, tasks), get_num_sms() * 8);
+    }
+    TORCH_CHECK(int(args.launch_args.grid_dim.x) > comm_ctas, "FP8 AllGather kernel cannot reside");
+    return GemmCommLaunchPlan<Runtime>{std::move(args), std::move(kernel), sms};
+}
+
+inline pybind11::dict get_blockwise_gemm_ag_config(int m, int n, int k, int world,
+                                                       std::optional<GemmCommTileConfig> configs, bool quantize) {
+    if (quantize) {
+        TORCH_CHECK(!configs, "BF16-input FP8 requires automatic configs; omit configs");
+        return fp8_gemm_ag_config_dict(select_blockwise_gemm_ag_config(m, n, k, world));
+    }
+    pybind11::dict result;
+    result["config"] = get_fp8_gemm_ag_native_config(m, n, k, world, false, configs);
+    return result;
+}
+
+inline auto launch_blockwise_gemm_ag(const std::pair<torch::Tensor, torch::Tensor> &a,
+                                     const std::pair<torch::Tensor, torch::Tensor> &b, const torch::Tensor &out,
+                                     const pybind11::dict &workspace, bool launch = true) {
+    auto owner =
+        gemm_ag_cached<Fp8GemmAGWorkspace>(workspace, "deep_gemm.Fp8GemmAGWorkspace", make_fp8_gemm_ag_workspace);
+    TORCH_CHECK(owner->channelwise == false, "FP8 AllGather workspace precision mismatch");
+    return owner->run(a, b, out, launch, prepare_blockwise_gemm_ag_kernel);
+}
+
 } // namespace deep_gemm::gemm_comm
