@@ -72,6 +72,36 @@ __device__ __forceinline__ void sqrt_softplus(float (&values)[kNumValues]) {
         values[value_idx] = sqrtf(values[value_idx] > 20.0f ? values[value_idx] : softplus[value_idx]);
 }
 
+template <uint32_t N>
+__device__ __forceinline__ void warp_softmax(float (&values)[N], int lane, uint32_t num_routed_experts) {
+    float local_max = -INFINITY;
+    #pragma unroll
+    for (uint32_t v = 0; v < N; ++v) {
+        const uint32_t expert = (v / 4) * kNumExpertsPerWave + static_cast<uint32_t>(lane) * kNumExpertsPerLaneVector + v % 4;
+        if (expert < num_routed_experts)
+            local_max = fmaxf(local_max, values[v]);
+    }
+    const float row_max = tix::reduce_max_sync(local_max);
+    float local_sum = 0.0f;
+    #pragma unroll
+    for (uint32_t v = 0; v < N; ++v) {
+        const uint32_t expert = (v / 4) * kNumExpertsPerWave + static_cast<uint32_t>(lane) * kNumExpertsPerLaneVector + v % 4;
+        const float e = expert < num_routed_experts ? expf(values[v] - row_max) : 0.0f;
+        values[v] = e;
+        local_sum += e;
+    }
+    const float inv_sum = 1.0f / math::warp_reduce_sum<32>(local_sum);
+    #pragma unroll
+    for (uint32_t v = 0; v < N; ++v)
+        values[v] *= inv_sum;
+}
+
+template <uint32_t kNumTopk>
+__device__ __forceinline__ float topk_softmax_exp(float logit, int lane) {
+    const float max_logit = tix::reduce_max_sync(lane < kNumTopk ? logit : -INFINITY);
+    return lane < kNumTopk ? expf(logit - max_logit) : 0.0f;
+}
+
 template <bool UseSigmoid>
 __device__ __forceinline__ float gate_score(float value) {
     if constexpr (UseSigmoid)
@@ -81,9 +111,11 @@ __device__ __forceinline__ float gate_score(float value) {
         return sqrt_softplus(value);
 }
 
-template <bool UseSigmoid, uint32_t N>
-__device__ __forceinline__ void gate_score(float (&values)[N]) {
-    if constexpr (UseSigmoid) {
+template <bool UseSigmoid, bool UseSoftmax, uint32_t N>
+__device__ __forceinline__ void gate_score(float (&values)[N], int lane, uint32_t num_routed_experts) {
+    if constexpr (UseSoftmax) {
+        warp_softmax(values, lane, num_routed_experts);
+    } else if constexpr (UseSigmoid) {
         #pragma unroll
         for (uint32_t i = 0; i < N; ++i)
             // Equivalent to: 1.0f / (1.0f + expf(-values[i])).
@@ -200,7 +232,7 @@ __device__ __forceinline__ void store_token_outputs(const RoutingArgs& args, con
     }
 }
 
-template <uint32_t kNumTopk, bool kHasUnmappedTopkIdx, bool kHasPhysicalMap, bool UseSigmoid>
+template <uint32_t kNumTopk, bool kHasUnmappedTopkIdx, bool kHasPhysicalMap, bool UseSigmoid, bool UseSoftmax = false>
 __device__ __forceinline__ bool store_topk_token(const RoutingArgs& args, const int* routed_logical_count,
                                      const uint32_t& global_token_idx, const uint32_t& lane_idx,
                                      int selected_expert_idx, const float& selected_unbiased_score) {
@@ -235,11 +267,11 @@ __device__ __forceinline__ bool store_topk_token(const RoutingArgs& args, const 
     // The smallest shuffle width covering the routed lanes, the other lanes hold zero
     constexpr uint32_t kSumWidth = kNumTopk <= 8 ? 8 : (kNumTopk <= 16 ? 16 : 32);
     const float sum = math::warp_reduce_sum<kSumWidth>(selected_unbiased_score);
-    // For any K split count, GLM divides by the sum of the selected, unbiased sigmoid scores.
+    // For any K split count, sigmoid/softmax divide by the sum of the selected, unbiased scores.
     // Even a tiny positive sum gives routed weights that sum to 1 before scaling.
     // When all scores are zero, a denominator of 1 keeps all weights zero.
     // DeepSeek V4.1 sqrtsoftplus uses sum + 1e-20.
-    const float topk_sum = UseSigmoid ? (sum > 0.0f ? sum : 1.0f) : sum + 1e-20f;
+    const float topk_sum = (UseSigmoid || UseSoftmax) ? (sum > 0.0f ? sum : 1.0f) : sum + 1e-20f;
     const auto selected_weight = lane_idx < kNumTopk ? selected_unbiased_score / topk_sum * args.routed_scaling_factor : 1.0f;
     store_token_outputs<kNumTopk, kHasUnmappedTopkIdx>(args, global_token_idx, lane_idx,
                                                        physical_expert_idx, selected_weight, selected_expert_idx);

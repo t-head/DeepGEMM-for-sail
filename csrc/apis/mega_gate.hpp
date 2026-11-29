@@ -21,7 +21,7 @@ namespace deep_gemm::mega_gate {
  *     num_shared_experts             int
  *     routed_scaling_factor          float
  *     ep_rank                        int
- *     scoring_func                   "sqrtsoftplus" (default) or "sigmoid"
+ *     scoring_func                   "sqrtsoftplus" (default), "sigmoid", or "softmax"
  *     mask                           [T] bool | None
  *     bias                           [E] FP32 | None
  *     image_bias                     [E] FP32 | None
@@ -85,7 +85,7 @@ bf16_mega_gate(const torch::Tensor& x,
     DG_HOST_ASSERT(ep_rank >= 0);
     DG_HOST_ASSERT(std::isfinite(routed_scaling_factor));
     const bool use_default_score = scoring_func == "sqrtsoftplus";
-    DG_HOST_ASSERT(use_default_score or scoring_func == "sigmoid");
+    DG_HOST_ASSERT(use_default_score or scoring_func == "sigmoid" or scoring_func == "softmax");
 
     int effective_num_shared_experts = 0;
     if (use_shared_as_routed) {
