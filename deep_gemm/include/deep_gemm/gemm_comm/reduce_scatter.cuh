@@ -1,10 +1,35 @@
 #pragma once
 
+#if defined(__HGGC__)
+#include <hggc_runtime.h>
+#include <hggc_bf16.h>
+#include <cute/tensor.hpp>
+#include <cute/algorithm/ppu_copy.hpp>
+#include <cutlass/numeric_conversion.h>
+
+#if __HGGC_ARCH__ == 150
+extern "C" __device__ uint32_t __ppumath_hadd2_2bf16(uint32_t, uint32_t);
+#endif
+#endif
+
 namespace deep_gemm::gemm_comm {
 
 // Device-resident immutable pointer table. Epochs/counters live separately.
 
 enum GemmRSStateIndex { Peers, FlagPeers, Completed, PhaseElements, Rank, ChunkCapacity, GemmRSStateWords };
+
+enum class GemmRSPhase { Fused, PeerShard, LocalShard };
+
+// Per-instantiation geometry. Multiple communication kernels can coexist in a
+// translation unit without changing header definitions or global dimensions.
+template <int M_, int N_, int K_, int World_, int Rank_, int SharedBytes_,
+          int SharedPackets_, int CompactMinM_, GemmRSPhase Phase_ = GemmRSPhase::Fused>
+struct GemmRSProblem {
+    static constexpr int M = M_, N = N_, K = K_, World = World_, Rank = Rank_;
+    static constexpr int SharedBytes = SharedBytes_, SharedPackets = SharedPackets_, CompactMinM = CompactMinM_;
+    static constexpr bool PeerShard = Phase_ == GemmRSPhase::PeerShard;
+    static constexpr bool LocalShard = Phase_ == GemmRSPhase::LocalShard;
+};
 
 // Keep owner-aligned row packets within the original tile count and storage.
 constexpr bool can_align_owner_rows(int m, int world, int block_m) {
@@ -23,31 +48,16 @@ constexpr bool is_single_owner_packet(int world, int local_m, int block_n) {
             (local_m == 2 && elements >= 64 && elements % 64 == 0) ||
             (local_m == 3 && elements >= 128));
 }
-} // namespace deep_gemm::gemm_comm
-
 #if defined(__HGGC__)
-#include <hggc_runtime.h>
-#include <hggc_bf16.h>
-#include <cute/tensor.hpp>
-#include <cute/algorithm/ppu_copy.hpp>
-#include <cutlass/numeric_conversion.h>
-
-#if __HGGC_ARCH__ == 150
-extern "C" __device__ uint32_t __ppumath_hadd2_2bf16(uint32_t, uint32_t);
-#endif
-
-namespace deep_gemm::gemm_comm {
-#if defined(DG_GEMM_RS_COMPACT_MIN_M)
-constexpr int GemmRSCompactMinM = DG_GEMM_RS_COMPACT_MIN_M;
-#else
-// Bare-header and old compile fixtures do not provide launch geometry.
-constexpr int GemmRSCompactMinM = 0;
-#endif
 __device__ __forceinline__ void mainloop_sync() {
     // Input readiness is established by the native pipeline's waits. Keep
     // unrelated remote output stores independent from this shared-memory join.
     __ppu_barrier_sync_nocnt(0, 1);
 }
+
+struct GemmRSBlockSync {
+    static __device__ __forceinline__ void sync() { mainloop_sync(); }
+};
 
 struct GemmRSState {
     const int64_t* words;
@@ -145,12 +155,12 @@ template <int LocalM> struct GemmRSPackets {
     }
 };
 
-template <int World, int M, int BM, int BN>
+template <int World, int M, int BM, int BN, int CompactMinM = 0>
 constexpr bool compact_output_packets() {
     constexpr int local_m = M / World;
     constexpr bool tiny = is_single_owner_packet(World, local_m, BN) ||
                           (World >= 8 && BM <= 2 * M && (local_m == 3 || (local_m < 3 && local_m * BN > 256)));
-    return World > 2 && M <= BM && (tiny || (!GemmRSPackets<local_m>::Aligned && M >= GemmRSCompactMinM));
+    return World > 2 && M <= BM && (tiny || (!GemmRSPackets<local_m>::Aligned && M >= CompactMinM));
 }
 
 template <int Words>
@@ -433,10 +443,10 @@ __device__ __noinline__ void packed_sum_rows_outlined(const __ppu_bfloat16* slot
     packed_sum_rows<World, M, N, Rank, 0, true, OwnerRows>(slots, output);
 }
 
-template <int World, int R, int StaticM = 0, int StaticN = 0, int StaticRank = -1, int BlockM = 0, int ColumnWidth = 0, int TileN = 0, bool SingleWarp = false>
+template <int World, int R, int StaticM = 0, int StaticN = 0, int StaticRank = -1, int BlockM = 0, int ColumnWidth = 0, int TileN = 0, bool SingleWarp = false, int CompactMinM = 0>
 __device__ __forceinline__ void local_reduce(const __ppu_bfloat16* slots, __ppu_bfloat16* output, int column = 0) {
 #if __HGGC_ARCH__ == 150
-    if constexpr (compact_output_packets<World, StaticM, BlockM, (ColumnWidth ? ColumnWidth : TileN)>()) {
+    if constexpr (compact_output_packets<World, StaticM, BlockM, (ColumnWidth ? ColumnWidth : TileN), CompactMinM>()) {
         compact_reduce<World, StaticM, StaticN, StaticRank, ColumnWidth, TileN, SingleWarp>(slots, output, column);
     } else
 #endif
@@ -479,7 +489,7 @@ template <int World, int StaticRank> __device__ inline void wait_sources(GemmRSS
     wait_flags<World>(reinterpret_cast<const int*>(s.ptr<int64_t>(FlagPeers)[StaticRank]), epoch);
 }
 
-template <int M, int N, int World, int Rank, int BlockM, int BlockN, bool PublishOnly = false, bool OwnerRows = false>
+template <int M, int N, int World, int Rank, int BlockM, int BlockN, bool PublishOnly = false, bool OwnerRows = false, int CompactMinM = 0>
 __device__ void finish(GemmRSState s, int epoch, __ppu_bfloat16* output) {
     __ppu_wait_remote_vstcnt(0);
     __ppu_wait_vstcnt(0);
@@ -513,7 +523,7 @@ __device__ void finish(GemmRSState s, int epoch, __ppu_bfloat16* output) {
         if constexpr (OwnerRows)
             packed_sum_rows_outlined<World, M, N, Rank, true>(slots, output);
         else
-            local_reduce<World, rows, M, N, Rank, BlockM, 0, BlockN>(slots, output);
+            local_reduce<World, rows, M, N, Rank, BlockM, 0, BlockN, false, CompactMinM>(slots, output);
     }
 #if __HGGC_ARCH__ == 150
     // Retire payload before publication; overlap only notification ACKs.
@@ -622,7 +632,6 @@ template <int M, int N, int BM, int BN, class Acc, class Mma, class Shape>
 __device__ __forceinline__ void compact_stage(char* scratch, const Acc& acc, const Mma& mma, Shape shape,
                                              int mt, int nt, int row_offset = 0, int col_offset = 0) {
     using namespace cute;
-    static_assert(BM * BN * 2 <= DG_GEMM_RS_SHARED_BUDGET, "compact output exceeds native shared storage");
     auto coords = mma.get_slice((threadIdx.x / 32) * 32).partition_C(make_identity_tensor(take<0, 2>(shape)));
     auto shared = reinterpret_cast<uint32_t*>(scratch);
     const int lane = threadIdx.x % 32;
@@ -787,12 +796,12 @@ __device__ __forceinline__ void compact_emit(GemmRSState s, int epoch, char* scr
 
 // Both GEMM mainloops produce final FP32 accumulators. Convert exactly once
 // and send native MMA packets to their row owner.
-template <int M, int N, int World, int Rank, class Acc, class Mma, class Shape, class Storage>
+template <int M, int N, int World, int Rank, int CompactMinM = 0, class Acc, class Mma, class Shape, class Storage>
 __device__ void store_packets(Storage s, int epoch, Acc const& acc, Mma const& mma, Shape shape, int m_tile,
                               int n_tile, char* scratch = nullptr) {
     using namespace cute;
 #if __HGGC_ARCH__ == 150
-    if constexpr (compact_output_packets<World, M, size<0>(Shape{}), size<1>(Shape{})>()) {
+    if constexpr (compact_output_packets<World, M, size<0>(Shape{}), size<1>(Shape{}), CompactMinM>()) {
         constexpr int BM = size<0>(Shape{}), BN = size<1>(Shape{});
         compact_begin();
         compact_stage<M, N, BM, BN>(scratch, acc, mma, shape, m_tile, n_tile);
@@ -872,7 +881,7 @@ __device__ void store_packets(Storage s, int epoch, Acc const& acc, Mma const& m
     }
 }
 
-template <int M, int N, int World, int Rank, int BM, int BN, bool ScratchOwner = false>
+template <int M, int N, int World, int Rank, int BM, int BN, bool ScratchOwner = false, int CompactMinM = 0>
 __device__ void finish_column_tail(GemmRSState state, int epoch, __ppu_bfloat16* output, const char* scratch = nullptr) {
     static_assert(M <= BM && BN % 16 == 0);
     constexpr int columns = (N + BN - 1) / BN;
@@ -911,7 +920,7 @@ __device__ void finish_column_tail(GemmRSState state, int epoch, __ppu_bfloat16*
         }
         for (int column = blockIdx.x + first * gridDim.x; column < columns; column += step * gridDim.x) {
             wait_flags<World, Rank, SingleWarp>(flags + (World + column) * 32, epoch, capacity * 32);
-            local_reduce<World, rows, M, N, Rank, BM, BN, BN, SingleWarp>(slots, output, column * BN);
+            local_reduce<World, rows, M, N, Rank, BM, BN, BN, SingleWarp, CompactMinM>(slots, output, column * BN);
         }
     };
     if constexpr (ScratchOwner) {
@@ -927,7 +936,7 @@ __device__ void finish_column_tail(GemmRSState state, int epoch, __ppu_bfloat16*
 #endif
     }
     if (!use_scratch) {
-        if constexpr (World >= 8 && M / World < 3 && compact_output_packets<World, M, BM, BN>()) {
+        if constexpr (World >= 8 && M / World < 3 && compact_output_packets<World, M, BM, BN, CompactMinM>()) {
             // Each warp can consume a different ready column of a small shard.
             if (columns >= 2 * gridDim.x)
                 reduce_columns(cute::true_type{});
@@ -948,11 +957,11 @@ __device__ void finish_column_tail(GemmRSState state, int epoch, __ppu_bfloat16*
 }
 
 // Complete M tiles can consume columns with whole reduction groups.
-template <int M, int N, int World, int Rank, int BM, int BN>
+template <int M, int N, int World, int Rank, int BM, int BN, int CompactMinM = 0>
 __device__ void finish_tiles(GemmRSState state, int epoch, __ppu_bfloat16* output, const char* scratch = nullptr) {
 #if __HGGC_ARCH__ == 150
     if constexpr (single_packet_scratch<M, N, World, BM, BN>()) {
-        finish_column_tail<M, N, World, Rank, BM, BN, true>(state, epoch, output, scratch);
+        finish_column_tail<M, N, World, Rank, BM, BN, true, CompactMinM>(state, epoch, output, scratch);
         return;
     }
 
@@ -961,19 +970,14 @@ __device__ void finish_tiles(GemmRSState state, int epoch, __ppu_bfloat16* outpu
     constexpr int columns_per_group = GemmRSPackets<M / World>::Rows == 16 ? 32 : 16;
     if constexpr (M <= BM && BN % 16 == 0 &&
                   (World == 2 || BN % columns_per_group == 0 || !GemmRSPackets<M / World>::Aligned)) {
-        finish_column_tail<M, N, World, Rank, BM, BN>(state, epoch, output);
+        finish_column_tail<M, N, World, Rank, BM, BN, false, CompactMinM>(state, epoch, output);
         return;
     }
 #endif
-    finish<M, N, World, Rank, BM, BN>(state, epoch, output);
+    finish<M, N, World, Rank, BM, BN, false, false, CompactMinM>(state, epoch, output);
 }
 
-} // namespace deep_gemm::gemm_comm
-
-
-#if defined(DG_GEMM_RS_M) && defined(DG_GEMM_RS_WORLD) && defined(DG_GEMM_RS_RANK)
-namespace deep_gemm::gemm_comm {
-template <class Copy, class Mma, class Shape, int SharedPackets, int N, int Threads = cute::size(Mma{}),
+template <class Problem, class Copy, class Mma, class Shape, int SharedPackets, int N, int Threads = cute::size(Mma{}),
           int LocalM = 0, bool MaskN = false>
 struct GemmRSSendCopy : Copy {
     const uint4* staging = nullptr;
@@ -985,7 +989,7 @@ struct GemmRSSendCopy : Copy {
     int64_t base_offset = 0;
     static constexpr int Packets = cute::size<0>(Shape{}) * cute::size<1>(Shape{}) / Threads / 8;
     static constexpr int SharedPacketCount = SharedPackets;
-    static constexpr bool ReuseOwnerAddress = DG_GEMM_RS_WORLD > 2 && LocalM % 16 != 0 &&
+    static constexpr bool ReuseOwnerAddress = Problem::World > 2 && LocalM % 16 != 0 &&
                                               LocalM >= 2 * cute::size<0>(Shape{});
     static constexpr int Warps = Threads / 32;
     static_assert(SharedPackets % 2 == 0);
@@ -1022,8 +1026,8 @@ struct GemmRSSendCopy : Copy {
             if (col >= n_remaining)
                 return;
         if constexpr (LocalM > 0) {
-            if constexpr (DG_GEMM_RS_M % cute::size<0>(Shape{}) != 0)
-                if (row + m_offset >= DG_GEMM_RS_M)
+            if constexpr (Problem::M % cute::size<0>(Shape{}) != 0)
+                if (row + m_offset >= Problem::M)
                     return;
             if constexpr (LocalM % 16 != 0) {
                 if constexpr (ReuseOwnerAddress) {
@@ -1033,7 +1037,7 @@ struct GemmRSSendCopy : Copy {
                         return;
                     }
                 }
-                store_owner_packet<DG_GEMM_RS_M, N, DG_GEMM_RS_WORLD, DG_GEMM_RS_RANK>(
+                store_owner_packet<Problem::M, N, Problem::World, Problem::Rank>(
                     *this, base_offset, row + m_offset, N - n_remaining + col, payload);
                 return;
             }
@@ -1071,10 +1075,10 @@ struct GemmRSSendCopy : Copy {
         }
     }
 };
-template <bool SplitAIU = true, class CA, class Mma, class Shape, int SharedPackets, int N,
+template <bool SplitAIU = true, class Problem, class CA, class Mma, class Shape, int SharedPackets, int N,
           int Threads, int LocalM, bool MaskN, class SEa, class SLa, class DEa,
           class DLa, class CB, class SEb, class SLb, class DEb, class DLb>
-__device__ __forceinline__ void copy_aiu(const GemmRSSendCopy<CA, Mma, Shape, SharedPackets, N, Threads, LocalM, MaskN>& a,
+__device__ __forceinline__ void copy_aiu(const GemmRSSendCopy<Problem, CA, Mma, Shape, SharedPackets, N, Threads, LocalM, MaskN>& a,
                                          const cute::Tensor<SEa, SLa>& sa, cute::Tensor<DEa, DLa>&& da, const CB& b,
                                          const cute::Tensor<SEb, SLb>& sb, cute::Tensor<DEb, DLb>&& db, int& warp) {
     cute::copy_aiu<SplitAIU>(static_cast<const CA&>(a), sa, static_cast<cute::Tensor<DEa, DLa>&&>(da), b, sb,
@@ -1082,7 +1086,5 @@ __device__ __forceinline__ void copy_aiu(const GemmRSSendCopy<CA, Mma, Shape, Sh
     a.progress();
 }
 
-} // namespace deep_gemm::gemm_comm
-#endif // GEMM/RS launch geometry
-
 #endif // defined(__HGGC__)
+} // namespace deep_gemm::gemm_comm

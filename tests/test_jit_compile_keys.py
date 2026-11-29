@@ -436,7 +436,7 @@ int fp8_block_rs_checks() {
         const auto native = FP8GemmRuntime::generate_impl({args.launch_info, args.launch_args, args.kernel_params});
         const auto fused = Runtime::generate_impl(args);
         TORCH_CHECK(native.find("using GemmKernel = DeepGemmUniversal<") != std::string::npos &&
-                    native.find("cute::Shape<cute::_1,cute::_128,cute::_128>") != std::string::npos,
+                    native.find("cute::Shape<cute::_1,cute::Int<128>,cute::_128>") != std::string::npos,
                     "fusion changed the native blockwise generator");
         TORCH_CHECK(fused.find("using GemmKernel = gemm_comm::Fp8BlockwiseGemmRS<") != std::string::npos &&
                     fused.find(fmt::format("cute::Shape<cute::_1,cute::Int<{}>,cute::_128>", bn == 192 ? 64 : 128)) !=

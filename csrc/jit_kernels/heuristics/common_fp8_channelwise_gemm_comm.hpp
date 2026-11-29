@@ -2,18 +2,18 @@
 
 #include "common_int8.hpp"
 #include "common_gemm_comm.hpp"
+#include <cstdlib>
 
 namespace deep_gemm::gemm_comm {
 
-// Share sender admission between input-stage planning and runtime selection.
-inline bool can_pipeline_channelwise_gemm_rs(const ConfigTuple& config, int m, int world) {
+inline bool can_pipeline_channelwise_gemm_rs(const GemmCommTileConfig& config, int m, int world) {
     const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
     return world > 1 && m >= bm && (m > bm || (m / world) % 16 == 0) &&
            m / world >= 16 && stages >= 3;
 }
 
 struct ChannelwiseGemmRSTileResources {
-    Fp8GemmRSTile tile;
+    GemmCommTile tile;
     std::tuple<int, int, int> smem;
 
     int warps() const {
@@ -27,13 +27,13 @@ struct ChannelwiseGemmRSTileResources {
 };
 
 inline Fp8GemmRSConfig get_channelwise_gemm_rs_config(int m, int n, int k, int world,
-                                                      std::optional<ConfigTuple> configs, const std::string& tile_policy) {
-    auto tile = get_gemm_rs_tile(configs);
+                                                      std::optional<GemmCommTileConfig> configs, const std::string& tile_policy) {
+    auto tile = get_gemm_comm_tile(configs);
     const int sm_budget = configs ? std::get<0>(*configs) : get_num_sms();
     validate_gemm_rs_shape(m, n, k, world, false);
     TORCH_CHECK(tile_policy == "rs_aware" || tile_policy == "native", "channelwise tile_policy must be rs_aware or native");
     TORCH_CHECK(is_ppu1v5_device(), "channelwise FP8 GEMM/RS requires PPU0015");
-    ConfigTuple config;
+    GemmCommTileConfig config;
     if (!tile) {
         auto native_tile = deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
                                                              deep_gemm_lut::RuntimeLutKind::FP8Channelwise);
@@ -41,7 +41,7 @@ inline Fp8GemmRSConfig get_channelwise_gemm_rs_config(int m, int n, int k, int w
             native_tile = deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal);
         if (native_tile) {
             const auto [bm, bn, bk, wm, wn, stages] = *native_tile;
-            tile = Fp8GemmRSTile{bm, bn, bk, wm, wn, stages};
+            tile = GemmCommTile{bm, bn, bk, wm, wn, stages};
         } else {
             config = deep_gemm_int8::get_best_configs_dense_ppu1v5(m, n, k, 1, sm_budget);
         }
@@ -79,7 +79,7 @@ inline Fp8GemmRSConfig get_channelwise_gemm_rs_config(int m, int n, int k, int w
         }
     }
 
-    const auto estimate = [&](const Fp8GemmRSTile& candidate) {
+    const auto estimate = [&](const GemmCommTile& candidate) {
         const auto& [rows, columns, input_k, warp_m, warp_n, depth] = candidate;
         return ChannelwiseGemmRSTileResources{candidate,
             deep_gemm_int8::get_smem_config(depth, k, rows, columns, input_k, 1)};
@@ -761,6 +761,217 @@ inline Fp8GemmRSConfig get_channelwise_gemm_rs_config(int m, int n, int k, int w
             use_tile(balanced);
     }
     return finish();
+}
+
+// Choose between resident peer producers and chunk-ready CE packets using
+// padded compute waves, owner alignment, and the native input/register box.
+template <class Select, class Decode>
+inline Fp8GemmAGConfig select_channelwise_gemm_ag_config(int m, int n, int k, int world,
+        GemmCommTileConfig config, int cus, const Select& select, const Decode& decode) {
+    const Fp8GemmAGResources r{m, n, k, world, cus};
+    const GemmCommTileConfig native = config;
+    auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    const bool promote = k > 4096;  // Native FP8 accumulator promotion contract.
+    if (r.rows() % bm == 0) {
+        // Fill a single compute wave with wider columns when registers fit.
+        const int slots = cus / ceil_div(m, bm), column_warps = bn / wn;
+        if (slots) {
+            const int width = column_warps * 16 * ceil_div(n, column_warps * 16 * slots);
+            const int warp_n = width / column_warps;
+            if (width > bn && warp_n <= 2 * wm &&
+                    r.fits_registers(wm, warp_n, promote ? 2 : 1, (bm / wm) * column_warps)) {
+                for (int depth = stages; depth >= 2; --depth) {
+                    auto candidate = r.tile(select, bm, width, bk, wm, warp_n, depth);
+                    if (!candidate) continue;
+                    if (r.cost(*candidate) < r.cost(config)) config = *candidate;
+                    break;
+                }
+            }
+        }
+    }
+    // Compare bounded row reuse against the native input box. Partial global
+    // rows may use a three-atom tile; complete grids can reuse two row tiles.
+    const int native_bm = std::get<1>(native), native_bn = std::get<2>(native);
+    const int native_wm = std::get<4>(native), native_wn = std::get<5>(native);
+    const int native_stages = std::get<6>(native);
+    if (promote && m > 128 && k / bk > 2 * native_stages) {
+        for (int tm : {3 * native_bm / 2, 2 * native_bm}) {
+            const int twm = tm / (native_bm / native_wm), columns = native_bn / native_wn;
+            if (tm > 512 || twm % 16 || twm > 128) continue;
+            for (int tn : {native_bn / 2, 3 * native_bn / 4, native_bn}) {
+                const int twn = tn / columns;
+                if (tn % 16 || twn % 16 || !r.fits_registers(twm, twn, promote ? 2 : 1,
+                                                          (tm / twm) * columns)) continue;
+                for (int depth = native_stages; depth >= 2; --depth) {
+                    auto candidate = r.tile(select, tm, tn, bk, twm, twn, depth);
+                    if (!candidate || std::get<0>(std::get<7>(*candidate)) > std::get<0>(std::get<7>(native))) continue;
+                    if (r.cost(*candidate, 2) < r.cost(config, 2) && r.cost(*candidate, 2) < 0.97 * r.cost(native, 2))
+                        config = *candidate;
+                    break;
+                }
+            }
+        }
+    }
+    // The shared adaptive selector also balances partial prefill row grids.
+    // The same register and padded-work gates apply at every M.
+    if (auto candidate = decode(); candidate && r.cost(*candidate) < 0.97 * r.cost(config))
+        config = *candidate;
+    if (m <= fp8_ag_peer_m_limit(world, k)) {
+        const auto parts_for = [&](const GemmCommTileConfig& tile) {
+            const auto& [cu, tm, tn, tk, twm, twn, depth, bytes] = tile;
+            const int warps = (tm / twm) * (tn / twn);
+            return gemm_comm_floor_power_of_two(std::max(1, std::min({promote ? 4 : 2,
+                (promote ? 16 : 8) / warps, tk / (promote ? 64 : 128)})));
+        };
+        const auto packet = [&](const GemmCommTileConfig& tile) {
+            const auto& [cu, tm, tn, tk, twm, twn, depth, bytes] = tile;
+            auto plan = Fp8GemmAGConfig::packet(tile, r.rows());
+            plan.late_wait = true; plan.promotion = promote ? 2 : 0;
+            plan.rank_packet = r.rows() % tm == 0 && tm % 32 == 0;
+            if (promote && tk % 128 == 0 && r.tiles(tile) <= cus && (tm / twm) * (tn / twn) <= 8) plan.warp_k = 2;
+            return plan;
+        };
+        const bool native_peer = r.tiles(native) <= cus && int64_t(r.rows()) * k <= 96 * 1024;
+        // The established two-stage promoted path already shares its producer
+        // window with math. Retain it before considering a new resident box.
+        if (!native_peer && promote && stages == 2) return packet(config);
+        if (r.tiles(native) + world <= cus) {
+            if (!native_peer) return packet(config);
+            GemmCommTileConfig peer = native;
+            int parts = parts_for(peer);
+            const int warps = (native_bm / native_wm) * (native_bn / native_wn);
+            int capacity = warps * parts / (promote ? 2 : 1);
+            // Merge input slices only to remove an extra producer row round.
+            // One-round producers keep their smaller K tile and avoid reduction.
+            if (std::get<3>(peer) == 128 && native_stages >= 4 && warps <= 4 && r.rows() > capacity) {
+                if (auto candidate = r.tile(select, native_bm, native_bn, 256,
+                                             native_wm, native_wn, ceil_div(native_stages, 2))) {
+                    peer = *candidate; parts = parts_for(peer);
+                    capacity = warps * parts / (promote ? 2 : 1);
+                }
+            }
+            if (ceil_div(r.rows(), capacity) > std::get<6>(peer)) return packet(peer);
+            return Fp8GemmAGConfig::peer(peer, Fp8GemmAGProducer::Peer, parts, promote ? 2 : 0);
+        }
+        // Keep a selected compute box that admits its producers. Also compare
+        // native column balance with whole-row reuse inside the same wave.
+        const int target = std::max(1, (cus - world) / ceil_div(m, native_bm));
+        const int width = ceil_div(n, target * native_wn) * native_wn;
+        const int row_factor = ceil_div(m, native_bm);
+        const auto producer_fits = [&](const GemmCommTileConfig& tile) {
+            const auto& [cu, tm, tn, tk, twm, twn, depth, bytes] = tile;
+            const int parts = parts_for(tile), warps = (tm / twm) * (tn / twn);
+            const int capacity = warps * parts / (promote ? 2 : 1);
+            return capacity > 0 && (!promote || (warps * parts % 2 == 0 && warps * parts <= 16)) &&
+                ceil_div(r.rows(), capacity) <= depth && int64_t(r.rows()) * k <= 96 * 1024;
+        };
+        std::optional<GemmCommTileConfig> best;
+        if ((bm / wm) * (bn / wn) <= 8 && r.tiles(config) + world <= cus && producer_fits(config)) best = config;
+        const auto score = [&](const GemmCommTileConfig& tile) {
+            const auto& [cu, tm, tn, tk, twm, twn, depth, bytes] = tile;
+            const int count = r.tiles(tile) + world;
+            return std::make_tuple(ceil_div(count, cus) * double(tm) * tn +
+                16.0 * count * (tm + tn) / cus, -depth * tk, std::abs(tk - std::get<3>(native)));
+        };
+        for (const auto& [box, reuse_rows] : {
+                std::pair{std::array{native_bm, native_bn, native_wm, native_wn}, false},
+                std::pair{std::array{native_bn, native_bm, native_wn, native_wm}, false},
+                std::pair{std::array{native_bm, std::max(native_bn, width), native_wm, native_wn}, false},
+                std::pair{std::array{row_factor * native_bm, native_bn, row_factor * native_wm, native_wn}, true}}) {
+            const auto [tm, tn, twm, twn] = box;
+            const int warps = (tm / twm) * (tn / twn);
+            if (tm > 512 || tn > 512 || twm > 128 || warps > 32 || (reuse_rows && warps > 8) ||
+                    ceil_div(m, tm) * tm > ceil_div(m, native_bm) * native_bm ||
+                    ceil_div(m, tm) * ceil_div(n, tn) + world > cus ||
+                    !r.fits_registers(twm, twn, promote ? 2 : 1, warps)) continue;
+            for (int tk : {std::get<3>(native), std::max(128, std::get<3>(native) / 2), 2 * std::get<3>(native)}) {
+                if (k % tk || (tk > std::get<3>(native) && warps > 8)) continue;
+                for (int depth = native_stages; depth >= 2; --depth) {
+                    auto candidate = r.tile(select, tm, tn, tk, twm, twn, depth);
+                    if (!candidate || (reuse_rows && !producer_fits(*candidate))) continue;
+                    if (!best || score(*candidate) < score(*best)) best = *candidate;
+                    break;
+                }
+            }
+        }
+        if (!best) return native_peer ?
+            Fp8GemmAGConfig::peer(native, Fp8GemmAGProducer::Peer, parts_for(native), promote ? 2 : 0) : packet(config);
+        if (!producer_fits(*best)) return packet(*best);
+        return Fp8GemmAGConfig::peer(*best, Fp8GemmAGProducer::Peer, parts_for(*best), promote ? 2 : 0);
+    }
+    const int count = r.tiles(config), warps = (bm / wm) * (bn / wn);
+    const bool coarse = bm > native_bm;
+    const bool rank = r.rows() % bm == 0 && bm % 32 == 0 && !(world == 2 && coarse);
+    int chunk = coarse && world == 2 ? 2 * bm :
+        rank ? ceil_div(std::max(256, bm), bm) * bm : std::max(256, bm);
+    // Avoid a full publication block followed by a one-row remainder.
+    if (!rank && chunk < r.rows() && r.rows() <= 2 * chunk) chunk = ceil_div(r.rows(), 2);
+    auto plan = Fp8GemmAGConfig::packet(config, std::min(r.rows(), chunk));
+    plan.rank_packet = rank; plan.late_wait = true;
+    plan.promotion = promote ? 2 : 0;
+    if (promote && bk % 128 == 0 && count <= cus && warps <= 8) plan.warp_k = 2;
+    const int local_tiles = (r.rows() / bm) * ceil_div(n, bn);
+    const bool whole = world == 2 && r.rows() == bm;
+    plan.local_wave = rank && (world >= 4 || whole) &&
+        count + world >= (whole && bm >= 256 ? cus : 2 * cus) &&
+        cus <= 2 * local_tiles + (whole ? world : 0) && 2 * local_tiles <= 4 * cus;
+    if (!plan.local_wave && k / bk <= 2 * stages && stages > 2) {
+        if (auto candidate = r.tile(select, bm, bn, bk, wm, wn, 2))
+            plan.config = *candidate;
+    }
+    if (coarse && world - 1 >= stages) plan.chunk_rows = std::min(r.rows(), 2 * bm);
+    return plan;
+}
+
+inline std::optional<GemmCommTileConfig> get_channelwise_gemm_ag_decode_config(int m, int n, int k, int world, Fp8GemmAGPromotion promote) {
+    if (!is_ppu1v5_device())
+        return std::nullopt;
+    const auto env = std::getenv("DG_INT8_ADAPTIVE");
+    if (env && std::string_view(env) == "0")
+        return std::nullopt;
+    validate_fp8_ag_shape(m, n, k, world);
+    const auto native = get_fp8_gemm_ag_native_config(m, n, k, world, true, std::nullopt, promote);
+    try {
+        const auto adaptive = get_fp8_gemm_ag_native_config(m, n, k, world, true,
+            promote(
+                deep_gemm_int8::get_adaptive_configs_int8(m, n, k, get_num_sms()), k, m, n), promote);
+        const Fp8GemmAGResources resources{m, n, k, world, get_num_sms()};
+        const int wm = std::get<4>(adaptive), wn = std::get<5>(adaptive);
+        const int warps = (std::get<1>(adaptive) / wm) * (std::get<2>(adaptive) / wn);
+        // Adaptive geometry must repay its extra producers and padding.
+        if (resources.fits_registers(wm, wn, k > 4096 ? 2 : 1, warps) &&
+                resources.cost(adaptive) < 0.97 * resources.cost(native))
+            return adaptive;
+    } catch (const c10::Error&) {
+        // Adaptive GEMM may propose a tile that cannot satisfy the AG layout.
+    }
+    return std::nullopt;
+}
+
+inline Fp8GemmAGConfig select_channelwise_gemm_ag_config(int m, int n, int k, int world,
+                                                    Fp8GemmAGPromotion promote) {
+    validate_fp8_ag_shape(m, n, k, world);
+    TORCH_CHECK(k <= 8192 && k % 512 == 0, "BF16-input FP8 AllGather requires K512 up to 8192");
+    const int cus = get_num_sms();
+    if (m / world > 32768 || cus <= world)
+        return Fp8GemmAGConfig::native(std::nullopt, std::min(m / world, 1024));
+    const auto select = [&](const GemmCommTileConfig& config) {
+        const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+        const Fp8GemmAGResources resources{m, n, k, world, cus};
+        TORCH_CHECK(resources.fits_registers(wm, wn, k > 4096 ? 2 : 1, (bm / wm) * (bn / wn)),
+                    "automatic AG refinement exceeds the promoted register budget");
+        // Preserve the native promoted row-fragment limit; column rectangles
+        // are admitted by the explicit register box above.
+        if (k > 4096 && wm > wn) {
+            const auto promoted = promote(config, k, m, n);
+            TORCH_CHECK(get_gemm_comm_tile(promoted) == get_gemm_comm_tile(config),
+                        "automatic AG refinement exceeds native FP8 promotion geometry");
+        }
+        return get_fp8_gemm_ag_native_config(m, n, k, world, true, config, promote);
+    };
+    const auto decode = [&] { return get_channelwise_gemm_ag_decode_config(m, n, k, world, promote); };
+    const auto config = get_fp8_gemm_ag_native_config(m, n, k, world, true, std::nullopt, promote);
+    return select_channelwise_gemm_ag_config(m, n, k, world, config, cus, select, decode);
 }
 
 } // namespace deep_gemm::gemm_comm

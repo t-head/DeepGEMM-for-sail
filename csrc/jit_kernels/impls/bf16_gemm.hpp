@@ -168,7 +168,10 @@ public:
         }
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(const Args &args,
+                                     std::string_view header = "deep_gemm/impls/bf16_gemm_cutlass3.cuh",
+                                     std::string_view kernel = "cutlass::gemm::kernel::DeepGemmUniversal",
+                                     std::string_view kernel_arguments = "") {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
         // Match the host Params union member selected by to_underlying_arguments_rtc.
@@ -182,11 +185,11 @@ public:
                                                         : sizeof(args.kernel_params.no_tsm);
         return fmt::format(
             R"(
-#include <deep_gemm/impls/bf16_gemm_cutlass3.cuh>
+#include <{23}>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/epilogue/bf16_add_c.cuh>
 #include <deep_gemm/epilogue/grouped_bf16_stage_c.cuh>
-{23}namespace deep_gemm {{
+{26}namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
 
@@ -309,7 +312,7 @@ using CollectiveEpilogue = typename cutlass::platform::conditional<
 >::type;
 
 using TileScheduler = DeepGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N * N_EXPAND, NUM_GROUPS>;
-using GemmKernel = cutlass::gemm::kernel::DeepGemmUniversal<
+using GemmKernel = {24}<{25}
     Shape<int,int,int,int>,
     {21},
     CollectiveEpilogue,
@@ -337,9 +340,9 @@ __global__ void {12}(
 }}
 }}
 )",
-            cute::get<1>(problem_shape), cute::get<2>(problem_shape),
-            args.launch_info.block_m, args.launch_info.block_n, args.launch_info.block_k, args.launch_info.num_groups,
-            args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.num_stages, args.launch_info.gemm_type,
+            cute::get<1>(problem_shape), cute::get<2>(problem_shape), args.launch_info.block_m,
+            args.launch_info.block_n, args.launch_info.block_k, args.launch_info.num_groups, args.launch_info.warp_m,
+            args.launch_info.warp_n, args.launch_info.num_stages, args.launch_info.gemm_type,
             args.launch_info.kernel_strategy, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_name,
             hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
             with_tsm_epilogue, host_params_size,
@@ -349,6 +352,7 @@ __global__ void {12}(
             stage_c ? "Bf16StagedCEpilogueNoTsm<CollectiveEpilogue_noTsm, BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SHAPE_K>" :
             with_c  ? "Bf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm>" :
             ScalarNoC ? "Bf16ScalarEpilogueNoTsm<CollectiveEpilogue_noTsm>" : "CollectiveEpilogue_noTsm",
+            header, kernel, kernel_arguments,
             ScalarNoC ? "#include <deep_gemm/epilogue/bf16_scalar.cuh>\n" : "");
     }
 
@@ -476,7 +480,10 @@ public:
                                info.b_cache_policy, info.nonpersistent);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(const Args &args,
+                                     std::string_view header = "deep_gemm/impls/bf16_gemm_cute_free.cuh",
+                                     std::string_view kernel = "BF16GemmCuteFreeKernel",
+                                     std::string_view kernel_arguments = "") {
         const auto& info = args.launch_info;
         const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
         const bool is_aligned_n = (shape_n % info.block_n == 0);
@@ -485,13 +492,13 @@ public:
 
         return fmt::format(
             R"(
-#include <deep_gemm/impls/bf16_gemm_cute_free.cuh>
+#include <{16}>
 
 namespace deep_gemm {{
 
 using GemmTypeTag = std::integral_constant<GemmType, GemmType::{0}>;
 
-using Kernel = BF16GemmCuteFreeKernel<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}>;
+using Kernel = {17}<{18}{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}>;
 
 }} // namespace deep_gemm
 
@@ -504,18 +511,12 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
   kernel(params, smem);
 }}
 )",
-            info.gemm_type,
-            info.block_m, info.block_n, info.block_k,
-            info.warp_m, info.warp_n, info.warp_k, info.num_stages,
-            info.dense_s2_opt ? "true" : "false",
-            is_aligned_n ? "true" : "false",
-            info.kernel_name,
+            info.gemm_type, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.warp_k,
+            info.num_stages, info.dense_s2_opt ? "true" : "false", is_aligned_n ? "true" : "false", info.kernel_name,
             info.overlap_prologue ? "true" : "false",
-            std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
-            use_packed_store ? "true" : "false",
-            info.b_cache_policy, info.nonpersistent ? "true" : "false");
+            std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t", use_packed_store ? "true" : "false",
+            info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel, kernel_arguments);
     }
-
 };
 
 // Dense GEMV (m == 1) JIT runtime. Host-side mirror of the device GemvDenseArgs

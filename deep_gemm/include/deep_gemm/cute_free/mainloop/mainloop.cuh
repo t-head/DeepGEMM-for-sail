@@ -143,16 +143,7 @@ struct Mainloop {
   }
 
   static __device__ __forceinline__ void join_input_stage() {
-#if __HGGC_ARCH__ == 150 && defined(DG_BF16_RS_SHARED_PACKETS) && DG_BF16_RS_SHARED_PACKETS > 0 && DG_GEMM_RS_WORLD == 2
-    // The AIU wait still applies at the caller. Drain input loads without
-    // making a shared input-stage join wait on the previous remote output.
-    __ppu_wait_vldcnt(0);
-    __ppu_wait_sldcnt(0);
-    __ppu_wait_tsmcnt(0);
-    __ppu_barrier_sync_nocnt(0, 1);
-#else
     __syncthreads();
-#endif
   }
 
   /// G2S issue point, shared by both unroll shapes. Placed after the MMA of step
