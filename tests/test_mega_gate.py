@@ -604,9 +604,64 @@ def test_mega_gate_sigmoid_infinite_logits() -> None:
         deep_gemm.use_deterministic_algorithms(False)
 
 
+@test_filter(lambda: get_arch_version() in (80, 89))
+@torch.no_grad()
+def test_mega_gate_qwen4_ep() -> None:
+    hidden, topk = 8192, 10
+    for experts, tokens in ((768, 1), (768, 64), (768, 512), (768, 4096),
+                           (1020, 64), (1024, 1), (1024, 512)):
+        inputs = make_inputs(tokens, hidden, experts, with_bias=False, with_physical_map=False)
+        inputs['x'].zero_()
+        inputs['weight'].zero_()
+        # Two exact BF16 products create logits whose FP32 ordering differs from
+        # the tie created by rounding. Include experts in the last N groups.
+        inputs['x'][:, :2] = 1
+        inputs['weight'][:, 0] = -4
+        inputs['weight'][-topk-1:, 0] = 1
+        inputs['weight'][-1, 0] = 2
+        inputs['weight'][-2, 1] = 2**-9
+        outputs = make_outputs(inputs, num_topk=topk)
+        idx, weights = run_mega_gate(inputs, outputs, num_topk=topk,
+                                     num_shared_experts=0, routed_scaling_factor=1.0,
+                                     scoring_func='softmax', round_logits_to_bf16=True)
+        expected = torch.tensor([experts - 1, *range(experts - topk - 1, experts - 2)],
+                                dtype=torch.int64, device='cuda').expand_as(idx)
+        logits = torch.ones_like(weights)
+        logits[:, 0] = 2
+        expected_weights = logits.softmax(dim=-1)
+        assert idx.dtype == torch.int64 and torch.equal(idx, expected)
+        torch.testing.assert_close(weights, expected_weights)
+
+    # With a one-CU budget the producer group cannot co-reside at this width.
+    previous_sms = deep_gemm.get_num_sms()
+    try:
+        deep_gemm.set_num_sms(1)
+        outputs['topk_idx'].fill_(-1)
+        outputs['topk_weights'].zero_()
+        idx, weights = run_mega_gate(inputs, outputs, num_topk=topk, num_shared_experts=0,
+                                     routed_scaling_factor=1.0, scoring_func='softmax',
+                                     round_logits_to_bf16=True)
+        assert torch.equal(idx, expected)
+        torch.testing.assert_close(weights, expected_weights)
+    finally:
+        deep_gemm.set_num_sms(previous_sms)
+
+    # Large enough to use multiple producers. Capture the actual router options.
+    with torch.cuda.graph(graph := torch.cuda.CUDAGraph()):
+        run_mega_gate(inputs, outputs, num_topk=topk, num_shared_experts=0,
+                      routed_scaling_factor=1.0, scoring_func='softmax', round_logits_to_bf16=True)
+    for _ in range(2):
+        outputs['topk_idx'].fill_(-1)
+        outputs['topk_weights'].zero_()
+        graph.replay()
+        assert torch.equal(outputs['topk_idx'], expected)
+        torch.testing.assert_close(outputs['topk_weights'], expected_weights)
+
+
 if __name__ == '__main__':
     test_mega_gate_sigmoid_routing_controls()
     test_mega_gate_softmax_routing_controls()
+    test_mega_gate_qwen4_ep()
     test_mega_gate_sigmoid_infinite_logits()
     test_mega_gate_scoring_modes()
     test_mega_gate_api_contract()

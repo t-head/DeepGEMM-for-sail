@@ -2,6 +2,7 @@
 #include <hggc_runtime.h>
 #include <hggc_bf16.h>
 #include <cooperative_groups.h>
+#include <type_traits>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/layout/mega_gate.cuh>
 #include <deep_gemm/tix/utils.cuh>
@@ -78,12 +79,79 @@ __device__ __forceinline__ float reduced_score(const mega_gate_layout::KernelArg
     return value;
 }
 
+
+// Use native integer min on 810E. 890P also provides a native max.
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
+constexpr bool kMinSoftmaxKey = true;
+#else
+constexpr bool kMinSoftmaxKey = false;
+#endif
+
+template<bool Rounded>
+struct SoftmaxCandidate {
+    using Key = std::conditional_t<Rounded, uint32_t, uint2>;
+    static constexpr uint32_t EmptyScore = kMinSoftmaxKey ? 0xffffffffu : 0u;
+    static constexpr uint32_t IdMask = 0xffffu;
+
+    __device__ static Key encode(uint32_t ordered, uint32_t expert) {
+        const uint32_t score = kMinSoftmaxKey ? ~ordered : ordered;
+        if constexpr (Rounded)
+            return (score & 0xffff0000u) | (kMinSoftmaxKey ? expert : IdMask - expert);
+        else
+            return make_uint2(score, expert);
+    }
+
+    __device__ static Key empty() {
+        if constexpr (Rounded) return EmptyScore;
+        else return make_uint2(EmptyScore, 0xffffffffu);
+    }
+
+    __device__ static uint32_t expert(Key key) {
+        if constexpr (!Rounded) return key.y;
+        else return kMinSoftmaxKey ? key & IdMask : IdMask - (key & IdMask);
+    }
+
+    __device__ static float logit(Key key) {
+        uint32_t score;
+        if constexpr (Rounded) score = key;
+        else score = key.x;
+        if constexpr (kMinSoftmaxKey) score = ~score;
+        const uint32_t bits = (score & 0x80000000u) ? score ^ 0x80000000u : ~score;
+        return __uint_as_float(Rounded ? bits & 0xffff0000u : bits);
+    }
+
+    __device__ static bool better(Key a, Key b) {
+        if constexpr (Rounded) return kMinSoftmaxKey ? a < b : a > b;
+        else if (a.x == b.x) return a.y < b.y;
+        else return kMinSoftmaxKey ? a.x < b.x : a.x > b.x;
+    }
+
+    __device__ static bool same(Key a, Key b) {
+        if constexpr (Rounded) return a == b;
+        else return a.y == b.y;
+    }
+
+    __device__ static uint32_t reduce_score(uint32_t score) {
+        if constexpr (kMinSoftmaxKey) return __reduce_min_sync(0xffffffffu, score);
+        else return warp_max_key(score);
+    }
+
+    __device__ static Key winner(Key key) {
+        if constexpr (Rounded) return reduce_score(key);
+        else {
+            const uint32_t score = reduce_score(key.x);
+            return make_uint2(score, __reduce_min_sync(0xffffffffu, key.x == score ? key.y : 0xffffffffu));
+        }
+    }
+};
+
 // Keep each sorted four-entry list's head in a fixed register slot. Ordered
 // keys avoid the per-round float/key round trip and packed-cursor gathers.
-template<int Waves, int Topk>
-__device__ __forceinline__ void select_merge_topk(float (&scores)[Waves * 4], int& selected) {
+template<int Waves, int Topk, bool ReturnLogit = false, bool Rounded = false>
+__device__ __forceinline__ float select_merge_topk(float (&scores)[Waves * 4], int& selected) {
     const int lane = threadIdx.x % 32;
     uint32_t keys[Waves * 4], permutations[Waves];
+    float selected_logit = 0.0f;
     #pragma unroll
     for (int w = 0; w < Waves; ++w) {
         permutations[w] = epilogue::mega_gate::sort4_best_first(
@@ -104,13 +172,26 @@ __device__ __forceinline__ void select_merge_topk(float (&scores)[Waves * 4], in
         #pragma unroll
         for (int w = 0; w < Waves; ++w)
             if (best_wave == w) offered = w*128 + lane*4 + int(permutations[w] & 3);
-        const uint32_t winner_key = warp_max_key(best);
-        const uint32_t winner = __reduce_min_sync(0xffffffff,
-            best == winner_key and best > 0x007fffffu ? (uint32_t(offered) << 5) | uint32_t(lane) : 0xffffffffu);
-        if (lane == output) selected = int(winner >> 5);
+        uint32_t winner_lane;
+        if constexpr (ReturnLogit) {
+            using Candidate = SoftmaxCandidate<Rounded>;
+            const auto winner = Candidate::winner(Candidate::encode(best, offered));
+            const uint32_t expert = Candidate::expert(winner);
+            if (lane == output) {
+                selected = int(expert);
+                selected_logit = Candidate::logit(winner);
+            }
+            winner_lane = (expert / 4) % 32;
+        } else {
+            const uint32_t winner_key = warp_max_key(best);
+            const uint32_t winner = __reduce_min_sync(0xffffffff,
+                best == winner_key and best > 0x007fffffu ? (uint32_t(offered) << 5) | uint32_t(lane) : 0xffffffffu);
+            if (lane == output) selected = int(winner >> 5);
+            winner_lane = winner & 31;
+        }
         #pragma unroll
         for (int w = 0; w < Waves; ++w) {
-            if (lane == int(winner & 31) and best_wave == w) {
+            if (lane == int(winner_lane) and best_wave == w) {
                 #pragma unroll
                 for (int v = 0; v < 3; ++v) keys[w*4+v] = keys[w*4+v+1];
                 keys[w*4+3] = 0x007fffffu;
@@ -118,6 +199,138 @@ __device__ __forceinline__ void select_merge_topk(float (&scores)[Waves * 4], in
             }
         }
     }
+    return selected_logit;
+}
+
+
+// Each row group writes warp-local Top-k lists, then its first warp merges them.
+// Every thread in the CTA must call this helper, including inactive row groups.
+template<int E, int S, int Topk, int Threads, bool Rounded, bool CheckRow, int ScoreBlockTokens,
+         bool HasPhysicalMap, bool HasUnmapped>
+__device__ __forceinline__ void route_softmax_row(
+        const mega_gate_layout::KernelArgs& a, int token, typename SoftmaxCandidate<Rounded>::Key* lists,
+        bool& gate_is_valid) {
+    using Candidate = SoftmaxCandidate<Rounded>;
+    using Key = typename Candidate::Key;
+    constexpr int Warps = Threads / 32, Lists = (E < Threads ? E : Threads) / 32;
+    constexpr int Items = (E + Threads - 1) / Threads;
+    static_assert(Items <= 8 && Warps <= 32 && Topk <= 32);
+    const int tid = threadIdx.x % Threads, lane = tid % 32, warp = tid / 32;
+    const bool active = !CheckRow || token < a.num_tokens;
+    auto load = [&](int expert) -> Key {
+        if (!active || expert >= a.routing.num_routed_experts) return Candidate::empty();
+        float logit = reduced_score<E, S, false, S, ScoreBlockTokens>(a, token, expert);
+        if constexpr (Rounded) logit = __bfloat162float(__float2bfloat16_rn(logit));
+        gate_is_valid &= isfinite(logit);
+        return Candidate::encode(ordered_score_key(logit), expert);
+    };
+    if (Lists == Warps || warp < Lists) {
+        const Key first = load(tid), second = Items > 1 ? load(tid + Threads) : Candidate::empty();
+        Key extra[Items > 2 ? Items - 2 : 1];
+        #pragma unroll
+        for (int j = 2; j < Items; ++j) extra[j - 2] = load(tid + j * Threads);
+        Key head = first, next = second, picked = Candidate::empty();
+        if constexpr (Rounded) {
+            head = kMinSoftmaxKey ? min(first, second) : max(first, second);
+            next = kMinSoftmaxKey ? max(first, second) : min(first, second);
+        } else if (Candidate::better(second, first)) {
+            head = second;
+            next = first;
+        }
+        #pragma unroll
+        for (int i = 0; i < Topk; ++i) {
+            Key best = head;
+            #pragma unroll
+            for (int j = 2; j < Items; ++j) {
+                if constexpr (Rounded)
+                    best = kMinSoftmaxKey ? min(best, extra[j - 2]) : max(best, extra[j - 2]);
+                else if (Candidate::better(extra[j - 2], best))
+                    best = extra[j - 2];
+            }
+            const Key winner = Candidate::winner(best);
+            #pragma unroll
+            for (int j = 2; j < Items; ++j)
+                if (Candidate::same(extra[j - 2], winner)) extra[j - 2] = Candidate::empty();
+            if (lane == i) picked = winner;
+            if (Candidate::same(head, winner)) { head = next; next = Candidate::empty(); }
+        }
+        if (lane < Topk) lists[warp * Topk + lane] = picked;
+    }
+    __syncthreads();
+    if (warp != 0 || !active) return;
+
+    int cursor = 0;
+    Key head = lane < Lists ? lists[lane * Topk] : Candidate::empty(), picked = Candidate::empty();
+    #pragma unroll
+    for (int i = 0; i < Topk; ++i) {
+        const Key winner = Candidate::winner(head);
+        if (lane == i) picked = winner;
+        if (lane < Lists && Candidate::same(head, winner) && i + 1 < Topk)
+            head = lists[lane * Topk + ++cursor];
+    }
+    const float logit = Candidate::logit(picked);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
+    const float score = epilogue::mega_gate::topk_softmax_exp<Topk>(logit, lane);
+#else
+    const float max_logit = __shfl_sync(0xffffffffu, logit, 0);
+    const float score = lane < Topk ? expf(logit - max_logit) : 0.0f;
+#endif
+    gate_is_valid &= epilogue::mega_gate::store_topk_token<Topk, HasUnmapped, HasPhysicalMap, mega_gate_layout::kSoftmaxScore>(
+        a.routing, a.routing.logical_count, token, lane, Candidate::expert(picked), score);
+}
+
+// Keep the low-latency packed-max path for a single row per 890P CTA.
+template<int E, int S, int Topk, int Threads, bool CheckRow>
+__device__ __forceinline__ void route_rounded_softmax_row(
+        const mega_gate_layout::KernelArgs& a, int token, uint32_t* lists, bool& gate_is_valid) {
+    constexpr int Warps = Threads / 32;
+    static_assert(E <= 8 * Threads && E <= 0xffff && Warps <= 32 && Topk <= 32);
+    const int tid = threadIdx.x % Threads, lane = tid % 32, warp = tid / 32;
+    const bool active = !CheckRow || token < a.num_tokens;
+    auto expert_key = [&](int expert) -> uint32_t {
+        if (!active || expert >= a.routing.num_routed_experts) return 0;
+        const float logit = __bfloat162float(__float2bfloat16_rn(reduced_score<E, S>(a, token, expert)));
+        gate_is_valid &= isfinite(logit);
+        return (ordered_score_key(logit) & 0xffff0000u) | (0xffffu - expert);
+    };
+    constexpr int Items = (E + Threads - 1) / Threads;
+    const uint32_t first = expert_key(tid), second = Items > 1 ? expert_key(tid + Threads) : 0;
+    uint32_t extra[Items > 2 ? Items - 2 : 1];
+    #pragma unroll
+    for (int j = 2; j < Items; ++j) extra[j - 2] = expert_key(tid + j * Threads);
+    uint32_t head = max(first, second), next = min(first, second), picked = 0;
+    #pragma unroll
+    for (int i = 0; i < Topk; ++i) {
+        uint32_t best = head;
+        #pragma unroll
+        for (int j = 2; j < Items; ++j) best = max(best, extra[j - 2]);
+        const uint32_t winner = warp_max_key(best);
+        #pragma unroll
+        for (int j = 2; j < Items; ++j)
+            if (extra[j - 2] == winner) extra[j - 2] = 0;
+        if (lane == i) picked = winner;
+        if (head == winner) { head = next; next = 0; }
+    }
+    if (lane < Topk) lists[warp * Topk + lane] = picked;
+    __syncthreads();
+    if (warp != 0 || !active) return;
+
+    int cursor = 0;
+    head = lane < Warps ? lists[lane * Topk] : 0;
+    #pragma unroll
+    for (int i = 0; i < Topk; ++i) {
+        const uint32_t winner = warp_max_key(head);
+        if (lane == i) picked = winner;
+        if (lane < Warps && head == winner && i + 1 < Topk)
+            head = lists[lane * Topk + ++cursor];
+    }
+    const int expert = 0xffffu - (picked & 0xffffu);
+    const uint32_t bits = (picked & 0x80000000u) ? picked ^ 0x80000000u : ~picked;
+    const float logit = __uint_as_float(bits & 0xffff0000u);
+    const float max_logit = __shfl_sync(0xffffffffu, logit, 0);
+    const float score = lane < Topk ? expf(logit - max_logit) : 0.0f;
+    gate_is_valid &= epilogue::mega_gate::store_topk_token<Topk, false, false, mega_gate_layout::kSoftmaxScore>(
+        a.routing, a.routing.logical_count, token, lane, expert, score);
 }
 
 } // namespace mega_gate_detail
@@ -134,15 +347,27 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
     if constexpr (!(Features & kExpertBias)) a.bias = nullptr;
     if constexpr (!(Features & kImageTokenMask)) a.image_token_mask = nullptr, a.image_bias = nullptr;
     if constexpr (!(Features & kSharedExperts)) a.routing.num_shared_experts = 0;
-    constexpr bool UseSigmoid = Features >= 0 and (Features & kSigmoidScore);
-    constexpr bool UseSoftmax = Features >= 0 and (Features & kSoftmaxScore);
-    static_assert(!(UseSigmoid and UseSoftmax), "Sigmoid and softmax scoring are mutually exclusive");
+    constexpr ScoreFunc Score = decode_score_func<Features>();
     // Rank rounded sigmoid scores even without bias so saturation ties use expert ID.
-    const bool score_for_ranking = UseSigmoid or
+    const bool score_for_ranking = Score == kSigmoidScore or
         (Features < 0 ? (a.bias or a.image_token_mask) : bool(Features & (kExpertBias | kImageTokenMask)));
+    constexpr bool RoundLogits = Features >= 0 and (Features & kRoundLogitsToBf16);
     const int lane = threadIdx.x % 32, warp = WarpLocal ? 0 : threadIdx.x / 32;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    constexpr bool single_candidate_path = true;
+    if constexpr (WarpLocal && Features >= 0 && (Features & kTokenMask)) {
+        static_assert(M == 1 && RowGroups == 1);
+        if (!a.mask[token_base]) {
+            store_token_outputs<Topk, HasUnmapped>(a.routing, token_base, lane, -1, 0.0f, -1);
+            return;
+        }
+        a.mask = nullptr;  // This warp has already consumed its single row mask.
+    }
+#else
+    constexpr bool single_candidate_path = !WarpLocal;
+#endif
     // The candidate bound below is specific to sqrtsoftplus.
-    constexpr bool PruneCandidates = !UseSigmoid and !UseSoftmax and !PreActivated and !CompactScores and E >= 256 and ((M >= 32 and M > Warps) or (WarpLocal and Topk * 2 <= E / 32)) and Features >= 0 and (Features & kExpertBias) and !(Features & kImageTokenMask);
+    constexpr bool PruneCandidates = Score == kSqrtSoftplusScore and !PreActivated and !CompactScores and E >= 256 and ((M >= 32 and M > Warps) or (WarpLocal and Topk * 2 <= E / 32)) and Features >= 0 and (Features & kExpertBias) and !(Features & kImageTokenMask);
     constexpr bool CacheBias = Features >= 0 and (Features & kExpertBias) and !(Features & kImageTokenMask) and (M > Warps or WarpLocal);
     float bias_cache[E / 32];
     if constexpr (CacheBias) {
@@ -166,17 +391,9 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
             seed_bias_finite &= expert>=a.routing.num_routed_experts or isfinite(bias);
             if (bias>best_bias) best_bias=bias,offered=expert;
         }
-        // Keep the single-row cooperative path unchanged. Reused rows can
-        // amortize the ordered seed keys across multiple token iterations.
         if constexpr (WarpLocal) {
-            #pragma unroll
-            for (int output=0;output<Topk;++output) {
-                int winner=offered;
-                const float best=tix::reduce_max_sync(best_bias);
-                winner=int(__reduce_min_sync(0xffffffff, best_bias==best and offered>=0?uint32_t(offered):0xffffffffu));
-                if (lane==output) seed_expert=winner,seed_bias=best;
-                if (offered==winner) offered=-1,best_bias=-INFINITY;
-            }
+            seed_expert = offered;
+            seed_bias = best_bias;
         } else {
             uint32_t bias_key = mega_gate_detail::ordered_score_key(best_bias);
             #pragma unroll
@@ -193,7 +410,8 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
     }
     bool worth_pruning = true;
     if constexpr (PruneCandidates) {
-        const float bias_floor = -tix::reduce_max_sync(lane < Topk ? -seed_bias : -INFINITY);
+        const float bias_floor = WarpLocal ? tix::reduce_max_sync(seed_bias) :
+            -tix::reduce_max_sync(lane < Topk ? -seed_bias : -INFINITY);
         int eligible = 0;
         #pragma unroll
         for (int v=0;v<E/32;++v) {
@@ -224,12 +442,16 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
                 device_check(fixed >= 0 and fixed < a.routing.num_routed_experts);
                 selected = int(fixed);
                 value = mega_gate_detail::reduced_score<E,S,CompactScores,ScoreStride,ScoreBlockTokens>(a, token, selected);
-                if constexpr (UseSoftmax && S > 1)
+                if constexpr (RoundLogits)
+                    value = __bfloat162float(__float2bfloat16_rn(value));
+                if constexpr (Score == kSoftmaxScore && (S > 1 || RoundLogits))
                     gate_is_valid &= isfinite(value);
-                if (!UseSoftmax and (!PreActivated or !score_for_ranking)) value = gate_score<UseSigmoid>(value);
+                if constexpr (Score != kSoftmaxScore) {
+                    if (!PreActivated or !score_for_ranking) value = gate_score<Score>(value);
+                }
             }
-            if constexpr (UseSoftmax) value = topk_softmax_exp<Topk>(value, lane);
-            gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, UseSigmoid, UseSoftmax>(a.routing, a.routing.logical_count, token, lane, selected, value);
+            if constexpr (Score == kSoftmaxScore) value = topk_softmax_exp<Topk>(value, lane);
+            gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, Score>(a.routing, a.routing.logical_count, token, lane, selected, value);
             continue;
         }
         const float* bias = a.image_token_mask and a.image_token_mask[token] ? a.image_bias : a.bias;
@@ -249,23 +471,36 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
             const int expert = (v / 4) * 128 + lane * 4 + v % 4;
             values[v] = CompactScores and expert >= a.routing.num_routed_experts ? 0.0f :
                 mega_gate_detail::reduced_score<E,S,CompactScores,ScoreStride,ScoreBlockTokens>(a, token, expert);
-            if constexpr (UseSigmoid && S > 1)
+            if constexpr (RoundLogits)
+                values[v] = __bfloat162float(__float2bfloat16_rn(values[v]));
+            if constexpr (Score == kSigmoidScore && S > 1)
                 gate_is_valid &= expert >= a.routing.num_routed_experts || !isnan(values[v]);
-            if constexpr (UseSoftmax && S > 1)
+            if constexpr (Score == kSoftmaxScore && (S > 1 || RoundLogits))
                 gate_is_valid &= expert >= a.routing.num_routed_experts || isfinite(values[v]);
         }
         if constexpr (PruneCandidates) {
             if (worth_pruning) {
+                float threshold;
                 if constexpr (WarpLocal) {
-                    if (lane < Topk)
+                    // Each lane offers a distinct expert. Their k-th highest actual rank
+                    // lower-bounds the k-th rank across the whole row, including ties.
+                    float rank = -INFINITY;
+                    if (seed_expert >= 0) {
                         seed_logit = mega_gate_detail::reduced_score<E,S,CompactScores,ScoreStride,ScoreBlockTokens>(a, token, seed_expert);
+                        if constexpr (RoundLogits) seed_logit = __bfloat162float(__float2bfloat16_rn(seed_logit));
+                        rank = sqrt_softplus(seed_logit) + seed_bias;
+                    }
+                    #pragma unroll
+                    for (int i = 1; i < Topk; ++i) {
+                        const float best = tix::reduce_max_sync(rank);
+                        const auto ties = __ballot_sync(0xffffffff, rank == best);
+                        if (lane == __ffs(ties) - 1) rank = -INFINITY;
+                    }
+                    threshold = tix::reduce_max_sync(rank);
+                } else {
+                    const float seed_rank = lane < Topk ? sqrt_softplus(seed_logit) + seed_bias : INFINITY;
+                    threshold = -tix::reduce_max_sync(-seed_rank);
                 }
-                float seed_rank = INFINITY;
-                if (lane < Topk) {
-                    seed_rank = sqrt_softplus(seed_logit) + seed_bias;
-
-                }
-                const float threshold = -tix::reduce_max_sync(-seed_rank);
                 uint32_t candidates[Values];
                 int count = 0;
                 #pragma unroll
@@ -306,7 +541,7 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
                         experts[v] = int(item.y);
                         scores[v] = __uint_as_float(item.x);
                     }
-                    if constexpr (!WarpLocal) {
+                    if constexpr (single_candidate_path) {
                         // One candidate per lane: select indices first and
                         // shuffle each output score only once after selection.
                         if (count <= 32) {
@@ -328,7 +563,7 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
                             }
                             const float chosen_score = __shfl_sync(0xffffffff, score, selected_lane);
                             const float selected_score = lane < Topk ? chosen_score : 0.0f;
-                            gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, UseSigmoid>(a.routing, a.routing.logical_count, token, lane, selected, selected_score);
+                            gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, Score>(a.routing, a.routing.logical_count, token, lane, selected, selected_score);
                             continue;
                         }
                     }
@@ -359,34 +594,46 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
                             rank_keys[1]=0x007fffffu;experts[1]=-1;scores[1]=0.0f;
                         }
                     }
-                    gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, UseSigmoid>(a.routing, a.routing.logical_count, token, lane, selected, selected_score);
+                    gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, Score>(a.routing, a.routing.logical_count, token, lane, selected, selected_score);
                     continue;
                 }
             }
         }
-        if (score_for_ranking and !PreActivated) gate_score<UseSigmoid, UseSoftmax>(values, lane, a.routing.num_routed_experts);
+        if (score_for_ranking and !PreActivated) gate_score<Score>(values, lane, a.routing.num_routed_experts);
         #pragma unroll
         for (int v = 0; v < Values; ++v) {
             const int expert = (v / 4) * 128 + lane * 4 + v % 4;
             ranking[v] = expert < a.routing.num_routed_experts ? values[v] + (CacheBias ? bias_cache[v] : (bias ? bias[expert] : 0.0f)) : -INFINITY;
         }
         int selected = -1;
-        if constexpr ((PreActivated and ScoreStride > 1 and M >= 32) or WarpLocal)
-            mega_gate_detail::select_merge_topk<Waves, Topk>(ranking, selected);
-        else
-            select_warp_topk<Waves, Topk>(ranking, selected);
         float value = 0.0f;
-        if constexpr (PreActivated and ScoreStride > 1 and M >= 32) {
-            if (lane < Topk)
-                value = mega_gate_detail::reduced_score<E, 1, CompactScores, ScoreStride, ScoreBlockTokens>(a, token, selected);
-        } else {
-            value = select_warp_expert_value<Waves>(values, selected);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+        // Wider split-score rows can keep the cheaper index-only warp fallback on 890P.
+        constexpr bool return_logit = (S == 1 && RowGroups > 1) ||
+            (WarpLocal && (__HGGC_ARCH__ == 100 || Waves <= 4));
+        if constexpr (return_logit && Score == kSoftmaxScore && Features >= 0 &&
+                      !(Features & (kExpertBias | kImageTokenMask))) {
+            static_assert(E <= 65535);
+            value = mega_gate_detail::select_merge_topk<Waves, Topk, true, RoundLogits>(ranking, selected);
+        } else
+#endif
+        {
+            if constexpr ((PreActivated and ScoreStride > 1 and M >= 32) or WarpLocal)
+                mega_gate_detail::select_merge_topk<Waves, Topk>(ranking, selected);
+            else
+                select_warp_topk<Waves, Topk>(ranking, selected);
+            if constexpr (PreActivated and ScoreStride > 1 and M >= 32) {
+                if (lane < Topk)
+                    value = mega_gate_detail::reduced_score<E, 1, CompactScores, ScoreStride, ScoreBlockTokens>(a, token, selected);
+            } else {
+                value = select_warp_expert_value<Waves>(values, selected);
+            }
         }
         if (!score_for_ranking) {
-            if constexpr (UseSoftmax) value = topk_softmax_exp<Topk>(value, lane);
+            if constexpr (Score == kSoftmaxScore) value = topk_softmax_exp<Topk>(value, lane);
             else if (lane < Topk) value = sqrt_softplus(value);
         }
-        gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, UseSigmoid, UseSoftmax>(a.routing, a.routing.logical_count, token, lane, selected, value);
+        gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, Score>(a.routing, a.routing.logical_count, token, lane, selected, value);
     }
 }
 
@@ -411,10 +658,8 @@ __device__ void ppu_bf16_mega_gate_impl(mega_gate_layout::KernelArgs a) {
     constexpr int Warps = Threads / 32, Groups = E / N, Producers = Groups * S;
     constexpr bool PersistentGroups = Cooperative and Persistent;
     static_assert(Producers == 1 or Cooperative, "Multiple producers require a resident cooperative grid");
-    static_assert(H % (S * K) == 0 and E % N == 0 and E <= 512);
-    constexpr bool UseSigmoid = Features >= 0 and (Features & kSigmoidScore);
-    constexpr bool UseSoftmax = Features >= 0 and (Features & kSoftmaxScore);
-    static_assert(!(UseSigmoid and UseSoftmax), "Sigmoid and softmax scoring are mutually exclusive");
+    static_assert(H % (S * K) == 0 and E % N == 0 and E <= kMaxRoutedExperts);
+    constexpr ScoreFunc Score = decode_score_func<Features>();
     constexpr bool PruneAfterReduction = S > 1 and Groups == 1 and E >= 256 and M >= 32 and M > Warps and
         Features >= 0 and (Features & kExpertBias) and !(Features & kImageTokenMask);
     // Wide-K routers benefit from contiguous rows within each K plane; shorter
@@ -443,7 +688,7 @@ __device__ void ppu_bf16_mega_gate_impl(mega_gate_layout::KernelArgs a) {
     const int tile_stride = PersistentGroups ? gridDim.x / Producers : token_tiles;
     const int rounds = PersistentGroups ? (token_tiles - first_token_tile + tile_stride - 1) / tile_stride : 1;
     bool gate_is_valid = true;
-    const bool check_activated = !UseSigmoid and !UseSoftmax and S == 1 and
+    const bool check_activated = Score == kSqrtSoftplusScore and S == 1 and
         (Features < 0 ? (a.bias or a.image_token_mask) : bool(Features & (kExpertBias | kImageTokenMask)));
     for (int round = 0; round < rounds; ++round) {
     const int token_tile = first_token_tile + round * tile_stride;
@@ -500,7 +745,7 @@ __device__ void ppu_bf16_mega_gate_impl(mega_gate_layout::KernelArgs a) {
                                                expert_base + warp_n * WarpN + ni * 16, lane, r, token, expert);
                 const int64_t score_row = GroupedScores ?
                     (int64_t(token / M) * S + split) * M + token % M : int64_t(token) * S + split;
-                store_checked_scores<UseSigmoid, S>(a, token, expert, a.scratch + score_row * E + expert, lo, hi, check_activated, gate_is_valid);
+                store_checked_scores<Score, S>(a, token, expert, a.scratch + score_row * E + expert, lo, hi, check_activated, gate_is_valid);
             }
         } else {
         epilogue::WarpKReduce<WarpK, WarpsMN, WarpM / 16, WarpN / 16, 8, Stages * (M + N) * K / 2>::run(
@@ -522,7 +767,7 @@ __device__ void ppu_bf16_mega_gate_impl(mega_gate_layout::KernelArgs a) {
                         const int row = token - a.scratch_token_base;
                         const int64_t score_row = GroupedScores ?
                             (int64_t(row / M) * S + split) * M + row % M : int64_t(row) * S + split;
-                        store_checked_scores<UseSigmoid, S>(a, token, expert, a.scratch + score_row * E + expert, acc[mi][ni][r],
+                        store_checked_scores<Score, S>(a, token, expert, a.scratch + score_row * E + expert, acc[mi][ni][r],
                                              acc[mi][ni][r + 1], check_activated, gate_is_valid);
                     }
                 }
@@ -545,6 +790,61 @@ __device__ void ppu_bf16_mega_gate_impl(mega_gate_layout::KernelArgs a) {
                                     false, S, false, Features, 1, false, Producers>(a, token_base, gate_is_valid, producer);
         } else {
         constexpr int RowsPerProducer = (M + Producers - 1) / Producers;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+        constexpr bool Rounded = Features & kRoundLogitsToBf16;
+        using Key = typename mega_gate_detail::SoftmaxCandidate<Rounded>::Key;
+        constexpr int max_items = parallel_topk_items_per_lane(Features);
+        constexpr bool ListsFit = Stages * (M + N) * K * 2 >= Warps * Topk * sizeof(Key);
+#if __HGGC_ARCH__ == 100
+        if constexpr (max_items > 0 && !PersistentGroups && M <= Producers * 4 && E <= Threads * 2 &&
+                      Warps > 1 && Warps <= 32 && Stages * (M + N) * K * 2 >= Warps * Topk * sizeof(uint2) &&
+                      Stages * (M + N) * K * 2 >= E * sizeof(float)) {
+            auto route = [&](int token) {
+                mega_gate_detail::route_softmax_row<E, S, Topk, Threads, Rounded, false,
+                    GroupedScores ? M : 1, HasPhysicalMap, HasUnmapped>(
+                        a, token, reinterpret_cast<Key*>(smem), gate_is_valid);
+            };
+            if constexpr (M <= Producers) {
+                const int token = token_base + producer;
+                if (producer < M && token < a.num_tokens) route(token);
+            } else {
+                // After grid sync all scores are visible. Share a short tail across
+                // CTAs only when that removes an entire Top-k pass from the busiest CTA.
+                constexpr int passes = (M + Producers - 1) / Producers;
+                const int tokens = int(a.num_tokens);
+                const bool share_tail = tokens > M && int64_t(passes-1) * gridDim.x >= tokens;
+                const int first = share_tail ? int(blockIdx.x) : token_base + producer;
+                const int stride = share_tail ? int(gridDim.x) : Producers;
+                const int end = share_tail || tokens < token_base + M ? tokens : token_base + M;
+                for (int token = first; token < end; token += stride) {
+                    route(token);
+                    if (token + stride < end) __syncthreads();
+                }
+            }
+            break;
+        }
+#elif __HGGC_ARCH__ == 150
+        constexpr int RowThreads = (Warps / RowsPerProducer) * 32;
+        if constexpr (!HasPhysicalMap && !HasUnmapped && !PersistentGroups &&
+                      E <= max_items * RowThreads && RowThreads / 32 <= 32 && ListsFit) {
+            const int first = producer * RowsPerProducer;
+            if (first < M && token_base + first < a.num_tokens) {
+                const int group = tid / RowThreads;
+                const int row = first + group;
+                const int token = group < RowsPerProducer && row < M ? token_base + row : a.num_tokens;
+                auto* lists = reinterpret_cast<Key*>(smem) + group * (RowThreads / 32) * Topk;
+                if constexpr (Rounded && RowsPerProducer == 1) {
+                    mega_gate_detail::route_rounded_softmax_row<E, S, Topk, RowThreads, false>(
+                        a, token, lists, gate_is_valid);
+                } else {
+                    mega_gate_detail::route_softmax_row<E, S, Topk, RowThreads, Rounded, (RowsPerProducer > 1),
+                        GroupedScores ? M : 1, HasPhysicalMap, HasUnmapped>(a, token, lists, gate_is_valid);
+                }
+            }
+            break;
+        }
+#endif
+#endif
         for (int row = producer * RowsPerProducer + warp;
              row < (producer + 1) * RowsPerProducer and row < M; row += Warps) {
             const int token = token_base + row;

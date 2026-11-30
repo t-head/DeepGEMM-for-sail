@@ -17,11 +17,11 @@ __device__ __forceinline__ void device_check(bool condition) {
 }
 
 // Store GEMM scores and defer any invalid-score trap until synchronization completes.
-template <bool UseSigmoid, int S>
+template <ScoreFunc Score, int S>
 __device__ __forceinline__ void store_checked_scores(const KernelArgs& a, int token, int expert, float* dst, float lo, float hi,
                                                       bool check_activated, bool& gate_is_valid) {
     bool valid;
-    if constexpr (UseSigmoid) {
+    if constexpr (Score == kSigmoidScore) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
         const bool check_hi = expert + 4 < a.routing.num_routed_experts;
 #else
@@ -102,20 +102,21 @@ __device__ __forceinline__ float topk_softmax_exp(float logit, int lane) {
     return lane < kNumTopk ? expf(logit - max_logit) : 0.0f;
 }
 
-template <bool UseSigmoid>
+template <ScoreFunc Score>
 __device__ __forceinline__ float gate_score(float value) {
-    if constexpr (UseSigmoid)
+    static_assert(Score != kSoftmaxScore, "Softmax requires a reduction across experts");
+    if constexpr (Score == kSigmoidScore)
         // Equivalent to: 1.0f / (1.0f + expf(-value)).
         return __ppu_sgmdf(value);
     else
         return sqrt_softplus(value);
 }
 
-template <bool UseSigmoid, bool UseSoftmax, uint32_t N>
+template <ScoreFunc Score, uint32_t N>
 __device__ __forceinline__ void gate_score(float (&values)[N], int lane, uint32_t num_routed_experts) {
-    if constexpr (UseSoftmax) {
+    if constexpr (Score == kSoftmaxScore) {
         warp_softmax(values, lane, num_routed_experts);
-    } else if constexpr (UseSigmoid) {
+    } else if constexpr (Score == kSigmoidScore) {
         #pragma unroll
         for (uint32_t i = 0; i < N; ++i)
             // Equivalent to: 1.0f / (1.0f + expf(-values[i])).
@@ -232,7 +233,7 @@ __device__ __forceinline__ void store_token_outputs(const RoutingArgs& args, con
     }
 }
 
-template <uint32_t kNumTopk, bool kHasUnmappedTopkIdx, bool kHasPhysicalMap, bool UseSigmoid, bool UseSoftmax = false>
+template <uint32_t kNumTopk, bool kHasUnmappedTopkIdx, bool kHasPhysicalMap, ScoreFunc Score>
 __device__ __forceinline__ bool store_topk_token(const RoutingArgs& args, const int* routed_logical_count,
                                      const uint32_t& global_token_idx, const uint32_t& lane_idx,
                                      int selected_expert_idx, const float& selected_unbiased_score) {
@@ -271,7 +272,7 @@ __device__ __forceinline__ bool store_topk_token(const RoutingArgs& args, const 
     // Even a tiny positive sum gives routed weights that sum to 1 before scaling.
     // When all scores are zero, a denominator of 1 keeps all weights zero.
     // DeepSeek V4.1 sqrtsoftplus uses sum + 1e-20.
-    const float topk_sum = (UseSigmoid || UseSoftmax) ? (sum > 0.0f ? sum : 1.0f) : sum + 1e-20f;
+    const float topk_sum = Score == kSqrtSoftplusScore ? sum + 1e-20f : (sum > 0.0f ? sum : 1.0f);
     const auto selected_weight = lane_idx < kNumTopk ? selected_unbiased_score / topk_sum * args.routed_scaling_factor : 1.0f;
     store_token_outputs<kNumTopk, kHasUnmappedTopkIdx>(args, global_token_idx, lane_idx,
                                                        physical_expert_idx, selected_weight, selected_expert_idx);

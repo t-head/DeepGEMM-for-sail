@@ -10,12 +10,32 @@ constexpr int kFixRouting      = 1 << 2;
 constexpr int kExpertBias      = 1 << 3;
 constexpr int kImageTokenMask  = 1 << 4;
 constexpr int kSharedExperts   = 1 << 5;
-constexpr int kSigmoidScore    = 1 << 6;  // Clear for the default sqrtsoftplus.
-constexpr int kSoftmaxScore    = 1 << 7;
+enum ScoreFunc : int {
+    kSqrtSoftplusScore = 0,
+    kSigmoidScore = 1 << 6,
+    kSoftmaxScore = 1 << 7,
+};
+
+template <int Features>
+constexpr ScoreFunc decode_score_func() {
+    constexpr int mask = kSigmoidScore | kSoftmaxScore;
+    constexpr int bits = Features < 0 ? kSqrtSoftplusScore : (Features & mask);
+    static_assert(bits != mask, "Sigmoid and softmax scoring are mutually exclusive");
+    return static_cast<ScoreFunc>(bits);
+}
+
+constexpr int kRoundLogitsToBf16 = 1 << 8;
+
+// Only plain softmax has a multi-warp selector. FP32 keys need two registers per candidate.
+constexpr int parallel_topk_items_per_lane(int features) {
+    if ((features & ~kRoundLogitsToBf16) != kSoftmaxScore) return 0;
+    return (features & kRoundLogitsToBf16) ? 8 : 3;
+}
 
 constexpr uint32_t BLOCK_K = 64;
 constexpr uint32_t kBlockTokens = 16;
 constexpr uint32_t kExpertAlignment = 128;
+constexpr int kMaxRoutedExperts = 1024;
 constexpr uint32_t kNumThreads = 256;
 constexpr uint32_t kNumMaxTokens = 1u << 20;
 constexpr uint32_t kNumExpertsPerLaneVector = 4;
