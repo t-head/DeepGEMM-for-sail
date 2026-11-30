@@ -156,6 +156,9 @@ __device__ void batched_gemvt_kernel_small_k_impl(const GemvtArgs args) {
                                              (src_type *)(vreg_b + nloop),
                                              accum[nloop]);
     tix::LdgStsGroupWait<Stages - 2>();
+    // Complete this lane's shared reads before cp.async refills the same slot.
+    // Each lane owns its slot segment, and K-tail lanes can exit early.
+    __threadfence_block();
 
     int load_next_n = nloop + Stages;
     if (nloop < NPerThread - 2) {
