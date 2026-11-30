@@ -306,6 +306,14 @@ def test_mega_gate_api_contract() -> None:
     check_case(16, 4096, 128, with_bias=False, with_physical_map=False)
     check_case(129, 4352, 260, with_image_bias=True, with_mask=True, with_unmapped_topk_idx=True)
 
+    inputs = make_inputs(16, 4096, 1028, with_bias=False, with_physical_map=False)
+    try:
+        run_mega_gate(inputs, make_outputs(inputs))
+    except RuntimeError as exc:
+        assert 'kMaxRoutedExperts' in str(exc)
+    else:
+        raise AssertionError('Expected rejection for more than 1024 routed experts')
+
     # Masked rows may hold non-finite values (e.g. CUDA graph padding)
     for num_tokens, num_routed_experts in ((16, 256), (129, 384), (1024, 384)):
         inputs = make_inputs(num_tokens, 4096, num_routed_experts, with_image_bias=True, with_mask=True)
@@ -455,7 +463,7 @@ def test_mega_gate_sigmoid_routing_controls() -> None:
     fixed = torch.tensor([True, False], device='cuda')
     expected = normalized_weights(weight[fixed_ids, 0].float().sigmoid(), sigmoid=True)
     try:
-        for deterministic in (True, False):  # One K split, then multiple splits on M890.
+        for deterministic in (True, False):
             deep_gemm.use_deterministic_algorithms(deterministic)
             outputs = make_outputs(inputs, with_unmapped_topk_idx=True, num_topk=8)
             logical = outputs['unmapped_topk_idx']
@@ -499,6 +507,36 @@ def test_mega_gate_softmax_routing_controls() -> None:
             assert ((ids[1] >= 0) & (ids[1] < weight.size(0))).all().item()
             assert ids[1].unique().numel() == 8
             assert ((weights[1] > 0) & (weights[1] <= 1)).all().item()
+
+            # Keep all logits negative so zero-filled padding must never win.
+            for experts in (1020, 1024):
+                gate = make_inputs(64, 8192, experts, with_bias=False, with_physical_map=False)
+                x, w = gate['x'].zero_(), gate['weight'].zero_()
+                x[:, :2] = 1
+                w[:, 0] = -2
+                w[-11:-1, 0] = -1
+                # The first split lands halfway between BF16 values. Only rounding
+                # after adding the last split promotes expert E-2 above the tie.
+                w[-2, 1] = 2**-9
+                w[-2, -1] = w[-3, -1] = 2**-10
+                w[-1, -1] = 1.5
+                out = make_outputs(gate, num_topk=10)
+                opts = dict(num_topk=10, scoring_func='softmax', round_logits_to_bf16=True,
+                            routed_scaling_factor=1.)
+                run_mega_gate(gate, out, **opts)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    ids, weights = run_mega_gate(gate, out, **opts)
+                for last in (1, 0):
+                    x[:, -1] = last
+                    graph.replay()
+                    winners = list(range(experts - 11, experts - 1))
+                    logits = torch.full((10,), -1., device='cuda')
+                    if last:
+                        winners = [experts - 1, experts - 2, *winners[:8]]
+                        logits[0], logits[1] = -0.5, -1 + 2**-8
+                    torch.testing.assert_close(ids, torch.tensor(winners, device='cuda').expand_as(ids))
+                    torch.testing.assert_close(weights, logits.softmax(0).expand_as(weights))
 
         # Verify unbiased softmax routing on Qwen3.8-Flash decode (T=64) and prefill (T=4096) shapes.
         for num_tokens in (64, 4096):

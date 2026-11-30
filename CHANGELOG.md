@@ -29,10 +29,12 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
     It writes BF16 hidden states into the caller's buffer.
     See the [API guide](docs/api/v41f-wv-o-proj.md).
 
-- **Mega Gate softmax scoring**: `bf16_mega_gate` adds `scoring_func="softmax"`
-  on Zhenwu 810E and 890P, supporting both unbiased routing (direct top-K on
-  FP32 logits followed by K-way softmax) and biased / `image_bias` routing
-  (warp-level full-row softmax before adding bias).
+- **Mega Gate**: [`bf16_mega_gate`](docs/api/mega_gate.md) supports up to 1,024
+  routed experts on Zhenwu 810E and 890P and adds `scoring_func="softmax"`.
+  Without bias, softmax runs over the top-k logits. With `bias` or `image_bias`,
+  it runs over all experts before adding bias for ranking.
+
+- Add optional BF16 logits rounding for softmax routing in Mega Gate.
 
 - **BF16 x FP32 dense GEMM**: adds `bf16xfp32_gemm_nt` (alias `gemm_bf16xfp32`). Computes
   `D = x @ (w_high + w_low * scale)^T` on the

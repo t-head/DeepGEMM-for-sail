@@ -17,11 +17,11 @@ __device__ __forceinline__ void device_check(bool condition) {
 }
 
 // Store GEMM scores and defer any invalid-score trap until synchronization completes.
-template <bool UseSigmoid, int S>
+template <ScoreFunc Score, int S>
 __device__ __forceinline__ void store_checked_scores(const KernelArgs& a, int token, int expert, float* dst, float lo, float hi,
                                                       bool check_activated, bool& gate_is_valid) {
     bool valid;
-    if constexpr (UseSigmoid) {
+    if constexpr (Score == kSigmoidScore) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
         const bool check_hi = expert + 4 < a.routing.num_routed_experts;
 #else
@@ -102,20 +102,21 @@ __device__ __forceinline__ float topk_softmax_exp(float logit, int lane) {
     return lane < kNumTopk ? expf(logit - max_logit) : 0.0f;
 }
 
-template <bool UseSigmoid>
+template <ScoreFunc Score>
 __device__ __forceinline__ float gate_score(float value) {
-    if constexpr (UseSigmoid)
+    static_assert(Score != kSoftmaxScore, "Softmax requires a reduction across experts");
+    if constexpr (Score == kSigmoidScore)
         // Equivalent to: 1.0f / (1.0f + expf(-value)).
         return __ppu_sgmdf(value);
     else
         return sqrt_softplus(value);
 }
 
-template <bool UseSigmoid, bool UseSoftmax, uint32_t N>
+template <ScoreFunc Score, uint32_t N>
 __device__ __forceinline__ void gate_score(float (&values)[N], int lane, uint32_t num_routed_experts) {
-    if constexpr (UseSoftmax) {
+    if constexpr (Score == kSoftmaxScore) {
         warp_softmax(values, lane, num_routed_experts);
-    } else if constexpr (UseSigmoid) {
+    } else if constexpr (Score == kSigmoidScore) {
         #pragma unroll
         for (uint32_t i = 0; i < N; ++i)
             // Equivalent to: 1.0f / (1.0f + expf(-values[i])).
@@ -232,8 +233,8 @@ __device__ __forceinline__ void store_token_outputs(const RoutingArgs& args, con
     }
 }
 
-template <uint32_t kNumTopk, bool kHasUnmappedTopkIdx, bool kHasPhysicalMap, bool UseSigmoid, bool UseSoftmax = false>
-__device__ __forceinline__ bool store_topk_token(const RoutingArgs& args, const int* routed_logical_count,
+template <uint32_t kNumTopk, bool kHasUnmappedTopkIdx, bool kHasPhysicalMap, ScoreFunc Score>
+__device__ __forceinline__ bool store_topk_token(const RoutingArgs& args,
                                      const uint32_t& global_token_idx, const uint32_t& lane_idx,
                                      int selected_expert_idx, const float& selected_unbiased_score) {
     static_assert(kNumTopk <= 32, "Top-k slots exceed a warp");
@@ -247,20 +248,15 @@ __device__ __forceinline__ bool store_topk_token(const RoutingArgs& args, const 
     if (lane_idx >= kNumTopk and lane_idx < num_physical_topk)
         selected_expert_idx = static_cast<int>(lane_idx + args.num_routed_experts - kNumTopk);
 
+    // Fetch the count and the first physical ID independently, before normalization.
+    const int* replicas = nullptr;
+    uint32_t num_duplicates = 1;
     auto physical_expert_idx = selected_expert_idx;
     if constexpr (kHasPhysicalMap) {
         if (lane_idx < num_physical_topk) {
-            const auto logical_expert_idx = static_cast<uint32_t>(selected_expert_idx);
-            // The SMEM cache only covers the routed experts
-            const auto num_duplicates = static_cast<uint32_t>((lane_idx < kNumTopk ? routed_logical_count : args.logical_count)[logical_expert_idx]);
-            device_check(num_duplicates > 0 and num_duplicates <= args.num_duplicate_experts);
-            // Spread the tokens of a logical expert over its duplicates, differently on every rank
-            const auto token_hash = args.rank_idx + global_token_idx * 23333u;
-            // Exact for every power-of-two count; retain the general modulo fallback.
-            auto duplicate_idx = token_hash & (num_duplicates - 1u);
-            if ((num_duplicates & (num_duplicates - 1u)) != 0)
-                duplicate_idx = token_hash % num_duplicates;
-            physical_expert_idx = args.to_physical_map[logical_expert_idx * args.num_duplicate_experts + duplicate_idx];
+            num_duplicates = args.logical_count[selected_expert_idx];
+            replicas = args.to_physical_map + selected_expert_idx * args.num_duplicate_experts;
+            physical_expert_idx = replicas[0];
         }
     }
 
@@ -271,8 +267,22 @@ __device__ __forceinline__ bool store_topk_token(const RoutingArgs& args, const 
     // Even a tiny positive sum gives routed weights that sum to 1 before scaling.
     // When all scores are zero, a denominator of 1 keeps all weights zero.
     // DeepSeek V4.1 sqrtsoftplus uses sum + 1e-20.
-    const float topk_sum = (UseSigmoid || UseSoftmax) ? (sum > 0.0f ? sum : 1.0f) : sum + 1e-20f;
+    const float topk_sum = Score == kSqrtSoftplusScore ? sum + 1e-20f : (sum > 0.0f ? sum : 1.0f);
     const auto selected_weight = lane_idx < kNumTopk ? selected_unbiased_score / topk_sum * args.routed_scaling_factor : 1.0f;
+
+    if constexpr (kHasPhysicalMap) {
+        if (lane_idx < num_physical_topk) {
+            device_check(num_duplicates > 0 and num_duplicates <= args.num_duplicate_experts);
+            // Spread the tokens of a logical expert over its duplicates, differently on every rank
+            const auto token_hash = args.rank_idx + global_token_idx * 23333u;
+            // Exact for every power-of-two count; retain the general modulo fallback.
+            auto duplicate_idx = token_hash & (num_duplicates - 1u);
+            if ((num_duplicates & (num_duplicates - 1u)) != 0)
+                duplicate_idx = token_hash % num_duplicates;
+            if (duplicate_idx != 0)
+                physical_expert_idx = replicas[duplicate_idx];
+        }
+    }
     store_token_outputs<kNumTopk, kHasUnmappedTopkIdx>(args, global_token_idx, lane_idx,
                                                        physical_expert_idx, selected_weight, selected_expert_idx);
     return valid;
