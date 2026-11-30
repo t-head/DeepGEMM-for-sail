@@ -198,9 +198,8 @@ public:
     static std::string generate_impl(const Args& args) {
         if (args.launch_info.with_c || is_ppu1v5_device()) {
             const auto& params = args.kernel_params.no_tsm;
-            const char* epilogue = args.launch_info.stage_c
-                ? "Bf16StagedCEpilogueNoTsm<CollectiveEpilogue_noTsm, BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SHAPE_K>"
-                : args.launch_info.with_c ? "Bf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm>"
+            const char* epilogue = args.launch_info.with_c
+                ? "GroupedBf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm, GroupedCStage, SHAPE_N>"
                 : ScalarNoC ? "Bf16ScalarEpilogueNoTsm<CollectiveEpilogue_noTsm>" : "CollectiveEpilogue_noTsm";
             return generate_source(args.launch_info, cute::get<1>(params.problem_shape), cute::get<2>(params.problem_shape),
                                    sizeof(params), epilogue);
@@ -218,8 +217,7 @@ public:
 #include <deep_gemm/impls/bf16_gemm_cutlass3.cuh>
 #include <deep_gemm/epilogue/bf16_gemm_notsm_810e.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
-#include <deep_gemm/epilogue/bf16_add_c.cuh>
-#include <deep_gemm/epilogue/grouped_bf16_stage_c.cuh>
+#include <deep_gemm/epilogue/m_grouped_bf16_with_c.cuh>
 {22}namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
@@ -268,10 +266,11 @@ static constexpr int WarpOnM = BLOCK_M / WARP_M;
 static constexpr int WarpOnN = BLOCK_N / WARP_N;
 
 using MmaInst = typename cutlass::gemm::config::GetAiuMmaInst<ArchTag, cutlass::bfloat16_t, cutlass::bfloat16_t, float>::type;
+using GroupedCStage = {23};
 using TiledMma = TiledMMA<
     MMA_Atom<MmaInst>,
-    Layout<Shape<Int<WarpOnM>, Int<WarpOnN>, _1>>,  // 1x4x1 thread group
-    Tile<Int<WarpOnM * 16>, Int<WarpOnN * 16>, _16>>;       // 1x1x1 value group
+    Layout<Shape<Int<WarpOnM>, Int<WarpOnN>, _1>>,
+    decltype(grouped_bf16_mma_tile<GroupedCStage, WarpOnM, WarpOnN>())>;
 
 static constexpr int N_EXPAND = kKernelStrategy == KernelStrategy::MultistageOnN && (SHAPE_N % (BLOCK_N) == 0) ? KernelAiuMultistageOnN::N_EXPAND : 1;
 
@@ -373,7 +372,8 @@ __global__ void {12}(
             epilogue_type, host_params_size, std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             BIsMNMajor ? "cutlass::layout::RowMajor" : "cutlass::layout::ColumnMajor",
             info.denseS2Opt ? "BF16GemmMainloop810E<CollectiveMainloop>" : "CollectiveMainloop",
-            ScalarNoC ? "#include <deep_gemm/epilogue/bf16_scalar.cuh>\n" : "");
+            ScalarNoC ? "#include <deep_gemm/epilogue/bf16_scalar.cuh>\n" : "",
+            info.stage_c ? "GroupedBf16CStage<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SHAPE_K>" : "void");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
