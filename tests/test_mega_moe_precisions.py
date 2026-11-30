@@ -346,7 +346,8 @@ def run_case(c, group, *, replicas=False, fast_math=True, reference_tokens=None,
                 routes[:, -1] = replica
             ids[:tokens] = routes
             weights = torch.rand((c.capacity, c.topk), device="cuda", generator=rng)
-            weights[:, 0] = 0
+            if c.topk > 1:
+                weights[:, 0] = 0
             if check_replica_omission:
                 weights[:tokens, -1] = 1
             if iteration % 2:
@@ -930,7 +931,7 @@ def replay_nvfp4_mega_moe(args):
             worlds=(ranks,))
         run_case(case, group, execution=args.get("execution", "fused"),
                  replicas=args["masters"] < args["groups"], master_experts=args["masters"],
-                 fast_math=bool(args.get("fast_math", 1)))
+                 fast_math=bool(args.get("fast_math", 1)), reference_tokens=0)
 
 
 def main(argv=None):

@@ -935,7 +935,7 @@ inline int nvfp4_smem_prefix(const nvfp4::detail::Config& t, int k) {
     const bool staged = nvfp4::detail::use_fast_block_scales(k, t.block_k, t.warp_k, 1, 128, 128) &&
         nvfp4::detail::can_stage_block_scales(t.block_m, t.block_n, t.block_k, t.warp_m);
     return 1024 + (staged ? (t.block_m + 32) * t.num_stages * int(sizeof(float)) : 0) +
-        (staged && nvfp4::detail::is_shared_decode_tile(t) ? t.block_n * t.block_k : 0);
+        (staged && nvfp4::detail::is_shared_decode_tile(t) ? t.block_n * t.block_k * int(sizeof(uint8_t)) : 0);
 }
 
 inline Gemm1Config nvfp4_gemm1_config(
@@ -1028,7 +1028,6 @@ inline const MegaMoEPrecisionConfigs& get_mega_moe_precision_configs(
             hidden, intermediate, capacity, tokens, masters, activation, device);
         result.l1 = nvfp4_gemm1_config(result.l1, expected, 2 * intermediate, hidden, tuning.gemm1);
         result.l2 = nvfp4_scatter_config(result.l2, expected, hidden, intermediate, tuning.gemm2);
-        result.l1.metadata = {result.l2.block_m, true};
     } else {
         const bool blockwise = precision == Precision::FP8Blockwise;
         auto c = make_fp8_gemm1_config(ranks, experts, topk, hidden, capacity, std::nullopt, blockwise);
