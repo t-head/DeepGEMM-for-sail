@@ -4121,6 +4121,7 @@ def test_mega_gate(args):
     use_shared = flag('use_shared_as_routed')
     with_unmapped = flag('with_unmapped_topk_idx')
     with_fixed, with_random = flag('with_fix_routing_mask'), flag('with_force_random')
+    round_logits_to_bf16 = flag('round_logits_to_bf16')
     if with_fixed and not with_unmapped:
         raise ValueError('with_fix_routing_mask requires with_unmapped_topk_idx:1')
     scale, rank = args.get('routed_scaling_factor', 1.5), args.get('ep_rank', 0)
@@ -4138,11 +4139,14 @@ def test_mega_gate(args):
     def test_func():
         return run_mega_gate(inputs, outputs, use_shared, num_topk=topk, num_shared_experts=shared,
                              routed_scaling_factor=scale, ep_rank=rank,
-                             fix_routing_mask=fixed, force_random=random_mask, scoring_func=scoring_func)
+                             fix_routing_mask=fixed, force_random=random_mask, scoring_func=scoring_func,
+                             round_logits_to_bf16=round_logits_to_bf16)
 
     test_func()
     if get_acc_check():
         logits = run_reference_gemm(inputs)
+        if round_logits_to_bf16:
+            logits = logits.bfloat16().float()
         diff = check_topk_weights(inputs, outputs, logits, inputs['mask'], random_mask, fixed,
                                   num_topk=topk, routed_scaling_factor=scale, scoring_func=scoring_func)
         active = inputs['mask'] if inputs['mask'] is not None else torch.ones_like(token, dtype=torch.bool)

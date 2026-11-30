@@ -26,6 +26,7 @@ def bf16_mega_gate(
     unmapped_topk_idx=None,
     force_random=None,
     out=None,
+    round_logits_to_bf16=False,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 ```
 
@@ -52,13 +53,21 @@ The first seven arguments are required. Define `K = num_topk` and
 | `unmapped_topk_idx` | INT64 `[T,K]` | Optional logical-ID output; also input for fixed routing |
 | `force_random` | bool `[T]` | Generate random physical routing for True entries |
 | `out` | tuple of tensors | Reuse `(INT64 [T,K+S], FP32 [T,K+S])` output buffers |
+| `round_logits_to_bf16` | bool | Round logits to BF16 before routing. Defaults to `False`. Only `"softmax"` supports `True`. |
 
 ## Scoring and outputs
 
-For each token, normal routing computes:
+By default, routing uses FP32 logits. Set `round_logits_to_bf16=True` to emulate
+a gate GEMM with BF16 output. MegaGate accumulates in FP32, sums any split-K
+partials, then rounds each logit once to BF16 and converts it back to FP32.
+Rounding can change expert selection and weights. Output types stay unchanged.
+
+Normal routing uses the following steps, with one scoring function per call.
 
 ```text
-logits = x @ weight.T
+logits = x.float() @ weight.float().T
+if round_logits_to_bf16:
+    logits = logits.bfloat16().float()
 scores = sqrt(log(1 + exp(logits)))   # sqrtsoftplus
 scores = sigmoid(logits)             # sigmoid
 scores = softmax(logits, dim=-1)     # softmax
@@ -76,10 +85,10 @@ For `sqrtsoftplus`, routed weights are
 For `sigmoid` and `softmax`, the denominator is the selected-score sum when
 positive, otherwise 1, so an all-zero selection produces zero weights. Without
 bias (`bias` and `image_token_mask` both absent), `softmax` selects top-K
-directly on the FP32 logits and normalizes via softmax over the selected K
-logits (avoiding FP32 underflow ties from full-row softmax when logit spread is
-large); when `bias` or `image_token_mask` is supplied, full-row FP32 softmax is
-computed before adding bias and ranking.
+directly on the optionally rounded logits and normalizes over the selected K
+logits. This avoids ties from underflow in a full-row softmax. When `bias` or
+`image_token_mask` is supplied, MegaGate computes full-row FP32 softmax before
+adding bias and ranking.
 Normal ranking breaks equal scores plus bias by the smaller logical expert ID.
 
 The return value is `(topk_idx, topk_weights)`, with INT64 and FP32 tensors
@@ -98,8 +107,8 @@ logical-ID output is `-1`.
 Fixed routing reads the first K logical IDs from `unmapped_topk_idx`,
 preserves their slot order, and computes their weights using the selected
 scoring function before applying physical mapping. For `softmax`, fixed routing
-always applies K-way softmax directly over the selected K logits (even when
-`bias` is supplied), so weights remain normalized and do not underflow to zero
+always applies K-way softmax to the selected logits after optional rounding,
+even when `bias` is supplied. Weights remain normalized and do not underflow to zero
 when an unselected expert has a much larger logit.
 
 ## Layout and value requirements
@@ -109,7 +118,7 @@ when an unselected expert has a much larger logit.
   rows with unit column stride.
 - `x` and `weight` data pointers are 16-byte aligned.
 - `0 <= T <= 2**20`; `H > 0` and `H % 256 == 0`.
-- `0 < E <= 512` and `E % 4 == 0`; `1 <= K <= E` and `K+S <= 32`.
+- `0 < E <= 1024` and `E % 4 == 0`; `1 <= K <= E` and `K+S <= 32`.
 - When shared routing is enabled, `S` is 1 or 2, `K % S == 0`, and
   `E % (K // S) == 0`.
 - Supply `image_bias` and `image_token_mask` together.
@@ -156,5 +165,6 @@ sigmoid_ids, sigmoid_weights = deep_gemm.bf16_mega_gate(
 ```
 
 For the DSpark draft model, use `E=128`, `H=5120`, and `K=3`.
+
 See [MegaGate tests](../../tests/test_mega_gate.py) for routing controls and
 [the check-in lists](../../tests/checkin/) for representative correctness cases.

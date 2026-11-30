@@ -13,7 +13,7 @@ __device__ bool accepts(bool fixed, bool random, float lo, float hi) {
     args.force_random = &random;
     alignas(8) float scratch[5];
     bool valid = true;
-    store_checked_scores<true, Splits>(args, 0, 0, scratch, lo, hi, false, valid);
+    store_checked_scores<deep_gemm::mega_gate_layout::kSigmoidScore, Splits>(args, 0, 0, scratch, lo, hi, false, valid);
     return valid;
 }
 

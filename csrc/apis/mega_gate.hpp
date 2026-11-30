@@ -32,6 +32,7 @@ namespace deep_gemm::mega_gate {
  *     unmapped_topk_idx              [T,K] int64 | None
  *     force_random                   [T] bool | None
  *     out                            ([T,K'] int64, [T,K'] FP32) | None
+ *     round_logits_to_bf16           bool, emulate a BF16 GEMM output before routing
  *
  * Returns:
  *     (topk_idx, topk_weights)
@@ -61,13 +62,14 @@ bf16_mega_gate(const torch::Tensor& x,
                const std::optional<torch::Tensor>& logical_count,
                const std::optional<torch::Tensor>& unmapped_topk_idx,
                const std::optional<torch::Tensor>& force_random,
-               const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out) {
-    constexpr int kHiddenAlignment = 256, kNumMaxRoutedExperts = 512, kNumMaxTopk = 32;
+               const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out,
+               bool round_logits_to_bf16) {
+    constexpr int kHiddenAlignment = 256, kNumMaxTopk = 32;
     const auto [num_tokens, hidden] = get_shape<2>(x);
     // Check the original dimensions before using narrowed values.
     DG_HOST_ASSERT(x.size(0) <= mega_gate_layout::kNumMaxTokens and x.size(1) <= INT_MAX);
-    DG_HOST_ASSERT(weight.size(0) <= kNumMaxRoutedExperts);
     const c10::cuda::CUDAGuard guard(x.device());
+    DG_HOST_ASSERT(weight.size(0) <= mega_gate_layout::kMaxRoutedExperts);
     const auto num_routed_experts = static_cast<int>(weight.size(0));
     DG_HOST_ASSERT(hidden > 0 and hidden % kHiddenAlignment == 0);
     DG_HOST_ASSERT(num_routed_experts % static_cast<int>(mega_gate_layout::kNumExpertsPerLaneVector) == 0);
@@ -84,8 +86,8 @@ bf16_mega_gate(const torch::Tensor& x,
     DG_HOST_ASSERT(num_topk > 0 and num_topk <= num_routed_experts);
     DG_HOST_ASSERT(ep_rank >= 0);
     DG_HOST_ASSERT(std::isfinite(routed_scaling_factor));
-    const bool use_default_score = scoring_func == "sqrtsoftplus";
-    DG_HOST_ASSERT(use_default_score or scoring_func == "sigmoid" or scoring_func == "softmax");
+    DG_HOST_ASSERT(scoring_func == "sqrtsoftplus" or scoring_func == "sigmoid" or scoring_func == "softmax");
+    DG_HOST_ASSERT(!round_logits_to_bf16 or scoring_func == "softmax");
 
     int effective_num_shared_experts = 0;
     if (use_shared_as_routed) {
@@ -160,7 +162,8 @@ bf16_mega_gate(const torch::Tensor& x,
     };
     ppu_bf16_mega_gate(x, weight, bias, image_bias, image_token_mask, mask, fix_routing_mask, force_random,
                        routing_args, num_tokens, hidden, num_routed_experts, num_topk,
-                       use_shared_as_routed, num_shared_experts, scoring_func);
+                       use_shared_as_routed, num_shared_experts, scoring_func,
+                       false, round_logits_to_bf16);
     return {topk_idx, topk_weights};
 }
 
@@ -179,7 +182,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("logical_count") = std::nullopt,
           py::arg("unmapped_topk_idx") = std::nullopt,
           py::arg("force_random") = std::nullopt,
-          py::arg("out") = std::nullopt);
+          py::arg("out") = std::nullopt,
+          py::arg("round_logits_to_bf16") = false);
 }
 
 } // namespace deep_gemm::mega_gate
