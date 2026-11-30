@@ -1,0 +1,75 @@
+# GitHub uses the last matching rule.
+# Owners have the repository write or admin permission required by the checkin Human Review Gate.
+
+# RTC and JIT compilation.
+/csrc/jit/ @Yefeng-Li @Fang-Yuhang
+
+# Dense GEMM, GEMV, and the shared CuTe-free kernel.
+/csrc/jit_kernels/impls/bf16*gemm* @fangshoujia @fendrew
+/csrc/jit_kernels/impls/fp32_gemm* @fangshoujia @fendrew
+/deep_gemm/include/deep_gemm/impls/bf16*gemm* @fangshoujia @fendrew
+/deep_gemm/include/deep_gemm/impls/bf16_gemm_cute_free* @fendrew @Yefeng-Li
+/deep_gemm/include/deep_gemm/impls/fp32_gemm* @fangshoujia @fendrew
+/deep_gemm/include/deep_gemm/impls/gemv_dense* @fangshoujia @fendrew
+/deep_gemm/include/deep_gemm/impls/gemvt* @tieshengyao @fendrew
+/deep_gemm/include/deep_gemm/cute_free/kernel/ @Yefeng-Li @fendrew
+/csrc/jit_kernels/impls/*bf16xfp32* @tangjian-spkey @fendrew
+/deep_gemm/include/deep_gemm/impls/**/*bf16xfp32* @tangjian-spkey @fendrew
+/deep_gemm/include/deep_gemm/cute_free/kernel/**/*bf16xfp32* @tangjian-spkey @fendrew
+
+# Grouped BF16.
+/csrc/jit_kernels/impls/k_grouped_* @chenchu-zs @fendrew
+/deep_gemm/include/deep_gemm/impls/**/k_grouped_* @chenchu-zs @fendrew
+/csrc/jit_kernels/impls/m_grouped_bf16* @hyt462 @chenchu-zs
+/deep_gemm/include/deep_gemm/impls/m_grouped_bf16* @hyt462 @chenchu-zs
+
+# Quantized GEMM and fused activation.
+/csrc/jit_kernels/impls/*fp8_gemm* @chenchu-zs @fangshoujia
+/deep_gemm/include/deep_gemm/impls/*fp8_gemm* @chenchu-zs @tieshengyao
+/csrc/jit_kernels/impls/*int8_gemm* @chenchu-zs @tieshengyao
+/deep_gemm/include/deep_gemm/impls/int8*gemm* @chenchu-zs @tieshengyao
+/csrc/jit_kernels/impls/*fp4_gemm* @fuyuusuke @yabozy
+/deep_gemm/include/deep_gemm/impls/*fp4_gemm* @fuyuusuke @yabozy
+/csrc/jit_kernels/impls/*a8w4* @fuyuusuke @fendrew
+/deep_gemm/include/deep_gemm/impls/*a8w4* @fuyuusuke @fendrew
+/csrc/jit_kernels/impls/*w4a* @Yao-Yanlong @fendrew
+/csrc/jit_kernels/impls/*w4a16* @Yao-Yanlong @Yefeng-Li
+/deep_gemm/include/deep_gemm/impls/w4a* @Yao-Yanlong @fendrew
+/deep_gemm/include/deep_gemm/impls/w4fa8* @Yao-Yanlong @fendrew
+/deep_gemm/include/deep_gemm/impls/w4fa16* @Yao-Yanlong @Yefeng-Li
+/csrc/jit_kernels/impls/*nvfp4* @Yao-Yanlong @fendrew
+/deep_gemm/include/deep_gemm/impls/*nvfp4* @Yao-Yanlong @fendrew
+/csrc/jit_kernels/impls/activation_quant* @Yao-Yanlong @fendrew
+/deep_gemm/include/deep_gemm/impls/**/activation_quant* @Yao-Yanlong @fendrew
+
+# Attention and MQA indexer.
+/csrc/jit_kernels/impls/*mqa* @Yao-Yanlong @Yefeng-Li
+/deep_gemm/include/deep_gemm/impls/**/*mqa_logits.cuh @Yao-Yanlong @Yefeng-Li
+
+# Fused MoE, distributed MegaMoE, and MegaGate.
+/csrc/jit_kernels/impls/fused_moe_gemm* @chenchu-zs @Yefeng-Li
+/deep_gemm/include/deep_gemm/impls/fused_moe_gemm* @chenchu-zs @Yefeng-Li
+/csrc/jit_kernels/impls/moe_align* @chenchu-zs @Yao-Yanlong
+/csrc/jit_kernels/impls/*mega_moe* @tieshengyao @Yao-Yanlong
+/deep_gemm/include/deep_gemm/impls/**/*mega_moe* @tieshengyao @Yao-Yanlong
+/csrc/jit_kernels/impls/mega_moe_* @honganlxh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/impls/mega_moe_* @honganlxh @Yao-Yanlong
+/csrc/jit_kernels/impls/sm80*mega_moe* @honganlxh @tieshengyao
+/deep_gemm/include/deep_gemm/impls/**/sm80*mega_moe* @honganlxh @tieshengyao
+/deep_gemm/include/deep_gemm/impls/*gemm*scatter* @honganlxh @tieshengyao
+/csrc/jit_kernels/impls/*mega_gate* @tieshengyao @fendrew
+/deep_gemm/include/deep_gemm/impls/**/*mega_gate* @tieshengyao @fendrew
+
+# Einsum, HyperConnection, and Mega-mHC.
+/csrc/jit_kernels/impls/einsum* @tieshengyao @Yefeng-Li
+/deep_gemm/include/deep_gemm/impls/fused_permute* @tieshengyao @Yefeng-Li
+/csrc/jit_kernels/impls/*hc_prenorm* @MingshuaiLi27 @Yefeng-Li
+/deep_gemm/include/deep_gemm/impls/*hc_prenorm* @MingshuaiLi27 @Yefeng-Li
+/csrc/jit_kernels/impls/*mega_mhc* @MingshuaiLi27 @fendrew
+/deep_gemm/include/deep_gemm/impls/**/*mega_mhc* @MingshuaiLi27 @fendrew
+
+# GitHub Actions workflows and checkin/daily execution infrastructure.
+/.github/workflows/ @renyaodanjun @fendrew
+/tests/checkin/run_checkin*.py @renyaodanjun @fendrew
+/tests/checkin/checkin_worker*.py @renyaodanjun @fendrew
+/tests/daily/run_daily*.py @renyaodanjun @fendrew
