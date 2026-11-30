@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <pybind11/stl.h>
 #include <deep_gemm/layout/mega_moe.cuh>
 
@@ -880,6 +882,11 @@ void fp8_nvfp4_mega_moe(
         printf("[fp8_nvfp4_mega_moe] execution:%s\n", execution.c_str());
     DgProfParam profile;
     if (profiling_enabled()) {
+        const auto add_float = [&](const char* name, float value) {
+            std::ostringstream text;
+            text << std::setprecision(std::numeric_limits<float>::max_digits10) << value;
+            profile.add_params(name, text.str());
+        };
         profile.set_params(GemmType::MegaMoE, false, "w4a8_nvfp4", groups,
             tokens, 2 * intermediate, hidden, 0, nullptr, current_stream());
         profile.add_params("scope", "forward");
@@ -889,9 +896,9 @@ void fp8_nvfp4_mega_moe(
         profile.add_params("topk", num_topk);
         profile.add_params("masters", masters);
         profile.add_params("activation", activation);
-        profile.add_params("clamp", clamp);
+        add_float("clamp", clamp);
         profile.add_params("fast_math", fast_math);
-        profile.add_params("activation_alpha", params.alpha);
+        add_float("activation_alpha", params.alpha);
         // Replay synthesizes routes and weights; retain the common activation
         // contract without synchronizing to read device-generated row counts.
         profile.add_params("replayable", kind != GatedActivation::SiTU ||
