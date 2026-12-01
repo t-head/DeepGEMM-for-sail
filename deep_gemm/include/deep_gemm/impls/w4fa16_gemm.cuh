@@ -2,6 +2,7 @@
 #include <deep_gemm/impls/mega_moe_io.cuh>
 #include <deep_gemm/epilogue/gated_activation.cuh>
 #include <deep_gemm/epilogue/activation_quant_ops.cuh>
+#include <deep_gemm/epilogue/w4_bf16_store.cuh>
 #include <deep_gemm/scheduler/mega_moe_work_queue.cuh>
 #include <deep_gemm/scheduler/sm89_mega_moe.cuh>
 #pragma clang diagnostic push
@@ -595,12 +596,34 @@ public:
         }
       };
 
+      const bool odd_lane = (lane_idx & 1) != 0;
+      auto store_row_fragment = [&](float v0, float v1, float v2, float v3, auto coord, ElementD* dst) {
+        const auto packed = deep_gemm::epilogue::pack_bf16_row4(v0, v1, v2, v3, odd_lane);
+        bool valid = get<0>(coord) + (odd_lane ? 8 : 0) < residual_m;
+        if constexpr (N % BlockN)
+          valid = valid && get<1>(coord) < N - n_block_idx * BlockN;
+        if (valid)
+          *reinterpret_cast<uint2*>(dst + (odd_lane ? 8 * N - 2 : 0)) = packed;
+      };
+
+      auto epilogue_split_k_no_tsm = [&]() {
+        // The reduction scratch overlaps the mainloop operand buffers.
+        __syncthreads();
+        auto coords = thr_mma.partition_C(cD);
+        auto dst = thr_mma.partition_C(gD);
+        deep_gemm::epilogue::reduce_split_k_to_rows<WarpsOnK, NumThreadsPerWarp>(
+            accum, sReduce_tile, lane_idx, warpn_idx, warpk_idx,
+            [&](int i, float v0, float v1, float v2, float v3) {
+              store_row_fragment(v0, v1, v2, v3, coords(i), &dst(i));
+            });
+        __syncthreads();
+      };
+
       auto epilogue_no_tsm = [&]() {
         if constexpr(WarpsOnK > 1) {
           if (warpk_idx > 0) return;
         }
 
-        constexpr int align_elems = 2;
         Tensor tDcD = thr_mma.partition_C(cD);
         if constexpr(kFusedActivation) {
 #if defined(__HGGC_ARCH__)
@@ -741,17 +764,8 @@ public:
 
         auto tDgD = thr_mma.partition_C(gD);
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < size(tDcD); i += align_elems) {
-          bool cond = get<0>(tDcD(i)) < residual_m;
-          ElementD* dst_ptr = &tDgD(i);
-          if constexpr(N % BlockN) {
-            cond = cond && get<1>(tDcD(i)) < (N - n_block_idx * BlockN);
-          }
-          if (!cond) continue;
-          uint32_t d;
-          d = deep_gemm::tix::cvt_rte_bf16x2_f32(accum(i+1), accum(i));
-          *reinterpret_cast<uint32_t*>(dst_ptr) = d;
-        }
+        for (int i = 0; i < size(tDcD); i += 4)
+          store_row_fragment(accum(i), accum(i + 1), accum(i + 2), accum(i + 3), tDcD(i), &tDgD(i));
       };
 
       // Choose the valid M fragments outside the K loop; preserve MMA order.
@@ -832,8 +846,12 @@ public:
             n_block_idx++;
             gD.data() = gD.data() + BlockN;
           }
-          epilogue_cta_reduce();
-          epilogue_no_tsm();
+          if constexpr (!kExtendedParams && N_EXPAND == 1 && (WarpsOnK == 2 || WarpsOnK == 4 || WarpsOnK == 8)) {
+            epilogue_split_k_no_tsm();
+          } else {
+            epilogue_cta_reduce();
+            epilogue_no_tsm();
+          }
         }
       };
       if constexpr ((kFusedActivation || kMoeScatter) && BlockM == 128 &&

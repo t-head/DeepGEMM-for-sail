@@ -1822,6 +1822,8 @@ static W4A16Operands check_w4a16_operands(deep_gemm_w4a16_common::W4A16Type w4a1
     DG_HOST_ASSERT(out.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT(lhs.is_contiguous() and rhs.is_contiguous() and out.is_contiguous());
     DG_HOST_ASSERT(rhs_scales.is_contiguous());
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(out.data_ptr()) % 8 == 0,
+                "W4A16 requires an 8-byte-aligned output address");
     return operands;
 }
 
