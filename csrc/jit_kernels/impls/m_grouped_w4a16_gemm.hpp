@@ -243,6 +243,7 @@ static void m_grouped_gemm_w4a16_common(W4A16Type w4a16_type, GemmType gemm_type
         // w4fa16_mma is only supported on PPU1.5
         DG_HOST_ASSERT(is_ppu1v5_device());
     } else {
+        DG_HOST_ASSERT(config.block_n % 4 == 0);
         TORCH_CHECK(config.block_m <= 96 && config.warp_m <= 96,
                     "W4A16 VALU supports block_m and warp_m up to 96");
         if (config.block_m > 64 || config.warp_m > 64)
