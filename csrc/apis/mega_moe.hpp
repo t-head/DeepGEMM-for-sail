@@ -558,10 +558,23 @@ static void fp8_w4a16_mega_moe_pre_dispatch_checked(const Tensor& hidden_states,
         if (blockwise)
             fp8_blockwise_mega_moe_pre_dispatch_impl(
                 hidden, num_topk, hidden_states, topk_idx, topk_weights, x, x_sf, staged_topk_idx, staged_topk_weights, num_tokens);
-        else
+        else {
+            layout::SymBuffer<8> peers{};
+            if (num_tokens == 64 && hidden == 6144 && num_topk == 4 && num_max_tokens_per_rank == 4096) {
+                const auto ref = pybind11::getattr(pybind11::cast(x), "_mega_moe_buffer", pybind11::none());
+                if (pybind11::isinstance<pybind11::weakref>(ref)) {
+                    const auto owner = ref();
+                    if (!owner.is_none() && owner.attr("num_ranks").cast<int>() == 8 &&
+                        owner.attr("num_experts").cast<int>() == 128) {
+                        const auto pointers = owner.attr("handle").attr("buffer_ptrs").cast<std::vector<int64_t>>();
+                        peers = layout::SymBuffer<8>(pointers, owner.attr("group").attr("rank")().cast<int>());
+                    }
+                }
+            }
             fp8_channelwise_mega_moe_pre_dispatch_impl(
                 hidden, num_topk, hidden_states, topk_idx, topk_weights, x,
-                x_sf, staged_topk_idx, staged_topk_weights, num_tokens);
+                x_sf, staged_topk_idx, staged_topk_weights, num_tokens, peers);
+        }
     }
 }
 

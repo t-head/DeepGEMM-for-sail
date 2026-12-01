@@ -28,8 +28,9 @@ struct KTileIter {
 
 template <
     int BlockM, int BlockN, int BlockK, int WarpM = 64, int WarpN = 64,
-    int Stages = 4>
+    int Stages = 4, int CopyKTilesPerFlag = 0>
 struct Gemm1MmaConfig {
+    static constexpr int kCopyKTilesPerFlag = CopyKTilesPerFlag;
     using ElementA = cutlass::float_e4m3_t;
     using ElementB = cutlass::float_e4m3_t;
     using ElementAcc = float;
@@ -55,7 +56,7 @@ struct Gemm1MmaConfig {
             cute::Int<WarpOnM * 16>, cute::Int<WarpOnN * 16>, cute::_32>>;
 
     using DispatchPolicy = cutlass::gemm::MainloopPPUAiuA8W8<
-        Stages, cutlass::gemm::KernelAiuMultistage>;
+        Stages, cutlass::gemm::KernelAiuMultistage, CopyKTilesPerFlag>;
     static constexpr bool TransA = false;
     static constexpr bool TransB = false;
     using OperandA = cutlass::gemm::config::DefaultGemm_AIU_Operand<
@@ -96,7 +97,8 @@ __device__ __forceinline__ void gemm1_swiglu_mma_block(
         int ld_d, int valid_m, int M, int N, int K,
         int thread_idx, char* smem_buf, float swiglu_limit,
         float activation_alpha, float situ_beta, float situ_linear_beta, uint32_t* queue_counter = nullptr,
-        uint32_t* next_ticket = nullptr, uint32_t* prefetched_work = nullptr) {
+        uint32_t* next_ticket = nullptr, uint32_t* prefetched_work = nullptr,
+        const volatile uint32_t* copy_ready = nullptr, uint32_t generation = 0) {
     using namespace cute;
     using CollectiveMainloop = typename Cfg::CollectiveMainloop;
     using StrideA = typename Cfg::StrideA;
@@ -114,6 +116,8 @@ __device__ __forceinline__ void gemm1_swiglu_mma_block(
     auto problem_shape_mnkl = make_shape(M, N, K, Int<1>{});
     auto block_coord_mnkl = make_coord(0, 0, _, 0);
     CollectiveMainloop collective(args, make_shape(valid_m, N, K, Int<1>{}));
+    if constexpr (Cfg::kCopyKTilesPerFlag > 0)
+        collective.set_copy_ready(copy_ready, generation);
     auto load_inputs = collective.load_init(
         problem_shape_mnkl, block_coord_mnkl, args,
         M, 0, 0, a_ptr, b_ptr);

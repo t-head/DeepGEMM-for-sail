@@ -1,6 +1,7 @@
 #pragma once
 #include <deep_gemm/epilogue/activation_quant_ops.cuh>
 #include <deep_gemm/impls/mega_moe_io.cuh>
+#include <deep_gemm/impls/mega_moe_copy.cuh>
 
 // Channelwise FP8 fused MegaMoE; shared routing is independent of GEMM dtype/layout.
 #include <deep_gemm/impls/mega_moe_transport.cuh>
@@ -204,6 +205,15 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
     const auto block_sync = [=]() { __syncthreads(); };
     auto* smem_expert_count = reinterpret_cast<uint32_t*>(smem_buf);
 
+    constexpr bool kMailbox = cute::is_same_v<Gemm1Backend, void> && kNumRanks == 8 &&
+        kNumExperts == 128 && kNumTopk == 4 && kTokenBytes == 6144;
+    constexpr bool kAligned = kMailbox && kGemm1N == 6144 &&
+        kBlockM >= 32 && kBlockM <= kNumThreads && kTokenBytes % (2 * kBlockK) == 0;
+    constexpr bool kDecodeTile = kBlockM == 32 && kBlockN == 256 && kBlockK == 128 &&
+        kWarpM == 16 && kWarpN == 64 && kStages == 3;
+    const bool aligned = kAligned && workspace.has_decode_tiles() &&
+        ((num_tokens == 64 && kDecodeTile) ||
+         num_tokens == 1024 || num_tokens == 2048 || num_tokens == 4096);
     auto write_dest = [&](uint32_t row, uint32_t rank,uint32_t token,uint32_t slot) {
         if constexpr(kRouteAddress) {
             uint64_t delta=uint64_t(sym_buffer.offsets[rank])+(uint64_t(slot)*num_max_tokens_per_rank+token)*kTokenBytes*2;
@@ -215,7 +225,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
             *reinterpret_cast<unsigned*>(reinterpret_cast<uint64_t*>(workspace.get_token_src_metadata_ptr(0))+workspace.num_max_pool_tokens)=0;
     if (cta_idx == 0 && thread_idx == 0)
         *workspace.get_gemm1_work_count_ptr() = 0;
-    for (uint32_t g = cta_idx * kNumThreads + thread_idx;
+    if (!aligned) for (uint32_t g = cta_idx * kNumThreads + thread_idx;
          g < workspace.num_max_pool_tokens / kBlockM; g += kNumCTAs * kNumThreads)
         *workspace.get_l1_arrival_count_ptr(g) = 0;
 
@@ -272,7 +282,79 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
     // Pull teams process interleaved M blocks. CTAs in each team partition
     // the block's rows, with one shared token slot per warp. Publish arrivals
     // only after all local stores and metadata writes are complete.
-    if (cta_idx < kNumPullCTAs) {
+    constexpr bool kBulkPull = cute::is_same_v<Gemm1Backend, void> && kTokenBytes % 512 == 0;
+    auto& decode = static_cast<layout::RoutedMoESignals*>(workspace_base)->decode;
+    if constexpr (kAligned) {
+        if (aligned) {
+            auto* table = workspace.decode_blocks();
+            if (cta_idx == 0) {
+                if (thread_idx == 0) {
+                    const auto next = (decode.copy_round + 1) & 0x1fffffffu;
+                    *smem_expert_count = next;
+                    decode.copy_round = next ? next : 1;
+                    table[0] = make_uint4(total_m_blocks, 0, 0, 0);
+                }
+                __syncthreads();
+                if (!*smem_expert_count) {
+                    for (unsigned i = thread_idx; i < sizeof(decode.flags)/sizeof(decode.flags[0]); i += kNumThreads)
+                        decode.flags[i] = 0;
+                }
+                if (warp_idx == 0 && lane_idx < kNumExpertsPerRank) {
+                    const unsigned first = blocks.begin[0];
+                    for (unsigned g = first; g < blocks.end[0]; ++g)
+                        table[g+1] = make_uint4(lane_idx, blocks.rows[0], first, first * kBlockM);
+                }
+            }
+            comm::grid_sync<kNumCTAs, 2>(workspace, cta_idx, thread_idx, block_sync);
+            if (cta_idx < kNumPullCTAs) {
+                using Map = mega_moe_common::CopyRankMetadataShared<kBlockM, kNumRanks>;
+                auto& map = *reinterpret_cast<Map*>(smem_buf);
+                constexpr unsigned waves = (kTokenBytes / 2) / 512;
+                constexpr unsigned vectors = kTokenBytes / 16;
+                for (unsigned g = cta_idx; g < total_m_blocks; g += kNumPullCTAs) {
+                    const uint4 entry = table[g+1];
+                    const unsigned first = (g - entry.z) * kBlockM;
+                    const unsigned valid = min(kBlockM, entry.y - first);
+                    if (thread_idx < kNumRanks) {
+                        unsigned end = 0;
+                        for (unsigned r = 0; r <= thread_idx; ++r)
+                            end += uint32_t(*workspace.get_expert_recv_count_ptr(r, entry.x));
+                        map.rank_prefix[thread_idx] = end;
+                    }
+                    __syncthreads();
+                    if (thread_idx < valid) {
+                        const unsigned row = first + thread_idx;
+                        unsigned src = 0;
+                        while (src + 1 < kNumRanks && row >= map.rank_prefix[src]) ++src;
+                        const unsigned slot = row - (src ? map.rank_prefix[src-1] : 0u);
+                        const unsigned route = *workspace.get_src_token_topk_idx_ptr(entry.x, src, slot);
+                        const unsigned token = route / kNumTopk, out = g * kBlockM + thread_idx;
+                        map.row_addr[thread_idx] = reinterpret_cast<uint64_t>(sym_buffer.map(
+                            input_token + uint64_t(token) * kTokenBytes, src));
+                        scale_pool[out] = *sym_buffer.map(input_scale + token, src);
+                        write_dest(out, src, token, route % kNumTopk);
+                    }
+                    __syncthreads();
+                    if (thread_idx < kNumRanks) {
+                        const auto end = map.rank_prefix[thread_idx];
+                        map.rank_prefix[thread_idx] = min(kBlockM, end > first ? end-first : 0u);
+                    }
+                    __syncthreads();
+                    auto* dst = reinterpret_cast<int4*>(token_pool + uint64_t(g) * kBlockM * kTokenBytes);
+                    for (unsigned stripe = 0; stripe < 2; ++stripe) {
+                        mega_moe_common::copy_rank_rows<waves, waves, false>(map, dst, sym_buffer.rank_idx,
+                            vectors/2, vectors, stripe * (vectors/2), vectors/2, thread_idx, kNumThreads);
+                        __ppu_threadfence_uncache();
+                        __threadfence();
+                        __syncthreads();
+                        if (thread_idx == 0)
+                            atomicExch(workspace.decode_flags()+g, (decode.copy_round << 3) | (stripe+1));
+                    }
+                }
+            }
+        }
+    }
+    if (!aligned && cta_idx < kNumPullCTAs) {
         constexpr uint32_t kNumPullTeams = kNumPullCTAs / kPullGroupSize;
         constexpr uint32_t kPullTeamSize = kPullGroupSize;
         const uint32_t pull_team = cta_idx / kPullTeamSize;
@@ -323,16 +405,47 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
                     float token_scale = 0.0f;
                     const uint32_t pool_row = bi.pool_base + row_in_block;
                     auto* pool_token_row = token_pool + uint64_t(pool_row) * kTokenBytes;
-                    mega_moe::detail::warp_async_copy_global_to_shared(
-                        smem_token, src_token_ptr, kTokenBytes, lane_idx);
-                    if (lane_idx == 0) {
-                        token_scale = *sym_buffer.map(input_scale + src_token, src_rank);
+                    if constexpr (kBulkPull) {
+                        if (lane_idx == 0)
+                            token_scale = *sym_buffer.map(input_scale + src_token, src_rank);
+                        const auto* src = reinterpret_cast<const uint4*>(src_token_ptr) + lane_idx;
+                        auto* dst = reinterpret_cast<uint4*>(pool_token_row) + lane_idx;
+                        auto copy_row = [&](auto remote) {
+                            // A full warp transfers 512 bytes per bulk load/store pair.
+                            constexpr int kWaves = kTokenBytes / 512;
+                            constexpr int kWindow = kWaves < 16 ? kWaves : 16;
+                            for (int base = 0; base < kWaves; base += kWindow) {
+                                uint4 values[kWindow];
+                                #pragma unroll
+                                for (int w = 0; w < kWindow; ++w) {
+                                    if (base + w >= kWaves) break;
+                                    const auto* address = src + (base + w) * 32;
+                                    if constexpr (decltype(remote)::value)
+                                        values[w] = __ppu_remote_load_bulk_b32x4(address);
+                                    else
+                                        values[w] = __ppu_global_ldcg_bulk_b32x4(address);
+                                }
+                                #pragma unroll
+                                for (int w = 0; w < kWindow; ++w) {
+                                    if (base + w >= kWaves) break;
+                                    __ppu_global_stbl_bulk_b32x4(dst + (base + w) * 32, values[w]);
+                                }
+                            }
+                        };
+                        if (src_rank == sym_buffer.rank_idx) copy_row(std::false_type{});
+                        else copy_row(std::true_type{});
+                    } else {
+                        mega_moe::detail::warp_async_copy_global_to_shared(
+                            smem_token, src_token_ptr, kTokenBytes, lane_idx);
+                        if (lane_idx == 0) {
+                            token_scale = *sym_buffer.map(input_scale + src_token, src_rank);
+                        }
+                        asm volatile("" ::: "memory");
+                        cute::cp_async_wait<0>();
+                        __syncwarp();
+                        mega_moe::detail::warp_copy_bytes(
+                            pool_token_row, smem_token, kTokenBytes, lane_idx);
                     }
-                    asm volatile("" ::: "memory");
-                    cute::cp_async_wait<0>();
-                    __syncwarp();
-                    mega_moe::detail::warp_copy_bytes(
-                        pool_token_row, smem_token, kTokenBytes, lane_idx);
                     if (lane_idx == 0) {
                         scale_pool[pool_row] = token_scale;
                         write_dest(pool_row, src_rank, src_token, src_topk);
@@ -340,13 +453,18 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
                     __syncwarp();
                 }
             }
+            if constexpr (kBulkPull)
+                __ppu_threadfence_uncache();
             __syncthreads();
             if (thread_idx == 0)
                 tix::red_add_rel(
                     workspace.get_l1_arrival_count_ptr(g), 1u);
         }
     }
-    {
+    auto compute = [&](auto& tiles, auto aligned_tag) {
+        constexpr bool tagged = decltype(aligned_tag)::value;
+        using ComputeCfg = Gemm1MmaConfig<kBlockM,kBlockN,kBlockK,kWarpM,kWarpN,kStages,
+            tagged ? kTokenBytes / (2*kBlockK) : 0>;
         mega_moe::ArrivalCache ready;
         queue.prime(thread_idx);
         uint32_t prefetched_work = queue.current();
@@ -357,14 +475,19 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
         sched::MegaMoEGemm1Scheduler scheduler;
         uint32_t m_block, n_block;
         while (scheduler.select_work<kBlockM, kNumNBlocks>(
-                prefetched_work, m_block, n_block, blocks)) {
+                prefetched_work, m_block, n_block, tiles)) {
             const uint32_t current_expert = scheduler.curr_group_idx;
             const uint32_t pool_base = scheduler.curr_global_block_m_idx * kBlockM;
             const uint32_t valid_m = mega_moe::detail::umin(
                 kBlockM, scheduler.curr_group_m - m_block * kBlockM);
             const uint32_t global_m_block = scheduler.curr_global_block_m_idx;
 
-            ready.wait(workspace.get_l1_arrival_count_ptr(0), global_m_block, global_m_block,
+            if constexpr (tagged) {
+                // Row scales must already be visible when the collective issues its scale loads.
+                const unsigned first_ready = (decode.copy_round << 3) | 1u;
+                while (tix::ld_acq(workspace.decode_flags()+global_m_block) - first_ready > 1u) {}
+                __syncthreads();
+            } else ready.wait(workspace.get_l1_arrival_count_ptr(0), global_m_block, global_m_block,
                        total_m_blocks, kPullGroupSize);
 
             const bool use_replica =
@@ -390,7 +513,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
                     queue_counter, &queue_ticket);
                 prefetched_work = queue.current();
             } else {
-                mega_moe::fp8_channelwise::gemm1_swiglu_mma_block<Cfg, Activation>(
+                mega_moe::fp8_channelwise::gemm1_swiglu_mma_block<ComputeCfg, Activation>(
                     reinterpret_cast<const typename Cfg::ElementA*>(
                         token_pool +
                             static_cast<uint64_t>(pool_base) * kTokenBytes),
@@ -413,10 +536,25 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
                     static_cast<int>(thread_idx),
                     reinterpret_cast<char*>(smem_buf),
                     swiglu_limit, activation_alpha, situ_beta, situ_linear_beta,
-                    queue_counter, &queue_ticket, &prefetched_work);
+                    tagged ? nullptr : queue_counter, tagged ? nullptr : &queue_ticket,
+                    tagged ? nullptr : &prefetched_work, tagged ? workspace.decode_flags()+global_m_block : nullptr,
+                    tagged ? decode.copy_round : 0);
+                if constexpr (tagged) {
+                    queue.prime(thread_idx);
+                    prefetched_work = queue.current();
+                    __syncthreads();
+                }
             }
         }
+    };
+    if constexpr (kAligned) {
+        if (aligned) {
+            sched::IndexedMegaMoEBlocks table{reinterpret_cast<const int*>(workspace.decode_blocks()), total_m_blocks};
+            compute(table, std::true_type{});
+            return;
+        }
     }
+    compute(blocks, std::false_type{});
 
 }
 

@@ -142,7 +142,7 @@ inline TuningConfig select_tuning(const TuningWorkload& w) {
          3072,
          "swiglu_oai",
          {{32, {channelwise_g1_decode}, {Tile{16, 128, 128, 16, 32, 2}}},
-          {64, {channelwise_g1_decode}},
+          {64, {Tile{32, 256, 128, 16, 64, 3}}},
           {128, {channelwise_g1_decode}, {Tile{64, 256, 64, 32, 64, 4}}},
           {256, {}, {Tile{128, 256, 128, 32, 64, 4}}},
           {1024, {{}, {}, 3}}, {2048, {{}, {}, 3}}, {4096, {{}, {}, 3}}}},

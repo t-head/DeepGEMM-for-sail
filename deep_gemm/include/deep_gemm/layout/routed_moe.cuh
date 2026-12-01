@@ -104,6 +104,18 @@ struct Gemm2Metadata {
     }
 };
 
+// Source-private slots in a peer's mailbox. The rank barrier commits the bank.
+struct DecodeInbox {
+    uint2 ranges[16];  // prefix in routes, valid slot count
+    uint32_t routes[256];
+};
+struct alignas(16) DecodeRouting {
+    DecodeInbox inbox[2][8];
+    int64_t original_ids[256];
+    uint32_t prepared, prepared_round, accepted[8], copy_round;
+    uint32_t flags[get_num_max_pool_tokens(8, 4096, 4, 16) / 32];
+};
+
 // Allocation-owned state stays at the same addresses for every shape alias.
 struct RoutedMoESignals {
     static constexpr uint32_t kNumMaxExpertsPerRank = 128;
@@ -118,6 +130,7 @@ struct RoutedMoESignals {
     alignas(128) uint64_t expert_send_count[kNumMaxExperts];
     alignas(128) uint64_t expert_recv_count[kNumMaxExperts];
     alignas(128) uint64_t expert_recv_count_sum[kNumMaxExpertsPerRank];
+    DecodeRouting decode;
 };
 
 struct Workspace {
@@ -153,7 +166,7 @@ struct Workspace {
     }
 
     CUTLASS_HOST_DEVICE
-    uint64_t get_num_bytes() const {
+    uint64_t base_bytes() const {
         uint64_t num_bytes = 0;
 
         num_bytes += kNumSignalBytes;
@@ -173,6 +186,26 @@ struct Workspace {
         // Align to TMA descriptor requirements
         num_bytes = math::align<uint64_t>(num_bytes, 16);
         return num_bytes;
+    }
+
+    CUTLASS_HOST_DEVICE
+    bool has_decode_tiles() const {
+        return num_ranks == 8 && num_experts == 128 && num_max_tokens_per_rank == 4096;
+    }
+
+    CUTLASS_HOST_DEVICE
+    uint4* decode_blocks() const { return math::advance_ptr<uint4>(base, base_bytes()); }
+
+    CUTLASS_HOST_DEVICE
+    uint32_t* decode_flags() const {
+        return static_cast<RoutedMoESignals*>(base)->decode.flags;
+    }
+
+    CUTLASS_HOST_DEVICE
+    uint64_t get_num_bytes() const {
+        const uint64_t blocks = num_max_pool_tokens / 32;
+        return base_bytes() + (has_decode_tiles() ? math::align<uint64_t>(
+            (blocks + 1) * sizeof(uint4), 16) : 0);
     }
 
     CUTLASS_HOST_DEVICE

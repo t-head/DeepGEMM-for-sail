@@ -154,7 +154,7 @@ struct WarpSourceRanges {
 template <
     uint32_t kNumRanks, uint32_t kNumCTAs, uint32_t kNumThreads,
     uint32_t kNumExperts, uint32_t kNumExpertsPerRank, uint32_t kNumTopk,
-    bool kDecodeHandshake = false>
+    bool kDecodeHandshake = false, bool kUseMailbox = false>
 CUTLASS_DEVICE void dispatch_handshake(
         const layout::Workspace& workspace,
         const layout::SymBuffer<>& sym_buffer,
@@ -169,7 +169,25 @@ CUTLASS_DEVICE void dispatch_handshake(
     // Small decode batches fit in one routing CTA. The remaining CTAs wait
     // at the cross-rank barrier's epilogue and then help transport payloads.
     const bool single_count_cta = kDecodeHandshake && num_tokens <= 128;
-    if (!single_count_cta || cta_idx == 0) {
+    auto& mailbox = static_cast<layout::RoutedMoESignals*>(workspace.base)->decode;
+    bool published = false;
+    if constexpr (kUseMailbox) {
+        if (cta_idx == 0) {
+            const unsigned round = *workspace.get_nvl_barrier_counter_ptr();
+            if (single_count_cta && num_tokens == 64 && capacity == 4096) {
+                // Staged IDs can be edited between the public preparation and compute calls.
+                bool match = mailbox.prepared && mailbox.prepared_round == round;
+                for (unsigned i = thread_idx; i < 256 && match; i += kNumThreads)
+                    match = mailbox.original_ids[i] == input_topk_idx[i];
+                published = __syncthreads_and(match);
+            }
+            if (thread_idx < kNumRanks)
+                *sym_buffer.map(&mailbox.accepted[sym_buffer.rank_idx], thread_idx) =
+                    published ? ((kNumCTAs << 1) | (round & 1u)) : 0;
+            if (thread_idx == 0) mailbox.prepared = 0;
+        }
+    }
+    if (!published && (!single_count_cta || cta_idx == 0)) {
 
         for (uint32_t i = thread_idx; i < kNumExperts; i += kNumThreads)
             smem_expert_count[i] = 0;
@@ -239,7 +257,7 @@ CUTLASS_DEVICE void dispatch_handshake(
             workspace, cta_idx, thread_idx, block_sync);
     }
 
-    if (cta_idx == 0) {
+    if (cta_idx == 0 && !published) {
         for (uint32_t i = thread_idx; i < kNumExperts; i += kNumThreads) {
             const uint32_t dst_rank_idx = i / kNumExpertsPerRank;
             const uint32_t local_expert_idx = i % kNumExpertsPerRank;
@@ -266,6 +284,31 @@ CUTLASS_DEVICE void dispatch_handshake(
         kNumRanks, kNumCTAs, kNumThreads, /*idx=*/0, /*tag=*/0>(
         workspace, sym_buffer, cta_idx, thread_idx, block_sync,
         false, true);
+    if constexpr (kUseMailbox) {
+        // The same handshake orders prepared and ordinary senders, including empty ranks.
+        const unsigned lane = thread_idx % 32;
+        for (unsigned pair = cta_idx * (kNumThreads / 32) + thread_idx / 32;
+             pair < kNumExperts; pair += kNumCTAs * (kNumThreads / 32)) {
+            const unsigned source = pair / kNumExpertsPerRank, expert = pair % kNumExpertsPerRank;
+            const unsigned ack = mailbox.accepted[source];
+            if (!ack) continue;
+            const auto& in = mailbox.inbox[ack & 1u][source];
+            const uint2 range = in.ranges[expert];
+            if (lane == 0) *workspace.get_expert_recv_count_ptr(source, expert) = range.y;
+            for (unsigned slot = lane; slot < range.y; slot += 32)
+                *workspace.get_src_token_topk_idx_ptr(expert, source, slot) = in.routes[range.x + slot];
+        }
+        if (cta_idx == 0 && thread_idx < kNumExpertsPerRank) {
+            uint64_t sum = *workspace.get_expert_recv_count_sum_ptr(thread_idx);
+            for (unsigned source = 0; source < kNumRanks; ++source) {
+                const unsigned ack = mailbox.accepted[source];
+                if (ack) sum += (uint64_t(ack >> 1) << 32) |
+                    mailbox.inbox[ack & 1u][source].ranges[thread_idx].y;
+            }
+            *workspace.get_expert_recv_count_sum_ptr(thread_idx) = sum;
+        }
+        comm::grid_sync<kNumCTAs, 1>(workspace, cta_idx, thread_idx, block_sync);
+    }
 }
 
 }  // namespace deep_gemm::mega_moe::detail

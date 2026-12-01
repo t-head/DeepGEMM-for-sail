@@ -20,6 +20,7 @@ public:
         void* staged_topk_idx;
         void* staged_topk_weights;
         int num_tokens, capacity;
+        layout::SymBuffer<8> peers;
     };
 
     struct Args {
@@ -44,7 +45,7 @@ static void __instantiate_kernel() {{
         const auto& p = args.kernel_params;
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
             p.hidden_states, p.topk_ids, p.topk_weights, p.staged_tokens,
-            p.staged_scales, p.staged_topk_idx, p.staged_topk_weights, p.num_tokens, p.capacity));
+            p.staged_scales, p.staged_topk_idx, p.staged_topk_weights, p.num_tokens, p.capacity, p.peers));
     }
 };
 
@@ -53,7 +54,7 @@ inline void fp8_channelwise_mega_moe_pre_dispatch_impl(
     const torch::Tensor& topk_ids, const torch::Tensor& topk_weights,
     const torch::Tensor& input_token, const torch::Tensor& input_scale,
     const torch::Tensor& input_topk_idx, const torch::Tensor& input_topk_weights,
-    int num_tokens, const std::string& entry = "fp8_channelwise_mega_moe_pre_dispatch") {
+    int num_tokens, const layout::SymBuffer<8>& peers, const std::string& entry = "fp8_channelwise_mega_moe_pre_dispatch") {
     PreDispatchConfig config;
     config.hidden = hidden;
     config.num_topk = num_topk;
@@ -64,7 +65,7 @@ inline void fp8_channelwise_mega_moe_pre_dispatch_impl(
     const FP8ChannelwiseMegaMoEPreDispatchRuntime::Args args{
         entry.c_str(), config, {dim3(num_tokens + tail_blocks), dim3(block_threads), 0},
         {device_pointer(hidden_states), device_pointer(topk_ids), device_pointer(topk_weights), device_pointer(input_token),
-         device_pointer(input_scale), device_pointer(input_topk_idx), device_pointer(input_topk_weights), num_tokens, capacity}};
+         device_pointer(input_scale), device_pointer(input_topk_idx), device_pointer(input_topk_weights), num_tokens, capacity, peers}};
     launch_mega_moe_kernel<FP8ChannelwiseMegaMoEPreDispatchRuntime>(args);
 }
 

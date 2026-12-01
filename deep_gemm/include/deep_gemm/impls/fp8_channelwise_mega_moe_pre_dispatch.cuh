@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <math.h>
 #include <deep_gemm/impls/mega_moe_io.cuh>
+#include <deep_gemm/layout/routed_moe.cuh>
+#include <deep_gemm/layout/sym_buffer.cuh>
 
 namespace deep_gemm::mega_moe::fp8_channelwise {
 
@@ -129,7 +131,8 @@ namespace deep_gemm::mega_moe::fp8_channelwise {
 template <int Hidden, int TopK, typename TopkIndex>
 __global__ __launch_bounds__(256, 1) void sm89_fp8_channelwise_mega_moe_pre_dispatch(
     __ppu_bfloat16* hidden_states, const TopkIndex* topk_ids, float* topk_weights, uint8_t* input_token,
-    float* input_scale, int64_t* input_topk_idx, float* input_topk_weights, int num_tokens, int capacity) {
+    float* input_scale, int64_t* input_topk_idx, float* input_topk_weights, int num_tokens, int capacity,
+    layout::SymBuffer<8> peers) {
     if (blockIdx.x >= num_tokens) {
         detail::invalidate_unused_routes<TopK>(input_topk_idx, input_topk_weights, num_tokens, capacity, num_tokens);
         return;
