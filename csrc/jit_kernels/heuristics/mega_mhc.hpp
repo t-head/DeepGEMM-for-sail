@@ -27,6 +27,7 @@ struct MegaMhcConfig {
     int tc01_pre_chunk = 1024;
     int tc01_stages = 2;
     bool store_fp4 = false;
+    bool store_int8 = false;
 };
 
 struct MegaMhcPlan {
@@ -104,7 +105,8 @@ static int select_normal_splits(int tokens, int hidden, bool ring, int fallback,
 static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sms, int tensor_cu_count,
                                        bool tc01, bool store_bf16, bool store_fp8,
                                        int shared_sf_block_m, bool per_token_fp8,
-                                       int physical_sms, bool shifted, bool store_fp4 = false) {
+                                       int physical_sms, bool shifted, bool store_fp4 = false,
+                                       bool store_int8 = false) {
     const int sms = tc01 && !shifted ? std::min(num_sms, tensor_cu_count) : num_sms;
     DG_HOST_ASSERT(t > 0 and sms > 0);
     if (tc01) {
@@ -132,6 +134,7 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         c.iterations = iterations;
         c.tile_m = kMegaMhcGeneralTileM;
         c.store_bf16 = store_bf16;
+        c.store_int8 = store_int8;
         c.shifted = shifted;
         c.tc01 = true;
         plan.launch_args = {dim3(m_tiles, splits), dim3(128), 0};

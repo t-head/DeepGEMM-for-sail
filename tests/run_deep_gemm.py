@@ -60,9 +60,11 @@ def device_version_supported(one_case):
     if one_case.get('gemm_type') == 'MegaMhc':
         arch = get_arch_version()
         if arch not in (80, 89):
-            return False, 'Mega-mHC requires PPU1.0 or PPU1.5'
+            return False, 'Mega-mHC requires 810E or M890'
         if data_type == torch.float8_e4m3fn and arch != 89:
-            return False, 'Mega-mHC FP8 output requires PPU1.5'
+            return False, 'Mega-mHC FP8 output requires M890'
+        if data_type == torch.int8 and arch != 80:
+            return False, 'Mega-mHC INT8 output requires 810E'
         return True, ''
     # fp4 (mxfp4, ue8m0 scale) GEMM/attention kernels require PPU1.5 (sm_89) or later,
     # see the PPU0015 ArchTag in csrc/jit_kernels/impls/fp4_gemm.hpp

@@ -8,6 +8,8 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
+- **810E Mega-mHC**: supports per-token INT8 output in shifted and normal modes.
+
 - **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
   BF16 or FP32 output and optional accumulation. 810E remains NT-only.
 

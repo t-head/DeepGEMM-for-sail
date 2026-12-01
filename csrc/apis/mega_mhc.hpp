@@ -26,10 +26,12 @@ static void mega_mhc(
     const std::optional<torch::Tensor>& y_fp8, const std::optional<torch::Tensor>& y_gemm_sf,
     const std::optional<torch::Tensor>& y_routed_sf, const std::optional<torch::Tensor>& y_shared_sf,
     int shared_sf_block_m, const std::optional<torch::Tensor>& y_token_sf,
-    const std::optional<torch::Tensor>& y_fp4, const std::optional<torch::Tensor>& y_fp4_sf) {
+    const std::optional<torch::Tensor>& y_fp4, const std::optional<torch::Tensor>& y_fp4_sf,
+    const std::optional<torch::Tensor>& y_int8, const std::optional<torch::Tensor>& y_int8_sf) {
     DG_HOST_ASSERT(y_routed_sf.has_value() == y_shared_sf.has_value());
     DG_HOST_ASSERT(y_fp4.has_value() == y_fp4_sf.has_value());
-    DG_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value() or y_fp4.has_value());
+    DG_HOST_ASSERT(y_int8.has_value() == y_int8_sf.has_value());
+    DG_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value() or y_fp4.has_value() or y_int8.has_value());
     const int num_sf = y_gemm_sf.has_value() + y_routed_sf.has_value() + y_token_sf.has_value();
     DG_HOST_ASSERT(num_sf == static_cast<int>(y_fp8.has_value()));
     DG_HOST_ASSERT(y_shared_sf.has_value() ? shared_sf_block_m > 0 : shared_sf_block_m == 0);
@@ -68,6 +70,10 @@ static void mega_mhc(
         check_dense(*new_prev_mix, {t, 4, 1}, torch::kFloat);
     }
     if (y_bf16.has_value()) check_dense(*y_bf16, {t, h}, torch::kBFloat16);
+    if (y_int8.has_value()) {
+        check_dense(*y_int8, {t, h}, torch::kInt8);
+        check_dense(*y_int8_sf, {t, 1}, torch::kFloat);
+    }
     if (y_fp8.has_value()) check_dense(*y_fp8, {t, h}, torch::kFloat8_e4m3fn);
     if (y_token_sf.has_value()) check_dense(*y_token_sf, {t, 1}, torch::kFloat);
     if (y_fp4.has_value()) {
@@ -105,6 +111,15 @@ static void mega_mhc(
         const auto required_bytes = static_cast<uint64_t>(required_elements) * y_shared_sf->element_size();
         DG_HOST_ASSERT(required_bytes <= y_shared_sf->storage().nbytes());
     }
+    const c10::cuda::CUDAGuard guard(x.device());
+    const auto arch = get_ppu_arch();
+    DG_HOST_ASSERT(arch == AC_PPU0010 or arch == AC_PPU0015);
+    const bool tc01 = arch == AC_PPU0010;
+    if (tc01) DG_HOST_ASSERT(t64 <= INT_MAX / 26);
+    DG_HOST_ASSERT((not tc01 or (not y_fp8.has_value() and not y_fp4.has_value())) and
+                   "Mega-mHC FP8/FP4 output requires M890");
+    DG_HOST_ASSERT((tc01 or not y_int8.has_value()) and
+                   "Mega-mHC INT8 output requires 810E");
     if (!t) return;
     const auto aligned = [](const torch::Tensor& v, uintptr_t bytes) {
         return reinterpret_cast<uintptr_t>(v.data_ptr()) % bytes == 0;
@@ -120,6 +135,7 @@ static void mega_mhc(
         DG_HOST_ASSERT(aligned(*y_fp4, 4));
         DG_HOST_ASSERT(aligned(*y_fp4_sf, 4));
     }
+    if (y_int8.has_value()) DG_HOST_ASSERT(aligned(*y_int8, 8));
 
     using ByteRange = std::pair<uintptr_t, uintptr_t>;
     const auto byte_range = [](const torch::Tensor& v) -> ByteRange {
@@ -139,7 +155,8 @@ static void mega_mhc(
         check_overlap(range);
         output_ranges.push_back(range);
     }
-    for (const auto& v : {new_prev_mix, y_bf16, y_fp8, y_gemm_sf, y_routed_sf, y_shared_sf, y_token_sf, y_fp4, y_fp4_sf}) {
+    for (const auto& v : {new_prev_mix, y_bf16, y_fp8, y_gemm_sf, y_routed_sf, y_shared_sf, y_token_sf,
+                          y_fp4, y_fp4_sf, y_int8, y_int8_sf}) {
         if (!v) continue;
         auto range = byte_range(*v);
         if (y_shared_sf && v->data_ptr() == y_shared_sf->data_ptr())
@@ -152,18 +169,12 @@ static void mega_mhc(
         check_overlap(byte_range(v));
     }
     if (shifted) check_overlap(byte_range(*shifted_prev_mix));
-    const c10::cuda::CUDAGuard guard(x.device());
-    const auto arch = get_ppu_arch();
-    DG_HOST_ASSERT(arch == AC_PPU0010 or arch == AC_PPU0015);
-    const bool tc01 = arch == AC_PPU0010;
-    if (tc01) DG_HOST_ASSERT(t64 <= INT_MAX / 26);
-    DG_HOST_ASSERT((not tc01 or (not y_fp8.has_value() and not y_fp4.has_value())) and
-                   "810E Mega-mHC supports BF16 output only");
     const int num_sms = get_num_sms();
     const int tensor_cu_count = tc01 && !shifted ? device_runtime->get_tensor_cu_count() : 0;
     const auto plan = select_mega_mhc_plan(t, h, num_sinkhorn_iters, num_sms, tensor_cu_count, tc01,
         y_bf16.has_value(), y_fp8.has_value(), shared_sf_block_m, y_token_sf.has_value(),
-        at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted, y_fp4.has_value());
+        at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted, y_fp4.has_value(),
+        y_int8.has_value());
     const auto& y_primary_sf = y_token_sf.has_value() ? y_token_sf :
                                y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
     mhc::Args args{
@@ -181,7 +192,9 @@ static void mega_mhc(
         y_shared_sf ? y_shared_sf->stride(1) : 0,
         nullptr, nullptr,
         y_fp4 ? static_cast<uint8_t*>(y_fp4->data_ptr()) : nullptr,
-        y_fp4_sf ? static_cast<uint32_t*>(y_fp4_sf->data_ptr()) : nullptr};
+        y_fp4_sf ? static_cast<uint32_t*>(y_fp4_sf->data_ptr()) : nullptr,
+        y_int8 ? y_int8->data_ptr<int8_t>() : nullptr,
+        y_int8_sf ? y_int8_sf->data_ptr<float>() : nullptr};
     run_mega_mhc(plan, args, x.options());
 }
 
@@ -196,7 +209,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("y_fp8") = std::nullopt, py::arg("y_gemm_sf") = std::nullopt,
           py::arg("y_routed_sf") = std::nullopt, py::arg("y_shared_sf") = std::nullopt,
           py::arg("shared_sf_block_m") = 0, py::arg("y_token_sf") = std::nullopt,
-          py::arg("y_fp4") = std::nullopt, py::arg("y_fp4_sf") = std::nullopt);
+          py::arg("y_fp4") = std::nullopt, py::arg("y_fp4_sf") = std::nullopt,
+          py::arg("y_int8") = std::nullopt, py::arg("y_int8_sf") = std::nullopt);
 }
 
 } // namespace deep_gemm::mega_mhc
