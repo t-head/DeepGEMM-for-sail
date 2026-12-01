@@ -1371,6 +1371,7 @@ def test_dense_gemm_api(args):
     accumulation = args.get('accumulate', 'none')
     pattern = args.get('pattern', 'random')
     fp32 = dtype == torch.float32
+    guard_output = 'offset_d' in args
     if min(m, n, k) <= 0:
         raise ValueError('Dense API regression cases require positive M/N/K')
     if accumulation not in ('none', 'separate', 'alias'):
@@ -1380,8 +1381,10 @@ def test_dense_gemm_api(args):
     if fp32:
         if accumulation != 'none' or pattern != 'random':
             raise ValueError('FP32 regression supports random inputs without C')
-    elif dtype not in (torch.bfloat16, 'bf16_bf16_fp32') or accumulation == 'none' or pattern not in ('random', 'cancellation'):
-        raise ValueError('Accumulation regression requires BF16 inputs, C, and random/cancellation pattern')
+    elif dtype not in (torch.bfloat16, 'bf16_bf16_fp32') or pattern not in ('random', 'cancellation'):
+        raise ValueError('Dense regression requires BF16 inputs and a random/cancellation pattern')
+    if pattern == 'cancellation' and accumulation == 'none':
+        raise ValueError('Cancellation regression requires C')
 
     compiling = bool(os.environ.get('HGGC_WARM_UP')) or deep_gemm.get_compile_mode() == 1
     check = get_acc_check() and not compiling
@@ -1416,10 +1419,25 @@ def test_dense_gemm_api(args):
             # The final contribution also exercises the last split-K partition.
             a[:, 0], a[:, -1] = 1, 1 / 256
             b[:, 0], b[:, -1] = 1, 1
+        elif output_dtype == torch.float32 and accumulation == 'none' and k >= 2:
+            # Plant a result that would change if D were rounded through BF16.
+            a[0].zero_()
+            b[0].zero_()
+            a[0, 0], b[0, 0] = 1, 1
+            a[0, -1], b[0, -1] = 1 / 16, 1 / 16
 
-    out = torch.full((m, n), 8., device='cuda', dtype=output_dtype)
+    offset_d = args.get('offset_d', 0)
+    if offset_d not in (0, 1):
+        raise ValueError('Dense regression output offset must be 0 or 1 element')
+    if guard_output:
+        guard_value = 8192.
+        start = 64 + offset_d
+        storage = torch.full((start + m * n + 64,), guard_value, device='cuda', dtype=output_dtype)
+        out = storage[start:-64].view(m, n)
+    else:
+        out = torch.full((m, n), 8., device='cuda', dtype=output_dtype)
     c = initial_c = None
-    if not fp32:
+    if accumulation != 'none':
         initial_c = (torch.full((m, n), -1.) if pattern == 'cancellation'
                      else gemm_exact_values((m, n), generator)).to(device='cuda', dtype=output_dtype)
         c = out if accumulation == 'alias' else torch.empty_like(out)
@@ -1431,10 +1449,18 @@ def test_dense_gemm_api(args):
             gemm_assert_exact(reference, torch.full_like(reference, 1 / 256))
 
     # Preserve the scheduler's compile phase and never inspect unwritten products.
-    if fp32:
-        deep_gemm.gemm_fp32_fp32_fp32_nt(a, b, out)
-    else:
-        deep_gemm.bf16_gemm_nt(a, b, out, c=c)
+    num_sms = args.get('num_sms')
+    if num_sms is not None:
+        previous_num_sms = deep_gemm.get_num_sms()
+        deep_gemm.set_num_sms(num_sms)
+    try:
+        if fp32:
+            deep_gemm.gemm_fp32_fp32_fp32_nt(a, b, out)
+        else:
+            deep_gemm.bf16_gemm_nt(a, b, out, c=c)
+    finally:
+        if num_sms is not None:
+            deep_gemm.set_num_sms(previous_num_sms)
     if check:
         if fp32:
             torch.testing.assert_close(out, reference, rtol=2e-5, atol=2e-6)
@@ -1446,6 +1472,9 @@ def test_dense_gemm_api(args):
             gemm_assert_exact(out, reference)
             if accumulation == 'separate':
                 gemm_assert_exact(c, initial_c)
+        if guard_output:
+            assert (storage[:start] == guard_value).all(), 'GEMM wrote before D'
+            assert (storage[-64:] == guard_value).all(), 'GEMM wrote past D'
     print('Passed with acc_check' if check else 'Passed without acc_check')
 
 
@@ -1532,7 +1561,8 @@ def test_gemm(args) -> None:
         check = get_acc_check() and not os.environ.get('HGGC_WARM_UP') and deep_gemm.get_compile_mode() != 1
         return (run_tile_alignment_cache if regression == 'alignment_cache' else run_n1_cu_limit)(check=check)
     print(f"test_gemm->test_func: DenseGemm,m:{m},n:{n},k:{k},data_type:{d},quant_type:{quant_type}")
-    if d == torch.float32 or args.get('accumulate', 'none') != 'none':
+    guarded_bf16 = d in (torch.bfloat16, 'bf16_bf16_fp32') and 'offset_d' in args
+    if d == torch.float32 or args.get('accumulate', 'none') != 'none' or guarded_bf16:
         return test_dense_gemm_api(args)
     bias = None
     if args.get('with_bias', False):

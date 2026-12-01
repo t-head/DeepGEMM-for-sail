@@ -20,6 +20,13 @@ DenseGemm,data_type:bf16,m:8,n:1,k:128,device:810e,accumulate:alias,pattern:canc
 # TSM split-K product with BF16 output and aliased C/D.
 DenseGemm,data_type:bf16,m:36,n:288,k:4096,device:810e,accumulate:alias
 
+# SafeStore: sub-vector N, a multi-tile M/N/K tail, and aligned N with D shifted by one BF16.
+DenseGemm,data_type:bf16,m:129,n:4,k:128,device:810e,num_sms:1,offset_d:0
+DenseGemm,data_type:bf16,m:37,n:2054,k:1056,device:810e,offset_d:0
+DenseGemm,data_type:bf16,m:129,n:128,k:128,device:810e,offset_d:1
+# Large BF16 product with a partial vector at the end of each output row.
+DenseGemm,data_type:bf16,m:4096,n:4098,k:7168,device:810e,offset_d:0
+
 # --- DenseGemm / int8 ---
 # Small M with N/K tails, retained from the legacy shape sweep.
 DenseGemm,data_type:int8,m:64,n:2112,k:576
@@ -32,6 +39,9 @@ DenseGemm,data_type:bf16_bf16_fp32,m:132,n:3072,k:1536
 DenseGemm,data_type:bf16_bf16_fp32,m:2,n:8192,k:7168
 # Direct split-K product with FP32 output and separate C/D.
 DenseGemm,data_type:bf16_bf16_fp32,m:32,n:128,k:6144,device:810e,accumulate:separate
+
+# SafeStore: short K with a large FP32 output and partial row vectors.
+DenseGemm,data_type:bf16_bf16_fp32,m:4096,n:8194,k:256,device:810e,offset_d:0
 
 # --- DenseGemm / fp32 (full FP32 operands, TF32-disabled reference) ---
 # Vector load tail, scalar load via misalignment, and static specialization.
