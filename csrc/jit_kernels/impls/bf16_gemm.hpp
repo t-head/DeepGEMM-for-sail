@@ -168,25 +168,14 @@ public:
         }
     }
 
-    // DefaultGemm_Epilogue_Configuration partitions one row vector per EVT
-    // fragment. Check its runtime geometry; generated static_asserts and host
-    // tests verify this proof against the actual CUTE S2R partition.
+    // Check the runtime output against the row-vector partition verified by the
+    // generated static_asserts. Tile geometry is a shared kernel contract.
     static bool legacy_store_is_safe(const Args& args) {
-        const auto& info = args.launch_info;
         const auto& p = args.kernel_params.with_tsm;
         constexpr int alignment = 16 / sizeof(ElementOutput);
         const int m = cute::get<0>(p.problem_shape), n = cute::get<1>(p.problem_shape);
         const int batches = cute::get<3>(p.problem_shape);
         if (m <= 0 || n <= 0 || batches <= 0 || n % alignment) return false;
-        if (info.block_m <= 0 || info.block_n < alignment || info.warp_m <= 0 || info.warp_n <= 0 ||
-            info.block_m % info.warp_m || info.block_n % info.warp_n || info.block_n % alignment)
-            return false;
-        const int64_t warps_m = info.block_m / info.warp_m;
-        const int64_t threads = warps_m * (info.block_n / info.warp_n) * 32;
-        const int64_t thread_n = std::min<int64_t>(threads, info.block_n / alignment);
-        if (thread_n <= 0 || threads % thread_n) return false;
-        const int64_t thread_m = threads / thread_n;
-        if ((warps_m * 16) % thread_m || info.block_n % (thread_n * alignment)) return false;
         const auto& e = p.collective_epilogue_params;
         if (e.ptr_D == nullptr || reinterpret_cast<uintptr_t>(e.ptr_D) % 16) return false;
         const int64_t row = cute::get<0>(e.stride_D), batch = cute::get<2>(e.stride_D);
@@ -220,8 +209,6 @@ public:
             legacy_contract =
                 "static_assert(CollectiveEpilogue_withTsm::kAlignmentD == AlignmentC, \"Legacy EVT alignment proof mismatch.\");\n"
                 "static_assert(CollectiveEpilogue_withTsm::is_row_vector_partition(), \"Legacy EVT requires a proven row-vector partition.\");\n";
-            if (!canonicalize_scheduler)
-                legacy_contract += "static_assert(SHAPE_N % AlignmentC == 0, \"Legacy EVT JIT tail does not match output alignment.\");\n";
         }
         // sizeof of what the driver copies; the device asserts it equals its own Params size.
         const auto host_params_size = with_tsm_epilogue ? sizeof(args.kernel_params.with_tsm)
@@ -1475,13 +1462,16 @@ static void bf16_gemm_810e(const torch::Tensor& a, const torch::Tensor& b, const
                            int m, int n, int k, std::optional<ConfigTuple> configs) {
     if (n == 1 && !configs.has_value() && gemv_dense_bf16_810e(a, b, d)) return;
     if (!configs.has_value() && bf16_gemm_dispatch_810e(a, b, d)) return;
-    TORCH_CHECK(is_ppu1v5_device() || n % 2 == 0, "BF16 dense GEMM on PPU1.0 requires even N, got ", n);
-    if (!is_ppu1v5_device()) {
-        TORCH_CHECK(k >= 64 && k % 32 == 0 &&
-                    (reinterpret_cast<uintptr_t>(a.data_ptr()) & 15) == 0 &&
-                    (reinterpret_cast<uintptr_t>(b.data_ptr()) & 15) == 0,
-                    "BF16 tiled GEMM requires K>=64, K%32=0 and 16-byte-aligned inputs");
-        if (!configs) configs = get_best_configs_810e(m, n, k, get_num_tensor_sms_810e());
+    TORCH_CHECK(n % 2 == 0,
+                configs ? "BF16 explicit/LUT configs require even N on PPU1.0" :
+                          "BF16 dense GEMM on PPU1.0 requires even N, got ",
+                configs ? std::string{} : std::to_string(n));
+    TORCH_CHECK(k >= 64 && k % 32 == 0 &&
+                (reinterpret_cast<uintptr_t>(a.data_ptr()) & 15) == 0 &&
+                (reinterpret_cast<uintptr_t>(b.data_ptr()) & 15) == 0,
+                "BF16 tiled GEMM requires K>=64, K%32=0 and 16-byte-aligned inputs");
+    if (!configs) {
+        configs = get_best_configs_810e(m, n, k, get_num_tensor_sms_810e());
         check_configs_810e(configs, k);
     }
     if (d.scalar_type() == torch::kFloat)
@@ -1550,17 +1540,24 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
                       const int& m, const int& n, const int& k,
                       std::optional<ConfigTuple> configs = std::nullopt,
                       const std::optional<torch::Tensor>& c = std::nullopt) {
-    if (!is_ppu1v5_device()) {
+    const bool ppu1v5 = is_ppu1v5_device();
+    if (!ppu1v5) {
         configs = get_runtime_configs_bf16_810e(m, n, k, configs);
         check_configs_810e(configs, k);
-        if (configs && !c)
-            TORCH_CHECK(n % 2 == 0, "BF16 explicit/LUT configs require even N on PPU1.0");
     }
+    const auto run_product = [&](const torch::Tensor& out) {
+        if (!ppu1v5)
+            bf16_gemm_810e(a, b, out, m, n, k, configs);
+        else if (out.scalar_type() == torch::kFloat)
+            bf16_gemm_impl<float>(a, b, out, m, n, k, configs);
+        else
+            bf16_gemm_impl<cutlass::bfloat16_t>(a, b, out, m, n, k, configs);
+    };
     if (c) {
         // Preserve C until the FP32 product is complete, including C == D.
         // The only BF16 conversion follows addition; compile-only preserves C/D.
         auto accum = torch::empty({m, n}, d.options().dtype(torch::kFloat));
-        bf16_gemm(a, b, accum, m, n, k, configs);
+        run_product(accum);
         if (!bf16_gemm_bounded_epilogue(accum.data_ptr<float>(), c, d) && !is_compile_only()) {
             if (is_810e_device()) {
                 // TensorIterator adds in FP32 and casts directly to D, avoiding
@@ -1574,12 +1571,7 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         }
         return;
     }
-    if (!is_ppu1v5_device())
-        bf16_gemm_810e(a, b, d, m, n, k, configs);
-    else if (d.scalar_type() == torch::kFloat)
-        bf16_gemm_impl<float>(a, b, d, m, n, k, configs);
-    else
-        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs);
+    run_product(d);
 }
 
 } // namespace deep_gemm
