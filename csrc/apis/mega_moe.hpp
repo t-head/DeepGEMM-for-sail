@@ -596,7 +596,8 @@ static void checked_mega_moe(const Tensor& y, const WeightPair& l1_weights, cons
     TORCH_CHECK(y.dim() == 2, "output must be [num_tokens, hidden]");
     const auto& [w1, s1] = l1_weights;
     const auto& [w2, s2] = l2_weights;
-    TORCH_CHECK(w1.dim() == 3 && w2.dim() == 3, "weights must be rank-3 tensors");
+    const bool packed_l2 = kFp8 && !blockwise && w2.dim() == 5;
+    TORCH_CHECK(w1.dim() == 3 && (w2.dim() == 3 || packed_l2), "invalid L1 or L2 weight rank");
     const int hidden = y.size(1), intermediate_hidden = w1.size(1) / 2;
     const int num_tokens = y.size(0), num_ranks = sym_buffer_ptrs.size();
     const auto l = checked_routed_layout(
@@ -614,13 +615,18 @@ static void checked_mega_moe(const Tensor& y, const WeightPair& l1_weights, cons
                 "Invalid local workspace pointer");
     TORCH_CHECK(l1_weights_replicas.has_value() == l2_weights_replicas.has_value(),
                 "Both replica banks must be provided together");
-    const auto check = [&](const WeightPair& w, int n, int k, int groups) {
+    const auto check = [&](const WeightPair& w, int n, int k, int groups, bool packed=false) {
         const auto& [values, scales] = w;
         check_tensor(values, fp8 ? torch::kFloat8_e4m3fn : torch::kUInt8);
         check_tensor(scales, fp8 ? torch::kFloat32 : torch::kUInt8);
         TORCH_CHECK(values.device() == y.device() && scales.device() == y.device(),
                     "Weights must share the workspace device");
-        check_shape(values, {groups, n, fp8 ? k : k / 2});
+        if (packed) {
+            TORCH_CHECK(n % 256 == 0 && k % 256 == 0, "packed L2 requires complete 256x256 panels");
+            check_shape(values, {groups, n / 256, k / 256, 256, 256});
+        } else {
+            check_shape(values, {groups, n, fp8 ? k : k / 2});
+        }
         if (fp8)
             check_shape(scales, {groups, blockwise ? n / 128 : n, blockwise ? k / 128 : 1});
         else
@@ -629,11 +635,11 @@ static void checked_mega_moe(const Tensor& y, const WeightPair& l1_weights, cons
     const int masters = w1.size(0), groups = num_experts / num_ranks;
     TORCH_CHECK(masters > 0 && masters <= groups, "Invalid master expert count");
     check(l1_weights, 2 * intermediate_hidden, hidden, masters);
-    check(l2_weights, hidden, intermediate_hidden, masters);
+    check(l2_weights, hidden, intermediate_hidden, masters, packed_l2);
     if (l1_weights_replicas) {
         TORCH_CHECK(masters < groups, "Replica banks need replica slots");
         check(*l1_weights_replicas, 2 * intermediate_hidden, hidden, groups - masters);
-        check(*l2_weights_replicas, hidden, intermediate_hidden, groups - masters);
+        check(*l2_weights_replicas, hidden, intermediate_hidden, groups - masters, packed_l2);
     } else
         TORCH_CHECK(masters == groups, "Weights must contain all local physical experts");
     check_routed_buffer(sym_buffer, l);

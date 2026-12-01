@@ -469,7 +469,7 @@ def _check_routed_weights(l1_weights, l2_weights, dtype, blockwise=False):
 
 def transform_weights_for_fp8_mega_moe(
         l1_weights: Tuple[torch.Tensor, torch.Tensor], l2_weights: Tuple[torch.Tensor, torch.Tensor],
-        quantization: str = "channelwise",
+        quantization: str = "channelwise", *, pack_l2: bool = False,
 ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
     """Reorder gate/up rows without requantizing E4M3 weights or FP32 scales."""
     if quantization not in ("channelwise", "blockwise"):
@@ -483,6 +483,17 @@ def transform_weights_for_fp8_mega_moe(
     else:
         w = _interleave_weights(w.view(torch.uint8)).view(w.dtype)
         s = _interleave_weights(s)
+    if pack_l2:
+        if blockwise or h % 256 or i % 256:
+            raise ValueError("packed L2 requires channelwise weights with H and I divisible by 256")
+        values, scales = l2_weights
+        # [E, H, I] -> [E, H/256, I/256, 256, 256]. Pack once so each 256x256
+        # weight panel is contiguous. The MMA loop and the next-tile prefetch
+        # must use the same panel stride. Scales still index the original channels.
+        # Keep the panel dimensions explicit so the launcher can also accept canonical weights.
+        values = (values.view(torch.uint8).reshape(e, h // 256, 256, i // 256, 256)
+                  .transpose(2, 3).contiguous().view(values.dtype))
+        l2_weights = (values, scales)
     return (w, s), l2_weights
 
 

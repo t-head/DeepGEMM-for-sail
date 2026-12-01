@@ -234,7 +234,8 @@ def make_pipeline(c, group, rng, *, replicas=False, fast_math=True):
     else:
         mma_type = "fp8xfp8"
         quantization = c.precision.removeprefix("fp8_")
-        w1, w2 = dg.transform_weights_for_fp8_mega_moe(raw1, raw2, quantization)
+        w1, w2 = dg.transform_weights_for_fp8_mega_moe(
+            raw1, raw2, quantization, pack_l2=quantization=="channelwise" and tuple(raw2[0].shape[1:])==(6144,3072))
         entry = dg.fp8_fp8_mega_moe
     buffer = dg.get_symm_buffer_for_mega_moe(
         group, c.experts, c.capacity, c.topk, c.hidden, c.intermediate,

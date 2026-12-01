@@ -29,6 +29,12 @@ CUTLASS_HOST_DEVICE constexpr T get_num_max_pool_tokens(T num_ranks, T num_max_t
         static_cast<T>(kLCMCandidateBlockM));
 }
 
+struct ChannelwiseScatterParams {
+    const TokenSrcMetadata* src_info;
+    const int32_t* valid_rows;
+    uint32_t token_capacity;
+};
+
 // Dispatch/GEMM1 publishes the GEMM2 views at its metadata base.
 // GEMM1 and GEMM2 may use different expert padding.
 struct Gemm2Metadata {
@@ -107,6 +113,7 @@ struct RoutedMoESignals {
     int rank_signals[2];
     alignas(16) int64_t peer_offsets[kNumMaxRanks];
     alignas(128) int32_t combine_flag;
+    int32_t combine_inbox[8];
     alignas(128) int32_t combine_done;
     alignas(128) uint64_t expert_send_count[kNumMaxExperts];
     alignas(128) uint64_t expert_recv_count[kNumMaxExperts];

@@ -12,6 +12,7 @@ public:
     struct LaunchInfo {
         int num_topk;
         bool fp8, scaled;
+        int group_threads=0,splits=1;
     };
 
     struct KernelParams {
@@ -38,9 +39,9 @@ public:
         return fmt::format(R"(
 #include <deep_gemm/impls/mega_moe_combine.cuh>
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe::detail::sm89_mega_moe_barrier_reduce<{}, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe::detail::sm89_mega_moe_barrier_reduce<{}, {}, {}, {}, {}, {}, {}>);
 }}
-)", info.num_topk, info.fp8, info.scaled, args.launch_args.block_dim.x);
+)", info.num_topk, info.fp8, info.scaled, args.launch_args.block_dim.x, info.group_threads? info.group_threads : int(args.launch_args.block_dim.x),info.splits,info.group_threads!=0);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {

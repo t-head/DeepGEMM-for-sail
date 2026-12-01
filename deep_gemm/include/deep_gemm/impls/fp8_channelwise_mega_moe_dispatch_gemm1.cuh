@@ -151,7 +151,8 @@ template <
     uint32_t kBlockN, uint32_t kBlockK, uint32_t kWarpM,
     uint32_t kWarpN, uint32_t kStages, uint32_t kNumPullCTAs,
     GatedActivation Activation = GatedActivation::SwiGLU, class Gemm1Backend = void,
-    uint32_t kPullGroupSize = kNumPullCTAs / 3, uint32_t kGemm2BlockM = 0, bool kGemm2ValidRows = true>
+    uint32_t kPullGroupSize = kNumPullCTAs / 3, uint32_t kGemm2BlockM = 0, bool kGemm2ValidRows = true,
+    bool kRouteAddress = false>
 CUTLASS_DEVICE void dispatch_gemm1_device(
         void* workspace_base,
         const layout::SymBuffer<>& sym_buffer,
@@ -203,6 +204,15 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
     const auto block_sync = [=]() { __syncthreads(); };
     auto* smem_expert_count = reinterpret_cast<uint32_t*>(smem_buf);
 
+    auto write_dest = [&](uint32_t row, uint32_t rank,uint32_t token,uint32_t slot) {
+        if constexpr(kRouteAddress) {
+            uint64_t delta=uint64_t(sym_buffer.offsets[rank])+(uint64_t(slot)*num_max_tokens_per_rank+token)*kTokenBytes*2;
+            reinterpret_cast<uint64_t*>(workspace.get_token_src_metadata_ptr(0))[row]=delta|uint64_t(rank!=sym_buffer.rank_idx);
+        } else *workspace.get_token_src_metadata_ptr(row)={rank,token,slot};
+    };
+    if constexpr(kRouteAddress && kNumRanks==8 && kNumExpertsPerRank==16 && kNumTopk==4 && kTokenBytes==6144)
+        if(num_tokens>=1024 && cta_idx==0 && thread_idx==0)
+            *reinterpret_cast<unsigned*>(reinterpret_cast<uint64_t*>(workspace.get_token_src_metadata_ptr(0))+workspace.num_max_pool_tokens)=0;
     if (cta_idx == 0 && thread_idx == 0)
         *workspace.get_gemm1_work_count_ptr() = 0;
     for (uint32_t g = cta_idx * kNumThreads + thread_idx;
@@ -325,9 +335,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
                         pool_token_row, smem_token, kTokenBytes, lane_idx);
                     if (lane_idx == 0) {
                         scale_pool[pool_row] = token_scale;
-                        *workspace.get_token_src_metadata_ptr(pool_row) = {
-                            src_rank, src_token, src_topk};
-                        gemm2_meta.store_route(pool_row, src_rank, src_token, src_topk);
+                        write_dest(pool_row, src_rank, src_token, src_topk);
                     }
                     __syncwarp();
                 }

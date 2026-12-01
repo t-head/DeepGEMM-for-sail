@@ -42,7 +42,8 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    bool kWaitScatterPair = false>
+    bool kWaitScatterPair = false,
+    bool kRowMajorRemoteBulk = false, bool kRouteAddress = false>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -59,7 +60,8 @@ public:
     static constexpr int kPipelineSlots = 3;
     static constexpr int kReadyBarrier = 4;
     static constexpr int kFreeBarrier = kReadyBarrier + kPipelineSlots;
-    using SharedElement = std::conditional_t<kWarpPipeline, ElementD, ElementAccumulator>;
+    static constexpr bool kStageRowMajorBF16 = kRowMajorRemoteBulk && cute::size<1>(SmemLayout{}) == 256;
+    using SharedElement = std::conditional_t<kWarpPipeline || kStageRowMajorBF16, ElementD, ElementAccumulator>;
     static_assert(!kWarpPipeline ||
                   (cute::size<0>(SmemLayout{}) == 32 && cute::size<1>(SmemLayout{}) == 256),
                   "warp pipeline uses complete 32x256 BF16 subtiles");
@@ -94,6 +96,10 @@ public:
 
     CUTLASS_HOST_DEVICE MegaMoEScatterEpilogue(Params const& params, SharedStorage&)
         : params_(params), epilogue_op_(params.thread) {}
+
+    CUTLASS_DEVICE void use_warp_routes(uint64_t route, uint32_t first) {
+        warp_route_=route; first_row_=first; use_cached_routes_=true;
+    }
 
     CUTLASS_DEVICE bool is_source_needed() {
         return epilogue_op_.is_source_needed();
@@ -168,12 +174,24 @@ public:
                             step_m * size<1>(shared_r2s) + pipe_m;
                         const int mma_n =
                             step_n * size<2>(shared_r2s) + pipe_n;
-                        copy(tiled_r2s,
-                             register_accumulator(_, mma_m, mma_n),
-                             shared_r2s(_, pipe_m, pipe_n));
+                        auto fragment = register_accumulator(_, mma_m, mma_n);
+                        if constexpr (kStageRowMajorBF16) {
+                            auto converted = make_tensor<ElementD>(shape(fragment));
+                            cutlass::NumericConverter<ElementD, ElementAccumulator,
+                                cutlass::FloatRoundStyle::round_to_nearest> convert;
+                            CUTLASS_PRAGMA_UNROLL
+                            for (int i = 0; i < size(fragment); ++i)
+                                converted(i) = convert(fragment(i));
+                            copy(converted, shared_r2s(_, pipe_m, pipe_n));
+                        } else {
+                            copy(tiled_r2s, fragment, shared_r2s(_, pipe_m, pipe_n));
+                        }
                     }
                 }
-                __syncthreads();
+                if constexpr (kStageRowMajorBF16)
+                    __ppu_barrier_sync_nocnt(0, 1);
+                else
+                    __syncthreads();
 
                 scatter_subtile<kNumThreads>(shared_accumulator_stage, N,
                     thread_idx, block_row + step_m * kSmemM, subtile_m_begin,
@@ -183,7 +201,10 @@ public:
         }
         // Alternating buffers remove subtile read/write hazards, but the next
         // persistent GEMM tile still reuses this storage for its mainloop.
-        __syncthreads();
+        if constexpr (kStageRowMajorBF16)
+            __ppu_barrier_sync_nocnt(0, 1);
+        else
+            __syncthreads();
     }
 
     template <class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
@@ -311,15 +332,25 @@ private:
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
         auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + n_base;
-        layout::TokenSrcMetadata metadata[kRowsPerSubtile];
+        using Route = std::conditional_t<kRouteAddress, uint64_t, layout::TokenSrcMetadata>;
+        Route metadata[kRowsPerSubtile];
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < kRowsPerSubtile; ++i) {
             const uint32_t row = row_lane + i * kRowsPerIteration;
             // Compact metadata has no padding after the last expert.
             // Mask the load itself, not only the later scatter store.
+            if constexpr (kRouteAddress) {
+                if (use_cached_routes_) {
+                    const uint32_t src=(global_row-first_row_)/kRowsPerIteration+i;
+                    const uint32_t lo=__shfl_sync(0xffffffffu,uint32_t(warp_route_),src);
+                    const uint32_t hi=__shfl_sync(0xffffffffu,uint32_t(warp_route_>>32),src);
+                    metadata[i]=(uint64_t(hi)<<32)|lo;
+                    continue;
+                }
+            }
             metadata[i] = {};
             if (subtile_m_begin + row < valid_rows) {
-                metadata[i] = params_.src_info[
+                metadata[i] = reinterpret_cast<const Route*>(params_.src_info)[
                     global_row + row];
             }
         }
@@ -330,7 +361,7 @@ private:
             const int rows[2] = {
                 row_lane + row_base,
                 row_lane + row_base + kRowsPerIteration};
-            const layout::TokenSrcMetadata infos[2] = {
+            const Route infos[2] = {
                 metadata[row_base / kRowsPerIteration],
                 metadata[(row_base + kRowsPerIteration) /
                          kRowsPerIteration]};
@@ -339,24 +370,21 @@ private:
             CUTLASS_PRAGMA_UNROLL
             for (int pair = 0; pair < 2; ++pair) {
                 const int row = rows[pair];
-                const layout::TokenSrcMetadata token_info = infos[pair];
+                const Route token_info = infos[pair];
                 const uint32_t expert_row = subtile_m_begin + row;
-                const uint32_t destination_rank = token_info.rank_idx;
+                bool remote;
+                if constexpr(kRouteAddress) remote=(token_info&1u)!=0;
+                else remote=token_info.rank_idx!=scatter_buffer.rank_idx;
                 if (row < kSmemM && expert_row < valid_rows) {
-                    __ppu_bfloat16* destination = scatter_buffer.map(
-                        local_tile_base, destination_rank);
-                    if constexpr (kWideScatterOffset) {
-                        destination +=
-                            (static_cast<uint64_t>(token_info.topk_idx) *
-                                 params_.token_capacity +
-                             token_info.token_idx) * N + column;
-                    } else {
-                        destination +=
-                            (token_info.topk_idx *
-                                 params_.token_capacity +
-                             token_info.token_idx) * N + column;
+                    __ppu_bfloat16* destination;
+                    if constexpr(kRouteAddress)
+                        destination=reinterpret_cast<__ppu_bfloat16*>(uintptr_t(local_tile_base)+(token_info&~uint64_t(1)))+column;
+                    else {
+                        destination=scatter_buffer.map(local_tile_base,token_info.rank_idx);
+                        if constexpr(kWideScatterOffset)
+                            destination+=(uint64_t(token_info.topk_idx)*params_.token_capacity+token_info.token_idx)*N+column;
+                        else destination+=(token_info.topk_idx*params_.token_capacity+token_info.token_idx)*N+column;
                     }
-
                     const auto* source = &shared_accumulator_stage(row, column);
                     if constexpr (kVector == 8) {
                         union {
@@ -365,6 +393,14 @@ private:
                         } value;
                         if constexpr (kWarpPipeline) {
                             value.packed = *reinterpret_cast<const int4*>(source);
+                        } else if constexpr (kStageRowMajorBF16) {
+                            if (remote) {
+                                const uint4 packed = __ppu_shared_load_bulk_b32x4(source);
+                                value.packed = {static_cast<int>(packed.x), static_cast<int>(packed.y),
+                                                static_cast<int>(packed.z), static_cast<int>(packed.w)};
+                            } else {
+                                value.packed = *reinterpret_cast<const int4*>(source);
+                            }
                         } else {
                             const float4 low = reinterpret_cast<const float4*>(source)[0];
                             const float4 high = reinterpret_cast<const float4*>(source)[1];
@@ -373,7 +409,7 @@ private:
                             value.bf16[2] = __floats2bfloat162_rn(high.x, high.y);
                             value.bf16[3] = __floats2bfloat162_rn(high.z, high.w);
                         }
-                        if (destination_rank == scatter_buffer.rank_idx) {
+                        if (!remote) {
                             asm volatile(
                                 "ppu.st.global.bl.v4.b32 [%0], {%1, %2, %3, %4};"
                                 :: "l"(destination), "r"(value.packed.x),
@@ -384,6 +420,13 @@ private:
                                 reinterpret_cast<volatile void*>(destination),
                                 *reinterpret_cast<uint4*>(&value.packed));
                         }
+                    } else if (kRouteAddress && kNumThreads==64 && remote) {
+                        const unsigned lane=thread_idx%32;
+                        const float2 low=*reinterpret_cast<const float2*>(&shared_accumulator_stage(row,2*lane));
+                        const float2 high=*reinterpret_cast<const float2*>(&shared_accumulator_stage(row,64+2*lane));
+                        const auto a=__floats2bfloat162_rn(low.x,low.y);
+                        const auto b=__floats2bfloat162_rn(high.x,high.y);
+                        __ppu_remote_store_bulk_volatile_b32x2(destination,make_uint2(*reinterpret_cast<const uint32_t*>(&a),*reinterpret_cast<const uint32_t*>(&b)));
                     } else {
                         const float4 values = *reinterpret_cast<const float4*>(source);
                         const __ppu_bfloat162 low =
@@ -399,7 +442,7 @@ private:
                                "r"(packed.y) : "memory");
                     }
                     if constexpr (kWaitScatterPair)
-                        pending_remote |= destination_rank != scatter_buffer.rank_idx;
+                        pending_remote |= remote;
                 }
             }
             // Opt-in pacing applies to every remote row pair, independent of EP or tile width.
@@ -410,6 +453,9 @@ private:
         }
     }
 
+    uint64_t warp_route_=0;
+    uint32_t first_row_=0;
+    bool use_cached_routes_=false;
     Params params_;
     ThreadEpilogueOp epilogue_op_;
 };
