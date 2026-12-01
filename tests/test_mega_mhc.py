@@ -57,6 +57,19 @@ def mxfp4_reference(x):
     return packed, sf_u8
 
 
+def int8_reference(x):
+    values = x.float()
+    amax = values.abs().amax(dim=-1, keepdim=True)
+    limit = torch.full_like(amax, 127.0)
+    nonzero = amax > 0
+    raw_inverse = torch.where(nonzero, limit / amax, 0.0)
+    prescale = torch.isinf(raw_inverse)
+    scaled_amax = torch.where(prescale, amax * 65536.0, amax)
+    inverse = torch.where(nonzero, limit / scaled_amax, 0.0)
+    scaled_values = torch.where(prescale, values * 65536.0, values)
+    return (scaled_values * inverse).round().clamp(-127, 127).to(torch.int8), amax / limit
+
+
 @torch.no_grad()
 def mhc_reference(
     x: torch.Tensor,
@@ -187,6 +200,9 @@ def make_case(tokens=64, hidden=5120, seed=2026, num_sinkhorn_iters=20,
     )
     if store_bf16:
         outputs['y_bf16'] = torch.empty_like(inputs['x'])
+    if sf_layout == 'int8':
+        outputs['y_int8'] = torch.empty_like(inputs['x'], dtype=torch.int8)
+        outputs['y_int8_sf'] = torch.empty((tokens, 1), dtype=torch.float32, device='cuda')
     if sf_layout in ('token', 'col', 'extra', 'token_fp4'):
         outputs['y_fp8'] = torch.empty((tokens, hidden), dtype=torch.float8_e4m3fn, device='cuda')
         if sf_layout in ('token', 'token_fp4'):
@@ -250,7 +266,9 @@ def benchmark_case(inputs, outputs):
         t = sum(t)
     assert t > 0, 'No Mega-mHC kernel timing found'
     tokens, hidden = inputs['x'].shape
-    output = ('fp8+fp4' if 'y_fp4' in outputs else 'fp8') if 'y_fp8' in outputs else ('fp4' if 'y_fp4' in outputs else 'bf16')
+    output = ('int8' if 'y_int8' in outputs else
+              ('fp8+fp4' if 'y_fp4' in outputs else 'fp8') if 'y_fp8' in outputs else
+              ('fp4' if 'y_fp4' in outputs else 'bf16'))
     mode = 'normal' if inputs['shifted_prev_mix'] is None else 'shifted'
     print(f' > Performance (mode={mode}, output={output}, tokens={tokens}, hidden={hidden}, '
           f'store_bf16={int("y_bf16" in outputs)}, '
@@ -292,12 +310,26 @@ def check_interface(hidden=5120, mode='shifted'):
     rejects('fp4_sf_bad_dtype', dict(arguments, y_fp4=y_fp4, y_fp4_sf=y_fp4_sf.float()))
     rejects('fp4_bad_shape', dict(arguments, y_fp4=torch.empty((tokens, hidden // 4), dtype=torch.uint8, device='cuda'), y_fp4_sf=y_fp4_sf))
     rejects('fp4_sf_overlap', dict(arguments, y_fp4=y_fp4, y_fp4_sf=y_fp4[:, :hidden // 32]))
+    int8_inputs, int8_outputs, _ = make_case(hidden=hidden, sf_layout='int8', mode=mode)
+    int8_arguments = dict(int8_inputs, **int8_outputs)
+    empty_inputs, empty_outputs, _ = make_case(0, hidden, sf_layout='int8', store_bf16=False, mode=mode)
     if torch.cuda.get_device_capability() == (8, 0):
         for store_bf16 in (False, True):
             fp8_inputs, fp8_outputs, _ = make_case(hidden=hidden, sf_layout='col', store_bf16=store_bf16, mode=mode)
             rejects(f'fp8_output_store_bf16_{store_bf16}', dict(fp8_inputs, **fp8_outputs))
             fp4_inputs, fp4_outputs, _ = make_case(hidden=hidden, sf_layout='fp4', store_bf16=store_bf16, mode=mode)
             rejects(f'fp4_output_store_bf16_{store_bf16}', dict(fp4_inputs, **fp4_outputs))
+        rejects('int8_requires_scale', dict(int8_arguments, y_int8_sf=None))
+        rejects('scale_requires_int8', dict(int8_arguments, y_int8=None))
+        rejects('int8_scale_dtype', dict(int8_arguments, y_int8_sf=int8_outputs['y_int8_sf'].half()))
+        rejects('int8_scale_shape', dict(int8_arguments, y_int8_sf=int8_outputs['y_int8_sf'].flatten()))
+        payload = int8_outputs['y_int8']
+        misaligned = payload.new_empty(payload.numel() + 1)[1:].view_as(payload)
+        rejects('int8_alignment', dict(int8_arguments, y_int8=misaligned))
+        deep_gemm.mega_mhc(**empty_inputs, **empty_outputs)
+    else:
+        rejects('int8_requires_810e', int8_arguments)
+        rejects('empty_int8_requires_810e', dict(empty_inputs, **empty_outputs))
     empty_inputs, empty_outputs, _ = make_case(0, hidden, mode=mode)
     deep_gemm.mega_mhc(**empty_inputs, **empty_outputs)
     checks.append('empty_input')
@@ -416,6 +448,14 @@ def check_layout(tokens, hidden=5120, mode='shifted'):
     return metrics
 
 
+def run_bf16_baseline(inputs, outputs):
+    bf16_outputs = {k: v for k, v in outputs.items() if k not in ('y_int8', 'y_int8_sf')}
+    if 'y_bf16' not in bf16_outputs:
+        bf16_outputs['y_bf16'] = torch.empty_like(inputs['x'])
+    deep_gemm.mega_mhc(**inputs, **bf16_outputs)
+    return bf16_outputs
+
+
 @torch.no_grad()
 def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
           benchmark=False, check_accuracy=True, sf_layout='bf16', shared_sf_block_m=224,
@@ -444,9 +484,11 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
     deep_gemm.mega_mhc(**inputs, **outputs)
     torch.cuda.synchronize()
     if not check_accuracy:
-        if os.environ.get('HGGC_WARM_UP') and sf_layout != 'bf16' and store_bf16:
-            fp8_only = {k: v for k, v in outputs.items() if k != 'y_bf16'}
-            deep_gemm.mega_mhc(**inputs, **fp8_only)
+        if os.environ.get('HGGC_WARM_UP') and sf_layout not in ('bf16', 'int8') and store_bf16:
+            quant_only = {k: v for k, v in outputs.items() if k != 'y_bf16'}
+            deep_gemm.mega_mhc(**inputs, **quant_only)
+        if sf_layout == 'int8' and (os.environ.get('HGGC_WARM_UP') or deep_gemm.get_compile_mode() == 1):
+            run_bf16_baseline(inputs, outputs)
         print('Passed without acc_check', flush=True)
         if benchmark:
             benchmark_case(inputs, outputs)
@@ -457,7 +499,8 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
             assert torch.isfinite(outputs['y_bf16']).all()
     actual_full = logical_outputs(outputs, shared_sf_block_m)
     actual = slice_rows(actual_full)
-    result = check_correctness(actual, expected, (mode, sf_layout, tokens, hidden))
+    reference_outputs = {k: v for k, v in actual.items() if k not in ('y_int8', 'y_int8_sf')}
+    result = check_correctness(reference_outputs, expected, (mode, sf_layout, tokens, hidden))
     if sf_layout in ('token', 'token_fp4') and store_bf16:
         fp8, sf = fp8_reference(actual['y_bf16'], per_token=True)
         fp8_diff = (actual['y_fp8'].view(torch.uint8).int() - fp8.view(torch.uint8).int()).abs()
@@ -498,11 +541,23 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
                     v.as_strided((v.stride(1), v.size(1)), v.stride()).zero_()
                 elif v.dtype == torch.float8_e4m3fn:
                     v.view(torch.uint8).zero_()
+                elif k == 'y_int8':
+                    v.fill_(-128)
+                elif k == 'y_int8_sf':
+                    v.fill_(float('nan'))
                 else:
                     v.zero_()
         deep_gemm.mega_mhc(**inputs, **quant_only)
         for name, value in slice_rows(logical_outputs(quant_only, shared_sf_block_m)).items():
             assert_bitwise_equal(value, saved[name], f'Quant-only ({sf_layout}): {name}')
+    if sf_layout == 'int8':
+        bf16_outputs = slice_rows(run_bf16_baseline(inputs, outputs))
+        for name in reference_outputs:
+            assert_bitwise_equal(bf16_outputs[name], saved[name], f'INT8 fusion preserves {name}')
+        payload, scale = int8_reference(bf16_outputs['y_bf16'].cpu())
+        assert_bitwise_equal(saved['y_int8'].cpu(), payload, 'Per-token INT8 rounding')
+        assert_bitwise_equal(saved['y_int8_sf'].cpu(), scale, 'Per-token INT8 scale')
+        result.update(y_int8=dict(bitwise_equal=True), y_int8_sf=dict(bitwise_equal=True))
     print(json.dumps(dict(
         tokens=tokens, hidden=hidden, shifted=mode == 'shifted',
         num_sinkhorn_iters=num_sinkhorn_iters, sf_layout=sf_layout,
@@ -549,6 +604,138 @@ def check_per_token_fp8_boundaries(hidden=5120):
             assert_bitwise_equal(y_fp8, ref_fp8, f'Boundary FP8 ({sf_layout}, M={tokens})')
 
 
+@torch.no_grad()
+def _make_identity_norm_int8_case(weights, tokens=2, hidden=5120, mode='shifted', store_bf16=True):
+    inputs, outputs, _ = make_case(tokens, hidden, sf_layout='int8', store_bf16=store_bf16, mode=mode)
+    inputs['x'].fill_(1.0)
+    inputs['residual'].zero_()
+    inputs['post_mix'].zero_()
+    inputs['post_mix'][:, 0, 0] = 1.0
+    inputs['comb_res_mix'].zero_()
+    if mode == 'shifted':
+        inputs['shifted_prev_mix'].zero_()
+        inputs['shifted_prev_mix'][:, 0, 0] = 1.0
+    else:
+        inputs['fn'].zero_()
+        inputs['mix_scales'].zero_()
+        inputs['mix_bases'].zero_()
+        inputs['hc_pre_eps'] = 0.0
+    inputs['rmsnorm_eps'] = 1e-12
+    inputs['rmsnorm_scale'] = 1.0
+    inputs['rmsnorm_weight'].zero_()
+    inputs['rmsnorm_weight'][:len(weights)] = torch.tensor(weights, dtype=torch.bfloat16, device='cuda')
+    return inputs, outputs
+
+
+@torch.no_grad()
+def check_int8_boundaries():
+    if torch.cuda.get_device_capability() != (8, 0):
+        return
+    # Zero row + overflowing 127/amax multiplier preserving ratios [127, -127, 32, -32, 0].
+    row_vals = [2.0 ** -124, -(2.0 ** -124), 2.0 ** -126, -(2.0 ** -126), 0.0]
+    inputs, outputs = _make_identity_norm_int8_case(row_vals, tokens=2)
+    inputs['x'][0].zero_()
+    deep_gemm.mega_mhc(**inputs, **outputs)
+    values = outputs['y_bf16'].cpu()
+    assert values[0].count_nonzero() == 0
+    assert 0 < values[1].abs().max().float() < 127.0 / torch.finfo(torch.float32).max
+    payload, scale = int8_reference(values)
+    assert payload[1, :5].tolist() == [127, -127, 32, -32, 0]
+    assert_bitwise_equal(outputs['y_int8'].cpu(), payload, 'Overflowing INT8 multiplier')
+    assert_bitwise_equal(outputs['y_int8_sf'].cpu(), scale, 'Subnormal INT8 scale')
+    # Smallest BF16 subnormal 2^-133.
+    sub_inputs, sub_outputs = _make_identity_norm_int8_case([2.0 ** -133, -(2.0 ** -133)], tokens=1)
+    deep_gemm.mega_mhc(**sub_inputs, **sub_outputs)
+    sub_values = sub_outputs['y_bf16'].cpu()
+    assert float(sub_values[0, 0]) == 2.0 ** -133
+    sub_payload, sub_scale = int8_reference(sub_values)
+    assert sub_payload[0, :3].tolist() == [127, -127, 0]
+    assert_bitwise_equal(sub_outputs['y_int8'].cpu(), sub_payload, 'Subnormal BF16 INT8 payload')
+    assert_bitwise_equal(sub_outputs['y_int8_sf'].cpu(), sub_scale, 'Subnormal BF16 INT8 scale')
+    # Positive & negative nearest-even ties at amax=127 (shifted + normal).
+    tie_vals = [127.0, -127.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 126.5, -126.5, 0.0]
+    expected_ties = [127, -127, 0, 0, 2, -2, 2, -2, 126, -126, 0]
+    for mode, hidden in (('shifted', 5120), ('normal', 4096)):
+        inputs, outputs = _make_identity_norm_int8_case(tie_vals, tokens=2, hidden=hidden, mode=mode)
+        deep_gemm.mega_mhc(**inputs, **outputs)
+        q, sf = int8_reference(outputs['y_bf16'].cpu())
+        assert q[0, :len(expected_ties)].tolist() == expected_ties, (mode, q[0, :len(expected_ties)].tolist())
+        assert_bitwise_equal(outputs['y_int8'].cpu(), q, f'INT8 nearest-even ties ({mode})')
+        assert_bitwise_equal(outputs['y_int8_sf'].cpu(), sf, f'INT8 tie scale ({mode})')
+    # Independent 127/amax division vs 1/(amax/127): amax=11, +-5.5 must round to +-64 (not +-63).
+    div_vals = [11.0, -11.0, 5.5, -5.5, 0.0]
+    div_inputs, div_outputs = _make_identity_norm_int8_case(div_vals, tokens=1, hidden=5120, mode='shifted')
+    deep_gemm.mega_mhc(**div_inputs, **div_outputs)
+    assert div_outputs['y_int8'][0, :5].cpu().tolist() == [127, -127, 64, -64, 0]
+    # Downstream int8_gemm_nt consumption with mega_mhc INT8-only outputs (shifted & normal).
+    for mode, hidden in (('shifted', 5120), ('normal', 4096)):
+        tokens, n = 65, 256
+        inputs, outputs, _ = make_case(tokens, hidden, sf_layout='int8', store_bf16=False, mode=mode)
+        deep_gemm.mega_mhc(**inputs, **outputs)
+        gen = torch.Generator(device='cuda').manual_seed(77)
+        w_bf16 = torch.randn((n, hidden), dtype=torch.bfloat16, device='cuda', generator=gen)
+        w_int8, w_sf = int8_reference(w_bf16)
+        out = torch.empty((tokens, n), dtype=torch.bfloat16, device='cuda')
+        deep_gemm.int8_gemm_nt((outputs['y_int8'], outputs['y_int8_sf']), (w_int8, w_sf), out)
+        ref = (outputs['y_int8'].float() * outputs['y_int8_sf']) @ (w_int8.float() * w_sf).mT
+        diff = float(calc_diff(out, ref.bfloat16()))
+        assert diff < 5e-5, f'Downstream int8_gemm_nt ({mode}): {diff=}'
+
+
+@torch.no_grad()
+def check_int8_graph(mode='shifted', hidden=None):
+    if torch.cuda.get_device_capability() != (8, 0):
+        return
+    if hidden is None:
+        hidden = 4096 if mode == 'normal' else 5120
+    tokens = 129 if mode == 'normal' else 37
+    for store_bf16 in (False, True):
+        inputs, outputs, _ = make_case(tokens, hidden, sf_layout='int8', store_bf16=store_bf16, mode=mode)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            deep_gemm.mega_mhc(**inputs, **outputs)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            deep_gemm.mega_mhc(**inputs, **outputs)
+        for seed in (2027, 2028):
+            updated, _, _ = make_case(tokens, hidden, seed=seed, sf_layout='int8', store_bf16=store_bf16, mode=mode)
+            for name, value in inputs.items():
+                if isinstance(value, torch.Tensor):
+                    value.copy_(updated[name])
+            outputs['y_int8'].fill_(-128)
+            outputs['y_int8_sf'].fill_(float('nan'))
+            if store_bf16:
+                outputs['y_bf16'].zero_()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph.replay()
+            stream.synchronize()
+            saved_bf16 = outputs['y_bf16'].clone() if store_bf16 else None
+            bf16_out = run_bf16_baseline(inputs, outputs)
+            if store_bf16:
+                assert_bitwise_equal(saved_bf16, bf16_out['y_bf16'], f'INT8 graph BF16 ({mode}, seed={seed})')
+            ref_q, ref_sf = int8_reference(bf16_out['y_bf16'].cpu())
+            assert_bitwise_equal(outputs['y_int8'].cpu(), ref_q, f'INT8 graph payload ({mode}, bf16={store_bf16}, seed={seed})')
+            assert_bitwise_equal(outputs['y_int8_sf'].cpu(), ref_sf, f'INT8 graph scale ({mode}, bf16={store_bf16}, seed={seed})')
+
+
+@torch.no_grad()
+def check_int8_nan_rows(mode, hidden):
+    inputs, outputs, _ = make_case(2, hidden, mode=mode, sf_layout='int8', store_bf16=False)
+    inputs['x'][0].fill_(float('nan'))
+    inputs['rmsnorm_weight'][-1] = float('nan')
+    values = run_bf16_baseline(inputs, outputs)['y_bf16'].cpu()
+    assert values.isnan().sum(dim=1).tolist() == [hidden, 1]
+    payload, scale = int8_reference(values)
+    outputs['y_int8'].fill_(-128)
+    outputs['y_int8_sf'].zero_()
+    deep_gemm.mega_mhc(**inputs, **outputs)
+    assert_bitwise_equal(outputs['y_int8'].cpu(), payload, 'NaN row INT8 payload')
+    torch.testing.assert_close(outputs['y_int8_sf'].cpu(), scale, rtol=0, atol=0, equal_nan=True)
+
+
 def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
     arch = torch.cuda.get_device_capability()
     if mode in (None, 'shifted') and sf_layout in (None, 'bf16'):
@@ -557,9 +744,13 @@ def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
         check_layout(65)
     if mode in (None, 'shifted') and sf_layout in (None, 'token', 'token_fp4') and arch != (8, 0):
         check_per_token_fp8_boundaries()
-    supported_layouts = ('bf16',) if arch == (8, 0) else ('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4')
+    supported_layouts = ('bf16', 'int8') if arch == (8, 0) else ('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4')
     layouts = (sf_layout,) if sf_layout else supported_layouts
     if mode in (None, 'shifted'):
+        if 'int8' in layouts:
+            check_int8_nan_rows('shifted', 5120)
+            check_int8_boundaries()
+            check_int8_graph('shifted', 5120)
         for layout in layouts:
             shifted_tokens = (1, 64, 65, 153, 200, 512, 520, 529, 624, 1016, 1024, 1025, 1248,
                               3834, 4095, 4096, 5334, 8192, 8193, 9984, 10321, 32768)
@@ -568,6 +759,9 @@ def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
             for tokens in shifted_tokens:
                 check(tokens, benchmark=benchmark, sf_layout=layout, store_bf16=store_bf16)
     if mode in (None, 'normal') and arch in ((8, 0), (8, 9)):
+        if 'int8' in layouts:
+            check_int8_nan_rows('normal', 4096)
+            check_int8_graph('normal', 4096)
         if sf_layout in (None, 'bf16'):
             check_graph(mode='normal')
         for layout in layouts:
@@ -586,14 +780,14 @@ if __name__ == '__main__':
     parser.add_argument('--mode', choices=('shifted', 'normal'))
     parser.add_argument('--hidden', type=int, choices=(4096, 5120, 7168))
     parser.add_argument('--sinkhorn-iters', type=int)
-    parser.add_argument('--sf-layout', choices=('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4'))
+    parser.add_argument('--sf-layout', choices=('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4', 'int8'))
     parser.add_argument('--store-bf16', type=int, choices=(0, 1), default=1)
     parser.add_argument('--benchmark', action='store_true', help='Run the shared kernel benchmark after correctness checks')
     args = parser.parse_args()
     if args.tokens is None and (args.hidden is not None or args.sinkhorn_iters is not None):
         parser.error('Case options require --tokens')
     if not args.store_bf16 and args.sf_layout in (None, 'bf16'):
-        parser.error('--store-bf16=0 requires an FP8 --sf-layout')
+        parser.error('--store-bf16=0 requires a quantized --sf-layout')
     print('device', torch.cuda.get_device_name(), 'visible', torch.cuda.device_count(), flush=True)
     if args.tokens is None:
         test_mega_mhc(benchmark=args.benchmark, sf_layout=args.sf_layout, store_bf16=args.store_bf16, mode=args.mode)

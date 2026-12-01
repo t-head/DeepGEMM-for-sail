@@ -21,6 +21,8 @@ struct Args {
     float* weight_scaled = nullptr;
     uint8_t* y_fp4 = nullptr;
     uint32_t* y_fp4_sf = nullptr;
+    int8_t* y_int8 = nullptr;
+    float* y_int8_sf = nullptr;
 };
 }
 

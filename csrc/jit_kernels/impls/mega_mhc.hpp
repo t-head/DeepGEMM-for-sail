@@ -51,16 +51,16 @@ public:
 #include <deep_gemm/impls/ppu_mega_mhc_tc01.cuh>
 extern "C"
 __global__ __launch_bounds__(128) void ppu_mega_mhc_tc01_pre(deep_gemm::mhc::Args args) {{
-    deep_gemm::mhc::ppu_mega_mhc_tc01_prenorm_device<{},{},{},{},{}>(args);
+    deep_gemm::mhc::ppu_mega_mhc_tc01_prenorm_device<{},{},{},{},{},{}>(args);
 }}
-)", c.hidden, c.splits, c.tc01_round_b, c.tc01_pre_chunk, c.shifted);
+)", c.hidden, c.splits, c.tc01_round_b, c.tc01_pre_chunk, c.shifted, c.shifted && c.store_int8);
         if (c.tc01 && c.phase == MegaMhcPhase::Finish) return fmt::format(R"(
 #include <deep_gemm/impls/ppu_mega_mhc_tc01.cuh>
 extern "C"
 __global__ __launch_bounds__(128) void ppu_mega_mhc_tc01_finish(deep_gemm::mhc::Args args) {{
-    deep_gemm::mhc::ppu_mega_mhc_tc01_coeff_device<{},{},{},{}>(args);
+    deep_gemm::mhc::ppu_mega_mhc_tc01_coeff_device<{},{},{},{},{}>(args);
 }}
-)", c.hidden, c.splits, c.iterations, c.shifted);
+)", c.hidden, c.splits, c.iterations, c.shifted, !c.shifted && c.store_int8);
         if (c.tc01) return fmt::format(R"(
 #include <deep_gemm/impls/ppu_mega_mhc_tc01.cuh>
 extern "C"
@@ -247,6 +247,9 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
             c.phase == MegaMhcPhase::FnBf16 ? "fn_bf16" :
             c.decode_k_warps > 0 ? "decode" :
             c.tc01 ? "projection" : c.single ? (c.local ? "local" : "persistent") : "general";
+        const char* sf_layout = c.store_int8 || c.per_token_fp8 ? "token" :
+                                c.store_fp8 ? (c.shared_sf_block_m > 0 ? "extra" : "col") :
+                                c.store_fp4 ? "mxfp4" : "none";
         const auto tile = c.phase == MegaMhcPhase::Pre ?
             fmt::format("tokens_per_cta:1, hidden_chunk:{}", c.tc01_pre_chunk) :
             c.phase == MegaMhcPhase::Finish ?
@@ -258,7 +261,8 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
         const std::string out_desc =
             std::string(c.store_bf16 ? "bf16" : "") +
             (c.store_fp8 ? (c.store_bf16 ? "+fp8" : "fp8") : "") +
-            (c.store_fp4 ? ((c.store_bf16 || c.store_fp8) ? "+fp4" : "fp4") : "");
+            (c.store_fp4 ? ((c.store_bf16 || c.store_fp8) ? "+fp4" : "fp4") : "") +
+            (c.store_int8 ? (c.store_bf16 ? "+int8" : "int8") : "");
         printf("[MegaMhc] kernel:%s path:%s mode:%s hidden:%d sinkhorn_iters:%d\n"
                "problem:[%d, 24, %d]\n"
                "%s, num_splits:%d, task_splits:%d\n"
@@ -269,9 +273,8 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
                c.hidden, c.iterations, args.kernel_args.tokens, 4 * c.hidden,
                tile.c_str(), c.splits, c.single ? c.task_splits : 1,
                launch.grid_dim.x, launch.grid_dim.y, launch.grid_dim.z, launch.block_dim.x, num_sms, args.cooperative,
-               out_desc.c_str(),
-               c.store_fp8 ? (c.per_token_fp8 ? "token" : c.shared_sf_block_m > 0 ? "extra" : "col") : (c.store_fp4 ? "mxfp4" : "none"),
-               c.shared_sf_block_m, shared_bytes + launch.smem_size, registers, stack_bytes, resident_blocks);
+               out_desc.c_str(), sf_layout, c.shared_sf_block_m,
+               shared_bytes + launch.smem_size, registers, stack_bytes, resident_blocks);
     }
     return {runtime, args};
 }
@@ -336,8 +339,8 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
     std::lock_guard<std::mutex> lock(mega_mhc_submit_mutex);
     const bool is_prefill_split = plan.config.fn_bf16 && plan.config.single && plan.config.shifted && !plan.config.local && plan.config.stream_chunk == 0;
     const int64_t partial_bytes = align<int64_t>(plan.num_partials * sizeof(float), 128);
-    const int64_t output_bytes = kernel_args.y ? 0 :
-        align<int64_t>(int64_t(kernel_args.tokens) * plan.config.hidden * sizeof(__ppu_bfloat16), 128);
+    const int64_t output_bytes = (!kernel_args.y && !plan.config.tc01) ?
+        align<int64_t>(int64_t(kernel_args.tokens) * plan.config.hidden * sizeof(__ppu_bfloat16), 128) : 0;
     const int64_t fn_bf16_offset = align<int64_t>(partial_bytes + output_bytes, 128);
     const int64_t fn_bf16_bytes = plan.config.fn_bf16 ?
         2 * int64_t(24) * 4 * plan.config.hidden * sizeof(__ppu_bfloat16) : 0;
@@ -350,7 +353,7 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
     const auto scratch = torch::empty({total_scratch_bytes}, options.dtype(torch::kByte));
     kernel_args.partials = static_cast<float*>(scratch.data_ptr());
     kernel_args.counters = nullptr;
-    if (!kernel_args.y)
+    if (output_bytes)
         kernel_args.y = reinterpret_cast<__ppu_bfloat16*>(static_cast<uint8_t*>(scratch.data_ptr()) + partial_bytes);
     kernel_args.weight_scaled = weight_scaled_bytes
         ? reinterpret_cast<float*>(static_cast<uint8_t*>(scratch.data_ptr()) + weight_scaled_offset)
@@ -400,11 +403,12 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
         const auto& c = args.config;
         dg_prof_params.set_mega_mhc_params(args.kernel_args.tokens, c.hidden, c.iterations, current_stream());
         dg_prof_params.add_params("mode", c.shifted ? "shifted" : "normal");
-        if (c.store_fp8) {
-            dg_prof_params.add_params("data_type", "fp8");
-            dg_prof_params.add_params("sf_layout", c.per_token_fp8 ? "token" : c.shared_sf_block_m > 0 ? "extra" : "col");
+        if (c.store_int8 || c.store_fp8) {
+            dg_prof_params.add_params("data_type", c.store_int8 ? "int8" : "fp8");
+            if (c.store_fp8)
+                dg_prof_params.add_params("sf_layout", c.per_token_fp8 ? "token" : c.shared_sf_block_m > 0 ? "extra" : "col");
             dg_prof_params.add_params("store_bf16", c.store_bf16);
-            if (c.shared_sf_block_m > 0)
+            if (c.store_fp8 && c.shared_sf_block_m > 0)
                 dg_prof_params.add_params("shared_sf_block_m", c.shared_sf_block_m);
         }
         dg_prof_params.add_params("num_splits", args.config.splits);
