@@ -8,6 +8,7 @@
 #include <deep_gemm/common/math.cuh>
 
 #include <deep_gemm/tix/cvt.cuh>
+#include <deep_gemm/epilogue/w4_bf16_store.cuh>
 #include <cute/ppu_tensor_mix.hpp>
 #include <cutlass/gemm/config/gemm_operands.hpp>
 #include <cute/atom/mma_traits_ppu0010.hpp>
@@ -73,6 +74,8 @@ public:
   static constexpr int WarpsOnM = BlockM / WarpM;
   static constexpr int WarpsOnN = BlockN / 64; // WarpN = 64
   static constexpr int WarpsOnK = BlockK / WarpK;
+  static constexpr bool CompactFragments = (WarpM == 80 || WarpM == 96) &&
+      BlockM == WarpM && WarpsOnK == 1 && N_EXPAND == 1;
   using PermutationMNK = Tile<
     Int<WarpsOnM * 16>,
     Layout<Shape<_16, Int<WarpsOnN>, _4>, Stride<_1, _64, _16>>,
@@ -86,7 +89,7 @@ public:
   // sA
   static constexpr int AlignA = 128 / cutlass::sizeof_bits<ElementA>::value;
   using ACopyInst = cute::PPU_CP_ASYNC_CACHEALWAYS_ZFILL<cutlass::uint128_t>;
-#if __HGGC_ARCH__ >= 150
+#if __HGGC_ARCH__ == 150
   using FusedOperandA = cutlass::gemm::config::Gemm_Hybrid_Operand<
     ArchTag, ElementA, false, AlignA, Int<BlockK>, MaxThreadsPerBlock,
     ACopyInst, Int<BlockM>>;
@@ -144,16 +147,6 @@ public:
   static_assert(WarpsOnM == 1 || WarpsOnK == 1); // TODO: support WarpsOnM >= 1 reduce.
   using SmemLayoutReduce = decltype(make_layout(make_shape(Int<16 * 64>{}, Int<WarpsOnN>{}, Int<WarpsOnK>{}), LayoutLeft{}));
 
-  // epilogue
-  static constexpr int AlignmentD = 128 / cutlass::sizeof_bits<ElementD>::value;
-  using EpilogueCopyOp = AutoVectorizingCopyWithAssumedAlignment<128>;
-  using EpilogueConfig = cutlass::gemm::config::DefaultGemm_Epilogue_Configuration<
-    EpilogueCopyOp, ElementD, AlignmentD, Int<BlockM>, Int<BlockN>, Int<BlockM / WarpM>, MaxThreadsPerBlock / WarpsOnK>;
-  using SmemLayoutC = typename EpilogueConfig::SmemLayoutO;
-  using CopyAtomR2S = Copy_Atom<EpilogueCopyOp, ElementD>;
-  using TiledCopyS2R = typename EpilogueConfig::GmemTiledCopyO;
-  using CopyAtomR2G = Copy_Atom<EpilogueCopyOp, ElementD>;
-
   struct SharedStorage {
     union {
       struct {
@@ -162,7 +155,6 @@ public:
         cute::array_aligned<ElementScale, cute::cosize_v<SmemLayoutScale>> smem_scale;
       }; // mainloop
       cute::array_aligned<ElementAcc, cute::cosize_v<SmemLayoutReduce>> smem_reduce; // epilogue cta reduce
-      cute::array_aligned<ElementD, cute::cosize_v<SmemLayoutC>> smem_c; // epilogue
     };
   };
 
@@ -227,7 +219,6 @@ public:
   operator()(Params const& params, char* smem_buf) {
     int thread_idx = threadIdx.x;
     int warp_idx = canonical_warp_idx_sync();
-    int warpm_idx = warp_idx % WarpsOnM;
     int warpn_idx = (warp_idx / WarpsOnM) % WarpsOnN;
     int warpk_idx = (warp_idx / WarpsOnM) / WarpsOnN;
     int lane_idx = thread_idx % NumThreadsPerWarp;
@@ -238,9 +229,6 @@ public:
     Tensor sScale = make_tensor(make_smem_ptr(storage.smem_scale.data()), SmemLayoutScale{}); // (BLK_K/GROUP_SIZE,BLK_N,PIPE)
     Tensor sReduce = make_tensor(make_smem_ptr<ElementAcc>(storage.smem_reduce.data()), SmemLayoutReduce{}); // (16*64,WARPS_ON_N,WARPS_ON_K)
     auto sReduce_tile = local_tile(sReduce, make_tile(_8{}), make_coord(_)); // (8,128,WARPS_ON_N,WARPS_ON_K)
-    Tensor sC = make_tensor(make_smem_ptr(storage.smem_c.data()), SmemLayoutC{}); // (16*WARPS_ON_M,BLK_N)
-    auto sC_tile = make_shape(size<0>(sC), size<1>(sC)); // (16*WARPS_ON_M,BLK_N)
-    static_assert(size<1>(sC) == BlockN);
 
     auto strideA = make_stride(Int<K>{}, _1{});
     auto strideB = make_stride(Int<N * 2>{}, _1{}, Int<K * N / 8>{});
@@ -261,26 +249,35 @@ public:
 
     TiledMma tiled_mma;
     auto thr_mma = tiled_mma.get_thread_slice(thread_idx);
-    Tensor tCrA = thr_mma.partition_fragment_A(sA(_,_,0));
-    Tensor tCrB = make_tensor<typename TiledMma::FrgTypeB>(partition_shape_B(tiled_mma, take<1,3>(TileShape{}))); // manual partition_fragment_B
-    Tensor tCrB_dequant_view = make_tensor(tCrB.data(), Layout<Shape<_4, _2, _4, decltype(size<2>(tCrB))>, Stride<_1, _4, _8, _32>>{});
+    auto tCrA = [&]() {
+      auto full = thr_mma.partition_fragment_A(sA(_,_,0));
+      if constexpr (CompactFragments) {
+        return make_tensor<typename decltype(full)::value_type>(make_shape(shape<0>(full), shape<1>(full), _1{}));
+      } else {
+        return full;
+      }
+    }();
+    auto tCrB = [&]() {
+      auto full_shape = partition_shape_B(tiled_mma, take<1,3>(TileShape{}));
+      if constexpr (CompactFragments)
+        return make_tensor<typename TiledMma::FrgTypeB>(make_shape(get<0>(full_shape), _1{}, _1{}));
+      else
+        return make_tensor<typename TiledMma::FrgTypeB>(full_shape);
+    }();
+    Tensor tCrB_dequant_view = make_tensor(tCrB.data(),
+      Layout<Shape<_4, _2, decltype(size<1>(tCrB)), decltype(size<2>(tCrB))>, Stride<_1, _4, _8, _32>>{});
     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
 
     auto smem_tiled_copy_A = make_tiled_copy_A(SmemCopyAtomA{}, tiled_mma);
     auto [smem_thr_copy_A, tCsA] = [&]() {
-      if constexpr(Fused) {
-#if __HGGC_ARCH__ >= 150
-        auto smem_thr_copy_A = smem_tiled_copy_A.get_thread_slice(warp_idx * 32);
-        auto mix_sA = make_mix_tensor_like(sA);
-        auto sA_r2s = reshape_warpk<1>(mix_sA);
-#else
+      if constexpr (Fused && cute::is_same_v<ArchTag, cutlass::arch::PPU0010>) {
         auto smem_thr_copy_A = smem_tiled_copy_A.get_thread_slice(thread_idx);
         auto sA_r2s = reshape_warpk<1>(sA);
-#endif
         auto tCsA = smem_thr_copy_A.partition_S(sA_r2s);
         return cute::make_tuple(smem_thr_copy_A, tCsA);
       } else {
-        smem_tiled_copy_A.smem_base_ = storage.smem_a.data();
+        if constexpr (!Fused)
+          smem_tiled_copy_A.smem_base_ = storage.smem_a.data();
         auto smem_thr_copy_A = smem_tiled_copy_A.get_thread_slice(warp_idx * 32);
         auto mix_sA = make_mix_tensor_like(sA);
         auto sA_r2s = reshape_warpk<1>(mix_sA);
@@ -289,27 +286,40 @@ public:
       }
     }();
     Tensor tCrA_copy_view  = smem_thr_copy_A.retile_D(tCrA); // (CPY,CPY_M,CPY_K)
-    constexpr int K_BLOCK_MAX = size<2>(tCrA_copy_view);
-    constexpr int K_ATOM_PER_COPY = size<2>(tCrA) / size<2>(tCrA_copy_view);
-    static_assert(K_ATOM_PER_COPY == 1, "K_ATOM_PER_COPY should be 1.");
+    constexpr int K_BLOCK_MAX = CompactFragments ? WarpK / 16 : decltype(size<2>(tCrA_copy_view))::value;
+    static_assert(K_BLOCK_MAX >= 2, "W4A16 uses at least two K16 MMA steps per warp K tile.");
+    static_assert(size<2>(tCrA) == size<2>(tCrA_copy_view), "A copies must each load one K atom.");
+    if constexpr (CompactFragments)
+      static_assert(decltype(size<2>(tCsA))::value == K_BLOCK_MAX);
 
     SmemTiledCopyB smem_tiled_copy_B;
     int threadidx_nk = (warp_idx / WarpsOnM) * NumThreadsPerWarp + lane_idx;
     auto smem_thr_copy_B = smem_tiled_copy_B.get_thread_slice(threadidx_nk);
     Tensor sB_r2s = reshape_warpk<0>(sB);
     Tensor tCsB = smem_thr_copy_B.partition_S(sB_r2s); // (4,CPY_K,CPY_N,PIPE) CPY_N=1
-    Tensor tCrB_copy_view = make_tensor_like(tCsB(_,_,_,0)); // (4,CPY_K,CPY_N)
+    auto tCrB_copy_view = [&]() {
+      if constexpr (CompactFragments)
+        return make_tensor<int>(make_shape(shape<0>(tCsB), _1{}, shape<2>(tCsB)));
+      else
+        return make_tensor_like(tCsB(_,_,_,0));
+    }(); // (4,CPY_K,CPY_N)
     Tensor tCrB_i32 = composition(tCrB_copy_view, select<0, 2, 1>(tCrB_copy_view.layout())); // (4,CPY_N,CPY_K)
 
     SmemTiledCopyScale smem_tiled_copy_scale;
     auto smem_thr_copy_scale = smem_tiled_copy_scale.get_thread_slice(threadidx_nk / 4); // thread 0-3 share the same scale
     Tensor sScale_r2s = reshape_warpk<0>(sScale);
     Tensor tCsS = smem_thr_copy_scale.partition_S(sScale_r2s); // (8,CPY_K,CPY_N,PIPE) CPY_N=1
-    Tensor tCrS_copy_view = make_tensor_like(tCsS(_,_,_,0)); // (8,CPY_K,CPY_N)
+    auto tCrS_copy_view = [&]() {
+      if constexpr (CompactFragments)
+        return make_tensor<ElementScale>(make_shape(shape<0>(tCsS), _1{}, shape<2>(tCsS)));
+      else
+        return make_tensor_like(tCsS(_,_,_,0));
+    }(); // (8,CPY_K,CPY_N)
     Tensor tCrS = composition(tCrS_copy_view, select<0, 2, 1>(tCrS_copy_view.layout())); // (8,CPY_N,CPY_K)
-    static_assert(size<2>(tCrS) == GroupsPerWarp);
-    cutlass::bfloat16_t tCrS_bf16_data[8 * GroupsPerWarp];
-    Tensor tCrS_bf16 = make_tensor(static_cast<cutlass::bfloat16_t*>(tCrS_bf16_data), make_shape(_8{}, _1{}, Int<GroupsPerWarp>{})); // (8,CPY_N,CPY_K) bf16
+    static_assert(size<2>(tCsS) * size<1>(tCsS) == GroupsPerWarp);
+    constexpr int ScaleFragments = CompactFragments ? 1 : GroupsPerWarp;
+    cutlass::bfloat16_t tCrS_bf16_data[8 * ScaleFragments];
+    Tensor tCrS_bf16 = make_tensor(static_cast<cutlass::bfloat16_t*>(tCrS_bf16_data), make_shape(_8{}, _1{}, Int<ScaleFragments>{})); // (8,CPY_N,CPY_K) bf16
     auto dequant_scale_e8m0 = [&](int group_idx) {
       deep_gemm::DequantE8M0<8>::convert(
           reinterpret_cast<const uint8_t*>(tCrS(_, 0, group_idx).data()),
@@ -317,9 +327,9 @@ public:
     };
     Tensor tCrS_dequant_view = [&]() {
       if constexpr (E8M0_scale) {
-        return make_tensor(tCrS_bf16.data(), Layout<Shape<_4, _2, _4, Int<GroupsPerWarp>>, Stride<_0, _1, _2, _8>>{});
+        return make_tensor(tCrS_bf16.data(), Layout<Shape<_4, _2, _4, Int<ScaleFragments>>, Stride<_0, _1, _2, _8>>{});
       } else {
-        return make_tensor(tCrS.data(), Layout<Shape<_4, _2, _4, Int<GroupsPerWarp>>, Stride<_0, _1, _2, _8>>{});
+        return make_tensor(tCrS.data(), Layout<Shape<_4, _2, _4, Int<ScaleFragments>>, Stride<_0, _1, _2, _8>>{});
       }
     }();
 
@@ -341,6 +351,8 @@ public:
       Tensor tSgS = gmem_thr_copy_scale.partition_S(gScale);
 
       Tensor cD = make_identity_tensor(make_shape(Int<BlockM>{}, Int<BlockN>{}));
+      const int* blk_token_base = nullptr;
+      constexpr bool CacheTokenOffsets = !CompactFragments || CopyAConfig::Rebalance;
       uint32_t token_offsets[CopyAConfig::M_ITER];
       auto [tAgA, residual_m, gD] = [&]() {
         if constexpr(!Fused) {
@@ -357,8 +369,9 @@ public:
 
           return cute::make_tuple(tAgA, residual_m, gD);
         } else {
-          const int* blk_token_base = params.sorted_token_ids + deep_scheduler.cumsum_m_block_idx * BlockM;
-          deep_gemm::prefetch_A_token_offsets<ElementA, TilerA, BlockM, BlockK, MaxThreadsPerBlock>(
+          blk_token_base = params.sorted_token_ids + deep_scheduler.cumsum_m_block_idx * BlockM;
+          if constexpr (CacheTokenOffsets)
+            deep_gemm::prefetch_A_token_offsets<ElementA, TilerA, BlockM, BlockK, MaxThreadsPerBlock>(
               token_offsets, blk_token_base, params.num_token, thread_idx);
           Tensor mD_mn = make_tensor(make_gmem_ptr(params.ptr_d + deep_scheduler.curr_block_m_offset * N), make_shape(Int<BlockM>{}, Int<N>{}), strideD); // (m,n)
           Tensor gD = local_tile(mD_mn, TileShape{}, make_coord(_0{}, n_block_idx, _), Step<_1, _1, X>{}); // (BLK_M,BLK_N)
@@ -381,11 +394,16 @@ public:
           if (warp_idx == 0) {
             copy(gmem_tiled_copy_A, tAgA(_,_,_,k_tile_iter), tAsA(_,_,_,k_pipe));
           }
-        } else { // async copy
+        } else if constexpr (CacheTokenOffsets) {
           deep_gemm::copy_A_to_tsm<ElementA, ACopyInst, TilerA, BlockM, BlockK, K>(
               tAsA(_,_,_,k_pipe), params.ptr_a, token_offsets,
               BlockK * k_tile_iter, params.num_token, thread_idx,
               Int<MaxThreadsPerBlock>{});
+        } else {
+          // Load route indices on demand to leave registers for the FP32 accumulators.
+          deep_gemm::copy_A_to_tsm<ElementA, ACopyInst, TilerA, BlockM, BlockK, K, false>(
+              tAsA(_,_,_,k_pipe), params.ptr_a, blk_token_base,
+              BlockK * k_tile_iter, params.num_token, thread_idx);
         }
       };
 
@@ -428,34 +446,34 @@ public:
       };
 
       auto mix_gemm = [&](int k_block) {
-        auto dequant = [&](int n_idx, int k_block) {
+        const int fragment_k = CompactFragments ? 0 : k_block;
+        auto dequant = [&](int n_idx, int fragment_n) {
           constexpr int InterleavedElems = 8;
           using Dequant = deep_gemm::DequantW4A16<ElementA, ElementB, InterleavedElems>;
 
-          const int* src = tCrB_i32(n_idx,_,k_block).data();
-          cutlass::bfloat16_t* dst = reinterpret_cast<cutlass::bfloat16_t*>(tCrB(_,n_idx,k_block).data());
+          const int* src = tCrB_i32(n_idx,_,fragment_k).data();
+          cutlass::bfloat16_t* dst = reinterpret_cast<cutlass::bfloat16_t*>(tCrB(_,fragment_n,fragment_k).data());
           Dequant::convert(src, dst);
           cute::transform(
-            tCrB_dequant_view(_,_,n_idx,k_block),
-            tCrS_dequant_view(_,_,n_idx,k_block/MmaPerGroup),
-            tCrB_dequant_view(_,_,n_idx,k_block),
+            tCrB_dequant_view(_,_,fragment_n,fragment_k),
+            tCrS_dequant_view(_,_,n_idx,fragment_k/MmaPerGroup),
+            tCrB_dequant_view(_,_,fragment_n,fragment_k),
             cute::multiplies{}
           );
         };
 
         CUTLASS_PRAGMA_UNROLL
         for (int n_idx = 0; n_idx < 4; n_idx++) {
-          dequant(n_idx, k_block);
+          const int fragment_n = CompactFragments ? 0 : n_idx;
+          dequant(n_idx, fragment_n);
           CUTLASS_PRAGMA_UNROLL
           for (int m_idx = 0; m_idx < size<1>(accum); m_idx++) {
-            cute::gemm(tiled_mma, tCrA(_,m_idx,k_block), tCrB(_,n_idx,k_block), accum(_,m_idx,n_idx));
+            cute::gemm(tiled_mma, tCrA(_,m_idx,fragment_k), tCrB(_,fragment_n,fragment_k), accum(_,m_idx,n_idx));
           }
         }
       };
 
       auto epilogue_cta_reduce = [&]() {
-        if constexpr(WarpsOnK == 1) return;
-
         #pragma unroll
         for (int m_idx = 0; m_idx < size<1>(accum); m_idx++) {
           #pragma unroll
@@ -491,119 +509,66 @@ public:
               }
             }
           }
-          __syncthreads();
+          // The next M fragment reuses the scratch. After the last one, reuse
+          // is protected by the CTA barrier at the end of the work item.
+          if (m_idx + 1 < size<1>(accum))
+            __syncthreads();
         }
+      };
+
+      #if __HGGC_ARCH__ == 100
+      // Four lanes exchange packed pairs to store contiguous columns.
+      const int lane_col = lane_idx & 3;
+      const bool odd_col = (lane_col & 1) != 0;
+      const bool high_col = (lane_col & 2) != 0;
+      auto store_row_fragment = [&](float v0, float v1, float v2, float v3, auto coord, ElementD* dst) {
+        const uint32_t even_cols = deep_gemm::tix::cvt_rte_bf16x2_f32(v2, v0);
+        const uint32_t odd_cols = deep_gemm::tix::cvt_rte_bf16x2_f32(v3, v1);
+        const uint32_t peer = __shfl_xor_sync(0xffffffffu, odd_col ? even_cols : odd_cols, 1);
+        const uint32_t local = odd_col ? odd_cols : even_cols;
+        const uint32_t lo = __byte_perm(local, peer, odd_col ? 0x1054 : 0x5410);
+        const uint32_t hi = __byte_perm(local, peer, odd_col ? 0x3276 : 0x7632);
+        const uint32_t other = __shfl_xor_sync(0xffffffffu, high_col ? lo : hi, 2);
+
+        bool valid = get<0>(coord) < residual_m;
+        if constexpr (N % BlockN)
+          valid = valid && get<1>(coord) < N - n_block_idx * BlockN;
+        if (valid)
+          *reinterpret_cast<uint2*>(dst + 3 * lane_col) =
+              make_uint2(high_col ? other : lo, high_col ? hi : other);
+      };
+      #else
+      // Adjacent lanes exchange one pair so each stores four values of one row.
+      const bool odd_lane = (lane_idx & 1) != 0;
+      const int row_offset = odd_lane ? 8 : 0;
+      const int dst_offset = odd_lane ? 8 * N - 2 : 0;
+      auto store_row_fragment = [&](float v0, float v1, float v2, float v3, auto coord, ElementD* dst) {
+        // Both lanes must exchange their pairs even when only one row is valid.
+        const auto packed = deep_gemm::epilogue::pack_bf16_row4(v0, v1, v2, v3, odd_lane);
+        bool valid = get<0>(coord) + row_offset < residual_m;
+        if constexpr (N % BlockN)
+          valid = valid && get<1>(coord) < N - n_block_idx * BlockN;
+        if (valid)
+          *reinterpret_cast<uint2*>(dst + dst_offset) = packed;
+      };
+      #endif
+
+      auto epilogue_split_k_no_tsm = [&]() {
+        auto coords = thr_mma.partition_C(cD);
+        auto dst = thr_mma.partition_C(gD);
+        deep_gemm::epilogue::reduce_split_k_to_rows<WarpsOnK, NumThreadsPerWarp>(
+            accum, sReduce_tile, lane_idx, warpn_idx, warpk_idx,
+            [&](int i, float v0, float v1, float v2, float v3) {
+              store_row_fragment(v0, v1, v2, v3, coords(i), &dst(i));
+            });
       };
 
       auto epilogue_no_tsm = [&]() {
-        if constexpr(WarpsOnK > 1) {
-          if (warpk_idx > 0) return;
-        }
-
-        #if __HGGC_ARCH__ == 150
-          constexpr int align_elems = 2;
-        #else
-          constexpr int align_elems = 1;
-        #endif
-        Tensor tDcD = thr_mma.partition_C(cD);
-        auto tDgD = thr_mma.partition_C(gD);
+        auto coords = thr_mma.partition_C(cD);
+        auto dst = thr_mma.partition_C(gD);
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < size(tDcD); i += align_elems) {
-          bool cond = get<0>(tDcD(i)) < residual_m;
-          ElementD* dst_ptr = &tDgD(i);
-          if constexpr(N % BlockN) {
-            cond = cond && get<1>(tDcD(i)) < (N - n_block_idx * BlockN);
-          }
-          if (!cond) continue;
-          #if __HGGC_ARCH__ == 150
-            uint32_t d;
-            d = deep_gemm::tix::cvt_rte_bf16x2_f32(accum(i+1), accum(i));
-            *reinterpret_cast<uint32_t*>(dst_ptr) = d;
-          #else
-            *dst_ptr = ElementD(accum(i));
-          #endif
-        }
-      };
-
-      auto epilogue_with_tsm = [&]() {
-        if constexpr(WarpsOnK > 1) {
-          if (warpk_idx > 0) return;
-        }
-
-        auto smem_tiled_copy_C = make_tiled_copy_C(CopyAtomR2S{}, tiled_mma);
-        auto smem_thr_copy_C = smem_tiled_copy_C.get_thread_slice(thread_idx);
-        Tensor tCrC = smem_thr_copy_C.retile_S(accum);
-        Tensor tCsC = smem_thr_copy_C.partition_D(sC);
-
-        auto smem_tiled_copy_s2r = TiledCopyS2R{};
-        auto smem_thr_copy_s2r = smem_tiled_copy_s2r.get_thread_slice(thread_idx);
-        Tensor tDsD = smem_thr_copy_s2r.partition_S(sC);
-
-        Tensor cDt  = flat_divide(cD, sC_tile);
-        Tensor tDcD = smem_thr_copy_s2r.partition_D(cDt);
-        Tensor tDrD = make_tensor<ElementD>(take<0,3>(shape(tDcD)));
-
-        Tensor gDt = flat_divide(gD, sC_tile);
-        Tensor tDgD = smem_thr_copy_s2r.partition_D(gDt);
-
-        auto convert_b16 = [&](int mma_m, int mma_n) {
-          constexpr int mma_elems = decltype(size<0>(accum))::value;
-          constexpr int epilogue_mma_elems = decltype(size<0>(tCsC))::value;
-          constexpr int epilogue_num_mma = epilogue_mma_elems / mma_elems;
-          using SrcArray = cutlass::Array<ElementAcc, mma_elems>;
-          using DstArray = cutlass::Array<ElementD, mma_elems>;
-          cutlass::NumericArrayConverter<ElementD, ElementAcc, mma_elems, FloatRoundStyle::round_to_nearest> converter;
-
-          cutlass::Array<ElementD, epilogue_mma_elems> convert_buf;
-          Tensor tCrC_convert = make_tensor(
-            convert_buf.data(),
-            make_layout(make_shape(Int<mma_elems>{}, Int<epilogue_num_mma>{}), make_stride(_1{}, Int<mma_elems>{}))
-          );
-          CUTLASS_PRAGMA_UNROLL
-          for (int mma_k = 0; mma_k < epilogue_num_mma; mma_k++) {
-            const SrcArray& src = *reinterpret_cast<const SrcArray *>(&tCrC(mma_k*mma_elems,mma_m,mma_n));
-            DstArray& dst = *reinterpret_cast<DstArray *>(tCrC_convert(_,mma_k).data());
-            dst = converter(src);
-          }
-          return tCrC_convert;
-        };
-
-        static_assert(size<3>(cDt) == 1);
-        CUTLASS_PRAGMA_UNROLL
-        for (int step_m = 0; step_m < size<2>(cDt); ++step_m) {
-          CUTLASS_PRAGMA_UNROLL
-          for (int pipe_m = 0; pipe_m < size<1>(tCsC); ++pipe_m) {
-            CUTLASS_PRAGMA_UNROLL
-            for (int pipe_n = 0; pipe_n < size<2>(tCsC); ++pipe_n) {
-              int mma_m = step_m * size<1>(tCsC) + pipe_m;
-              int mma_n = pipe_n;
-              copy(smem_tiled_copy_C, convert_b16(mma_m, mma_n), tCsC(_,pipe_m,pipe_n));
-            }
-          }
-
-          __ppu_barrier_sync(3, MaxThreadsPerBlock / WarpsOnK);
-
-          copy(smem_tiled_copy_s2r, tDsD, tDrD);
-          if (step_m + 1 < size<2>(cDt)) {
-            // Finish all reads before the next step overwrites sC. Only the K0
-            // warps participate here; the final step is covered by the CTA barrier.
-            __ppu_barrier_sync(3, MaxThreadsPerBlock / WarpsOnK);
-          }
-          Tensor tDcDmn = tDcD(_,_,_,step_m,0);
-          CUTLASS_PRAGMA_UNROLL
-          for (int m = 0; m < size<1>(tDcDmn); ++m) {
-            CUTLASS_PRAGMA_UNROLL
-            for (int n = 0; n < size<2>(tDcDmn); ++n) {
-              Tensor tDgDmn = tDgD(_,_,_,step_m,0);
-              bool cond = get<0>(tDcDmn(0,m,n)) < residual_m;
-              if constexpr(N % BlockN) {
-                cond = cond && get<1>(tDcDmn(0,m,n)) < (N - n_block_idx * BlockN);
-              }
-              if (cond) {
-                copy(CopyAtomR2G{}, tDrD(_,m,n), tDgDmn(_,m,n));
-              }
-            }
-          }
+        for (int i = 0; i < size(coords); i += 4) {
+          store_row_fragment(accum(i), accum(i + 1), accum(i + 2), accum(i + 3), coords(i), &dst(i));
         }
       };
 
@@ -627,9 +592,7 @@ public:
 
         cp_async_wait<kNumStages - 1>();
         __syncthreads();
-        if constexpr(K_BLOCK_MAX > 1) {
-          s2r_prologue();
-        }
+        s2r_prologue();
 
         for (int n_iter = 0; n_iter < N_EXPAND; n_iter++) {
           auto process_kblock_iterations = [&](int k_block) {
@@ -639,7 +602,7 @@ public:
 
             s2r_next(k_block);
 
-            if (K_BLOCK_MAX == 1 || k_block == K_BLOCK_MAX - 2) {
+            if (k_block == K_BLOCK_MAX - 2) {
               cp_async_wait<kNumStages-2>();
               __syncthreads();
               if (k_tile_count > 0 || n_iter < N_EXPAND - 1) {
@@ -707,40 +670,55 @@ public:
           --k_tile_count;
         }
 
-        if constexpr(K_BLOCK_MAX > 1) {
-          cp_async_wait<kNumStages-2>();
-          __syncthreads();
+        cp_async_wait<kNumStages-2>();
+        __syncthreads();
+        if constexpr (!CompactFragments)
           s2r_prologue();
-        }
 
         auto process_kblock_iterations = [&](int k_block) {
+          auto g2s_next = [&]() {
+            if (k_block == 0) {
+              if (k_tile_count > 0) {
+                g2s(k_tile_iter, smem_pipe_write);
+                ++k_tile_iter;
+              }
+              cp_async_fence();
+              --k_tile_count;
+
+              smem_pipe_write = smem_pipe_read;
+              smem_pipe_read = (smem_pipe_read + 1) % kNumStages;
+            }
+          };
+          if constexpr (CompactFragments) {
+            // Issue the next stage's copies before bringing the current operands into registers.
+            g2s_next();
+            copy(smem_tiled_copy_A, tCsA_p(_,_,k_block), tCrA_copy_view(_,_,0));
+            copy(smem_tiled_copy_B, tCsB_p(_,k_block,_), tCrB_copy_view(_,0,_));
+            if (k_block % MmaPerGroup == 0) {
+              copy(smem_tiled_copy_scale, tCsS_p(_,k_block/MmaPerGroup,_), tCrS_copy_view(_,0,_));
+              if constexpr (E8M0_scale) dequant_scale_e8m0(0);
+            }
+            mix_gemm(k_block);
+          }
           if (k_block == K_BLOCK_MAX - 1) {
             update_s2r_source(smem_pipe_read);
             cp_async_wait<kNumStages-2>();
             __syncthreads();
           }
 
-          s2r_next(k_block);
-
-          if (k_block == 0) {
-            if (k_tile_count > 0) {
-              g2s(k_tile_iter, smem_pipe_write);
-              ++k_tile_iter;
-            }
-            cp_async_fence();
-            --k_tile_count;
-
-            smem_pipe_write = smem_pipe_read;
-            smem_pipe_read = (smem_pipe_read + 1) % kNumStages;
+          if constexpr (!CompactFragments) {
+            s2r_next(k_block);
+            g2s_next();
+            mix_gemm(k_block);
           }
-
-          mix_gemm(k_block);
         };
 
         #if __HGGC_ARCH__ == 150 // mm instruction, but increase vreg
-          for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
-            process_kblock_iterations(k_block);
-          });
+          if constexpr (!(Fused && CompactFragments)) {
+            for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
+              process_kblock_iterations(k_block);
+            });
+          }
         #endif
 
         CUTLASS_PRAGMA_NO_UNROLL
@@ -752,14 +730,19 @@ public:
       }
 
       cp_async_wait<0>();
-      __syncthreads();
+      if constexpr (WarpsOnK > 1)
+        __syncthreads();
 
-      epilogue_cta_reduce();
-      #if __HGGC_ARCH__ == 150
+      if constexpr (WarpsOnK == 1) {
         epilogue_no_tsm();
-      #else
-        epilogue_with_tsm();
-      #endif
+      } else if constexpr (WarpsOnK == 2 || WarpsOnK == 4 || WarpsOnK == 8) {
+        epilogue_split_k_no_tsm();
+      } else {
+        // Explicit configurations can use other K warp counts.
+        epilogue_cta_reduce();
+        if (warpk_idx == 0)
+          epilogue_no_tsm();
+      }
       __syncthreads();
     }
   }

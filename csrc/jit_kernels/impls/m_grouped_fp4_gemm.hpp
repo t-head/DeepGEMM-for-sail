@@ -19,10 +19,17 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
     std::optional<ConfigTuple> configs = std::nullopt,
     const torch::Tensor& out_scale = torch::Tensor(),
     float swiglu_limit = 0.0f,
-    std::string activation_type = "silu_and_mul") {
+    std::string activation_type = "silu_and_mul",
+    bool swizzle_b = false) {
     // When `out_scale` is provided, silu_and_mul + mxfp4 post-quant are fused into the epilogue.
     const bool enable_act_and_quant_fusing = out_scale.defined() && out_scale.numel() > 0;
     const bool hasBias = bias.numel() > 0;
+    if (swizzle_b) {
+        TORCH_CHECK(!hasBias && !enable_act_and_quant_fusing && n % 16 == 0,
+                    "swizzle_b requires no bias, no fused epilogue, and N % 16 == 0");
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(out.data_ptr()) % 8 == 0,
+                    "swizzle_b requires 8-byte aligned output pointer");
+    }
 
     int num_sms = get_num_sms();
     int expected_m = ceil_div(m, num_groups);
@@ -152,11 +159,18 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
         cute::make_shape(m, n, k), ptr_A, stride_A, ptr_B, stride_B,
         ptr_scale_A, stride_SFA, ptr_scale_B, stride_SFB};
 
+    // OverlapPrologue: continue the successor tile's loads from the current mainloop's tail.
+    auto kernel_strategy = "Default";
+    if (use_overlap_prologue(selected_config, kGemmType, kNumGroups, expected_m, m, n, k, n_expand, hasBias,
+                             /*enable_sbo_overlap=*/false, enable_act_and_quant_fusing)) {
+        kernel_strategy = "OverlapPrologue";
+    }
     FP4GemmRuntime::Args args{};
     args.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
-                        n, k, "MGroupedNoPad", "fp4_grouped_deep_gemm_nopad", hasBias, n_expand, false,
+                        n, k, "MGroupedNoPad", kernel_strategy, "fp4_grouped_deep_gemm_nopad",
+                        hasBias, n_expand, false,
                         EpilogueTypeS[static_cast<int>(kEpilogueType)],
-                        enable_act_and_quant_fusing && swiglu_limit > 0.0f};
+                        enable_act_and_quant_fusing && swiglu_limit > 0.0f, swizzle_b};
     args.launch_args = {grid, block, SMSIZE};
 
     // Branch exactly like the device-side CollectiveEpilogue conditional in generate_impl:
@@ -236,6 +250,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
                                   current_stream());
         dg_prof_params.add_params("epilogue_type", EpilogueTypeS[static_cast<int>(kEpilogueType)]);
         dg_prof_params.add_params("swiglu_limit", swiglu_limit);
+        dg_prof_params.add_params("swizzle_b", swizzle_b);
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
@@ -255,6 +270,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
         printf("ThreadblockShape[%d, %d, %d], expected_m:%d, WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n,
                block_k, expected_m, warp_m, warp_n, block_k, num_stages);
         printf("vreg:%d, stack:%d\n", int(numRegs), int(localSize));
+        printf("kernel_strategy:%s\n", args.launch_info.kernel_strategy.c_str());
     }
 }
 
@@ -272,10 +288,17 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
     const torch::Tensor& signal = torch::Tensor(),
     const torch::Tensor& out_scale = torch::Tensor(),
     float swiglu_limit = 0.0f,
-    std::string activation_type = "silu_and_mul") {
+    std::string activation_type = "silu_and_mul",
+    bool swizzle_b = false) {
     // When `out_scale` is provided, silu_and_mul + mxfp4 post-quant are fused into the epilogue.
     const bool enable_act_and_quant_fusing = out_scale.defined() && out_scale.numel() > 0;
     const bool hasBias = bias.numel() > 0;
+    if (swizzle_b) {
+        TORCH_CHECK(!hasBias && !enable_act_and_quant_fusing && n % 16 == 0,
+                    "swizzle_b requires no bias, no fused epilogue, and N % 16 == 0");
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(out.data_ptr()) % 8 == 0,
+                    "swizzle_b requires 8-byte aligned output pointer");
+    }
 
     int num_sms = get_num_sms();
 
@@ -384,7 +407,7 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
         dyn_args.launch_info = {n, k, kNumGroups, dynamic_tile_id, "MGroupedMasked",
                                 "fp4_grouped_deep_gemm_masked_dynamic_tile",
                                 EpilogueTypeS[static_cast<int>(kEpilogueType)],
-                                enable_act_and_quant_fusing && swiglu_limit > 0.0f};
+                                enable_act_and_quant_fusing && swiglu_limit > 0.0f, swizzle_b};
         // The dynamic-tile kernel's block shape is get_block_shape() == MaxThreadsPerBlock, which
         // varies per kDynamicTileId and is unrelated to the fixed 128x128 block config above.
         dim3 const dyn_block = dyn_launch.block_threads;
@@ -451,6 +474,7 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
                                       grouped_layout, current_stream());
             dg_prof_params.add_params("epilogue_type", EpilogueTypeS[static_cast<int>(kEpilogueType)]);
             dg_prof_params.add_params("swiglu_limit", swiglu_limit);
+            dg_prof_params.add_params("swizzle_b", swizzle_b);
         }
         {
             auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
@@ -465,11 +489,18 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
         cute::make_shape(m, n, k), ptr_A, stride_A, ptr_B, stride_B,
         ptr_scale_A, stride_SFA, ptr_scale_B, stride_SFB};
 
+    // OverlapPrologue: continue the successor tile's loads from the current mainloop's tail.
+    auto kernel_strategy = "Default";
+    if (use_overlap_prologue(selected_config, kGemmType, kNumGroups, expected_m, m, n, k, n_expand, hasBias,
+                             enable_sbo_overlap, enable_act_and_quant_fusing)) {
+        kernel_strategy = "OverlapPrologue";
+    }
     FP4GemmRuntime::Args args{};
     args.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
-                        n, k, "MGroupedMasked", "fp4_grouped_deep_gemm_masked", hasBias, n_expand, enable_sbo_overlap,
+                        n, k, "MGroupedMasked", kernel_strategy, "fp4_grouped_deep_gemm_masked",
+                        hasBias, n_expand, enable_sbo_overlap,
                         EpilogueTypeS[static_cast<int>(kEpilogueType)],
-                        enable_act_and_quant_fusing && swiglu_limit > 0.0f};
+                        enable_act_and_quant_fusing && swiglu_limit > 0.0f, swizzle_b};
     args.launch_args = {grid, block, SMSIZE};
 
     // Branch exactly like the device-side CollectiveEpilogue conditional in generate_impl:
@@ -549,6 +580,7 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
                                   current_stream());
         dg_prof_params.add_params("epilogue_type", EpilogueTypeS[static_cast<int>(kEpilogueType)]);
         dg_prof_params.add_params("swiglu_limit", swiglu_limit);
+        dg_prof_params.add_params("swizzle_b", swizzle_b);
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
@@ -568,6 +600,7 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
         printf("ThreadblockShape[%d, %d, %d], expected_m:%d, WarpShape[%d, %d, %d], num_stages:%d, hasBias:%d\n", block_m, block_n,
                block_k, expected_m, warp_m, warp_n, block_k, num_stages, hasBias);
         printf("vreg:%d, stack:%d\n", int(numRegs), int(localSize));
+        printf("kernel_strategy:%s\n", args.launch_info.kernel_strategy.c_str());
     }
 
     return {block_m, ceil_div(n, block_n)};

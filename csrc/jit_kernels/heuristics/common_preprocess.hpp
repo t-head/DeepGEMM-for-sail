@@ -4,6 +4,7 @@
 #include <utility>
 #include <vector>
 #include <torch/torch.h>
+#include <ATen/cuda/CUDAContext.h>
 #include "../../utils/math.hpp"
 #include "common_nvfp4_w4a8_preprocess.hpp"
 #include "../../utils/utils.hpp"
@@ -34,6 +35,18 @@ struct PreprocessedWeights {
     float inv_scale = 1.0f;
 };
 
+// Gate/up adjacency is shared by activation-fused kernels, independently of
+// weight dtype and scale representation. Format-specific packing follows it.
+inline torch::Tensor interleave_gate_up_rows(const torch::Tensor& tensor, int group_size = 1) {
+    const auto half = tensor.size(1) / 2;
+    auto shape = tensor.sizes().vec();
+    shape[1] = half / group_size;
+    shape.insert(shape.begin() + 2, group_size);
+    return at::stack({tensor.slice(1, 0, half).reshape(shape),
+                      tensor.slice(1, half, half * 2).reshape(shape)}, 2)
+        .view(tensor.sizes());
+}
+
 inline const char* preprocess_mode_name(const PreprocessMode& mode) {
     switch (mode) {
         case PreprocessMode::MXFP4:           return "mxfp4";
@@ -61,7 +74,10 @@ inline const char* preprocess_mode_name(const PreprocessMode& mode) {
 /// W4A8_INT8/W4A8_NVFP4/W4A8_NVFP4_FP8 without it.
 inline PreprocessedWeights preprocess_weights_and_scales(
         const PreprocessMode& mode, bool fuse_activation,
-        const torch::Tensor& weight, const std::optional<const torch::Tensor>& weight_scale) {
+        const torch::Tensor& weight, const std::optional<const torch::Tensor>& weight_scale,
+        bool swizzle_b = false) {
+    TORCH_CHECK(!swizzle_b || mode == PreprocessMode::MXFP4,
+                "swizzle_b is only supported for PreprocessMode::MXFP4");
     if (mode == PreprocessMode::W4A8_NVFP4 || mode == PreprocessMode::W4A8_NVFP4_FP8) {
         TORCH_CHECK(!fuse_activation && weight.defined() && weight_scale.has_value(),
                     "NVFP4 W4A8 preprocessing requires weights/scales and fuse_activation=False");
@@ -75,6 +91,29 @@ inline PreprocessedWeights preprocess_weights_and_scales(
     TORCH_CHECK(weight.defined() || scale_only,
                 "preprocess mode '", preprocess_mode_name(mode), "' with fuse_activation=", fuse_activation,
                 " requires weights");
+    if (mode == PreprocessMode::INT8) {
+        TORCH_CHECK(weight.dim() == 3 && weight.scalar_type() == torch::kInt8 && weight.is_contiguous(),
+                    "INT8 preprocessing requires contiguous [E,N,K] signed INT8 weights");
+        TORCH_CHECK(weight_scale.has_value(), "INT8 preprocessing requires FP32 channel scales");
+        const auto& scale = *weight_scale;
+        TORCH_CHECK((scale.dim() == 2 || (scale.dim() == 3 && scale.size(2) == 1)) &&
+                    scale.scalar_type() == torch::kFloat32 && scale.is_contiguous() &&
+                    scale.device() == weight.device() && scale.size(0) == weight.size(0) &&
+                    scale.size(1) == weight.size(1),
+                    "INT8 channel scales must be contiguous FP32 [E,N] or [E,N,1]");
+        int gate_up_group_size = 1;
+        if (fuse_activation) {
+            TORCH_CHECK(weight.is_cuda(), "INT8 fused weights require a PPU device");
+            const auto* prop = at::cuda::getDeviceProperties(weight.get_device());
+            TORCH_CHECK(prop->major == 8 && (prop->minor == 0 || prop->minor == 9),
+                        "INT8 fused weights require PPU SM80 or SM89");
+            gate_up_group_size = prop->minor == 0 ? 4 : 1;
+        }
+        return fuse_activation
+            ? PreprocessedWeights{interleave_gate_up_rows(weight, gate_up_group_size),
+                                  interleave_gate_up_rows(scale, gate_up_group_size)}
+            : PreprocessedWeights{weight, scale};
+    }
     if ((mode == PreprocessMode::W4A16_INT4 || mode == PreprocessMode::W4A16_MXFP4)
             && !fuse_activation) {
         const bool int4 = mode == PreprocessMode::W4A16_INT4;
@@ -184,6 +223,25 @@ inline PreprocessedWeights preprocess_weights_and_scales(
         TORCH_CHECK(weight_scale.has_value(), "MXFP4 requires scales");
         auto weight_out = weight;
         auto scale_out = *weight_scale;
+        if (swizzle_b) {
+            // Offline B-row permutation for coalesced epilogue stores. Within each 16-col MMA atom,
+            // reorder rows so that each lane's scattered fragment columns {2q,2q+1,2q+8,2q+9}
+            // map to contiguous output columns {4q,4q+1,4q+2,4q+3}. The kernel epilogue then writes
+            // one b64 (4 bf16) per lane per atom instead of 2x b32. Output stays in natural order.
+            // Requires m16n16 MMA; type-agnostic (commutes with per-row quantization along K).
+            TORCH_CHECK(!fuse_activation && weight_out.defined() && weight_scale.has_value(),
+                        "swizzle_b requires fuse_activation=False and both weight and scale");
+            DG_HOST_ASSERT(weight_out.dim() == 3 && weight_out.dtype() == torch::kUInt8);
+            const int64_t n = weight_out.size(1);
+            TORCH_CHECK(n % 16 == 0, "swizzle_b requires N % 16 == 0");
+            // perm[c] = destination row within a 16-col atom for source row c.
+            auto options = torch::TensorOptions().dtype(torch::kLong).device(weight_out.device());
+            auto base = torch::tensor({0,1,4,5,8,9,12,13,2,3,6,7,10,11,14,15}, options);
+            auto offsets = torch::arange(0, n, 16, options).unsqueeze(1);
+            auto indices = (offsets + base.unsqueeze(0)).reshape({-1});
+            weight_out = weight_out.index_select(1, indices).contiguous();
+            scale_out = scale_out.index_select(-2, indices).contiguous();
+        }
         if (fuse_activation) {
             DG_HOST_ASSERT(weight.dim() == 3);
             DG_HOST_ASSERT(weight.dtype() == torch::kUInt8);
@@ -196,18 +254,12 @@ inline PreprocessedWeights preprocess_weights_and_scales(
             // do interleaving to make up and gate be adjacent.
             const int64_t num_groups = weight.size(0), n = weight.size(1), k = weight.size(2);
             DG_HOST_ASSERT(n % 2 == 0);  // silu_and_mul splits N in half
-            const int64_t half_n = n / 2;
-            const auto gate = weight.slice(1, 0, half_n);
-            const auto up = weight.slice(1, half_n, n);
-            // `at::stack` writes a fresh contiguous tensor, so the following `view` is always legal.
-            weight_out = at::stack({gate, up}, 2).view({num_groups, n, k});
+            weight_out = interleave_gate_up_rows(weight);
 
             const int64_t sfn = weight_scale->size(1), sfk = weight_scale->size(2);
             // `weight` is uint8, so one byte holds two fp4 values: sfk == ceil_div(2 * k, 32).
             DG_HOST_ASSERT(weight_scale->size(0) == num_groups && sfn == n && sfk == ceil_div<int64_t>(k, 16));
-            const auto gate_scale = weight_scale->slice(1, 0, half_n);
-            const auto up_scale = weight_scale->slice(1, half_n, n);
-            scale_out = at::stack({gate_scale, up_scale}, 2).view({num_groups, sfn, sfk});
+            scale_out = interleave_gate_up_rows(*weight_scale);
         }
         // Keep the packed weight unchanged unless gate/up interleaving was requested.
         // The legacy scale-only API uses an undefined weight and returns only the scale.

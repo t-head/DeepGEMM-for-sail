@@ -3,11 +3,14 @@
 #include "../utils/compatibility.hpp"
 #include "../utils/layout.hpp"
 #include <torch/extension.h>
+#include <limits>
+#include <c10/core/DeviceGuard.h>
 #include "../jit_kernels/impls/epilogue_class.hpp"
 #include "../jit_kernels/impls/fp8_gemm.hpp"
 #include "../jit_kernels/impls/ppuxx_layout.hpp"
 
 #include "../jit_kernels/impls/bf16_gemm.hpp"
+#include "../jit_kernels/impls/bf16xfp32_gemm.hpp"
 #include "../jit_kernels/impls/fp32_gemm.hpp"
 #include "../jit_kernels/impls/int8_gemm.hpp"
 #include "../jit_kernels/impls/m_grouped_bf16_gemm.hpp"
@@ -94,10 +97,12 @@ void bf16_gemm_nt(const torch::Tensor& a,
                   const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
-    const auto major_a = get_major_type_ab(a);
-    const auto major_b = get_major_type_ab(b);
-    check_major_type_cd(d);
-
+    TORCH_CHECK(a.dim() == 2 && b.dim() == 2 && d.dim() == 2, "BF16 dense GEMM requires rank-2 tensors");
+    // Host tile/grid calculations add up to 511 before division in int32.
+    for (auto size : {a.size(0), a.size(1), b.size(0), b.size(1), d.size(0), d.size(1)})
+        TORCH_CHECK(size <= std::numeric_limits<int>::max() - 511, "BF16 dense GEMM dimensions exceed int32 tile range");
+    TORCH_CHECK(a.size(1) <= std::numeric_limits<int>::max() - 4096,
+                "BF16 dense GEMM K exceeds the int32 K-loop range");
     const auto& [m, k] = get_shape<2>(a);
     const auto& [n, k_] = get_shape<2>(b);
     const auto& [m_, n_] = get_shape<2>(d);
@@ -110,6 +115,13 @@ void bf16_gemm_nt(const torch::Tensor& a,
     TORCH_CHECK(a.is_contiguous(), "lhs must be contiguous");
     TORCH_CHECK(b.is_contiguous(), "rhs must be contiguous");
     TORCH_CHECK(d.is_contiguous(), "out must be contiguous");
+    TORCH_CHECK(b.device() == a.device() && d.device() == a.device(),
+                "GEMM tensors must be on the same accelerator");
+    int device;
+    DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&device));
+    TORCH_CHECK(a.get_device() == device, "GEMM tensors must be on the current accelerator");
+    TORCH_CHECK(is_contiguous_output_disjoint(d, a) && is_contiguous_output_disjoint(d, b),
+                "GEMM output must not overlap an input");
     if (c.has_value()) {
         TORCH_CHECK(c->sizes() == d.sizes(), "C and D must have the same shape");
         TORCH_CHECK(c->scalar_type() == d.scalar_type(), "C and D must have the same dtype");
@@ -117,27 +129,17 @@ void bf16_gemm_nt(const torch::Tensor& a,
         check_major_type_cd(c.value());
         TORCH_CHECK(c->data_ptr() != d.data_ptr() || c->strides() == d.strides(),
                     "C and D sharing the same address must have the same strides");
-        if (m != 0 && n != 0 && k != 0) {
-            // BF16 product kernels (including GEMV and split-K) have beta=0.
-            // Keep C alive until the FP32 product is complete, including C == D,
-            // and add it before the only conversion to the requested output dtype.
-            // Calls without C retain their existing dispatch and allocations.
-            auto accum = torch::empty({m, n}, d.options().dtype(torch::kFloat));
-            bf16_gemm_nt(a, b, accum, std::nullopt, compiled_dims, configs);
-            // The product kernel is cached but leaves accum unwritten in these modes.
-            if (is_compile_only()) return;
-            accum.add_(c.value());
-            d.copy_(accum);
-            return;
-        }
+        TORCH_CHECK(c->data_ptr() == d.data_ptr() || is_contiguous_output_disjoint(d, *c),
+                    "BF16 GEMM C/D must be disjoint or exactly aliased");
     }
-    if (early_return(m, n, k, d, c)) return;
-    if (n == 1 && !configs.has_value() && model_810e_bf16_n1(a, b, d)) return;
-    if (!configs.has_value() && model_810e_dispatch_dense(a, b, d)) return;
-    TORCH_CHECK(is_ppu1v5_device() || n % 2 == 0, "BF16 dense GEMM on PPU1.0 requires even N, got ", n);
+    if (m == 0 || n == 0) return;
+    if (k == 0) {
+        bf16_gemm_empty(d, c);
+        return;
+    }
     const auto arch_major = device_runtime->get_arch_major();
     if (arch_major == 8) {
-        bf16_gemm(a, b, d, m, n, k, configs);
+        bf16_gemm(a, b, d, m, n, k, configs, c);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -156,19 +158,6 @@ void gemm_fp32_fp32_fp32_nt(const torch::Tensor& a, const torch::Tensor& b, cons
     if (a.size(0) == 0 || b.size(0) == 0) return;
     if (a.size(1) == 0) { d.zero_(); return; }
     fp32_gemm(a, b, d);
-}
-
-void bf16_gemm_strided_batched_nt(const torch::Tensor& a, const torch::Tensor& b,
-    const torch::Tensor& d, std::optional<ConfigTuple> configs = std::nullopt) {
-    if (model_810e_check_batch(a, b, d)) return;
-    if (!configs.has_value() && model_810e_dispatch_batch(a, b, d)) return;
-    if (!configs.has_value() && a.size(2) == 128) {
-        // Short-K batches are output-bound at large M. Use the coalesced TSM
-        // epilogue; its existing alignment gate retains guarded direct stores.
-        model_810e_bf16_strided_batched_tsm(a, b, d, configs);
-        return;
-    }
-    model_810e_bf16_strided_batched(a, b, d, configs);
 }
 
 void bf16_gemm_nn(const torch::Tensor& a,
@@ -196,6 +185,71 @@ void bf16_gemm_tt(const torch::Tensor& a,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     DG_HOST_UNREACHABLE("BF16 TT layout is not supported: kernel does not support non-NT layouts due to performance concerns");
+}
+
+// -----------------------------------------------------------------------------
+// BF16 x FP32 dense GEMM (NT layout).
+//
+// Computes D = x @ (W_high + W_low * scale)^T where the FP32 weight is given
+// as two BF16 matrices (high part + residual part, typically scale = 1/256):
+//     W_high = W_fp32.to(torch.bfloat16)
+//     W_low  = ((W_fp32 - W_high.float()) / scale).to(torch.bfloat16)
+//
+// Inputs / outputs:
+//     x               : BF16, row-major [m, k]
+//     w_high / w_low  : BF16, row-major [n, k]  (NT: rhs.T is column-major)
+//     return          : FP32 if use_fp32_output else BF16, row-major [m, n]
+// Accumulation: every MMA product accumulates in FP32; the high/low parts are
+// combined with an FP32 FMA before the (optional) BF16 rounding of the final
+// store. Layout support: NT only, contiguous tensors (same contract as
+// bf16_gemm_nt). Exact FP32 router decode may partition K internally within
+// a CTA;
+// -----------------------------------------------------------------------------
+torch::Tensor bf16xfp32_gemm_nt(const torch::Tensor& x,
+                                const torch::Tensor& w_high,
+                                const torch::Tensor& w_low,
+                                const double& scale,
+                                const bool& use_fp32_output,
+                                std::optional<ConfigTuple> configs = std::nullopt) {
+    TORCH_CHECK(x.is_cuda() && w_high.is_cuda() && w_low.is_cuda(),
+                "BF16xFP32 inputs must be CUDA tensors");
+    TORCH_CHECK(x.device() == w_high.device() && x.device() == w_low.device(),
+                "BF16xFP32 inputs must be on the same device");
+    int current_device = -1;
+    CHECK_HGGC(hggcGetDevice(&current_device));
+    TORCH_CHECK(x.get_device() == current_device,
+                "BF16xFP32 inputs must be on the current device");
+    TORCH_CHECK(scale > 0.0, "scale must be positive, got ", scale);
+    TORCH_CHECK(x.scalar_type() == torch::kBFloat16, "x must be BF16");
+    TORCH_CHECK(w_high.scalar_type() == torch::kBFloat16, "w_high must be BF16");
+    TORCH_CHECK(w_low.scalar_type() == torch::kBFloat16, "w_low must be BF16");
+    TORCH_CHECK(w_high.sizes() == w_low.sizes(), "w_high and w_low must have the same shape");
+    TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+    TORCH_CHECK(w_high.is_contiguous(), "w_high must be contiguous");
+    TORCH_CHECK(w_low.is_contiguous(), "w_low must be contiguous");
+
+    const auto& [m, k] = get_shape<2>(x);
+    const auto& [n, k_] = get_shape<2>(w_high);
+    TORCH_CHECK(k == k_, "x and weights must share the same K, got ", k, " vs ", k_);
+    TORCH_CHECK(n % 2 == 0, "BF16xFP32 dense GEMM requires even N, got ", n);
+    // Keep the PPU1.0 implementation for future use; no public API may launch it.
+    TORCH_CHECK(is_ppu1v5_device(),
+                "BF16xFP32 GEMM is disabled on PPU1.0; requires PPU1.5");
+
+    // Empty problem: return a correctly shaped (zero-initialized) output.
+    if (m == 0 or n == 0)
+        return torch::zeros({m, n}, x.options().dtype(use_fp32_output ? torch::kFloat : torch::kBFloat16));
+    if (k == 0)
+        return torch::zeros({m, n}, x.options().dtype(use_fp32_output ? torch::kFloat : torch::kBFloat16));
+
+    const auto arch_major = device_runtime->get_arch_major();
+    if (arch_major != 8) {
+        DG_HOST_UNREACHABLE("Unsupported architecture");
+    }
+
+    auto out = torch::empty({m, n}, x.options().dtype(use_fp32_output ? torch::kFloat : torch::kBFloat16));
+    bf16xfp32_gemm(x, w_high, w_low, out, scale, m, n, k, configs);
+    return out;
 }
 
 void int8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
@@ -932,12 +986,17 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
                    (c->is_cuda() and c->dim() == 3 and c->device() == a.device()));
 
     // Shape checks
+    DG_HOST_ASSERT(a.size(0) <= std::numeric_limits<int>::max() &&
+                   b.size(0) <= std::numeric_limits<int>::max());
     const auto [num_groups, m, n] = get_shape<3>(d);
+    DG_HOST_ASSERT(num_groups > 0);
     const auto [sum_k_a, m_] = get_shape<2>(a);
     const auto [sum_k_b, n_] = get_shape<2>(b);
+    const int k_capacity = std::min(sum_k_a, sum_k_b);
     const int sum_k = check_k_grouped_args(ks_cpu, grouped_layout, num_groups,
-                                           use_psum_layout, 128, sum_k_a);
-    DG_HOST_ASSERT(m == m_ and n == n_ and sum_k == sum_k_a and sum_k == sum_k_b);
+                                           use_psum_layout, 128, k_capacity);
+    DG_HOST_ASSERT(m == m_ and n == n_);
+    DG_HOST_ASSERT(sum_k >= 0 and sum_k <= sum_k_a and sum_k <= sum_k_b);
     DG_HOST_ASSERT(not c.has_value() or c->sizes() == d.sizes());
 
     // Contiguity checks
@@ -954,14 +1013,15 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
     if (get_ppu_arch() == AC_PPU0015) {
         // Reject unsupported options before early_return can copy or zero d.
         DG_HOST_ASSERT(c.has_value());
-        DG_HOST_ASSERT(not use_psum_layout and ks_cpu.has_value() and not ks_cpu.value().empty());
+        DG_HOST_ASSERT(use_psum_layout or (ks_cpu.has_value() and not ks_cpu.value().empty()));
         DG_HOST_ASSERT(epilogue_class == nullptr and "Custom epilogues are not supported on PPU1.5");
         DG_HOST_ASSERT(compiled_dims == "mn" and "This implementation specializes both M and N");
         DG_HOST_ASSERT(c->scalar_type() == torch::kFloat);
 
         if (early_return(m, n, sum_k, d, c))
             return;
-        k_grouped_bf16_gemm_tn_contiguous_impl(a, b, c, d, m, n, sum_k, ks_cpu.value(), grouped_layout);
+        k_grouped_bf16_gemm_tn_contiguous_impl(a, b, c, d, m, n, sum_k, ks_cpu, grouped_layout,
+                                               use_psum_layout);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -973,43 +1033,93 @@ void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& lhs, const torch::Te
                                        const bool& use_psum_layout,
                                        const bool& ensure_zero_padding,
                                        const std::optional<int>& expected_m_for_psum_layout,
-                                       std::optional<ConfigTuple> configs = std::nullopt) {
+                                       std::optional<ConfigTuple> configs = std::nullopt,
+                                       const std::optional<torch::Tensor>& c = std::nullopt) {
+    DG_HOST_ASSERT(lhs.is_cuda() && lhs.dim() == 2 && out.is_cuda() && out.dim() == 2);
     const auto major_a = get_major_type_ab(lhs);
-    const auto major_b = get_major_type_ab(rhs);
     DG_HOST_ASSERT(major_a == MajorType::K);
 
-    const auto& [m, k] = get_shape<2>(lhs);
-    const auto& [num_groups, n, k_] = get_shape<3>(rhs);
-    const auto& [m_, n_] = get_shape<2>(out);
-    int m__ = m_indices.numel();
-
-    DG_HOST_ASSERT(m == m_ and n == n_ and k == k_);
+    const auto& [num_groups, n, k] = get_shape<3>(rhs);
+    DG_HOST_ASSERT(out.size(1) == n && lhs.size(1) == k);
+    const auto row_capacity = std::min(lhs.size(0), out.size(0));
     DG_HOST_ASSERT(n > 0 and k > 0 and num_groups > 0);
     DG_HOST_ASSERT(lhs.dtype() == torch::kBFloat16);
     DG_HOST_ASSERT(rhs.dtype() == torch::kBFloat16);
     DG_HOST_ASSERT(out.dtype() == torch::kBFloat16);
     DG_HOST_ASSERT(m_indices.dtype() == torch::kInt32);
     TORCH_CHECK(lhs.is_contiguous(), "lhs must be contiguous");
-    TORCH_CHECK(rhs.is_contiguous(), "rhs must be contiguous");
+    // Transposing the last two dimensions creates a view, without copying weights.
+    // Prefer K-major when singleton dimensions make both packed layouts valid.
+    const bool b_is_mn_major = !rhs.is_contiguous();
+    TORCH_CHECK(!b_is_mn_major || rhs.transpose(1, 2).is_contiguous(),
+                "rhs must use packed K-major or packed MN-major layout");
     TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
     TORCH_CHECK(m_indices.is_contiguous(), "m_indices must be contiguous");
 
+    TORCH_CHECK(lhs.device() == out.device() && rhs.device() == out.device() &&
+                m_indices.device() == out.device(), "grouped BF16 inputs must be on the same accelerator");
+    TORCH_CHECK(m_indices.dim() == 1, "m_indices must be one-dimensional");
     if (use_psum_layout) {
-        DG_HOST_ASSERT(m__ == num_groups);
+        TORCH_CHECK(m_indices.size(0) == num_groups, "grouped_layout must contain one end offset per expert");
     } else {
-        DG_HOST_ASSERT(m == m_);
-        DG_HOST_ASSERT(!expected_m_for_psum_layout.has_value());
+        TORCH_CHECK(m_indices.size(0) <= row_capacity, "m_indices row count must fit in A and D");
+        TORCH_CHECK(m_indices.size(0) <= std::numeric_limits<int32_t>::max(), "m_indices row count must fit in int32");
+    }
+    // Prefix-sum scheduling uses int32 device offsets, so no expert can end past INT32_MAX.
+    const auto launch_rows = use_psum_layout ? std::min<int64_t>(row_capacity, std::numeric_limits<int32_t>::max())
+                                             : m_indices.size(0);
+    const int launch_m = static_cast<int>(launch_rows);
+    const c10::DeviceGuard device_guard(out.device());
+    if (c.has_value()) {
+        TORCH_CHECK(c->defined() && c->sizes() == out.sizes(), "c must have the same shape as out");
+        TORCH_CHECK(c->scalar_type() == torch::kBFloat16 && c->is_contiguous(), "c must be contiguous BF16");
+        TORCH_CHECK(c->device() == out.device(), "c and out must be on the same accelerator");
+        TORCH_CHECK(!out.is_neg() && !c->is_neg(), "grouped BF16 accumulation requires resolved C/D views");
+    }
+    if (launch_m != 0) {
+        // Compare byte ranges, including DLPack views backed by distinct StorageImpls.
+        const auto dst = reinterpret_cast<uintptr_t>(out.data_ptr());
+        const auto overlaps_out = [&](const torch::Tensor& input) {
+            const auto src = reinterpret_cast<uintptr_t>(input.data_ptr());
+            return dst < src ? src - dst < out.nbytes() : dst - src < input.nbytes();
+        };
+        if (c.has_value()) {
+            TORCH_CHECK(c->data_ptr() == out.data_ptr() || !overlaps_out(*c), "c and out partially overlap");
+        }
+        TORCH_CHECK(!overlaps_out(lhs) && !overlaps_out(rhs) && !overlaps_out(m_indices),
+                    "out overlaps a grouped GEMM input");
+    }
+
+    if (use_psum_layout) {
+        TORCH_CHECK(n % 8 == 0 && k % 8 == 0, "compact grouped BF16 requires N and K divisible by 8");
+        validate_compact_group_ends(m_indices, row_capacity);
+    } else {
+        TORCH_CHECK(!expected_m_for_psum_layout.has_value(), "expected_m_for_psum_layout requires prefix sums");
     }
 
     check_major_type_cd(out);
 
-    if (m == 0) {
+    if (launch_m == 0) {
         return;
     }
 
     const auto arch_major = device_runtime->get_arch_major();
     if (arch_major == 8) {
-        m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(lhs, rhs, out, m_indices, m, n, k, num_groups, configs);
+        const auto launch = [&]<bool ScalarNoC>() {
+            if (b_is_mn_major) {
+                m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl<true, ScalarNoC>(
+                    lhs, rhs, out, m_indices, launch_m, n, k, num_groups, configs, c, use_psum_layout);
+            } else {
+                m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl<false, ScalarNoC>(
+                    lhs, rhs, out, m_indices, launch_m, n, k, num_groups, configs, c, use_psum_layout);
+            }
+        };
+        // Odd row strides can leave a single BF16 at the end of a no-C store.
+        if (n % 2 != 0 && !c.has_value() && is_ppu1v5_device()) {
+            launch.operator()<true>();
+        } else {
+            launch.operator()<false>();
+        }
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -1113,7 +1223,8 @@ static void m_grouped_fp4_gemm_nt_nopad(const std::pair<torch::Tensor, torch::Te
                                         std::optional<torch::Tensor> out_scale = std::nullopt,
                                         std::optional<float> swiglu_limit = std::nullopt,
                                         std::optional<ConfigTuple> configs = std::nullopt,
-                                        std::optional<std::string> activation_type = std::nullopt) {
+                                        std::optional<std::string> activation_type = std::nullopt,
+                                        bool swizzle_b = false) {
 
     const auto& lhs = a.first;
     const auto& lhs_scales = a.second;
@@ -1202,7 +1313,8 @@ static void m_grouped_fp4_gemm_nt_nopad(const std::pair<torch::Tensor, torch::Te
     if (arch_major == 8) {
         m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(lhs, lhs_scales_t, rhs, rhs_scales_t, bias_tensor, d,
                                                     m_indices, m_rows_tensor, m, n, k, num_groups, configs,
-                                                    out_scale_tensor, swiglu_limit.value_or(0.0f), activation_type.value_or("silu_and_mul"));
+                                                    out_scale_tensor, swiglu_limit.value_or(0.0f), activation_type.value_or("silu_and_mul"),
+                                                    swizzle_b);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -1484,7 +1596,8 @@ static std::pair<int, int> m_grouped_fp4_gemm_nt_masked(const std::pair<torch::T
                                                         std::optional<torch::Tensor> out_scale = std::nullopt,
                                                         std::optional<float> swiglu_limit = std::nullopt,
                                                         std::optional<ConfigTuple> configs = std::nullopt,
-                                                        std::optional<std::string> activation_type = std::nullopt) {
+                                                        std::optional<std::string> activation_type = std::nullopt,
+                                                        bool swizzle_b = false) {
 
     const auto& lhs = a.first;
     const auto& lhs_scales = a.second;
@@ -1589,7 +1702,8 @@ static std::pair<int, int> m_grouped_fp4_gemm_nt_masked(const std::pair<torch::T
                                                      signal_tensor,
                                                      out_scale_tensor,
                                                      swiglu_limit.value_or(0.0f),
-                                                     activation_type.value_or("silu_and_mul"));
+                                                     activation_type.value_or("silu_and_mul"),
+                                                     swizzle_b);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -1708,6 +1822,8 @@ static W4A16Operands check_w4a16_operands(deep_gemm_w4a16_common::W4A16Type w4a1
     DG_HOST_ASSERT(out.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT(lhs.is_contiguous() and rhs.is_contiguous() and out.is_contiguous());
     DG_HOST_ASSERT(rhs_scales.is_contiguous());
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(out.data_ptr()) % 8 == 0,
+                "W4A16 requires an 8-byte-aligned output address");
     return operands;
 }
 
@@ -1988,8 +2104,6 @@ static void register_apis(pybind11::module_& m) {
     // BF16 GEMMs
     m.def("gemm_fp32_fp32_fp32_nt", &gemm_fp32_fp32_fp32_nt,
           py::arg("a"), py::arg("b"), py::arg("d"));
-    m.def("bf16_gemm_strided_batched_nt", &bf16_gemm_strided_batched_nt,
-          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("configs") = std::nullopt);
     m.def("bf16_gemm_nt", &bf16_gemm_nt, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
     m.def("bf16_gemm_nn", &bf16_gemm_nn, py::arg("a"), py::arg("b"), py::arg("d"),
@@ -1998,6 +2112,10 @@ static void register_apis(pybind11::module_& m) {
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
     m.def("bf16_gemm_tt", &bf16_gemm_tt, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
+    // BF16 x FP32 dense GEMM
+    m.def("bf16xfp32_gemm_nt", &bf16xfp32_gemm_nt, py::arg("x"), py::arg("w_high"),
+          py::arg("w_low"), py::arg("scale"), py::arg("use_fp32_output") = false,
+          py::arg("configs") = std::nullopt);
     m.def("k_grouped_bf16_gemm_tn_contiguous", &k_grouped_bf16_gemm_tn_contiguous,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("ks_cpu"), py::arg("grouped_layout"),
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "mn", py::arg("use_psum_layout") = false,
@@ -2005,7 +2123,11 @@ static void register_apis(pybind11::module_& m) {
     m.def("m_grouped_bf16_gemm_nt_contiguous", &m_grouped_bf16_gemm_nt_contiguous, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("m_indices"), py::arg("compiled_dims") = "nk",
           py::arg("use_psum_layout") = false, py::arg("ensure_zero_padding") = true,
-          py::arg("expected_m_for_psum_layout") = std::nullopt, py::arg("configs") = std::nullopt);
+          py::arg("expected_m_for_psum_layout") = std::nullopt, py::arg("configs") = std::nullopt,
+          py::arg("c") = std::nullopt,
+          "Optionally add BF16 C to the FP32 product before writing BF16 out. C may alias out exactly. "
+          "With use_psum_layout=True, m_indices is int32[G] of compact exclusive expert end offsets; "
+          "adjacent equal offsets are empty experts.");
     m.def("m_grouped_bf16_gemm_nt_masked", &m_grouped_bf16_gemm_nt_masked, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("masked_m"), py::arg("expected_m"), py::arg("compiled_dims") = "nk",
           py::arg("max_block_n") = 256, py::arg("enable_sbo_overlap") = false, py::arg("signal") = std::nullopt,
@@ -2110,7 +2232,7 @@ layout (1, sfm) expected by the Gemm2 SFA reader. Unlike the masked variant, bot
           py::arg("a"), py::arg("b"), py::arg("bias"), py::arg("d"), py::arg("m_indices"),
           py::arg("m_rows") = std::nullopt, py::arg("compiled_dims") = "nk",
           py::arg("out_scale") = std::nullopt, py::arg("swiglu_limit") = std::nullopt, py::arg("configs") = std::nullopt,
-          py::arg("activation_type") = std::nullopt);
+          py::arg("activation_type") = std::nullopt, py::arg("swizzle_b") = false);
     m.def("m_grouped_fp4_gemm_nt_masked", &m_grouped_fp4_gemm_nt_masked,
           R"(MoE GroupedMasked FP4 GEMM.
 
@@ -2140,7 +2262,7 @@ Returns (block_m, ceil_div(n, block_n)); the SBO-overlap signal check consumes b
           py::arg("max_block_n") = 256,
           py::arg("enable_sbo_overlap") = false, py::arg("signal") = std::nullopt,
           py::arg("out_scale") = std::nullopt, py::arg("swiglu_limit") = std::nullopt, py::arg("configs") = std::nullopt,
-          py::arg("activation_type") = std::nullopt);
+          py::arg("activation_type") = std::nullopt, py::arg("swizzle_b") = false);
     m.def("fp8_fp4_gemm_nt", &fp8_fp4_gemm_nt, py::arg("lhs"), py::arg("rhs"), py::arg("out"),
           py::arg("configs") = std::nullopt, py::arg("inv_scale") = 1.0f);
     m.def("m_grouped_gemm_fp8_fp4_bf16_nt_nopad",&m_grouped_gemm_fp8_fp4_bf16_nt_nopad,py::arg("lhs"),py::arg("rhs"),py::arg("out"),py::arg("m_indices"),py::arg("m_rows")=std::nullopt,py::arg("configs")=std::nullopt,py::arg("inv_scale")=1.0f);

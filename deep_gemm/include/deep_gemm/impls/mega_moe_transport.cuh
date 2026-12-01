@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_gemm/epilogue/activation_quant_ops.cuh>
 
 // PPU MegaMoE routing and symmetric-memory transport shared by FP8 and BF16.
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <cutlass/numeric_types.h>
 #include <cute/arch/copy_ppu.hpp>
 #include <deep_gemm/layout/routed_moe.cuh>
+#include <deep_gemm/common/math.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 #include <deep_gemm/comm/routed_moe_barrier.cuh>
 
@@ -47,7 +49,7 @@ CUTLASS_DEVICE uint32_t umin(const uint32_t a, const uint32_t b) {
     return a < b ? a : b;
 }
 
-template <int kHidden>
+template <int kHidden, bool FastMath = false>
 CUTLASS_DEVICE void warp_quantize_bf16_row(
         const __ppu_bfloat16* __restrict__ input,
         cutlass::float_e4m3_t* __restrict__ output,
@@ -73,15 +75,11 @@ CUTLASS_DEVICE void warp_quantize_bf16_row(
                 local_amax, fmaxf(fabsf(value.x), fabsf(value.y)));
         }
     }
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        local_amax = fmaxf(
-            local_amax,
-            __shfl_xor_sync(0xffffffffu, local_amax, offset));
+    local_amax = epilogue::quant::warp_amax(local_amax);
 
     // Match the row-quantization reference and avoid reciprocal overflow.
-    const float scale = fmaxf(local_amax, 1e-10f) / 448.0f;
-    const float scale_inv = 1.0f / scale;
+    const auto quant_scale = epilogue::quant::fp8_row_scale<FastMath>(local_amax);
+    const float scale = quant_scale.scale, scale_inv = quant_scale.inverse;
     if (lane_idx == 0)
         output_scale[row] = scale;
 
@@ -97,8 +95,7 @@ CUTLASS_DEVICE void warp_quantize_bf16_row(
             const float2 value = __bfloat1622float2(src2[i]);
             const float value0 = value.x * scale_inv;
             const float value1 = value.y * scale_inv;
-            packed2[i] = __hg_cvt_float2_to_fp8x2(
-                make_float2(value0, value1), __HG_SATFINITE, __HG_E4M3);
+            packed2[i] = epilogue::quant::fp8_pair(value0, value1);
         }
         *reinterpret_cast<uint4*>(dst + elem) = packed;
     }
@@ -168,6 +165,7 @@ CUTLASS_DEVICE void dispatch_handshake(
         const uint32_t& thread_idx) {
     const auto block_sync = [=]() { __syncthreads(); };
     const uint32_t capacity = workspace.num_max_tokens_per_rank;
+    const uint32_t num_ctas = kNumCTAs > 0 ? kNumCTAs : gridDim.x;
 
     // Small decode batches fit in one routing CTA. The remaining CTAs wait
     // at the cross-rank barrier's epilogue and then help transport payloads.
@@ -182,7 +180,7 @@ CUTLASS_DEVICE void dispatch_handshake(
             const uint32_t total = num_tokens * kNumTopk;
             const uint32_t first = single_count_cta ? thread_idx
                 : cta_idx * kNumThreads + thread_idx;
-            const uint32_t stride = single_count_cta ? kNumThreads : kNumCTAs * kNumThreads;
+            const uint32_t stride = single_count_cta ? kNumThreads : num_ctas * kNumThreads;
             for (uint32_t p = first; p < total; p += stride) {
                 const int64_t expert_idx = __ldg(input_topk_idx + p);
                 if (expert_idx >= 0 &&
@@ -200,7 +198,7 @@ CUTLASS_DEVICE void dispatch_handshake(
         for (uint32_t i = thread_idx; i < kNumExperts; i += kNumThreads) {
             if (single_count_cta) {
                 *workspace.get_expert_send_count_ptr(i) =
-                    (static_cast<uint64_t>(kNumCTAs) << 32) | smem_expert_count[i];
+                    (static_cast<uint64_t>(num_ctas) << 32) | smem_expert_count[i];
                 smem_expert_count[i] = 0;
             } else {
                 const uint64_t send_value =

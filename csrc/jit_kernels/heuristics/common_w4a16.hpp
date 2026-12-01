@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <tuple>
@@ -100,19 +101,29 @@ static int get_smem_config(const W4A16Config& config, bool is_mma, int scale_ele
 static W4A16Config get_best_configs(int expected_m, int n, int k, int num_groups, int num_sms, GemmType gemm_type,
                                     W4A16Type w4a16_type, bool single_k_warp = false, bool full_n_tiles = false) {
     const bool is_ppu1v5 = is_ppu1v5_device();
+    const bool is_mma = uses_mma_kernel(w4a16_type);
+    const std::initializer_list<int> mma_m_tiles{16, 32, 64, 128};
+    const std::initializer_list<int> valu_m_tiles{16, 32, 64, 80, 96};
+    const auto candidates = is_mma ? mma_m_tiles : valu_m_tiles;
 
-    // `for block_m in [16, 32, 64, 128]: if expected_m / block_m < 0.9: break` -- the loop variable
-    // keeps the value it broke on and falls through to 128 when nothing breaks
-    int block_m = 16;
-    for (const int candidate : {16, 32, 64, 128}) {
-        block_m = candidate;
-        if (static_cast<double>(expected_m) / block_m < 0.9)
+    int block_m = is_mma ? 128 : 64;
+    bool matched_m_tile = false;
+    for (const int candidate : candidates) {
+        if (static_cast<double>(expected_m) / candidate < 0.9) {
+            block_m = candidate;
+            matched_m_tile = true;
             break;
+        }
+    }
+    if (!is_mma && (!matched_m_tile || block_m > 64)) {
+        // Fused A copies whole K tiles. K32 covers the remaining group-aligned shapes.
+        const int tile_k = k % 64 == 0 ? 64 : 32;
+        return W4A16Config{num_sms, block_m, 256, tile_k, block_m, 64, tile_k, k <= 512 ? 2 : 3, 1};
     }
     const int warp_m = block_m <= 64 ? block_m : 64;
 
     int block_n, warp_n, block_k, warp_k, num_stages;
-    if (w4a16_type == W4A16Type::mxfp4_e8m0_mma) {
+    if (is_mma) {
         // w4fa16_mma is only supported on PPU1.5
         DG_HOST_ASSERT(is_ppu1v5);
         const bool warps_on_k = k >= 2048;
@@ -169,9 +180,13 @@ static W4A16Config get_best_configs(int expected_m, int n, int k, int num_groups
             if (n % (block_n * n_expand) == 0)
                 break;
         }
-        if (warp_m == 64 and gemm_type == GemmType::MGroupedFused and w4a16_type == W4A16Type::mxfp4_e8m0_mma)
+        if (warp_m == 64 and gemm_type == GemmType::MGroupedFused and is_mma)
             n_expand = 1; // n_expand > 1 will cause vreg exceeds the 256 limit
     }
+
+    // Preserve the original config when its K tiles are full. Fused A copies cannot pad a partial K tile.
+    if (!is_mma && gemm_type == GemmType::MGroupedFused && k % block_k != 0)
+        block_k = warp_k = k % 64 == 0 ? 64 : 32;
 
     return W4A16Config{num_sms, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, n_expand};
 }
@@ -188,19 +203,14 @@ static int get_num_threads(const W4A16Config& config, bool is_mma) {
 }
 
 // Dynamic shared memory of the W4A16 kernels, mirroring `W4A16GEMM::SharedStorage` (and
-// `W4A16GEMM_MMA::SharedStorage` when `is_mma`). A union overlays the mainloop buffers with the two
-// epilogue ones, so the total is the largest arm:
+// `W4A16GEMM_MMA::SharedStorage` when `is_mma`). The mainloop and CTA reduction share a union:
 //   mainloop            : smem_a + smem_b + smem_scale
 //   epilogue cta reduce : smem_reduce
-//   epilogue            : smem_c -- the MMA kernel stores straight out, so it has no such arm
 // The host needs the size before the kernel is compiled. The generated code carries a
 // static_assert against sizeof(Kernel::SharedStorage), so any drift fails at compile time.
 static int get_smem_config(const W4A16Config& config, bool is_mma, int scale_element_size, int group_size) {
     constexpr int kElementASize = 2;   // cutlass::bfloat16_t
     constexpr int kElementAccSize = 4; // float
-    constexpr int kElementDSize = 2;   // cutlass::bfloat16_t
-
-    const int warps_on_m = config.block_m / config.warp_m;
     const int warps_on_n = get_warps_on_n(config, is_mma);
     const int warps_on_k = config.block_k / config.warp_k;
 
@@ -213,10 +223,7 @@ static int get_smem_config(const W4A16Config& config, bool is_mma, int scale_ele
                                ? (config.block_n / 64) * (config.block_k * 2) * config.num_stages
                                : (config.block_k / group_size) * config.block_n * config.num_stages * scale_element_size;
     const int smem_reduce = 16 * 64 * warps_on_n * warps_on_k * kElementAccSize;
-    // `SmemLayoutC` is `EpilogueConfig::SmemLayoutO`, shaped (WarpsOnM * 16, BlockN)
-    const int smem_c = is_mma ? 0 : warps_on_m * 16 * config.block_n * kElementDSize;
-
-    return std::max({smem_a + smem_b + smem_scale, smem_reduce, smem_c});
+    return std::max(smem_a + smem_b + smem_scale, smem_reduce);
 }
 
 } // namespace deep_gemm_w4a16_common

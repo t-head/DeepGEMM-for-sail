@@ -13,6 +13,12 @@ These guidelines apply to contributions to this repository, including changes ma
 - Keep dtype-specific configuration logic independent. Move genuinely shared argument types to an appropriate common location rather than including another operator's implementation for incidental dependencies.
 - Do not change shared compiler, cache, or runtime interfaces to accommodate one operator when the requirement can be handled in that operator's runtime. Cross-cutting changes require a clear justification and validation of affected callers.
 
+## Upstream API compatibility review
+
+- For API changes and optimizations behind an upstream-compatible entry point, record the upstream revision and compare the actual calling contract. Check argument semantics and validation, return dtype and shape, what determines the shape, and buffer ownership and lifetime.
+- For each deviation from upstream, add an explicit explanation of why it is needed and why the proposed contract is feasible for affected callers. Explain whether upstream alignment is feasible, what limits it, and what caller changes or validation the deviation requires. Document caller-visible differences in the relevant API documentation.
+- Validate compatibility using actual caller patterns. Where callers preallocate fixed-size buffers, check which configuration values determine the required capacity, verify that they can copy and consume returned data in their own buffers, and exercise graph replay with updated inputs at the captured shape. Check that producer and consumer stages agree on the meaning of shared inputs and outputs.
+
 ## Optimization structure and tradeoffs
 
 AI contributors are encouraged to explore any plausible optimization path, including specialized configurations, duplicated code, and temporary strategies. The generalization and structural requirements below apply when preparing changes for formal submission, not during exploration. Attribute the performance impact of each optimization separately through controlled comparisons, and record its measured gain or regression rather than reporting only the combined result. Before submission, select and consolidate the retained changes according to the following requirements.
@@ -29,6 +35,7 @@ AI contributors are encouraged to explore any plausible optimization path, inclu
 ## Configuration and dispatch
 
 - Configuration selection must be deterministic and based on host-known shapes, documented hints, configured compute resources, and device capabilities. Performance lookup tables for tuned workloads are allowed, but must coexist with a maintained general strategy that also covers workloads absent from the table. On representative workloads, compare the general strategy with exact tuned configurations and keep the performance gap reasonably small; report typical and worst-case gaps for review rather than relying on table entries to hide a weak general path. Apply kernel and heuristic changes to the general path as well, and validate it independently with lookup overrides disabled.
+- Resolve the kernel, tile, and schedule on the host before requesting JIT compilation. Production dispatch must not compile extra candidates or use compiled register counts, stack size, or occupancy to choose a different kernel configuration. The runtime may use occupancy to set the launch grid of the selected binary without changing its specialization.
 - Do not benchmark candidate kernels on the device during production dispatch. Avoid timing calibration, candidate trial launches, device-to-host synchronization for tuning, and cached measured cost coefficients. Offline tuning tools are separate from production dispatch.
 - Follow the existing caller-selected device and stream convention. Do not add automatic device switching to an individual API without a reviewed repository-wide need. Check device-dependent resources consistently with that convention.
 
