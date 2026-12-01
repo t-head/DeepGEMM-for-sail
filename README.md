@@ -509,7 +509,9 @@ positive multiple of 4, at most 4096. The selected KV block indices are
 contiguous int32 `[T,num_max_sparse_blocks]`, with a strictly increasing
 valid prefix in each row. Paged MXFP4 sparse MQA requires a positive `page_kv`
 that is a multiple of `sparse_block_kv`; its fused uint8 KV cache has shape
-`[num_pages,page_kv,1,68]` and a 512-byte-aligned page stride.
+`[num_pages,page_kv,1,68]`. Both paged sparse formats accept a 128-byte-aligned
+page stride. Their shared metadata builder accepts contiguous `[T]` and `[T,1]`
+context lengths, and page tables with column stride 1 and optional row padding.
 
 The MXFP4 output is BF16 with shape
 `[T,num_max_sparse_blocks*sparse_block_kv]`, with an aligned physical row stride.

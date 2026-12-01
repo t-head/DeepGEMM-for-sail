@@ -76,7 +76,7 @@ public:
         const uint32_t* cu_seq_len_k_end;
         const uint32_t* context_lens;
         const uint32_t* block_table;
-        uint32_t block_table_stride;
+        uint32_t block_table_width, block_table_stride;
         const uint32_t* indices;
         const uint32_t* sparse_kv_block_indices;
         uint32_t num_max_sparse_blocks;
@@ -116,13 +116,13 @@ __global__ void {}(
   const uint32_t num_q_tokens, const uint32_t num_kv_tokens,
   const uint32_t* __restrict__ cu_seq_len_k_start, const uint32_t* __restrict__ cu_seq_len_k_end,
   const uint32_t* __restrict__ context_lens, const uint32_t* __restrict__ block_table,
-  const uint32_t block_table_stride, const uint32_t* __restrict__ indices,
+  const uint32_t block_table_width, const uint32_t block_table_stride, const uint32_t* __restrict__ indices,
   const uint32_t* __restrict__ sparse_kv_block_indices, const uint32_t num_max_sparse_blocks,
   uint8_t* __restrict__ metadata, uint8_t* __restrict__ workspace) {{
   sparse_mqa_logits::sparse_mqa_logits_metadata_device<
       kNumThreads, kNumMaxBlocksCap, kNumSlots, kSparseBlockKV, kUseUnalignedKs, kIsPaged, kPageKV>(
       num_q_tokens, num_kv_tokens, cu_seq_len_k_start, cu_seq_len_k_end, context_lens, block_table,
-      block_table_stride, indices, sparse_kv_block_indices, num_max_sparse_blocks, metadata, workspace);
+      block_table_width, block_table_stride, indices, sparse_kv_block_indices, num_max_sparse_blocks, metadata, workspace);
 }}
 }}
 )",
@@ -136,8 +136,8 @@ __global__ void {}(
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
             args.kernel_args.num_q_tokens, args.kernel_args.num_kv_tokens,
             args.kernel_args.cu_seq_len_k_start, args.kernel_args.cu_seq_len_k_end,
-            args.kernel_args.context_lens, args.kernel_args.block_table, args.kernel_args.block_table_stride,
-            args.kernel_args.indices,
+            args.kernel_args.context_lens, args.kernel_args.block_table,
+            args.kernel_args.block_table_width, args.kernel_args.block_table_stride, args.kernel_args.indices,
             args.kernel_args.sparse_kv_block_indices, args.kernel_args.num_max_sparse_blocks,
             args.kernel_args.metadata, args.kernel_args.workspace));
     }
@@ -173,6 +173,7 @@ static void launch_sparse_mqa_logits_metadata(const torch::Tensor& metadata, tor
                                               const bool is_paged = false, const uint32_t page_kv = 0,
                                               const uint32_t* context_lens_ptr = nullptr,
                                               const uint32_t* block_table_ptr = nullptr,
+                                              const uint32_t block_table_width = 0,
                                               const uint32_t block_table_stride = 0,
                                               const uint32_t* indices_ptr = nullptr) {
     constexpr uint32_t kNumThreads = 256;
@@ -197,7 +198,7 @@ static void launch_sparse_mqa_logits_metadata(const torch::Tensor& metadata, tor
                         dim3(static_cast<int>(kNumThreads), 1, 1), smem_size},
         .kernel_args = {num_q_tokens, num_kv_tokens,
                         cu_seq_len_k_start_ptr, cu_seq_len_k_end_ptr,
-                        context_lens_ptr, block_table_ptr, block_table_stride, indices_ptr,
+                        context_lens_ptr, block_table_ptr, block_table_width, block_table_stride, indices_ptr,
                         sparse_kv_block_indices_ptr,
                         num_max_sparse_blocks,
                         reinterpret_cast<uint8_t*>(metadata.data_ptr()),
