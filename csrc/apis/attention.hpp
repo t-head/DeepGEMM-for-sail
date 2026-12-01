@@ -601,6 +601,8 @@ static void check_sparse_mqa_alignment(const torch::Tensor& tensor, const char* 
                 name, " base address must be 16-byte aligned");
 }
 
+static constexpr int64_t kSparseKVPageStrideAlignment = 128;
+
 static void check_sparse_mqa_dimensions(int64_t num_q_tokens, int64_t num_max_sparse_blocks,
                                         int sparse_block_kv) {
     TORCH_CHECK(num_q_tokens > 0 and num_q_tokens <= (1 << 20),
@@ -660,15 +662,19 @@ torch::Tensor get_paged_sparse_mqa_logits_metadata(const torch::Tensor& context_
                                                    const torch::Tensor& sparse_kv_block_indices,
                                                    torch::ScalarType qk_dtype, int sparse_block_kv) {
     TORCH_CHECK(context_lens.is_cuda() and context_lens.scalar_type() == torch::kInt32 and
-                context_lens.is_contiguous() and context_lens.dim() == 1,
-                "context_lens must be a contiguous one-dimensional int32 device tensor");
+                context_lens.is_contiguous() and
+                (context_lens.dim() == 1 or (context_lens.dim() == 2 and context_lens.size(1) == 1)),
+                "context_lens must be a contiguous int32 device tensor with shape [num_q_tokens] or [num_q_tokens, 1]");
     const int64_t num_q_tokens = context_lens.size(0);
-    TORCH_CHECK(block_table.scalar_type() == torch::kInt32 and block_table.is_contiguous() and
-                block_table.dim() == 2 and block_table.size(0) == num_q_tokens and block_table.size(1) > 0,
-                "block_table must be contiguous int32 with shape [num_q_tokens, max_pages], max_pages > 0");
-    TORCH_CHECK(block_table.stride(0) > 0 and
-                block_table.stride(0) <= std::numeric_limits<uint32_t>::max(),
+    TORCH_CHECK(block_table.scalar_type() == torch::kInt32 and block_table.dim() == 2 and
+                block_table.size(0) == num_q_tokens and block_table.size(1) > 0 and block_table.stride(1) == 1,
+                "block_table must be int32 with shape [num_q_tokens, max_pages], max_pages > 0 and column stride 1");
+    const int64_t block_table_width = block_table.size(1);
+    const int64_t block_table_stride = block_table.stride(0);
+    TORCH_CHECK(block_table_width <= std::numeric_limits<uint32_t>::max(), "block_table width must fit uint32");
+    TORCH_CHECK(block_table_stride > 0 and block_table_stride <= std::numeric_limits<uint32_t>::max(),
                 "block_table row stride must fit uint32");
+    TORCH_CHECK(num_q_tokens <= 1 or block_table_stride >= block_table_width, "block_table rows must not overlap");
     TORCH_CHECK(indices.scalar_type() == torch::kInt32 and indices.is_contiguous() and
                 indices.dim() == 1 and indices.size(0) == num_q_tokens,
                 "indices must be contiguous int32 request IDs with shape [num_q_tokens]");
@@ -699,7 +705,7 @@ torch::Tensor get_paged_sparse_mqa_logits_metadata(const torch::Tensor& context_
         /*is_paged=*/true, static_cast<uint32_t>(page_kv),
         reinterpret_cast<const uint32_t*>(context_lens.data_ptr<int>()),
         reinterpret_cast<const uint32_t*>(block_table.data_ptr<int>()),
-        static_cast<uint32_t>(block_table.stride(0)),
+        static_cast<uint32_t>(block_table_width), static_cast<uint32_t>(block_table_stride),
         reinterpret_cast<const uint32_t*>(indices.data_ptr<int>()));
     return metadata;
 }
@@ -818,9 +824,9 @@ torch::Tensor int8_paged_sparse_mqa_logits(const torch::Tensor& q, const torch::
     TORCH_CHECK(page_kv > 0 and page_kv <= std::numeric_limits<int>::max() and page_kv % sparse_block_kv == 0,
                 "page_kv must be positive, fit int32 and be divisible by sparse_block_kv");
     TORCH_CHECK(kv_cache.stride(1) == kTokenBytes and kv_cache.stride(3) == 1 and
-                kv_cache.stride(0) >= page_kv * kTokenBytes and kv_cache.stride(0) % 512 == 0 and
+                kv_cache.stride(0) >= page_kv * kTokenBytes and kv_cache.stride(0) % kSparseKVPageStrideAlignment == 0 and
                 kv_cache.stride(0) <= std::numeric_limits<uint32_t>::max(),
-                "kv_cache must use contiguous page contents and a non-overlapping, 512-byte-aligned uint32 page stride");
+                "kv_cache must use contiguous page contents and a non-overlapping, 128-byte-aligned uint32 page stride");
     TORCH_CHECK(kv_cache.size(0) <= std::numeric_limits<uint32_t>::max() / page_kv,
                 "num_pages * page_kv must fit uint32");
     const uint32_t num_kv_tokens = static_cast<uint32_t>(kv_cache.size(0) * page_kv);
@@ -840,7 +846,7 @@ torch::Tensor int8_paged_sparse_mqa_logits(const torch::Tensor& q, const torch::
 
 // Paged counterpart of `fp8_fp4_sparse_mqa_logits`: `kv_cache` is the fused fp4 cache viewed as
 // `[num_pages, page_kv, 1, head_dim/2 + 4]` uint8. Each physical page contains all packed K rows,
-// then all 4B scale words, with 512B-aligned page stride. Consumes the metadata built by
+// then all 4B scale words, with 128B-aligned page stride. Consumes the metadata built by
 // `get_paged_sparse_mqa_logits_metadata`.
 torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const std::pair<torch::Tensor, torch::Tensor>& q,
                                               const torch::Tensor& kv_cache, const torch::Tensor& weights_input,
@@ -867,9 +873,15 @@ torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const std::pair<torch::Tensor, tor
     const int64_t head_dim_with_sf = sparse_mqa_logits::kHeadDim / 2 + sizeof(uint32_t);
     DG_HOST_ASSERT(kv_cache.scalar_type() == torch::kUInt8 and kv_cache.dim() == 4 and
                    kv_cache.size(0) > 0 and kv_cache.size(2) == 1 and kv_cache.size(3) == head_dim_with_sf and
-                   kv_cache.stride(1) == head_dim_with_sf and kv_cache.stride(3) == 1 and
-                   kv_cache.stride(0) > 0 and kv_cache.stride(0) <= std::numeric_limits<int>::max() and
-                   kv_cache.stride(0) % 512 == 0);
+                   kv_cache.stride(1) == head_dim_with_sf and kv_cache.stride(3) == 1);
+    const int64_t page_kv = kv_cache.size(1);
+    DG_HOST_ASSERT(page_kv > 0 and page_kv <= std::numeric_limits<int>::max() and page_kv % sparse_block_kv == 0);
+    TORCH_CHECK(kv_cache.stride(0) >= page_kv * head_dim_with_sf and
+                kv_cache.stride(0) % kSparseKVPageStrideAlignment == 0 and
+                kv_cache.stride(0) <= std::numeric_limits<int>::max(),
+                "kv_cache must use a non-overlapping, 128-byte-aligned int32 page stride");
+    TORCH_CHECK(kv_cache.size(0) <= std::numeric_limits<uint32_t>::max() / page_kv,
+                "num_pages * page_kv must fit uint32");
     DG_HOST_ASSERT(weights.scalar_type() == torch::kBFloat16 and weights.is_contiguous() and
                    weights.dim() == 2 and weights.size(0) == num_q_tokens and
                    weights.size(1) == static_cast<int64_t>(sparse_mqa_logits::kNumHeads));
@@ -879,8 +891,6 @@ torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const std::pair<torch::Tensor, tor
     check_sparse_mqa_alignment(q_sf, "q[1]");
     check_sparse_mqa_alignment(kv_cache, "kv_cache");
     check_sparse_mqa_alignment(metadata, "metadata");
-    const int page_kv = static_cast<int>(kv_cache.size(1));
-    DG_HOST_ASSERT(page_kv > 0 and page_kv % sparse_block_kv == 0);
     const int num_output_tokens = num_max_sparse_blocks * sparse_block_kv;
     const int logits_stride = align(num_output_tokens, 512);  // 1024B row alignment for bf16
     // The FP4 epilogue computes element offsets in uint32_t (not byte offsets).

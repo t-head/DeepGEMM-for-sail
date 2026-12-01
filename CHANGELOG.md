@@ -26,6 +26,10 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   The convenience wrapper accepts only `x`, `w_high`, `w_low`, `scale`, and
   `use_fp32_output=False`; GEMM requires no external workspace. Requires `N % 2 == 0`.
 
+- **Paged sparse MQA**: INT8 and MXFP4 accept KV page strides aligned to
+  128 bytes. Their shared metadata builder accepts contiguous `[Q]` or
+  `[Q,1]` context lengths and row-padded page tables with column stride 1.
+
 - **Zhenwu810E INT8 AVG MQA**: adds `int8_mqa_avg_logits` and
   `int8_paged_mqa_avg_logits` with H4/H8, logical D128 and BF16 output.
   Accepts explicit FP32 quantization scales per Q/head and per KV token.

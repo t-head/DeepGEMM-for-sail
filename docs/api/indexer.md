@@ -371,9 +371,11 @@ the actual valid window bounds so tail tokens remain masked.
 
 ### Paged request mapping and cache layout
 
-Paged sparse metadata takes contiguous `context_lens: int32[Q]`,
-`indices: int32[Q]`, and `block_table: int32[Q,max_pages]`. These context
-lengths are **one-dimensional**, unlike dense paged DSA's `[Q,1]` input.
+Paged sparse metadata takes contiguous `context_lens: int32[Q]` or
+`int32[Q,1]`, contiguous `indices: int32[Q]`, and
+`block_table: int32[Q,max_pages]` with column stride 1. Page-table rows
+may have non-overlapping padding. Logical page indices are bounded by
+`max_pages` even when the physical row stride is larger.
 `max_pages` must be positive and cover every accessed logical page, matching
 the upstream sparse API. All-zero context lengths are allowed, but the
 table must still have positive column capacity; `[Q,0]` is rejected.
@@ -415,11 +417,12 @@ MXFP4 page: [P *  64 packed K bytes] [P * 4 packed MX-scale bytes] [optional pad
 
 Do not interleave each token's values and scale. Use `stride(1)=132` for
 INT8 or `68` for MXFP4 and `stride(3)=1`. The physical page stride in bytes
-must cover the complete page and be a multiple of 512. Both formats require
+must cover the complete page and be a multiple of 128. Both formats require
 the 16-byte base-address alignment described above. The page
 size used to build metadata must equal the compute cache's `size(1)`.
-For INT8, P must fit int32, and both `pages*P` and the page stride in bytes
-must fit uint32; the block-table row stride must also fit uint32.
+For both formats, P must fit int32 and `pages*P` must fit uint32. The page
+stride in bytes must fit uint32 for INT8 and int32 for MXFP4. The block-table
+width and row stride must fit uint32.
 
 ### Output slots, alignment and top-k
 
