@@ -133,7 +133,7 @@ struct GemmKernel {
 
   static_assert(kKSteps >= 2, "kKSteps must be >= 2 for G2S pipeline interleaving");
 
-  template <bool RowBias = false>
+  template <bool RowBias = false, bool AddResidual = false>
   __device__ void operator()(Params const& params, char* smem, const ElementOutput* bias = nullptr) {
 
     using Scheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
@@ -166,6 +166,8 @@ struct GemmKernel {
       WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
       if (warp_k == 0) {
         if constexpr (RowBias) Epilogue::add_row_bias(n_offset,warp_col,lane,params.N,bias,accum);
+        if constexpr (AddResidual) Epilogue::add_residual(m_offset,n_offset,warp_row,warp_col,lane,
+            params.ptr_D,params.ldd,params.M,params.N,accum);
         Epilogue::store(m_offset, n_offset, warp_row, warp_col, lane,
                         params.ptr_D, params.ldd, params.M, params.N, accum);
       }
@@ -199,6 +201,8 @@ struct GemmKernel {
         // Epilogue (NoTsm: no SMEM usage, safe to run with G2S in flight)
         if (warp_k == 0) {
           if constexpr (RowBias) Epilogue::add_row_bias(n_offset,warp_col,lane,params.N,bias,accum);
+          if constexpr (AddResidual) Epilogue::add_residual(m_offset,n_offset,warp_row,warp_col,lane,
+              params.ptr_D,params.ldd,params.M,params.N,accum);
           Epilogue::store(m_offset, n_offset, warp_row, warp_col, lane,
                           params.ptr_D, params.ldd, params.M, params.N, accum);
         }
@@ -217,6 +221,8 @@ struct GemmKernel {
         WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
         if (warp_k == 0) {
           if constexpr (RowBias) Epilogue::add_row_bias(n_offset,warp_col,lane,params.N,bias,accum);
+          if constexpr (AddResidual) Epilogue::add_residual(m_offset,n_offset,warp_row,warp_col,lane,
+              params.ptr_D,params.ldd,params.M,params.N,accum);
           Epilogue::store(m_offset, n_offset, warp_row, warp_col, lane,
                           params.ptr_D, params.ldd, params.M, params.N, accum);
         }

@@ -62,6 +62,14 @@ static void bf16_project(const Tensor& a, const Tensor& b, const Tensor& d,
     DgProfParam prof;
     if (profiling_enabled()) prof.set_dense_fused_params(kind, m, n, k, current_stream());
     auto guard = show_gemm_ut(prof);
+    const auto aligned8 = [](const Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr())%8 == 0; };
+    if (norm && m > 2 && aligned8(*residual) && aligned8(*gamma) && aligned8(d)) {
+        bf16_gemm_impl<cutlass::bfloat16_t>(a,b,*residual,int(m),n,k,std::nullopt,
+                                            bias ? bias->data_ptr() : nullptr,true);
+        RowArgs args{nullptr,nullptr,gamma->data_ptr(),residual->data_ptr(),d.data_ptr()};
+        DenseRuntime<RowArgs>::run({{dim3(m),dim3(128),0},kind,"normalize_residual",args});
+        return;
+    }
     // The dual-B pipeline loads A once for paired gate/up tiles and writes
     // SiLU(gate)*up directly from its two FP32 accumulator fragments.
     if (!norm && m >= 16 && reinterpret_cast<uintptr_t>(a.data_ptr())%16 == 0 &&
@@ -75,13 +83,6 @@ static void bf16_project(const Tensor& a, const Tensor& b, const Tensor& d,
     bf16_gemm(a,b,z,int(m),n,k);
     RowArgs args{z.data_ptr<float>(), bias ? bias->data_ptr() : nullptr, gamma ? gamma->data_ptr() : nullptr,
                  norm ? residual->data_ptr() : nullptr, d.data_ptr()};
-    const auto aligned8 = [](const Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()) % 8 == 0; };
-    if (norm && aligned8(d) && aligned8(*residual) && aligned8(*gamma) && (!bias || aligned8(*bias)) && m >= 64) {
-        const unsigned rows = m % 4 == 0 ? 4 : 1;
-        DenseRuntime<RowArgs>::run({{dim3(m/rows),dim3(32,rows),0},kind,
-                                    bias ? "warp_norm<true>" : "warp_norm<false>",args});
-        return;
-    }
     if (!norm && aligned8(d)) {
         const unsigned blocks_per_row = m < 32 ? 11 : 2;
         DenseRuntime<RowArgs>::run({{dim3(m,blocks_per_row),dim3(m < 32 ? 64 : 128),0},kind,"vector_swiglu",args});
@@ -167,6 +168,11 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
                         sa.gran_rows == 1 && sb.gran_rows == 1 && sa.gran_k == 32 && sb.gran_k == 32 &&
                         aligned(x,a4 ? 2 : 4) && aligned(w,b4 ? 2 : 4);
     const bool split = packed && m == 1 && k >= 512;
+    if (packed && m>=64 && n%64==0 && aligned(x,a4 ? 8 : 16) && aligned(w,b4 ? 8 : 16)) {
+        const auto fn = fmt::format("tiled_gemm<{}, {}, {}, {}>",segmented,a4,b4,output);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64,(m+63)/64),dim3(128),0},kind,fn,args});
+        return;
+    }
     const int cols = split ? 16 : 64;
     auto function = packed ? fmt::format("packed_gemm<{}, {}, {}, {}, {}>",segmented,a4,b4,output,split)
                            : fmt::format("block_gemm<{}, {}, {}, {}>",segmented,a4,b4,output);

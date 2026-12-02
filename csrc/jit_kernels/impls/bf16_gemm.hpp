@@ -434,6 +434,7 @@ public:
         bool nonpersistent = false;
         int b_cache_policy = 1;
         bool row_bias = false;
+        bool add_residual = false;
     };
 
     struct GemmArguments {
@@ -498,7 +499,7 @@ public:
         return std::make_tuple(info.gemm_type, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, use_packed_store, info.kernel_name, info.overlap_prologue,
-                               info.b_cache_policy, info.nonpersistent, info.row_bias);
+                               info.b_cache_policy, info.nonpersistent, info.row_bias, info.add_residual);
     }
 
     static std::string generate_impl(const Args& args) {
@@ -540,7 +541,8 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{16}) {{
             use_packed_store ? "true" : "false",
             info.b_cache_policy, info.nonpersistent ? "true" : "false",
             info.row_bias ? ", const deep_gemm::Kernel::ElementOutput* bias" : "",
-            info.row_bias ? "kernel.operator()<true>(params, smem, bias);" : "kernel(params, smem);");
+            fmt::format("kernel.operator()<{}, {}>(params, smem{});",
+                        info.row_bias, info.add_residual, info.row_bias ? ", bias" : ""));
     }
 
 };
@@ -716,7 +718,7 @@ using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int
 template <typename ElementOutput>
 static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, const torch::Tensor& out, const int& m,
                            const int& n, const int& k, std::optional<ConfigTuple> configs = std::nullopt,
-                           const void* row_bias = nullptr) {
+                           const void* row_bias = nullptr, bool add_residual = false) {
     const int num_sms = get_num_tensor_sms_810e();
     // A GEMV grid can occupy every CU, so use the persistent tile scheduler
     // when the caller restricts the CU budget.
@@ -859,10 +861,11 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         std::string cute_free_kernel_name =
             overlap_on ? "bf16_deep_gemm_cute_free_ovlp" : "bf16_deep_gemm_cute_free";
         if (row_bias) cute_free_kernel_name += "_bias";
+        if (add_residual) cute_free_kernel_name += "_residual";
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
-                            nonpersistent, memory_policy.b_cache_policy, row_bias != nullptr},
+                            nonpersistent, memory_policy.b_cache_policy, row_bias != nullptr, add_residual},
             .launch_args = {grid, block_cute_free, smem_cute_free},
             .kernel_params = params,
         };

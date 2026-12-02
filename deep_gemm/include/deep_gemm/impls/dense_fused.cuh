@@ -54,40 +54,32 @@ __device__ void swiglu(RowArgs p) {
 using BF16x4 = cutlass::AlignedArray<BF16,4,8>;
 using F32x4 = cutlass::AlignedArray<float,4,16>;
 
-template <bool Bias>
-__device__ void warp_norm(RowArgs p) {
-    const int lane = threadIdx.x % 32;
-    const int64_t row = int64_t(blockIdx.x) * blockDim.y + threadIdx.y;
-    const int64_t start = row * 256;
-    BF16x4 saved[8];
-    float ss = 0;
+// The GEMM epilogue already updated residual and rounded it to BF16.
+// Each block now only needs the 1024 rounded channels of one row.
+__device__ void normalize_residual(RowArgs p) {
+    const int tid = threadIdx.x;
+    const int64_t base = int64_t(blockIdx.x) * 256;
+    BF16x4 x[2];
+    float sum = 0;
     #pragma unroll
-    for (int j=0; j<8; ++j) {
-        const int col = j*32 + lane;
-        const auto z = reinterpret_cast<const F32x4*>(p.product)[start+col];
-        const auto residual = static_cast<const BF16x4*>(p.residual)[start+col];
-        BF16x4 b;
-        if constexpr (Bias) b = static_cast<const BF16x4*>(p.bias)[col];
+    for (int j=0; j<2; ++j) {
+        x[j] = static_cast<const BF16x4*>(p.residual)[base+tid+j*128];
         #pragma unroll
-        for (int v=0; v<4; ++v) {
-            float x = z[v];
-            if constexpr (Bias) x += float(b[v]);
-            saved[j][v] = BF16(x + float(residual[v]));
-            ss = fmaf(float(saved[j][v]),float(saved[j][v]),ss);
-        }
-        static_cast<BF16x4*>(p.residual)[start+col] = saved[j];
+        for (int v=0; v<4; ++v) sum = fmaf(float(x[j][v]),float(x[j][v]),sum);
     }
+    __shared__ float warp_sum[4];
     #pragma unroll
-    for (int delta=16; delta; delta/=2) ss += __shfl_xor_sync(0xffffffff,ss,delta);
-    const float inv = rsqrtf(ss/1024.f+1e-6f);
+    for (int delta=16; delta; delta/=2) sum += __shfl_down_sync(0xffffffff,sum,delta);
+    if (tid%32 == 0) warp_sum[tid/32] = sum;
+    __syncthreads();
+    const float inv = rsqrtf(((warp_sum[0]+warp_sum[1])+(warp_sum[2]+warp_sum[3]))/1024.f+1e-6f);
     #pragma unroll
-    for (int j=0; j<8; ++j) {
-        const int col = j*32 + lane;
-        const auto g = static_cast<const BF16x4*>(p.gamma)[col];
+    for (int j=0; j<2; ++j) {
+        const auto g = static_cast<const BF16x4*>(p.gamma)[tid+j*128];
         BF16x4 out;
         #pragma unroll
-        for (int v=0; v<4; ++v) out[v] = BF16((float(saved[j][v])*float(g[v])) * inv);
-        static_cast<BF16x4*>(p.out)[start+col] = out;
+        for (int v=0; v<4; ++v) out[v] = BF16((float(x[j][v])*float(g[v]))*inv);
+        static_cast<BF16x4*>(p.out)[base+tid+j*128] = out;
     }
 }
 
@@ -184,21 +176,21 @@ __device__ __forceinline__ float exponent_scale(uint32_t word, int byte) {
     return __uint_as_float(e == 0 ? 0x00400000u : e == 255 ? 0x7fc00000u : e << 23);
 }
 
+__device__ __forceinline__ uint32_t unpack_e2m1(uint32_t bits) {
+    uint32_t reg = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t v = (bits >> (4*i)) & 15;
+        const uint32_t lut = (v & 4) ? 0x4c484440u : 0x3c383000u;
+        reg |= (((lut >> (8*(v & 3))) & 255) | ((v & 8) << 4)) << (8*i);
+    }
+    return reg;
+}
+
 template <bool FP4>
 __device__ __forceinline__ uint32_t aligned_fragment(const uint8_t* ptr, int k) {
-    if constexpr (!FP4) {
-        return *reinterpret_cast<const uint32_t*>(ptr + k);
-    } else {
-        const uint32_t bits = *reinterpret_cast<const uint16_t*>(ptr + k / 2);
-        uint32_t reg = 0;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t v = (bits >> (4*i)) & 15;
-            const uint32_t lut = (v & 4) ? 0x4c484440u : 0x3c383000u;
-            reg |= (((lut >> (8*(v & 3))) & 255) | ((v & 8) << 4)) << (8*i);
-        }
-        return reg;
-    }
+    if constexpr (FP4) return unpack_e2m1(*reinterpret_cast<const uint16_t*>(ptr + k/2));
+    return *reinterpret_cast<const uint32_t*>(ptr + k);
 }
 
 template <bool Segmented, bool A4, bool B4, typename Out, bool SplitK>
@@ -262,6 +254,101 @@ __device__ void packed_gemm(BlockArgs p) {
                 float sum = accum[r];
                 if (p.addend) sum += float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
                 static_cast<Out*>(p.out)[m*p.pitch_d+n] = Out(sum);
+            }
+        }
+    }
+}
+// Stage a 64x128 logical tile using 16 E4M3 or 8 E2M1 bytes per load.
+// Four padding words disperse the row accesses of an MMA over shared banks.
+using Words4 = cutlass::AlignedArray<uint32_t,4,16>;
+using Words2 = cutlass::AlignedArray<uint32_t,2,8>;
+template <bool FP4>
+__device__ void stage_tile(const uint8_t* data, int64_t pitch, int first, int rows,
+                           int64_t k0, uint32_t (&tile)[64][36]) {
+    #pragma unroll
+    for (int s=threadIdx.x; s<64*8; s+=128) {
+        const int r=s/8, chunk=s%8;
+        Words4 expanded{};
+        if (first+r < rows) {
+            const auto ptr = data + (first+r)*pitch + (k0+chunk*16)/(FP4 ? 2 : 1);
+            if constexpr (FP4) {
+                const auto raw = *reinterpret_cast<const Words2*>(ptr);
+                #pragma unroll
+                for (int i=0; i<4; ++i) expanded[i] = unpack_e2m1(raw[i/2] >> (16*(i%2)));
+            } else {
+                expanded = *reinterpret_cast<const Words4*>(ptr);
+            }
+        }
+        *reinterpret_cast<Words4*>(&tile[r][chunk*4]) = expanded;
+    }
+}
+
+template <bool Segmented, bool A4, bool B4, typename Out>
+__device__ void tiled_gemm(BlockArgs p) {
+    __shared__ __align__(16) uint32_t atile[64][36], btile[64][36];
+    __shared__ uint32_t ascale[64], bscale[64];
+    const int tid=threadIdx.x, warp=tid/32, lane=tid%32;
+    const int m0=blockIdx.y*64, n0=blockIdx.x*64;
+    const int wm=warp/2*32, wn=warp%2*32;
+    const int rm=wm+lane/4, cn=wn+(lane%4)*2;
+    float acc[2][2][8] = {};
+    for (int kb=0; kb<p.k/128; ++kb) {
+        const int64_t ak = Segmented ? int64_t(kb/2)*384 + kb%2*128 : kb*128;
+        stage_tile<A4>(p.a,p.pitch_a,m0,p.m,ak,atile);
+        stage_tile<B4>(p.b,p.pitch_b,n0,p.n,kb*128,btile);
+        if (tid<64) ascale[tid] = m0+tid<p.m ? scale_word(p.sa,m0+tid,kb) : 0x7f7f7f7fu;
+        else bscale[tid-64] = scale_word(p.sb,n0+tid-64,kb);
+        __syncthreads();
+        uint32_t aw[2][2], bw[2][4];
+        #pragma unroll
+        for (int i=0; i<2; ++i) {
+            #pragma unroll
+            for (int j=0; j<2; ++j) aw[i][j] = ascale[rm+i*16+j*8];
+            #pragma unroll
+            for (int j=0; j<4; ++j) bw[i][j] = bscale[cn+i*16+(j/2)*8+j%2];
+        }
+        #pragma unroll
+        for (int j=0; j<4; ++j) {
+            const int kk=j*8+lane%4;
+            uint32_t a[2][4], b[2][4];
+            #pragma unroll
+            for (int tile=0; tile<2; ++tile) {
+                #pragma unroll
+                for (int r=0; r<4; ++r) {
+                    a[tile][r] = atile[rm+tile*16+(r%2)*8][kk+(r/2)*4];
+                    b[tile][r] = btile[wn+lane/4+tile*16+(r/2)*8][kk+(r%2)*4];
+                }
+            }
+            #pragma unroll
+            for (int mi=0; mi<2; ++mi) {
+                #pragma unroll
+                for (int ni=0; ni<2; ++ni) {
+                    float v[8];
+                    cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
+                        v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
+                        a[mi][0],a[mi][1],a[mi][2],a[mi][3],b[ni][0],b[ni][1],b[ni][2],b[ni][3],
+                        0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+                    #pragma unroll
+                    for (int r=0; r<8; ++r)
+                        acc[mi][ni][r] += (v[r]*exponent_scale(aw[mi][r/2%2],j)) *
+                                         exponent_scale(bw[ni][r/4*2+r%2],j);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int mi=0; mi<2; ++mi) {
+        #pragma unroll
+        for (int ni=0; ni<2; ++ni) {
+            #pragma unroll
+            for (int r=0; r<8; ++r) {
+                const int m=m0+rm+mi*16+r/2%2*8, n=n0+cn+ni*16+r/4*8+r%2;
+                if (m<p.m) {
+                    float value=acc[mi][ni][r];
+                    if (p.addend) value += float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
+                    static_cast<Out*>(p.out)[m*p.pitch_d+n] = Out(value);
+                }
             }
         }
     }

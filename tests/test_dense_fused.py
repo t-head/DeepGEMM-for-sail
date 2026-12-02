@@ -180,6 +180,30 @@ def test_raw_default_recipe_and_inplace_fp32():
     check_dot(x*sa[:,:1].cpu().double(), w*sb.cpu().double(), bias)
 
 
+@pytest.mark.parametrize("m", [1, 65])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_bias_cancels_before_rounding(m, dtype):
+    # Odd N exercises the predicated fragment store. 256.25 would round to
+    # 256 if the GEMM converted its result before applying the column bias.
+    a = torch.zeros(m,128,device="cuda",dtype=torch.bfloat16)
+    b = torch.zeros(97,128,device="cuda",dtype=torch.bfloat16)
+    a[:,0] = 1
+    a[:,1] = (1+torch.arange(m, device="cuda")%2).bfloat16()
+    b[:,0] = 256
+    b[:,1] = (1+torch.arange(97, device="cuda")%3).float()*.25
+    bias = torch.full((1,97),-256,device="cuda",dtype=dtype)
+    d = torch.empty(m,97,device="cuda",dtype=dtype)
+    dg.bf16_gemm_nt(a,b,d,c=bias)
+    assert torch.equal(d,(a[:,1:2].float()*b[:,1].float()).to(dtype))
+    assert torch.all(bias == -256)
+
+
+@pytest.mark.parametrize("kind,n,k,a4,b4", SHAPES[1:])
+def test_partial_tile_after_full_tiles(kind,n,k,a4,b4):
+    torch.backends.cuda.matmul.allow_tf32 = False
+    make_case(kind,65,n,k,a4,b4)[2]()
+
+
 def test_segmented_rejects_tight_pitch():
     a, _ = packed_operand(3,256,False)
     b, _ = packed_operand(19,256,False)

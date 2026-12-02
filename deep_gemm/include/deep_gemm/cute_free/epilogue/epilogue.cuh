@@ -71,6 +71,26 @@ struct Epilogue {
   }
 
   /// Store one warp's accumulator tile to global memory D.
+  static __device__ __forceinline__ void add_residual(
+      int m_offset, int n_offset, int warp_row, int warp_col, int lane,
+      Element const* residual, int ldd, int max_row, int max_col,
+      float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
+    const int first_m = m_offset + warp_row*WARP_M + lane/kThreadsCol;
+    const int first_n = n_offset + warp_col*WARP_N + lane%kThreadsCol*kColsPerThread;
+    #pragma unroll
+    for (int mi=0; mi<kMmasPerWarpM; ++mi) {
+      #pragma unroll
+      for (int ni=0; ni<kMmasPerWarpN; ++ni) {
+        #pragma unroll
+        for (int r=0; r<kAccumPerThread; ++r) {
+          const int m = first_m + mi*kMmaM + (r/2%2)*kHalfMmaM;
+          const int n = first_n + ni*kMmaN + (r/4)*kHalfMmaN + r%2;
+          if (m < max_row && (IsAlignedN || n < max_col))
+            accum[mi][ni][r] += float(residual[int64_t(m)*ldd+n]);
+        }
+      }
+    }
+  }
   ///   - m_offset/n_offset : tile origin in the output matrix
   ///   - warp_row/warp_col : warp position within the tile
   ///   - lane              : lane id (0..31)
