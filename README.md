@@ -25,54 +25,19 @@ The PPU-oriented fork provides the following core capabilities and optimizations
 
 ## Release Notes
 
-### 1.1.0+v1.1.0
-
-- **Breaking indexer API changes**: updates weighted and AVG entry points,
-  dtype and output contracts, and paged `metadata_extra`. Downstream callers
-  must follow the [indexer migration guide](docs/api/indexer.md).
-- **Paged metadata correctness fix**: fixes the shared-memory prefix-scan race
-  in both main and tail scans without increasing the barrier count.
-
-See [CHANGELOG.md](CHANGELOG.md#110v110) for complete release notes.
-
-### 1.1.0+v1.0.0
-
-Highlights:
-
-- **W4A4 MegaMoE** on PPU1.5: a complete MXFP4 routed MoE pipeline with BF16 output, reusable workspaces, and load-time weight preparation. See the [calling contract](#mega-moe).
-- **More low-precision MoE kernels**: W4A8 on M890 and INT8 A8W4 on Zhenwu 610 / 610E / 810 / 810E, with unified weight preprocessing.
-- **Activation and quantization** on M890: standalone SiLU, SiTU, and SiLU STEP with BF16, FP8, MXFP4, or MXFP8 output, plus STEP activation in fused FP4 epilogues.
-- **Mega-mHC and sparse MQA** on M890: fused shifted mHC for DeepSeek V4.1 Flash and MXFP4 sparse attention-indexer logits for prefill and paged decode. Regular and AVG paged MQA on M890 support page size 32 or any positive multiple of 64, with no fixed 128-token cap.
-- **External GEMM tuning tables**: device- and precision-specific configurations through `SAIL_DEEPGEMM_LUT_PATH`, with fallback to built-in selection.
-
-See [CHANGELOG.md](CHANGELOG.md#110v100) for complete release notes and API migration details.
-
-### 1.1.0+v0.1.0 — Initial Public Release
-
-This is the first formal public release of DeepGEMM for PPU. The `1.1.0+v0.1.0` identifier follows the current DeepGEMM-for-sail release naming convention and is maintained independently of the upstream DeepGEMM project.
-
-Highlights:
-
-- Native PPU runtime and JIT compilation through HGCC and HGRTC.
-- BF16, INT8, FP8, and MXFP4 GEMM kernels across supported dense and grouped layouts, with W4A16 support for no-pad, masked, and fused MoE workloads.
-- Fused MoE with implicit permutation, MQA and paged MQA scoring, a TF32 HyperConnection prenorm GEMM, and FP8/INT8 einsum.
-- Support for Zhenwu 610 / 610E / 810 / 810E / M890 platforms.
-
-See [CHANGELOG.md](CHANGELOG.md) for the complete release notes.
+[Latest Release](https://github.com/t-head/DeepGEMM-for-sail/releases/latest) · [Changelog](CHANGELOG.md)
 
 ### Package versioning
 
-- Release: `1.1.0+v1.1.0.ppu2.2.0` combines the placeholder version `1.1.0`,
-  the release version `v1.1.0`, and the PPU SDK version `2.2.0`.
-  In [setup.py](setup.py), these first two components correspond to
-  `DEEPGEMM_VERSION` and `RELEASE_VERSION`, respectively.
-- `1.1.0` is expected to remain unchanged. Future releases and API changes
-  are tracked by the `v1.1.0` component in `RELEASE_VERSION`.
-  The middle number in `v1.1.0` is incremented for API changes or additions
-  when they are formally integrated into downstream frameworks, rather than
-  for each individual API change or addition.
-- Development: `1.1.0.devN+v1.1.0.ppu2.2.0.g<sha>` additionally includes
-  the commit count and Git commit hash.
+- Release builds use `<base>+<release>.ppu<sdk>`. The base and release
+  components come from `DEEPGEMM_VERSION` and `RELEASE_VERSION` in
+  [setup.py](setup.py). The SDK component reflects the PPU SDK used to build
+  the package.
+- The base version is `1.1.0`. The middle number in `RELEASE_VERSION`
+  increments when API changes or additions are formally integrated into
+  downstream frameworks.
+- Development builds use `<base>.dev<N>+<release>.ppu<sdk>.g<sha>`, where
+  `N` is the Git commit count and `sha` is the short commit hash.
 
 ## Quick Start
 
