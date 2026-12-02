@@ -63,12 +63,17 @@ static void bf16_project(const Tensor& a, const Tensor& b, const Tensor& d,
     if (profiling_enabled()) prof.set_dense_fused_params(kind, m, n, k, current_stream());
     auto guard = show_gemm_ut(prof);
     const auto aligned8 = [](const Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr())%8 == 0; };
-    if (norm && m > 2 && aligned8(*residual) && aligned8(*gamma) && aligned8(d)) {
-        bf16_gemm_impl<cutlass::bfloat16_t>(a,b,*residual,int(m),n,k,std::nullopt,
-                                            bias ? bias->data_ptr() : nullptr,true);
-        RowArgs args{nullptr,nullptr,gamma->data_ptr(),residual->data_ptr(),d.data_ptr()};
-        DenseRuntime<RowArgs>::run({{dim3(m),dim3(128),0},kind,"normalize_residual",args});
-        return;
+    if (norm && aligned8(*residual) && aligned8(*gamma) && aligned8(d)) {
+        const void* column_bias = bias ? bias->data_ptr() : nullptr;
+        const bool decoded = m == 1 &&
+            device_runtime->get_num_simt_sms() == device_runtime->get_prop()->multiProcessorCount &&
+            gemv_dense_bf16(a,b,*residual,1,n,k,false,column_bias,true);
+        if (m > 2 || decoded) {
+            if (!decoded) bf16_gemm_impl<cutlass::bfloat16_t>(a,b,*residual,int(m),n,k,std::nullopt,column_bias,true);
+            RowArgs args{nullptr,nullptr,gamma->data_ptr(),residual->data_ptr(),d.data_ptr()};
+            DenseRuntime<RowArgs>::run({{dim3(m),dim3(128),0},kind,"normalize_residual",args});
+            return;
+        }
     }
     // The dual-B pipeline loads A once for paired gate/up tiles and writes
     // SiLU(gate)*up directly from its two FP32 accumulator fragments.

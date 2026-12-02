@@ -572,6 +572,7 @@ public:
         bool staticK = false;
         bool pairLoad = false;
         bool persistent = false;
+        bool add_residual = false;
     };
 
     struct Args {
@@ -585,15 +586,15 @@ public:
         return std::make_tuple(info.block_x, info.block_y, info.k_per_thread,
                                info.m == 2, info.npt, info.kernel_name, info.output_fp32,
                                info.staticK, info.pairLoad, info.persistent, info.staticK ? args.kernel_params.K : 0,
-                               args.kernel_params.bias != nullptr);
+                               args.kernel_params.bias != nullptr, info.add_residual);
     }
 
     static std::string generate_impl(const Args& args) {
         const bool is_m2 = args.launch_info.m == 2;
         const char* entry = is_m2 ? "gemv_dense_m2_kernel_impl" : "gemv_dense_kernel_impl";
-        // m2 entry carries a trailing NPT template arg (1 or 2 W rows/thread); m1 has none.
+        // M2 selects the number of weight rows, M1 selects its fused epilogue.
         const std::string npt_arg = is_m2 ? fmt::format(", {}", args.launch_info.npt) :
-                                    (args.kernel_params.bias ? ", true" : "");
+            fmt::format(", {}, {}",args.kernel_params.bias != nullptr,args.launch_info.add_residual);
         return fmt::format(
             R"(
 #include <deep_gemm/impls/gemv_dense.cuh>
@@ -637,7 +638,7 @@ void {}(const GemvDenseArgs args) {{
 // means the shape is uncovered and the caller must fall back to the tile path.
 static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
                             const torch::Tensor& out, const int& m, const int& n, const int& k,
-                            bool transposed_n1 = false, const void* row_bias = nullptr) {
+                            bool transposed_n1 = false, const void* row_bias = nullptr, bool add_residual = false) {
     DG_HOST_ASSERT(m == 1 || m == 2);
     TORCH_CHECK(lhs.is_contiguous() && rhs.is_contiguous() && out.is_contiguous(),
                 "dense gemv requires contiguous tensors");
@@ -676,11 +677,12 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
     const bool output_fp32 = out.scalar_type() == torch::kFloat;
     if (output_fp32) kernel_name += "_fp32";
     if (row_bias) kernel_name += "_bias";
+    if (add_residual) kernel_name += "_residual";
     // Bound code growth to short reductions; constant K removes loop bounds
     // and row-stride arithmetic without specializing M/N or changing the ABI.
     const bool staticK = k <= 1024 && is810e;
     auto args = DenseGemvRuntime::Args{
-        .launch_info = {block_x, block_y, k_per_thread, m, npt, kernel_name, output_fp32, staticK, pairLoad, persistent},
+        .launch_info = {block_x, block_y, k_per_thread, m, npt, kernel_name, output_fp32, staticK, pairLoad, persistent, add_residual},
         .launch_args = {grid, block, 0},
         .kernel_params = params,
     };

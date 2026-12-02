@@ -49,8 +49,7 @@ __device__ void swiglu(RowArgs p) {
     static_cast<BF16*>(p.out)[idx] = BF16((gate * __ppu_sgmdf(gate)) * up);
 }
 
-// Four adjacent channels form one coalesced vector. In the norm kernel
-// each warp owns one row, so the RMS reduction needs no shared memory.
+// Four adjacent channels per vector for the fixed-width epilogues.
 using BF16x4 = cutlass::AlignedArray<BF16,4,8>;
 using F32x4 = cutlass::AlignedArray<float,4,16>;
 

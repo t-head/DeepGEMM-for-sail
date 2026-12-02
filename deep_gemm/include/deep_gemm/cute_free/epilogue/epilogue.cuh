@@ -70,7 +70,7 @@ struct Epilogue {
     }
   }
 
-  /// Store one warp's accumulator tile to global memory D.
+  // Add the previous BF16 residual before the single output conversion.
   static __device__ __forceinline__ void add_residual(
       int m_offset, int n_offset, int warp_row, int warp_col, int lane,
       Element const* residual, int ldd, int max_row, int max_col,
@@ -91,6 +91,7 @@ struct Epilogue {
       }
     }
   }
+  /// Store one warp's accumulator tile to global memory D.
   ///   - m_offset/n_offset : tile origin in the output matrix
   ///   - warp_row/warp_col : warp position within the tile
   ///   - lane              : lane id (0..31)
