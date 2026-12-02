@@ -62,6 +62,7 @@ struct GemvDenseArgs {
     const void* w_ptr;   // rhs [N, K] row-major
     void* y_ptr;         // out [1, N]
     int64_t stride_wn;   // W row stride (elements, == K for contiguous rhs)
+    const void* bias;
 };
 
 // Core GEMV loop, specialized to m_per_thread == k_slices == batch_xy == 1.
@@ -169,12 +170,12 @@ __device__ void gemv_dense_op(int m, int k, acc_type alpha, const src_type* A, i
 // JIT entry point: folds the decode-path constants (alpha == 1, beta == 0,
 // unit strides, no C operand) into the core above.
 template <typename src_type, typename dst_type, typename acc_type, typename load_atype,
-          typename load_xtype, int BlockX, int BlockY, int k_per_thread>
+          typename load_xtype, int BlockX, int BlockY, int k_per_thread, bool RowBias = false>
 __device__ void gemv_dense_kernel_impl(const GemvDenseArgs args, int blockIndex) {
     gemv_dense_op<src_type, acc_type, dst_type, load_atype, load_xtype, BlockX, BlockY,
                   /*m_per_thread=*/1, k_per_thread, /*k_slices=*/1, /*batch_xy=*/1>(
         args.N, args.K, acc_type(1), (const src_type*)args.w_ptr, (int)args.stride_wn,
-        (const src_type*)args.x_ptr, /*incx=*/1, acc_type(0), /*c=*/nullptr,
+        (const src_type*)args.x_ptr, /*incx=*/1, acc_type(RowBias), static_cast<const dst_type*>(args.bias),
         (dst_type*)args.y_ptr, /*incy=*/1, blockIndex);
 }
 

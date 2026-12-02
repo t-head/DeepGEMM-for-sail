@@ -24,12 +24,12 @@ extern "C" __global__ void {}({} p) {{ deep_gemm::dense_fused::{}(p); }}
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.params));
     }
+    static auto compile_key(const Args& args) { return args.function; }
     static void run(const Args& args) {
         if (get_env<int>("show_log"))
             printf("%s: %s grid=(%u,%u) threads=%u\n", args.name, args.function.c_str(),
                    args.launch_args.grid_dim.x, args.launch_args.grid_dim.y, args.launch_args.block_dim.x);
-        auto code = DenseRuntime::generate(args);
-        DenseRuntime::launch(compiler->build(args.name, code), args);
+        DenseRuntime::launch(compiler->build_cached<DenseRuntime>(args.name, args), args);
     }
 };
 }  // namespace deep_gemm::dense_fused

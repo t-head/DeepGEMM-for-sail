@@ -1,5 +1,6 @@
 #pragma once
 #include <cutlass/bfloat16.h>
+#include <cutlass/array.h>
 #include <cute/arch/mma_ppu0015.hpp>
 #include <deep_gemm/impls/dense_fused_args.hpp>
 
@@ -46,6 +47,60 @@ __device__ void swiglu(RowArgs p) {
     const auto gate = p.product[row * 5632 + idx % 2816];
     const auto up = p.product[row * 5632 + idx % 2816 + 2816];
     static_cast<BF16*>(p.out)[idx] = BF16((gate * __ppu_sgmdf(gate)) * up);
+}
+
+// Four adjacent channels form one coalesced vector. In the norm kernel
+// each warp owns one row, so the RMS reduction needs no shared memory.
+using BF16x4 = cutlass::AlignedArray<BF16,4,8>;
+using F32x4 = cutlass::AlignedArray<float,4,16>;
+
+template <bool Bias>
+__device__ void warp_norm(RowArgs p) {
+    const int lane = threadIdx.x % 32;
+    const int64_t row = int64_t(blockIdx.x) * blockDim.y + threadIdx.y;
+    const int64_t start = row * 256;
+    BF16x4 saved[8];
+    float ss = 0;
+    #pragma unroll
+    for (int j=0; j<8; ++j) {
+        const int col = j*32 + lane;
+        const auto z = reinterpret_cast<const F32x4*>(p.product)[start+col];
+        const auto residual = static_cast<const BF16x4*>(p.residual)[start+col];
+        BF16x4 b;
+        if constexpr (Bias) b = static_cast<const BF16x4*>(p.bias)[col];
+        #pragma unroll
+        for (int v=0; v<4; ++v) {
+            float x = z[v];
+            if constexpr (Bias) x += float(b[v]);
+            saved[j][v] = BF16(x + float(residual[v]));
+            ss = fmaf(float(saved[j][v]),float(saved[j][v]),ss);
+        }
+        static_cast<BF16x4*>(p.residual)[start+col] = saved[j];
+    }
+    #pragma unroll
+    for (int delta=16; delta; delta/=2) ss += __shfl_xor_sync(0xffffffff,ss,delta);
+    const float inv = rsqrtf(ss/1024.f+1e-6f);
+    #pragma unroll
+    for (int j=0; j<8; ++j) {
+        const int col = j*32 + lane;
+        const auto g = static_cast<const BF16x4*>(p.gamma)[col];
+        BF16x4 out;
+        #pragma unroll
+        for (int v=0; v<4; ++v) out[v] = BF16((float(saved[j][v])*float(g[v])) * inv);
+        static_cast<BF16x4*>(p.out)[start+col] = out;
+    }
+}
+
+__device__ void vector_swiglu(RowArgs p) {
+    const int64_t row = blockIdx.x;
+    for (int col = threadIdx.x + blockIdx.y*blockDim.x; col < 704; col += blockDim.x*gridDim.y) {
+        const auto gate = reinterpret_cast<const F32x4*>(p.product)[row*1408+col];
+        const auto up = reinterpret_cast<const F32x4*>(p.product)[row*1408+704+col];
+        BF16x4 out;
+        #pragma unroll
+        for (int v=0; v<4; ++v) out[v] = BF16((gate[v]*__ppu_sgmdf(gate[v]))*up[v]);
+        static_cast<BF16x4*>(p.out)[row*704+col] = out;
+    }
 }
 
 __device__ float scale_at(Scales s, int row, int k) {
@@ -115,6 +170,99 @@ __device__ void block_gemm(BlockArgs p) {
         if (row < p.m && col < p.n) {
             const float c = p.addend ? float(static_cast<const Out*>(p.addend)[row * p.pitch_c + col]) : 0;
             static_cast<Out*>(p.out)[row * p.pitch_d + col] = Out(accum[r] + c);
+        }
+    }
+}
+// Packed per-row K32 scales: one scale-word load covers four MMA steps.
+// A lane owns two output rows and four columns for the entire K loop.
+__device__ __forceinline__ uint32_t scale_word(Scales s, int row, int kb) {
+    return static_cast<const uint32_t*>(s.data)[row * s.row_stride + kb * s.k_stride];
+}
+
+__device__ __forceinline__ float exponent_scale(uint32_t word, int byte) {
+    const uint32_t e = (word >> (byte * 8)) & 255;
+    return __uint_as_float(e == 0 ? 0x00400000u : e == 255 ? 0x7fc00000u : e << 23);
+}
+
+template <bool FP4>
+__device__ __forceinline__ uint32_t aligned_fragment(const uint8_t* ptr, int k) {
+    if constexpr (!FP4) {
+        return *reinterpret_cast<const uint32_t*>(ptr + k);
+    } else {
+        const uint32_t bits = *reinterpret_cast<const uint16_t*>(ptr + k / 2);
+        uint32_t reg = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t v = (bits >> (4*i)) & 15;
+            const uint32_t lut = (v & 4) ? 0x4c484440u : 0x3c383000u;
+            reg |= (((lut >> (8*(v & 3))) & 255) | ((v & 8) << 4)) << (8*i);
+        }
+        return reg;
+    }
+}
+
+template <bool Segmented, bool A4, bool B4, typename Out, bool SplitK>
+__device__ void packed_gemm(BlockArgs p) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int tile_n = (SplitK ? blockIdx.x : blockIdx.x * 4 + warp) * 16;
+    if (tile_n >= p.n) return;  // uniform over the CTA when reducing K
+    const int k_lane = (lane % 4) * 4;
+    const int row = blockIdx.y * 16 + lane / 4;
+    const int col = tile_n + (lane % 4) * 2;
+    const int ar[] = {min(row,p.m-1),min(row+8,p.m-1)};
+    const auto a0 = p.a + p.pitch_a * ar[0], a1 = p.a + p.pitch_a * ar[1];
+    const auto b0 = p.b + p.pitch_b * (tile_n+lane/4), b1 = b0 + 8*p.pitch_b;
+    float accum[8] = {};
+    for (int kb = SplitK ? warp : 0; kb < p.k/128; kb += SplitK ? 4 : 1) {
+        const uint32_t sa[] = {scale_word(p.sa,ar[0],kb),scale_word(p.sa,ar[1],kb)};
+        const uint32_t sb[] = {scale_word(p.sb,col,kb),scale_word(p.sb,col+1,kb),
+                               scale_word(p.sb,col+8,kb),scale_word(p.sb,col+9,kb)};
+        const int64_t ak = Segmented ? int64_t(kb/2)*384 + (kb%2)*128 : kb*128;
+        const auto ax = a0 + ak/(A4 ? 2 : 1), ay = a1 + ak/(A4 ? 2 : 1);
+        const auto bx = b0 + kb*(B4 ? 64 : 128), by = b1 + kb*(B4 ? 64 : 128);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int k = j*32 + k_lane;
+            float frag[8];
+            cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
+                frag[0],frag[1],frag[2],frag[3],frag[4],frag[5],frag[6],frag[7],
+                aligned_fragment<A4>(ax,k),aligned_fragment<A4>(ay,k),
+                aligned_fragment<A4>(ax,k+16),aligned_fragment<A4>(ay,k+16),
+                aligned_fragment<B4>(bx,k),aligned_fragment<B4>(bx,k+16),
+                aligned_fragment<B4>(by,k),aligned_fragment<B4>(by,k+16),
+                0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r)
+                accum[r] += (frag[r] * exponent_scale(sa[(r/2)%2],j)) *
+                            exponent_scale(sb[(r/4)*2 + r%2],j);
+        }
+    }
+    if constexpr (SplitK) {
+        // Used only for one output row. Four warps span K; only four lanes
+        // per warp own valid columns of row zero.
+        __shared__ float partial[4][16];
+        if (lane < 4) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                partial[warp][lane*2+(i/2)*8+i%2] = accum[(i/2)*4+i%2];
+        }
+        __syncthreads();
+        if (threadIdx.x < 16) {
+            const int n = tile_n + threadIdx.x;
+            float sum = (partial[0][threadIdx.x]+partial[1][threadIdx.x]) +
+                        (partial[2][threadIdx.x]+partial[3][threadIdx.x]);
+            if (p.addend) sum += float(static_cast<const Out*>(p.addend)[n]);
+            static_cast<Out*>(p.out)[n] = Out(sum);
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int m = row + (r/2%2)*8, n = col + (r/4)*8 + r%2;
+            if (m < p.m) {
+                float sum = accum[r];
+                if (p.addend) sum += float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
+                static_cast<Out*>(p.out)[m*p.pitch_d+n] = Out(sum);
+            }
         }
     }
 }

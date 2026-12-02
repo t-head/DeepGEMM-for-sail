@@ -63,9 +63,22 @@ static void bf16_project(const Tensor& a, const Tensor& b, const Tensor& d,
     if (profiling_enabled()) prof.set_dense_fused_params(kind, m, n, k, current_stream());
     auto guard = show_gemm_ut(prof);
     auto z = torch::empty({m,n}, a.options().dtype(torch::kFloat));
-    gemm::bf16_gemm_nt(a,b,z,std::nullopt,"nk");
+    // Shapes, dtype, device, layout and disjoint output have been checked above.
+    bf16_gemm(a,b,z,int(m),n,k);
     RowArgs args{z.data_ptr<float>(), bias ? bias->data_ptr() : nullptr, gamma ? gamma->data_ptr() : nullptr,
                  norm ? residual->data_ptr() : nullptr, d.data_ptr()};
+    const auto aligned8 = [](const Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr()) % 8 == 0; };
+    if (norm && aligned8(d) && aligned8(*residual) && aligned8(*gamma) && (!bias || aligned8(*bias)) && m >= 64) {
+        const unsigned rows = m % 4 == 0 ? 4 : 1;
+        DenseRuntime<RowArgs>::run({{dim3(m/rows),dim3(32,rows),0},kind,
+                                    bias ? "warp_norm<true>" : "warp_norm<false>",args});
+        return;
+    }
+    if (!norm && aligned8(d)) {
+        const unsigned blocks_per_row = m < 32 ? 11 : 2;
+        DenseRuntime<RowArgs>::run({{dim3(m,blocks_per_row),dim3(m < 32 ? 64 : 128),0},kind,"vector_swiglu",args});
+        return;
+    }
     DenseRuntime<RowArgs>::run({{dim3(norm ? m : m*11),dim3(256),0}, kind,
         norm ? (bias ? "add_norm<true>" : "add_norm<false>") : "swiglu", args});
 }
@@ -138,8 +151,18 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     BlockArgs args{static_cast<const uint8_t*>(x.data_ptr()),static_cast<const uint8_t*>(w.data_ptr()),sa,sb,
                    c ? c->data_ptr() : nullptr,d.data_ptr(),x.stride(0),w.stride(0),c_stride,d.stride(0),
                    int(m),int(n),int(k)};
-    auto function = fmt::format("block_gemm<{}, {}, {}, {}>",segmented,a4,b4,d.scalar_type() == torch::kFloat ? "float" : "BF16");
-    DenseRuntime<BlockArgs>::run({{dim3((n+63)/64,(m+15)/16),dim3(128),0},kind,function,args});
+    const auto output = d.scalar_type() == torch::kFloat ? "float" : "BF16";
+    auto aligned = [](const Tensor& t, int alignment) {
+        return reinterpret_cast<uintptr_t>(t.data_ptr()) % alignment == 0 && t.stride(0) % alignment == 0;
+    };
+    const bool packed = k > 0 && k%128 == 0 && n%16 == 0 && sa.packed && sb.packed &&
+                        sa.gran_rows == 1 && sb.gran_rows == 1 && sa.gran_k == 32 && sb.gran_k == 32 &&
+                        aligned(x,a4 ? 2 : 4) && aligned(w,b4 ? 2 : 4);
+    const bool split = packed && m == 1 && k >= 512;
+    const int cols = split ? 16 : 64;
+    auto function = packed ? fmt::format("packed_gemm<{}, {}, {}, {}, {}>",segmented,a4,b4,output,split)
+                           : fmt::format("block_gemm<{}, {}, {}, {}>",segmented,a4,b4,output);
+    DenseRuntime<BlockArgs>::run({{dim3((n+cols-1)/cols,(m+15)/16),dim3(128),0},kind,function,args});
 }
 
 static void register_apis(pybind11::module_& m) {
