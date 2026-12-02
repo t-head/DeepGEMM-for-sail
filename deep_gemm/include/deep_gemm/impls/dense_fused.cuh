@@ -53,32 +53,48 @@ __device__ void swiglu(RowArgs p) {
 using BF16x4 = cutlass::AlignedArray<BF16,4,8>;
 using F32x4 = cutlass::AlignedArray<float,4,16>;
 
-// The GEMM epilogue already updated residual and rounded it to BF16.
-// Each block now only needs the 1024 rounded channels of one row.
-__device__ void normalize_residual(RowArgs p) {
+// One CTA owns all 1024 channels. Both paths reduce the same rounded residual.
+template <bool AddProjection, bool Bias>
+__device__ void normalize_row(RowArgs p) {
+    constexpr int threads = AddProjection ? 256 : 128;
+    constexpr int vectors = 256/threads;
     const int tid = threadIdx.x;
     const int64_t base = int64_t(blockIdx.x) * 256;
-    BF16x4 x[2];
+    BF16x4 x[vectors];
     float sum = 0;
     #pragma unroll
-    for (int j=0; j<2; ++j) {
-        x[j] = static_cast<const BF16x4*>(p.residual)[base+tid+j*128];
+    for (int j=0; j<vectors; ++j) {
+        const int col = tid+j*threads;
+        x[j] = static_cast<const BF16x4*>(p.residual)[base+col];
+        if constexpr (AddProjection) {
+            auto z = reinterpret_cast<const F32x4*>(p.product)[base+col];
+            if constexpr (Bias) {
+                const auto b = static_cast<const BF16x4*>(p.bias)[col];
+                #pragma unroll
+                for (int v=0; v<4; ++v) z[v] += float(b[v]);
+            }
+            #pragma unroll
+            for (int v=0; v<4; ++v) x[j][v] = BF16(z[v]+float(x[j][v]));
+            static_cast<BF16x4*>(p.residual)[base+col] = x[j];
+        }
         #pragma unroll
         for (int v=0; v<4; ++v) sum = fmaf(float(x[j][v]),float(x[j][v]),sum);
     }
-    __shared__ float warp_sum[4];
+    __shared__ float warp_sum[threads/32];
     #pragma unroll
     for (int delta=16; delta; delta/=2) sum += __shfl_down_sync(0xffffffff,sum,delta);
     if (tid%32 == 0) warp_sum[tid/32] = sum;
     __syncthreads();
-    const float inv = rsqrtf(((warp_sum[0]+warp_sum[1])+(warp_sum[2]+warp_sum[3]))/1024.f+1e-6f);
+    float total = (warp_sum[0]+warp_sum[1])+(warp_sum[2]+warp_sum[3]);
+    if constexpr (threads == 256) total += (warp_sum[4]+warp_sum[5])+(warp_sum[6]+warp_sum[7]);
+    const float inv = rsqrtf(total/1024.f+1e-6f);
     #pragma unroll
-    for (int j=0; j<2; ++j) {
-        const auto g = static_cast<const BF16x4*>(p.gamma)[tid+j*128];
+    for (int j=0; j<vectors; ++j) {
+        const auto g = static_cast<const BF16x4*>(p.gamma)[tid+j*threads];
         BF16x4 out;
         #pragma unroll
         for (int v=0; v<4; ++v) out[v] = BF16((float(x[j][v])*float(g[v]))*inv);
-        static_cast<BF16x4*>(p.out)[base+tid+j*128] = out;
+        static_cast<BF16x4*>(p.out)[base+tid+j*threads] = out;
     }
 }
 

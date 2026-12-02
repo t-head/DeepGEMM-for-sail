@@ -63,7 +63,11 @@ static void bf16_project(const Tensor& a, const Tensor& b, const Tensor& d,
     if (profiling_enabled()) prof.set_dense_fused_params(kind, m, n, k, current_stream());
     auto guard = show_gemm_ut(prof);
     const auto aligned8 = [](const Tensor& t) { return reinterpret_cast<uintptr_t>(t.data_ptr())%8 == 0; };
-    if (norm && aligned8(*residual) && aligned8(*gamma) && aligned8(d)) {
+    const bool vector_norm = norm && aligned8(*residual) && aligned8(*gamma) && aligned8(d);
+    // In the short prefill range, keeping the GEMM's store minimal leaves more
+    // room for its mainloop. The row CTA consumes the FP32 projection in vectors.
+    const bool separate_norm = vector_norm && m >= 16 && m <= 512 && (!bias || aligned8(*bias));
+    if (vector_norm && !separate_norm) {
         const void* column_bias = bias ? bias->data_ptr() : nullptr;
         const bool decoded = m == 1 &&
             device_runtime->get_num_simt_sms() == device_runtime->get_prop()->multiProcessorCount &&
@@ -71,7 +75,7 @@ static void bf16_project(const Tensor& a, const Tensor& b, const Tensor& d,
         if (m > 2 || decoded) {
             if (!decoded) bf16_gemm_impl<cutlass::bfloat16_t>(a,b,*residual,int(m),n,k,std::nullopt,column_bias,true);
             RowArgs args{nullptr,nullptr,gamma->data_ptr(),residual->data_ptr(),d.data_ptr()};
-            DenseRuntime<RowArgs>::run({{dim3(m),dim3(128),0},kind,"normalize_residual",args});
+            DenseRuntime<RowArgs>::run({{dim3(m),dim3(128),0},kind,"normalize_row<false,false>",args});
             return;
         }
     }
@@ -88,6 +92,11 @@ static void bf16_project(const Tensor& a, const Tensor& b, const Tensor& d,
     bf16_gemm(a,b,z,int(m),n,k);
     RowArgs args{z.data_ptr<float>(), bias ? bias->data_ptr() : nullptr, gamma ? gamma->data_ptr() : nullptr,
                  norm ? residual->data_ptr() : nullptr, d.data_ptr()};
+    if (separate_norm) {
+        DenseRuntime<RowArgs>::run({{dim3(m),dim3(256),0},kind,
+            bias ? "normalize_row<true,true>" : "normalize_row<true,false>",args});
+        return;
+    }
     if (!norm && aligned8(d)) {
         const unsigned blocks_per_row = m < 32 ? 11 : 2;
         DenseRuntime<RowArgs>::run({{dim3(m,blocks_per_row),dim3(m < 32 ? 64 : 128),0},kind,"vector_swiglu",args});

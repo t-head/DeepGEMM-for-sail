@@ -39,8 +39,12 @@ enable two steps. First, the projection adds the optional column bias and
 old residual to the FP32 accumulator and writes the result to residual with
 one BF16 rounding. Second, one CTA per row loads that rounded value,
 reduces its squared norm and applies gamma with epsilon 1e-6. This removes
-the FP32 projection buffer for M>2 and covered full-budget M=1 GEMVs.
-The other shapes and alignments retain the separate FP32 projection.
+the FP32 projection buffer for covered full-budget M=1 GEMVs and larger
+aligned batches. For 16<=M<=512 with aligned vectors (including any bias),
+a separate FP32 projection has a shorter GEMM epilogue. A 256-thread row
+CTA consumes its float4 output, updates residual and normalizes the saved
+BF16 values. The other uncovered shapes and alignments keep the general
+FP32 projection path.
 For aligned SwiGLU with M>=16, the dual-B mainloop loads an A tile once,
 accumulates the two halves of B in separate FP32 fragments, and writes
 SiLU(gate) times up to BF16 in the same launch. Smaller shapes use a
