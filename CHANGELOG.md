@@ -6,13 +6,25 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ## unreleased
 
+## 1.1.0+v1.2.0
+
 ### Changed
 
-- **M890 FP4 AVG output**: non-paged and paged H4/H8 AVG now return BF16 only.
-  Removed `logits_dtype` from `fp8_fp4_mqa_avg_logits` and
-  `fp8_fp4_paged_mqa_avg_logits`, along with FP32 epilogues and scheduling
-  policies. Callers must omit this argument. The separate FP8 AVG APIs retain
-  BF16/FP32 output selection through `logits_dtype`.
+- **M890 MXFP4 AVG MQA** now returns BF16 only for non-paged and paged H4/H8
+  calls. Omit `logits_dtype` when calling
+  `fp8_fp4_mqa_avg_logits` or `fp8_fp4_paged_mqa_avg_logits`. The dedicated
+  FP8 AVG APIs retain BF16/FP32 output selection through `logits_dtype`.
+
+- **W4A16 grouped GEMM** now requires 8-byte-aligned BF16 output addresses
+  for NoPad, Masked, and Fused.
+
+- For **W4A16 VALU on 810E and M890P**, replace a pinned
+  `block_m=128, warp_m=64` with `block_m=64, warp_m=64` or use automatic tile
+  selection. Regenerate Fused routing metadata when `block_m` changes.
+
+- **Per-token FP8 quantization** in Mega-mHC and the V4.1 Flash projections
+  applies a `1e-10` floor to the FP32 row absolute maximum when computing
+  scales.
 
 ### Added
 
@@ -30,11 +42,17 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
     See the [API guide](docs/api/v41f-wv-o-proj.md).
 
 - **Mega Gate**: [`bf16_mega_gate`](docs/api/mega_gate.md) supports up to 1,024
-  routed experts on Zhenwu 810E and 890P and adds `scoring_func="softmax"`.
+  routed experts on Zhenwu 810E and M890 and adds `scoring_func="softmax"`.
   Without bias, softmax runs over the top-k logits. With `bias` or `image_bias`,
-  it runs over all experts before adding bias for ranking.
+  it runs over all experts before adding bias for ranking. Set
+  `round_logits_to_bf16=True` to round logits before softmax routing.
 
-- Add optional BF16 logits rounding for softmax routing in Mega Gate.
+- **M890 GEMM + ReduceScatter** adds `bf16_gemm_nt_reduce_scatter` and
+  `fp8_gemm_nt_reduce_scatter` for single-host TP1/2/4/8. The FP8 API accepts
+  blockwise and per-row/per-channel scales. Both write equal BF16 shards for
+  any positive local row count when global M is divisible by TP. Multi-rank
+  outputs require a 16-byte-aligned base address. The APIs support reusable
+  workspaces and graph replay. See the [calling contract](README.md#bf16-and-fp8-gemm--reducescatter).
 
 - **BF16 x FP32 dense GEMM**: adds `bf16xfp32_gemm_nt` (alias `gemm_bf16xfp32`). Computes
   `D = x @ (w_high + w_low * scale)^T` on the
@@ -80,14 +98,65 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   7168 on Zhenwu M890 and 810E when both pre-mix arguments are `None`.
   810E supports BF16 output.
 
+- **M890 Mega-mHC MXFP4 output**: pass both `y_fp4` and `y_fp4_sf` to write
+  packed MXFP4 with group-32 scales, either on its own or alongside BF16
+  and/or FP8.
+
 - **Weighted MQA logits**: M890 FP8 supports native H8 with D64/D128.
   Paged FP8 and INT8 accept optional request IDs in metadata and logits calls.
 
-- **B-swizzled epilogue for grouped GEMM**: optional `swizzle_b=True` on
-  `m_grouped_fp4_gemm_nt_nopad` and `m_grouped_fp4_gemm_nt_masked`. Weights are
-  permuted offline per 16-col MMA atom via
-  `preprocess_weights_and_scales(mode=MXFP4, fuse_activation=False, weight, scale, swizzle_b=True)`,
-  enabling the kernel epilogue to write coalesced b64 stores (halved store requests). Requires N%16==0, no bias, no fused epilogue.
+- **B-swizzled epilogue for grouped GEMM** adds `swizzle_b=True` to
+  `m_grouped_fp4_gemm_nt_nopad` and `m_grouped_fp4_gemm_nt_masked`. Prepare
+  the weights and scales with
+  `preprocess_weights_and_scales(PreprocessMode.MXFP4, False, weight, weight_scale, swizzle_b=True)`
+  to enable coalesced 64-bit stores. Requires N divisible by 16 and runs
+  without bias or a fused epilogue.
+
+### Fixed
+
+- **Grouped NoPad small-K GEMV** orders each lane's shared-memory reads before
+  the next asynchronous refill of the same slot, preventing intermittent
+  incorrect results in eager execution and graph replay.
+- **W4A16 Fused VALU on 810E and M890P** handles K tails by selecting a
+  `block_k` that divides K.
+- **M890 K-grouped BF16 wgrad GEMM** uses the paired FP32 store for narrow
+  tiles that cannot use four-element stores.
+- **Routed MegaMoE** allows up to one hour for Stage 1 dispatch and Stage 2
+  combine barriers at a 2 GHz device clock, accommodating staggered rank
+  startup.
+- **PPU SDK 2.3 builds** use an updated ACTLIZE dependency that accommodates
+  the renamed driver header.
+
+### Performance
+
+- **810E dense BF16 GEMM** tunes persistent dispatch, pipeline stages, and
+  tile width for regressed shapes. An eligible NoTSM epilogue writes BF16
+  or FP32 output directly from registers to global memory.
+- **M890 dense BF16 GEMM** expands buffered writeback coverage and fuses
+  addition of a separate or in-place C buffer into eligible kernels, with
+  C prefetch and FP32 accumulation before output conversion.
+- **M890 M-grouped BF16 GEMM** coalesces writeback for staged C accumulation.
+- **M890 K-grouped BF16 wgrad GEMM** tunes tile selection and pipeline depth
+  for grouped K lengths and adds vectorized FP32 stores and accumulator
+  prefetching.
+- **Routed MegaMoE** batches cross-rank metadata transfers on 810E and M890P
+  and reuses bulk scatter and reduction across both platforms.
+  On 810E, automatic 1 KiB scatter pacing starts at 2,048 local tokens by
+  default. Set `DG_MEGAMOE_SCATTER_WAIT_THRESHOLD` to change the threshold.
+  An explicit `DG_MEGAMOE_SCATTER_WAIT` takes precedence.
+- **M890 W4A8 MegaMoE** fuses GEMM2 scatter with weighted top-k combine and
+  tunes GEMM tiling and data movement for decode and prefill.
+- **M890 MXFP4 DSA and sparse MQA** tune H32/H64 prefill and grouped paged
+  decode through KV load reuse, balanced KV splits, and BF16 head reduction.
+  Sparse prefill and decode also improve KV loading and H32 reduction.
+- **M890 Mega-mHC** tunes shifted decode and prefill, including the
+  large-token prefill path. Normal-mode prefill can select its optimized
+  ring path above 32,768 tokens.
+- **M890 V4.1 Flash projections** tune QKV LoRA tile selection and improve
+  Wv/O work balancing, FP8 row quantization, and O-weight prefetch.
+- **W4 BF16 epilogues** use four-element stores in W4A16 VALU on 810E and
+  M890P, and in eligible W4A16 and W4A8 MMA tiles on M890P. W4A16 VALU and
+  MMA also use a distributed split-K reduction.
 
 ## 1.1.0+v1.1.0
 
@@ -166,15 +235,6 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   blockwise FP8 quantization retain FP32 until the final conversion.
   `fast_math` selects fast reciprocal versus regular FP32 division for SiTU
   and post-activation FP8 quantization, independently of native sigmoid/tanh.
-
-- **GEMM + ReduceScatter**: supports any positive integer local row count
-  for BF16 and FP8 blockwise/channelwise inputs. Output shards remain equal
-  in size, and global M must be divisible by TP. Adds collective UT replay,
-  standard kernel logging and a manual TP1/2/4/8 checkin suite with shared
-  source-rounding and elementwise reduction checks.
-  C++ selects and caches tiles for the public API. Replay uses recorded tiles
-  through the internal launchers. Multi-rank outputs require a 16-byte-aligned
-  base address.
 
 - **MegaMoE MMA names**: uses `mma_type="fp4xfp4"`, `"fp8xfp4"`,
   `"bf16xfp4"` and `"fp8xfp8"` consistently across workspace allocation,
