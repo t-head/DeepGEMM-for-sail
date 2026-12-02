@@ -154,24 +154,30 @@ def test_raw_default_recipe_and_inplace_fp32():
     # Keep the reference independent of device BLAS and its TF32/FP32 math mode.
     x = a.float().cpu().double()
     w = b.float().cpu().double()
-    expected = ((x*sa.cpu().double().repeat_interleave(128,1)) @
-                (w*sb.cpu().double().repeat_interleave(128,1)).T).to(device="cuda", dtype=torch.float32)
-    d = torch.empty_like(expected)
+    d = torch.empty(m,n,device="cuda")
+    def check_dot(lhs, rhs, bias=None):
+        expected = lhs @ rhs.T
+        if bias is not None:
+            expected += bias.cpu().double()
+        error = (d.cpu().double() - expected).abs()
+        # Normalize by dot-product magnitudes to cover cancellation near zero.
+        assert torch.all(error <= 1e-4 * (lhs.abs() @ rhs.abs().T) + 2e-6)
+        assert error.norm() < 2e-4 * expected.norm()
+
     dg.fp8_fp4_gemm_nt((a,sa),(b,sb),d)
-    torch.testing.assert_close(d,expected,rtol=2e-4,atol=1e-4)
+    check_dot(x*sa.cpu().double().repeat_interleave(128,1), w*sb.cpu().double().repeat_interleave(128,1))
     before = d.clone()
     dg.fp8_fp4_gemm_nt((a,sa),(b,sb),d,c=d)
-    torch.testing.assert_close(d,before+expected,rtol=2e-4,atol=1e-4)
+    assert torch.equal(d,before+before)
     with pytest.raises(RuntimeError):
         dg.fp8_fp4_gemm_nt((a,sa),(b,sb),d,c=d[:1])
 
     bias = torch.randn(1,n,device="cuda")
     dg.fp8_gemm_nt((a,sa),(b,sb),d,c=bias)
-    torch.testing.assert_close(d,expected+bias,rtol=2e-4,atol=1e-4)
+    assert torch.equal(d,before+bias)
     sb = torch.rand(n,1,device="cuda")
     dg.fp8_gemm_nt((a,sa[:,:1]),(b,sb),d,c=bias)
-    expected = ((x*sa[:,:1].cpu().double()) @ (w*sb.cpu().double()).T).to(d) + bias
-    torch.testing.assert_close(d,expected,rtol=2e-4,atol=1e-4)
+    check_dot(x*sa[:,:1].cpu().double(), w*sb.cpu().double(), bias)
 
 
 def test_segmented_rejects_tight_pitch():
