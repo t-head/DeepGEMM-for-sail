@@ -1,0 +1,26 @@
+# Shared BF16xFP32 cases for 810E and 890P.
+# The larger router M sweep moved from PR #85 check-in.
+DenseGemm,data_type:bf16xfp32,m:16,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:16,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:256,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:256,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:512,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:512,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:1024,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:1024,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:2048,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:2048,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:4096,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:4096,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:8192,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:8192,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:16384,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:16384,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+
+# Empty M/N/K: both public output types preserve shape and zero initialization.
+DenseGemm,data_type:bf16xfp32,m:0,n:14,k:13,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:0,n:14,k:13,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:5,n:0,k:13,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:5,n:0,k:13,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:5,n:14,k:0,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:5,n:14,k:0,scale:0.00390625,use_fp32_output:1

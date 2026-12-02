@@ -34,6 +34,10 @@ namespace deep_gemm {
 // Existing callers retain packed K-major B through the default specialization.
 template <typename ElementOutput, bool BIsMNMajor = false, bool ScalarNoC = false>
 class BF16GemmCutlass3RuntimeT final : public LaunchRuntime<BF16GemmCutlass3RuntimeT<ElementOutput, BIsMNMajor, ScalarNoC>> {
+    static bool use_tsm_epilogue(bool with_c) {
+        return !with_c && get_ppu_arch() == AC_PPU0010;
+    }
+
 public:
     using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
     using GemmProblemSize = cute::tuple<int32_t, int32_t, int32_t, int32_t>;
@@ -153,11 +157,7 @@ public:
 
         // Same decision source as the injected kWithTsmEpilogue; must match the device compile.
         // Initialize the selected union member directly to start its lifetime.
-        if (with_c || is_ppu1v5_device()) {
-            return KernelParams{.no_tsm = GemmKernelParamsT<EpilogueParamNoTsm>{
-                args.mode, problem_shape, args.mainloopargs, args.epilogueargs,
-                hw_info, args.scheduler, workspace, args.signal}};
-        } else {
+        if (use_tsm_epilogue(with_c)) {
             // Map the flat inputs on the host (once per launch); the device converts nothing.
             return KernelParams{.with_tsm = GemmKernelParamsT<EpilogueParamWithTsm>{
                 args.mode, problem_shape, args.mainloopargs,
@@ -166,6 +166,9 @@ public:
                  args.epilogueargs.ptr_D, args.epilogueargs.stride_D},
                 hw_info, args.scheduler, workspace, args.signal}};
         }
+        return KernelParams{.no_tsm = GemmKernelParamsT<EpilogueParamNoTsm>{
+            args.mode, problem_shape, args.mainloopargs, args.epilogueargs,
+            hw_info, args.scheduler, workspace, args.signal}};
     }
 
     // Check the runtime output against the row-vector partition verified by the
@@ -174,10 +177,10 @@ public:
     static bool legacy_store_is_safe(const Args& args) {
         const auto& p = args.kernel_params.with_tsm;
         constexpr int alignment = 16 / sizeof(ElementOutput);
-        const int m = cute::get<0>(p.problem_shape), n = cute::get<1>(p.problem_shape);
-        const int batches = cute::get<3>(p.problem_shape);
-        if (m <= 0 || n <= 0 || batches <= 0 || n % alignment) return false;
+        const int n = cute::get<1>(p.problem_shape);
+        if (n % alignment != 0) return false;
         const auto* d = p.collective_epilogue_params.ptr_D;
+        // Vector stores require D's starting address to be 16-byte aligned.
         return d != nullptr && reinterpret_cast<uintptr_t>(d) % 16 == 0;
     }
 
@@ -191,7 +194,7 @@ public:
         // Match the host Params union member selected by to_underlying_arguments_rtc.
         const bool with_c = args.launch_info.with_c;
         const bool stage_c = args.launch_info.stage_c;
-        const bool with_tsm_epilogue = !with_c && !is_ppu1v5_device();
+        const bool with_tsm_epilogue = use_tsm_epilogue(with_c);
         const GemmProblemSize problem_shape = with_tsm_epilogue ? args.kernel_params.with_tsm.problem_shape
                                                                : args.kernel_params.no_tsm.problem_shape;
         // Direct replaces this epilogue and grouped BF16 retains the legacy type.
@@ -331,7 +334,7 @@ using CollectiveEpilogue_withTsm = typename cutlass::epilogue::collective::{24}<
     DefaultOperation
 >::CollectiveOp;
 
-{26}// Injected epilogue choice (is_ppu1v5_device()); matches to_underlying_arguments_rtc.
+{26}// Host-selected epilogue; matches to_underlying_arguments_rtc.
 static constexpr bool kWithTsmEpilogue = {17};
 using CollectiveEpilogue = typename cutlass::platform::conditional<
     kWithTsmEpilogue,
@@ -1538,13 +1541,14 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
                       const int& m, const int& n, const int& k,
                       std::optional<ConfigTuple> configs = std::nullopt,
                       const std::optional<torch::Tensor>& c = std::nullopt) {
-    const bool ppu1v5 = is_ppu1v5_device();
-    if (!ppu1v5) {
+    const auto arch = get_ppu_arch();
+    TORCH_CHECK(arch == AC_PPU0010 || arch == AC_PPU0015, "BF16 dense GEMM requires PPU1.0 or PPU1.5");
+    if (arch == AC_PPU0010) {
         configs = get_runtime_configs_bf16_810e(m, n, k, configs);
         check_configs_810e(configs, k);
     }
     const auto run_product = [&](const torch::Tensor& out) {
-        if (!ppu1v5)
+        if (arch == AC_PPU0010)
             bf16_gemm_810e(a, b, out, m, n, k, configs);
         else if (out.scalar_type() == torch::kFloat)
             bf16_gemm_impl<float>(a, b, out, m, n, k, configs);

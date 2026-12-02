@@ -129,23 +129,19 @@ int bf16_tsm_store_checks() {
     typename Runtime::Args args{};
     args.launch_info = {64, 64, 32, 32, 32, 1, 2, "Normal", "Default", "test_tsm", false};
     constexpr int alignment = 16 / sizeof(Output);
-    const bool with_tsm = !is_ppu1v5_device();
+    const bool with_tsm = get_ppu_arch() == AC_PPU0010;
     // Standard dense passes a zero batch stride. The custom 810E launchers
     // pass a packed tensor view with a plane stride of M * N.
     auto set_packed_output = [](auto& p, int m, int n, int64_t plane_stride = 0, int planes = 1) {
         p.problem_shape = cute::make_tuple(m, n, 384, planes);
         p.collective_epilogue_params.stride_D = {n, cute::Int<1>{}, plane_stride};
     };
-    auto params = typename Runtime::template GemmKernelParamsT<typename Runtime::EpilogueParamWithTsm>{};
-    set_packed_output(params, 3, 64);
-    params.collective_epilogue_params.ptr_D = reinterpret_cast<Output*>(uintptr_t(0x1000));
-    if (with_tsm) args.kernel_params.with_tsm = params;
-    else {
-        args.kernel_params.no_tsm = {};
-        args.kernel_params.no_tsm.problem_shape = params.problem_shape;
-        args.kernel_params.no_tsm.collective_epilogue_params.ptr_D = params.collective_epilogue_params.ptr_D;
-        args.kernel_params.no_tsm.collective_epilogue_params.stride_D = params.collective_epilogue_params.stride_D;
-    }
+    typename Runtime::GemmArguments host_args{};
+    host_args.problem_shape = cute::make_tuple(3, 64, 384, 1);
+    host_args.epilogueargs.ptr_D = reinterpret_cast<Output*>(uintptr_t(0x1000));
+    host_args.epilogueargs.stride_D = {64, cute::Int<1>{}, 0};
+    host_args.hw_info.cu_count = 1;
+    args.kernel_params = Runtime::to_underlying_arguments_rtc(host_args, nullptr);
     static_assert(std::is_same_v<decltype(&Runtime::generate_impl),
                   std::string (*)(const typename Runtime::Args&)>, "Generator signature must stay unchanged.");
     const auto base_source = Runtime::generate_impl(args);
