@@ -97,7 +97,8 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     TORCH_CHECK((a4 || x.scalar_type() == torch::kFloat8_e4m3fn) && (b4 || w.scalar_type() == torch::kFloat8_e4m3fn),
                 "Expected E4M3FN or packed E2M1 int8");
     const auto m = x.size(0), n = w.size(0), k = w.size(1) * (b4 ? 2 : 1);
-    TORCH_CHECK(m <= INT_MAX-16 && n <= INT_MAX-64 && k <= INT_MAX-32 && k % 32 == 0, "Unsupported GEMM dimensions");
+    TORCH_CHECK(m <= int64_t(65535) * 16 && n <= INT_MAX-64 && k <= INT_MAX-32 && k % 32 == 0,
+                "Unsupported GEMM dimensions for the 2D launch grid");
     for (const auto& t : {w, a.second, b.second, d})
         TORCH_CHECK(t.device() == x.device(), "GEMM operands must share a device");
     TORCH_CHECK(d.sizes() == at::IntArrayRef({m,n}) && d.stride(1) == 1 &&
@@ -143,10 +144,17 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
 
 static void register_apis(pybind11::module_& m) {
     namespace py = pybind11;
-    // The preprocessed W4FA8 overload retains its original positional signature.
+    // The two APIs share the three-argument form. Only prepared W4FA8 uses
+    // unsigned-byte weights; its configs and inv_scale keywords stay on the original overload.
     m.def("fp8_fp4_gemm_nt", [](const Pair& a, const Pair& b, const Tensor& d, const Addend& c,
           const std::optional<Recipe>& recipe, const std::optional<OperandRecipe>& ra,
-          const std::optional<OperandRecipe>& rb) { raw_gemm(a,b,d,c,recipe,ra,rb,false); },
+          const std::optional<OperandRecipe>& rb) {
+              if (b.first.scalar_type() == torch::kUInt8 && !c && !recipe && !ra && !rb) {
+                  gemm::fp8_fp4_gemm_nt(a,b,d);
+                  return;
+              }
+              raw_gemm(a,b,d,c,recipe,ra,rb,false);
+          }, py::prepend(),
           py::arg("a"),py::arg("b"),py::arg("d"),py::arg("c")=std::nullopt,py::arg("recipe")=std::nullopt,
           py::arg("recipe_a")=std::nullopt,py::arg("recipe_b")=std::nullopt);
     auto ex = m.def_submodule("experimental");

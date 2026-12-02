@@ -143,8 +143,9 @@ and partial outputs; tiled paths require `K>=64`, `K%32=0` and aligned inputs.
 N=1 GEMV requires `K%8=0` and 16-byte-aligned inputs.
 
 Use `deep_gemm.bf16_gemm_nt(a, b, d, c=c)` for optional accumulation.
-C must match D's shape, dtype and device; C/D must be disjoint or exactly aliased
-with identical strides. The product and C are added in FP32 before output conversion.
+C must match D's dtype and device. A full C has D's shape and may alias D exactly
+with identical strides. A separate contiguous row C broadcasts across M.
+The product and C are added in FP32 before output conversion.
 All tensors must be on the current accelerator; D must not overlap A or B.
 Empty outputs are no-ops; K=0 writes C or zero. Compile-only mode preserves C/D.
 

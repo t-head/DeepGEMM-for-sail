@@ -139,14 +139,65 @@ def test_bf16_alias_and_empty_k():
         dg.bf16_gemm_nt(a,b,d,c=d[1:2])
 
 
+def test_bf16_empty_columns():
+    a = torch.empty((3,32), device="cuda", dtype=torch.bfloat16)
+    dg.bf16_gemm_nt(a, a.new_empty((0,32)), a.new_empty((3,0)), c=a.new_empty((1,0)))
+
+
+def test_raw_default_recipe_and_inplace_fp32():
+    # The default FP32 scale recipe is per A row and per 128 B rows/columns.
+    m, n, k = 3, 19, 256
+    a = torch.randn(m,k,device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn(n,k,device="cuda").to(torch.float8_e4m3fn)
+    sa = torch.rand(m,2,device="cuda") + 0.25
+    sb = torch.rand(1,2,device="cuda") + 0.25
+    expected = (a.float()*sa.repeat_interleave(128,1)) @ (b.float()*sb.repeat_interleave(128,1)).T
+    d = torch.empty_like(expected)
+    dg.fp8_fp4_gemm_nt((a,sa),(b,sb),d)
+    torch.testing.assert_close(d,expected,rtol=2e-4,atol=1e-4)
+    before = d.clone()
+    dg.fp8_fp4_gemm_nt((a,sa),(b,sb),d,c=d)
+    torch.testing.assert_close(d,before+expected,rtol=2e-4,atol=1e-4)
+    with pytest.raises(RuntimeError):
+        dg.fp8_fp4_gemm_nt((a,sa),(b,sb),d,c=d[:1])
+
+
+def test_segmented_rejects_tight_pitch():
+    a, _ = packed_operand(3,256,False)
+    b, _ = packed_operand(19,256,False)
+    d = torch.empty((3,19),device="cuda",dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError,match="segmented layout"):
+        dg.experimental.fp8_gemm_nt_segmented_k256((a[0].view(3,1,256),a[1]),b,d)
+
+
 def benchmark():
     parser = argparse.ArgumentParser()
     parser.add_argument("--m",nargs="+",type=int,default=[1,128,512])
     parser.add_argument("--warmup",type=int,default=5)
     parser.add_argument("--samples",type=int,default=21)
+    parser.add_argument("--profile-case", type=int, choices=range(len(SHAPES)),
+                        help="Capture one SHAPES entry at one M with the device profiler")
     args = parser.parse_args()
     torch.manual_seed(7)
     torch.backends.cuda.matmul.allow_tf32 = False
+    if args.profile_case is not None:
+        if len(args.m) != 1:
+            parser.error("--profile-case requires exactly one --m")
+        kind,n,k,a4,b4 = SHAPES[args.profile_case]
+        run,reset,check,_ = make_case(kind,args.m[0],n,k,a4,b4)
+        check()
+        for _ in range(args.warmup):
+            reset()
+            run()
+        reset()
+        torch.cuda.synchronize()
+        torch.cuda.profiler.start()
+        try:
+            run()
+            torch.cuda.synchronize()
+        finally:
+            torch.cuda.profiler.stop()
+        return
     writer = csv.writer(sys.stdout,lineterminator="\n")
     writer.writerow(["op","precision","m","n","k","median_us","min_us","tflops","logical_GBs","logical_bytes"])
     for kind,n,k,a4,b4 in SHAPES:

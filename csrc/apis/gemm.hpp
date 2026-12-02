@@ -125,13 +125,13 @@ void bf16_gemm_nt(const torch::Tensor& a,
     auto addend = c;
     if (c.has_value()) {
         const bool row_bias = c->dim() == 2 && c->size(0) == 1 && c->size(1) == n &&
-                              c->data_ptr() != d.data_ptr();
+                              (!d.numel() || c->data_ptr() != d.data_ptr());
         TORCH_CHECK(row_bias || c->sizes() == d.sizes(), "C must have shape [1,N] or the shape of D");
         TORCH_CHECK(!row_bias || c->is_contiguous(), "Row bias must be contiguous");
         TORCH_CHECK(c->scalar_type() == d.scalar_type(), "C and D must have the same dtype");
         TORCH_CHECK(c->device() == d.device(), "C and D must be on the same device");
         check_major_type_cd(c.value());
-        TORCH_CHECK(c->data_ptr() != d.data_ptr() || c->strides() == d.strides(),
+        TORCH_CHECK(!d.numel() || c->data_ptr() != d.data_ptr() || c->strides() == d.strides(),
                     "C and D sharing the same address must have the same strides");
         TORCH_CHECK(c->data_ptr() == d.data_ptr() || is_contiguous_output_disjoint(d, *c),
                     "BF16 GEMM C/D must be disjoint or exactly aliased");

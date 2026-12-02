@@ -13,9 +13,9 @@ All functions write preallocated outputs and return `None`.
 | `experimental.bf16_gemm_nt_with_swiglu_n5632_k1024(a,b,d)` | BF16 A[M,1024], B[5632,1024], D[M,2816]. Gate weights occupy the first half of B. |
 | `experimental.fp8_gemm_nt_segmented_k256(a,b,d)` | E4M3FN A[M,S,256] with strides (384S,384,1), E4M3FN B[N,256S] and BF16 D[M,N]. Both SF inputs are MN-major packed int32 per 32 elements of K. |
 
-Use `c=` (including `c=None`), `recipe=`, or the raw keyword names
-`a,b,d` to select the raw quantized binding. The existing positional W4FA8
-signature and preprocessed weights remain available. The raw path accepts K
+The three-argument positional call selects the raw path for E4M3 or packed
+int8 weights and the existing W4FA8 path for prepared uint8 weights. The
+legacy configs and inv_scale keywords remain available. The raw path accepts K
 multiples of 32. A joint recipe specifies row, column and K scale granularities.
 Alternatively pass both `recipe_a=(rows_a,k_a)` and `recipe_b=(rows_b,k_b)`.
 The supported K granularities are 32 and 128. Raw FP32 scales are
@@ -42,3 +42,17 @@ outside the timed interval. Count both residual reads and writes. Internal
 workspace traffic, padding and scale prepacking are excluded from useful
 bytes. For utilization divide the measured rates by the relevant device
 peaks and report the board, denominators and measurement method together.
+
+For hardware counters, profile a single entry of the benchmark's `SHAPES`
+list (indices 0 through 7). The capture encloses all kernels in one call.
+
+```sh
+acu --profile-from-start off --cache-control none --clock-control none \
+  --metrics ppu__time_duration.sum,cu__we_pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed,ppu__dram_throughput.avg.pct_of_peak_sustained_elapsed,dram__bytes_read.sum,dram__bytes_write.sum \
+  -o add_norm_m512 python tests/test_dense_fused.py --profile-case 1 --m 512
+acu --import add_norm_m512.acurep --csv --page raw
+```
+
+Weight per-kernel percentages by kernel duration to summarize a multi-kernel
+call. Report Tensor-pipeline activity separately from useful GEMM FLOP/s
+divided by a declared arithmetic peak.
