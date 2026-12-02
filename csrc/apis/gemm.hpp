@@ -231,24 +231,21 @@ torch::Tensor bf16xfp32_gemm_nt(const torch::Tensor& x,
     const auto& [m, k] = get_shape<2>(x);
     const auto& [n, k_] = get_shape<2>(w_high);
     TORCH_CHECK(k == k_, "x and weights must share the same K, got ", k, " vs ", k_);
-    TORCH_CHECK(n % 2 == 0, "BF16xFP32 dense GEMM requires even N, got ", n);
-    // Keep the PPU1.0 implementation for future use; no public API may launch it.
-    TORCH_CHECK(is_ppu1v5_device(),
-                "BF16xFP32 GEMM is disabled on PPU1.0; requires PPU1.5");
-
-    // Empty problem: return a correctly shaped (zero-initialized) output.
-    if (m == 0 or n == 0)
-        return torch::zeros({m, n}, x.options().dtype(use_fp32_output ? torch::kFloat : torch::kBFloat16));
-    if (k == 0)
-        return torch::zeros({m, n}, x.options().dtype(use_fp32_output ? torch::kFloat : torch::kBFloat16));
-
-    const auto arch_major = device_runtime->get_arch_major();
-    if (arch_major != 8) {
-        DG_HOST_UNREACHABLE("Unsupported architecture");
+    TORCH_CHECK(m > 0 && n > 0 && k > 0, "BF16xFP32 requires M, N and K to be positive");
+    const auto arch = get_ppu_arch();
+    TORCH_CHECK(arch == AC_PPU0010 || arch == AC_PPU0015, "BF16xFP32 dense GEMM requires PPU1.0 or PPU1.5");
+    if (arch == AC_PPU0010) {
+        TORCH_CHECK(n % 8 == 0, "BF16xFP32 dense GEMM on PPU1.0 requires N to be a multiple of 8, got ", n);
+        TORCH_CHECK(w_high.size(0) <= std::numeric_limits<int>::max() - 511 &&
+                    x.size(0) <= std::numeric_limits<int>::max() - 511 &&
+                    x.size(1) <= std::numeric_limits<int>::max() - 4096,
+                    "BF16xFP32 dimensions exceed the 810E GEMM tile or K-loop range");
+    } else {
+        TORCH_CHECK(n % 2 == 0, "BF16xFP32 dense GEMM requires even N, got ", n);
     }
 
     auto out = torch::empty({m, n}, x.options().dtype(use_fp32_output ? torch::kFloat : torch::kBFloat16));
-    bf16xfp32_gemm(x, w_high, w_low, out, scale, m, n, k, configs);
+    bf16xfp32_gemm(x, w_high, w_low, out, scale, m, n, k, arch, configs);
     return out;
 }
 
