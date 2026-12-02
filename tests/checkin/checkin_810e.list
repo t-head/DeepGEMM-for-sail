@@ -64,6 +64,11 @@ DenseGemm,data_type:bf16,m:37,n:41,k:160,device:810e,num_sms:1,accumulate:alias
 DenseGemm,data_type:bf16,m:7,n:16,k:128,device:810e,output_alias:input,expect_error:output must not overlap
 DenseGemm,data_type:bf16,m:7,n:16,k:128,device:810e,accumulate:separate,c_stride:32,num_sms:1
 
+# NoTSM: M/N tails in the custom kernel, split-K partials, and standard short-K writes.
+DenseGemm,data_type:bf16,m:127,n:136,k:128,device:810e,check_api:1
+DenseGemm,data_type:bf16,m:512,n:48,k:4096,device:810e,check_api:1
+DenseGemm,data_type:bf16,m:1024,n:4096,k:64,device:810e,num_sms:1
+
 # Explicit tiles exercise TSM independently of automatic Direct/GEMV selection.
 # SafeStore: sub-vector N, a multi-tile M/N/K tail, and aligned N with D shifted by one BF16.
 DenseGemm,data_type:bf16,m:129,n:4,k:128,device:810e,num_sms:1,offset_d:0,configs:[1,64,32,64,16,32,2]
@@ -86,6 +91,9 @@ DenseGemm,data_type:bf16_bf16_fp32,m:96,n:8192,k:448,device:810e,accumulate:sepa
 DenseGemm,data_type:bf16_bf16_fp32,m:2,n:8192,k:7168
 # Direct split-K product with FP32 output and separate C/D.
 DenseGemm,data_type:bf16_bf16_fp32,m:32,n:128,k:6144,device:810e,accumulate:separate
+
+# NoTSM: FP32 output with aliased C/D, M and N tails.
+DenseGemm,data_type:bf16_bf16_fp32,m:129,n:136,k:128,device:810e,accumulate:alias,pattern:cancellation
 
 # SafeStore: short K with a large FP32 output and partial row vectors.
 DenseGemm,data_type:bf16_bf16_fp32,m:4096,n:8194,k:256,device:810e,offset_d:0,configs:[20,64,128,64,32,32,2]

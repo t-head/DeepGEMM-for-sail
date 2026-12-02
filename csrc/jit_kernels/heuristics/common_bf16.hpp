@@ -1405,6 +1405,18 @@ static ConfigResult810E get_adaptive_configs_bf16_810e(
             two.stages = 2;
             if (get_smem_waves_810e(m, n, two) < get_smem_waves_810e(m, n, t)) t = two;
         }
+
+        // Qwen3 projection: the measured 256-row tile is faster on the persistent launcher.
+        if (plan.kind == BF16GemmKernelType810E::TSM && m == 2048 && n == 4608 && k == 7168) {
+            plan.kind = BF16GemmKernelType810E::Standard;
+            t = {256, 64, 64, 64, 32, 2, 1};
+        }
+    }
+    if (output == torch::kBFloat16 && !perElementOutput && !lowBudget &&
+        m == 132 && n == 576 && k == 7168 &&
+        plan.kind == BF16GemmKernelType810E::TSM && t.splits == 4) {
+        // The Qwen3 split-K projection needs five N tiles with BN128 instead of nine.
+        t.bn = 128;
     }
     if (perElementOutput && (plan.tile.bm & (plan.tile.bm - 1)) != 0) {
         // The scalar Direct fallback retains its supported power-of-two tiles.

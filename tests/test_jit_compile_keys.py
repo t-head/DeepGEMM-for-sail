@@ -149,7 +149,7 @@ int bf16_tsm_store_checks() {
         if ((source.find("CollectiveBuilderSafeStore<") != std::string::npos) != expected_safe ||
             (source.find("collective_builder_safe_store.hpp") != std::string::npos) != expected_safe ||
             source.find("kEnableSafeStore") != std::string::npos ||
-            source.find(std::string("kWithTsmEpilogue = ") + (with_tsm ? "true;" : "false;")) == std::string::npos)
+            (expected_safe && source.find("using CollectiveEpilogue = CollectiveEpilogue_withTsm;") == std::string::npos))
             throw std::runtime_error("Separate epilogue type/device selection mismatch");
     };
     check_selection(base_source, false);
@@ -568,6 +568,90 @@ int gemv_checks() {
     }
     return count;
 }
+
+// The 810E runtimes use generated source as their JIT cache key.
+void bf16_notsm_810e_checks() {
+    using Element = cutlass::bfloat16_t;
+    using Standard = BF16GemmCutlass3RuntimeT<Element>;
+    using Custom = BF16GemmTsmRuntime810ET<Element, false>;
+    using SplitK = BF16GemmTsmRuntime810ET<float, true>;
+    using Direct = BF16GemmDirectRuntime810ET<Element>;
+
+    const auto expect_epilogue = [](const std::string& source, const std::string& type) {
+        if (source.find("using CollectiveEpilogue = " + type + ";") == std::string::npos)
+            throw std::runtime_error("Expected epilogue: " + type);
+    };
+    const auto notsm = [](bool packed_m_tail, bool full_m, bool full_n, bool aligned) {
+        return fmt::format("BF16GemmNoTsmEpilogue810E<CollectiveEpilogue_withTsm, {}, {}, {}, {}>",
+                           packed_m_tail, full_m, full_n, aligned);
+    };
+
+    const auto make_args = [](auto* storage) {
+        using Runtime = BF16GemmCutlass3RuntimeT<std::remove_pointer_t<decltype(storage)>>;
+        typename Runtime::Args args{.kernel_params = {.with_tsm = {}}};
+        args.launch_info = {64, 128, 32, 32, 32, 1, 2, "Normal", "Default", "test_notsm_810e", false};
+        auto& params = args.kernel_params.with_tsm;
+        params.problem_shape = {64, 512, 128, 1};
+        params.hw_info.cu_count = get_tensor_cu_count_810e();
+        params.collective_epilogue_params.ptr_D = storage;
+        params.collective_epilogue_params.stride_D = {512, cute::Int<1>{}, 32768};
+        return args;
+    };
+    alignas(16) Element storage[9];
+    auto args = make_args(storage);
+    auto& output = args.kernel_params.with_tsm.collective_epilogue_params;
+    const auto standard = Standard::generate_impl(args);
+    expect_epilogue(standard, notsm(false, true, true, true));
+    output.ptr_D = storage + 8;
+    if (standard != Standard::generate_impl(args))
+        throw std::runtime_error("Aligned output addresses must share a JIT key");
+    for (int offset : {1, 2}) {
+        output.ptr_D = storage + offset;
+        const auto source = Standard::generate_impl(args);
+        expect_epilogue(source, "CollectiveEpilogue_withTsm");
+        if (source.find("CollectiveBuilderSafeStore<") == std::string::npos)
+            throw std::runtime_error("A misaligned D requires SafeStore");
+    }
+    output.ptr_D = storage;
+    for (auto* stride : {&cute::get<0>(output.stride_D), &cute::get<2>(output.stride_D)}) {
+        ++*stride;
+        expect_epilogue(Standard::generate_impl(args), notsm(false, true, true, false));
+        --*stride;
+    }
+
+    // The custom scheduler normalizes N/K. Only a change in specialization should change its key.
+    Custom::Args custom{args};
+    const auto custom_source = [&](int m, int n, int k) {
+        auto& params = custom.kernel_params.with_tsm;
+        params.problem_shape = {m, n, k, 1};
+        params.collective_epilogue_params.stride_D = {n, cute::Int<1>{}, int64_t(m) * n};
+        custom.launch_args.grid_dim = dim3(ceil_div(n, 128), ceil_div(m, 64));
+        return Custom::generate_impl(custom);
+    };
+    if (custom_source(64, 512, 128) != custom_source(64, 640, 256))
+        throw std::runtime_error("Equivalent custom N/K must share a JIT key");
+    expect_epilogue(custom_source(127, 520, 128), notsm(false, false, false, true));
+    expect_epilogue(custom_source(127, 512, 128), notsm(false, false, true, true));
+    const int many_rows = 64 * get_tensor_cu_count_810e() - 1;
+    expect_epilogue(custom_source(many_rows, 512, 128), notsm(true, false, true, true));
+
+    alignas(16) float partials[2];
+    SplitK::Args split{make_args(partials)};
+    // Eight BK32 tiles split three ways give the shortest partition two tiles (K=64).
+    split.kernel_params.with_tsm.problem_shape = {64, 512, 256, 3};
+    expect_epilogue(SplitK::generate_impl(split), notsm(false, false, true, true));
+    cute::get<2>(split.kernel_params.with_tsm.problem_shape) = 288;
+    expect_epilogue(SplitK::generate_impl(split), notsm(false, true, true, true));
+
+    expect_epilogue(Direct::generate_impl(args), "CollectiveEpilogue_withTsm");
+    args.launch_info.gemm_type = "MGroupedContiguous";
+    expect_epilogue(Standard::generate_impl(args), "CollectiveEpilogue_withTsm");
+    args.launch_info.gemm_type = "Normal";
+    args.launch_info.with_c = true;
+    args.kernel_params = {.no_tsm = {}};
+    args.kernel_params.no_tsm.problem_shape = {64, 512, 128, 1};
+    expect_epilogue(Standard::generate_impl(args), "Bf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm>");
+}
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -585,6 +669,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fp8_block", fp8_checks);
     m.def("fp4", fp4_checks);
     m.def("gemv", gemv_checks);
+    m.def("bf16_notsm_810e", bf16_notsm_810e_checks);
 }
 '''
 
@@ -667,6 +752,11 @@ static_assert(!std::is_same_v<deep_gemm::config_0::Kernel, deep_gemm::config_11:
 
     def test_gemv_both_m_and_output_types(self):
         self.assertGreater(self.native.gemv(), 0)
+
+    def test_bf16_notsm_810e_specializations(self):
+        if 'ZW810E' not in torch.cuda.get_device_name():
+            self.skipTest('requires an 810E device')
+        self.native.bf16_notsm_810e()
 
 
 if __name__ == '__main__':
