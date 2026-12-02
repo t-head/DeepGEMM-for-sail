@@ -1,0 +1,35 @@
+#pragma once
+#include "../../jit/compiler.hpp"
+#include "../../jit/kernel_runtime.hpp"
+#include <deep_gemm/impls/dense_fused_args.hpp>
+
+namespace deep_gemm::dense_fused {
+template <class Params>
+struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
+    struct Args {
+        LaunchArgs launch_args;
+        const char* name;
+        std::string function;
+        Params params;
+    };
+    static std::string generate_impl(const Args& args) {
+        const char* type = std::is_same_v<Params, RowArgs> ? "RowArgs" : "BlockArgs";
+        return fmt::format(R"(
+#include <deep_gemm/impls/dense_fused.cuh>
+using namespace deep_gemm::dense_fused;
+static_assert(sizeof({}) == {});
+extern "C" __global__ void {}({} p) {{ {}(p); }}
+)", type, sizeof(Params), args.name, type, args.function);
+    }
+    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.params));
+    }
+    static void run(const Args& args) {
+        if (get_env<int>("show_log"))
+            printf("%s: %s grid=(%u,%u) threads=%u\n", args.name, args.function.c_str(),
+                   args.launch_args.grid_dim.x, args.launch_args.grid_dim.y, args.launch_args.block_dim.x);
+        auto code = DenseRuntime::generate(args);
+        DenseRuntime::launch(compiler->build(args.name, code), args);
+    }
+};
+}  // namespace deep_gemm::dense_fused

@@ -1,0 +1,29 @@
+#pragma once
+#include <stdint.h>
+
+namespace deep_gemm::dense_fused {
+struct RowArgs {
+    const float* product;
+    const void* bias;
+    const void* gamma;
+    void* residual;
+    void* out;
+};
+
+struct Scales {
+    const void* data;
+    int64_t row_stride, k_stride;
+    int gran_rows, gran_k;
+    bool packed;
+};
+
+struct BlockArgs {
+    const uint8_t* a;
+    const uint8_t* b;
+    Scales sa, sb;
+    const void* addend;
+    void* out;
+    int64_t pitch_a, pitch_b, pitch_c, pitch_d;
+    int m, n, k;
+};
+}  // namespace deep_gemm::dense_fused

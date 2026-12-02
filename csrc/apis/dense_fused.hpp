@@ -1,0 +1,166 @@
+#pragma once
+#include "gemm.hpp"
+#include "../jit_kernels/impls/dense_fused.hpp"
+
+namespace deep_gemm::dense_fused {
+using Tensor = torch::Tensor;
+using Pair = std::pair<Tensor, Tensor>;
+using Addend = std::optional<Tensor>;
+using Recipe = std::tuple<int,int,int>;
+using OperandRecipe = std::pair<int,int>;
+
+static void check_board(const Tensor& a) {
+    int device;
+    DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&device));
+    TORCH_CHECK(a.is_cuda() && a.get_device() == device && is_ppu1v5_device(),
+                "This operator requires the current PPU 1.5 device");
+}
+
+// Bounding spans also cover distinct tensor/storage objects backed by the same memory.
+static bool overlaps(const Tensor& a, const Tensor& b) {
+    if (!a.numel() || !b.numel()) return false;
+    auto span = [](const Tensor& t) {
+        uint64_t extent = 1;
+        for (int i = 0; i < t.dim(); ++i) extent += (t.size(i)-1) * t.stride(i);
+        const auto first = reinterpret_cast<uintptr_t>(t.data_ptr());
+        return std::make_pair(first, first + extent * t.element_size());
+    };
+    const auto x = span(a), y = span(b);
+    return x.first < y.second && y.first < x.second;
+}
+
+static void bf16_project(const Tensor& a, const Tensor& b, const Tensor& d,
+                         const Addend& residual, const Addend& gamma, const Addend& bias) {
+    const bool norm = residual.has_value();
+    const int n = norm ? 1024 : 5632, k = norm && !bias ? 2816 : 1024;
+    check_board(a);
+    TORCH_CHECK(a.dim() == 2 && a.size(1) == k && b.sizes() == at::IntArrayRef({n,k}),
+                "Invalid projection shape");
+    const auto m = a.size(0);
+    TORCH_CHECK(m <= INT_MAX/11 && d.sizes() == at::IntArrayRef({m,norm ? n : n/2}),
+                "Invalid output shape");
+    auto check_input = [&](const Tensor& t) {
+        TORCH_CHECK(t.device() == a.device() && t.scalar_type() == torch::kBFloat16 && t.is_contiguous(),
+                    "Projection tensors must be contiguous BF16 on the current device");
+    };
+    for (const auto& t : {a,b,d}) check_input(t);
+    TORCH_CHECK(!overlaps(d,a) && !overlaps(d,b), "Output overlaps a projection operand");
+    if (norm) {
+        check_input(*residual);
+        check_input(*gamma);
+        TORCH_CHECK(residual->sizes() == d.sizes() && gamma->numel() == n, "Invalid residual or gamma shape");
+        TORCH_CHECK(!overlaps(*residual,d) && !overlaps(*residual,a) && !overlaps(*residual,b) &&
+                    !overlaps(*residual,*gamma) && !overlaps(d,*gamma), "Overlapping norm buffers");
+        if (bias) {
+            check_input(*bias);
+            TORCH_CHECK(bias->numel() == n && !overlaps(*bias,d) && !overlaps(*bias,*residual),
+                        "Invalid or overlapping norm bias");
+        }
+    }
+    if (!m) return;
+    const char* kind = !norm ? "swiglu" : bias ? "bias_add_norm" : "add_norm";
+    DgProfParam prof;
+    if (profiling_enabled()) prof.set_dense_fused_params(kind, m, n, k, current_stream());
+    auto guard = show_gemm_ut(prof);
+    auto z = torch::empty({m,n}, a.options().dtype(torch::kFloat));
+    gemm::bf16_gemm_nt(a,b,z,std::nullopt,"nk");
+    RowArgs args{z.data_ptr<float>(), bias ? bias->data_ptr() : nullptr, gamma ? gamma->data_ptr() : nullptr,
+                 norm ? residual->data_ptr() : nullptr, d.data_ptr()};
+    DenseRuntime<RowArgs>::run({{dim3(norm ? m : m*11),dim3(256),0}, kind,
+        norm ? (bias ? "add_norm<true>" : "add_norm<false>") : "swiglu", args});
+}
+
+static Scales check_scales(const Tensor& sf, int rows, int k, OperandRecipe recipe, bool segmented) {
+    const auto [gr,gk] = recipe;
+    const bool packed = sf.scalar_type() == torch::kInt;
+    TORCH_CHECK(gr > 0 && (gk == 32 || gk == 128), "Expected positive row granularity and K granularity 32 or 128");
+    TORCH_CHECK(packed || (!segmented && sf.scalar_type() == torch::kFloat), "Invalid scale dtype");
+    const int width = (packed ? 4 : 1)*gk;
+    TORCH_CHECK(sf.dim() == 2 && sf.size(0) == ceil_div(int64_t(rows),int64_t(gr)) &&
+                sf.size(1) == ceil_div(int64_t(k),int64_t(width)), "Invalid scale shape");
+    if (packed && sf.numel()) {
+        TORCH_CHECK((sf.size(0) == 1 || sf.stride(0) == 1) &&
+                    sf.stride(1) >= sf.size(0) && sf.stride(1)%4 == 0, "Expected MN-major aligned packed UE8M0");
+    }
+    return {sf.data_ptr(), sf.stride(0), sf.stride(1), gr, gk, packed};
+}
+
+static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend& c,
+                     const std::optional<Recipe>& recipe,
+                     const std::optional<OperandRecipe>& ra, const std::optional<OperandRecipe>& rb,
+                     bool segmented) {
+    const auto& x = a.first;
+    const auto& w = b.first;
+    check_board(x);
+    TORCH_CHECK(x.dim() == (segmented ? 3 : 2) && w.dim() == 2 && d.dim() == 2, "Invalid GEMM tensor ranks");
+    const bool a4 = x.scalar_type() == torch::kInt8, b4 = w.scalar_type() == torch::kInt8;
+    TORCH_CHECK((a4 || x.scalar_type() == torch::kFloat8_e4m3fn) && (b4 || w.scalar_type() == torch::kFloat8_e4m3fn),
+                "Expected E4M3FN or packed E2M1 int8");
+    const auto m = x.size(0), n = w.size(0), k = w.size(1) * (b4 ? 2 : 1);
+    TORCH_CHECK(m <= INT_MAX-16 && n <= INT_MAX-64 && k <= INT_MAX-32 && k % 32 == 0, "Unsupported GEMM dimensions");
+    for (const auto& t : {w, a.second, b.second, d})
+        TORCH_CHECK(t.device() == x.device(), "GEMM operands must share a device");
+    TORCH_CHECK(d.sizes() == at::IntArrayRef({m,n}) && d.stride(1) == 1 &&
+                (m <= 1 || d.stride(0) >= n) &&
+                (d.scalar_type() == torch::kBFloat16 || d.scalar_type() == torch::kFloat), "Invalid GEMM output");
+    TORCH_CHECK(x.stride(-1) == 1 && w.stride(1) == 1, "Raw quantized data must be K-major");
+    if (segmented) {
+        TORCH_CHECK(!a4 && !b4 && k > 0 && x.size(1)*256 == k && x.size(2) == 256 && x.stride(1) == 384 &&
+                    x.stride(0) == x.size(1)*384 && d.scalar_type() == torch::kBFloat16, "Invalid segmented layout or dtype");
+    } else {
+        TORCH_CHECK(x.size(1)*(a4 ? 2 : 1) == k, "Logical K mismatch");
+    }
+    TORCH_CHECK(ra.has_value() == rb.has_value() && !(recipe && ra), "Use a shared recipe or both operand recipes");
+    const auto shared = recipe.value_or(Recipe{1,b.second.scalar_type() == torch::kFloat ? 128 : 1,128});
+    const auto sa = check_scales(a.second,m,k,ra.value_or(OperandRecipe{std::get<0>(shared),std::get<2>(shared)}),segmented);
+    const auto sb = check_scales(b.second,n,k,rb.value_or(OperandRecipe{std::get<1>(shared),std::get<2>(shared)}),segmented);
+    for (const auto& t : {x, w, a.second, b.second}) TORCH_CHECK(!overlaps(d,t), "Output overlaps an input");
+    int64_t c_stride = 0;
+    if (c) {
+        TORCH_CHECK(c->device() == d.device() && c->scalar_type() == d.scalar_type() && c->dim() == 2 &&
+                    c->size(1) == n && c->stride(1) == 1, "Invalid C dtype, device or columns");
+        const bool alias = c->data_ptr() == d.data_ptr() && c->sizes() == d.sizes() && c->strides() == d.strides();
+        const bool row = c->size(0) == 1 && !alias;
+        TORCH_CHECK((row && c->is_contiguous()) || (!row && c->sizes() == d.sizes()), "Invalid GEMM addend shape");
+        TORCH_CHECK(alias || !overlaps(*c,d), "C and D overlap");
+        c_stride = row ? 0 : c->stride(0);
+    }
+    if (!m || !n) return;
+    const char* kind = segmented ? "segmented_k256" : "raw_scaled_gemm";
+    DgProfParam prof;
+    if (profiling_enabled()) {
+        prof.set_dense_fused_params(kind,m,n,k,current_stream());
+        prof.add_params("a4",int(a4)).add_params("b4",int(b4)).add_params("with_c",int(c.has_value()))
+            .add_params("fp32_out",int(d.scalar_type() == torch::kFloat));
+    }
+    auto guard = show_gemm_ut(prof);
+    BlockArgs args{static_cast<const uint8_t*>(x.data_ptr()),static_cast<const uint8_t*>(w.data_ptr()),sa,sb,
+                   c ? c->data_ptr() : nullptr,d.data_ptr(),x.stride(0),w.stride(0),c_stride,d.stride(0),
+                   int(m),int(n),int(k)};
+    auto function = fmt::format("block_gemm<{}, {}, {}, {}>",segmented,a4,b4,d.scalar_type() == torch::kFloat ? "float" : "BF16");
+    DenseRuntime<BlockArgs>::run({{dim3((n+63)/64,(m+15)/16),dim3(128),0},kind,function,args});
+}
+
+static void register_apis(pybind11::module_& m) {
+    namespace py = pybind11;
+    // The preprocessed W4FA8 overload retains its original positional signature.
+    m.def("fp8_fp4_gemm_nt", [](const Pair& a, const Pair& b, const Tensor& d, const Addend& c,
+          const std::optional<Recipe>& recipe, const std::optional<OperandRecipe>& ra,
+          const std::optional<OperandRecipe>& rb) { raw_gemm(a,b,d,c,recipe,ra,rb,false); },
+          py::arg("a"),py::arg("b"),py::arg("d"),py::arg("c")=std::nullopt,py::arg("recipe")=std::nullopt,
+          py::arg("recipe_a")=std::nullopt,py::arg("recipe_b")=std::nullopt);
+    auto ex = m.def_submodule("experimental");
+    ex.def("bf16_gemm_nt_with_add_norm_n1024_k2816", [](const Tensor& a,const Tensor& b,const Tensor& gamma,
+           const Tensor& residual,const Tensor& d) { bf16_project(a,b,d,residual,gamma,std::nullopt); },
+           py::arg("a"),py::arg("b"),py::arg("gamma"),py::arg("residual"),py::arg("d"));
+    ex.def("bf16_gemm_nt_with_bias_add_norm_n1024_k1024", [](const Tensor& a,const Tensor& b,const Tensor& bias,
+           const Tensor& gamma,const Tensor& residual,const Tensor& d) { bf16_project(a,b,d,residual,gamma,bias); },
+           py::arg("a"),py::arg("b"),py::arg("bias"),py::arg("gamma"),py::arg("residual"),py::arg("d"));
+    ex.def("bf16_gemm_nt_with_swiglu_n5632_k1024", [](const Tensor& a,const Tensor& b,const Tensor& d) {
+        bf16_project(a,b,d,std::nullopt,std::nullopt,std::nullopt);
+    },py::arg("a"),py::arg("b"),py::arg("d"));
+    ex.def("fp8_gemm_nt_segmented_k256", [](const Pair& a,const Pair& b,const Tensor& d) {
+        raw_gemm(a,b,d,std::nullopt,Recipe{1,1,32},std::nullopt,std::nullopt,true);
+    },py::arg("a"),py::arg("b"),py::arg("d"));
+}
+}  // namespace deep_gemm::dense_fused
