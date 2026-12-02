@@ -151,7 +151,11 @@ def test_raw_default_recipe_and_inplace_fp32():
     b = torch.randn(n,k,device="cuda").to(torch.float8_e4m3fn)
     sa = torch.rand(m,2,device="cuda") + 0.25
     sb = torch.rand(1,2,device="cuda") + 0.25
-    expected = (a.float()*sa.repeat_interleave(128,1)) @ (b.float()*sb.repeat_interleave(128,1)).T
+    # Keep the reference independent of device BLAS and its TF32/FP32 math mode.
+    x = a.float().cpu().double()
+    w = b.float().cpu().double()
+    expected = ((x*sa.cpu().double().repeat_interleave(128,1)) @
+                (w*sb.cpu().double().repeat_interleave(128,1)).T).to(device="cuda", dtype=torch.float32)
     d = torch.empty_like(expected)
     dg.fp8_fp4_gemm_nt((a,sa),(b,sb),d)
     torch.testing.assert_close(d,expected,rtol=2e-4,atol=1e-4)
@@ -166,7 +170,7 @@ def test_raw_default_recipe_and_inplace_fp32():
     torch.testing.assert_close(d,expected+bias,rtol=2e-4,atol=1e-4)
     sb = torch.rand(n,1,device="cuda")
     dg.fp8_gemm_nt((a,sa[:,:1]),(b,sb),d,c=bias)
-    expected = (a.float()*sa[:,:1]) @ (b.float()*sb).T + bias
+    expected = ((x*sa[:,:1].cpu().double()) @ (w*sb.cpu().double()).T).to(d) + bias
     torch.testing.assert_close(d,expected,rtol=2e-4,atol=1e-4)
 
 
