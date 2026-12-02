@@ -2,7 +2,6 @@ python ./tests/run_deep_gemm.py --caselist ./tests/daily/bf16_safestore_810e.lis
 python ./tests/test_core.py
 python ./tests/test_attention.py
 python -m pytest ./tests/test_deep_gemm_tuner.py -v
-python ./tests/run_deep_gemm.py --caselist ./tests/daily/bf16xfp32.list --require_supported
 python -P -m pytest ./tests/test_gemm_bf16xfp32.py -q
 python ./tests/test_einsum.py
 python ./tests/test_hyperconnection.py

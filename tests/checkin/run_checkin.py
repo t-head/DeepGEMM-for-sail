@@ -21,18 +21,14 @@ import xml.etree.ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SUITES = {'ZW-810E': 'checkin_810e.list', 'ZW-M890P': 'checkin_890p.list'}
-BF16XFP32_CHECKIN = (
-    '-P -m pytest -q -s --disable-warnings -x tests/test_gemm_bf16xfp32.py '
-    '-k "signature or replay_parser or replay_requires_metadata or automatic_registration or rejects_invalid_inputs"'
-)
 SCRIPT_SUITES = {
     'ZW-810E': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py -k bf16',
-        BF16XFP32_CHECKIN,
+        '-P -m pytest -q -s --disable-warnings -x tests/test_gemm_bf16xfp32.py',
     ],
     'ZW-M890P': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py',
-        BF16XFP32_CHECKIN,
+        '-P -m pytest -q -s --disable-warnings -x tests/test_gemm_bf16xfp32.py',
     ],
     'ZW-M890P-MegaMoE': [
         '-m pytest -q -s --disable-warnings -x -k smoke tests/test_mega_moe.py',
