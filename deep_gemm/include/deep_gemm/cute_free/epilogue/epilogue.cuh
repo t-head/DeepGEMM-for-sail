@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <cutlass/array.h>
 #include <cutlass/bfloat16.h>
 #include <deep_gemm/cute_free/epilogue/epilogue_traits.cuh>
 
@@ -82,11 +83,22 @@ struct Epilogue {
       #pragma unroll
       for (int ni=0; ni<kMmasPerWarpN; ++ni) {
         #pragma unroll
-        for (int r=0; r<kAccumPerThread; ++r) {
+        for (int r=0; r<kAccumPerThread; r+=2) {
           const int m = first_m + mi*kMmaM + (r/2%2)*kHalfMmaM;
-          const int n = first_n + ni*kMmaN + (r/4)*kHalfMmaN + r%2;
-          if (m < max_row && (IsAlignedN || n < max_col))
-            accum[mi][ni][r] += float(residual[int64_t(m)*ldd+n]);
+          const int n = first_n + ni*kMmaN + (r/4)*kHalfMmaN;
+          if (m < max_row && (IsAlignedN || n < max_col)) {
+            const Element* ptr = residual + int64_t(m)*ldd + n;
+            if constexpr (UsePackedStore) {
+              // The packed-store contract guarantees pair alignment and even N.
+              using Pair = cutlass::AlignedArray<Element,2,2*sizeof(Element)>;
+              const auto pair = *reinterpret_cast<const Pair*>(ptr);
+              accum[mi][ni][r] += float(pair[0]);
+              accum[mi][ni][r+1] += float(pair[1]);
+            } else {
+              accum[mi][ni][r] += float(ptr[0]);
+              if (IsAlignedN || n+1 < max_col) accum[mi][ni][r+1] += float(ptr[1]);
+            }
+          }
         }
       }
     }

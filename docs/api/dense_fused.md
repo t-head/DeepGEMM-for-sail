@@ -28,15 +28,33 @@ row count and a multiple of four. The segmented interface requires S>0.
 Independent output storage is required except exact C=D dense accumulation.
 Explicit alpha, custom epilogues and FP8 output are outside the raw API.
 
-The two RMSNorm projections use the existing PPU BF16 GEMM with an FP32
-intermediate and a second kernel. That kernel first adds the optional bias
-and old residual, rounds once to BF16, and writes residual in place. It
-computes the RMS from the rounded row with epsilon 1e-6 and scales by gamma.
-SwiGLU uses the same FP32 projection path and applies SiLU(gate) times up
-before conversion to BF16. These PPU implementations allocate an FP32
-projection buffer. The raw and segmented paths instead use 16x16x32 E4M3
-MMA with per-block scaling. Packed E2M1 values are exactly recoded to E4M3.
-The segmented operand is addressed directly using the physical pitch.
+On PPU 1.5, dense BF16 NT with an independent row bias adds the bias to
+the FP32 accumulator in the tensor GEMM epilogue for M>2 and N>1, and in
+the SIMT GEMV store for covered full-budget M=1 shapes. Explicit configs,
+full-size C, exact C=D and other uncovered cases retain the existing
+FP32-product/addend path.
+
+For the fixed N=1024 norm projections, aligned residual, gamma and output
+enable two steps. First, the projection adds the optional column bias and
+old residual to the FP32 accumulator and writes the result to residual with
+one BF16 rounding. Second, one CTA per row loads that rounded value,
+reduces its squared norm and applies gamma with epsilon 1e-6. This removes
+the FP32 projection buffer for M>2 and covered full-budget M=1 GEMVs.
+The other shapes and alignments retain the separate FP32 projection.
+For aligned SwiGLU with M>=16, the dual-B mainloop loads an A tile once,
+accumulates the two halves of B in separate FP32 fragments, and writes
+SiLU(gate) times up to BF16 in the same launch. Smaller shapes use a
+separate projection and activation.
+
+Raw and segmented inputs share the 16x16x32 E4M3 MMA. For per-row packed
+K32 scales, four K steps use one 32-bit exponent word. With K divisible
+by 128 and N divisible by 16, suitably aligned vectors use this path.
+M=1 and K>=512 split K across four warps in a CTA. For M>=64, N divisible
+by 64 and vector-aligned input rows, four warps cooperate on a 64x64
+output tile and stage K128 blocks of values and scales in shared memory.
+Packed E2M1 codes expand exactly to E4M3 before MMA. The segmented path
+addresses the valid 256 values at their physical 384-byte pitch. FP32
+scales, other granularities and uncovered tails use the general kernel.
 
 Run `python -m pytest -q tests/test_dense_fused.py` for numerical checks.
 `python tests/test_dense_fused.py --m 1 128 512` additionally reports eager,

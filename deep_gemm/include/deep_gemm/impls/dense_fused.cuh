@@ -175,15 +175,17 @@ __device__ __forceinline__ float exponent_scale(uint32_t word, int byte) {
     return __uint_as_float(e == 0 ? 0x00400000u : e == 255 ? 0x7fc00000u : e << 23);
 }
 
-__device__ __forceinline__ uint32_t unpack_e2m1(uint32_t bits) {
-    uint32_t reg = 0;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t v = (bits >> (4*i)) & 15;
-        const uint32_t lut = (v & 4) ? 0x4c484440u : 0x3c383000u;
-        reg |= (((lut >> (8*(v & 3))) & 255) | ((v & 8) << 4)) << (8*i);
-    }
-    return reg;
+__device__ __forceinline__ uint32_t unpack_e2m1(uint16_t packed) {
+    // Spread four low nibbles into independent byte lanes.
+    uint32_t bits = (uint32_t(packed) | (uint32_t(packed) << 8)) & 0x00ff00ffu;
+    bits = (bits | (bits << 4)) & 0x0f0f0f0fu;
+    const uint32_t mag = bits & 0x07070707u;
+    const uint32_t ge_two = ((mag >> 1) | (mag >> 2)) & 0x01010101u;
+    const uint32_t nonzero = (mag | ge_two) & 0x01010101u;
+    // E4M3 magnitude is 0 for zero, 0x30 for 0.5, and 0x30+4*mag
+    // for codes 2..7. Each result fits its byte, including negative zero.
+    const uint32_t magnitude = nonzero * 0x30u + ((mag & (ge_two * 0xffu)) << 2);
+    return ((bits & 0x08080808u) << 4) | magnitude;
 }
 
 template <bool FP4>

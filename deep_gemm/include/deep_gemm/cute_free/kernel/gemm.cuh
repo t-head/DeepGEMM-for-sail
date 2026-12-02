@@ -121,6 +121,15 @@ struct GemmKernel {
   };
 
   static constexpr int SharedStorageSize = sizeof(SharedStorage);
+  template <bool RowBias, bool AddResidual>
+  static __device__ __forceinline__ void store_result(
+      Params const& p, int m, int n, int warp_row, int warp_col, int lane, ElementOutput const* bias,
+      float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
+    if constexpr (RowBias) Epilogue::add_row_bias(n, warp_col, lane, p.N, bias, accum);
+    if constexpr (AddResidual) Epilogue::add_residual(m, n, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, accum);
+    Epilogue::store(m, n, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, accum);
+  }
+
   static constexpr int MaxThreadsPerBlock = kThreads;
   static constexpr int MinBlocksPerMultiprocessor = 1;
 
@@ -165,11 +174,7 @@ struct GemmKernel {
                     m_offset, n_offset, accum);
       WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
       if (warp_k == 0) {
-        if constexpr (RowBias) Epilogue::add_row_bias(n_offset,warp_col,lane,params.N,bias,accum);
-        if constexpr (AddResidual) Epilogue::add_residual(m_offset,n_offset,warp_row,warp_col,lane,
-            params.ptr_D,params.ldd,params.M,params.N,accum);
-        Epilogue::store(m_offset, n_offset, warp_row, warp_col, lane,
-                        params.ptr_D, params.ldd, params.M, params.N, accum);
+        store_result<RowBias,AddResidual>(params, m_offset, n_offset, warp_row, warp_col, lane, bias, accum);
       }
     } else if constexpr (OverlapPrologue) {
       // --- Overlap path: hoist first tile's stage-0 G2S, then interleave
@@ -200,11 +205,7 @@ struct GemmKernel {
 
         // Epilogue (NoTsm: no SMEM usage, safe to run with G2S in flight)
         if (warp_k == 0) {
-          if constexpr (RowBias) Epilogue::add_row_bias(n_offset,warp_col,lane,params.N,bias,accum);
-          if constexpr (AddResidual) Epilogue::add_residual(m_offset,n_offset,warp_row,warp_col,lane,
-              params.ptr_D,params.ldd,params.M,params.N,accum);
-          Epilogue::store(m_offset, n_offset, warp_row, warp_col, lane,
-                          params.ptr_D, params.ldd, params.M, params.N, accum);
+          store_result<RowBias,AddResidual>(params, m_offset, n_offset, warp_row, warp_col, lane, bias, accum);
         }
         m_offset = m_next;
         n_offset = n_next;
@@ -220,11 +221,7 @@ struct GemmKernel {
                       m_offset, n_offset, accum);
         WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
         if (warp_k == 0) {
-          if constexpr (RowBias) Epilogue::add_row_bias(n_offset,warp_col,lane,params.N,bias,accum);
-          if constexpr (AddResidual) Epilogue::add_residual(m_offset,n_offset,warp_row,warp_col,lane,
-              params.ptr_D,params.ldd,params.M,params.N,accum);
-          Epilogue::store(m_offset, n_offset, warp_row, warp_col, lane,
-                          params.ptr_D, params.ldd, params.M, params.N, accum);
+          store_result<RowBias,AddResidual>(params, m_offset, n_offset, warp_row, warp_col, lane, bias, accum);
         }
       }
     }
