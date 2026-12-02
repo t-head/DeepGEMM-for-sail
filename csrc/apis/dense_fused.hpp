@@ -62,6 +62,14 @@ static void bf16_project(const Tensor& a, const Tensor& b, const Tensor& d,
     DgProfParam prof;
     if (profiling_enabled()) prof.set_dense_fused_params(kind, m, n, k, current_stream());
     auto guard = show_gemm_ut(prof);
+    // The dual-B pipeline loads A once for paired gate/up tiles and writes
+    // SiLU(gate)*up directly from its two FP32 accumulator fragments.
+    if (!norm && m >= 16 && reinterpret_cast<uintptr_t>(a.data_ptr())%16 == 0 &&
+        reinterpret_cast<uintptr_t>(b.data_ptr())%16 == 0 && reinterpret_cast<uintptr_t>(d.data_ptr())%4 == 0) {
+        bf16xfp32_gemm_cute_free_impl<cutlass::bfloat16_t>(
+            a,b.narrow(0,0,n/2),b.narrow(0,n/2,n/2),d,0.0,int(m),n/2,k,std::nullopt,true);
+        return;
+    }
     auto z = torch::empty({m,n}, a.options().dtype(torch::kFloat));
     // Shapes, dtype, device, layout and disjoint output have been checked above.
     bf16_gemm(a,b,z,int(m),n,k);

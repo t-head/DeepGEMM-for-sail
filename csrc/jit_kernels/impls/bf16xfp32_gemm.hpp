@@ -71,6 +71,7 @@ public:
         int decode_split_k;
         bool packed_store, cta_k, one_tile;
         int k_order;
+        bool swiglu = false;
     };
 
     struct Args {
@@ -86,7 +87,7 @@ public:
             i.num_stages, i.gemm_type, i.kernel_name, i.early_g2s, i.mma_s2r_overlap,
             i.overlap_prologue, i.valid_epilogue, i.packed_dual_n, i.static_router,
             i.static_stages, i.decode_split_k, i.packed_store, i.cta_k,
-            i.one_tile, i.k_order, p.N % i.block_n == 0,
+            i.one_tile, i.k_order, i.swiglu, p.N % i.block_n == 0,
             i.static_router ? p.M : 0, i.static_router ? p.N : 0, i.static_router ? p.K : 0);
     }
 
@@ -117,7 +118,7 @@ __launch_bounds__(deep_gemm::Kernel::MaxThreadsPerBlock, 1)
 __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
   extern __shared__ char smem[];
   deep_gemm::Kernel kernel;
-  kernel(params, smem);
+  {27}
 }}
 )",
             info.gemm_type,
@@ -136,7 +137,8 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
             info.static_router ? args.kernel_params.K : 0,
             info.static_stages ? 1 : 0, info.decode_split_k,
             int(info.packed_store), int(info.packed_store && info.cta_k),
-            int(info.packed_store && info.one_tile), info.packed_store ? info.k_order : 0);
+            int(info.packed_store && info.one_tile), info.packed_store ? info.k_order : 0,
+            info.swiglu ? "kernel.operator()<true>(params, smem);" : "kernel(params, smem);");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -355,10 +357,10 @@ template <typename ElementOutput>
 static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch::Tensor& w_high,
                                           const torch::Tensor& w_low, const torch::Tensor& out,
                                           const double& scale, const int& m, const int& n, const int& k,
-                                          std::optional<ConfigTuple> configs = std::nullopt) {
+                                          std::optional<ConfigTuple> configs = std::nullopt, bool swiglu = false) {
     int num_sms = get_num_sms();
     const dual_b::ExactKey key{m, n, k, out.scalar_type(), get_ppu_arch(), num_sms};
-    const auto* exact = dual_b::exact_config(key, configs.has_value(), get_env<int>("DG_JIT_USE_HGRTC", 0));
+    const auto* exact = swiglu ? nullptr : dual_b::exact_config(key, configs.has_value(), get_env<int>("DG_JIT_USE_HGRTC", 0));
     const bool cta_k = exact && exact->has(dual_b::CtaK);
     const bool packed_store = exact && exact->has(dual_b::PackedStore);
     const bool packed_dual_n = exact && exact->has(dual_b::PackedN);
@@ -452,7 +454,7 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
     DG_HOST_ASSERT(!exact || (grid.x <= output_tiles && (!exact->has(dual_b::OneTile) || grid.x == output_tiles)));
 
     // Output dtype is part of the JIT cache key (separate kernel name).
-    std::string kernel_name = "bf16xfp32_gemm_cute_free";
+    std::string kernel_name = swiglu ? "bf16_swiglu_dual_b" : "bf16xfp32_gemm_cute_free";
     if (std::is_same_v<ElementOutput, float>) kernel_name += "_fp32";
     if (packed_dual_n) kernel_name += "_packed_dual_n";
     if (static_router) kernel_name += "_static_router_m" + std::to_string(m);
@@ -468,7 +470,7 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
                         "Normal", kernel_name, early_g2s, mma_s2r_overlap,
                         overlap_prologue, valid_epilogue, packed_dual_n, static_router, static_stages,
                         decode_split_k, packed_store, cta_k,
-                        exact && exact->has(dual_b::OneTile), exact ? exact->k_order : 0},
+                        exact && exact->has(dual_b::OneTile), exact ? exact->k_order : 0, swiglu},
         .launch_args = {grid, block, SMSIZE},
         .kernel_params = hparams,
     };
@@ -481,7 +483,7 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
     const auto& stream = current_stream();
 
     DgProfParam dg_prof_params;
-    if (deep_gemm::profiling_enabled()) {
+    if (!swiglu && deep_gemm::profiling_enabled()) {
         dg_prof_params.set_params(kGemmType, false, std::string("bf16xfp32"), 1, m, n, k, 0, nullptr, stream);
         dg_prof_params.add_params("scale", fmt::format("{:.17g}", scale));
         dg_prof_params.add_params("use_fp32_output", std::is_same_v<ElementOutput, float>);
