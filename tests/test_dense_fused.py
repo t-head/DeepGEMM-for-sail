@@ -161,6 +161,14 @@ def test_raw_default_recipe_and_inplace_fp32():
     with pytest.raises(RuntimeError):
         dg.fp8_fp4_gemm_nt((a,sa),(b,sb),d,c=d[:1])
 
+    bias = torch.randn(1,n,device="cuda")
+    dg.fp8_gemm_nt((a,sa),(b,sb),d,c=bias)
+    torch.testing.assert_close(d,expected+bias,rtol=2e-4,atol=1e-4)
+    sb = torch.rand(n,1,device="cuda")
+    dg.fp8_gemm_nt((a,sa[:,:1]),(b,sb),d,c=bias)
+    expected = (a.float()*sa[:,:1]) @ (b.float()*sb).T + bias
+    torch.testing.assert_close(d,expected,rtol=2e-4,atol=1e-4)
+
 
 def test_segmented_rejects_tight_pitch():
     a, _ = packed_operand(3,256,False)

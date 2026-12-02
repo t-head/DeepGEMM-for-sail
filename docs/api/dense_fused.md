@@ -17,6 +17,9 @@ The three-argument positional call selects the raw path for E4M3 or packed
 int8 weights and the existing W4FA8 path for prepared uint8 weights. The
 legacy configs and inv_scale keywords remain available. The raw path accepts K
 multiples of 32. A joint recipe specifies row, column and K scale granularities.
+On PPU 1.5 the existing `fp8_gemm_nt` spelling also accepts a row bias with
+E4M3 inputs. It recognizes the legacy FP32 per-token scales as well as block
+scales. The row-bias kernel selects its own tile.
 Alternatively pass both `recipe_a=(rows_a,k_a)` and `recipe_b=(rows_b,k_b)`.
 The supported K granularities are 32 and 128. Raw FP32 scales are
 multiplicative. The packed layout contains four UE8M0 exponents per int32;
