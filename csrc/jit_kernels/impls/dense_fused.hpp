@@ -18,7 +18,7 @@ struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
 #include <deep_gemm/impls/dense_fused.cuh>
 using namespace deep_gemm::dense_fused;
 static_assert(sizeof({}) == {});
-extern "C" __global__ void {}({} p) {{ {}(p); }}
+extern "C" __global__ void {}({} p) {{ deep_gemm::dense_fused::{}(p); }}
 )", type, sizeof(Params), args.name, type, args.function);
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {

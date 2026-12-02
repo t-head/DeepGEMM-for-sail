@@ -8,6 +8,12 @@
 # Sections are split per UT type; append new cases under the matching section.
 
 # ============ DenseGemm ============
+DenseFused,data_type:bf16,variant:dense_bf16_bias,m:1,n:1024,k:1024
+DenseFused,data_type:bf16,variant:add_norm,m:17,n:1024,k:2816
+DenseFused,data_type:bf16,variant:bias_add_norm,m:17,n:1024,k:1024
+DenseFused,data_type:bf16,variant:swiglu,m:17,n:5632,k:1024
+DenseFused,data_type:bf16,variant:raw_scaled_gemm,m:17,n:80,k:256,a4:0,b4:1,with_c:1,fp32_out:1
+DenseFused,data_type:bf16,variant:segmented_k256,m:17,n:80,k:512
 
 # --- DenseGemm / BF16xFP32 dual-B fusion ---
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:0

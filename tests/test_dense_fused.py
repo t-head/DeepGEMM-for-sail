@@ -1,0 +1,178 @@
+import argparse
+import csv
+import statistics
+import sys
+
+import pytest
+import torch
+import deep_gemm as dg
+
+
+def packed_operand(rows, k, fp4, gran=32):
+    # Vary exponents across both rows and K groups to expose lane/scale swaps.
+    device = "cuda"
+    groups = (k + gran - 1) // gran
+    exps = torch.randint(124, 131, (rows, groups), device=device, dtype=torch.int32)
+    cols = (groups + 3) // 4
+    padded = torch.nn.functional.pad(exps, (0, 4 * cols - groups), value=127)
+    word = torch.zeros((rows, cols), device=device, dtype=torch.int32)
+    for i in range(4):
+        word |= padded[:, i::4] << (i * 8)
+    sf = torch.empty_strided(word.shape, (1, max(4, (rows+3)//4*4)), dtype=word.dtype, device=device)
+    sf.copy_(word)
+    if fp4:
+        bits = torch.randint(0, 16, (rows,k), device=device, dtype=torch.int32)
+        lut = torch.tensor([0,.5,1,1.5,2,3,4,6], device=device)
+        decoded = lut[(bits & 7).long()] * torch.where(bits < 8, 1., -1.)
+        q = (bits[:,::2] | (bits[:,1::2] << 4)).to(torch.int8)
+    else:
+        q = torch.randn(rows,k,device=device).to(torch.float8_e4m3fn)
+        decoded = q.float()
+    return (q,sf), decoded * torch.exp2((exps-127).float()).repeat_interleave(gran,1)[:,:k]
+
+
+def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True):
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    size_n = n // 2 if kind == "swiglu" else n
+    out = torch.empty(m,size_n,device="cuda",dtype=torch.float32 if fp32 else torch.bfloat16)
+    bias = torch.randn(1,n,device="cuda",dtype=out.dtype)
+    arrays = [out]
+    reset = lambda: None
+    if kind in ("raw_scaled_gemm","segmented_k256"):
+        a, x = packed_operand(m,k,a4)
+        b, w = packed_operand(n,k,b4)
+        arrays.extend((*a,*b))
+        if kind == "segmented_k256":
+            s = k // 256
+            storage = torch.full((m,s,384),float("nan"),device="cuda",dtype=a[0].dtype)
+            segmented = storage[:,:,:256]
+            segmented.copy_(a[0].view(m,s,256))
+            run = lambda: dg.experimental.fp8_gemm_nt_segmented_k256((segmented,a[1]),b,out)
+        else:
+            if with_c:
+                arrays.append(bias)
+            run = lambda: dg.fp8_fp4_gemm_nt(a,b,out,c=bias if with_c else None,recipe=(1,1,32))
+        ref = x @ w.T
+        if kind == "raw_scaled_gemm" and with_c:
+            ref += bias.float()
+    else:
+        a = torch.randn(m,k,**opts)
+        b = torch.randn(n,k,**opts)
+        arrays.extend((a,b))
+        z = a.float() @ b.float().T
+        if kind == "dense_bf16_bias":
+            arrays.append(bias)
+            run = lambda: dg.bf16_gemm_nt(a,b,out,c=bias)
+            ref = z + bias.float()
+        elif kind == "swiglu":
+            run = lambda: dg.experimental.bf16_gemm_nt_with_swiglu_n5632_k1024(a,b,out)
+            g,u = z.chunk(2,dim=1)
+            ref = torch.nn.functional.silu(g)*u
+        else:
+            assert kind in ("add_norm","bias_add_norm")
+            residual = torch.randn_like(out)
+            initial = residual.clone()
+            gamma = torch.randn(n,**opts)
+            arrays.extend((gamma,residual,residual))
+            if kind == "add_norm":
+                run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm_n1024_k2816(a,b,gamma,residual,out)
+            else:
+                arrays.append(bias)
+                run = lambda: dg.experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024(a,b,bias[0],gamma,residual,out)
+                z += bias.float()
+            r = (z + initial.float()).bfloat16()
+            reset = lambda: residual.copy_(initial)
+            ref = r.float()*torch.rsqrt(r.float().square().mean(-1,keepdim=True)+1e-6)*gamma.float()
+
+    def check():
+        def compare(actual, target):
+            target = target.to(actual.dtype).float()
+            actual = actual.float()
+            error = (actual-target).square().sum()/(actual.square()+target.square()).sum().clamp_min(1e-20)
+            assert error.item() < 1e-5, (kind,m,n,k,error.item())
+        reset()
+        run()
+        compare(out,ref)
+        if kind in ("add_norm","bias_add_norm"):
+            compare(residual,r)
+        if kind == "segmented_k256":
+            expected = torch.empty_like(out)
+            dg.fp8_fp4_gemm_nt(a,b,expected,c=None,recipe=(1,1,32))
+            assert torch.equal(out,expected)
+    return run, reset, check, sum(t.numel()*t.element_size() for t in arrays)
+
+
+def replay_case(fields):
+    torch.backends.cuda.matmul.allow_tf32 = False
+    _,_,check,_ = make_case(fields["variant"],int(fields["m"]),int(fields["n"]),int(fields["k"]),
+                            bool(int(fields.get("a4",0))),bool(int(fields.get("b4",0))),
+                            bool(int(fields.get("fp32_out",0))),bool(int(fields.get("with_c",1))))
+    check()
+
+
+SHAPES = [
+    ("dense_bf16_bias",1024,1024,False,False), ("add_norm",1024,2816,False,False),
+    ("bias_add_norm",1024,1024,False,False), ("swiglu",5632,1024,False,False),
+    ("raw_scaled_gemm",5120,3072,False,False), ("raw_scaled_gemm",5120,3072,False,True),
+    ("raw_scaled_gemm",5120,3072,True,True), ("segmented_k256",5120,3072,False,False),
+]
+
+
+@pytest.mark.parametrize("m",[1,17])
+@pytest.mark.parametrize("kind,n,k,a4,b4",SHAPES)
+def test_contract(kind,n,k,a4,b4,m):
+    torch.backends.cuda.matmul.allow_tf32 = False
+    make_case(kind,m,n,k,a4,b4)[2]()
+
+
+def test_bf16_alias_and_empty_k():
+    a = torch.empty((3,0),device="cuda",dtype=torch.bfloat16)
+    b = a.new_empty((128,0))
+    bias = torch.randn((1,128),device="cuda",dtype=torch.float32)
+    d = torch.empty((3,128),device="cuda",dtype=bias.dtype)
+    dg.bf16_gemm_nt(a,b,d,c=bias)
+    assert torch.equal(d,bias.expand_as(d))
+    before = d[:1].clone()
+    dg.bf16_gemm_nt(a[:1],b,d[:1],c=d[:1])
+    assert torch.equal(d[:1],before)
+    with pytest.raises(RuntimeError):
+        dg.bf16_gemm_nt(a,b,d,c=d[1:2])
+
+
+def benchmark():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--m",nargs="+",type=int,default=[1,128,512])
+    parser.add_argument("--warmup",type=int,default=5)
+    parser.add_argument("--samples",type=int,default=21)
+    args = parser.parse_args()
+    torch.manual_seed(7)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    writer = csv.writer(sys.stdout,lineterminator="\n")
+    writer.writerow(["op","precision","m","n","k","median_us","min_us","tflops","logical_GBs","logical_bytes"])
+    for kind,n,k,a4,b4 in SHAPES:
+        for m in args.m:
+            run,reset,check,nbytes = make_case(kind,m,n,k,a4,b4)
+            check()
+            for _ in range(args.warmup):
+                reset()
+                run()
+            torch.cuda.synchronize()
+            # Reset is enqueued before the start event on the same stream.
+            samples = []
+            for _ in range(args.samples):
+                start,end = torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+                reset()
+                start.record()
+                run()
+                end.record()
+                samples.append((start,end))
+            torch.cuda.synchronize()
+            us = [s.elapsed_time(e)*1000 for s,e in samples]
+            t = statistics.median(us)
+            precision = ("fp4x4" if a4 else "fp8x4" if b4 else "fp8x8") if kind in ("raw_scaled_gemm","segmented_k256") else "bf16"
+            writer.writerow([kind,precision,m,n,k,t,min(us),2*m*n*k/t/1e6,nbytes/t/1e3,nbytes])
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    benchmark()

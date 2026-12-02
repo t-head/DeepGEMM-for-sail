@@ -6,6 +6,10 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ## unreleased
 
+- Dense BF16 NT GEMM supports broadcasting a contiguous row bias. M890 adds
+  raw block-scaled FP8/FP4 GEMM with optional row bias, two BF16 residual RMSNorm
+  projections, a BF16 SwiGLU projection, and segmented K256 FP8 GEMM.
+
 ### Changed
 
 - **M890 FP4 AVG output**: non-paged and paged H4/H8 AVG now return BF16 only.
