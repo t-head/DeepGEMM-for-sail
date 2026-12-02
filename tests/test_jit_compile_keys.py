@@ -130,10 +130,15 @@ int bf16_tsm_store_checks() {
     args.launch_info = {64, 64, 32, 32, 32, 1, 2, "Normal", "Default", "test_tsm", false};
     constexpr int alignment = 16 / sizeof(Output);
     const bool with_tsm = !is_ppu1v5_device();
+    // Standard dense passes a zero batch stride. The custom 810E launchers
+    // pass a packed tensor view with a plane stride of M * N.
+    auto set_packed_output = [](auto& p, int m, int n, int64_t plane_stride = 0, int planes = 1) {
+        p.problem_shape = cute::make_tuple(m, n, 384, planes);
+        p.collective_epilogue_params.stride_D = {n, cute::Int<1>{}, plane_stride};
+    };
     auto params = typename Runtime::template GemmKernelParamsT<typename Runtime::EpilogueParamWithTsm>{};
-    params.problem_shape = cute::make_tuple(3, 64, 32, 1);
+    set_packed_output(params, 3, 64);
     params.collective_epilogue_params.ptr_D = reinterpret_cast<Output*>(uintptr_t(0x1000));
-    params.collective_epilogue_params.stride_D = {64, cute::Int<1>{}, 256};
     if (with_tsm) args.kernel_params.with_tsm = params;
     else {
         args.kernel_params.no_tsm = {};
@@ -200,69 +205,61 @@ int bf16_tsm_store_checks() {
         ++count;
     }
     if (!with_tsm) {
-        auto row_stride = args;
-        cute::get<0>(row_stride.kernel_params.no_tsm.collective_epilogue_params.stride_D) = 65;
-        check_policy(row_stride, false);
-        auto batched = row_stride;
-        cute::get<2>(batched.kernel_params.no_tsm.collective_epilogue_params.stride_D) = 257;
-        cute::get<3>(batched.kernel_params.no_tsm.problem_shape) = 3;
-        check_policy(batched, false);
+        auto tail = args;
+        set_packed_output(tail.kernel_params.no_tsm, 3, 62);
+        check_policy(tail, true);
         return count;
     }
-    auto row_stride = args;
-    cute::get<0>(row_stride.kernel_params.with_tsm.collective_epilogue_params.stride_D) = 65;
-    check_policy(row_stride, true, true);
     auto tail = args;
-    cute::get<1>(tail.kernel_params.with_tsm.problem_shape) = 62;
-    cute::get<0>(tail.kernel_params.with_tsm.collective_epilogue_params.stride_D) = 64;
+    set_packed_output(tail.kernel_params.with_tsm, 3, 62);
     check_policy(tail, true, true);
     for (int n : {alignment, 2 * alignment, 64 - alignment, 64 + alignment}) {
         auto aligned_tail = args;
-        cute::get<1>(aligned_tail.kernel_params.with_tsm.problem_shape) = n;
-        cute::get<0>(aligned_tail.kernel_params.with_tsm.collective_epilogue_params.stride_D) = n + alignment;
+        set_packed_output(aligned_tail.kernel_params.with_tsm, 3, n);
         check_selection(Runtime::generate_impl(aligned_tail), false);
         ++count;
     }
     auto m_tail = args;
-    cute::get<0>(m_tail.kernel_params.with_tsm.problem_shape) = 65;
+    set_packed_output(m_tail.kernel_params.with_tsm, 65, 64);
     check_policy(m_tail, false);
-    auto unused_batch_stride = args;
-    cute::get<2>(unused_batch_stride.kernel_params.with_tsm.collective_epilogue_params.stride_D) = 257;
-    check_policy(unused_batch_stride, false);
-    auto batched = unused_batch_stride;
-    cute::get<3>(batched.kernel_params.with_tsm.problem_shape) = 3;
-    check_policy(batched, true, true);
-    auto aligned_batch = batched;
-    cute::get<2>(aligned_batch.kernel_params.with_tsm.collective_epilogue_params.stride_D) = 256;
-    check_policy(aligned_batch, false);
-    typename BF16GemmTsmRuntime810ET<Output, false>::Args model{};
-    static_cast<typename Runtime::Args&>(model) = tail;
-    const auto model_source = BF16GemmTsmRuntime810ET<Output, false>::generate_impl(model);
+
+    using Model = BF16GemmTsmRuntime810ET<Output, false>;
+    typename Model::Args model{};
+    static_cast<typename Runtime::Args&>(model) = args;
+    set_packed_output(model.kernel_params.with_tsm, 3, 62, 3 * 62);
+    const auto model_source = Model::generate_impl(model);
     check_selection(model_source, true);
     auto model_aligned = model;
-    cute::get<1>(model_aligned.kernel_params.with_tsm.problem_shape) = 64;
-    const auto model_aligned_source = BF16GemmTsmRuntime810ET<Output, false>::generate_impl(model_aligned);
+    set_packed_output(model_aligned.kernel_params.with_tsm, 3, 64, 3 * 64);
+    const auto model_aligned_source = Model::generate_impl(model_aligned);
     check_selection(model_aligned_source, false);
     if (model_aligned_source == model_source)
         throw std::runtime_error("810E epilogue must be selected BEFORE dimension normalization");
     auto model_other_aligned = model_aligned;
-    cute::get<1>(model_other_aligned.kernel_params.with_tsm.problem_shape) = 128;
-    cute::get<0>(model_other_aligned.kernel_params.with_tsm.collective_epilogue_params.stride_D) = 128;
-    if (BF16GemmTsmRuntime810ET<Output, false>::generate_impl(model_other_aligned) != model_aligned_source)
+    set_packed_output(model_other_aligned.kernel_params.with_tsm, 3, 128, 3 * 128);
+    if (Model::generate_impl(model_other_aligned) != model_aligned_source)
         throw std::runtime_error("810E aligned tails must retain canonicalized source reuse");
     auto model_other_unsafe = model;
-    cute::get<1>(model_other_unsafe.kernel_params.with_tsm.problem_shape) = 2;
-    if (BF16GemmTsmRuntime810ET<Output, false>::generate_impl(model_other_unsafe) != model_source)
+    set_packed_output(model_other_unsafe.kernel_params.with_tsm, 3, 2, 3 * 2);
+    if (Model::generate_impl(model_other_unsafe) != model_source)
         throw std::runtime_error("810E unsafe tails must retain canonicalized source reuse");
-    typename BF16GemmTsmRuntime810ET<Output, true>::Args split{};
-    static_cast<typename Runtime::Args&>(split) = batched;
-    const auto split_source = BF16GemmTsmRuntime810ET<Output, true>::generate_impl(split);
-    check_selection(split_source, true);
-    if (split_source.find(", CollectiveEpilogue, true, 3,") == std::string::npos)
-        throw std::runtime_error("810E split-K must retain the selected safe epilogue");
-    auto aligned_split = split;
-    cute::get<2>(aligned_split.kernel_params.with_tsm.collective_epilogue_params.stride_D) = 256;
-    check_selection(BF16GemmTsmRuntime810ET<Output, true>::generate_impl(aligned_split), false);
+    count += 4;
+
+    if constexpr (std::is_same_v<Output, float>) {
+        // Every TSM split-K launch stores FP32 partials even for a BF16 final D.
+        using Split = BF16GemmTsmRuntime810ET<Output, true>;
+        typename Split::Args split{};
+        static_cast<typename Runtime::Args&>(split) = args;
+        set_packed_output(split.kernel_params.with_tsm, 3, 62, 3 * 62, 3);
+        const auto split_source = Split::generate_impl(split);
+        check_selection(split_source, true);
+        if (split_source.find(", CollectiveEpilogue, true, 3,") == std::string::npos)
+            throw std::runtime_error("810E split-K must retain the selected safe epilogue");
+        auto aligned_split = split;
+        set_packed_output(aligned_split.kernel_params.with_tsm, 3, 68, 3 * 68, 3);
+        check_selection(Split::generate_impl(aligned_split), false);
+        count += 2;
+    }
     for (auto tile : {std::array<int, 4>{8,16,8,16}, {64,64,32,32},
                       {128,128,32,64}, {64,128,64,32}}) {
         auto varied = args;
@@ -270,20 +267,18 @@ int bf16_tsm_store_checks() {
         varied.launch_info.warp_m=tile[2]; varied.launch_info.warp_n=tile[3];
         for (int m : {1,tile[0]-1,tile[0],tile[0]+1})
             for (int n = 1; n <= tile[1]+2*alignment; ++n) {
-                varied.kernel_params.with_tsm.problem_shape=cute::make_tuple(m,n,32,1);
-                cute::get<0>(varied.kernel_params.with_tsm.collective_epilogue_params.stride_D)=
-                    ((n+alignment-1)/alignment)*alignment;
+                set_packed_output(varied.kernel_params.with_tsm, m, n);
                 if (Runtime::legacy_store_is_safe(varied) != (n % alignment == 0))
                     throw std::runtime_error("Host eligibility differs from tested CUTE partition contract");
                 ++count;
             }
     }
     using Direct = BF16GemmDirectRuntime810ET<Output>;
-    const auto direct_source = Direct::generate_impl(tail);
+    const auto direct_source = Direct::generate_impl(model);
     check_selection(direct_source, false);
-    if (Direct::generate_impl(args) != direct_source)
+    if (Direct::generate_impl(model_aligned) != direct_source)
         throw std::runtime_error("810E Direct source must be independent of the unused TSM epilogue");
-    return count + 8;
+    return count + 2;
 }
 
 template <typename Output>

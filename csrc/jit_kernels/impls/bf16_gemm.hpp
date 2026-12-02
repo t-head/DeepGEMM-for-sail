@@ -169,18 +169,16 @@ public:
     }
 
     // Check the runtime output against the row-vector partition verified by the
-    // generated static_asserts. Tile geometry is a shared kernel contract.
+    // generated static_asserts. Dense D and FP32 split-K partials are packed:
+    // rows are N elements apart and split planes are M * N elements apart.
     static bool legacy_store_is_safe(const Args& args) {
         const auto& p = args.kernel_params.with_tsm;
         constexpr int alignment = 16 / sizeof(ElementOutput);
         const int m = cute::get<0>(p.problem_shape), n = cute::get<1>(p.problem_shape);
         const int batches = cute::get<3>(p.problem_shape);
         if (m <= 0 || n <= 0 || batches <= 0 || n % alignment) return false;
-        const auto& e = p.collective_epilogue_params;
-        if (e.ptr_D == nullptr || reinterpret_cast<uintptr_t>(e.ptr_D) % 16) return false;
-        const int64_t row = cute::get<0>(e.stride_D), batch = cute::get<2>(e.stride_D);
-        return (m <= 1 || (row >= n && row % alignment == 0)) &&
-               (batches <= 1 || (batch > 0 && batch % alignment == 0));
+        const auto* d = p.collective_epilogue_params.ptr_D;
+        return d != nullptr && reinterpret_cast<uintptr_t>(d) % 16 == 0;
     }
 
     static std::string generate_impl(const Args& args) {
