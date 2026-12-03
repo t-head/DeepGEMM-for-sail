@@ -32,6 +32,7 @@ SCRIPT_SUITES = {
     ],
     'ZW-M890P': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py',
+        '-P -m pytest -q -s --disable-warnings -x tests/test_bf16_buffered_output.py',
         BF16XFP32_CHECKIN,
     ],
     'ZW-M890P-MegaMoE': [

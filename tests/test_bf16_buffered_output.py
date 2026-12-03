@@ -1,0 +1,149 @@
+"""Qualified buffered BF16 overwrite, routing boundaries, and graph updates."""
+import os
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+import torch
+import deep_gemm as dg
+
+
+@pytest.fixture(autouse=True)
+def full_m890(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip('requires M890')
+    p = torch.cuda.get_device_properties(0)
+    if p.name != 'ZW-M890P' or p.multi_processor_count != 39:
+        pytest.skip('qualified full 39-CU M890 required')
+    old = dg.get_num_sms()
+    dg.set_num_sms(39)
+    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT', '1')
+    monkeypatch.setenv('DG_BF16_ADAPTIVE', '1')
+    torch.backends.cuda.matmul.allow_tf32 = False
+    yield
+    dg.set_num_sms(old)
+
+
+def inputs(n, k, offset=64):
+    torch.manual_seed(390)
+    a = torch.randn(27280*k+offset, device='cuda', dtype=torch.bfloat16)[offset:].view(27280,k)
+    b = torch.randn(n*k+offset, device='cuda', dtype=torch.bfloat16)[offset:].view(n,k)
+    return a,b
+
+
+def output(n, dtype=torch.bfloat16, offset=64):
+    storage = torch.full((27280*n+offset+64,), -123, device='cuda', dtype=dtype)
+    return storage, storage[offset:offset+27280*n].view(27280,n)
+
+
+def check(a, b, d, storage, offset=64):
+    assert torch.isfinite(d).all().item(), 'partial/no-op overwrite'
+    assert (storage[:offset] == -123).all().item()
+    assert (storage[offset+d.numel():] == -123).all().item()
+    bf = b.float()
+    numerator = torch.zeros((), device='cuda', dtype=torch.float64)
+    denominator = torch.zeros_like(numerator)
+    for lo in range(0,27280,256):
+        expected = (a[lo:lo+256].float() @ bf.T).to(d.dtype).float()
+        numerator += (d[lo:lo+256].float()-expected).square().sum(dtype=torch.float64)
+        denominator += expected.square().sum(dtype=torch.float64)
+    assert (numerator/denominator).sqrt().item() < (1e-4 if d.dtype == torch.float32 else .004)
+
+
+def route(a,b,d,buffered,configs=None):
+    # Compile outside profiling, then assert the selected kernel rather than
+    # inferring routing from an accuracy pass or a populated cache directory.
+    dg.bf16_gemm_nt(a,b,d,configs=configs)
+    d.fill_(float('nan'))
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        dg.bf16_gemm_nt(a,b,d,configs=configs)
+        torch.cuda.synchronize()
+    names = [ev.key for ev in prof.key_averages()]
+    assert any('bf16_deep_gemm' in name for name in names), names
+    assert any('_buffered_output' in name for name in names) == buffered, names
+
+
+@pytest.mark.parametrize('n,k', [(14336,3072),(3072,14336)])
+def test_buffered_overwrite_and_graph(n,k,monkeypatch):
+    a,b = inputs(n,k)
+    storage,d = output(n)
+    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
+    dg.bf16_gemm_nt(a,b,d)
+    baseline = d.clone()
+    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','1')
+    route(a,b,d,True)
+    assert torch.equal(d,baseline), 'changed BF16 accumulation/rounding'
+    check(a,b,d,storage)
+    # New content, nondefault stream, reused storage and a repeated graph.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        dg.bf16_gemm_nt(a,b,d)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        dg.bf16_gemm_nt(a,b,d)
+    for _ in range(2):
+        a.mul_(.5); b.add_(.25); d.fill_(float('nan'))
+        graph.replay()
+        check(a,b,d,storage)
+
+
+@pytest.mark.parametrize('kind', ['fp32','unaligned_d','explicit','cu_limit','disabled','adaptive_off'])
+def test_buffered_bypasses(kind,monkeypatch):
+    a,b = inputs(3072,14336)
+    offset = 1 if kind == 'unaligned_d' else 64
+    dtype = torch.float32 if kind == 'fp32' else torch.bfloat16
+    storage,d = output(3072,dtype,offset)
+    configs = (39,256,256,64,64,64,4,(0,0,0)) if kind == 'explicit' else None
+    if kind == 'cu_limit': dg.set_num_sms(38)
+    if kind == 'disabled': monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
+    if kind == 'adaptive_off': monkeypatch.setenv('DG_BF16_ADAPTIVE','0')
+    route(a,b,d,False,configs)
+    check(a,b,d,storage,offset)
+    if dtype == torch.float32:
+        assert not torch.equal(d,d.bfloat16().float()), 'FP32 output was rounded to BF16'
+
+
+def test_buffered_lut_precedence(tmp_path):
+    # The LUT is initialized once per process, so use a fresh worker with the
+    # override present before its first call. Its smaller tile must take priority.
+    (tmp_path/'ZW-M890P_bf16_densegemm.lut').write_text('27280 3072 14336 128 256 64 32 64 3\n')
+    env = dict(os.environ,SAIL_DEEPGEMM_LUT_PATH=str(tmp_path),DG_BF16_BUFFERED_OUTPUT='1')
+    subprocess.run([sys.executable,str(Path(__file__).resolve()),'--lut-worker'],env=env,check=True)
+
+
+def test_buffered_cache_order_independent(tmp_path):
+    manifests=[]
+    for order in ('normal_first','buffered_first'):
+        cache=tmp_path/order
+        env=dict(os.environ,DG_JIT_CACHE_DIR=str(cache))
+        subprocess.run([sys.executable,str(Path(__file__).resolve()),'--cache-worker',order],
+                       env=env,check=True)
+        sources={x.parent.name:dict(sha256=hashlib.sha256(x.read_bytes()).hexdigest(),
+                                   includes=x.read_text().splitlines()[0])
+                 for x in (cache/'cache').glob('kernel.*/kernel.cu')}
+        assert len(sources)==2, sources
+        # A runtime caches its include hash once: the two different include
+        # graphs must have independent hashes regardless of which call is first.
+        assert len({x['includes'] for x in sources.values()})==2, sources
+        manifests.append(sources)
+    assert manifests[0]==manifests[1], 'JIT dependency keys depend on call order'
+
+
+if __name__ == '__main__':
+    torch.backends.cuda.matmul.allow_tf32 = False
+    dg.set_num_sms(39)
+    a,b = inputs(3072,14336)
+    storage,d = output(3072)
+    if sys.argv[1:] == ['--lut-worker']:
+        route(a,b,d,False)
+        check(a,b,d,storage)
+    else:
+        assert sys.argv[1] == '--cache-worker'
+        for flag in (('0','1') if sys.argv[2]=='normal_first' else ('1','0')):
+            os.environ['DG_BF16_BUFFERED_OUTPUT']=flag
+            dg.bf16_gemm_nt(a,b,d)
+        torch.cuda.synchronize()

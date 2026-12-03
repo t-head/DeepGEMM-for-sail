@@ -1,0 +1,72 @@
+# M890 BF16 buffered writeback
+
+The automatic BF16 NT overwrite path retains a buffered-writeback strategy for
+two application-derived M,N,K shapes on a full 39-CU ZW-M890P:
+
+| M | N | K | Stages / prefetched stages |
+|---:|---:|---:|---:|
+| 27280 | 14336 | 3072 | 3 / 2 |
+| 27280 | 3072 | 14336 | 4 / 3 |
+
+A/B/D must be contiguous and 16-byte aligned, with BF16 output. Explicit
+configurations and external LUT entries take precedence. FP32 output, C
+accumulation, reduced CU budgets, other shapes and other devices retain their
+existing paths. `DG_BF16_BUFFERED_OUTPUT=0` disables the strategy; disabling
+BF16 adaptive selection also retains the existing path.
+
+The strategy advances G2S into a spare ring slot, prefetches the next tile
+in the final K iterations, and carries its initial register fragments across
+the epilogue. Warp-local padded 8x72 BF16 scratch coalesces fragmented output
+into uint4 stores. The three-stage plan alternates spare A/B scratch; the
+four-stage plan uses one scratch buffer. The 144-row M tail uses 48-row warp
+tiles, retaining all 512 threads in pipeline and release barriers. Only the
+input producer waits for scratch release. FP32 accumulation and BF16 rounding
+are preserved.
+
+The implementation reuses the original copy/MMA atoms, fragment-load helpers,
+scheduler, kernel parameter layout and shared-memory allocation. Its device
+schedule and host launcher are isolated. The original dense dispatcher,
+legacy runtime, shortcut-key type and all existing device headers are
+unchanged. There is no new public GEMM interface or shared compiler change.
+
+A separate JIT runtime is required: `LaunchRuntime` caches one include hash
+per derived runtime, so its include graph must remain invariant. The
+call-order regression test verifies separate hashes for the legacy and
+buffered includes, with identical cache keys in normal-first and
+buffered-first processes. The host/device Params size is checked at JIT
+compile time. Rejected experimental switches are omitted.
+
+## Validation
+
+Measured against upstream `b6f7505b31ec258811600e11f50ad61d4b88b9c2` on M890,
+SDK 2.2.0-663c22, Torch 2.11.0. Warm API event medians pool 402 unfiltered
+single-launch samples from two 201-sample processes per version, in reversed
+process order, with a fixed CPU affinity and ten warmups:
+
+| M,N,K | Baseline TFLOPS | Buffered TFLOPS | Throughput gain |
+|---|---:|---:|---:|
+| 27280,14336,3072 | 357.23 | 389.55 | 9.05% |
+| 27280,3072,14336 | 389.81 | 398.76 | 2.29% |
+
+Alternating inputs with a synchronized 1 GiB read-eviction pass gives
+389.31 / 398.49 TFLOPS. Eviction is outside the event interval and is not
+hardware L2 invalidation. Metrics cover the BF16 GEMM API call.
+
+All 274 M890 functional check-in cases and all three script checks pass.
+Ten targeted tests cover full-output overwrite/canaries, bitwise BF16
+agreement, changed-input graph replay, streams, FP32/scalar-output bypass,
+explicit/LUT configurations, CU limits, disable controls and JIT call order.
+The 25-case performance sweep includes nearby shapes and three K=1024 cases,
+with 328 poisoned full-output/reference checks. Maximum relative L2 error
+is 0.000466653 against row-chunked FP32 references with TF32 disabled.
+
+K=1024 latency differences are within 0.14%. The largest measured off-target
+latency increase is 0.83%; unchanged kernels and cache entries are retained.
+These bounds describe this sweep, rather than a guarantee of identical
+wall-clock timing on every system. Host compatibility adjustments used by
+the validation environment are separate from this optimization.
+
+Run `python -P -m pytest -q tests/test_bf16_buffered_output.py` with the built
+package selected, or use `tests/checkin/run_checkin.py --suite ZW-M890P`.
+The CPU policy test can be compiled independently:
+`c++ -std=c++17 tests/bf16_buffered_policy_test.cpp -o /tmp/bf16-policy-test`.
