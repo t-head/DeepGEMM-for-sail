@@ -66,9 +66,13 @@ static void bf16_project(const Tensor& a, const Tensor& b, const Tensor& d,
         return reinterpret_cast<uintptr_t>(t.data_ptr()) % bytes == 0;
     };
     const bool vector_norm = norm && aligned(*residual,8) && aligned(*gamma,8) && aligned(d,8);
+    constexpr int bm = 128, bn = 128, bk = 64, wm = 64, wn = 32, stages = 2;
+    const auto projection_config = [=](int sms) {
+        return ConfigTuple{sms, bm, bn, bk, wm, wn, stages, {0,0,0}};
+    };
     // Fixed K order and the same row reduction across prefixes and storage offsets.
     if (heuristics_runtime->get_deterministic_algorithms()) {
-        const ConfigTuple cfg{get_num_sms(),128,128,64,64,32,2,{0,0,0}};
+        const auto cfg = projection_config(get_num_sms());
         const auto lhs = aligned(a,16) ? a : a.clone();
         const auto rhs = aligned(b,16) ? b : b.clone();
         if (!norm) {
@@ -106,8 +110,17 @@ static void bf16_project(const Tensor& a, const Tensor& b, const Tensor& d,
     // SiLU(gate)*up directly from its two FP32 accumulator fragments.
     if (!norm && m >= 16 && reinterpret_cast<uintptr_t>(a.data_ptr())%16 == 0 &&
         reinterpret_cast<uintptr_t>(b.data_ptr())%16 == 0 && reinterpret_cast<uintptr_t>(d.data_ptr())%4 == 0) {
+        // The two-stage tile stages A and both B panels in 96 KiB. Amortize
+        // persistent-grid startup over two full waves of shared-memory slots.
+        constexpr int tile_smem = dual_b::shared_storage_bytes(bm, bn, bk, wm, wn, bk, stages, false, 1, false);
+        const int slots_per_cu = device_runtime->get_prop()->sharedMemPerMultiprocessor / tile_smem;
+        const int sms = get_num_sms();
+        const int64_t full_tiles = (m / bm) * ((n / 2) / bn);
+        std::optional<ConfigTuple> cfg;
+        if (slots_per_cu >= 2 && full_tiles >= 2LL * slots_per_cu * sms)
+            cfg = projection_config(sms);
         bf16xfp32_gemm_cute_free_impl<cutlass::bfloat16_t>(
-            a,b.narrow(0,0,n/2),b.narrow(0,n/2,n/2),d,0.0,int(m),n/2,k,std::nullopt,true);
+            a,b.narrow(0,0,n/2),b.narrow(0,n/2,n/2),d,0.0,int(m),n/2,k,cfg,true);
         return;
     }
     auto z = torch::empty({m,n}, a.options().dtype(torch::kFloat));
