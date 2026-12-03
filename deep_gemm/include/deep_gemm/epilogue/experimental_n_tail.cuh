@@ -146,9 +146,9 @@ template <typename Output, int Width, bool Checked> struct NTailStore {
 
 template <typename Output, int Width, bool Checked, int WM, int WN>
 struct NTailStoreTC02 : NTailStore<Output, Width, Checked> {
-    __device__ static void store(int bm, int bn, int warp_m, int warp_n, int lane, Output *d, int ldd, int m,
-                                 int n, float const (&accum)[WM / 16][WN / 16][8]) {
-// The experimental launcher exclusively accepts contiguous D (ldd == n).
+    // The experimental launcher accepts contiguous D, with ldd equal to n.
+    __device__ static void store(int bm, int bn, int warp_m, int warp_n, int lane, Output *d, int /*ldd*/,
+                                 int m, int n, float const (&accum)[WM / 16][WN / 16][8]) {
 #pragma unroll
         for (int i = 0; i < WM / 16; ++i)
 #pragma unroll

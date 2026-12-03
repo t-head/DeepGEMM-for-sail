@@ -139,5 +139,146 @@
     "static_opcodes": {
       "b32x4": 8
     }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.00fc4291e01c2d89c70a28beef25fe6e",
+    "dtype": "BF16",
+    "width": 8,
+    "policy": "gcd",
+    "static_opcodes": {
+      "b32x4": 8
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.051102b2266a7b1cb98b3ea1d93e6149",
+    "dtype": "FP32",
+    "width": 4,
+    "policy": "checked16",
+    "static_opcodes": {
+      "b32x4": 8,
+      "b32": 32
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.08c2201421c26f8bfc19b8bf0804ffe6",
+    "dtype": "FP32",
+    "width": 2,
+    "policy": "gcd",
+    "static_opcodes": {
+      "b32x2": 24
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.2880813edb0fdab0837e8eb179928b3d",
+    "dtype": "BF16",
+    "width": 8,
+    "policy": "checked16",
+    "static_opcodes": {
+      "b32x4": 8,
+      "b16": 64
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.2bd9ee25c03d615a9d7b63015644e2b1",
+    "dtype": "BF16",
+    "width": 8,
+    "policy": "gcd",
+    "static_opcodes": {
+      "b32x4": 8
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.3d1e86cae51fb47fcfb279d888c54419",
+    "dtype": "FP32",
+    "width": 4,
+    "policy": "gcd",
+    "static_opcodes": {
+      "b32x4": 8
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.65e88df3af248a24dc8e670ee3bbc988",
+    "dtype": "FP32",
+    "width": 4,
+    "policy": "gcd",
+    "static_opcodes": {
+      "b32x4": 8
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.7dae4f436bf83fdd326fa036d9c010d6",
+    "dtype": "BF16",
+    "width": 8,
+    "policy": "checked16",
+    "static_opcodes": {
+      "b32x4": 8,
+      "b16": 64
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.7e6791753f8563d5dcd7c85cebe292bd",
+    "dtype": "BF16",
+    "width": 8,
+    "policy": "checked16",
+    "static_opcodes": {
+      "b32x4": 8,
+      "b16": 64
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.8ebe2cc2bb0f633c18250cb4aa884854",
+    "dtype": "FP32",
+    "width": 1,
+    "policy": "gcd",
+    "static_opcodes": {
+      "b32": 56
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.8f6018f366c483759acc4fb8219573ac",
+    "dtype": "FP32",
+    "width": 4,
+    "policy": "checked16",
+    "static_opcodes": {
+      "b32x4": 8,
+      "b32": 32
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.d8004913dc01ed4f550d689148b9dee4",
+    "dtype": "BF16",
+    "width": 1,
+    "policy": "gcd",
+    "static_opcodes": {
+      "b16": 56
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.d86c79f3511be09fa1a0ae5a6ce17277",
+    "dtype": "FP32",
+    "width": 4,
+    "policy": "checked16",
+    "static_opcodes": {
+      "b32x4": 8,
+      "b32": 32
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.da8812a8fd237614ff0f539bcc850748",
+    "dtype": "BF16",
+    "width": 2,
+    "policy": "gcd",
+    "static_opcodes": {
+      "b32": 24
+    }
+  },
+  {
+    "kernel": "kernel.bf16_deep_gemm_cute_free_ovlp.e42070d2627ff4b5a3812d3854b04526",
+    "dtype": "BF16",
+    "width": 4,
+    "policy": "gcd",
+    "static_opcodes": {
+      "b32x2": 8
+    }
   }
 ]

@@ -147,6 +147,24 @@ def write_markdown(rows, path):
     ]
     for title, keys, pred in sections:
         text.extend(["## " + title, table(rows, keys, pred)])
+    example = [
+        "| Device | Output | M × N × K | GCD elements | Native µs | Checked 16 B µs | GCD µs | GCD vs checked |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in rows:
+        if (r["m"], r["n"], r["k"]) not in ((2048, 4098, 7168), (8192, 8198, 128)):
+            continue
+        change = (r["gcd"] / r["checked16"] - 1) * 100
+        example.append(
+            f"| {r['device']} | {r['dtype']} | {r['m']} × {r['n']} × {r['k']} | {r['width']} | "
+            f"{r['native']:.2f} | {r['checked16']:.2f} | {r['gcd']:.2f} | {change:+.2f}% |"
+        )
+    text.extend(
+        [
+            "## Two historical N-tail shapes at their original dimensions",
+            "\n".join(example),
+        ]
+    )
     path.write_text("\n\n".join(text) + "\n")
 
 
@@ -159,7 +177,7 @@ def write_html(rows, path):
             r["k"],
             r["n"],
             r["width"],
-            *(round(r[arm], 4) for arm in ["native", "checked16", "gcd"]),
+            *(r[arm] for arm in ["native", "checked16", "gcd"]),
         ]
         for r in rows
     ]
