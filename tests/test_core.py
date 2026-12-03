@@ -22,6 +22,30 @@ def test_m_grouped_gemm_contiguous_loop(d: torch.dtype) -> None:
                                                     (32, 256, 7168, 4096), (32, 256, 2048, 7168)):
         args = {"groups":num_groups,"m":num_groups*expected_m_per_group, "n":n, "k":k, "data_type":d, "distribution": "uniform"}
         test_m_grouped_gemm_contiguous(args)
+
+    if d == torch.bfloat16 and "M890" in torch.cuda.get_device_name():
+        # Pair each expert row distribution with its (N, K) shapes.
+        cases = (
+            ([3328] * 12, ((3072, 4096),)),
+            ([768] * 4 + [512] * 10, ((3072, 3584), (3584, 3072), (1024, 1024))),
+            ([256] * 32 + [0] * 24, ((3072, 3584), (3584, 3072), (1024, 1024), (400, 896), (896, 400))),
+            ([640] * 10, ((456, 64), (136, 64), (456, 192), (456, 128), (448, 128), (136, 136), (137, 64))),
+            ([147] * 16 + [146] * 40, ((1024, 1024),)),
+        )
+        for lengths, shapes in cases:
+            groups, m = len(lengths), sum(lengths)
+            active_groups = sum(length > 0 for length in lengths)
+            for n, k in shapes:
+                # Compact BF16 requires aligned N and K. Use expert IDs for the odd-N case.
+                compact = n % 8 == 0 and k % 8 == 0
+                for mode in ("none", "separate", "alias"):
+                    print(f"Grouped BF16 E={groups} active={active_groups} sumT={m} N={n} K={k} "
+                          f"layout={'psum' if compact else 'expert_ids'} accumulate={mode}", flush=True)
+                    test_m_grouped_gemm_contiguous({
+                        "data_type": d, "groups": groups, "m": m, "n": n, "k": k,
+                        "distribution": lengths, "accumulate": mode, "use_psum_layout": compact,
+                        "b_layout": "k_major",
+                    })
     print("Passed\n")
 
 
