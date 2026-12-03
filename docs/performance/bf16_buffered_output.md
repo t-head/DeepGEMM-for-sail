@@ -38,7 +38,12 @@ remains dynamic, sharing N/K binaries for the exhaustive tail sweep.
 No fixed application dimensions are embedded in the implementation.
 
 Current progress: CPU policy assertions and the initial 322 GPU tests pass.
-Revised performance policy and M specialization are awaiting revalidation.
+M specialization alone did not restore the original target speed. A
+compile-time tile-geometry choice now retains the original full-then-tail
+loop whenever the tail is a standalone scheduler group and the K ring is
+complete. Other geometries use the general per-tile loop. Full N tiles omit
+unnecessary column predicates. These choices use divisibility/tile geometry,
+not application dimensions. Revalidation is pending.
 The new general-shape route test fails on the preceding exact-shape build,
 as expected. Five additional persistent mixed-tail cases and three boundary
 fallback cases have been added. All 309 buffered shape cases and original
