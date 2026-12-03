@@ -1,4 +1,4 @@
-"""Qualified buffered BF16 overwrite, routing boundaries, and graph updates."""
+"""General buffered BF16 overwrite, routing boundaries, and graph updates."""
 import os
 import hashlib
 from pathlib import Path
@@ -26,16 +26,16 @@ def full_m890(monkeypatch):
     dg.set_num_sms(old)
 
 
-def inputs(n, k, offset=64):
+def inputs(n, k, offset=64, m=27280):
     torch.manual_seed(390)
-    a = torch.randn(27280*k+offset, device='cuda', dtype=torch.bfloat16)[offset:].view(27280,k)
+    a = torch.randn(m*k+offset, device='cuda', dtype=torch.bfloat16)[offset:].view(m,k)
     b = torch.randn(n*k+offset, device='cuda', dtype=torch.bfloat16)[offset:].view(n,k)
     return a,b
 
 
-def output(n, dtype=torch.bfloat16, offset=64):
-    storage = torch.full((27280*n+offset+64,), -123, device='cuda', dtype=dtype)
-    return storage, storage[offset:offset+27280*n].view(27280,n)
+def output(n, dtype=torch.bfloat16, offset=64, m=27280):
+    storage = torch.full((m*n+offset+64,), -123, device='cuda', dtype=dtype)
+    return storage, storage[offset:offset+m*n].view(m,n)
 
 
 def check(a, b, d, storage, offset=64):
@@ -45,7 +45,7 @@ def check(a, b, d, storage, offset=64):
     bf = b.float()
     numerator = torch.zeros((), device='cuda', dtype=torch.float64)
     denominator = torch.zeros_like(numerator)
-    for lo in range(0,27280,256):
+    for lo in range(0,a.shape[0],256):
         expected = (a[lo:lo+256].float() @ bf.T).to(d.dtype).float()
         numerator += (d[lo:lo+256].float()-expected).square().sum(dtype=torch.float64)
         denominator += expected.square().sum(dtype=torch.float64)
@@ -63,6 +63,32 @@ def route(a,b,d,buffered,configs=None):
     names = [ev.key for ev in prof.key_averages()]
     assert any('bf16_deep_gemm' in name for name in names), names
     assert any('_buffered_output' in name for name in names) == buffered, names
+
+
+# Cover every M remainder, both swizzle-group parities, partial N tiles,
+# full and incomplete rings, and repeated persistent waves. M is runtime data:
+# identical N/K must work in the same process with different M values.
+GENERAL_SHAPES = (
+    [(m,264,192) for m in range(1,257)] +
+    [(m,n,k) for m in (257,449,511,512,513,768,1025,4097)
+     for n,k in ((8,256),(256,320),(520,384),(1032,1024))] +
+    [(1025,1032,k) for k in (448,512,576,640,704,768,832,896,960,1088)] +
+    [(27279,3072,1024),(27280,3072,1024),(27281,3072,1024),
+     (4096,7168,1024),(27280,14344,3072),(27280,3080,14336)]
+)
+
+
+@pytest.mark.parametrize('m,n,k', GENERAL_SHAPES)
+def test_buffered_general_shapes(m,n,k,monkeypatch):
+    a,b = inputs(n,k,m=m)
+    storage,d = output(n,m=m)
+    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
+    dg.bf16_gemm_nt(a,b,d)
+    baseline = d.clone()
+    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','1')
+    route(a,b,d,True)
+    assert torch.equal(d,baseline), f'changed accumulation/rounding: {(m,n,k)}'
+    check(a,b,d,storage)
 
 
 @pytest.mark.parametrize('n,k', [(14336,3072),(3072,14336)])

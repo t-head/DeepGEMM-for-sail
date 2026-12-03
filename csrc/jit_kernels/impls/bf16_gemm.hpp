@@ -566,9 +566,9 @@ static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch"
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 __global__ void {3}(typename Kernel::Params params) {{
   extern __shared__ char smem[];
-  params.M=27280; params.N={0}; params.K={1};
+  params.N={0}; params.K={1};
   params.lda={1}; params.ldb={1}; params.ldd={0};
-  params.scheduler={{27280,{0},{1},nullptr}};
+  params.scheduler={{uint32_t(params.M),{0},{1},nullptr}};
   Kernel kernel;
   kernel(params, smem);
 }}
@@ -1648,7 +1648,7 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
     else if (d.scalar_type() == torch::kFloat)
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs);
     else {
-        if (m == 27280 && bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
+        if (bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
         bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs);
     }
 }

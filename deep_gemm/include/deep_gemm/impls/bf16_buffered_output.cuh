@@ -18,7 +18,7 @@ struct BufferedBf16Mainloop {
   static constexpr int R = WarpM / 16;
   static constexpr int Prefetch = Stages - 1;
   static_assert((Stages == 3 || Stages == 4) && (WarpM == 48 || WarpM == 64),
-                "qualified buffered pipeline geometry");
+                "buffered pipeline geometry");
 
   static __device__ __forceinline__ void multiply(
       float (&acc)[R][4][8], uint32_t const (&a)[R][4], uint32_t const (&b)[4][4]) {
@@ -130,7 +130,7 @@ struct BufferedBf16Epilogue {
 
   template <bool CheckRows>
   static __device__ __forceinline__ void store(
-      char* scratch, int m, int n, int wr, int wc, int lane, Element* d, int ldd, int rows,
+      char* scratch, int m, int n, int wr, int wc, int lane, Element* d, int ldd, int rows, int cols,
       float const (&acc)[WarpM / 16][4][8]) {
     #pragma unroll
     for (int base = 0; base < WarpM; base += 8) {
@@ -151,7 +151,7 @@ struct BufferedBf16Epilogue {
         const int rr = pass * 4 + lane / 8, cc = (lane % 8) * 8;
         const uint4 value = *reinterpret_cast<uint4 const*>(buf + rr * 72 + cc);
         const int r = m + wr * WarpM + base + rr, c = n + wc * 64 + cc;
-        if (!CheckRows || r < rows) {
+        if ((!CheckRows || r < rows) && c < cols) {
           auto* dst = reinterpret_cast<uint4*>(d + int64_t(r) * ldd + c);
           if constexpr (DoubleBuffered) __stcg(dst, value);
           else *dst = value;
@@ -162,9 +162,9 @@ struct BufferedBf16Epilogue {
   }
 };
 
-// The narrow host policy admits only two application-derived BF16 overwrite
-// shapes on a full 39-CU M890. Reuse the existing atoms, Params ABI, scheduler
-// and MMA body; only producer timing, fragment lifetime and writeback differ.
+// Reuse the existing atoms, Params ABI and scheduler for arbitrary M tails
+// and vector-aligned N. Incomplete K rings restart instead of carrying a
+// prefetched prefix across the epilogue.
 template <int N, int K, int Stages>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
@@ -175,15 +175,12 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
   using Params = typename Base::Params;
   template <int WarpM>
   using Loop = BufferedBf16Mainloop<WarpM, Stages>;
-  static constexpr int kM = 27280;
   static constexpr bool kDouble = Stages == 3;
   static constexpr int kPrefetch = Stages - 1;
   static constexpr int kScratch = kPrefetch * 256 * 64 * sizeof(Element);
-  static_assert((N == 14336 && K == 3072 && Stages == 3) ||
-                (N == 3072 && K == 14336 && Stages == 4), "unqualified buffered plan");
-  static_assert((K / 64) % Stages == 0 && (kM + 255) / 256 % 2 == 1,
-                "prefix carry and compact tail require a whole ring and odd M tiles");
-  static_assert(kM % 256 <= 4 * 48 && N % 256 == 0, "compact M tail and full N tiles");
+  static constexpr bool kCarry = (K / 64) % Stages == 0;
+  static_assert(N > 0 && N % 8 == 0 && K >= 192 && K % 64 == 0,
+                "vector-aligned output and whole AIU K tiles required");
   static_assert(16 * BufferedBf16Epilogue<64, kDouble>::kWarpBytes <= 256 * 64 * sizeof(Element),
                 "warp scratch fits one unissued A/B stage");
   static_assert(!kDouble || kScratch + BufferedBf16Epilogue<64, true>::kSlotStride ==
@@ -201,7 +198,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
       float const (&acc)[WarpM / 16][4][8]) {
     using Epi = BufferedBf16Epilogue<WarpM, kDouble>;
     Epi::template store<CheckRows>(smem + kScratch + warp * Epi::kWarpBytes,
-        m, n, warp / 4, warp % 4, lane, p.ptr_D, p.ldd, p.M, acc);
+        m, n, warp / 4, warp % 4, lane, p.ptr_D, p.ldd, p.M, p.N, acc);
     release_output(warp);
   }
 
@@ -214,33 +211,34 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     bool valid = scheduler.fetch_next_work(mb, nb);
     int m = int(mb) * 256, n = int(nb) * 256;
     if (valid) Loop<64>::issue_buffered_prefix(smem, warp, q, m, n);
-    bool ready = false;
+    bool ready = false, previous_compact = false;
     uint32_t ar[2][4][4], br[2][4][4];
-    while (valid && m + 256 <= p.M) {
+    uint32_t ta[2][3][4], tb[2][4][4];
+    while (valid) {
+      const bool compact = m + 256 > p.M && p.M - m <= 192;
       const bool next = scheduler.fetch_next_work(mb, nb);
       const int next_m = int(mb) * 256, next_n = int(nb) * 256;
-      float acc[4][4][8] = {};
-      Loop<64>::run_buffered(q, smem, warp, warp / 4, warp % 4, m, n, acc,
-          ar, br, ready, ready, next, next_m, next_n);
-      // The loop proves every root row valid. Keep W11d's qualified checked
-      // epilogue; only the three-stage plan removes those predicates.
-      write<64, !kDouble>(p, smem, warp, lane, m, n, acc);
-      valid = next; ready = next; m = next_m; n = next_n;
-    }
-    if (valid) {
-      // Four physical warp rows compute 48 rows each for the 144-row tail.
-      // All 512 threads still participate in every pipeline/release barrier.
-      typename Loop<48>::Params tail{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
-      uint32_t ta[2][3][4], tb[2][4][4];
-      bool registers_ready = false;
-      while (n < p.N) {
-        const int next_n = n + int(gridDim.x) * 256;
-        const bool next = next_n < p.N;
+      if (compact) {
+        typename Loop<48>::Params tail{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
         float acc[3][4][8] = {};
         Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,
-            ta, tb, ready, ready && registers_ready, next, m, next_n);
+            ta, tb, ready, ready && previous_compact, kCarry && next, next_m, next_n);
+        if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
         write<48, true>(p, smem, warp, lane, m, n, acc);
-        ready = next; registers_ready = true; n = next_n;
+      } else {
+        float acc[4][4][8] = {};
+        Loop<64>::run_buffered(q, smem, warp, warp / 4, warp % 4, m, n, acc,
+            ar, br, ready, ready && !previous_compact, kCarry && next, next_m, next_n);
+        if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
+        if (m + 256 <= p.M) write<64, !kDouble>(p, smem, warp, lane, m, n, acc);
+        else write<64, true>(p, smem, warp, lane, m, n, acc);
+      }
+      valid = next;
+      ready = kCarry && next;
+      previous_compact = compact;
+      m = next_m; n = next_n;
+      if constexpr (!kCarry) {
+        if (valid) Loop<64>::issue_buffered_prefix(smem, warp, q, m, n);
       }
     }
   }

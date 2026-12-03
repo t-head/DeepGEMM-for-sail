@@ -2,13 +2,13 @@
 
 namespace deep_gemm_bf16_common {
 
-// Qualified BF16 overwrite plans. A partial M tile is handled separately using
-// 48-row warp tiles; do not infer support for nearby shapes or other CU counts.
+// AIU loads require whole 64-element K tiles. The epilogue writes eight
+// BF16 values per vector, including the last (possibly partial) N tile.
 constexpr int buffered_output_shape_stages(int m, int n, int k) {
-    if (m != 27280) return 0;
-    if (n == 14336 && k == 3072) return 3;
-    if (n == 3072 && k == 14336) return 4;
-    return 0;
+    if (m <= 0 || n <= 0 || n % 8 || k < 192 || k % 64) return 0;
+    // Prefer a complete ring for cross-tile prefetch. Otherwise drain and
+    // restart the three-stage pipeline between output tiles.
+    return (k / 64) % 3 == 0 ? 3 : (k / 64) % 4 == 0 ? 4 : 3;
 }
 
 constexpr int buffered_output_stages(int m, int n, int k, int scheduled_cus,

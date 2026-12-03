@@ -1,3 +1,34 @@
+# General buffered BF16 writeback: validation in progress
+
+The exact M/N/K allowlist has been removed. M is now a runtime parameter,
+and the scheduler visits every tile, including partial M/N tiles and both
+swizzle-group parities. Tails of up to 192 rows use 48-row warp tiles;
+larger tails use 64-row warp tiles with checked stores. Vector stores check
+N bounds as well as M bounds.
+
+The current hardware gate remains full 39-CU ZW-M890P. BF16 contiguous,
+16-byte aligned A/B/D, positive M, N divisible by 8, and K divisible by 64
+with K >= 192 are required. These are implementation validity constraints,
+not a list of application shapes. Explicit configs, LUT entries, FP32 output,
+C accumulation, CU limits and disable controls retain existing behavior.
+
+Stage count is derived from K: three when the K-tile count is divisible by
+three, otherwise four when divisible by four, otherwise three. Complete
+rings retain cross-tile prefetch and fragment carry. Incomplete rings drain
+the asynchronous copies before writeback and restart at the next output tile.
+A change between 48- and 64-row warp geometry reloads fragments from the
+prefetched shared tile. Runtime M is no longer overwritten in generated code.
+
+Tests now cover all 256 M remainders, both scheduler group parities,
+partial N vectors/tiles, K=192 through K=14336, incomplete rings, multiple
+persistent waves, and different M values sharing one N/K JIT binary.
+
+Current progress: CPU policy assertions pass; GPU validation pending.
+The old performance results below describe the preceding exact-shape port;
+they are not measurements of this generalization.
+
+---
+
 # M890 BF16 buffered writeback
 
 The automatic BF16 NT overwrite path retains a buffered-writeback strategy for
