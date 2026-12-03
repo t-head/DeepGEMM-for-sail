@@ -161,9 +161,6 @@ static void k_grouped_bf16_compact_gemm_tn_contiguous_impl(
     // use the compact tail so a partial mean panel does not add another panel.
     const bool virtual_tail = tune_in_place && full_tiles && tall && moderate_k &&
         mean_k % (2 * block_k) == 0;
-    const bool packed_planes = tune_in_place && full_tiles && long_k && num_stages == 3 &&
-        ((tall && n_tiles <= 4) || (wide && m_tiles <= 4)) && is_ppu1v5_device();
-
     // Estimate panel count from the nominal A/B capacity per expert. Allow
     // four stages at the four-panel boundary and with two pipeline depths.
     const bool wide_deep_pipeline = wide && m_tiles >= 2 && moderate_k &&
@@ -180,14 +177,32 @@ static void k_grouped_bf16_compact_gemm_tn_contiguous_impl(
                    device_runtime->get_prop()->sharedMemPerBlockOptin) {
         num_stages = kDeepStages;
     }
-    // A thin N grid reuses C rows better with one M tile per swizzle group.
-    const int swizzle_m = tune_in_place && tall && n_tiles <= 4 && mean_k >= 16 * block_k ? 1 : 2;
-    // On large output grids, overlap FP32 C loads and stores for the
-    // short square and long rectangular schedules.
+    const bool tuned_s3 = tune_in_place && full_tiles && num_stages == 3 && is_ppu1v5_device();
+    const bool thin_tall = tall && n_tiles <= 4;
+    const bool thin_wide = wide && m_tiles <= 4;
+    // The last physical panel can be partial. The descriptor still uses the
+    // validated per-expert K for its bounds.
+    const auto nominal_panels = ceil_div<int64_t>(k_capacity, static_cast<int64_t>(num_groups) * block_k);
+    const bool medium_tall = m_tiles >= 8 && n_tiles >= 3 && !large_output && tall &&
+        mean_k >= 8 * block_k && nominal_panels < 32;
+    const bool tall_panel_boundary = m_tiles >= 8 && thin_tall &&
+        !long_k && nominal_panels >= 32;
+    const bool packed_medium_tall = tuned_s3 && medium_tall;
+    const bool packed_tall = packed_medium_tall || (tuned_s3 && tall_panel_boundary);
+    // Favor three contiguous M tiles when the swizzle group fits in a CU
+    // wave and the output grid can be partitioned into complete groups.
+    constexpr int kSquareSwizzleM = 3;
+    const bool packed_square = tuned_s3 && !large_output && !tall && !wide &&
+        m_tiles >= 2 * kSquareSwizzleM && n_tiles >= 2 * kSquareSwizzleM &&
+        m_tiles % kSquareSwizzleM == 0 && n_tiles * kSquareSwizzleM <= num_sms &&
+        mean_k >= 8 * block_k && nominal_panels <= 16;
+    const bool packed_planes = packed_tall || packed_square || (tuned_s3 && long_k && (thin_tall || thin_wide));
+    const bool swizzle_one = tune_in_place && thin_tall && mean_k >= 16 * block_k && !packed_medium_tall;
+    const int swizzle_m = packed_square ? kSquareSwizzleM : (swizzle_one ? 1 : 2);
+    // Overlap FP32 C loads and stores for output-heavy grids.
     const bool short_square = large_output && !tall && !wide &&
         mean_k >= 2 * block_k && mean_k <= kDeepStages * block_k;
-    const bool rolling_c = tune_in_place && full_tiles && num_stages == 3 &&
-        (short_square || long_rectangle) && is_ppu1v5_device();
+    const bool rolling_c = tuned_s3 && (short_square || long_rectangle || packed_tall || packed_square);
     const int block_size = 32 * (block_m / warp_m) * (block_n / warp_n);
     const int64_t tiles = static_cast<int64_t>(num_groups) * ceil_div(m, block_m) * ceil_div(n, block_n);
     const bool one_tile = use_compact_k && tiles <= 2 * num_sms;
