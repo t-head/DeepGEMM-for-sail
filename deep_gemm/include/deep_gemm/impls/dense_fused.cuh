@@ -207,11 +207,12 @@ __device__ __forceinline__ uint32_t aligned_fragment(const uint8_t* ptr, int k) 
     return *reinterpret_cast<const uint32_t*>(ptr + k);
 }
 
-// For e in [-32,32], every finite E4M3/E2M1 input times 2^e fits exactly
-// in normal BF16 (or zero), and even K < 2^31 cannot overflow a finite dot.
-// Other exponents, including UE8M0 special values, retain the K32 path.
+// The smallest nonzero E4M3 value is 2^-9. At e=-54 its squared
+// scaled value is 2^-126, the smallest normal FP32 product. At e=39,
+// K < 2^31 and |q| <= 448 imply K*(448*2^39)^2 < 2^127.
+// The same interval also covers E2M1. Outside it, replay the K32 dot.
 __device__ __forceinline__ bool safe_exponent(uint32_t exponent) {
-    return exponent >= 95 && exponent <= 159;
+    return exponent >= 73 && exponent <= 166;
 }
 
 // The native MX instruction consumes a pair of K32 exponents per uint16.

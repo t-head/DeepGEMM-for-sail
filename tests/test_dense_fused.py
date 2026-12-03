@@ -204,6 +204,23 @@ def test_partial_tile_after_full_tiles(kind,n,k,a4,b4):
     make_case(kind,65,n,k,a4,b4)[2]()
 
 
+@pytest.mark.parametrize("exponent,value", [(73,2.**-9),(166,448.)])
+def test_scaled_product_fp32_range_boundaries(exponent,value):
+    m,n,k = 64,64,256
+    # A single nonzero product tests the smallest normal FP32 result.
+    # Repeated maximal products exercise the other end without cancellation.
+    count = 1 if exponent == 73 else k
+    data = torch.zeros(m,k,device="cuda")
+    data[:,:count] = value
+    q = data.to(torch.float8_e4m3fn)
+    word = (0x01010101*exponent + 2**31) % 2**32 - 2**31
+    scales = torch.empty_strided((m,k//128),(1,m),device="cuda",dtype=torch.int32).fill_(word)
+    out = torch.empty(m,n,device="cuda",dtype=torch.float32)
+    dg.fp8_fp4_gemm_nt((q,scales),(q,scales),out,recipe=(1,1,32))
+    expected = count * (value * 2.**(exponent-127))**2
+    torch.testing.assert_close(out,torch.full_like(out,expected),atol=0,rtol=0)
+
+
 @pytest.mark.parametrize("m,offset", [(1,0), (2,0), (65,0), (17,1)])
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_normalize_rounded_residual(m, offset, with_bias):
@@ -283,7 +300,7 @@ def test_packed_scaled_cancellation_and_extreme_rows(a4,b4,out_dtype,m,k):
     assert torch.all(out[:-1,-1] == torch.tensor(-255.75,device="cuda",dtype=out_dtype))
 
 
-@pytest.mark.parametrize("exponent", [95,127,159])
+@pytest.mark.parametrize("exponent", [73,127,166])
 def test_all_e4m3_codes_with_power_of_two_scale(exponent):
     # An identity column isolates every E4M3 code, including subnormals,
     # negative zero and NaN. Each row exercises the BF16 preparation path.

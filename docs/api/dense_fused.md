@@ -73,9 +73,10 @@ bias can lose the entire 0.25. Two masked K64 operations accumulate the
 halves independently in FP32. For a whole number of 128-byte K stages this
 atom uses a fixed 128x128 output tile, eight warps and two stages.
 
-An operand row with a UE8M0 byte outside [95,159] is marked during
-preparation. In the covered interval each nonzero finite scaled input is
-normal in BF16, and summing up to the supported K cannot overflow FP32.
+An operand row with a UE8M0 byte outside [73,166] is marked during
+preparation. For the smallest E4M3 subnormal, (2^-9 * 2^-54)^2 equals the
+smallest normal FP32. At the other endpoint K*(448*2^39)^2 < 2^127
+for all supported K. Finite scaled inputs are also exact in BF16.
 A second device check handles 64 columns and up to 512 rows per CTA. Tiles
 that touch marked rows are recomputed from the original inputs with the
 full K32 scale semantics, including UE8M0 zero and NaN encodings.
