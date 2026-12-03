@@ -500,7 +500,7 @@ public:
                                info.b_cache_policy, info.nonpersistent);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(const Args& args, const std::string& store_suffix = {}) {
         const auto& info = args.launch_info;
         const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
         const bool is_aligned_n = (shape_n % info.block_n == 0);
@@ -515,7 +515,7 @@ namespace deep_gemm {{
 
 using GemmTypeTag = std::integral_constant<GemmType, GemmType::{0}>;
 
-using Kernel = BF16GemmCuteFreeKernel<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}>;
+using Kernel = BF16GemmCuteFreeKernel<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}{16}>;
 
 }} // namespace deep_gemm
 
@@ -537,7 +537,7 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
             info.overlap_prologue ? "true" : "false",
             std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             use_packed_store ? "true" : "false",
-            info.b_cache_policy, info.nonpersistent ? "true" : "false");
+            info.b_cache_policy, info.nonpersistent ? "true" : "false", store_suffix);
     }
 
 };
@@ -705,7 +705,7 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
 
 // 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
-template <typename ElementOutput>
+template <typename ElementOutput, typename CuteRuntime = DenseBF16GemmCuteFreeRuntimeT<ElementOutput>>
 static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, const torch::Tensor& out, const int& m,
                            const int& n, const int& k, std::optional<ConfigTuple> configs = std::nullopt) {
     const int num_sms = get_num_tensor_sms_810e();
@@ -767,7 +767,6 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     bool enable_sbo_overlap = false;
     auto* output = static_cast<ElementOutput*>(out.data_ptr());
     if (is_ppu1v5_device()) {
-        using CuteRuntime = DenseBF16GemmCuteFreeRuntimeT<ElementOutput>;
         // Dense GEMV fast path (m == 1 or 2): SIMT avoids the tile path's BM=16
         // padding (15/16 lane waste at m==1, 14/16 at m==2). Explicit configs force tile.
         if ((m == 1 || m == 2) && !configs.has_value() && !limited_n1 &&
@@ -1060,7 +1059,7 @@ class BF16GemmDirectRuntime810ET final : public LaunchRuntime<BF16GemmDirectRunt
 public:
     using Base = BF16GemmCutlass3RuntimeT<Output>;
     using Args = typename Base::Args;
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(const Args& args, const std::string& store_suffix = {}) {
         // Direct stores its own output. The unused standard scheduler has fixed N/K for JIT reuse.
         const auto& params = args.kernel_params.with_tsm;
         auto code = Base::generate_source(args.launch_info, 128, 128, sizeof(params), "CollectiveEpilogue_withTsm");
@@ -1068,8 +1067,8 @@ public:
         replace_bf16_gemm_source(code, "GemmKernel::SharedStorageSize,",
             "sizeof(typename CollectiveMainloop::SharedStorage),");
         replace_bf16_gemm_source(code, "GemmKernel op;\n  op(params, smem);",
-            fmt::format("BF16GemmDirectKernel810E<BF16GemmMainloop810E<CollectiveMainloop>, ElementC, {}, {}> op;\n  op(params, smem);",
-                splits, args.kernel_params.with_tsm.hw_info.cu_count < get_tensor_cu_count_810e() ? "true" : "false"));
+            fmt::format("BF16GemmDirectKernel810E<BF16GemmMainloop810E<CollectiveMainloop>, ElementC, {}, {}{}> op;\n  op(params, smem);",
+                splits, args.kernel_params.with_tsm.hw_info.cu_count < get_tensor_cu_count_810e() ? "true" : "false", store_suffix));
         return code;
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -1108,7 +1107,7 @@ extern "C" __global__ void bf16_gemm_split_k_reduce_810e(deep_gemm::BF16GemmSpli
     }
 };
 
-template <typename Output>
+template <typename Output, typename Runtime = BF16GemmDirectRuntime810ET<Output>>
 static void bf16_gemm_direct_810e(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
                                   int bm, int bn, int bk, int wm, int wn, int stages, int splits) {
     const int m = a.size(0), n = b.size(0), k = a.size(1);
@@ -1123,7 +1122,6 @@ static void bf16_gemm_direct_810e(const torch::Tensor& a, const torch::Tensor& b
     TORCH_CHECK(threads <= device_runtime->get_prop()->maxThreadsPerBlock &&
                 smem <= device_runtime->get_prop()->sharedMemPerMultiprocessor,
                 "810E BF16 tile exceeds device resources");
-    using Runtime = BF16GemmDirectRuntime810ET<Output>;
     using Base = typename Runtime::Base;
     using Stride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
     const Stride sa{k, cute::Int<1>{}, int64_t(m) * k};
