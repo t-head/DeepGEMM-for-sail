@@ -10,6 +10,7 @@
 #include "../jit_kernels/impls/ppuxx_layout.hpp"
 
 #include "../jit_kernels/impls/bf16_gemm.hpp"
+#include "../jit_kernels/impls/dense_fused.hpp"
 #include "../jit_kernels/impls/bf16xfp32_gemm.hpp"
 #include "../jit_kernels/impls/fp32_gemm.hpp"
 #include "../jit_kernels/impls/int8_gemm.hpp"
@@ -91,6 +92,23 @@ static int check_k_grouped_args(const std::optional<std::vector<int>>& ks_cpu,
     return sum_k_if_ks_cpu_missing;
 }
 
+// The caller validated either a contiguous matrix or its dense transpose.
+static torch::Tensor bf16_k_major(const torch::Tensor& t) {
+    if (t.is_contiguous()) return t;
+    const auto [rows, k] = get_shape<2>(t);
+    if (rows % 2 || k % 2 || reinterpret_cast<uintptr_t>(t.data_ptr()) % sizeof(uint32_t))
+        return t.contiguous();
+    auto out = torch::empty(t.sizes(), t.options());
+    dense_fused::RepackArgs args{static_cast<const uint8_t*>(t.data_ptr()),
+                                 static_cast<uint8_t*>(out.data_ptr()), rows, k};
+    const dim3 grid(ceil_div(k, 64), std::min(65535, ceil_div(rows, 64)));
+    const bool wide = rows % 8 == 0 && k % 8 == 0 && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
+    dense_fused::DenseRuntime<dense_fused::RepackArgs>::run(
+        {{grid, dim3(256), 0}, "transpose_mn_bf16",
+         wide ? "transpose_bf16_pairs<4>" : "transpose_bf16_pairs<1>", args});
+    return out;
+}
+
 void bf16_gemm_nt(const torch::Tensor& a,
                   const torch::Tensor& b,
                   const torch::Tensor& d,
@@ -128,7 +146,7 @@ void bf16_gemm_nt(const torch::Tensor& a,
         TORCH_CHECK(flat_a.is_contiguous() && flat_b.is_contiguous(), "expected a dense K-major or MN-major operand");
         TORCH_CHECK(is_contiguous_output_disjoint(d,flat_a) && is_contiguous_output_disjoint(d,flat_b),
                     "GEMM output must not overlap an input");
-        bf16_gemm_nt(a.contiguous(),b.contiguous(),d,c,compiled_dims,configs);
+        bf16_gemm_nt(bf16_k_major(a), bf16_k_major(b), d, c, compiled_dims, configs);
         return;
     }
     TORCH_CHECK(is_contiguous_output_disjoint(d,a) && is_contiguous_output_disjoint(d,b),

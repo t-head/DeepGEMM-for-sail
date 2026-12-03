@@ -381,6 +381,21 @@ def test_packed_fp4_unaligned_storage(m,offset):
     torch.testing.assert_close(out,(x@w.T).bfloat16(),rtol=0.008,atol=0.03125)
 
 
+@pytest.mark.parametrize("rows,offset", [(72, 0), (72, 2), (66, 0), (65, 0), (66, 1)])
+def test_mn_bf16_transpose_tail_and_storage_offset(rows, offset):
+    torch.manual_seed(518)
+    k, n = 96, 128
+    storage = torch.empty(k * rows + offset, device="cuda", dtype=torch.bfloat16)
+    a = storage[offset:].view(k, rows).t()
+    a.copy_(torch.randint(-4, 5, a.shape, device="cuda"))
+    b = torch.randint(-4, 5, (k, n), device="cuda").bfloat16().t()
+    bias = torch.arange(n, device="cuda", dtype=torch.float32).view(1, n)
+    out = torch.empty(rows, n, device="cuda")
+    dg.bf16_gemm_nt(a, b, out, c=bias)
+    expected = a.cpu().float() @ b.cpu().float().t() + bias.cpu()
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("rows,offset", [(64,0),(65,0),(64,1)])
 def test_mn_fp8_word_and_byte_layouts(rows, offset):
     torch.manual_seed(517)
