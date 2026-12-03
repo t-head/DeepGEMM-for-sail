@@ -23,7 +23,22 @@ Tests now cover all 256 M remainders, both scheduler group parities,
 partial N vectors/tiles, K=192 through K=14336, incomplete rings, multiple
 persistent waves, and different M values sharing one N/K JIT binary.
 
-Current progress: CPU policy assertions and the initial 314 GPU tests pass.
+Generalization issues found and addressed: the unrestricted automatic path
+passed 322 GPU tests but slowed small-M cases (up to 53% in the initial
+performance pass) and a high-K/small-M case (about 3%). Automatic selection
+now keeps M<1024, N<256, or K>M on the original selector. This is a broad
+performance rule, with no exact-shape allowlist. Set
+`DG_BF16_BUFFERED_OUTPUT=2` to test any valid shape independent of this rule;
+mode 2 still respects hardware/alignment/LUT/config constraints. Shape tests
+use mode 2; automatic performance boundaries have their own tests.
+
+The initial generic schedule also reduced the original target throughput.
+The JIT now specializes M>=1024, including M in its compile key. Smaller M
+remains dynamic, sharing N/K binaries for the exhaustive tail sweep.
+No fixed application dimensions are embedded in the implementation.
+
+Current progress: CPU policy assertions and the initial 322 GPU tests pass.
+Revised performance policy and M specialization are awaiting revalidation.
 The new general-shape route test fails on the preceding exact-shape build,
 as expected. Five additional persistent mixed-tail cases and three boundary
 fallback cases have been added. All 309 buffered shape cases and original

@@ -19,4 +19,10 @@ static_assert(buffered_output_stages(0,256,192,39,39,true,true) == 0);
 static_assert(buffered_output_stages(256,255,192,39,39,true,true) == 0);
 static_assert(buffered_output_stages(256,256,128,39,39,true,true) == 0);
 static_assert(buffered_output_stages(256,256,193,39,39,true,true) == 0);
+using deep_gemm_bf16_common::buffered_output_automatic;
+static_assert(buffered_output_automatic(27279,14344,3072));
+static_assert(buffered_output_automatic(4096,7168,1024));
+static_assert(!buffered_output_automatic(129,128,256));
+static_assert(!buffered_output_automatic(64,7168,8192));
+static_assert(!buffered_output_automatic(4096,7168,16384));
 int main() {}

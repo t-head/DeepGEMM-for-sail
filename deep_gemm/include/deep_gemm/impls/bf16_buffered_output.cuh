@@ -165,7 +165,7 @@ struct BufferedBf16Epilogue {
 // Reuse the existing atoms, Params ABI and scheduler for arbitrary M tails
 // and vector-aligned N. Incomplete K rings restart instead of carrying a
 // prefetched prefix across the epilogue.
-template <int N, int K, int Stages>
+template <int StaticM, int N, int K, int Stages>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
     std::integral_constant<GemmType, GemmType::Normal>> {

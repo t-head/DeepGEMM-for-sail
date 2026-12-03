@@ -554,18 +554,23 @@ public:
         int m, n, k, lda, ldb, ldd;
         DenseGemmTileSchedulerArguments scheduler;
     };
+    static int specialized_m(const Args& args) {
+        const int m = cute::get<0>(args.kernel_params.problem_shape);
+        return m >= 1024 ? m : 0;
+    }
     static auto compile_key(const Args& args) {
-        return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
+        return std::make_tuple(specialized_m(args), cute::get<1>(args.kernel_params.problem_shape),
             cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages);
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/bf16_buffered_output.cuh>
-using Kernel = deep_gemm::BufferedBf16Kernel<{0}, {1}, {2}>;
+using Kernel = deep_gemm::BufferedBf16Kernel<{5}, {0}, {1}, {2}>;
 static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 __global__ void {3}(typename Kernel::Params params) {{
   extern __shared__ char smem[];
+  if constexpr ({5} > 0) params.M={5};
   params.N={0}; params.K={1};
   params.lda={1}; params.ldb={1}; params.ldd={0};
   params.scheduler={{uint32_t(params.M),{0},{1},nullptr}};
@@ -573,7 +578,7 @@ __global__ void {3}(typename Kernel::Params params) {{
   kernel(params, smem);
 }}
 )", cute::get<1>(args.kernel_params.problem_shape), cute::get<2>(args.kernel_params.problem_shape),
-            args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params));
+            args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params), specialized_m(args));
     }
 };
 
@@ -1572,10 +1577,12 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
 // shortcut cache. The caller checks output dtype and handles C accumulation.
 [[gnu::noinline]] static bool bf16_gemm_buffered(const torch::Tensor& a, const torch::Tensor& b,
         const torch::Tensor& d, int m, int n, int k, const std::optional<ConfigTuple>& configs) {
-    if (!buffered_output_shape_stages(m, n, k) || configs.has_value() ||
+    const int mode = get_env<int>("DG_BF16_BUFFERED_OUTPUT", 1);
+    if (!mode || (mode < 2 && !buffered_output_automatic(m, n, k)) ||
+        !buffered_output_shape_stages(m, n, k) || configs.has_value() ||
         (reinterpret_cast<uintptr_t>(a.data_ptr()) | reinterpret_cast<uintptr_t>(b.data_ptr()) |
          reinterpret_cast<uintptr_t>(d.data_ptr())) % 16 != 0 ||
-        !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k) || !get_env<int>("DG_BF16_BUFFERED_OUTPUT", 1))
+        !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
         return false;
     const auto prop = device_runtime->get_prop();
     const int stages = buffered_output_stages(m, n, k, get_num_tensor_sms_810e(),

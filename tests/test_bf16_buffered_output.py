@@ -19,7 +19,7 @@ def full_m890(monkeypatch):
         pytest.skip('qualified full 39-CU M890 required')
     old = dg.get_num_sms()
     dg.set_num_sms(39)
-    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT', '1')
+    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT', '2')
     monkeypatch.setenv('DG_BF16_ADAPTIVE', '1')
     torch.backends.cuda.matmul.allow_tf32 = False
     yield
@@ -87,7 +87,7 @@ def test_buffered_general_shapes(m,n,k,monkeypatch):
     monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
     dg.bf16_gemm_nt(a,b,d)
     baseline = d.clone()
-    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','1')
+    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','2')
     route(a,b,d,True)
     assert torch.equal(d,baseline), f'changed accumulation/rounding: {(m,n,k)}'
     check(a,b,d,storage)
@@ -95,6 +95,20 @@ def test_buffered_general_shapes(m,n,k,monkeypatch):
 
 @pytest.mark.parametrize('m,n,k', [(257,257,192),(257,264,128),(257,264,200)])
 def test_buffered_alignment_boundaries(m,n,k,monkeypatch):
+    a,b = inputs(n,k,m=m)
+    storage,d = output(n,m=m)
+    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
+    dg.bf16_gemm_nt(a,b,d)
+    baseline = d.clone()
+    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','1')
+    d.fill_(float('nan'))
+    dg.bf16_gemm_nt(a,b,d)
+    assert torch.equal(d,baseline)
+    check(a,b,d,storage)
+
+
+@pytest.mark.parametrize('m,n,k', [(129,128,256),(64,7168,8192),(4096,7168,16384)])
+def test_buffered_automatic_performance_boundaries(m,n,k,monkeypatch):
     a,b = inputs(n,k,m=m)
     storage,d = output(n,m=m)
     monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
