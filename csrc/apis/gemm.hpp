@@ -234,14 +234,12 @@ torch::Tensor bf16xfp32_gemm_nt(const torch::Tensor& x,
     TORCH_CHECK(m > 0 && n > 0 && k > 0, "BF16xFP32 requires M, N and K to be positive");
     const auto arch = get_ppu_arch();
     TORCH_CHECK(arch == AC_PPU0010 || arch == AC_PPU0015, "BF16xFP32 dense GEMM requires PPU1.0 or PPU1.5");
+    TORCH_CHECK(n % 2 == 0, "BF16xFP32 dense GEMM requires even N, got ", n);
     if (arch == AC_PPU0010) {
-        TORCH_CHECK(n % 8 == 0, "BF16xFP32 dense GEMM on PPU1.0 requires N to be a multiple of 8, got ", n);
         TORCH_CHECK(w_high.size(0) <= std::numeric_limits<int>::max() - 511 &&
                     x.size(0) <= std::numeric_limits<int>::max() - 511 &&
                     x.size(1) <= std::numeric_limits<int>::max() - 4096,
                     "BF16xFP32 dimensions exceed the 810E GEMM tile or K-loop range");
-    } else {
-        TORCH_CHECK(n % 2 == 0, "BF16xFP32 dense GEMM requires even N, got ", n);
     }
 
     auto out = torch::empty({m, n}, x.options().dtype(use_fp32_output ? torch::kFloat : torch::kBFloat16));
