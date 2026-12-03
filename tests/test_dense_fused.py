@@ -242,7 +242,7 @@ def test_segmented_rejects_tight_pitch():
 
 @pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16,torch.float32])
-@pytest.mark.parametrize("m,k", [(1,512),(65,256)])
+@pytest.mark.parametrize("m,k", [(1,512),(65,256),(513,256)])
 def test_packed_scaled_cancellation_and_extreme_rows(a4,b4,out_dtype,m,k):
     # Two nonzero K groups contribute 256 and 0.25. Converting the
     # projection to BF16 before adding bias would lose the entire answer.

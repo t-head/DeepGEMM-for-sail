@@ -62,8 +62,8 @@ scales, one preparation launch handles both operands. With a contiguous,
 E4M3 and mixed inputs expand into stream-local BF16 matrices. Finite E4M3
 and E2M1 values multiplied by a power of two remain exact within the
 guarded exponent interval. The BF16 tensor GEMM accumulates in FP32 and
-adds the row bias before the output conversion. E2M1 pairs expand directly
-from their nibbles. No operand cache is retained across calls.
+adds the row bias before the output conversion. Two byte permutations expand four E2M1 nibbles into exact E4M3
+values before the pairwise conversion. No operand cache is retained across calls.
 
 Aligned contiguous E2M1 pairs with BF16 output instead retain the packed
 matrix data. Four warps transpose the scale words into two K32 exponents

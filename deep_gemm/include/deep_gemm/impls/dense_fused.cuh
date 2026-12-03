@@ -194,16 +194,11 @@ __device__ __forceinline__ float exponent_scale(uint32_t word, int byte) {
 }
 
 __device__ __forceinline__ uint32_t unpack_e2m1(uint16_t packed) {
-    // Spread four low nibbles into independent byte lanes.
-    uint32_t bits = (uint32_t(packed) | (uint32_t(packed) << 8)) & 0x00ff00ffu;
-    bits = (bits | (bits << 4)) & 0x0f0f0f0fu;
-    const uint32_t mag = bits & 0x07070707u;
-    const uint32_t ge_two = ((mag >> 1) | (mag >> 2)) & 0x01010101u;
-    const uint32_t nonzero = (mag | ge_two) & 0x01010101u;
-    // E4M3 magnitude is 0 for zero, 0x30 for 0.5, and 0x30+4*mag
-    // for codes 2..7. Each result fits its byte, including negative zero.
-    const uint32_t magnitude = nonzero * 0x30u + ((mag & (ge_two * 0xffu)) << 2);
-    return ((bits & 0x08080808u) << 4) | magnitude;
+    // Magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6 as exact E4M3 bytes.
+    // One permute looks up four magnitudes; the other extracts four signs.
+    const uint32_t magnitude = __byte_perm(0x3c383000u,0x4c484440u,packed & 0x7777u);
+    const uint32_t sign = __byte_perm(0,0x80808080u,(packed >> 1) & 0x4444u);
+    return magnitude | sign;
 }
 
 template <bool FP4>
@@ -242,19 +237,6 @@ __device__ void prepare_mx_scales(OperandArgs p, int block) {
     if (!warp && row < p.rows) p.unsafe_rows[row] = ((bad[0]|bad[1]|bad[2]|bad[3]) >> lane) & 1;
 }
 
-// The BF16 magnitudes of E2M1 codes 2..7 are 0x3f00 + 64*code.
-// Code 1 is 0.5, while both signed zeroes retain their sign. The scale
-// changes just the exponent. Compute two independent halfwords at once.
-__device__ __forceinline__ uint32_t scaled_e2m1_pair(uint32_t byte, uint32_t exponent) {
-    const uint32_t pair = (byte & 0xfu) | ((byte & 0xf0u) << 12);
-    const uint32_t mag = pair & 0x00070007u;
-    const uint32_t ge_two = ((mag >> 1) | (mag >> 2)) & 0x00010001u;
-    const uint32_t nonzero = (mag | ge_two) & 0x00010001u;
-    const uint32_t base = ((exponent-1u) << 7) * 0x00010001u;
-    const uint32_t scaled = base + ((mag & (ge_two*0xffffu)) << 6);
-    return ((pair & 0x00080008u) << 12) | (scaled & (nonzero*0xffffu));
-}
-
 // Each warp writes a contiguous BF16 row. Eight values per lane match a
 // 16-byte output vector and the segmented operand's 256-element payload.
 template <bool FP4, bool Segmented>
@@ -271,22 +253,24 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
         const uint32_t word = scale_word(p.sf,row,k/128);
         const uint32_t exponent = (word >> ((k/32%4)*8)) & 255u;
         unsafe |= !safe_exponent(exponent);
-        BVec result;
+        uint32_t words[2];
         if constexpr (FP4) {
             const auto x = *reinterpret_cast<const uint32_t*>(src+physical_k/2);
-            #pragma unroll
-            for (int i=0; i<4; ++i) result[i] = scaled_e2m1_pair(x >> (i*8),exponent);
+            words[0] = unpack_e2m1(uint16_t(x));
+            words[1] = unpack_e2m1(uint16_t(x >> 16));
         } else {
             const auto x = *reinterpret_cast<const uint2*>(src+physical_k);
-            const uint32_t words[2] = {x.x,x.y};
-            const float factor = __uint_as_float(exponent << 23);
-            #pragma unroll
-            for (int i=0; i<4; ++i) {
-                const auto pair = uint16_t(words[i/2] >> (16*(i%2)));
-                const __half2 h = static_cast<__half2>(__hg_cvt_fp8x2_to_halfraw2(pair,__HG_E4M3));
-                const float2 f = __half22float2(h);
-                result[i] = uint32_t(BF16(f.x*factor).raw()) | (uint32_t(BF16(f.y*factor).raw()) << 16);
-            }
+            words[0] = x.x;
+            words[1] = x.y;
+        }
+        BVec result;
+        const float factor = __uint_as_float(exponent << 23);
+        #pragma unroll
+        for (int i=0; i<4; ++i) {
+            const auto pair = uint16_t(words[i/2] >> (16*(i%2)));
+            const __half2 h = static_cast<__half2>(__hg_cvt_fp8x2_to_halfraw2(pair,__HG_E4M3));
+            const float2 f = __half22float2(h);
+            result[i] = uint32_t(BF16(f.x*factor).raw()) | (uint32_t(BF16(f.y*factor).raw()) << 16);
         }
         dst[k/8] = result;
     }
