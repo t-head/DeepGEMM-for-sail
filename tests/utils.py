@@ -1194,8 +1194,8 @@ def parse_deepgemm_string_re(s):
     supported_indexer_epilogue_type = ["fp32", "bf16"]
     supported_quant_type = ["non_quantized", "block", "channel", "group"]
     import re
-    supported_gemm_type.append("KGroupedContiguous")
-    dg_params = r"(KGroupedContiguous|GroupedContiguous|GroupedNoPad|GroupedFused|GroupedMasked|DenseGemm|HcPrenormGemm|Normal|MqaAvgLogits|PagedMqaAvgLogits|PagedSparseMqaLogits|SparseMqaLogits|MqaLogits|PagedMqaLogits|BatchGemm|MegaMhc|AttentionRegression|Preprocess|Activation|MoeAlign|MegaGate),(.+)"
+    supported_gemm_type.extend(("KGroupedContiguous", "KGroupedNopad"))
+    dg_params = r"(" + "|".join(supported_gemm_type) + r"),(.+)"
     pattern = re.compile(dg_params)
     m = pattern.search(s.strip("."))
     if not m:
@@ -1236,6 +1236,17 @@ def parse_deepgemm_string_re(s):
                 except ValueError:
                     result[key] = value
                     pass
+    # Migrate profiling records written before nopad had its own operator type.
+    if result["gemm_type"] == "KGroupedContiguous":
+        legacy_nopad = result.pop("use_compact_k", 0)
+        if legacy_nopad not in (0, 1):
+            raise ValueError("use_compact_k must be 0 or 1")
+        if legacy_nopad:
+            if result.pop("use_psum_layout", 0) != 1:
+                raise ValueError("Legacy compact K requires use_psum_layout:1")
+            result["gemm_type"] = "KGroupedNopad"
+            if "compact_graph" in result:
+                result["graph_replay"] = result.pop("compact_graph")
     if result.get('data_type') == 'bf16xfp32':
         if result['gemm_type'] not in ('Normal', 'DenseGemm'):
             raise ValueError('BF16xFP32 replay supports only NT dense GEMM')
@@ -1695,7 +1706,113 @@ def _pad_k_grouped_inputs(a, b, counts, layout):
     return padded_a, padded_b, padded_ends
 
 
-def _check_k_grouped_compact_graph(groups, m, n, capacity, seed):
+def _run_k_grouped_bf16_bad_ends(m, n, capacities, valid_ends, invalid_ends, num_cus, separate_c, device):
+    torch.cuda.set_device(device)
+    if num_cus is not None:
+        deep_gemm.set_num_sms(num_cus)
+        assert deep_gemm.get_num_sms() == num_cus, f"Could not select {num_cus} CUs"
+
+    def operand(rows, width):
+        if rows == 0:
+            return torch.empty((0, width), device="cuda", dtype=torch.bfloat16)
+        # Back the preceding and following rows physically so a missing prefix
+        # check does not pass the test merely because of a memory fault.
+        storage = torch.ones((rows + 5, width), device="cuda", dtype=torch.bfloat16)
+        return storage[4:4 + rows]
+
+    a, b = operand(capacities[0], m), operand(capacities[1], n)
+    valid = torch.tensor(valid_ends, device="cuda", dtype=torch.int32)
+    groups = len(valid_ends)
+    initial = torch.full((groups, m, n), 2, device="cuda", dtype=torch.float32)
+    empty = valid_ends[-1] == 0
+    if empty:
+        payloads = torch.tensor([-(1 << 31), 0x7FC12345], device="cuda", dtype=torch.int32)
+        initial.view(torch.int32).flatten()[:2].copy_(payloads)
+    d = torch.full_like(initial, float("nan")) if separate_c else initial.clone()
+    c = initial if separate_c else d
+    op = deep_gemm.k_grouped_bf16_gemm_tn_nopad
+    op(a, b, d, valid, c)
+    if invalid_ends is None:
+        return
+    torch.cuda.synchronize()
+    lengths = [end - start for start, end in zip([0, *valid_ends], valid_ends)]
+    expected = initial if empty else initial + initial.new_tensor(lengths).view(groups, 1, 1)
+    assert torch.equal(d.view(torch.int32), expected.view(torch.int32)), "Valid K-grouped prefix produced wrong output"
+    print("valid prefix synchronized", flush=True)
+
+    op(a, b, d, valid.new_tensor(invalid_ends), c)
+    print("invalid prefix enqueued", flush=True)
+    try:
+        torch.cuda.synchronize()
+    except RuntimeError as error:
+        primary_error = str(error).partition("\n")[0].lower()
+        trap_errors = ("unspecified launch failure", "hggcerrorlaunchfailure", "device-side assert triggered")
+        if not any(message in primary_error for message in trap_errors):
+            raise AssertionError(f"Unexpected synchronization failure for {invalid_ends}: {error}") from error
+        print(f"invalid prefix trapped at synchronize: {error}", flush=True)
+        # The trap invalidates the device context and normal teardown can fail.
+        os._exit(0)
+    raise AssertionError(f"Invalid K-grouped prefix {invalid_ends} was accepted")
+
+
+def _check_k_grouped_bf16_bad_ends(ks, capacities, m, n, *, warm_up):
+    import json
+    import sys
+    from itertools import accumulate
+
+    device = torch.cuda.current_device()
+    valid = list(accumulate(ks))
+    zeros = [0] * len(ks)
+    invalid_zero = [0, 1, *zeros[2:]]
+    no_capacity = (0, 0)
+    a_capacity, b_capacity = capacities
+    swapped_capacities = (b_capacity, a_capacity)
+    beyond_capacity = [*valid[:-1], a_capacity + 1]
+    malformed = (
+        ("negative", capacities, [-1, *valid[1:]]),
+        ("decreasing", capacities, [valid[1], valid[0], *valid[2:]]),
+        ("beyond_a", capacities, beyond_capacity),
+        ("beyond_b", swapped_capacities, beyond_capacity),
+    )
+
+    # This workload has 12 output tiles. A budget of 8 CUs selects one tile
+    # per CTA, whereas a budget of 1 CU selects the persistent scheduler.
+    schedules = (("one_tile", 8), ("persistent", 1))
+    if warm_up:
+        saved_cus = deep_gemm.get_num_sms()
+        try:
+            for _, budget in schedules:
+                _run_k_grouped_bf16_bad_ends(m, n, capacities, valid, None, budget, False, device)
+            for separate_c in (False, True):
+                _run_k_grouped_bf16_bad_ends(m, n, no_capacity, zeros, None, None, separate_c, device)
+        finally:
+            deep_gemm.set_num_sms(saved_cus)
+        return
+
+    cases = [(f"{schedule}/{kind}", bounds, valid, bad, budget, False)
+             for schedule, budget in schedules for kind, bounds, bad in malformed]
+    cases.extend((
+        ("one_tile/final_zero", capacities, zeros, invalid_zero, schedules[0][1], False),
+        ("zero_capacity/alias", no_capacity, zeros, invalid_zero, None, False),
+        ("zero_capacity/copy", no_capacity, zeros, invalid_zero, None, True),
+    ))
+    child = ("import json, sys; sys.path[:] = json.loads(sys.argv[1]); "
+             "from utils import _run_k_grouped_bf16_bad_ends; "
+             "_run_k_grouped_bf16_bad_ends(*json.loads(sys.argv[2]))")
+    env = os.environ.copy()
+    for flag in ("HGGC_WARM_UP", "CUDA_LAUNCH_BLOCKING", "HGGC_LAUNCH_BLOCKING"):
+        env.pop(flag, None)
+    markers = ("valid prefix synchronized", "invalid prefix enqueued", "invalid prefix trapped at synchronize:")
+    for name, bounds, good, bad, budget, separate_c in cases:
+        spec = json.dumps((m, n, bounds, good, bad, budget, separate_c, device))
+        proc = subprocess.run([sys.executable, "-c", child, json.dumps(sys.path), spec],
+                              env=env, capture_output=True, text=True, timeout=600)
+        if proc.returncode != 0 or not all(marker in proc.stdout for marker in markers):
+            raise AssertionError(f"{name} failed with exit code {proc.returncode}\n{proc.stdout}{proc.stderr}")
+        print(f"{name} trapped at synchronize and the worker exited normally", flush=True)
+
+
+def _check_k_grouped_nopad_graph(groups, m, n, capacity, seed):
     torch.manual_seed(seed)
     a = torch.empty((capacity, m), device="cuda", dtype=torch.bfloat16)
     b = torch.empty((capacity, n), device="cuda", dtype=torch.bfloat16)
@@ -1703,11 +1820,11 @@ def _check_k_grouped_compact_graph(groups, m, n, capacity, seed):
     ends = torch.zeros(groups, device="cuda", dtype=torch.int32)
     padded_gemm = deep_gemm.k_grouped_bf16_gemm_tn_contiguous
 
-    def compact():
+    def nopad():
         deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, d, ends, d)
 
     if not get_acc_check() or os.environ.get("HGGC_WARM_UP") or deep_gemm.get_compile_mode() == 1:
-        compact()
+        nopad()
         padded_gemm(a, b, d, None, ends, d, use_psum_layout=True)
         return
 
@@ -1717,11 +1834,11 @@ def _check_k_grouped_compact_graph(groups, m, n, capacity, seed):
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
-        compact()
+        nopad()
     torch.cuda.current_stream().wait_stream(side)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        compact()
+        nopad()
 
     expected = torch.empty_like(d)
     mixed = [0] * groups
@@ -1760,40 +1877,39 @@ def _check_k_grouped_compact_graph(groups, m, n, capacity, seed):
             actual_bits = d[begin:begin + 8].view(torch.int32)
             expected_bits = expected[begin:begin + 8].view(torch.int32)
             assert torch.equal(actual_bits, expected_bits), (
-                f"compact K graph capacity={capacity}, route={route}, groups={begin}:{begin + 8}"
+                f"nopad K graph capacity={capacity}, route={route}, groups={begin}:{begin + 8}"
                 " differs bitwise from padded K")
-        print(f"Compact K graph capacity={capacity}, route={route}, rows={rows}: bitwise match")
+        print(f"Nopad K graph capacity={capacity}, route={route}, rows={rows}: bitwise match")
 
 
 def test_k_grouped_gemm_contiguous(args) -> None:
+    _test_k_grouped_bf16(args, nopad=False)
+
+
+def test_k_grouped_gemm_nopad(args) -> None:
+    _test_k_grouped_bf16(args, nopad=True)
+
+
+def _test_k_grouped_bf16(args, *, nopad):
     """BF16 [capacity_a/b, M/N], FP32 D = C + A.T @ B per group."""
     if not __debug__:
         raise RuntimeError("Do not disable assertions in correctness tests")
+    gemm_type = "KGroupedNopad" if nopad else "KGroupedContiguous"
     if args["data_type"] != torch.bfloat16:
-        raise ValueError("KGroupedContiguous requires data_type:bf16")
-    if args.get("regression_part") == "invalid_ends":
-        warm_up = bool(os.environ.get("HGGC_WARM_UP")) or deep_gemm.get_compile_mode() == 1
-        if warm_up or get_acc_check():
-            from k_grouped_bf16_invalid_prefix import run_invalid_prefix_check
-            run_invalid_prefix_check(args["schedule"], args["case"], warm_up=warm_up)
-        return
+        raise ValueError(f"{gemm_type} requires data_type:bf16")
     groups, m, n, sum_k = (args[k] for k in ("groups", "m", "n", "k"))
     if any(type(x) is not int for x in (groups, m, n, sum_k)):
         raise ValueError("groups, m, n and k must be integers")
     if groups <= 0 or min(m, n, sum_k) < 0 or max(groups, m, n, sum_k) > 2**31 - 1:
         raise ValueError("Invalid K-grouped dimensions")
-    # Keep the compact selector in saved profiling records and caselists.
-    use_compact_k = args.get("use_compact_k", 0)
-    if use_compact_k not in (0, 1):
-        raise ValueError("use_compact_k must be 0 or 1")
-    if args.get("compact_graph"):
-        if (not use_compact_k or args.get("use_psum_layout") != 1 or args.get("separate_c")
+    if args.get("graph_replay"):
+        if (not nopad or args.get("separate_c")
                 or sum_k == 0 or min(m, n) == 0 or m % 8 or n % 8):
-            raise ValueError("compact_graph requires positive capacity, positive M/N divisible by 8, "
-                             "compact device prefixes and aliased C/D")
-        _check_k_grouped_compact_graph(groups, m, n, sum_k, args.get("seed", 0))
+            raise ValueError("KGroupedNopad graph replay requires positive capacity, M/N divisible by 8, "
+                             "and aliased C/D")
+        _check_k_grouped_nopad_graph(groups, m, n, sum_k, args.get("seed", 0))
         return
-    k_alignment = 1 if use_compact_k else 128
+    k_alignment = 1 if nopad else 128
     distribution = args.get("distribution", "uniform")
     if args.get("ks_cpu") == "None" and not isinstance(distribution, list):
         raise ValueError("Cannot replay device-only K without explicit distribution and matching k")
@@ -1822,12 +1938,10 @@ def test_k_grouped_gemm_contiguous(args) -> None:
     b_capacity = args.get("b_capacity", sum_k)
     if any(type(capacity) is not int or capacity < sum_k for capacity in (a_capacity, b_capacity)):
         raise ValueError("A/B capacities must cover the physical K groups")
-    use_psum_layout = args.get("use_psum_layout", 0)
+    use_psum_layout = 1 if nopad else args.get("use_psum_layout", 0)
     if use_psum_layout not in (0, 1):
         raise ValueError("use_psum_layout must be 0 or 1")
-    if use_compact_k:
-        if not use_psum_layout:
-            raise ValueError("compact K requires use_psum_layout:1")
+    if nopad:
         host_ks_options = (None,)
     else:
         host_ks_options = (ks, None, []) if use_psum_layout else (ks,)
@@ -1846,24 +1960,23 @@ def test_k_grouped_gemm_contiguous(args) -> None:
     if use_psum_layout:
         layout = layout.cumsum(0, dtype=torch.int32)
     out = initial.clone()
-    compare_padded = bool(use_compact_k and sum_k and _acc_check)
+    compare_padded = bool(nopad and sum_k and _acc_check)
     if compare_padded:
         padded_a, padded_b, padded_layout = _pad_k_grouped_inputs(a, b, ks, layout)
         padded_out = torch.empty_like(out)
 
     # Correctness and timing exercise the same call; only the C tensor changes.
     def test_func():
-        if use_compact_k:
+        if nopad:
             deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, out, layout, c)
         else:
             deep_gemm.k_grouped_bf16_gemm_tn_contiguous(
                 a, b, out, host_ks, layout, c, use_psum_layout=bool(use_psum_layout),
             )
 
-    print(f"Testing KGroupedContiguous,groups:{groups},m:{m},n:{n},k:{sum_k},"
-          f"distribution:{ks},a_capacity:{a_capacity},b_capacity:{b_capacity},"
-          f"use_psum_layout:{use_psum_layout}"
-          + (",use_compact_k:1" if use_compact_k else "")
+    print(f"Testing {gemm_type},data_type:bf16,groups:{groups},m:{m},n:{n},k:{sum_k},"
+          f"distribution:{ks},a_capacity:{a_capacity},b_capacity:{b_capacity}"
+          + (f",use_psum_layout:{use_psum_layout}" if not nopad else "")
           + (",separate_c:1" if separate_c else ""))
     ref_device = "cpu" if get_ref_backend() == "host" else "cuda"
     expected = initial.to(ref_device).clone() if _acc_check else None
@@ -1879,7 +1992,8 @@ def test_k_grouped_gemm_contiguous(args) -> None:
                 padded_out.copy_(initial)
             if _acc_check:
                 expected.copy_(initial.to(ref_device))
-            print(f"ks_cpu={host_ks}")
+            if not nopad:
+                print(f"ks_cpu={host_ks}")
             for _ in range(repeats if _acc_check else 1):
                 c = out.clone() if separate_c else out
                 snapshot = c.clone() if _acc_check and separate_c else None
@@ -1892,7 +2006,7 @@ def test_k_grouped_gemm_contiguous(args) -> None:
                             padded_a, padded_b, padded_out, None, padded_layout,
                             c if separate_c else padded_out, use_psum_layout=True)
                         assert torch.equal(out.view(torch.int32), padded_out.view(torch.int32)), (
-                            "compact K output differs bitwise from the padded device-prefix result")
+                            "nopad K output differs bitwise from the padded device-prefix result")
                     begin = 0
                     for group, k in enumerate(ks):
                         if k:
@@ -1909,6 +2023,11 @@ def test_k_grouped_gemm_contiguous(args) -> None:
         torch.backends.cuda.matmul.allow_tf32 = saved_tf32
     if compare_padded:
         del padded_a, padded_b, padded_out, padded_layout
+    # The small native workload exercises both schedules and both zero-capacity paths.
+    if nopad and (m, n, ks, a_capacity, b_capacity) == (128, 128, [4, 4, 4], 12, 16):
+        warm_up = bool(os.environ.get("HGGC_WARM_UP")) or deep_gemm.get_compile_mode() == 1
+        if warm_up or get_acc_check():
+            _check_k_grouped_bf16_bad_ends(ks, (a_capacity, b_capacity), m, n, warm_up=warm_up)
     if _acc_check:
         print(f"Passed with acc_check: calls={repeats}, max_diff={max(differences):.10g}\n")
     else:

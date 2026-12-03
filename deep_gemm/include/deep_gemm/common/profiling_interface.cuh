@@ -284,6 +284,17 @@ void set_k_grouped_params(int m, int n, int sum_k, const std::vector<int>& ks,
         add_params("separate_c", separate_c);
 }
 
+void set_k_grouped_nopad_params(int groups, int m, int n, int a_capacity, int b_capacity,
+                               bool separate_c, int* grouped_layout, hggcStream_t stream) {
+    set_params(GemmType::KGroupedNopad, false, "bf16", groups, m, n, 0, 0, grouped_layout, stream);
+    k_capacity_ = std::min(a_capacity, b_capacity);
+    add_params("a_capacity", a_capacity);
+    add_params("b_capacity", b_capacity);
+    add_params("separate_c", separate_c);
+    if (k_capacity_ == 0)
+        add_params("distribution", render(std::vector<int>(groups, 0)));
+}
+
 void set_mega_mhc_params(int m, int hidden, int sinkhorn_iters, hggcStream_t stream = 0) {
     op_name_ = "MegaMhc";
     add_argument("data_type");
@@ -402,6 +413,8 @@ std::string format() {
         if (&key != &insertionOrder.back())
         ss << ',';
     }
+    if (gemm_type_ == GemmType::KGroupedNopad && args_.find("distribution") == args_.end())
+        ss << ",replayable:0";
 
     return ss.str();
 }
@@ -411,6 +424,25 @@ bool is_paged_mqa_logits() {
 }
 
 void distribution() {
+    if (gemm_type_ == GemmType::KGroupedNopad) {
+        std::vector<int> lengths(group_);
+        CHECK_HGGC(hggcMemcpyAsync(lengths.data(), grouped_layout_, sizeof(int) * lengths.size(),
+                                   hggcMemcpyDeviceToHost, stream_));
+        CHECK_HGGC(hggcStreamSynchronize(stream_));
+        int begin = 0;
+        for (auto& end : lengths) {
+            // Leave malformed prefixes to the kernel's device-side validation.
+            if (end < begin || end > k_capacity_)
+                return;
+            const int length = end - begin;
+            begin = end;
+            end = length;
+        }
+        add_params("k", begin);
+        add_params("distribution", render(lengths));
+        return;
+    }
+
     hggcDeviceSynchronize();
 
     CHECK_HGGC(hggcGetLastError());
@@ -488,6 +520,8 @@ bool check_support_dump() {
     if (is_k_grouped_contiguous(gemm_type_)) {
         return false;  // Host K lengths were supplied by set_k_grouped_params. Device-only lengths must not be read back.
     }
+    if (gemm_type_ == GemmType::KGroupedNopad && (!grouped_layout_ || k_capacity_ == 0))
+        return false;
     if (!ProfilingInterface::instance().support_dump(device_id_) && !is_paged_mqa_logits()) {
         return false;
     }
@@ -561,6 +595,7 @@ protected:
     int m_ = 0;
     int group_ = 0;
     int* grouped_layout_ = nullptr;
+    int k_capacity_ = 0;
     int next_n_ = 1;
     int device_id_ = -1;
     GemmType gemm_type_ = GemmType::Normal;

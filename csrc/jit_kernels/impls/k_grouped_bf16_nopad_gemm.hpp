@@ -250,22 +250,9 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
-        if (has_host_ks) {
-            dg_prof_params.set_k_grouped_params(m, n, sum_k, *ks_cpu,
-                                               c->data_ptr() != d.data_ptr(), current_stream());
-        } else {
-            dg_prof_params.set_params(GemmType::KGroupedContiguousWithPsumLayout, false, "bf16",
-                                      num_groups, m, n, 0, 0, nullptr, current_stream());
-            // Keep numeric K for trace parsers; zero is an unknown-length placeholder.
-            dg_prof_params.add_params("ks_cpu", "None");
-            dg_prof_params.add_params("a_capacity", a.size(0));
-            dg_prof_params.add_params("b_capacity", b.size(0));
-            dg_prof_params.add_params("separate_c", static_cast<int>(separate_c));
-        }
-        if (use_psum_layout)
-            dg_prof_params.add_params("use_psum_layout", 1);
-        if (use_nopad_k)
-            dg_prof_params.add_params("use_compact_k", 1);
+        dg_prof_params.set_k_grouped_nopad_params(
+            num_groups, m, n, a.size(0), b.size(0), separate_c,
+            is_compile_only() ? nullptr : grouped_layout.data_ptr<int32_t>(), current_stream());
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);

@@ -220,11 +220,12 @@ materializing a padded input tensor. The kernel accumulates FP32 C into D
 directly. For an empty expert, it preserves in-place C or copies the separate
 C slice into D.
 
-For positive-capacity nopad inputs, `PPU_LIB_SHOW_PARAMS=1` records both
-input capacities, whether C and D are separate, and `use_compact_k:1`.
-The test runner uses this marker in case lists and profiling dumps to call
-the nopad entry point. Replay needs an explicit `distribution` and matching
-total `k` for the device-only prefix.
+With `PPU_LIB_SHOW_PARAMS=1`, an eager launch on the configured dump device
+emits a `KGroupedNopad` case with the expert lengths, their total `k`, both
+input capacities, and the C/D mode. Pass the emitted case to
+`tests/run_deep_gemm.py --format` or use the same format in a check-in list.
+When the profiler cannot read the device prefix, such as during graph
+capture, it marks the record `replayable:0`.
 
 ```python
 ends = counts.cumsum(0, dtype=torch.int32)

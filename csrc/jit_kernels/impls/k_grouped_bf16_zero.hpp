@@ -13,6 +13,7 @@
 #include "../../utils/format.hpp"
 #include "../../utils/utils.hpp"
 #include <deep_gemm/common/k_grouped_bf16_zero_args.cuh>
+#include <deep_gemm/common/profiling_interface.cuh>
 
 namespace deep_gemm {
 
@@ -104,7 +105,8 @@ bf16_k_grouped_zero(const KGroupedBf16ZeroArgs args) {{
 };
 
 static void launch_k_grouped_bf16_zero(
-    const torch::Tensor& layout, const torch::Tensor& c_tensor, const torch::Tensor& d_tensor) {
+    const torch::Tensor& layout, const torch::Tensor& c_tensor, const torch::Tensor& d_tensor,
+    int a_capacity, int b_capacity) {
     static const std::string kernel_name = "bf16_k_grouped_zero";
     const auto c = c_tensor.data_ptr();
     const auto d = d_tensor.data_ptr();
@@ -126,6 +128,15 @@ static void launch_k_grouped_bf16_zero(
                           static_cast<int32_t>(layout.numel())},
     };
     const auto runtime = compiler->build_cached<KGroupedBf16ZeroRuntime>(kernel_name, args);
+    if (profiling_enabled()) {
+        DgProfParam dg_prof_params;
+        dg_prof_params.set_k_grouped_nopad_params(
+            layout.numel(), d_tensor.size(1), d_tensor.size(2), a_capacity, b_capacity,
+            copy, nullptr, current_stream());
+        auto profiling_guard = show_gemm_ut(dg_prof_params);
+        KGroupedBf16ZeroRuntime::launch(runtime, args);
+        return;
+    }
     KGroupedBf16ZeroRuntime::launch(runtime, args);
 }
 

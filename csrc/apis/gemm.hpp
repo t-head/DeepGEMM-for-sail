@@ -1078,7 +1078,7 @@ static void k_grouped_bf16_gemm_tn_nopad(
     if (k_capacity == 0) {
         const auto layout = grouped_layout.is_neg() ? grouped_layout.resolve_neg() : grouped_layout;
         const auto source = c.is_neg() ? c.resolve_neg() : c;
-        launch_k_grouped_bf16_zero(layout, source, d);
+        launch_k_grouped_bf16_zero(layout, source, d, a.size(0), b.size(0));
         return;
     }
     if (a.is_neg() || b.is_neg() || c.is_neg() || grouped_layout.is_neg()) {

@@ -6,7 +6,7 @@ import random
 import deep_gemm
 from utils import parse_deepgemm_string_re, read_cmds_from_file, get_arch_version
 from utils import test_gemm, test_m_grouped_gemm_contiguous, test_m_grouped_gemm_masked, test_m_grouped_gemm_nopad, test_m_grouped_gemm_fused
-from utils import test_k_grouped_gemm_contiguous
+from utils import test_k_grouped_gemm_contiguous, test_k_grouped_gemm_nopad
 from utils import test_hc_prenorm_gemm, test_mqa_logits, test_paged_mqa_logits, test_sparse_mqa_logits, test_mega_mhc, test_mega_gate
 from utils import test_batch_gemm
 from utils import get_acc_check, set_acc_check, set_benchmark
@@ -21,6 +21,7 @@ def device_version_supported(one_case):
     caselist can run on both PPU1.0 and PPU1.5.
     """
     data_type = one_case.get('data_type')
+    gemm_type = one_case.get('gemm_type')
     if data_type == 'bf16xfp32':
         arch = get_arch_version()
         if arch == 80:
@@ -40,9 +41,9 @@ def device_version_supported(one_case):
     if one_case.get('gemm_type') == 'Activation' or data_type in ('w4fa16_mma', 'w4fa8_mma', 'w4a8_nvfp4'):
         if get_arch_version() < 89:
             return False, 'Activation and W4 MMA require PPU1.5 (sm_89) or later'
-    if one_case.get('gemm_type') == 'KGroupedContiguous':
+    if gemm_type in ('KGroupedContiguous', 'KGroupedNopad'):
         if get_arch_version() != 89 or 'M890' not in torch.cuda.get_device_name():
-            return False, 'KGroupedContiguous currently requires Zhenwu M890P (sm_89)'
+            return False, f'{gemm_type} currently requires Zhenwu M890P (sm_89)'
     if (one_case.get('gemm_type') == 'GroupedContiguous'
             and one_case.get('bf16_regression') in ('accumulation', 'layout')
             and get_arch_version() != 89):
@@ -95,6 +96,7 @@ def run_moe_align(args):
 def call_test_func(gemm_type, func_args):
     supported_call_funcs = {
         "KGroupedContiguous": test_k_grouped_gemm_contiguous,
+        "KGroupedNopad": test_k_grouped_gemm_nopad,
         "GroupedContiguous": test_m_grouped_gemm_contiguous,
         "GroupedNoPad": test_m_grouped_gemm_nopad,
         "GroupedFused" : test_m_grouped_gemm_fused,
