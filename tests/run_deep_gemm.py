@@ -21,8 +21,9 @@ def device_version_supported(one_case):
     caselist can run on both PPU1.0 and PPU1.5.
     """
     data_type = one_case.get('data_type')
-    if one_case.get('gemm_type') == 'V41fQkvLora' and get_arch_version() != 89:
-        return False, 'V41fQkvLora requires M890 (sm_89)'
+    gemm_type = one_case.get('gemm_type')
+    if gemm_type in ('V41fQkvLora', 'V41fWvOProj') and get_arch_version() != 89:
+        return False, f'{gemm_type} requires M890 (sm_89)'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):
         return False, 'BF16xFP32 requires a supported PPU architecture'
     if (one_case.get('gemm_type') in ('MqaLogits', 'PagedMqaLogits', 'MqaAvgLogits', 'PagedMqaAvgLogits')
@@ -94,6 +95,11 @@ def run_v41f_qkv_lora(args):
     return replay_v41f_qkv_lora(args, check_accuracy=get_acc_check(), benchmark=get_benchmark())
 
 
+def run_v41f_wv_o_proj(args):
+    from test_v41f_wv_o_proj import run_checkin
+    return run_checkin(args, check_accuracy=get_acc_check(), benchmark=get_benchmark())
+
+
 def call_test_func(gemm_type, func_args):
     supported_call_funcs = {
         "KGroupedContiguous": test_k_grouped_gemm_contiguous,
@@ -120,6 +126,7 @@ def call_test_func(gemm_type, func_args):
         "MoeAlign": run_moe_align,
         "MegaGate": test_mega_gate,
         "V41fQkvLora": run_v41f_qkv_lora,
+        "V41fWvOProj": run_v41f_wv_o_proj,
     }
 
     if gemm_type in supported_call_funcs.keys():

@@ -841,6 +841,15 @@ columns into the caller's buffer and updates the byte-addressed SWA cache.
 See the [API guide](docs/api/v41f_qkv_lora.md) for tensor layouts, Graph replay,
 and upstream differences.
 
+#### DeepSeek V4.1-Flash Wv/O projection (M890)
+
+`deep_gemm.experimental.v41f_wv_o_proj` consumes FP8 MegaAttention context
+with per-token, per-group scales and per-channel FP8 projection weights. It
+runs grouped Wv, full-row FP8 quantization, and O in one cooperative launch.
+It writes BF16 hidden states with 5,120 columns into the caller's buffer.
+See the [API guide](docs/api/v41f-wv-o-proj.md) for tensor layouts, Graph replay,
+and upstream differences.
+
 #### Einsum (batched GEMM with fused permute)
 
 We provide einsum-style batched GEMM interfaces that fuse a `(1,0,2)` permute on the LHS into the GEMM flow, currently supporting the `bhr,hdr->bhd` expression:

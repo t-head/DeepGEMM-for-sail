@@ -3,6 +3,7 @@
 #include <pybind11/pybind11.h>
 
 #include "../experimental/v41f_qkv_lora.hpp"
+#include "../experimental/v41f_wv_o_proj.hpp"
 
 namespace deep_gemm::experimental {
 
@@ -13,6 +14,8 @@ static void register_apis(pybind11::module_& m) {
             py::arg("x"), py::arg("qkv_weight"), py::arg("q_b_weight"), py::arg("q_norm_weight"),
             py::arg("kv_norm_weight"), py::arg("positions"), py::arg("cos_sin"), py::arg("slots"),
             py::arg("q"), py::arg("cache"), py::arg("eps"));
+    sub.def("v41f_wv_o_proj", &v41f_wv_o_proj,
+            py::arg("x"), py::arg("wv_weight"), py::arg("o_weight"), py::arg("y"));
 }
 
 } // namespace deep_gemm::experimental
