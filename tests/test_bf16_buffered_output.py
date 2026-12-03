@@ -74,7 +74,9 @@ GENERAL_SHAPES = (
      for n,k in ((8,256),(256,320),(520,384),(1032,1024))] +
     [(1025,1032,k) for k in (448,512,576,640,704,768,832,896,960,1088)] +
     [(27279,3072,1024),(27280,3072,1024),(27281,3072,1024),
-     (4096,7168,1024),(27280,14344,3072),(27280,3080,14336)]
+     (4096,7168,1024),(27280,14344,3072),(27280,3080,14336),
+     (449,16392,192),(511,16392,256),(769,16392,384),
+     (1023,16392,320),(1281,16392,1024)]
 )
 
 
@@ -88,6 +90,14 @@ def test_buffered_general_shapes(m,n,k,monkeypatch):
     monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','1')
     route(a,b,d,True)
     assert torch.equal(d,baseline), f'changed accumulation/rounding: {(m,n,k)}'
+    check(a,b,d,storage)
+
+
+@pytest.mark.parametrize('m,n,k', [(257,257,192),(257,264,128),(257,264,200)])
+def test_buffered_alignment_boundaries(m,n,k):
+    a,b = inputs(n,k,m=m)
+    storage,d = output(n,m=m)
+    route(a,b,d,False)
     check(a,b,d,storage)
 
 

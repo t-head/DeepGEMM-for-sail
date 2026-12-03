@@ -23,7 +23,10 @@ Tests now cover all 256 M remainders, both scheduler group parities,
 partial N vectors/tiles, K=192 through K=14336, incomplete rings, multiple
 persistent waves, and different M values sharing one N/K JIT binary.
 
-Current progress: CPU policy assertions pass; GPU validation pending.
+Current progress: CPU policy assertions and the initial 314 GPU tests pass.
+The new general-shape route test fails on the preceding exact-shape build,
+as expected. Five additional persistent mixed-tail cases and three boundary
+fallback cases have been added; full check-in and performance validation pending.
 The old performance results below describe the preceding exact-shape port;
 they are not measurements of this generalization.
 
