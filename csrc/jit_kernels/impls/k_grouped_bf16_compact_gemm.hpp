@@ -36,6 +36,7 @@ public:
         bool one_tile;
         bool virtual_tail;
         bool packed_planes;
+        bool rolling_c;
     };
 
     struct Args {
@@ -48,7 +49,7 @@ public:
         const auto& l = args.launch_info;
         return std::make_tuple(l.shape_m, l.shape_n, l.num_groups, l.block_m, l.block_n,
                                l.block_k, l.warp_m, l.warp_n, l.num_stages, l.swizzle_m, l.use_psum_layout,
-                               l.use_compact_k, l.separate_c, l.one_tile, l.virtual_tail, l.packed_planes);
+                               l.use_compact_k, l.separate_c, l.one_tile, l.virtual_tail, l.packed_planes, l.rolling_c);
     }
 
     static std::string generate_impl(const Args& args) {
@@ -73,6 +74,7 @@ constexpr bool SEPARATE_C = {};
 constexpr bool ONE_TILE = {};
 constexpr bool VIRTUAL_TAIL = {};
 constexpr bool PACKED_PLANES = {};
+constexpr bool ROLLING_C = {};
 constexpr uint32_t BLOCK_SIZE = 32 * (BLOCK_M / WARP_M) * (BLOCK_N / WARP_N);
 
 extern "C"
@@ -82,7 +84,7 @@ __global__ void {}(const KGroupedCompactGemmArgs args) {{
         cutlass::bfloat16_t, float, GemmType::{},
         SHAPE_M, SHAPE_N, NUM_GROUPS, BLOCK_M, BLOCK_N, BLOCK_K,
         WARP_M, WARP_N, BLOCK_SIZE, NUM_STAGES, true,
-        COMPACT_K, SEPARATE_C, ONE_TILE, SWIZZLE_M, VIRTUAL_TAIL, PACKED_PLANES
+        COMPACT_K, SEPARATE_C, ONE_TILE, SWIZZLE_M, VIRTUAL_TAIL, PACKED_PLANES, ROLLING_C
     >(args);
 }}
 
@@ -103,6 +105,7 @@ __global__ void {}(const KGroupedCompactGemmArgs args) {{
             args.launch_info.one_tile,
             args.launch_info.virtual_tail,
             args.launch_info.packed_planes,
+            args.launch_info.rolling_c,
             args.launch_info.kernel_name,
             args.launch_info.use_psum_layout ? "KGroupedContiguousWithPsumLayout" : "KGroupedContiguous");
     }
@@ -165,18 +168,26 @@ static void k_grouped_bf16_compact_gemm_tn_contiguous_impl(
     // four stages at the four-panel boundary and with two pipeline depths.
     const bool wide_deep_pipeline = wide && m_tiles >= 2 && moderate_k &&
         (mean_k == kDeepStages * block_k || ceil_div(mean_k, block_k) >= 2 * kDeepStages);
+    const bool large_output = m_tiles >= 8 && n_tiles >= 8;
+    const bool long_rectangle = large_output && long_k && (tall || wide) && is_ppu1v5_device();
     // Shrink the M tile when a short reduction leaves the output traffic dominant.
     if (tune_in_place && tall && short_k && m % (block_m / 2) == 0 && n % block_n == 0) {
         block_m /= 2;
         num_stages = 2;
     } else if (tune_in_place && full_tiles &&
-               (wide_deep_pipeline || (m_tiles >= 8 && n_tiles >= 8 && long_k)) &&
+               (wide_deep_pipeline || (large_output && long_k && !long_rectangle)) &&
                gemm_smem_total_size(2, kDeepStages, block_m, block_n, block_k) <=
                    device_runtime->get_prop()->sharedMemPerBlockOptin) {
         num_stages = kDeepStages;
     }
     // A thin N grid reuses C rows better with one M tile per swizzle group.
     const int swizzle_m = tune_in_place && tall && n_tiles <= 4 && mean_k >= 16 * block_k ? 1 : 2;
+    // On large output grids, overlap FP32 C loads and stores for the
+    // short square and long rectangular schedules.
+    const bool short_square = large_output && !tall && !wide &&
+        mean_k >= 2 * block_k && mean_k <= kDeepStages * block_k;
+    const bool rolling_c = tune_in_place && full_tiles && num_stages == 3 &&
+        (short_square || long_rectangle) && is_ppu1v5_device();
     const int block_size = 32 * (block_m / warp_m) * (block_n / warp_n);
     const int64_t tiles = static_cast<int64_t>(num_groups) * ceil_div(m, block_m) * ceil_div(n, block_n);
     const bool one_tile = use_compact_k && tiles <= 2 * num_sms;
@@ -187,7 +198,7 @@ static void k_grouped_bf16_compact_gemm_tn_contiguous_impl(
     auto args = Bf16KGroupedCompactRuntime::Args{
         .launch_info = {m, n, num_groups, block_m, block_n, block_k,
                         warp_m, warp_n, num_stages, swizzle_m, kernel_name, use_psum_layout, use_compact_k,
-                        separate_c, one_tile, virtual_tail, packed_planes},
+                        separate_c, one_tile, virtual_tail, packed_planes, rolling_c},
         .launch_args = {get_grid_shape(num_sms), dim3(block_size), smem_size},
         .kernel_params = {
             .a_ptr = a.data_ptr(),

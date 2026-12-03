@@ -61,7 +61,7 @@ template <class _SrcT, class _DstT, GemmType kGemmType,
           uint32_t WARP_M, uint32_t WARP_N,
           uint32_t BLOCK_SIZE, int kNumStages, bool kWithAccumulation,
           bool kCompactK = false, bool kSeparateC = false, bool kOneTile = false,
-          uint32_t kSwizzleM = 2, bool kVirtualTail = false, bool kPackedPlanes = false>
+          uint32_t kSwizzleM = 2, bool kVirtualTail = false, bool kPackedPlanes = false, bool kRollingC = false>
 __device__ __forceinline__ void bf16_k_grouped_compact_gemm_impl(const KGroupedCompactGemmArgs args) {
     static_assert(is_k_grouped_contiguous(kGemmType), "K-grouped GEMM type required");
     static_assert(kWithAccumulation, "K-grouped wgrad requires beta=1");
@@ -461,7 +461,7 @@ __device__ __forceinline__ void bf16_k_grouped_compact_gemm_impl(const KGroupedC
             if ((SHAPE_M % BLOCK_M == 0 || num_valid_rows == BLOCK_M) &&
                 (SHAPE_N % BLOCK_N == 0 || SHAPE_N - blk_n_offset >= BLOCK_N) &&
                 ((reinterpret_cast<uintptr_t>(c_group) | reinterpret_cast<uintptr_t>(source_c)) & 15) == 0) {
-                compact_epilogue_no_tsm_float4<SHAPE_N, kSeparateC, kVirtualTail>(
+                compact_epilogue_no_tsm_float4<SHAPE_N, kSeparateC, kVirtualTail || kRollingC>(
                     accum, tCcC, c_group, c_row_base, blk_n_offset, source_c);
             } else {
                 compact_epilogue_no_tsm<AccT, DstT, SHAPE_N, BLOCK_N, STRIDE_CM, kWithAccumulation, false, kSeparateC>(
