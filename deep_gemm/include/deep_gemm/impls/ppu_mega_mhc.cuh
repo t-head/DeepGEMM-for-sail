@@ -16,6 +16,8 @@ struct Args {
     uint8_t* y_fp8;
     int32_t *primary_sf, *shared_sf;
     int64_t sf_stride_token, sf_stride_word, shared_sf_stride_word;
+    int8_t* y_int8;
+    float* y_int8_sf;
 };
 }
 

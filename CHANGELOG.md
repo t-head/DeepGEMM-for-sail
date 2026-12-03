@@ -62,6 +62,8 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   7168 on Zhenwu M890 and 810E when both pre-mix arguments are `None`.
   810E supports BF16 output.
 
+- **810E Mega-mHC**: supports per-token INT8 output in shifted and normal modes.
+
 - **Weighted MQA logits**: M890 FP8 supports native H8 with D64/D128.
   Paged FP8 and INT8 accept optional request IDs in metadata and logits calls.
 

@@ -808,7 +808,10 @@ mixing, and RMSNorm with `hc_mult=4` into caller-provided output buffers.
   both pre-mix tensors. Input mixing uses `shifted_prev_mix`, and
   `new_prev_mix` receives the coefficients for the next call.
 
-810E supports BF16 output. M890 supports BF16 and/or FP8 E4M3 output.
+810E supports BF16, per-token INT8, or both. For INT8, pass contiguous
+`y_int8` (INT8, `[T, H]`, 8-byte aligned) and `y_int8_sf` (FP32, `[T, 1]`).
+Each row of the BF16-rounded RMSNorm output uses scale `max(abs(row)) / 127`
+and nearest-even rounding to `[-127, 127]`. A zero row produces zero values and scale.
 
 On M890, provide at least one of `y_bf16` or `y_fp8`. FP8 quantization uses the
 BF16-rounded RMSNorm output and requires one of these scale formats:
