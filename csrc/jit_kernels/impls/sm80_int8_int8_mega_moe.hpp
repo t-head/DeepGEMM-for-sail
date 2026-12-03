@@ -111,6 +111,7 @@ public:
         uint32_t beta_bits = 0, linear_beta_bits = 0, alpha_bits = 0;
         const char* kernel_name = kName;
         bool split_sync = false;
+        Stage1RoutePolicy routes = Stage1RoutePolicy::PerToken;
     };
 
     static std::string generate_impl(const Args& a) {
@@ -124,12 +125,12 @@ public:
             else return 0;
         }();
         const auto linear = fmt::format(
-            "deep_gemm::MegaMoEInt8Kernel<{},{},{},{},{},{},{},{},{},{},deep_gemm::MegaMoEPhaseKind::{},{},{},{},{},{},{}u,deep_gemm::GatedActivation::{},{}u,{}u,{}u,{}>",
+            "deep_gemm::MegaMoEInt8Kernel<{},{},{},{},{},{},{},{},{},{},deep_gemm::MegaMoEPhaseKind::{},{},{},{},{},{},{}u,deep_gemm::GatedActivation::{},{}u,{}u,{}u,{},static_cast<deep_gemm::Stage1RoutePolicy>({})>",
             kIsLinear1 ? a.intermediate * 2 : a.hidden, kIsLinear1 ? a.hidden : a.intermediate,
             c.block_m, c.block_n, c.block_k, c.warp_m, c.warp_n, a.groups, c.num_stages, Ranks,
             kIsLinear1 ? "Linear1" : "Linear2", a.topk, ktpf, a.wide_scatter_offset, wait_scatter_pair,
             a.apply_clamp, a.activation_limit_bits, activation, a.beta_bits, a.linear_beta_bits,
-            a.alpha_bits, a.fast_math);
+            a.alpha_bits, a.fast_math, static_cast<int>(a.routes));
         mega::ReduceConfig reduce;
         if constexpr (!kIsLinear1) {
             reduce = mega::select_reduce_config(
@@ -296,18 +297,18 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
 
     // Every persistent GEMM CTA computes. Copy uses a separate grid and its
     // own intensive launch instead of taking slots from the Tensor CU budget.
-    const std::array<int64_t, 24> key{
+    const std::array<int64_t, 25> key{
         args.hidden, args.intermediate, args.groups, args.topk,
         tile.block_m, tile.block_n, tile.block_k, tile.warp_m, tile.warp_n, tile.num_stages,
         tile.k_tiles_per_flag, copy_ctas, num_sms, threads, copy_threads, args.launch_args.smem_size,
         args.apply_clamp, args.activation_limit_bits,
         static_cast<int>(args.activation), args.beta_bits, args.linear_beta_bits, args.alpha_bits, args.fast_math,
-        args.split_sync};
+        args.split_sync, static_cast<int>(args.routes)};
     HGcontext context = nullptr;
     DG_HGGC_DRIVER_CHECK(hgCtxGetCurrent(&context));
     const auto* active_compiler = compiler.operator->();
     struct Plan {
-        std::array<int64_t, 24> key;
+        std::array<int64_t, 25> key;
         HGcontext context;
         const Compiler* compiler;
         std::string signature, flags;
@@ -351,7 +352,7 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
     if (args.split_sync)
         mega::launch_dispatch_prepare<true>({
             args.hidden, args.intermediate, tile.block_m, args.groups, ranks, args.topk,
-            args.launch_args, args.kernel_params.scheduler, args.launch_args.grid_dim.x});
+            args.routes, args.launch_args, args.kernel_params.scheduler, args.launch_args.grid_dim.x});
     if (is_compile_only())
         return;
 
@@ -448,6 +449,7 @@ static void launch_linear1(
         const layout::Int8MegaMoEBuffer& buffers,
         uint8_t* base, int num_tokens, int num_sms, CopyStreamResources& streams) {
     args.kernel_params.scheduler.num_source_tokens = num_tokens;
+    args.routes = mega::select_stage1_routes(num_tokens, Ranks, args.topk, 1, args.tile, false);
     launch_int8_split_stage1<GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks>>(args, num_sms, streams);
 
     Int8MegaMoEQuantRuntime::Args quantization{

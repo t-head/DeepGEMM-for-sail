@@ -55,6 +55,7 @@ public:
         bool apply_clamp = false, wide_offsets = false, warp_pipeline = false;
         bool has_linear_beta = true;
         bool fast_math = true;
+        Stage1RoutePolicy routes = Stage1RoutePolicy::PerToken;
     };
 
     struct Args {
@@ -88,7 +89,7 @@ public:
 #define DG_MEGAMOE_OWNER_READER_OPT {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -106,7 +107,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr,
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes),
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -154,7 +155,7 @@ static void launch_gemm(typename Runtime::Args& args, int expected_m) {
         if (args.split_sync)
             launch_dispatch_prepare<false>({
                 info.k * 2, info.n / 2, info.block_m, info.num_groups, Runtime::kRanks,
-                info.topk, args.launch_args, args.scheduler,
+                info.topk, info.routes, args.launch_args, args.scheduler,
                 args.launch_args.grid_dim.x - info.copy_blocks});
     }
     const MegaMoEGemmProfile profile{
@@ -194,7 +195,8 @@ static auto make_linear1_args(
                         .num_sms = config.num_sms,
                         .copy_blocks = config.copy_blocks, .k_tiles_per_flag = config.k_tiles_per_flag,
                         .topk = num_topk,
-                        .apply_clamp = apply_clamp, .has_linear_beta = has_linear_beta, .fast_math = fast_math},
+                        .apply_clamp = apply_clamp, .has_linear_beta = has_linear_beta, .fast_math = fast_math,
+                        .routes = select_stage1_routes(scheduler.num_source_tokens, Ranks, num_topk, k / 256, config, true)},
         .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, compact_m,
             scheduler.local_data_buf, scheduler.local_sfa_buf, l1_weights, l1_weights_sf),

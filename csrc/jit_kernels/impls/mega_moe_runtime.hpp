@@ -133,6 +133,7 @@ public:
     using SchedulerArguments = sched::MegaMoESchedulerArgumentsT<std::conditional_t<Int8, float, uint16_t>>;
     struct Args {
         int hidden, intermediate, block_m, groups, ranks, topk;
+        Stage1RoutePolicy routes;
         LaunchArgs launch_args;
         SchedulerArguments scheduler;
         uint32_t num_compute_ctas;
@@ -141,7 +142,7 @@ public:
     static std::string generate_impl(const Args& a) {
         return fmt::format(R"(
 #include <deep_gemm/impls/mega_moe_dispatch.cuh>
-using Kernel = deep_gemm::MegaMoEDispatchPrepare<{},{},{},{},{},{},{},{},{}>;
+using Kernel = deep_gemm::MegaMoEDispatchPrepare<{},{},{},{},{},{},{},{},{},static_cast<deep_gemm::Stage1RoutePolicy>({})>;
 static_assert(sizeof(Kernel::Arguments) == {});
 extern "C" __global__ __launch_bounds__({}) void mega_moe_dispatch_sync(
         Kernel::Arguments scheduler, uint32_t num_compute_ctas) {{
@@ -149,7 +150,7 @@ extern "C" __global__ __launch_bounds__({}) void mega_moe_dispatch_sync(
     Kernel::run(scheduler, smem, num_compute_ctas);
 }}
 )", Int8, a.hidden, a.intermediate, a.block_m, a.groups, a.ranks, a.topk,
-            a.launch_args.block_dim.x, a.launch_args.smem_size,
+            a.launch_args.block_dim.x, a.launch_args.smem_size, static_cast<int>(a.routes),
             sizeof(a.scheduler), a.launch_args.block_dim.x);
     }
 

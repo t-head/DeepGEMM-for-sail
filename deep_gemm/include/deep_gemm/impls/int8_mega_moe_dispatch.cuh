@@ -14,7 +14,7 @@ namespace deep_gemm::sm80 {
 using mega_moe_common::CopyRankMetadataShared;
 
 // INT8 shares route publication and counts with FP4, then compacts FP32 scales.
-template <uint32_t BlockK, uint32_t SharedBytes = 0>
+template <uint32_t BlockK, uint32_t SharedBytes = 0, Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken>
 struct Int8FusedDispatch {
     template <class Scheduler>
     static constexpr uint32_t shared_bytes() {
@@ -103,7 +103,7 @@ struct Int8FusedDispatch {
         const uint32_t capacity = sched.shape_m / Scheduler::kNumRanks;
         const uint32_t generation = comm::next_dispatch_generation(sched.sym_buffer);
         if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
-            publish_routes_by_token<Scheduler, Threads, SharedBytes, false>(sched, smem, generation, capacity);
+            publish_stage1_routes<Scheduler, Threads, SharedBytes, Routes, false>(sched, smem, generation, capacity);
             // Copy CTAs build metadata while GEMM CTAs publish routes and scales.
             wait_metadata(sched, generation);
         }

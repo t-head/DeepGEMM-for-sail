@@ -31,7 +31,8 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           bool ApplyClamp = false, bool WideScatterOffset = false,
           bool WarpPipeline = false,
           GatedActivation Activation = GatedActivation::SwiGLU,
-          bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false>
+          bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
+          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -121,7 +122,7 @@ struct MegaMoEMxfp4Kernel {
                               "copy rank metadata must fit the GEMM shared allocation");
                 const uint32_t capacity = scheduler_params.shape_m / Ranks;
                 if constexpr (!DG_MEGAMOE_SPLIT_SYNC)
-                    publish_routes_by_token<Scheduler, MaxThreadsPerBlock, SharedStorageSize, true>(
+                    publish_stage1_routes<Scheduler, MaxThreadsPerBlock, SharedStorageSize, Routes, true>(
                         scheduler_params, smem_buf, generation, capacity);
                 prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
                     scheduler_params, signals, smem_buf, generation, capacity);

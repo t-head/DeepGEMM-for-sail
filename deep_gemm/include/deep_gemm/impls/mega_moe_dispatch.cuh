@@ -210,8 +210,99 @@ __device__ __forceinline__ void write_route_counts(
         __stbl(dst + e, format.encode(counts[e]));
 }
 
+template <uint32_t Ranks>
+__device__ __forceinline__ void append_peer_route(
+    uint32_t* dst, uint32_t source, uint32_t expert, uint32_t route,
+    uint32_t* counts, uint32_t* routes, uint32_t capacity, uint32_t staged) {
+    const uint32_t slot = atomicAdd(counts + expert, 1u);
+    if (slot < staged)
+        routes[expert * staged + slot] = route;
+    else if (slot < capacity)
+        __stbl(dst + (uint64_t(expert) * Ranks + source) * capacity + slot, route);
+}
+
+template <uint32_t Ranks, uint32_t Threads>
+__device__ __forceinline__ void flush_peer_routes(
+    uint32_t* dst, uint32_t source, uint32_t first_expert, uint32_t end_expert,
+    const uint32_t* counts, const uint32_t* routes, uint32_t capacity, uint32_t staged) {
+    // Each warp writes one expert's slots in order.
+    for (uint32_t e = first_expert + threadIdx.x / 32; e < end_expert; e += Threads / 32) {
+        auto* slots = dst + (uint64_t(e) * Ranks + source) * capacity;
+        const uint32_t count = min(counts[e], min(staged, capacity));
+        for (uint32_t i = threadIdx.x % 32; i < count; i += 32)
+            __stbl(slots + i, routes[e * staged + i]);
+    }
+}
+
+// Each part scans all tokens for its experts; one part sends each matching token's scales to this peer.
+template <class Scheduler, uint32_t Threads, uint32_t SharedBytes, uint32_t MetadataCTAs>
+__device__ __forceinline__ void publish_routes_by_peer(
+    const typename Scheduler::Arguments& sched, char* smem, uint32_t generation, uint32_t capacity) {
+    constexpr uint32_t Ranks = Scheduler::kNumRanks, Groups = Scheduler::kNumGroups;
+    constexpr uint32_t TopK = Scheduler::kNumTopK;
+    using RouteLayout = Stage1RouteLayout<Scheduler>;
+    using Vector = typename RouteLayout::Vector;
+    constexpr uint32_t Hidden = RouteLayout::kHidden, Vectors = RouteLayout::kVectors;
+    constexpr uint32_t RowLanes = math::next_power_of_two(TopK);
+    static_assert(TopK <= 32 && Threads % 32 == 0);
+    constexpr uint32_t staged = (SharedBytes / sizeof(uint32_t) - Groups) / Groups;
+    const uint32_t n = sched.num_source_tokens, worker = blockIdx.x - MetadataCTAs;
+    const uint32_t route_ctas = gridDim.x - MetadataCTAs;
+    const uint32_t peer_ctas = route_ctas / Ranks;
+    // Spread wide scale writes across all peer CTAs when multiple routes share a row.
+    const uint32_t parts = max(1u, TopK > 1 && Vectors > RowLanes
+        ? peer_ctas : min(peer_ctas, math::ceil_div(n, Threads / RowLanes)));
+    const uint32_t source = sched.sym_buffer.rank_idx, parity = generation & 1u;
+    const typename RouteLayout::Buffers buffers(Ranks, Ranks * Groups, capacity, TopK, Hidden,
+                                               Scheduler::SHAPE_N / 2, sched.staging);
+    auto* base = sched.sym_buffer.get_base_ptr();
+    const auto* ids = buffers.topk_idx.template data<int64_t>(base);
+    const auto* scales = buffers.staging_scales[0].template data<Vector>(base);
+    auto* histogram = reinterpret_cast<uint32_t*>(smem);
+    auto* routes = histogram + Groups;
+    const uint32_t lane = threadIdx.x % RowLanes;
+    const uint32_t mask = (0xffffffffu >> (32 - RowLanes)) << (threadIdx.x % 32 - lane);
+    for (uint32_t job = worker; job < Ranks * parts; job += route_ctas) {
+        const uint32_t peer = (source + job) % Ranks, part = job / Ranks;
+        const uint32_t expert_begin = part * Groups / parts, expert_end = (part + 1) * Groups / parts;
+        const uint32_t row_count = math::ceil_div(n, parts);
+        const uint32_t scale_row_begin = part * row_count, scale_row_end = min(n, scale_row_begin + row_count);
+        auto* tokens = sched.sym_buffer.map(layout::bank_data<uint32_t>(buffers.staging_tokens, base, parity), peer);
+        auto* dst_scales = sched.sym_buffer.map(buffers.staging_scales[1].template data<Vector>(base), peer)
+                           + uint64_t(source * capacity) * Vectors;
+        clear_route_counts<Threads>(histogram, expert_begin, expert_end);
+        for (uint32_t row = 0; row < n; row += Threads / RowLanes) {
+            const uint32_t token = row + threadIdx.x / RowLanes, route = token * TopK + lane;
+            const uint32_t id = token < n && lane < TopK ? uint32_t(__ldg(ids + route)) : ~0u;
+            const uint32_t expert = id - peer * Groups;
+            const uint32_t selected = __ballot_sync(0xffffffffu, expert < Groups) & mask;
+            if (token >= scale_row_begin && token < scale_row_end && selected) {
+                for (uint32_t v = lane; v < Vectors; v += RowLanes) {
+                    const uint64_t offset = uint64_t(token) * Vectors + v;
+                    __stbl(dst_scales + offset, __ldbl(scales + offset));
+                }
+            }
+            if (expert >= expert_begin && expert < expert_end)
+                append_peer_route<Ranks>(tokens, source, expert, route, histogram, routes, capacity, staged);
+        }
+        __syncthreads();
+        auto* dst_counts = sched.sym_buffer.map(layout::bank_data<uint32_t>(buffers.staging_counts, base, parity), peer)
+                           + source * Groups;
+        write_route_counts<Threads>(dst_counts, histogram, expert_begin, expert_end, {capacity, generation});
+        flush_peer_routes<Ranks, Threads>(tokens, source, expert_begin, expert_end, histogram, routes, capacity, staged);
+        comm::fence_route_writes();
+        if (threadIdx.x == 0) {
+            auto* retired = layout::bank_data<uint32_t>(buffers.dispatch_counts, base, parity) + peer;
+            if (atomicInc(retired, parts - 1) == parts - 1)
+                __stbl(sched.sym_buffer.map(reinterpret_cast<layout::MegaMoESignals*>(base)->dispatch_arrivals, peer)
+                       + source, generation);
+        }
+        __syncthreads();
+    }
+}
+
 // A warp assigns one token's slots and pushes its scales once per destination.
-template <class Scheduler, uint32_t Threads, uint32_t SharedBytes, bool MetadataInThisGrid>
+template <class Scheduler, uint32_t Threads, uint32_t MetadataCTAs>
 __device__ __forceinline__ void publish_routes_by_token(
     const typename Scheduler::Arguments& sched, char* smem, uint32_t generation, uint32_t capacity) {
     constexpr uint32_t Ranks = Scheduler::kNumRanks, Groups = Scheduler::kNumGroups;
@@ -220,9 +311,6 @@ __device__ __forceinline__ void publish_routes_by_token(
     using Vector = typename RouteLayout::Vector;
     constexpr uint32_t Hidden = RouteLayout::kHidden, Vectors = RouteLayout::kVectors, Warps = Threads / 32;
     static_assert(TopK <= 32 && Threads % 32 == 0);
-    static_assert(SharedBytes / sizeof(uint32_t) >= Scheduler::kNumGroups, "routing histogram must fit in shared memory");
-    constexpr uint32_t MetadataCTAs = MetadataInThisGrid ? 1 : 0;
-    if (blockIdx.x < MetadataCTAs) return;
     const uint32_t n = sched.num_source_tokens, worker = blockIdx.x - MetadataCTAs;
     const uint32_t route_ctas = gridDim.x - MetadataCTAs;
     const uint32_t token_budget = stage1_token_cta_budget(route_ctas, Ranks);
@@ -313,8 +401,21 @@ __device__ __forceinline__ void publish_routes_by_token(
     __syncthreads();
 }
 
+template <class Scheduler, uint32_t Threads, uint32_t SharedBytes, Stage1RoutePolicy Routes,
+          bool MetadataInThisGrid>
+__device__ __forceinline__ void publish_stage1_routes(
+    const typename Scheduler::Arguments& sched, char* smem, uint32_t generation, uint32_t capacity) {
+    static_assert(SharedBytes / sizeof(uint32_t) >= Scheduler::kNumGroups, "routing histogram must fit in shared memory");
+    constexpr uint32_t MetadataCTAs = MetadataInThisGrid ? 1 : 0;
+    if (blockIdx.x < MetadataCTAs) return;
+    if constexpr (Routes == Stage1RoutePolicy::PerPeer)
+        publish_routes_by_peer<Scheduler, Threads, SharedBytes, MetadataCTAs>(sched, smem, generation, capacity);
+    else
+        publish_routes_by_token<Scheduler, Threads, MetadataCTAs>(sched, smem, generation, capacity);
+}
+
 template <bool Int8, int Hidden, int Intermediate, int BlockM, int Groups, int Ranks,
-          int TopK, int Threads, int SharedBytes>
+          int TopK, int Threads, int SharedBytes, Stage1RoutePolicy Routes>
 struct MegaMoEDispatchPrepare {
     using Arguments = sched::MegaMoESchedulerArgumentsT<std::conditional_t<Int8, float, uint16_t>>;
     static constexpr int kNumRanks = Ranks, kNumGroups = Groups;
@@ -327,7 +428,7 @@ struct MegaMoEDispatchPrepare {
         auto* signals = sched.sym_buffer.template get_base_ptr<layout::MegaMoESignals*>();
         const uint32_t generation = comm::next_dispatch_generation(sched.sym_buffer);
         const uint32_t capacity = sched.shape_m / Ranks;
-        publish_routes_by_token<MegaMoEDispatchPrepare, Threads, SharedBytes, false>(sched, smem, generation, capacity);
+        publish_stage1_routes<MegaMoEDispatchPrepare, Threads, SharedBytes, Routes, false>(sched, smem, generation, capacity);
         comm::fence_route_writes();
         auto* last = reinterpret_cast<uint32_t*>(smem);
         if (threadIdx.x == 0)
