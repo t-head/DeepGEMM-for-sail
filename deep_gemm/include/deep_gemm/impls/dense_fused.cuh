@@ -9,6 +9,63 @@
 namespace deep_gemm::dense_fused {
 using BF16 = cutlass::bfloat16_t;
 
+// Reorder a 64x64 tile by moving full 32-bit words in both directions.
+// Each input word contains eight E2M1 rows or four E4M3 rows at one K.
+// Each output word contains the same number of K values at one row.
+template <bool FP4>
+__device__ void transpose_mn_words(RepackArgs p) {
+    constexpr int bits = FP4 ? 4 : 8, lanes = 32/bits, groups = 64/lanes;
+    constexpr uint32_t mask = (1u << bits)-1;
+    __shared__ uint32_t words[64][groups+1];
+    const int k0 = int(blockIdx.x)*64;
+    for (int64_t r0=int64_t(blockIdx.y)*64; r0<p.rows; r0+=int64_t(gridDim.y)*64) {
+        #pragma unroll
+        for (int j=0; j<64*groups/256; ++j) {
+            const int i=threadIdx.x+j*256, k=i/groups, g=i%groups;
+            words[k][g] = k0+k<p.k && r0+lanes*g<p.rows ?
+                reinterpret_cast<const uint32_t*>(p.input)[int64_t(k0+k)*(p.rows/lanes)+r0/lanes+g] : 0;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int j=0; j<64*groups/256; ++j) {
+            const int i=threadIdx.x+j*256, r=i/groups, k=(i%groups)*lanes;
+            if (r0+r<p.rows && k0+k<p.k) {
+                uint32_t out=0;
+                #pragma unroll
+                for (int v=0; v<lanes; ++v)
+                    out |= ((words[k+v][r/lanes] >> ((r%lanes)*bits)) & mask) << (v*bits);
+                reinterpret_cast<uint32_t*>(p.output)[(r0+r)*(p.k/lanes)+(k0+k)/lanes] = out;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// 64 logical rows by 64 K elements. Adjacent lanes first read adjacent row
+// pairs, then write adjacent K pairs after exchanging nibbles in shared memory.
+__device__ void repack_mn_e2m1(RepackArgs p) {
+    __shared__ uint8_t tile[64][33];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int k0 = int(blockIdx.x)*64;
+    for (int64_t row0=int64_t(blockIdx.y)*64; row0<p.rows; row0+=int64_t(gridDim.y)*64) {
+        for (int i=warp; i<64; i+=8) {
+            const int64_t row_pair=row0/2+lane;
+            tile[i][lane] = k0+i<p.k && row_pair<p.rows/2
+                          ? p.input[int64_t(k0+i)*(p.rows/2)+row_pair] : 0;
+        }
+        __syncthreads();
+        for (int i=warp; i<64 && row0+i<p.rows; i+=8) {
+            if (k0+2*lane<p.k) {
+                const int shift=(i%2)*4;
+                const auto lo=tile[2*lane][i/2] >> shift;
+                const auto hi=tile[2*lane+1][i/2] >> shift;
+                p.output[(row0+i)*(p.k/2)+k0/2+lane] = (lo & 15) | (hi << 4);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 template <bool Bias>
 __device__ void add_norm(RowArgs p) {
     const int lane = threadIdx.x;
@@ -56,7 +113,26 @@ using BF16x4 = cutlass::AlignedArray<BF16,4,8>;
 using F32x4 = cutlass::AlignedArray<float,4,16>;
 
 // One CTA owns all 1024 channels. Both paths reduce the same rounded residual.
-template <bool AddProjection, bool Bias>
+template <bool Aligned>
+__device__ __forceinline__ BF16x4 load_row_vec(const void* data, int64_t index) {
+    if constexpr (Aligned) return static_cast<const BF16x4*>(data)[index];
+    BF16x4 v;
+    #pragma unroll
+    for (int i=0; i<4; ++i) v[i] = static_cast<const BF16*>(data)[4*index+i];
+    return v;
+}
+
+template <bool Aligned>
+__device__ __forceinline__ void store_row_vec(void* data, int64_t index, const BF16x4& v) {
+    if constexpr (Aligned) {
+        static_cast<BF16x4*>(data)[index] = v;
+    } else {
+        #pragma unroll
+        for (int i=0; i<4; ++i) static_cast<BF16*>(data)[4*index+i] = v[i];
+    }
+}
+
+template <bool AddProjection, bool Bias, bool Aligned=true>
 __device__ void normalize_row(RowArgs p) {
     constexpr int threads = AddProjection ? 256 : 128;
     constexpr int vectors = 256/threads;
@@ -67,17 +143,17 @@ __device__ void normalize_row(RowArgs p) {
     #pragma unroll
     for (int j=0; j<vectors; ++j) {
         const int col = tid+j*threads;
-        x[j] = static_cast<const BF16x4*>(p.residual)[base+col];
+        x[j] = load_row_vec<Aligned>(p.residual,base+col);
         if constexpr (AddProjection) {
             auto z = reinterpret_cast<const F32x4*>(p.product)[base+col];
             if constexpr (Bias) {
-                const auto b = static_cast<const BF16x4*>(p.bias)[col];
+                const auto b = load_row_vec<Aligned>(p.bias,col);
                 #pragma unroll
                 for (int v=0; v<4; ++v) z[v] += float(b[v]);
             }
             #pragma unroll
             for (int v=0; v<4; ++v) x[j][v] = BF16(z[v]+float(x[j][v]));
-            static_cast<BF16x4*>(p.residual)[base+col] = x[j];
+            store_row_vec<Aligned>(p.residual,base+col,x[j]);
         }
         #pragma unroll
         for (int v=0; v<4; ++v) sum = fmaf(float(x[j][v]),float(x[j][v]),sum);
@@ -92,11 +168,11 @@ __device__ void normalize_row(RowArgs p) {
     const float inv = rsqrtf(total/1024.f+1e-6f);
     #pragma unroll
     for (int j=0; j<vectors; ++j) {
-        const auto g = static_cast<const BF16x4*>(p.gamma)[tid+j*threads];
+        const auto g = load_row_vec<Aligned>(p.gamma,tid+j*threads);
         BF16x4 out;
         #pragma unroll
         for (int v=0; v<4; ++v) out[v] = BF16((float(x[j][v])*float(g[v]))*inv);
-        static_cast<BF16x4*>(p.out)[base+tid+j*threads] = out;
+        store_row_vec<Aligned>(p.out,base+tid+j*threads,out);
     }
 }
 
@@ -112,9 +188,16 @@ __device__ void vector_swiglu(RowArgs p) {
     }
 }
 
+template <bool Preparing=false>
 __device__ float scale_at(Scales s, int row, int k) {
-    const int group = k / s.gran_k;
-    const auto offset = int64_t(row / s.gran_rows) * s.row_stride;
+    // The preparation warp visits adjacent K values in public groups of 32 or 128.
+    const int group = Preparing ? k >> (s.gran_k == 32 ? 5 : 7) : k / s.gran_k;
+    int row_group = row / s.gran_rows;
+    if constexpr (Preparing) {
+        if (s.gran_rows == 1) row_group = row;
+        else if (s.gran_rows == 128) row_group = row >> 7;
+    }
+    const auto offset = int64_t(row_group) * s.row_stride;
     if (!s.packed) return static_cast<const float*>(s.data)[offset + group * s.k_stride];
     const auto word = static_cast<const uint32_t*>(s.data)[offset + (group / 4) * s.k_stride];
     const uint32_t e = (word >> ((group % 4) * 8)) & 255;
@@ -145,10 +228,10 @@ __device__ uint32_t operand(const uint8_t* data, int64_t pitch, int row, int row
 // Lane/register mapping follows ACTLIZE's PPU0015_16x16x32 MMA_Traits.
 // A segmented tile never crosses a 256-element boundary because K advances by 32.
 template <bool Segmented, bool A4, bool B4, typename Out>
-__device__ void block_gemm(BlockArgs p) {
+__device__ void block_gemm(BlockArgs p, int row0 = -1, int col_base = -1) {
     const int lane = threadIdx.x % 32;
-    const int row0 = blockIdx.y * 16;
-    const int col0 = (blockIdx.x * 4 + threadIdx.x / 32) * 16;
+    if (row0 < 0) row0 = blockIdx.y * 16;
+    const int col0 = (col_base < 0 ? int(blockIdx.x)*64 : col_base) + threadIdx.x/32*16;
     if (col0 >= p.n) return;
     const int lo = lane / 4, kk = (lane % 4) * 4;
     float accum[8] = {};
@@ -229,7 +312,7 @@ struct SafeScaleRange {
 
 // Each warp writes a contiguous BF16 row. Eight values per lane match a
 // 16-byte output vector and the segmented operand's 256-element payload.
-template <bool FP4, bool Segmented>
+template <bool FP4, bool Segmented, bool General>
 __device__ void expand_scaled_operand(OperandArgs p, int block) {
     const SafeScaleRange<FP4> range(p.k);
     const int lane = threadIdx.x % 32;
@@ -241,9 +324,18 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
     bool unsafe = false;
     for (int k=lane*8; k<p.k; k+=256) {
         const int64_t physical_k = Segmented ? int64_t(k/256)*384 + k%256 : k;
-        const uint32_t word = scale_word(p.sf,row,k/128);
-        const uint32_t exponent = (word >> ((k/32%4)*8)) & 255u;
-        unsafe |= !range.contains(exponent);
+        float factor;
+        if constexpr (General) {
+            factor = scale_at<true>(p.sf,row,k);
+            const uint32_t bits = __float_as_uint(factor);
+            // Positive powers of two in the proven interval preserve every input bit.
+            unsafe |= (bits & 0x807fffffu) != 0 || !range.contains(bits >> 23);
+        } else {
+            const uint32_t word = scale_word(p.sf,row,k/128);
+            const uint32_t exponent = (word >> ((k/32%4)*8)) & 255u;
+            unsafe |= !range.contains(exponent);
+            factor = __uint_as_float(exponent << 23);
+        }
         uint32_t words[2];
         if constexpr (FP4) {
             const auto x = *reinterpret_cast<const uint32_t*>(src+physical_k/2);
@@ -255,7 +347,6 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
             words[1] = x.y;
         }
         BVec result;
-        const float factor = __uint_as_float(exponent << 23);
         #pragma unroll
         for (int i=0; i<4; ++i) {
             const auto pair = uint16_t(words[i/2] >> (16*(i%2)));
@@ -270,11 +361,11 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
 }
 
 // A CTA owns rows of exactly one operand. Both input conversions share one launch.
-template <bool A4, bool B4, bool Segmented>
+template <bool A4, bool B4, bool Segmented, bool General=false>
 __device__ void prepare_operands(PrepareArgs p) {
     const int block = int(blockIdx.x);
-    if (block < p.blocks_a) expand_scaled_operand<A4,Segmented>(p.a,block);
-    else expand_scaled_operand<B4,false>(p.b,block-p.blocks_a);
+    if (block < p.blocks_a) expand_scaled_operand<A4,Segmented,General>(p.a,block);
+    else expand_scaled_operand<B4,false,General>(p.b,block-p.blocks_a);
 }
 
 template <bool Segmented, bool A4, bool B4, typename Out>
@@ -327,7 +418,7 @@ __device__ void packed_gemm(BlockArgs p) {
 // Each warp covers K128 chunks of the same 16 output columns. Only one
 // MMA row is live. FP4 masks each K32 half separately. A lane carries
 // exponent pairs for B rows lane/4 and lane/4+8.
-template <bool Segmented, bool A4, bool B4, typename Out>
+template <bool Segmented, bool A4, bool B4, typename Out, bool General=false>
 __device__ void single_row_gemm(BlockArgs p) {
     constexpr int warps = 4;
     const SafeScaleRange<true> fp4_range(p.k);
@@ -341,8 +432,8 @@ __device__ void single_row_gemm(BlockArgs p) {
         const int64_t ka = Segmented ? int64_t(kb/2)*384+kb%2*128 : kb*128;
         const auto a = p.a + ka/(A4 ? 2 : 1);
         const auto x = b0 + kb*(B4 ? 64 : 128), y = b1 + kb*(B4 ? 64 : 128);
-        const uint32_t sa = scale_word(p.sa,0,kb);
-        if constexpr (A4 && B4) {
+        const uint32_t sa = General ? 0 : scale_word(p.sa,0,kb);
+        if constexpr (A4 && B4 && !General) {
             const uint32_t sb0 = scale_word(p.sb,row_b,kb), sb1 = scale_word(p.sb,row_b+8,kb);
             bool unsafe = false;
             #pragma unroll
@@ -365,8 +456,11 @@ __device__ void single_row_gemm(BlockArgs p) {
                 continue;
             }
         }
-        const uint32_t sb[4]={scale_word(p.sb,col,kb),scale_word(p.sb,col+1,kb),
-                               scale_word(p.sb,col+8,kb),scale_word(p.sb,col+9,kb)};
+        uint32_t sb[4];
+        if constexpr (!General) {
+            #pragma unroll
+            for (int i=0;i<4;++i) sb[i]=scale_word(p.sb,col+i/2*8+i%2,kb);
+        }
         #pragma unroll
         for (int j=0;j<4;++j) {
             const int k=j*32+(lane%4)*4;
@@ -379,7 +473,9 @@ __device__ void single_row_gemm(BlockArgs p) {
             #pragma unroll
             for (int i=0;i<4;++i) {
                 const int index=(i/2)*4+i%2;
-                accum[index]+=(v[index]*exponent_scale(sa,j))*exponent_scale(sb[i],j);
+                const float fa=General ? scale_at(p.sa,0,kb*128+j*32) : exponent_scale(sa,j);
+                const float fb=General ? scale_at(p.sb,col+i/2*8+i%2,kb*128+j*32) : exponent_scale(sb[i],j);
+                accum[index]+=(v[index]*fa)*fb;
             }
         }
     }
@@ -498,7 +594,7 @@ __device__ void tiled_gemm(BlockArgs p) {
 
 // Balance whole 64-row tiles across CTA rows. Ordinary strips exit after
 // one vote. Each exceptional tile has one writer, including the tail.
-template <bool Segmented, bool A4, bool B4, typename Out>
+template <bool Segmented, bool A4, bool B4, typename Out, bool General=false>
 __device__ void repair_scaled_tiles(BlockArgs p) {
     const int m_tiles = (p.m + 63) / 64;
     const int strips = int(gridDim.y);
@@ -510,8 +606,14 @@ __device__ void repair_scaled_tiles(BlockArgs p) {
     for (int m=first+tid; m<end; m+=128) unsafe |= p.unsafe_a[m] != 0;
     if (!__syncthreads_or(unsafe)) return;
     for (int m0=first; m0<end; m0+=64) {
-        if (__syncthreads_or(unsafe_b || (tid<64 && m0+tid<end && p.unsafe_a[m0+tid])))
-            compute_tile<Segmented,A4,B4,Out>(p,m0,n0);
+        if (__syncthreads_or(unsafe_b || (tid<64 && m0+tid<end && p.unsafe_a[m0+tid]))) {
+            if constexpr (General) {
+                for (int row=m0;row<min(m0+64,end);row+=16)
+                    block_gemm<Segmented,A4,B4,Out>(p,row,n0);
+            } else {
+                compute_tile<Segmented,A4,B4,Out>(p,m0,n0);
+            }
+        }
     }
 }
 }  // namespace deep_gemm::dense_fused

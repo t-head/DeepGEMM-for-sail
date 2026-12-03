@@ -14,7 +14,8 @@ struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
     };
     static std::string generate_impl(const Args& args) {
         const char* type = std::is_same_v<Params, RowArgs> ? "RowArgs" :
-                           std::is_same_v<Params, PrepareArgs> ? "PrepareArgs" : "BlockArgs";
+                           std::is_same_v<Params, PrepareArgs> ? "PrepareArgs" :
+                           std::is_same_v<Params, RepackArgs> ? "RepackArgs" : "BlockArgs";
         return fmt::format(R"(
 #include <deep_gemm/impls/dense_fused.cuh>
 using namespace deep_gemm::dense_fused;

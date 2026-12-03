@@ -381,6 +381,53 @@ def test_packed_fp4_unaligned_storage(m,offset):
     torch.testing.assert_close(out,(x@w.T).bfloat16(),rtol=0.008,atol=0.03125)
 
 
+@pytest.mark.parametrize("rows,offset", [(64,0),(65,0),(64,1)])
+def test_mn_fp8_word_and_byte_layouts(rows, offset):
+    torch.manual_seed(517)
+    k, n = 96, 128
+    storage = torch.empty(k * rows + offset, device="cuda", dtype=torch.float8_e4m3fn)
+    data = storage[offset:].view(k, rows)
+    data.copy_(torch.randint(-4, 5, (k, rows), device="cuda"))
+    a = data.T
+    b = torch.randint(-4, 5, (n, k), device="cuda").to(torch.float8_e4m3fn)
+    sa = torch.ones(rows, k // 32, device="cuda")
+    sb = torch.ones(n, k // 32, device="cuda")
+    bias = torch.arange(n, device="cuda", dtype=torch.float32).view(1, n)
+    out = torch.empty(rows, n, device="cuda")
+    dg.fp8_fp4_gemm_nt((a, sa), (b, sb), out, c=bias, recipe=(1, 1, 32))
+    expected = a.cpu().float() @ b.cpu().float().T + bias.cpu()
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("k", [32,96,576])
+def test_raw_float_scale_repair_and_mn_fp4(k):
+    m,n=65,130
+    torch.manual_seed(173)
+    # Integer E4M3 times half-integer E2M1 makes each unscaled K32 dot exact.
+    # This isolates nibble addressing and repair from tensor MMA rounding.
+    x=torch.randint(-4,5,(m,k),device="cuda").to(torch.float8_e4m3fn)
+    # MN-major bytes: low and high nibbles encode a pair of output columns.
+    codes=torch.randint(0,16,(n,k),device="cuda",dtype=torch.uint8)
+    w=(codes[::2] | codes[1::2]<<4).T.contiguous().T.view(torch.int8)
+    lut=torch.tensor([0,.5,1,1.5,2,3,4,6],device="cuda")
+    values=lut[(codes&7).long()]*torch.where(codes<8,1.,-1.)
+    sa=torch.ones(m,(k+127)//128,device="cuda")
+    sb=torch.ones(n,k//32,device="cuda")
+    sa[-1,0]=.7
+    sb[1,-1]=-.3
+    bias=torch.randn(1,n,device="cuda")
+    for width in (128,130):
+        # Keep the transpose dense, including a partial 64-row/64-column tile.
+        b=w[:width//2].T.contiguous().T
+        out=torch.empty(m,width,device="cuda")
+        dg.fp8_fp4_gemm_nt((x,sa),(b,sb[:width]),out,c=bias[:,:width].contiguous(),
+                           recipe_a=(1,128),recipe_b=(1,32))
+        a_ref=x.cpu().double()*sa.cpu().double().repeat_interleave(128,1)[:,:k]
+        b_ref=values[:width].cpu().double()*sb[:width].cpu().double().repeat_interleave(32,1)
+        ref=a_ref@b_ref.T+bias[:,:width].cpu().double()
+        torch.testing.assert_close(out.cpu().double(),ref,rtol=2e-4,atol=5e-4)
+
+
 def benchmark():
     parser = argparse.ArgumentParser()
     parser.add_argument("--m",nargs="+",type=int,default=[1,128,512])

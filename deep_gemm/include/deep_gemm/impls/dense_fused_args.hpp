@@ -41,4 +41,10 @@ struct PrepareArgs {
     OperandArgs a, b;
     int blocks_a;
 };
+
+struct RepackArgs {
+    const uint8_t* input;
+    uint8_t* output;
+    int rows, k;
+};
 }  // namespace deep_gemm::dense_fused

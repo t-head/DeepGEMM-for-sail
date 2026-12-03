@@ -6,8 +6,8 @@ All functions write preallocated outputs and return `None`.
 
 | API | Inputs and outputs |
 | --- | --- |
-| `bf16_gemm_nt(a,b,d,c=bias)` | BF16 A[M,K], B[N,K]. Independent contiguous bias[1,N] and D[M,N] share BF16 or FP32 dtype. Exact C=D retains accumulation, including M=1. The existing PPU NT layout restrictions apply. |
-| `fp8_fp4_gemm_nt(a,b,d,c=bias,recipe=(1,1,32))` | Raw K-major E4M3FN or byte-packed E2M1 data and scales in (values,SF) pairs. FP4 uses signed int8 storage with two K-adjacent values per byte, low nibble first. C may be absent, a row bias or a full addend. D may be BF16 or FP32. |
+| `bf16_gemm_nt(a,b,d,c=bias)` | BF16 A[M,K], B[N,K]. Independent contiguous bias[1,N] and D[M,N] share BF16 or FP32 dtype. Exact C=D retains accumulation, including M=1. Independent row bias accepts K-major and dense MN-major operands on PPU 1.5. |
+| `fp8_fp4_gemm_nt(a,b,d,c=bias,recipe=(1,1,32))` | Raw K-major or dense MN-major E4M3FN or byte-packed E2M1 data and scales in (values,SF) pairs. FP4 uses signed int8 storage with two adjacent values on the contiguous axis per byte, low nibble first. C may be absent, a row bias or a full addend. D may be BF16 or FP32. |
 | `experimental.bf16_gemm_nt_with_add_norm_n1024_k2816(a,b,gamma,residual,d)` | Contiguous BF16 A[M,2816], B[1024,2816], gamma[1024], residual and D[M,1024]. |
 | `experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024(a,b,bias,gamma,residual,d)` | The same with K=1024 and a BF16 column-wise bias of length 1024. |
 | `experimental.bf16_gemm_nt_with_swiglu_n5632_k1024(a,b,d)` | BF16 A[M,1024], B[5632,1024], D[M,2816]. Gate weights occupy the first half of B. |
@@ -40,7 +40,7 @@ old residual to the FP32 accumulator and writes the result to residual with
 one BF16 rounding. Second, one CTA per row loads that rounded value,
 reduces its squared norm and applies gamma with epsilon 1e-6. This removes
 the FP32 projection buffer for covered full-budget M=1 GEMVs and larger
-aligned batches. For 16<=M<=512 with aligned vectors (including any bias),
+aligned batches. For M>=16 with aligned vectors (including any bias),
 a separate FP32 projection has a shorter GEMM epilogue. A 256-thread row
 CTA consumes its float4 output, updates residual and normalizes the saved
 BF16 values. The other uncovered shapes and alignments keep the general
@@ -56,8 +56,14 @@ chunks. E4M3 uses a K32 MMA. Aligned E2M1 pairs can go directly into the MX
 instruction. Padded segmented inputs address the 256 payload bytes at each
 384-byte pitch.
 
-For M>=64, N divisible by 64, K divisible by 128 and packed per-row K32
-scales, one preparation launch handles both operands. With a contiguous,
+For M>=64, N divisible by 64, K divisible by 32 and aligned input rows,
+one preparation launch handles both operands. The packed per-row K32 case
+has specialized scale loads. Other scale layouts use their declared row
+and K granularity, including block scales and raw FP32 factors. MN-major
+E4M3 and E2M1 use a 64x64 shared-memory transpose on word-aligned
+input whose dimensions permit whole words. Each aligned load contains
+four E4M3 or eight E2M1 rows. Each store packs four or eight consecutive K
+positions. Byte and nibble paths cover other layouts before preparation. With a contiguous,
 16-byte-aligned output and a distinct aligned row bias (or no addend),
 E4M3, mixed and E2M1 pairs expand into stream-local BF16 matrices. Finite E4M3
 and E2M1 values multiplied by a power of two remain exact within the
@@ -80,12 +86,12 @@ intervals are [-54,48] and [-62,54]. The smallest nonzero scaled input
 is at least 2^-63. The largest is below 2^h because the format maxima
 are 448 and 6. Products stay normal and the sum of absolute values stays
 below 2^127. Finite scaled inputs are exact in BF16. An out-of-range
-scale marks its row for checking.
+scale marks its row for checking, as does any raw FP32 factor outside the certified positive powers of two.
 A second device check handles 64 columns and up to 512 rows per CTA. Tiles
 that touch marked rows are recomputed from the original inputs with the
 full K32 scale semantics, including UE8M0 zero and NaN encodings.
 There is no host-side scalar read or synchronization. Exact C=D, strided
-outputs, non-vector-aligned storage, other scale layouts and uncovered
+outputs, non-vector-aligned storage and uncovered
 dimensions retain their general kernels.
 
 Run `python -m pytest -q tests/test_dense_fused.py` for numerical checks.
@@ -109,3 +115,31 @@ acu --import add_norm_m512.acurep --csv --page raw
 Weight per-kernel percentages by kernel duration to summarize a multi-kernel
 call. Report Tensor-pipeline activity separately from useful GEMM FLOP/s
 divided by a declared arithmetic peak.
+
+With deterministic algorithms enabled, the three fixed-size BF16 projections
+use a common K accumulation order and row epilogue for the full batch, every
+prefix, and shifted storage. A fixed 128x128x64 CTA, 64x32 warp tile and
+two pipeline stages preserve the accumulation order. Norm uses identical
+arithmetic for aligned vector and unaligned scalar accesses. SwiGLU writes
+the dual-B activation directly. The ordinary performance path may use a
+different tile or epilogue.
+
+To replay the scoped upstream SM100 cases on PPU 1.5, use a separate checkout
+of the reference revision above. The runner uses its actual normal generators
+and experimental test bodies. Device events time the full public API, including
+any layout conversion. The output contains a JSON record per case.
+
+```sh
+PYTHONPATH=. python3 tests/bench_upstream_dense.py --upstream /path/to/DeepGEMM \
+    --time-prefixes --contracts --strict
+```
+
+The [same-device event results](../performance/dense_fused_upstream_m890p2.csv)
+contain all three round medians of the full API (three warmups and nine
+samples per round) for each of 210 standard cases and 41 deterministic
+calls. The baseline is `ae6e610`. Empty baseline fields identify inputs
+that the old public API rejected. Nine of its prefix comparison assertions
+failed, so the old deterministic times include incorrect results.
+On this 39-CU M890P2, path TFU uses 415.3 TFLOP/s for BF16 and 830.6 TFLOP/s
+for single-row quantized E4M3-equivalent work. Logical MBU uses 3276.8 GB/s,
+recovered from ACU DRAM byte counts, duration and throughput percentages.
