@@ -25,5 +25,20 @@ struct BlockArgs {
     void* out;
     int64_t pitch_a, pitch_b, pitch_c, pitch_d;
     int m, n, k;
+    const uint8_t* unsafe_a = nullptr;
+    const uint8_t* unsafe_b = nullptr;
+};
+
+struct OperandArgs {
+    const uint8_t* data;
+    Scales sf;
+    void* output;
+    uint8_t* unsafe_rows;
+    int64_t pitch;
+    int rows, k;
+};
+struct PrepareArgs {
+    OperandArgs a, b;
+    int blocks_a;
 };
 }  // namespace deep_gemm::dense_fused

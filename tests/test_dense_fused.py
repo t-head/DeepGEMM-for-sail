@@ -240,6 +240,83 @@ def test_segmented_rejects_tight_pitch():
         dg.experimental.fp8_gemm_nt_segmented_k256((a[0].view(3,1,256),a[1]),b,d)
 
 
+@pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16,torch.float32])
+@pytest.mark.parametrize("m,k", [(1,512),(65,256)])
+def test_packed_scaled_cancellation_and_extreme_rows(a4,b4,out_dtype,m,k):
+    # Two nonzero K groups contribute 256 and 0.25. Converting the
+    # projection to BF16 before adding bias would lose the entire answer.
+    n = 128
+    def operand(rows, fp4):
+        if fp4:
+            data = torch.zeros(rows,k//2,dtype=torch.int8,device="cuda")
+            data[:,0],data[:,16] = 2,1
+        else:
+            data = torch.zeros(rows,k,device="cuda")
+            data[:,0],data[:,32] = 1,.5
+            data = data.to(torch.float8_e4m3fn)
+        return data
+    def pack(exponents):
+        rows = exponents.size(0)
+        out = torch.empty_strided((rows,k//128),(1,((rows+3)//4)*4),device="cuda",dtype=torch.int32)
+        words = exponents[:,::4].clone()
+        for offset in (1,2,3):
+            words |= exponents[:,offset::4] << (8*offset)
+        return out.copy_(words)
+    a,b = operand(m,a4),operand(n,b4)
+    ea = torch.full((m,k//32),127,device="cuda",dtype=torch.int32)
+    eb = torch.full((n,k//32),127,device="cuda",dtype=torch.int32)
+    ea[:,0] = 135
+    bias = torch.full((1,n),-256,device="cuda",dtype=out_dtype)
+    out = torch.empty((m,n),device="cuda",dtype=out_dtype)
+    def run():
+        dg.fp8_fp4_gemm_nt((a,pack(ea)),(b,pack(eb)),out,c=bias,recipe=(1,1,32))
+    run()
+    assert torch.all(out == .25)
+    # The last row and one column require the full scale range. The other
+    # rows/columns keep the exact cancellation result, including the tail.
+    ea[-1,0],eb[-1,0] = 247,7
+    ea[-1,2] = 255
+    run()
+    assert torch.isnan(out[-1]).all()
+    assert torch.all(out[:-1,:-1] == .25)
+    assert torch.all(out[:-1,-1] == torch.tensor(-255.75,device="cuda",dtype=out_dtype))
+
+
+@pytest.mark.parametrize("exponent", [95,127,159])
+def test_all_e4m3_codes_with_power_of_two_scale(exponent):
+    # An identity column isolates every E4M3 code, including subnormals,
+    # negative zero and NaN. Each row exercises the BF16 preparation path.
+    m,n,k = 256,64,256
+    raw = torch.zeros(m,k,dtype=torch.uint8,device="cuda")
+    raw[:,0] = torch.arange(m,dtype=torch.int32,device="cuda").byte()
+    a = raw.view(torch.float8_e4m3fn)
+    b = torch.zeros(n,k,device="cuda")
+    b[:,0] = 1
+    b = b.to(a.dtype)
+    def scales(rows,e):
+        word = (0x01010101*e + 2**31) % 2**32 - 2**31
+        return torch.empty_strided((rows,k//128),(1,rows),device="cuda",dtype=torch.int32).fill_(word)
+    out = torch.empty(m,n,device="cuda",dtype=torch.float32)
+    dg.fp8_fp4_gemm_nt((a,scales(m,exponent)),(b,scales(n,127)),out,recipe=(1,1,32))
+    ref = (a[:,0].float() * 2.**(exponent-127)).view(-1,1).expand_as(out)
+    torch.testing.assert_close(out,ref,equal_nan=True,atol=0,rtol=0)
+
+
+@pytest.mark.parametrize("m,offset", [(1,2),(64,8)])
+def test_packed_fp4_unaligned_storage(m,offset):
+    torch.manual_seed(23)
+    n,k = 128,512
+    (a,sa),x = packed_operand(m,k,True)
+    (b,sb),w = packed_operand(n,k,True)
+    def shifted(t):
+        storage = torch.empty(t.numel()+offset,dtype=t.dtype,device=t.device)
+        return storage[offset:].view_as(t).copy_(t)
+    out = torch.empty(m,n,device="cuda",dtype=torch.bfloat16)
+    dg.fp8_fp4_gemm_nt((shifted(a),sa),(shifted(b),sb),out,recipe=(1,1,32))
+    torch.testing.assert_close(out,(x@w.T).bfloat16(),rtol=0.008,atol=0.03125)
+
+
 def benchmark():
     parser = argparse.ArgumentParser()
     parser.add_argument("--m",nargs="+",type=int,default=[1,128,512])

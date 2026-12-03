@@ -41,6 +41,8 @@ public:
         std::string epilogue_type = "Default";
         bool apply_swiglu_limit = false;
         bool swizzle_b = false;
+        bool bf16_row_bias = false;
+        bool independent_k32 = false;
     };
 
     struct MainLoopArguments {
@@ -98,7 +100,7 @@ public:
             float const* scale_c_ptr = nullptr;
             float const* scale_d_ptr = nullptr;
         } thread;  // 88 bytes
-        float const* ptr_C = nullptr;
+        void const* ptr_C = nullptr;
         cute::Stride<int64_t, cute::Int<1>, int64_t> stride_C;
         cutlass::bfloat16_t* ptr_D = nullptr;
         cute::Stride<int64_t, cute::Int<1>, int64_t> stride_D;
@@ -211,7 +213,7 @@ public:
                                info.num_groups, info.warp_m, info.warp_n, info.num_stages,
                                info.gemm_type, info.enable_sbo_overlap, info.hasBias, info.n_expand,
                                info.epilogue_type, info.apply_swiglu_limit, info.kernel_strategy,
-                               info.swizzle_b, info.kernel_name, args.launch_args.smem_size);
+                               info.swizzle_b, info.bf16_row_bias, info.independent_k32, info.kernel_name, args.launch_args.smem_size);
     }
 
     static std::string generate_impl(const Args& args) {
@@ -230,6 +232,8 @@ public:
         return fmt::format(
             R"(
 #include <deep_gemm/impls/fp4_gemm_cutlass3.cuh>
+#include <deep_gemm/epilogue/bf16_add_c.cuh>
+#include <deep_gemm/mma/k32_scaled_fp4.cuh>
 namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo; 
@@ -252,6 +256,7 @@ static constexpr EpilogueType kEpilogueType = EpilogueType::{};
 static constexpr bool kApplySwigluLimit = {};
 static constexpr KernelStrategy kKernelStrategy = KernelStrategy::{};
 static constexpr bool kSwizzleB = {};
+static constexpr bool kBf16RowBias = {};
 
 // A matrix configuration
 using         ElementA    = cutlass::float4_t;
@@ -264,7 +269,7 @@ using         LayoutB     = cutlass::layout::ColumnMajor;
 constexpr int AlignmentB  = 1;
 
 // C matrix configuration
-using         ElementC    = float;
+using         ElementC    = cute::conditional_t<kBf16RowBias,cutlass::bfloat16_t,float>;
 using         LayoutC     = cutlass::layout::RowMajor;
 constexpr int AlignmentC  = 1;
 
@@ -328,7 +333,7 @@ constexpr int SFBTileK = TransSFB ? ScaleKsPerTileSFB : cute::max(ScaleKsPerTile
 
 using GemmOperandSFB = cutlass::gemm::config::DefaultGemm_AIU_Operand<ArchTag, ElementSFB, TransSFB, Int<SFBTileN>, Int<SFBTileK>, swap, StageStride, swzl>;
 
-using MmaInst = PPU0015_16x16x64_F32F4F4F32_TN;
+using MmaInst = {};
 
 using TiledMma = cute::TiledMMA<
     cute::MMA_Atom<MmaInst>,
@@ -389,7 +394,7 @@ using CollectiveEpilogueDefault = typename cutlass::platform::conditional<
     typename cutlass::platform::conditional<
         is_act_and_quant_fused(kEpilogueType),
         CollectiveEpilogueSiluAndMulPostQuant,
-        CollectiveEpilogueNoTsm
+        cute::conditional_t<kBf16RowBias,Bf16AddCEpilogueNoTsm<CollectiveEpilogueNoTsm>,CollectiveEpilogueNoTsm>
     >::type
 >::type;
 
@@ -444,7 +449,8 @@ __global__ void {}(
             args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.num_stages, args.launch_info.gemm_type,
             args.launch_info.enable_sbo_overlap, args.launch_info.hasBias, args.launch_info.n_expand,
             args.launch_info.epilogue_type, args.launch_info.apply_swiglu_limit,
-            args.launch_info.kernel_strategy, args.launch_info.swizzle_b,
+            args.launch_info.kernel_strategy, args.launch_info.swizzle_b, args.launch_info.bf16_row_bias,
+            args.launch_info.independent_k32 ? "K32ScaledFP4Mma" : "PPU0015_16x16x64_F32F4F4F32_TN",
             args.launch_args.smem_size,
             fused_smem_guard,
             args.launch_info.kernel_name);
@@ -560,10 +566,11 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
                      const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                      const torch::Tensor& bias, const torch::Tensor& out,
                      const int& m, const int& n, const int& k,
-                     std::optional<ConfigTuple> configs = std::nullopt) {
+                     std::optional<ConfigTuple> configs = std::nullopt, bool independent_k32 = false) {
     int num_sms = get_num_sms();
     // Determine bias
-    bool hasBias = bias.numel() > 0;
+    const bool bf16_row_bias = independent_k32 && bias.numel() > 0;
+    bool hasBias = bias.numel() > 0 && !bf16_row_bias;
 
     ConfigTuple selected_config;
     if (configs.has_value()) {
@@ -605,7 +612,9 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
     uint8_t* ptr_B = rhs.data_ptr<uint8_t>();
     uint16_t* ptr_scale_B = rhs_scales.data_ptr<uint16_t>();
     cutlass::bfloat16_t* ptr_D = reinterpret_cast<cutlass::bfloat16_t*>(out.data_ptr<at::BFloat16>());
-    float* ptr_C = nullptr; // C is not used for in-place output
+    // Host mirror carries an opaque pointer; the row-bias JIT reads BF16
+    // through stride_C=(0,1,0) before the single rounded output conversion.
+    const void* row_bias = bf16_row_bias ? bias.data_ptr() : nullptr;
 
     cutlass::KernelHardwareInfo hw_info;
     hw_info.device_id = 0;
@@ -623,6 +632,8 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
     args.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
                         n, k, "Normal", "Default", "fp4_deep_gemm", hasBias, n_expand, false,
                         "Default", false};
+    args.launch_info.bf16_row_bias = bf16_row_bias;
+    args.launch_info.independent_k32 = independent_k32;
     args.launch_args = {grid, block, SMSIZE};
 
     FP4GemmRuntime::MainLoopArguments mainloop_params{
@@ -639,7 +650,7 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
         params.collective_mainloop_params = mainloop_params;
         params.collective_epilogue_params = {
             .thread = {1.0f, 0.0f, nullptr, nullptr, {}},
-            .ptr_C = ptr_C,
+            .ptr_C = nullptr,
             .stride_C = stride_C,
             .ptr_D = ptr_D,
             .stride_D = stride_D,
@@ -659,7 +670,7 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
         params.collective_epilogue_params = {
             .thread = {1.0f, 0.0f, nullptr, nullptr, nullptr, nullptr,
                        1.0f, 1.0f, 1.0f, 1.0f, nullptr, nullptr, nullptr, nullptr},
-            .ptr_C = ptr_C,
+            .ptr_C = row_bias,
             .stride_C = stride_C,
             .ptr_D = ptr_D,
             .stride_D = stride_D,

@@ -50,15 +50,38 @@ accumulates the two halves of B in separate FP32 fragments, and writes
 SiLU(gate) times up to BF16 in the same launch. Smaller shapes use a
 separate projection and activation.
 
-Raw and segmented inputs share the 16x16x32 E4M3 MMA. For per-row packed
-K32 scales, four K steps use one 32-bit exponent word. With K divisible
-by 128 and N divisible by 16, suitably aligned vectors use this path.
-M=1 and K>=512 split K across four warps in a CTA. For M>=64, N divisible
-by 64 and vector-aligned input rows, four warps cooperate on a 64x64
-output tile and stage K128 blocks of values and scales in shared memory.
-Packed E2M1 codes expand exactly to E4M3 before MMA. The segmented path
-addresses the valid 256 values at their physical 384-byte pitch. FP32
-scales, other granularities and uncovered tails use the general kernel.
+Raw and segmented inputs share the same independent K32 scale semantics.
+For one output row, four warps cooperate on 16 columns and split the K128
+chunks. E4M3 uses a K32 MMA. Aligned E2M1 pairs can go directly into the MX
+instruction. Padded segmented inputs address the 256 payload bytes at each
+384-byte pitch.
+
+For M>=64, N divisible by 64, K divisible by 128 and packed per-row K32
+scales, one preparation launch handles both operands. With a contiguous,
+16-byte-aligned output and a distinct aligned row bias (or no addend),
+E4M3 and mixed inputs expand into stream-local BF16 matrices. Finite E4M3
+and E2M1 values multiplied by a power of two remain exact within the
+guarded exponent interval. The BF16 tensor GEMM accumulates in FP32 and
+adds the row bias before the output conversion. E2M1 pairs expand directly
+from their nibbles. No operand cache is retained across calls.
+
+Aligned contiguous E2M1 pairs with BF16 output instead retain the packed
+matrix data. Four warps transpose the scale words into two K32 exponents
+per 16-bit plane entry. The K64 MX instruction aligns its two K32 partial
+dots internally. For example, combining 256 and 0.25 before adding a -256
+bias can lose the entire 0.25. Two masked K64 operations accumulate the
+halves independently in FP32. For a whole number of 128-byte K stages this
+atom uses a fixed 128x128 output tile, eight warps and two stages.
+
+An operand row with a UE8M0 byte outside [95,159] is marked during
+preparation. In the covered interval each nonzero finite scaled input is
+normal in BF16, and summing up to the supported K cannot overflow FP32.
+A second device check handles 64 columns and up to 512 rows per CTA. Tiles
+that touch marked rows are recomputed from the original inputs with the
+full K32 scale semantics, including UE8M0 zero and NaN encodings.
+There is no host-side scalar read or synchronization. Exact C=D, strided
+outputs, non-vector-aligned storage, other scale layouts and uncovered
+dimensions retain their general kernels.
 
 Run `python -m pytest -q tests/test_dense_fused.py` for numerical checks.
 `python tests/test_dense_fused.py --m 1 128 512` additionally reports eager,
