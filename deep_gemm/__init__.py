@@ -12,6 +12,8 @@ if not os.path.isfile(os.path.join(PPU_HOME, 'bin', 'hgcc')):
 
 from . import deep_gemm_tuner
 from . import _C
+from ._C import fp8_gemm_nt_q_b
+from .q_b import prepare_q_b_packet_weights
 
 # Configs
 from ._C import (
@@ -138,6 +140,7 @@ from ._C import (
     int8_sparse_mqa_logits,
     get_paged_sparse_mqa_logits_metadata,
     fp8_fp4_paged_sparse_mqa_logits,
+    fp4_physical_union_mqa_logits,
     int8_paged_sparse_mqa_logits,
 )
 
