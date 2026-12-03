@@ -23,6 +23,11 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
     Q-A and KV RMSNorm and KV RoPE. It writes BF16 main Q with optional
     indexer Q and updates the caller's SWA cache.
     See the [API guide](docs/api/v41f_qkv_lora.md).
+  - **Wv/O** adds `experimental.v41f_wv_o_proj` for FP8 MegaAttention context
+    with per-token, per-group scales and per-channel FP8 weights. It runs
+    grouped Wv, full-row FP8 quantization, and O in one cooperative launch.
+    It writes BF16 hidden states into the caller's buffer.
+    See the [API guide](docs/api/v41f-wv-o-proj.md).
 
 - **Mega Gate softmax scoring**: `bf16_mega_gate` adds `scoring_func="softmax"`
   on Zhenwu 810E and 890P, supporting both unbiased routing (direct top-K on
