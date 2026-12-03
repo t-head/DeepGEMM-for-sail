@@ -59,24 +59,28 @@ instruction. Padded segmented inputs address the 256 payload bytes at each
 For M>=64, N divisible by 64, K divisible by 128 and packed per-row K32
 scales, one preparation launch handles both operands. With a contiguous,
 16-byte-aligned output and a distinct aligned row bias (or no addend),
-E4M3 and mixed inputs expand into stream-local BF16 matrices. Finite E4M3
+E4M3, mixed and E2M1 pairs expand into stream-local BF16 matrices. Finite E4M3
 and E2M1 values multiplied by a power of two remain exact within the
 guarded exponent interval. The BF16 tensor GEMM accumulates in FP32 and
 adds the row bias before the output conversion. Two byte permutations expand four E2M1 nibbles into exact E4M3
 values before the pairwise conversion. No operand cache is retained across calls.
 
-Aligned contiguous E2M1 pairs with BF16 output instead retain the packed
-matrix data. Four warps transpose the scale words into two K32 exponents
-per 16-bit plane entry. The K64 MX instruction aligns its two K32 partial
-dots internally. For example, combining 256 and 0.25 before adding a -256
-bias can lose the entire 0.25. Two masked K64 operations accumulate the
-halves independently in FP32. For a whole number of 128-byte K stages this
-atom uses a fixed 128x128 output tile, eight warps and two stages.
+In the single-row E2M1 path, two masked native K64 instructions start
+from zero and their independent K32 results are added explicitly in FP32.
+A long native accumulator can drift even with normal FP32 products.
+At K=3072, a single term of 2^31 followed by 3040 negative unit terms
+must round to 2^31 in BF16. Carrying the tensor accumulator across K32
+returned 2130706432 in a batched kernel. Using the prepared BF16 input
+path for batches also handles this case without a separate scale scan.
 
-An operand row with a UE8M0 byte outside [73,166] is marked during
-preparation. For the smallest E4M3 subnormal, (2^-9 * 2^-54)^2 equals the
-smallest normal FP32. At the other endpoint K*(448*2^39)^2 < 2^127
-for all supported K. Finite scaled inputs are also exact in BF16.
+Preparation checks each operand using its format and the actual K.
+Let h = floor((127 - ceil(log2(K))) / 2). An unbiased scale exponent is
+safe in [-54, h-9] for E4M3 and [-62, h-3] for E2M1. For K=3072 those
+intervals are [-54,48] and [-62,54]. The smallest nonzero scaled input
+is at least 2^-63. The largest is below 2^h because the format maxima
+are 448 and 6. Products stay normal and the sum of absolute values stays
+below 2^127. Finite scaled inputs are exact in BF16. An out-of-range
+scale marks its row for checking.
 A second device check handles 64 columns and up to 512 rows per CTA. Tiles
 that touch marked rows are recomputed from the original inputs with the
 full K32 scale semantics, including UE8M0 zero and NaN encodings.

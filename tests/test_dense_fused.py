@@ -300,7 +300,7 @@ def test_packed_scaled_cancellation_and_extreme_rows(a4,b4,out_dtype,m,k):
     assert torch.all(out[:-1,-1] == torch.tensor(-255.75,device="cuda",dtype=out_dtype))
 
 
-@pytest.mark.parametrize("exponent", [73,127,166])
+@pytest.mark.parametrize("exponent", [73,127,166,177])
 def test_all_e4m3_codes_with_power_of_two_scale(exponent):
     # An identity column isolates every E4M3 code, including subnormals,
     # negative zero and NaN. Each row exercises the BF16 preparation path.
@@ -318,6 +318,53 @@ def test_all_e4m3_codes_with_power_of_two_scale(exponent):
     dg.fp8_fp4_gemm_nt((a,scales(m,exponent)),(b,scales(n,127)),out,recipe=(1,1,32))
     ref = (a[:,0].float() * 2.**(exponent-127)).view(-1,1).expand_as(out)
     torch.testing.assert_close(out,ref,equal_nan=True,atol=0,rtol=0)
+
+
+@pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
+@pytest.mark.parametrize("m,k", [(1,3072),(64,256),(64,3072)])
+def test_format_and_k_dependent_scale_limits(a4,b4,m,k):
+    n = 64
+    def operand(rows, fp4, small):
+        value = (.5 if fp4 else 2.**-9) if small else (6. if fp4 else 448.)
+        exponent = (-62 if fp4 else -54) if small else (127-(k-1).bit_length())//2-(3 if fp4 else 9)
+        word = (0x01010101*(exponent+127) + 2**31) % 2**32 - 2**31
+        sf = torch.empty_strided((rows,k//128),(1,max(4,rows)),dtype=torch.int32,device="cuda").fill_(word)
+        if fp4:
+            data = torch.zeros(rows,k//2,dtype=torch.int8,device="cuda")
+            if small:
+                data[:,0] = 1    # First low nibble is +0.5.
+            else:
+                data.fill_(0x77)  # Both nibbles are +6.
+        else:
+            data = torch.zeros(rows,k,device="cuda")
+            data[:,:1 if small else k] = value
+            data = data.to(torch.float8_e4m3fn)
+        return (data,sf), value*2.**exponent
+
+    for small in (True,False):
+        a, av = operand(m,a4,small)
+        b, bv = operand(n,b4,small)
+        out = torch.empty(m,n,dtype=torch.bfloat16,device="cuda")
+        dg.fp8_fp4_gemm_nt(a,b,out,recipe=(1,1,32))
+        ref = torch.full_like(out,av*bv*(1 if small else k))
+        torch.testing.assert_close(out,ref,atol=0,rtol=0)
+
+
+@pytest.mark.parametrize("m,exponent", [(1,31),(64,31),(64,40),(65,48)])
+def test_fp4_large_leading_term_with_opposite_sign_tail(m,exponent):
+    n,k = 64,3072
+    a = torch.full((m,k//2),0x22,dtype=torch.int8,device="cuda")  # +1, +1
+    b = torch.full((n,k//2),-86,dtype=torch.int8,device="cuda")   # -1, -1
+    b[:,:16] = 0
+    b[:,0] = 2
+    def scales(rows):
+        return torch.empty_strided((rows,k//128),(1,(rows+3)//4*4),dtype=torch.int32,device="cuda").fill_(0x7f7f7f7f)
+    sa,sb = scales(m),scales(n)
+    sa[:,0] = 0x7f7f7f00 | (127+exponent)
+    out = torch.empty(m,n,dtype=torch.bfloat16,device="cuda")
+    dg.fp8_fp4_gemm_nt((a,sa),(b,sb),out,recipe=(1,1,32))
+    expected = torch.full_like(out,2.**exponent-(k-32))
+    torch.testing.assert_close(out,expected,rtol=0,atol=0)
 
 
 @pytest.mark.parametrize("m,offset", [(1,2),(64,8)])

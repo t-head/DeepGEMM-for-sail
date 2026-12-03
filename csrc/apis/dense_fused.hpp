@@ -125,38 +125,26 @@ static Scales check_scales(const Tensor& sf, int rows, int k, OperandRecipe reci
 // once per output. No hidden tensor cache: all scratch lives on this stream.
 static void prepared_product(const Tensor& x, const Tensor& w, const Tensor& d,
                              const Addend& c, BlockArgs args, bool segmented, bool a4, bool b4) {
-    const bool native_mx = a4 && b4 && d.scalar_type() == torch::kBFloat16;
     auto row_flags = torch::empty({int64_t(args.m)+args.n},x.options().dtype(torch::kUInt8));
     args.unsafe_a = row_flags.data_ptr<uint8_t>();
     args.unsafe_b = args.unsafe_a + args.m;
-    auto scratch = [&](int rows) {
-        return native_mx ? torch::empty_strided({rows,args.k/64},{1,rows},x.options().dtype(torch::kUInt16))
-                         : torch::empty({rows,args.k},x.options().dtype(torch::kBFloat16));
-    };
-    auto lhs = scratch(args.m), rhs = scratch(args.n);
-    const int rows_per_block = native_mx ? 32 : 4;
+    const auto bf16_options = x.options().dtype(torch::kBFloat16);
+    auto lhs = torch::empty({args.m,args.k},bf16_options);
+    auto rhs = torch::empty({args.n,args.k},bf16_options);
+    constexpr int rows_per_block = 4;
     const int blocks_a = ceil_div(args.m,rows_per_block);
     auto flags = row_flags.data_ptr<uint8_t>();
     PrepareArgs prep{
         {args.a,args.sa,lhs.data_ptr(),flags,args.pitch_a,args.m,args.k},
         {args.b,args.sb,rhs.data_ptr(),flags+args.m,args.pitch_b,args.n,args.k},blocks_a};
-    const auto prepare = fmt::format("prepare_operands<{}, {}, {}, {}>",native_mx,a4,b4,segmented);
+    const auto prepare = fmt::format("prepare_operands<{}, {}, {}>",a4,b4,segmented);
     DenseRuntime<PrepareArgs>::run({{dim3(blocks_a+ceil_div(args.n,rows_per_block)),dim3(128),0},
                                     "prepare_scaled_operands",prepare,prep});
-    if (native_mx) {
-        const auto bias = c ? *c : torch::empty({0},d.options());
-        // The independent-K32 atom issues two MMA instructions per K64.
-        // Eight warps cover a 128x128 output tile with two stages of 128
-        // packed bytes. Keep the library's tail geometry for short K.
-        std::optional<ConfigTuple> config;
-        if (args.k % 256 == 0)
-            config = ConfigTuple{get_num_sms(),128,128,128,32,64,2,{0,0,0}};
-        fp4_gemm(x.view(torch::kUInt8),lhs,w.view(torch::kUInt8),rhs,bias,d,args.m,args.n,args.k/2,
-                 config,true);
-    } else {
-        const auto bias = c ? Addend{c->expand_as(d)} : std::nullopt;
-        bf16_gemm(lhs,rhs,d,args.m,args.n,args.k,std::nullopt,bias);
-    }
+    // Long dependent native FP4 accumulations can drift when later K32
+    // slices are tiny. BF16 input preparation is exact in the checked
+    // range and keeps the full dot and bias on the FP32 accumulation path.
+    const auto bias = c ? Addend{c->expand_as(d)} : std::nullopt;
+    bf16_gemm(lhs,rhs,d,args.m,args.n,args.k,std::nullopt,bias);
     const auto output = d.scalar_type() == torch::kFloat ? "float" : "BF16";
     const auto fn = fmt::format("repair_scaled_tiles<{}, {}, {}, {}>",segmented,a4,b4,output);
     DenseRuntime<BlockArgs>::run({{dim3(args.n/64,ceil_div(args.m,512)),dim3(128),0},
@@ -226,10 +214,8 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     const bool split = packed && m == 1 && k >= 512 && (!(a4 && b4) || (aligned(x,4) && aligned(w,4)));
     if (packed && m>=64 && n%64==0 && aligned(x,a4 ? 8 : 16) && aligned(w,b4 ? 8 : 16)) {
         // A separate output is necessary for replay of exceptional scale tiles.
-        // Native MX consumes packed contiguous A/B and a contiguous output.
         if (d.is_contiguous() &&
-            reinterpret_cast<uintptr_t>(d.data_ptr())%16==0 && (!c || reinterpret_cast<uintptr_t>(c->data_ptr())%16==0) && (!c || (c->size(0)==1 && c->data_ptr()!=d.data_ptr())) &&
-            (!(a4 && b4) || (x.is_contiguous() && w.is_contiguous() && aligned(x,16) && aligned(w,16)))) {
+            reinterpret_cast<uintptr_t>(d.data_ptr())%16==0 && (!c || reinterpret_cast<uintptr_t>(c->data_ptr())%16==0) && (!c || (c->size(0)==1 && c->data_ptr()!=d.data_ptr()))) {
             prepared_product(x,w,d,c,args,segmented,a4,b4);
             return;
         }

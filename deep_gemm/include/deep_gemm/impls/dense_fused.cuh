@@ -207,41 +207,31 @@ __device__ __forceinline__ uint32_t aligned_fragment(const uint8_t* ptr, int k) 
     return *reinterpret_cast<const uint32_t*>(ptr + k);
 }
 
-// The smallest nonzero E4M3 value is 2^-9. At e=-54 its squared
-// scaled value is 2^-126, the smallest normal FP32 product. At e=39,
-// K < 2^31 and |q| <= 448 imply K*(448*2^39)^2 < 2^127.
-// The same interval also covers E2M1. Outside it, replay the K32 dot.
-__device__ __forceinline__ bool safe_exponent(uint32_t exponent) {
-    return exponent >= 73 && exponent <= 166;
-}
+// Guarantee each nonzero scaled operand is at least 2^-63 and below
+// 2^floor((127-ceil(log2(K)))/2). Any K-term dot then has normal FP32
+// products and an absolute sum below 2^127. E2M1 ranges from 2^-1 to
+// 6 (<2^3), E4M3 from 2^-9 to 448 (<2^9). Both operands can use this
+// per-format bound independently, including in a mixed-precision dot.
+template <bool FP4>
+struct SafeScaleRange {
+    static constexpr uint32_t min_code = FP4 ? 65 : 73;
+    uint32_t span;
 
-// The native MX instruction consumes a pair of K32 exponents per uint16.
-// Its MN-major plane layout differs from the public four-exponent words.
-__device__ void prepare_mx_scales(OperandArgs p, int block) {
-    const int lane = threadIdx.x%32, warp = threadIdx.x/32;
-    const int row = block*32+lane;
-    bool unsafe = false;
-    if (row < p.rows) {
-        auto dst = static_cast<uint16_t*>(p.output)+row;
-        for (int word=warp; word<p.k/128; word+=4) {
-            const uint32_t x = scale_word(p.sf,row,word);
-            dst[int64_t(word*2)*p.rows] = uint16_t(x);
-            dst[int64_t(word*2+1)*p.rows] = uint16_t(x >> 16);
-            #pragma unroll
-            for (int j=0; j<4; ++j) unsafe |= !safe_exponent((x >> (j*8)) & 255u);
-        }
+    __device__ explicit SafeScaleRange(int k) {
+        const int ceil_log2_k = 32 - __clz(static_cast<uint32_t>(k - 1));
+        const int max_exponent = (127 - ceil_log2_k) / 2 - (FP4 ? 3 : 9);
+        span = 127 + max_exponent - min_code;
     }
-    __shared__ uint32_t bad[4];
-    const uint32_t mask = __ballot_sync(0xffffffff,unsafe);
-    if (!lane) bad[warp] = mask;
-    __syncthreads();
-    if (!warp && row < p.rows) p.unsafe_rows[row] = ((bad[0]|bad[1]|bad[2]|bad[3]) >> lane) & 1;
-}
+    __device__ __forceinline__ bool contains(uint32_t code) const {
+        return code - min_code <= span;
+    }
+};
 
 // Each warp writes a contiguous BF16 row. Eight values per lane match a
 // 16-byte output vector and the segmented operand's 256-element payload.
 template <bool FP4, bool Segmented>
 __device__ void expand_scaled_operand(OperandArgs p, int block) {
+    const SafeScaleRange<FP4> range(p.k);
     const int lane = threadIdx.x % 32;
     const int row = block*(blockDim.x/32) + threadIdx.x/32;
     if (row >= p.rows) return;
@@ -253,7 +243,7 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
         const int64_t physical_k = Segmented ? int64_t(k/256)*384 + k%256 : k;
         const uint32_t word = scale_word(p.sf,row,k/128);
         const uint32_t exponent = (word >> ((k/32%4)*8)) & 255u;
-        unsafe |= !safe_exponent(exponent);
+        unsafe |= !range.contains(exponent);
         uint32_t words[2];
         if constexpr (FP4) {
             const auto x = *reinterpret_cast<const uint32_t*>(src+physical_k/2);
@@ -280,16 +270,11 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
 }
 
 // A CTA owns rows of exactly one operand. Both input conversions share one launch.
-template <bool NativeMX, bool A4, bool B4, bool Segmented>
+template <bool A4, bool B4, bool Segmented>
 __device__ void prepare_operands(PrepareArgs p) {
     const int block = int(blockIdx.x);
-    if constexpr (NativeMX) {
-        if (block < p.blocks_a) prepare_mx_scales(p.a,block);
-        else prepare_mx_scales(p.b,block-p.blocks_a);
-    } else {
-        if (block < p.blocks_a) expand_scaled_operand<A4,Segmented>(p.a,block);
-        else expand_scaled_operand<B4,false>(p.b,block-p.blocks_a);
-    }
+    if (block < p.blocks_a) expand_scaled_operand<A4,Segmented>(p.a,block);
+    else expand_scaled_operand<B4,false>(p.b,block-p.blocks_a);
 }
 
 template <bool Segmented, bool A4, bool B4, typename Out>
@@ -345,6 +330,7 @@ __device__ void packed_gemm(BlockArgs p) {
 template <bool Segmented, bool A4, bool B4, typename Out>
 __device__ void single_row_gemm(BlockArgs p) {
     constexpr int warps = 4;
+    const SafeScaleRange<true> fp4_range(p.k);
     const int warp = threadIdx.x/32, lane = threadIdx.x%32;
     const int n0 = blockIdx.x*16, row_b = n0+lane/4;
     const auto b0 = p.b + row_b*p.pitch_b;
@@ -361,8 +347,8 @@ __device__ void single_row_gemm(BlockArgs p) {
             bool unsafe = false;
             #pragma unroll
             for (int j=0;j<4;++j)
-                unsafe |= !safe_exponent((sa>>(8*j))&255) || !safe_exponent((sb0>>(8*j))&255) ||
-                          !safe_exponent((sb1>>(8*j))&255);
+                unsafe |= !fp4_range.contains((sa>>(8*j))&255) || !fp4_range.contains((sb0>>(8*j))&255) ||
+                          !fp4_range.contains((sb1>>(8*j))&255);
             if (!__any_sync(0xffffffff,unsafe)) {
                 #pragma unroll
                 for (int h=0; h<2; ++h) {
@@ -371,13 +357,10 @@ __device__ void single_row_gemm(BlockArgs p) {
                     const uint32_t ab=*reinterpret_cast<const uint32_t*>(a+k+16);
                     const uint32_t ae=(sa>>(16*h))&0xffff;
                     const uint32_t be=((sb0>>(16*h))&0xffff)|((sb1>>(16*h))<<16);
-                    cute::K32ScaledFP4Mma::fma(
-                        accum[0],accum[1],accum[2],accum[3],accum[4],accum[5],accum[6],accum[7],
-                        aa,aa,ab,ab,*reinterpret_cast<const uint32_t*>(x+k),
-                        *reinterpret_cast<const uint32_t*>(x+k+16),*reinterpret_cast<const uint32_t*>(y+k),
-                        *reinterpret_cast<const uint32_t*>(y+k+16),
-                        accum[0],accum[1],accum[2],accum[3],accum[4],accum[5],accum[6],accum[7],
-                        ae|(ae<<16),be,0u,0u);
+                    accumulate_k32_fp4(accum,aa,ab,
+                        *reinterpret_cast<const uint32_t*>(x+k),*reinterpret_cast<const uint32_t*>(x+k+16),
+                        *reinterpret_cast<const uint32_t*>(y+k),*reinterpret_cast<const uint32_t*>(y+k+16),
+                        ae,be);
                 }
                 continue;
             }
