@@ -15,6 +15,10 @@ static constexpr uint32_t kFusedRoundGenerationLimit = (1u << 27) - 1u;
 // M-block count, block offset, row offset and token count per expert.
 static constexpr int kExpertMetadataAuxFields = 4;
 
+__host__ __device__ constexpr int expert_metadata_smem_bytes(int local_experts, int ranks) {
+    return local_experts * (ranks + kExpertMetadataAuxFields) * static_cast<int>(sizeof(uint32_t));
+}
+
 // Metadata owner search requires a power-of-two rank count.
 __host__ __device__
 static constexpr bool is_supported_megamoe_rank_count(uint32_t num_ranks) {

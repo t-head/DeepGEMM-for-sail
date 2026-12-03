@@ -1,7 +1,7 @@
 #pragma once
 
 #include <deep_gemm/impls/mega_moe_copy.cuh>
-#include <deep_gemm/impls/expert_preprocess.cuh>
+#include <deep_gemm/impls/mega_moe_dispatch.cuh>
 
 #include <hggc_runtime.h>
 #include <deep_gemm/common/exception.cuh>
@@ -50,19 +50,12 @@ struct Int8FusedDispatch {
             __syncthreads();
             const uint32_t row_base = prefix[ranks];
             for (uint32_t row = threadIdx.x; row < prefix[ranks - 1]; row += Threads) {
-                uint32_t rank = 0;
-                for (uint32_t step = ranks / 2; step; step /= 2) {
-                    const uint32_t next = rank + step;
-                    if (row >= prefix[next - 1]) rank = next;
-                }
-                const uint32_t begin = rank ? prefix[rank - 1] : 0;
-                const uint64_t source = (uint64_t(expert) * ranks + rank) * capacity + row - begin;
-                const uint32_t token = __ldbl(tokens + source);
+                const auto source = mega_moe_common::load_route_source<ranks, topk>(tokens, prefix, expert, row, capacity);
                 __stbl(sched.local_sfa_buf + row_base + row,
-                       __ldbl(scales + uint64_t(rank) * capacity + token / topk));
-                __stbl(&sources[row_base + row].rank_idx, rank);
-                __stbl(&sources[row_base + row].token_idx, token / topk);
-                __stbl(&sources[row_base + row].topk_idx, token % topk);
+                       __ldbl(scales + uint64_t(source.rank_idx) * capacity + source.token_idx));
+                __stbl(&sources[row_base + row].rank_idx, source.rank_idx);
+                __stbl(&sources[row_base + row].token_idx, source.token_idx);
+                __stbl(&sources[row_base + row].topk_idx, source.topk_idx);
             }
             __ppu_threadfence_uncache();
             __syncthreads();
@@ -96,9 +89,7 @@ struct Int8FusedDispatch {
     __device__ static __forceinline__ void wait_metadata(
         const sched::Int8MegaMoESchedulerArguments& sched, uint32_t generation) {
         auto* ready = sched.sym_buffer.get_base_ptr<layout::MegaMoESignals*>()->preprocess_ready;
-        if (threadIdx.x == 0)
-            while (tix::ld_ready_flag_uncached(ready) !=
-                   (kPreprocessMetadataReadyBit | generation)) { }
+        if (threadIdx.x == 0) comm::wait_expert_metadata(ready, generation);
         __syncthreads();
     }
 
@@ -148,7 +139,7 @@ struct MegaMoECopyKernel {
     };
     using Arguments = sched::Int8MegaMoESchedulerArguments;
     static constexpr int CopyBytes = sizeof(CopyRankMetadataShared<BM, Ranks>);
-    static constexpr int PrepareBytes = Groups * (Ranks + 4) * sizeof(uint32_t);
+    static constexpr int PrepareBytes = expert_metadata_smem_bytes(Groups, Ranks);
     static constexpr int SharedStorageSize = CopyBytes > PrepareBytes ? CopyBytes : PrepareBytes;
 
     __device__ static void run(const Arguments& sched, char* smem) {

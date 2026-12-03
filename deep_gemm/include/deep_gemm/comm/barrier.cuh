@@ -21,6 +21,11 @@ __device__ __forceinline__ uint32_t resolve_fused_round_generation(
     return signals.preprocess_ready[0] & ~kPreprocessMetadataReadyBit;
 }
 
+__device__ __forceinline__ void wait_expert_metadata(
+    const volatile uint32_t* ready, uint32_t generation) {
+    while (tix::ld_ready_flag_uncached(ready) != (kPreprocessMetadataReadyBit | generation)) { }
+}
+
 // Tags contain a generation and three stripe bits; accept a completed stripe
 // only from this generation. The caller controls producer warps and async joins.
 __device__ __forceinline__ void wait_copy_stripe(

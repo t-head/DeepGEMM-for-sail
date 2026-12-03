@@ -48,6 +48,13 @@ struct Buffer {
     }
 };
 
+// Pick the offset directly so the two bank descriptors stay out of thread-local memory.
+template <typename T>
+__host__ __device__ T* bank_data(const Buffer (&banks)[2], void* base, uint32_t parity) {
+    const int64_t offset = parity ? banks[1].offset : banks[0].offset;
+    return reinterpret_cast<T*>(static_cast<uint8_t*>(base) + offset);
+}
+
 // Valid routes for a token name distinct experts, including within one rank.
 __host__ __device__ constexpr int64_t max_local_routed_rows(int64_t source_tokens, int topk, int64_t local_experts) {
     return source_tokens * (topk < local_experts ? topk : local_experts);

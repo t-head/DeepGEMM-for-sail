@@ -107,14 +107,14 @@ struct MegaMoEMxfp4Kernel {
         };
         using SharedStorage = std::conditional_t<WarpPipeline, PipelineStorage, OverlaidStorage>;
         static constexpr int SharedStorageSize = cute::max(static_cast<int>(sizeof(SharedStorage)),
-            kIsLinear1 ? Groups * (Ranks + kExpertMetadataAuxFields) * static_cast<int>(sizeof(uint32_t)) : 0);
+            kIsLinear1 ? expert_metadata_smem_bytes(Groups, Ranks) : 0);
 
         CUTLASS_DEVICE void operator()(MainloopArguments mainloop, const EpilogueParams& epilogue_params,
                                       const SchedulerParams& scheduler_params, layout::MegaMoESignals* signals,
                                       char* smem_buf, const MegaMoEReplicaWeights& replicas, uint32_t generation,
                                       const layout::SymBuffer<Ranks>* scatter_buffer = nullptr) {
             if constexpr (kIsLinear1) {
-                static_assert(Groups * (Ranks + kExpertMetadataAuxFields) * sizeof(uint32_t) <= SharedStorageSize,
+                static_assert(expert_metadata_smem_bytes(Groups, Ranks) <= SharedStorageSize,
                               "dispatch preprocess must fit the GEMM shared allocation");
                 static_assert(sizeof(CopyRankMetadataShared<BM, Ranks>) <= SharedStorageSize,
                               "copy rank metadata must fit the GEMM shared allocation");

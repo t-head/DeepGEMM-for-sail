@@ -125,8 +125,7 @@ static bool fused_tile_fits(const MegaMoEPhaseConfig& config, int num_ranks, int
     const int bm = config.block_m, bn = config.block_n;
     const int threads = (bm / config.warp_m) * (bn / config.warp_n) * 32;
     return threads >= 64 && bn >= 64 &&
-        num_experts_per_rank * (num_ranks + kExpertMetadataAuxFields) *
-            static_cast<int>(sizeof(uint32_t)) <= config.smem_size;
+        expert_metadata_smem_bytes(num_experts_per_rank, num_ranks) <= config.smem_size;
 }
 
 static std::optional<CopyTile> select_copy_tile(
@@ -198,7 +197,7 @@ static MegaMoEL1Config get_l1_config(
         GemmType::MegaMoE, 256, 32));
     // Metadata preprocessing reuses the GEMM shared allocation before compute.
     config.smem_size = std::max(config.smem_size,
-        num_experts_per_rank * (num_ranks + kExpertMetadataAuxFields) * static_cast<int>(sizeof(uint32_t)));
+        expert_metadata_smem_bytes(num_experts_per_rank, num_ranks));
     DG_HOST_ASSERT(fused_tile_fits(config, num_ranks, num_experts_per_rank));
 
     const auto record = select_copy_tile(n, k, num_experts_per_rank, num_ranks, expected_m, config);
