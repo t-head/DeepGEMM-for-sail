@@ -16,6 +16,7 @@ struct Args {
     uint8_t* y_fp8;
     int32_t *primary_sf, *shared_sf;
     int64_t sf_stride_token, sf_stride_word, shared_sf_stride_word;
+    bool token_fp8_sglang_compat;
 };
 }
 
@@ -143,16 +144,27 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
     return 0;
 }
 
-template<int H, int Lanes, class Load>
-__device__ __forceinline__ void store_token_fp8(Args a, Load load,
-                                               uint32_t maximum, int token, bool valid) {
-    #pragma unroll
-    for(int shift=1;shift<Lanes;shift*=2)
-        maximum=max(maximum,__shfl_xor_sync(0xffffffff,maximum,shift,Lanes));
-    const float clamped=fmaxf(__bfloat162float(__ushort_as_bfloat16(maximum)),1e-4f);
-    // Keep separate FP32 rounding for scale and inverse.
-    const float scale=clamped*(1.f/448.f);
-    const float inverse=(1.f/clamped)*448.f;
+__device__ __forceinline__ uint16_t quantize_sglang_fp8_pair(float2 values, float inverse) {
+    uint16_t result;
+    const float low=values.x*inverse, high=values.y*inverse;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(result) : "f"(high), "f"(low));
+    return result;
+}
+
+template<int H, int Lanes, bool SGLangCompat, class Load>
+__device__ __forceinline__ void store_token_fp8_impl(Args a, Load load,
+                                                    float amax, int token, bool valid) {
+    float scale, inverse;
+    if constexpr(SGLangCompat) {
+        // SGLang's PPU JIT uses fast math, lowering amax / 448 to
+        // multiplication by the rounded reciprocal. Keep that same FP32 rounding.
+        scale=__fmul_rn(amax,1.f/448.f);
+        inverse=scale==0.f ? 0.f : __fdividef(1.f,scale);
+    } else {
+        const float clamped=fmaxf(amax,1e-4f);
+        scale=clamped*(1.f/448.f);
+        inverse=(1.f/clamped)*448.f;
+    }
     const int lane=threadIdx.x%Lanes;
     if(valid) {
         if(lane==0) reinterpret_cast<float*>(a.primary_sf)[int64_t(token)*a.sf_stride_token]=scale;
@@ -170,13 +182,30 @@ __device__ __forceinline__ void store_token_fp8(Args a, Load load,
                 for(int i=0;i<2;++i) {
                     const float2 lo=__bfloat1622float2(pairs[i*2]);
                     const float2 hi=__bfloat1622float2(pairs[i*2+1]);
-                    reinterpret_cast<uint32_t*>(&packed)[i]=__hg_fp8x4_e4m3(
-                        make_float4(lo.x*inverse,lo.y*inverse,hi.x*inverse,hi.y*inverse)).__x;
+                    if constexpr(SGLangCompat) {
+                        const uint32_t low=quantize_sglang_fp8_pair(lo,inverse);
+                        const uint32_t high=quantize_sglang_fp8_pair(hi,inverse);
+                        reinterpret_cast<uint32_t*>(&packed)[i]=low|(high<<16);
+                    } else {
+                        reinterpret_cast<uint32_t*>(&packed)[i]=__hg_fp8x4_e4m3(
+                            make_float4(lo.x*inverse,lo.y*inverse,hi.x*inverse,hi.y*inverse)).__x;
+                    }
                 }
                 *reinterpret_cast<uint2*>(a.y_fp8+int64_t(token)*H+(group*4+part)*Lanes*8+lane*8)=packed;
             }
         }
     }
+}
+
+template<int H, int Lanes, class Load>
+__device__ __forceinline__ void store_token_fp8(Args a, Load load,
+                                               uint32_t maximum, int token, bool valid) {
+    #pragma unroll
+    for(int shift=1;shift<Lanes;shift*=2)
+        maximum=max(maximum,__shfl_xor_sync(0xffffffff,maximum,shift,Lanes));
+    const float amax=__bfloat162float(__ushort_as_bfloat16(maximum));
+    if(a.token_fp8_sglang_compat) store_token_fp8_impl<H,Lanes,true>(a,load,amax,token,valid);
+    else store_token_fp8_impl<H,Lanes,false>(a,load,amax,token,valid);
 }
 
 __device__ __forceinline__ uint4 mix_normal_fragment(const uint4 (&input)[4], const float (&weights)[4],

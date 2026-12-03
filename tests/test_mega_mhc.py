@@ -389,12 +389,52 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
     return result
 
 
+@torch.no_grad()
+def check_sglang_token_fp8():
+    if torch.cuda.get_device_capability() != (8, 9):
+        return
+
+    for tokens in (24, 32):
+        inputs, reference, _ = make_case(tokens=tokens)
+        _, outputs, _ = make_case(tokens=tokens, sf_layout='token')
+        weight = inputs['rmsnorm_weight']
+        original_weight = weight.clone()
+
+        def run():
+            deep_gemm.mega_mhc(**inputs, **reference)
+            deep_gemm.mega_mhc(**inputs, **outputs, token_fp8_sglang_compat=True)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run()
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                run()
+
+        for factor in (1.0, 1e-6, 0.0, 1.0):
+            weight.copy_((original_weight.float() * factor).bfloat16())
+            for invoke in (run, graph.replay):
+                invoke()
+                torch.cuda.synchronize()
+                for name, expected in reference.items():
+                    assert_bitwise_equal(outputs[name], expected, name)
+                normed = reference['y_bf16'].float()
+                scale = normed.abs().amax(dim=1, keepdim=True) * (1.0 / 448.0)
+                inverse = torch.where(scale == 0, 0, 1.0 / scale)
+                fp8 = (normed * inverse).clamp(-448, 448).to(torch.float8_e4m3fn)
+                assert_bitwise_equal(outputs['y_token_sf'], scale, 'SGLang token scale')
+                assert_bitwise_equal(outputs['y_fp8'], fp8, 'SGLang token FP8')
+
+
 def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
     arch = torch.cuda.get_device_capability()
     if mode in (None, 'shifted') and sf_layout in (None, 'bf16'):
         check_interface()
         check_graph()
         check_layout(65)
+        check_sglang_token_fp8()
     supported_layouts = ('bf16',) if arch == (8, 0) else ('bf16', 'col', 'extra', 'token')
     layouts = (sf_layout,) if sf_layout else supported_layouts
     if mode in (None, 'shifted'):
@@ -421,13 +461,19 @@ if __name__ == '__main__':
     parser.add_argument('--sf-layout', choices=('bf16', 'col', 'extra', 'token'))
     parser.add_argument('--store-bf16', type=int, choices=(0, 1), default=1)
     parser.add_argument('--benchmark', action='store_true', help='Run the shared kernel benchmark after correctness checks')
+    parser.add_argument('--sglang-compat-only', action='store_true', help='Check SGLang-compatible token FP8 on PPU 1.5')
     args = parser.parse_args()
     if args.tokens is None and (args.hidden is not None or args.sinkhorn_iters is not None):
         parser.error('Case options require --tokens')
     if not args.store_bf16 and args.sf_layout in (None, 'bf16'):
         parser.error('--store-bf16=0 requires an FP8 --sf-layout')
     print('device', torch.cuda.get_device_name(), 'visible', torch.cuda.device_count(), flush=True)
-    if args.tokens is None:
+    if args.sglang_compat_only:
+        if torch.cuda.get_device_capability() != (8, 9):
+            parser.error('--sglang-compat-only requires PPU 1.5 (SM89)')
+        check_sglang_token_fp8()
+        print('SGLang token FP8 check complete', flush=True)
+    elif args.tokens is None:
         test_mega_mhc(benchmark=args.benchmark, sf_layout=args.sf_layout, store_bf16=args.store_bf16, mode=args.mode)
     else:
         mode = args.mode or 'shifted'
