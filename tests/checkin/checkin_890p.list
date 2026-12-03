@@ -13,6 +13,12 @@ V41fQkvLora,data_type:fp8,m:32,n:32768
 V41fQkvLora,data_type:fp8,m:129,n:36864,cos_rows:4096,cache_pages:10,slots_per_page:17,page_stride_bytes:8988,eps:1e-5
 V41fQkvLora,data_type:fp8,m:513,n:32768
 
+# ============ V41fWvOProj ============
+# Replay coverage for decode and a prefill tail.
+V41fWvOProj,data_type:fp8,m:1
+V41fWvOProj,data_type:fp8,m:128
+V41fWvOProj,data_type:fp8,m:2049
+
 # ============ DenseGemm ============
 
 # --- DenseGemm / BF16xFP32 representative cases ---
