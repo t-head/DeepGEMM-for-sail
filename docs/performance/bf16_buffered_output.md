@@ -44,6 +44,12 @@ loop whenever the tail is a standalone scheduler group and the K ring is
 complete. Other geometries use the general per-tile loop. Full N tiles omit
 unnecessary column predicates. These choices use divisibility/tile geometry,
 not application dimensions. Revalidation is pending.
+
+A subsequent run confirmed intermittent missing profiler events even for
+buffered short kernels (324/325 tests passed; the failed assertion had no
+device events). Route assertions now capture the existing native launcher
+diagnostic after a real launch, rather than relying on lossy profiler events.
+Full poisoned-output, reference, canary and route checks remain mandatory.
 The new general-shape route test fails on the preceding exact-shape build,
 as expected. Five additional persistent mixed-tail cases and three boundary
 fallback cases have been added. All 309 buffered shape cases and original

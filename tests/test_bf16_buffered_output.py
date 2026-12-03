@@ -1,5 +1,7 @@
 """General buffered BF16 overwrite, routing boundaries, and graph updates."""
 import os
+import ctypes
+import tempfile
 import hashlib
 from pathlib import Path
 import subprocess
@@ -53,16 +55,30 @@ def check(a, b, d, storage, offset=64):
 
 
 def route(a,b,d,buffered,configs=None):
-    # Compile outside profiling, then assert the selected kernel rather than
-    # inferring routing from an accuracy pass or a populated cache directory.
+    # Some PPU profiler captures omit very short device events. Capture the
+    # actual launcher's existing diagnostic instead of accepting an empty trace.
     dg.bf16_gemm_nt(a,b,d,configs=configs)
     d.fill_(float('nan'))
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-        dg.bf16_gemm_nt(a,b,d,configs=configs)
-        torch.cuda.synchronize()
-    names = [ev.key for ev in prof.key_averages()]
-    assert any('bf16_deep_gemm' in name for name in names), names
-    assert any('_buffered_output' in name for name in names) == buffered, names
+    libc = ctypes.CDLL(None)
+    previous = os.environ.get('show_log')
+    with tempfile.TemporaryFile() as log:
+        libc.fflush(None)
+        saved = os.dup(1)
+        try:
+            os.dup2(log.fileno(),1)
+            os.environ['show_log']='1'
+            dg.bf16_gemm_nt(a,b,d,configs=configs)
+            torch.cuda.synchronize()
+        finally:
+            libc.fflush(None)
+            os.dup2(saved,1)
+            os.close(saved)
+            if previous is None: os.environ.pop('show_log',None)
+            else: os.environ['show_log']=previous
+        log.seek(0)
+        launched = log.read().decode()
+    assert '[DenseGemm_BF16_' in launched, launched
+    assert ('[DenseGemm_BF16_Buffered:]' in launched) == buffered, launched
 
 
 # Cover every M remainder, both swizzle-group parities, partial N tiles,
