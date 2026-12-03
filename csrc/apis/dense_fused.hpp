@@ -147,7 +147,16 @@ static void prepared_product(const Tensor& x, const Tensor& w, const Tensor& d,
     bf16_gemm(lhs,rhs,d,args.m,args.n,args.k,std::nullopt,bias);
     const auto output = d.scalar_type() == torch::kFloat ? "float" : "BF16";
     const auto fn = fmt::format("repair_scaled_tiles<{}, {}, {}, {}>",segmented,a4,b4,output);
-    DenseRuntime<BlockArgs>::run({{dim3(args.n/64,ceil_div(args.m,512)),dim3(128),0},
+    // Divide the available M tiles among the device's 128-thread CTA slots.
+    // Capping each strip at eight tiles bounds the serial work on flagged rows.
+    constexpr int threads = 128;
+    const int m_tiles = ceil_div(args.m,64), n_tiles = args.n / 64;
+    const auto prop = device_runtime->get_prop();
+    const int64_t slots = int64_t(device_runtime->get_num_simt_sms()) *
+                          (prop->maxThreadsPerMultiProcessor / threads);
+    const int tiles_per_strip = int(std::clamp<int64_t>(
+        ceil_div(int64_t(m_tiles)*n_tiles,std::max<int64_t>(1,slots)),1,8));
+    DenseRuntime<BlockArgs>::run({{dim3(n_tiles,ceil_div(m_tiles,tiles_per_strip)),dim3(threads),0},
                                    "repair_scaled_tiles",fn,args});
 }
 

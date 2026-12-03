@@ -496,11 +496,13 @@ __device__ void tiled_gemm(BlockArgs p) {
     compute_tile<Segmented,A4,B4,Out>(p,blockIdx.y*64,blockIdx.x*64);
 }
 
-// Four row flags per thread cover eight adjacent M tiles in one CTA.
-// Ordinary strips exit after one vote. Each exceptional tile has one writer.
+// Balance whole 64-row tiles across CTA rows. Ordinary strips exit after
+// one vote. Each exceptional tile has one writer, including the tail.
 template <bool Segmented, bool A4, bool B4, typename Out>
 __device__ void repair_scaled_tiles(BlockArgs p) {
-    constexpr int rows_per_strip = 512;
+    const int m_tiles = (p.m + 63) / 64;
+    const int strips = int(gridDim.y);
+    const int rows_per_strip = ((m_tiles + strips - 1) / strips) * 64;
     const int first = blockIdx.y*rows_per_strip, n0 = blockIdx.x*64;
     const int end = min(first+rows_per_strip,p.m), tid = threadIdx.x;
     const bool unsafe_b = tid<64 && p.unsafe_b[n0+tid];
