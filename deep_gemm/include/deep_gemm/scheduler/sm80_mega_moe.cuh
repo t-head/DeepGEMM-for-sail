@@ -17,7 +17,7 @@ template <uint32_t SHAPE_N_, uint32_t SHAPE_K_,
           uint32_t BLOCK_M_, uint32_t BLOCK_N_, uint32_t kNumGroups_,
           MegaMoEPhaseKind Stage, uint32_t kNumRanks_,
           uint32_t kKTilesPerFlag_ = 0,
-          uint32_t kSourceCapacity_ = 1, uint32_t kNumTopK_ = 1,
+          uint32_t kNumTopK_ = 1,
           class Dispatch_ = void>
 struct SM80MegaMoEScheduler {
     using Dispatch = Dispatch_;
@@ -28,7 +28,6 @@ struct SM80MegaMoEScheduler {
     static constexpr uint32_t kNumGroups = kNumGroups_;
     static constexpr uint32_t kNumRanks = kNumRanks_;
     static constexpr uint32_t kKTilesPerFlag = kKTilesPerFlag_;
-    static constexpr uint32_t kSourceCapacity = kSourceCapacity_;
     static constexpr uint32_t kNumTopK = kNumTopK_;
     static constexpr GemmType GEMM_TYPE = GemmType::MegaMoE;
     static constexpr bool kIsMegaMoE = true;

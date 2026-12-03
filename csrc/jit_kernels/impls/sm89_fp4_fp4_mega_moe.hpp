@@ -50,7 +50,7 @@ public:
 
     struct LaunchInfo {
         int n, k, block_m, block_n, block_k, warp_m, warp_n, num_groups, num_stages, num_sms;
-        int copy_blocks = 0, k_tiles_per_flag = 0, source_capacity = 1, topk = 1;
+        int copy_blocks = 0, k_tiles_per_flag = 0, topk = 1;
         bool apply_clamp = false, wide_offsets = false, warp_pipeline = false;
         bool has_linear_beta = true;
         bool fast_math = true;
@@ -87,7 +87,7 @@ public:
 #define DG_MEGAMOE_OWNER_READER_OPT {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -100,7 +100,7 @@ static void __instantiate_kernel() {{
             static_cast<int>(a.split_sync),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
-            info.copy_blocks, info.k_tiles_per_flag, info.source_capacity, info.topk,
+            info.copy_blocks, info.k_tiles_per_flag, info.topk,
             info.apply_clamp, info.wide_offsets, info.warp_pipeline,
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
@@ -185,7 +185,7 @@ static auto make_linear1_args(
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
                         .copy_blocks = config.copy_blocks, .k_tiles_per_flag = config.k_tiles_per_flag,
-                        .source_capacity = m / Ranks, .topk = num_topk,
+                        .topk = num_topk,
                         .apply_clamp = apply_clamp, .has_linear_beta = has_linear_beta, .fast_math = fast_math},
         .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, compact_m,

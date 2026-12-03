@@ -187,7 +187,7 @@ __device__ __forceinline__ void prepare_expert_metadata(
 }
 
 // Put each expert's scales in GEMM order after metadata is ready.
-template <uint32_t NumRanks, uint32_t TopK, uint32_t SourceCapacity,
+template <uint32_t NumRanks, uint32_t TopK,
           uint32_t Hidden, uint32_t NumThreads, bool WholeK = false>
 __device__ __forceinline__ void reshape_sfa(
     const uint16_t* __restrict__ staging,
@@ -198,6 +198,7 @@ __device__ __forceinline__ void reshape_sfa(
     uint16_t* __restrict__ local_sfa_buf,
     uint32_t* smem_rank_prefix,
     layout::TokenSrcMetadata* __restrict__ src_info,
+    uint32_t capacity,
     uint32_t row_begin = 0,
     uint32_t row_count = 0xffffffffu)
 {
@@ -279,14 +280,14 @@ __device__ __forceinline__ void reshape_sfa(
                     prefix = rank_end;
                 }
                 uint64_t expert_rank = expert_local * NumRanks + source_rank;
-                uint64_t route_index = expert_rank * SourceCapacity + (row - rank_begin);
+                uint64_t route_index = expert_rank * capacity + (row - rank_begin);
                 uint32_t token_topk = __ldbl(token_base + route_index);
                 uint32_t source_token = token_topk / TopK;
                 if (partition_idx == 0 && vector_warp == 0) {
                     auto* token_dst = src_info + compact_base_m;
                     token_dst[row] = {source_rank, source_token, token_topk % TopK};
                 }
-                uint64_t scale_row = uint64_t(source_rank) * SourceCapacity + source_token;
+                uint64_t scale_row = uint64_t(source_rank) * capacity + source_token;
                 const uint16_t* src = staging + scale_row * kScaleBlocks;
                 for (uint32_t vec_k = partition_begin + vector_warp;
                      vec_k < partition_end; vec_k += kVectorWarps) {

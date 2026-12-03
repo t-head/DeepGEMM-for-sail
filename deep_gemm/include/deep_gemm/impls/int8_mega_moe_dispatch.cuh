@@ -30,7 +30,7 @@ struct Int8FusedDispatch {
         const typename Scheduler::Arguments& sched, char* shared, uint32_t generation) {
         constexpr uint32_t ranks = Scheduler::kNumRanks;
         constexpr uint32_t groups = Scheduler::kNumGroups;
-        constexpr uint32_t capacity = Scheduler::kSourceCapacity;
+        const uint32_t capacity = sched.shape_m / ranks;
         constexpr uint32_t topk = Scheduler::kNumTopK;
         const layout::Int8MegaMoEBuffer buffers(
             ranks, ranks * groups, capacity, topk, Scheduler::SHAPE_K, Scheduler::SHAPE_N / 2,
@@ -78,7 +78,7 @@ struct Int8FusedDispatch {
                                            char* smem, uint32_t generation) {
         constexpr uint32_t ranks = Scheduler::kNumRanks;
         constexpr uint32_t groups = Scheduler::kNumGroups;
-        constexpr uint32_t capacity = Scheduler::kSourceCapacity;
+        const uint32_t capacity = sched.shape_m / ranks;
         constexpr uint32_t topk = Scheduler::kNumTopK;
         const layout::Int8MegaMoEBuffer buffers(
             ranks, ranks * groups, capacity, topk, Scheduler::SHAPE_K, Scheduler::SHAPE_N / 2,
@@ -110,8 +110,8 @@ struct Int8FusedDispatch {
         prepare_metadata<Scheduler, Threads>(sched, smem, generation);
         mega_moe_common::run_copy_block<Scheduler::BLOCK_M, Scheduler::kNumRanks,
                        BlockK, Scheduler::kKTilesPerFlag, Scheduler::SHAPE_K, Threads,
-                       Scheduler::kSourceCapacity, Scheduler::kNumTopK>(
-            sched, sched.copy_grouped_layout[0], smem, generation,
+                       Scheduler::kNumTopK>(
+            sched, sched.copy_grouped_layout[0], smem, generation, sched.shape_m / Scheduler::kNumRanks,
             [&](uint32_t expert, bool last_stripe) {
                 // Only the last payload stripe joins per-token scale compaction.
                 if (last_stripe)
@@ -133,7 +133,7 @@ struct Int8FusedDispatch {
 
 // Copy allocates only metadata, independently of the GEMM operand pipeline.
 template <int N, int K, int BM, int BK, int Groups, int Ranks,
-          int KTilesPerFlag, int SourceCapacity, int TopK, int Threads>
+          int KTilesPerFlag, int TopK, int Threads>
 struct MegaMoECopyKernel {
     static_assert(is_supported_megamoe_rank_count(Ranks));
     static_assert(Threads >= Ranks && Threads >= 64 && Threads % 32 == 0);
@@ -142,7 +142,7 @@ struct MegaMoECopyKernel {
     struct PrepareConfig {
         using Arguments = sched::Int8MegaMoESchedulerArguments;
         static constexpr int kNumRanks = Ranks, kNumGroups = Groups;
-        static constexpr int kSourceCapacity = SourceCapacity, kNumTopK = TopK;
+        static constexpr int kNumTopK = TopK;
         static constexpr int SHAPE_N = N, SHAPE_K = K, BLOCK_M = BM;
         static constexpr int kKTilesPerFlag = KTilesPerFlag;
     };

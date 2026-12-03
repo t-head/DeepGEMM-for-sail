@@ -98,14 +98,14 @@ public:
     using Config = std::conditional_t<kIsLinear1, mega::MegaMoEL1Config, mega::MegaMoEPhaseConfig>;
     struct Args {
         Config tile;
-        int hidden, intermediate, groups, capacity, topk;
+        int hidden, intermediate, groups, topk;
         LaunchArgs launch_args;
         Params kernel_params{};
         const int64_t* reduce_ids = nullptr;
         const float* reduce_weights = nullptr;
         void* reduce_output = nullptr;
         int tokens = 0;
-        bool apply_clamp = false, fast_math = true;
+        bool apply_clamp = false, fast_math = true, wide_scatter_offset = false;
         uint32_t activation_limit_bits = 0xffffffffu;
         GatedActivation activation = GatedActivation::SwiGLU;
         uint32_t beta_bits = 0, linear_beta_bits = 0, alpha_bits = 0;
@@ -127,7 +127,7 @@ public:
             "deep_gemm::MegaMoEInt8Kernel<{},{},{},{},{},{},{},{},{},{},deep_gemm::MegaMoEPhaseKind::{},{},{},{},{},{},{}u,deep_gemm::GatedActivation::{},{}u,{}u,{}u,{}>",
             kIsLinear1 ? a.intermediate * 2 : a.hidden, kIsLinear1 ? a.hidden : a.intermediate,
             c.block_m, c.block_n, c.block_k, c.warp_m, c.warp_n, a.groups, c.num_stages, Ranks,
-            kIsLinear1 ? "Linear1" : "Linear2", a.capacity, a.topk, ktpf, wait_scatter_pair,
+            kIsLinear1 ? "Linear1" : "Linear2", a.topk, ktpf, a.wide_scatter_offset, wait_scatter_pair,
             a.apply_clamp, a.activation_limit_bits, activation, a.beta_bits, a.linear_beta_bits,
             a.alpha_bits, a.fast_math);
         mega::ReduceConfig reduce;
@@ -212,7 +212,7 @@ extern "C" __global__ __launch_bounds__(256) void megamoe_int8_quant(
 class Int8MegaMoECopyRuntime final : public LaunchRuntime<Int8MegaMoECopyRuntime> {
 public:
     struct Args {
-        int n, k, block_m, block_k, groups, ranks, k_tiles_per_flag, capacity, topk, threads;
+        int n, k, block_m, block_k, groups, ranks, k_tiles_per_flag, topk, threads;
         LaunchArgs launch_args;
         sched::Int8MegaMoESchedulerArguments scheduler;
         bool split_sync = false;
@@ -221,7 +221,7 @@ public:
         return fmt::format(R"(
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #include <deep_gemm/impls/int8_mega_moe_dispatch.cuh>
-using Kernel = deep_gemm::sm80::MegaMoECopyKernel<{},{},{},{},{},{},{},{},{},{}>;
+using Kernel = deep_gemm::sm80::MegaMoECopyKernel<{},{},{},{},{},{},{},{},{}>;
 static_assert(Kernel::SharedStorageSize == {});
 static_assert(sizeof(Kernel::Arguments) == {});
 extern "C" __global__ __launch_bounds__({}) void megamoe_int8_dispatch_copy(
@@ -230,7 +230,7 @@ extern "C" __global__ __launch_bounds__({}) void megamoe_int8_dispatch_copy(
     Kernel::run(scheduler, smem);
 }}
 )", static_cast<int>(a.split_sync), a.n, a.k, a.block_m, a.block_k, a.groups, a.ranks,
-            a.k_tiles_per_flag, a.capacity, a.topk, a.threads,
+            a.k_tiles_per_flag, a.topk, a.threads,
             a.launch_args.smem_size, sizeof(a.scheduler), a.threads);
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args a) {
@@ -291,13 +291,13 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
     const int smem = std::max(row_map_bytes, 4 * args.groups * (ranks + 4));
     Int8MegaMoECopyRuntime::Args copy_args{
         args.intermediate * 2, args.hidden, tile.block_m, tile.block_k, args.groups, ranks,
-        tile.k_tiles_per_flag, args.capacity, args.topk, copy_threads,
+        tile.k_tiles_per_flag, args.topk, copy_threads,
         {dim3(copy_ctas), dim3(copy_threads), smem}, args.kernel_params.scheduler, args.split_sync};
 
     // Every persistent GEMM CTA computes. Copy uses a separate grid and its
     // own intensive launch instead of taking slots from the Tensor CU budget.
-    const std::array<int64_t, 25> key{
-        args.hidden, args.intermediate, args.groups, args.capacity, args.topk,
+    const std::array<int64_t, 24> key{
+        args.hidden, args.intermediate, args.groups, args.topk,
         tile.block_m, tile.block_n, tile.block_k, tile.warp_m, tile.warp_n, tile.num_stages,
         tile.k_tiles_per_flag, copy_ctas, num_sms, threads, copy_threads, args.launch_args.smem_size,
         args.apply_clamp, args.activation_limit_bits,
@@ -307,7 +307,7 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
     DG_HGGC_DRIVER_CHECK(hgCtxGetCurrent(&context));
     const auto* active_compiler = compiler.operator->();
     struct Plan {
-        std::array<int64_t, 25> key;
+        std::array<int64_t, 24> key;
         HGcontext context;
         const Compiler* compiler;
         std::string signature, flags;
@@ -406,7 +406,7 @@ static auto make_linear1_args(
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks>;
     const auto& [weight, scale] = w1;
     const int hidden = weight.size(2), groups = weight.size(0);
-    typename Runtime::Args args{config, hidden, intermediate, groups, capacity, topk,
+    typename Runtime::Args args{config, hidden, intermediate, groups, topk,
                                 make_launch_args(config, false)};
     args.apply_clamp = std::isfinite(limit);
     args.activation = activation;
@@ -470,8 +470,9 @@ static auto make_linear2_args(
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const auto& [weight, scale] = w2;
     const int hidden = weight.size(1), intermediate = weight.size(2), groups = weight.size(0);
-    typename Runtime::Args args{config, hidden, intermediate, groups, capacity, topk,
+    typename Runtime::Args args{config, hidden, intermediate, groups, topk,
                                 make_launch_args(config, true)};
+    args.wide_scatter_offset = int64_t(topk) * capacity * hidden > UINT32_MAX;
     auto& params = args.kernel_params;
     params.mode = cutlass::gemm::GemmUniversalMode::kGemm;
     params.problem_shape = {static_cast<int>(buffers.compact), hidden, intermediate, 1};

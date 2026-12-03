@@ -19,20 +19,18 @@ using comm::resolve_fused_round_generation;
 template <class TileScheduler, uint32_t BlockM, uint32_t NumThreads>
 __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
     const sched::MegaMoESchedulerArguments& sched, layout::MegaMoESignals* signals,
-    char* smem_buf, uint32_t generation) {
+    char* smem_buf, uint32_t generation, uint32_t capacity) {
     constexpr uint32_t kNumRanks = TileScheduler::kNumRanks;
     constexpr uint32_t kNumLocalExperts = TileScheduler::kNumGroups;
     constexpr uint32_t kNumTotalExperts =
         kNumRanks * kNumLocalExperts;
-    constexpr uint32_t kSourceCapacity =
-        TileScheduler::kSourceCapacity;
     constexpr uint32_t kHidden = TileScheduler::SHAPE_K * 2;
     constexpr uint32_t kSfaPartitions =
         FusedSfaPartitionLayout::kNumPartitions;
     constexpr uint32_t kReshapeWork =
         kNumLocalExperts * kSfaPartitions;
     const layout::MegaMoEBuffer buffers(
-        kNumRanks, kNumTotalExperts, kSourceCapacity, TileScheduler::kNumTopK,
+        kNumRanks, kNumTotalExperts, capacity, TileScheduler::kNumTopK,
         kHidden, TileScheduler::SHAPE_N / 2, sched.staging);
 
     volatile uint32_t* ready = signals->preprocess_ready;
@@ -61,10 +59,10 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     if (threadIdx.x == 0)
                         smem[kNumRanks] = entry.w;
                     const uint32_t row_begin = (work - entry.z) * BlockM;
-                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kSourceCapacity, kHidden, NumThreads, true>(
+                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads, true>(
                         buffers.staging_scales[parity].data<uint16_t>(signals),
                         buffers.staging_tokens[parity].data<uint32_t>(signals), sched.expert_rank_prefix,
-                        entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, row_begin, BlockM);
+                        entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, capacity, row_begin, BlockM);
                     __ppu_threadfence_uncache();
                     __syncthreads();
                     if (threadIdx.x == 0) {
@@ -86,10 +84,10 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     const uint32_t expert_local = work / kSfaPartitions;
                     if (threadIdx.x == 0)
                         smem[kNumRanks] = __ldbl(sched.expert_base + expert_local);
-                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kSourceCapacity, kHidden, NumThreads>(
+                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads>(
                         buffers.staging_scales[parity].data<uint16_t>(signals),
                         buffers.staging_tokens[parity].data<uint32_t>(signals), sched.expert_rank_prefix,
-                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info);
+                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info, capacity);
 
                     __ppu_threadfence_uncache();
                     __syncthreads();

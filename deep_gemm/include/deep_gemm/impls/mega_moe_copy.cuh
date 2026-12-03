@@ -21,10 +21,10 @@ struct alignas(16) CopyRankMetadataShared {
 // including packed FP4 rows.
 template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t RowBytes,
-          uint32_t SourceCapacity, uint32_t TopK, class SchedulerArguments>
+          uint32_t TopK, class SchedulerArguments>
 __device__ __forceinline__ void build_copy_row_map(
     const SchedulerArguments& sched, uint32_t expert_local,
-    uint32_t m_block_in_expert, uint32_t generation,
+    uint32_t m_block_in_expert, uint32_t generation, uint32_t capacity,
     CopyRankMetadataShared<BlockM, NumRanks>& metadata) {
     const auto* token_topk = sched.dispatch_token_topk +
         (generation & 1u) * (sched.staging.tokens / sizeof(uint32_t));
@@ -46,7 +46,7 @@ __device__ __forceinline__ void build_copy_row_map(
             if (query >= metadata.rank_prefix[candidate - 1]) owner = candidate;
         }
         uint32_t begin = owner ? metadata.rank_prefix[owner - 1] : 0;
-        const uint64_t source_index = (uint64_t(expert_local) * NumRanks + owner) * SourceCapacity +
+        const uint64_t source_index = (uint64_t(expert_local) * NumRanks + owner) * capacity +
             (query - begin);
         const uint32_t source_token = __ldbl(token_topk + source_index) / TopK;
         const uint8_t* source = sched.sym_buffer.map(sched.dispatch_data, owner);
@@ -262,10 +262,10 @@ __device__ __forceinline__ void copy_rank_rows(
 template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t BlockK,
           uint32_t KTilesPerFlag, uint32_t ShapeK, uint32_t NumThreads,
-          uint32_t SourceCapacity, uint32_t TopK, class SchedulerArguments, class BeforePublish>
+          uint32_t TopK, class SchedulerArguments, class BeforePublish>
 __device__ void run_copy_block(
     const SchedulerArguments& sched, uint32_t total_m_blocks,
-    char* smem_buf, uint32_t generation, BeforePublish before_publish)
+    char* smem_buf, uint32_t generation, uint32_t capacity, BeforePublish before_publish)
 {
     constexpr uint32_t kStripeVectors = KTilesPerFlag * BlockK / 16;
     constexpr uint32_t kRowVectors = ShapeK / 16;
@@ -301,12 +301,8 @@ __device__ void run_copy_block(
         uint4 gl = (reinterpret_cast<const uint4*>(sched.copy_grouped_layout) + 1)[mb];
         uint32_t m_block_in_expert = mb - gl.z;
 
-        build_copy_row_map<
-            BlockM, NumRanks, ShapeK,
-            SourceCapacity, TopK>(
-                sched, gl.x, m_block_in_expert,
-                generation,
-                shared_rank_metadata);
+        build_copy_row_map<BlockM, NumRanks, ShapeK, TopK>(
+            sched, gl.x, m_block_in_expert, generation, capacity, shared_rank_metadata);
 
         uint64_t row_base = static_cast<uint64_t>(gl.w) +
             static_cast<uint64_t>(m_block_in_expert) * BlockM;
