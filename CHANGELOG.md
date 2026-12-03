@@ -16,6 +16,14 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
+- **DeepSeek V4.1-Flash projections on M890**
+
+  - **QKV LoRA** adds `experimental.v41f_qkv_lora` for per-token FP8
+    activations and per-channel FP8 weights. It runs QKV-A and Q-B with
+    Q-A and KV RMSNorm and KV RoPE. It writes BF16 main Q with optional
+    indexer Q and updates the caller's SWA cache.
+    See the [API guide](docs/api/v41f_qkv_lora.md).
+
 - **Mega Gate softmax scoring**: `bf16_mega_gate` adds `scoring_func="softmax"`
   on Zhenwu 810E and 890P, supporting both unbiased routing (direct top-K on
   FP32 logits followed by K-way softmax) and biased / `image_bias` routing

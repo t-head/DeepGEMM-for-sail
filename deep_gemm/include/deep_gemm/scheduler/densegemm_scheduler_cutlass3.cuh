@@ -1,8 +1,7 @@
 #pragma once
 
 /*! \file
-    \brief Simplified tile scheduler for DenseGemm (no SHAPE_N/SHAPE_K template params).
-    num_n_blocks is computed at RUNTIME from params.shape_n.
+    \brief DenseGemm tile scheduler with an optional compile-time N.
 */
 
 #include <deep_gemm/common/types.cuh>
@@ -48,9 +47,8 @@ using DenseGemmTileSchedulerParams = DenseGemmTileSchedulerArguments;
 #endif
 
 /// Simplified DenseGemm scheduler.
-/// Template only on BLOCK_M and BLOCK_N (which includes N_EXPAND).
-/// SHAPE_N and SHAPE_K are stored at runtime in params.
-template <uint32_t BLOCK_M_, uint32_t BLOCK_N_, uint32_t kNum1DBlocksPerGroup = 2>
+/// Uses params.shape_n when the caller leaves FixedN at zero.
+template <uint32_t BLOCK_M_, uint32_t BLOCK_N_, uint32_t kNum1DBlocksPerGroup = 2, uint32_t FixedN = 0>
 struct DenseGemmScheduler {
     constexpr static uint32_t BLOCK_M = BLOCK_M_;
     constexpr static uint32_t BLOCK_N = BLOCK_N_;
@@ -64,7 +62,7 @@ struct DenseGemmScheduler {
     int current_iter = 0;
     uint32_t num_aligned_m_blocks;
     uint32_t num_blocks;
-    uint32_t num_n_blocks;  // computed at runtime: ceil_div(shape_n, BLOCK_N)
+    uint32_t num_n_blocks;
 
     // Host-callable type definitions
     using Arguments = DenseGemmTileSchedulerArguments;
@@ -77,7 +75,7 @@ struct DenseGemmScheduler {
     CUTLASS_DEVICE explicit DenseGemmScheduler(Params const& params_, const int warp_group_id = 0)
         : current_iter(warp_group_id), params(params_) {
         num_aligned_m_blocks = math::ceil_div(params_.shape_m, BLOCK_M);
-        num_n_blocks = math::ceil_div(params_.shape_n, BLOCK_N);
+        num_n_blocks = math::ceil_div(FixedN > 0 ? FixedN : params_.shape_n, BLOCK_N);
         num_blocks = num_aligned_m_blocks * num_n_blocks;
     }
 
