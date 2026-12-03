@@ -26,7 +26,12 @@ persistent waves, and different M values sharing one N/K JIT binary.
 Current progress: CPU policy assertions and the initial 314 GPU tests pass.
 The new general-shape route test fails on the preceding exact-shape build,
 as expected. Five additional persistent mixed-tail cases and three boundary
-fallback cases have been added; full check-in and performance validation pending.
+fallback cases have been added. All 309 buffered shape cases and original
+contract tests passed. Two fallback tests exposed a profiler limitation:
+very short legacy kernels sometimes have only host launch events. These
+boundary tests now compare enabled/disabled outputs and FP32 references;
+the CPU policy assertions independently verify rejection. Full check-in
+and performance validation pending.
 The old performance results below describe the preceding exact-shape port;
 they are not measurements of this generalization.
 

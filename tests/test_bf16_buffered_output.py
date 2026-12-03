@@ -94,10 +94,16 @@ def test_buffered_general_shapes(m,n,k,monkeypatch):
 
 
 @pytest.mark.parametrize('m,n,k', [(257,257,192),(257,264,128),(257,264,200)])
-def test_buffered_alignment_boundaries(m,n,k):
+def test_buffered_alignment_boundaries(m,n,k,monkeypatch):
     a,b = inputs(n,k,m=m)
     storage,d = output(n,m=m)
-    route(a,b,d,False)
+    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
+    dg.bf16_gemm_nt(a,b,d)
+    baseline = d.clone()
+    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','1')
+    d.fill_(float('nan'))
+    dg.bf16_gemm_nt(a,b,d)
+    assert torch.equal(d,baseline)
     check(a,b,d,storage)
 
 
