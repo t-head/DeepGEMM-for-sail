@@ -338,6 +338,19 @@ KGroupedContiguous,data_type:bf16,groups:128,m:2048,n:768,k:32768,use_psum_layou
 KGroupedContiguous,data_type:bf16,groups:128,m:2048,n:768,k:262144,use_psum_layout:1,use_compact_k:1,compact_graph:1
 KGroupedContiguous,data_type:bf16,groups:96,m:1536,n:512,k:24576,use_psum_layout:1,use_compact_k:1,compact_graph:1
 
+# Run each malformed no-pad prefix in a separate subprocess.
+KGroupedContiguous,data_type:bf16,regression_part:invalid_ends,schedule:one_tile,case:negative
+KGroupedContiguous,data_type:bf16,regression_part:invalid_ends,schedule:one_tile,case:decreasing
+KGroupedContiguous,data_type:bf16,regression_part:invalid_ends,schedule:one_tile,case:beyond_a
+KGroupedContiguous,data_type:bf16,regression_part:invalid_ends,schedule:one_tile,case:beyond_b
+KGroupedContiguous,data_type:bf16,regression_part:invalid_ends,schedule:persistent,case:negative
+KGroupedContiguous,data_type:bf16,regression_part:invalid_ends,schedule:persistent,case:decreasing
+KGroupedContiguous,data_type:bf16,regression_part:invalid_ends,schedule:persistent,case:beyond_a
+KGroupedContiguous,data_type:bf16,regression_part:invalid_ends,schedule:persistent,case:beyond_b
+KGroupedContiguous,data_type:bf16,regression_part:invalid_ends,schedule:zero_capacity,case:alias
+KGroupedContiguous,data_type:bf16,regression_part:invalid_ends,schedule:zero_capacity,case:copy
+KGroupedContiguous,data_type:bf16,regression_part:invalid_ends,schedule:one_tile,case:final_zero
+
 # ============ GroupedFused ============
 
 # --- GroupedFused / bf16 ---

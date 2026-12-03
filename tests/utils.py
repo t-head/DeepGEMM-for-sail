@@ -1771,6 +1771,12 @@ def test_k_grouped_gemm_contiguous(args) -> None:
         raise RuntimeError("Do not disable assertions in correctness tests")
     if args["data_type"] != torch.bfloat16:
         raise ValueError("KGroupedContiguous requires data_type:bf16")
+    if args.get("regression_part") == "invalid_ends":
+        warm_up = bool(os.environ.get("HGGC_WARM_UP")) or deep_gemm.get_compile_mode() == 1
+        if warm_up or get_acc_check():
+            from k_grouped_bf16_invalid_prefix import run_invalid_prefix_check
+            run_invalid_prefix_check(args["schedule"], args["case"], warm_up=warm_up)
+        return
     groups, m, n, sum_k = (args[k] for k in ("groups", "m", "n", "k"))
     if any(type(x) is not int for x in (groups, m, n, sum_k)):
         raise ValueError("groups, m, n and k must be integers")
