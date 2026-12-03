@@ -71,7 +71,7 @@ __device__ __forceinline__ void bf16_k_grouped_compact_gemm_impl(const KGroupedC
                   "BLOCK_K must divide the 128-element K-group alignment");
     static_assert(kCompactK && kGemmType == GemmType::KGroupedContiguousWithPsumLayout);
     static_assert(!kSeparateC || kCompactK);
-    static_assert(!kVirtualTail || kCompactK);
+    static_assert(!kVirtualTail || (kCompactK && BLOCK_K == 64));
     static_assert(!kPackedPlanes || (kCompactK && !kSeparateC && !kVirtualTail));
     static_assert(!kSeparateC || (SHAPE_N % 4 == 0 && BLOCK_N % 4 == 0));
 
@@ -353,11 +353,7 @@ __device__ __forceinline__ void bf16_k_grouped_compact_gemm_impl(const KGroupedC
             // Prologue: actlize multistage reserves one stage for the first refill.
             int k_tile_iter = 0;
             int k_tile_count = kCompactK ? math::ceil_div(group_k, BLOCK_K) : group_k / BLOCK_K;
-            if constexpr (kVirtualTail) {
-                // Keep the padded MMA order while AIU zero-fill supplies the extra rows in TSM.
-                // Both input descriptors still end at this expert's real last row.
-                k_tile_count = math::ceil_div(group_k, 128u) * (128 / BLOCK_K);
-            }
+            const bool has_empty_panel = kVirtualTail && (k_tile_count % 2 != 0);
             CUTLASS_PRAGMA_UNROLL
             for (int k_pipe = 0; k_pipe < kNumStages - 1; ++k_pipe) {
                 if (k_tile_count > 0) {
@@ -438,6 +434,20 @@ __device__ __forceinline__ void bf16_k_grouped_compact_gemm_impl(const KGroupedC
                     compute_k_tile(cute::true_type{}, math::ceil_div(tail, kInstK));
             }
             cp_async_wait<0>();
+            if constexpr (kVirtualTail) {
+                if (has_empty_panel) {
+                    // The 128-row alignment adds one entirely empty BK64 panel.
+                    // Keep its zero MMA updates while avoiding its AIU and TSM copies.
+                    auto zero_a = tCrA(_,_,Int<0>{});
+                    auto zero_b = tCrB(_,_,Int<0>{});
+                    clear(zero_a);
+                    clear(zero_b);
+                    CUTLASS_PRAGMA_UNROLL
+                    for (uint32_t atom = 0; atom < BLOCK_K / kInstK; ++atom) {
+                        cute::gemm(tiled_mma, accum, zero_a, zero_b, accum);
+                    }
+                }
+            }
         }
         if constexpr (!kOneTile)
             __syncthreads();

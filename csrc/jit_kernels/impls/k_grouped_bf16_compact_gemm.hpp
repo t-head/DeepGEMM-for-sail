@@ -161,12 +161,16 @@ static void k_grouped_bf16_compact_gemm_tn_contiguous_impl(
     const bool packed_planes = tune_in_place && full_tiles && long_k && num_stages == 3 &&
         ((tall && n_tiles <= 4) || (wide && m_tiles <= 4)) && is_ppu1v5_device();
 
+    // Estimate panel count from the nominal A/B capacity per expert. Allow
+    // four stages at the four-panel boundary and with two pipeline depths.
+    const bool wide_deep_pipeline = wide && m_tiles >= 2 && moderate_k &&
+        (mean_k == kDeepStages * block_k || ceil_div(mean_k, block_k) >= 2 * kDeepStages);
     // Shrink the M tile when a short reduction leaves the output traffic dominant.
     if (tune_in_place && tall && short_k && m % (block_m / 2) == 0 && n % block_n == 0) {
         block_m /= 2;
         num_stages = 2;
     } else if (tune_in_place && full_tiles &&
-               ((wide && m_tiles >= 2 && moderate_k) || (m_tiles >= 8 && n_tiles >= 8 && long_k)) &&
+               (wide_deep_pipeline || (m_tiles >= 8 && n_tiles >= 8 && long_k)) &&
                gemm_smem_total_size(2, kDeepStages, block_m, block_n, block_k) <=
                    device_runtime->get_prop()->sharedMemPerBlockOptin) {
         num_stages = kDeepStages;
