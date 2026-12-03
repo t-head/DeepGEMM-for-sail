@@ -12,7 +12,7 @@ template <typename AccT, typename DstT,
           uint32_t SHAPE_N, uint32_t BLOCK_N, uint32_t STRIDE_CM,
           bool kWithAccumulation = false, bool kZeroOutput = false, bool kSeparateC = false,
           class TAcc, class TCcC, class... Ts>
-__device__ __forceinline__ void compact_epilogue_no_tsm(TAcc& accum, const TCcC& tCcC, void* c_ptr,
+__device__ __forceinline__ void nopad_epilogue_no_tsm(TAcc& accum, const TCcC& tCcC, void* c_ptr,
                                              uint32_t c_row_base, uint32_t num_valid_rows,
                                              uint32_t blk_n_offset, const void* c_source = nullptr) {
     using namespace cute;
@@ -150,7 +150,7 @@ __device__ __forceinline__ void compact_epilogue_no_tsm(TAcc& accum, const TCcC&
 // checked by the caller.
 // Adjacent N fragments permit pairing two MMA rows for contiguous C requests.
 template <uint32_t STRIDE_CM, bool kSeparateC = false, bool kRollingC = false, class TAcc, class TCcC>
-__device__ __forceinline__ void compact_epilogue_no_tsm_float4(
+__device__ __forceinline__ void nopad_epilogue_no_tsm_float4(
         TAcc& accum, const TCcC& tCcC, float* c_ptr, uint32_t row_base,
         uint32_t n_offset, const float* c_source = nullptr) {
     using namespace cute;

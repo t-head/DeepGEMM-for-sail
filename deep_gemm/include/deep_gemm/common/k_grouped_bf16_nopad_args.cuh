@@ -4,7 +4,7 @@
 
 namespace deep_gemm {
 
-struct KGroupedCompactGemmArgs {
+struct KGroupedNopadGemmArgs {
     const void* a_ptr;
     const void* b_ptr;
     void* c_ptr;

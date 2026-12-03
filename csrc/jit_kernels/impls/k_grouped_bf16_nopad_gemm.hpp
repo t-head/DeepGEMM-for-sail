@@ -16,12 +16,12 @@
 #include "../heuristics/common_bf16.hpp"
 #include <deep_gemm/common/fused_gemm_common.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
-#include <deep_gemm/common/k_grouped_bf16_compact_args.cuh>
+#include <deep_gemm/common/k_grouped_bf16_nopad_args.cuh>
 #include <deep_gemm/common/types.cuh>
 
 namespace deep_gemm {
 
-class Bf16KGroupedCompactRuntime final : public LaunchRuntime<Bf16KGroupedCompactRuntime> {
+class Bf16KGroupedNopadRuntime final : public LaunchRuntime<Bf16KGroupedNopadRuntime> {
 public:
     struct LaunchInfo {
         int shape_m, shape_n, num_groups;
@@ -31,7 +31,7 @@ public:
         int swizzle_m;
         std::string kernel_name;
         bool use_psum_layout;
-        bool use_compact_k;
+        bool use_nopad_k;
         bool separate_c;
         bool one_tile;
         bool virtual_tail;
@@ -42,20 +42,20 @@ public:
     struct Args {
         LaunchInfo launch_info;
         LaunchArgs launch_args;
-        KGroupedCompactGemmArgs kernel_params;
+        KGroupedNopadGemmArgs kernel_params;
     };
 
     static auto compile_key(const Args& args) {
         const auto& l = args.launch_info;
         return std::make_tuple(l.shape_m, l.shape_n, l.num_groups, l.block_m, l.block_n,
                                l.block_k, l.warp_m, l.warp_n, l.num_stages, l.swizzle_m, l.use_psum_layout,
-                               l.use_compact_k, l.separate_c, l.one_tile, l.virtual_tail, l.packed_planes, l.rolling_c);
+                               l.use_nopad_k, l.separate_c, l.one_tile, l.virtual_tail, l.packed_planes, l.rolling_c);
     }
 
     static std::string generate_impl(const Args& args) {
         return fmt::format(
             R"(
-#include <deep_gemm/impls/k_grouped_bf16_compact_gemm.cuh>
+#include <deep_gemm/impls/k_grouped_bf16_nopad_gemm.cuh>
 
 namespace deep_gemm {{
 
@@ -69,7 +69,7 @@ constexpr uint32_t WARP_M = {};
 constexpr uint32_t WARP_N = {};
 constexpr uint32_t NUM_STAGES = {};
 constexpr uint32_t SWIZZLE_M = {};
-constexpr bool COMPACT_K = {};
+constexpr bool NOPAD_K = {};
 constexpr bool SEPARATE_C = {};
 constexpr bool ONE_TILE = {};
 constexpr bool VIRTUAL_TAIL = {};
@@ -79,12 +79,12 @@ constexpr uint32_t BLOCK_SIZE = 32 * (BLOCK_M / WARP_M) * (BLOCK_N / WARP_N);
 
 extern "C"
 __launch_bounds__(BLOCK_SIZE, 1)
-__global__ void {}(const KGroupedCompactGemmArgs args) {{
-    bf16_k_grouped_compact_gemm_impl<
+__global__ void {}(const KGroupedNopadGemmArgs args) {{
+    bf16_k_grouped_gemm_nopad_impl<
         cutlass::bfloat16_t, float, GemmType::{},
         SHAPE_M, SHAPE_N, NUM_GROUPS, BLOCK_M, BLOCK_N, BLOCK_K,
         WARP_M, WARP_N, BLOCK_SIZE, NUM_STAGES, true,
-        COMPACT_K, SEPARATE_C, ONE_TILE, SWIZZLE_M, VIRTUAL_TAIL, PACKED_PLANES, ROLLING_C
+        NOPAD_K, SEPARATE_C, ONE_TILE, SWIZZLE_M, VIRTUAL_TAIL, PACKED_PLANES, ROLLING_C
     >(args);
 }}
 
@@ -100,7 +100,7 @@ __global__ void {}(const KGroupedCompactGemmArgs args) {{
             args.launch_info.warp_n,
             args.launch_info.num_stages,
             args.launch_info.swizzle_m,
-            args.launch_info.use_compact_k,
+            args.launch_info.use_nopad_k,
             args.launch_info.separate_c,
             args.launch_info.one_tile,
             args.launch_info.virtual_tail,
@@ -115,21 +115,21 @@ __global__ void {}(const KGroupedCompactGemmArgs args) {{
     }
 };
 
-static void k_grouped_bf16_compact_gemm_tn_contiguous_impl(
+static void k_grouped_bf16_gemm_tn_nopad_impl(
     const torch::Tensor& a, const torch::Tensor& b,
     const std::optional<torch::Tensor>& c, const torch::Tensor& d,
     const int& m, const int& n, const int& sum_k,
     const std::optional<std::vector<int>>& ks_cpu, const torch::Tensor& grouped_layout,
     bool use_psum_layout) {
-    constexpr bool use_compact_k = true;
+    constexpr bool use_nopad_k = true;
     const int k_capacity = std::min(a.size(0), b.size(0));
     const auto num_groups = static_cast<int>(d.size(0));
     const bool has_host_ks = ks_cpu.has_value() && !ks_cpu->empty();
     const int max_k = has_host_ks ? *std::max_element(ks_cpu->begin(), ks_cpu->end()) : k_capacity;
-    const bool separate_c = use_compact_k && c->data_ptr() != d.data_ptr();
+    const bool separate_c = use_nopad_k && c->data_ptr() != d.data_ptr();
     const int sms = get_num_sms();
     auto config = [&] {
-        if (use_compact_k && m <= 256 && n <= 256 && num_groups <= 32) {
+        if (use_nopad_k && m <= 256 && n <= 256 && num_groups <= 32) {
             using Config = decltype(deep_gemm_bf16_common::get_k_grouped_device_configs(m, n, num_groups, sms));
             const bool use_narrow_tile = !separate_c && n <= 128 && (m % 64 != 0 || n % 64 != 0) &&
                 num_groups * ceil_div(m, 32) * ceil_div(n, 32) <= 2 * sms;
@@ -205,14 +205,14 @@ static void k_grouped_bf16_compact_gemm_tn_contiguous_impl(
     const bool rolling_c = tuned_s3 && (short_square || long_rectangle || packed_tall || packed_square);
     const int block_size = 32 * (block_m / warp_m) * (block_n / warp_n);
     const int64_t tiles = static_cast<int64_t>(num_groups) * ceil_div(m, block_m) * ceil_div(n, block_n);
-    const bool one_tile = use_compact_k && tiles <= 2 * num_sms;
+    const bool one_tile = use_nopad_k && tiles <= 2 * num_sms;
     const int smem_size = static_cast<int>(gemm_smem_total_size(
         2, num_stages, block_m, block_n, block_k));
-    const std::string kernel_name = use_compact_k ? "bf16_k_grouped_gemm_compact" : "bf16_k_grouped_gemm";
+    const std::string kernel_name = use_nopad_k ? "bf16_k_grouped_gemm_nopad" : "bf16_k_grouped_gemm";
 
-    auto args = Bf16KGroupedCompactRuntime::Args{
+    auto args = Bf16KGroupedNopadRuntime::Args{
         .launch_info = {m, n, num_groups, block_m, block_n, block_k,
-                        warp_m, warp_n, num_stages, swizzle_m, kernel_name, use_psum_layout, use_compact_k,
+                        warp_m, warp_n, num_stages, swizzle_m, kernel_name, use_psum_layout, use_nopad_k,
                         separate_c, one_tile, virtual_tail, packed_planes, rolling_c},
         .launch_args = {get_grid_shape(num_sms), dim3(block_size), smem_size},
         .kernel_params = {
@@ -220,14 +220,14 @@ static void k_grouped_bf16_compact_gemm_tn_contiguous_impl(
             .b_ptr = b.data_ptr(),
             .c_ptr = d.data_ptr(),
             .grouped_layout = grouped_layout.data_ptr<int32_t>(),
-            .source_c_ptr = use_compact_k ? c->data_ptr() : d.data_ptr(),
+            .source_c_ptr = use_nopad_k ? c->data_ptr() : d.data_ptr(),
             .k_capacity = k_capacity,
         }
     };
 
-    const auto runtime = use_compact_k
-        ? compiler->build_cached<Bf16KGroupedCompactRuntime>(kernel_name, args)
-        : compiler->build(kernel_name, Bf16KGroupedCompactRuntime::generate(args));
+    const auto runtime = use_nopad_k
+        ? compiler->build_cached<Bf16KGroupedNopadRuntime>(kernel_name, args)
+        : compiler->build(kernel_name, Bf16KGroupedNopadRuntime::generate(args));
     const auto& kernel = runtime->kernel;
 
     int blocks_per_cu = 1;
@@ -245,7 +245,7 @@ static void k_grouped_bf16_compact_gemm_tn_contiguous_impl(
     if (one_tile) {
         args.launch_args.grid_dim.x = tiles;
     } else {
-        args.launch_args.grid_dim.x = use_compact_k ? std::min(grid, tiles) : grid;
+        args.launch_args.grid_dim.x = use_nopad_k ? std::min(grid, tiles) : grid;
     }
 
     DgProfParam dg_prof_params;
@@ -264,12 +264,12 @@ static void k_grouped_bf16_compact_gemm_tn_contiguous_impl(
         }
         if (use_psum_layout)
             dg_prof_params.add_params("use_psum_layout", 1);
-        if (use_compact_k)
+        if (use_nopad_k)
             dg_prof_params.add_params("use_compact_k", 1);
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        Bf16KGroupedCompactRuntime::launch(runtime, args);
+        Bf16KGroupedNopadRuntime::launch(runtime, args);
     }
 
     const char* p_env_params = std::getenv("show_log");

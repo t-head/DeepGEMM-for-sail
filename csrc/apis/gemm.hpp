@@ -21,7 +21,7 @@
 #include "../jit_kernels/impls/m_grouped_fp4_gemm.hpp"
 #include "../jit_kernels/impls/fused_moe_gemm.hpp"
 #include "../jit_kernels/impls/k_grouped_bf16_gemm.hpp"
-#include "../jit_kernels/impls/k_grouped_bf16_compact_gemm.hpp"
+#include "../jit_kernels/impls/k_grouped_bf16_nopad_gemm.hpp"
 #include "../jit_kernels/impls/k_grouped_bf16_zero.hpp"
 #include "../jit_kernels/impls/moe_align.hpp"
 #include "../jit_kernels/impls/m_grouped_w4a16_gemm.hpp"
@@ -1082,11 +1082,11 @@ static void k_grouped_bf16_gemm_tn_nopad(
         return;
     }
     if (a.is_neg() || b.is_neg() || c.is_neg() || grouped_layout.is_neg()) {
-        k_grouped_bf16_compact_gemm_tn_contiguous_impl(a.resolve_neg(), b.resolve_neg(), c.resolve_neg(),
+        k_grouped_bf16_gemm_tn_nopad_impl(a.resolve_neg(), b.resolve_neg(), c.resolve_neg(),
             d, m, n, k_capacity, std::nullopt, grouped_layout.resolve_neg(), true);
         return;
     }
-    k_grouped_bf16_compact_gemm_tn_contiguous_impl(a, b, c, d, m, n, k_capacity, std::nullopt,
+    k_grouped_bf16_gemm_tn_nopad_impl(a, b, c, d, m, n, k_capacity, std::nullopt,
                                                    grouped_layout, true);
 }
 

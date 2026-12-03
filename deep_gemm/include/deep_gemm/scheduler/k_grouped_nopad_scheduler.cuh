@@ -12,8 +12,8 @@ template <GemmType kGemmType,
           uint32_t kNumNBlocks = math::ceil_div(SHAPE_N_, BLOCK_N_),
           uint32_t kNum1DBlocksPerGroup = 2,
           bool kSeparateC = false>
-struct KGroupedCompactScheduler {
-    static_assert(is_k_grouped_contiguous(kGemmType), "KGroupedCompactScheduler requires a K-grouped GEMM type");
+struct KGroupedNopadScheduler {
+    static_assert(is_k_grouped_contiguous(kGemmType), "KGroupedNopadScheduler requires a K-grouped GEMM type");
     static_assert(kGemmType == GemmType::KGroupedContiguousWithPsumLayout,
                   "Compact K grouping requires prefix-sum layout");
 
@@ -32,7 +32,7 @@ struct KGroupedCompactScheduler {
     uint32_t current_k_start = 0;
     bool group_loaded = false;
 
-    __device__ __forceinline__ explicit KGroupedCompactScheduler(const int32_t* grouped_layout_, uint32_t shape_m)
+    __device__ __forceinline__ explicit KGroupedNopadScheduler(const int32_t* grouped_layout_, uint32_t shape_m)
         : grouped_layout(grouped_layout_) {
         num_m_blocks = math::ceil_div(shape_m, BLOCK_M);
         num_blocks = kNumGroups * num_m_blocks * NUM_N_BLOCKS;
