@@ -1655,7 +1655,9 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
     else if (d.scalar_type() == torch::kFloat)
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs);
     else {
-        if (bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
+        if (buffered_output_shape_stages(m, n, k) &&
+            (buffered_output_automatic(m, n, k) || get_env<int>("DG_BF16_BUFFERED_OUTPUT", 1) > 1) &&
+            bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
         bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs);
     }
 }

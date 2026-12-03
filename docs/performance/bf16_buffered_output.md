@@ -50,6 +50,13 @@ buffered short kernels (324/325 tests passed; the failed assertion had no
 device events). Route assertions now capture the existing native launcher
 diagnostic after a real launch, rather than relying on lossy profiler events.
 Full poisoned-output, reference, canary and route checks remain mandatory.
+
+The final kernel schedule restored the target throughput (389.55 and
+398.49 TFLOPS in pooled measurements). All K=1024 cases improved. Tiny
+fallback API calls showed up to 3.01% latency overhead, so shape eligibility
+and automatic selection are now screened before entering the out-of-line
+launcher, preserving the cheap legacy path for invalid/unused geometries.
+This host-only refinement is awaiting its final validation.
 The new general-shape route test fails on the preceding exact-shape build,
 as expected. Five additional persistent mixed-tail cases and three boundary
 fallback cases have been added. All 309 buffered shape cases and original
