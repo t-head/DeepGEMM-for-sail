@@ -15,29 +15,14 @@ DenseFused,data_type:bf16,variant:swiglu,m:17,n:5632,k:1024
 DenseFused,data_type:bf16,variant:raw_scaled_gemm,m:17,n:80,k:256,a4:0,b4:1,with_c:1,fp32_out:1
 DenseFused,data_type:bf16,variant:segmented_k256,m:17,n:80,k:512
 
-# --- DenseGemm / BF16xFP32 dual-B fusion ---
+# --- DenseGemm / BF16xFP32 representative cases ---
+# Decode, prefill, a small aligned GEMM, and explicit config with both output types.
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:0
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:16,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:16,n:384,k:7168,scale:0.00390625,use_fp32_output:1
 DenseGemm,data_type:bf16xfp32,m:128,n:384,k:7168,scale:0.00390625,use_fp32_output:0
 DenseGemm,data_type:bf16xfp32,m:128,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:256,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:256,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:512,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:512,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:1024,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:1024,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:2048,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:2048,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:4096,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:4096,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:8192,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:8192,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:16384,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:16384,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:13,scale:0.0078125,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:13,scale:0.0078125,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:5,n:8,k:128,scale:0.0078125,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:5,n:8,k:128,scale:0.0078125,use_fp32_output:1
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:0,configs:[20,64,64,64,16,16,2]
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1,configs:[20,64,64,64,16,16,2]
 

@@ -8,15 +8,16 @@
 
 # ============ DenseGemm ============
 
-# --- DenseGemm / BF16xFP32 public disablement ---
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:13,scale:0.00390625,use_fp32_output:0,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:13,scale:0.00390625,use_fp32_output:1,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:0,n:14,k:13,scale:0.00390625,use_fp32_output:0,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:0,n:14,k:13,scale:0.00390625,use_fp32_output:1,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:5,n:0,k:13,scale:0.00390625,use_fp32_output:0,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:5,n:0,k:13,scale:0.00390625,use_fp32_output:1,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:0,scale:0.00390625,use_fp32_output:0,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:0,scale:0.00390625,use_fp32_output:1,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
+# --- DenseGemm / BF16xFP32 representative cases ---
+# Decode, prefill, a small aligned GEMM, and explicit config with both output types.
+DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:128,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:128,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:5,n:8,k:128,scale:0.0078125,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:5,n:8,k:128,scale:0.0078125,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:0,configs:[20,64,64,64,16,16,2]
+DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1,configs:[20,64,64,64,16,16,2]
 
 # --- DenseGemm / bf16 ---
 # Empty products and legacy automatic CU-budget selection.

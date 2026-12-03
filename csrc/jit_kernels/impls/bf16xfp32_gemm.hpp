@@ -215,6 +215,22 @@ static const ExactConfig* exact_config(const ExactKey& key, bool explicit_config
 }
 } // namespace dual_b
 
+static DgProfParam bf16xfp32_profile(int m, int n, int k, double scale, bool fp32, int num_sms,
+                                     const std::optional<ConfigTuple>& configs) {
+    DgProfParam params;
+    if (profiling_enabled()) {
+        params.set_params(GemmType::Normal, false, "bf16xfp32", 1, m, n, k, 0, nullptr, current_stream());
+        params.add_params("scale", fmt::format("{:.17g}", scale));
+        params.add_params("use_fp32_output", fp32);
+        params.add_params("num_sms", num_sms);
+        if (configs) {
+            const auto& [ns, bm, bn, bk, wm, wn, stages, sc] = *configs;
+            params.add_params("configs", fmt::format("[{},{},{},{},{},{},{}]", ns, bm, bn, bk, wm, wn, stages));
+        }
+    }
+    return params;
+}
+
 // Composition fallback: out = x@w_high^T + scale * x@w_low^T via two plain BF16
 // GEMMs through an FP32 intermediate (BF16 matrix-unit rate, FP32 accumulation;
 // the low part recovers the residual bits). Only PPU1.0 uses the composed path.
@@ -222,15 +238,17 @@ static void bf16xfp32_gemm_composed(const torch::Tensor& lhs, const torch::Tenso
                                     const torch::Tensor& w_low, const torch::Tensor& out,
                                     const double& scale, const int& m, const int& n, const int& k,
                                     std::optional<ConfigTuple> configs = std::nullopt) {
-    torch::Tensor out_f32 = (out.scalar_type() == torch::kFloat)
-        ? out
-        : torch::empty({m, n}, out.options().dtype(torch::kFloat));
-    bf16_gemm(lhs, w_high, out_f32, m, n, k, configs);
-    torch::Tensor low_f32 = torch::empty({m, n}, out_f32.options());
-    bf16_gemm(lhs, w_low, low_f32, m, n, k, configs);
-    out_f32.add_(low_f32, scale);
-    if (out.scalar_type() != torch::kFloat)
-        out.copy_(out_f32);
+    const bool compile_only = is_compile_only();
+    auto profile = bf16xfp32_profile(m, n, k, scale, out.scalar_type() == torch::kFloat, get_num_sms(), configs);
+    auto profiling_guard = compile_only ? HgtxRangeGuard{} : show_gemm_ut(profile);
+    const bool fp32_output = out.scalar_type() == torch::kFloat;
+    auto high = fp32_output ? out : torch::empty({m, n}, out.options().dtype(torch::kFloat));
+    bf16_gemm(lhs, w_high, high, m, n, k, configs);
+    auto low = torch::empty_like(high);
+    bf16_gemm(lhs, w_low, low, m, n, k, configs);
+    if (compile_only) return;
+    high.add_(low, scale);
+    if (!fp32_output) out.copy_(high);
 }
 
 // Fixed tile repertoire, analogous to the ordinary BF16 selector's
@@ -480,22 +498,9 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
         return;
     auto kernel = runtime->kernel;
 
-    const auto& stream = current_stream();
-
-    DgProfParam dg_prof_params;
-    if (!swiglu && deep_gemm::profiling_enabled()) {
-        dg_prof_params.set_params(kGemmType, false, std::string("bf16xfp32"), 1, m, n, k, 0, nullptr, stream);
-        dg_prof_params.add_params("scale", fmt::format("{:.17g}", scale));
-        dg_prof_params.add_params("use_fp32_output", std::is_same_v<ElementOutput, float>);
-        dg_prof_params.add_params("num_sms", num_sms);
-        if (configs.has_value()) {
-            const auto& [ns, bm, bn, bk, wm, wn, stages, sc] = *configs;
-            dg_prof_params.add_params("configs", fmt::format("[{},{},{},{},{},{},{}]",
-                ns, bm, bn, bk, wm, wn, stages));
-        }
-    }
     {
-        auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
+        auto profile = swiglu ? DgProfParam{} : bf16xfp32_profile(m, n, k, scale, std::is_same_v<ElementOutput, float>, num_sms, configs);
+        auto profiling_guard = show_gemm_ut(profile);
         Runtime::launch(runtime, args);
     }
 
@@ -531,18 +536,16 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
 // the plain BF16 dense path.
 static void bf16xfp32_gemm(const torch::Tensor& lhs, const torch::Tensor& w_high, const torch::Tensor& w_low,
                           const torch::Tensor& out, const double& scale,
-                          const int& m, const int& n, const int& k,
+                          const int& m, const int& n, const int& k, acArch_t arch,
                           std::optional<ConfigTuple> configs = std::nullopt) {
-    if (is_ppu1v5_device()) {
-        if (out.scalar_type() == torch::kFloat)
-            bf16xfp32_gemm_cute_free_impl<float>(lhs, w_high, w_low, out, scale, m, n, k, configs);
-        else
-            bf16xfp32_gemm_cute_free_impl<cutlass::bfloat16_t>(lhs, w_high, w_low, out, scale, m, n, k, configs);
+    if (arch == AC_PPU0010) {
+        bf16xfp32_gemm_composed(lhs, w_high, w_low, out, scale, m, n, k, configs);
         return;
     }
-
-    // --- PPU1.0 fallback: compose two BF16 GEMMs (both accumulate in FP32). ---
-    bf16xfp32_gemm_composed(lhs, w_high, w_low, out, scale, m, n, k, configs);
+    if (out.scalar_type() == torch::kFloat)
+        bf16xfp32_gemm_cute_free_impl<float>(lhs, w_high, w_low, out, scale, m, n, k, configs);
+    else
+        bf16xfp32_gemm_cute_free_impl<cutlass::bfloat16_t>(lhs, w_high, w_low, out, scale, m, n, k, configs);
 }
 
 } // namespace deep_gemm
