@@ -7,6 +7,12 @@
 # True INT8 indexer is supported only on 810E.
 # Sections are split per UT type; append new cases under the matching section.
 
+# ============ V41fQkvLora ============
+# Replay coverage for decode, the cooperative row path on 39 CUs, and a prefill tail.
+V41fQkvLora,data_type:fp8,m:32,n:32768
+V41fQkvLora,data_type:fp8,m:129,n:36864,cos_rows:4096,cache_pages:10,slots_per_page:17,page_stride_bytes:8988,eps:1e-5
+V41fQkvLora,data_type:fp8,m:513,n:32768
+
 # ============ DenseGemm ============
 
 # --- DenseGemm / BF16xFP32 representative cases ---

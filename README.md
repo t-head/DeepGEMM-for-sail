@@ -831,6 +831,16 @@ See the [API definition](csrc/apis/mega_mhc.hpp) for argument and layout require
 and [the reference and correctness tests](tests/test_mega_mhc.py) for a
 complete invocation.
 
+#### DeepSeek V4.1-Flash QKV LoRA projection (M890)
+
+`deep_gemm.experimental.v41f_qkv_lora` consumes per-token FP8 activations, such
+as Mega-mHC's `(y_fp8, y_token_sf)` output, and per-channel FP8 projection
+weights. It runs QKV-A and Q-B with Q-A and KV RMSNorm, Q-A quantization, and
+KV RoPE. It writes BF16 Q with 32,768 main columns and 4,096 optional indexer
+columns into the caller's buffer and updates the byte-addressed SWA cache.
+See the [API guide](docs/api/v41f_qkv_lora.md) for tensor layouts, Graph replay,
+and upstream differences.
+
 #### Einsum (batched GEMM with fused permute)
 
 We provide einsum-style batched GEMM interfaces that fuse a `(1,0,2)` permute on the LHS into the GEMM flow, currently supporting the `bhr,hdr->bhd` expression:

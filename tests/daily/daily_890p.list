@@ -2,6 +2,7 @@ python ./tests/test_core.py
 python ./tests/test_fp4_core.py
 python ./tests/test_fp8_core.py
 python ./tests/test_attention.py
+python -m pytest ./tests/test_v41f_qkv_lora.py -q
 python ./tests/test_activation.py
 python -m pytest ./tests/test_deep_gemm_tuner.py -v
 python ./tests/run_deep_gemm.py --caselist ./tests/daily/bf16xfp32.list --require_supported
