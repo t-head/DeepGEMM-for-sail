@@ -63,7 +63,7 @@ struct MegaMoEReplicaWeights {
 };
 
 struct MegaMoEReduceParams {
-    const std::int64_t* ids;
+    const int64_t* ids;
     const float* weights;
     void* output;
     int tokens;
