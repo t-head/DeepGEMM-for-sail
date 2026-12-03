@@ -288,7 +288,7 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
                    copy_threads % 32 == 0 && copy_threads <= device_runtime->get_prop()->maxThreadsPerBlock);
     constexpr int ranks = Runtime::kRanks;
     const int row_map_bytes = ceil_div(4 * ranks + 8 * tile.block_m, 16) * 16;
-    const int smem = std::max(row_map_bytes, 4 * args.groups * (ranks + 4));
+    const int smem = std::max(row_map_bytes, expert_metadata_smem_bytes(args.groups, ranks));
     Int8MegaMoECopyRuntime::Args copy_args{
         args.intermediate * 2, args.hidden, tile.block_m, tile.block_k, args.groups, ranks,
         tile.k_tiles_per_flag, args.topk, copy_threads,
@@ -348,6 +348,10 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
     if (get_env<int>("show_log", 0))
         printf("[megamoe_int8_dispatch_copy] grid:%d threads:%d smem:%d compute_grid:%u\n",
                copy_ctas, copy_threads, smem, args.launch_args.grid_dim.x);
+    if (args.split_sync)
+        mega::launch_dispatch_prepare<true>({
+            args.hidden, args.intermediate, tile.block_m, args.groups, ranks, args.topk,
+            args.launch_args, args.kernel_params.scheduler, args.launch_args.grid_dim.x});
     if (is_compile_only())
         return;
 
@@ -363,8 +367,7 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
         DG_HGGC_RUNTIME_CHECK(hggcEventCreateWithFlags(&streams.launched, hggcEventDisableTiming));
     }
     const auto launch_event = use_lce ? streams.launched : nullptr;
-    // Both streams wait for the caller's inputs. GEMM consumes copy stripes
-    // through device-ready flags; join copy before reusing the workspace.
+    // Fused dispatch needs both grids running: GEMM publishes counts, then copy CTA0 publishes metadata.
     DG_HGGC_RUNTIME_CHECK(hggcEventRecord(streams.fork, caller));
     DG_HGGC_RUNTIME_CHECK(hggcStreamWaitEvent(streams.copy, streams.fork, 0));
     try {
@@ -444,9 +447,7 @@ static void launch_linear1(
         typename GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks>::Args& args,
         const layout::Int8MegaMoEBuffer& buffers,
         uint8_t* base, int num_tokens, int num_sms, CopyStreamResources& streams) {
-    if (args.split_sync)
-        mega::launch_sync("mega_moe_dispatch_sync", Ranks,
-            reinterpret_cast<layout::MegaMoESignals*>(base));
+    args.kernel_params.scheduler.num_source_tokens = num_tokens;
     launch_int8_split_stage1<GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks>>(args, num_sms, streams);
 
     Int8MegaMoEQuantRuntime::Args quantization{
@@ -495,7 +496,7 @@ static void launch_linear2(typename GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     launch_gemm<Runtime>(args, num_sms);
     if (args.split_sync) {
-        mega::launch_sync("mega_moe_scatter_sync", Ranks, args.kernel_params.signals);
+        mega::launch_scatter_sync(Ranks, args.kernel_params.signals);
         args.kernel_name = Runtime::kReduceName;
         launch_gemm<Runtime>(args, num_sms);
     }

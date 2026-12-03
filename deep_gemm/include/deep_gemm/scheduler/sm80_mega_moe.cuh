@@ -76,8 +76,7 @@ struct SM80MegaMoEScheduler {
     CUTLASS_DEVICE explicit SM80MegaMoEScheduler(Params const& params_, const int warp_group_id = 0)
         : params(params_), current_iter(warp_group_id) {
         if constexpr (kIsFusedDispatch)
-            round_generation = comm::resolve_fused_round_generation(
-                *params_.sym_buffer.template get_base_ptr<layout::MegaMoESignals*>());
+            round_generation = comm::next_dispatch_generation(params_.sym_buffer);
         num_aligned_m_blocks = math::ceil_div(params_.shape_m, BLOCK_M);
         if constexpr (kIsFusedDispatch) {
             // Reuse the block-granular metadata already produced for copy CTAs.

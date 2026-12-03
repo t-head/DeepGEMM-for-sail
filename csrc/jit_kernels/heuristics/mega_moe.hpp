@@ -56,6 +56,11 @@ struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
 };
 
+static constexpr int fp4_pre_dispatch_threads(int hidden) {
+    // Aim for one quantization thread per 16 input values, plus one warp for top-k IDs and weights.
+    return std::clamp(hidden / 16 + 32, 256, 512);
+}
+
 struct MegaMoEL2Config : MegaMoEPhaseConfig {};
 
 struct MegaMoEConfig {

@@ -17,7 +17,6 @@
 namespace deep_gemm {
 
 using mega_moe_common::CopyRankMetadataShared;
-using comm::resolve_fused_round_generation;
 
 // Put each expert's scales in GEMM order after metadata is ready.
 template <uint32_t NumRanks, uint32_t TopK,
@@ -35,7 +34,9 @@ __device__ __forceinline__ void reshape_sfa(
     uint32_t row_begin = 0,
     uint32_t row_count = 0xffffffffu)
 {
-    constexpr uint32_t kScaleBlocks = Hidden / 64;
+    using ScaleFormat = MegaMoEScaleFormat<false>;
+    constexpr uint32_t kScaleBlocks = ScaleFormat::elements(Hidden);
+    constexpr uint32_t kVectors = ScaleFormat::vectors(Hidden);
     static_assert(FusedSfaPartitionLayout::kNumPartitions == 3,
                   "preprocess readiness is three K partitions per expert");
     // The caller stages the expert's first row just after the rank prefixes.
@@ -51,7 +52,7 @@ __device__ __forceinline__ void reshape_sfa(
     uint32_t partition_begin = WholeK ? 0u :
         FusedSfaPartitionLayout::partition_begin_vector(
             kScaleBlocks, partition_idx);
-    uint32_t partition_end = WholeK ? kScaleBlocks / 8 :
+    uint32_t partition_end = WholeK ? kVectors :
         FusedSfaPartitionLayout::partition_begin_vector(
             kScaleBlocks, partition_idx + 1);
     uint32_t total_count = smem_rank_prefix[NumRanks - 1];
@@ -64,8 +65,8 @@ __device__ __forceinline__ void reshape_sfa(
         static_cast<uint64_t>(sfa_base_m) * kScaleBlocks;
 
     // Use idle warps for more rows without adding vector work per row.
-    constexpr uint32_t kVectors = kScaleBlocks / 8;
-    constexpr uint32_t kMaxPartitionVectors = WholeK ? kVectors : (kVectors + 2) / 3;
+    constexpr uint32_t kMaxPartitionVectors = WholeK ? kVectors :
+        math::ceil_div(kVectors, FusedSfaPartitionLayout::kNumPartitions);
     constexpr uint32_t kMinVectorWarps = math::next_power_of_two(kMaxPartitionVectors);
     // Each row group needs enough warps for the widest K partition.
     constexpr uint32_t kMaxRowGroups =
@@ -98,41 +99,16 @@ __device__ __forceinline__ void reshape_sfa(
             // Groups split rows; warps within a group split scales.
             for (uint32_t row = row_begin + lane + row_group * kWarpThreads;
                  row < row_end; row += kWarpThreads * kRowGroups) {
-                uint32_t source_rank = 0;
-                uint32_t rank_begin = 0;
-                uint32_t prefix = 0;
-                bool found = false;
-                #pragma unroll
-                for (uint32_t r = 0; r < NumRanks; ++r) {
-                    uint32_t rank_end = smem_rank_prefix[r];
-                    if (!found && row < rank_end) {
-                        source_rank = r;
-                        rank_begin = prefix;
-                        found = true;
-                    }
-                    prefix = rank_end;
-                }
-                uint64_t expert_rank = expert_local * NumRanks + source_rank;
-                uint64_t route_index = expert_rank * capacity + (row - rank_begin);
-                uint32_t token_topk = __ldbl(token_base + route_index);
-                uint32_t source_token = token_topk / TopK;
-                if (partition_idx == 0 && vector_warp == 0) {
-                    auto* token_dst = src_info + compact_base_m;
-                    token_dst[row] = {source_rank, source_token, token_topk % TopK};
-                }
-                uint64_t scale_row = uint64_t(source_rank) * capacity + source_token;
-                const uint16_t* src = staging + scale_row * kScaleBlocks;
+                const auto source = mega_moe_common::load_route_source<NumRanks, TopK>(
+                    token_base, smem_rank_prefix, expert_local, row, capacity);
+                if (partition_idx == 0 && vector_warp == 0)
+                    src_info[compact_base_m + row] = source;
+                const uint32_t scale_row = source.rank_idx * capacity + source.token_idx;
+                const uint16_t* src = staging + uint64_t(scale_row) * kScaleBlocks;
                 for (uint32_t vec_k = partition_begin + vector_warp;
                      vec_k < partition_end; vec_k += kVectorWarps) {
-                    int4 value = __ldbl(
-                        reinterpret_cast<const int4*>(src) + vec_k);
-                    const uint16_t* elems = reinterpret_cast<const uint16_t*>(&value);
-                    uint32_t kb0 = vec_k * 8;
-                    #pragma unroll
-                    for (uint32_t e = 0; e < 8; ++e) {
-                        __stbl(dst_expert + row + static_cast<uint64_t>(kb0 + e) * sfa_stride,
-                               elems[e]);
-                    }
+                    ScaleFormat::copy_vector(
+                        src, dst_expert + row, vec_k, sfa_stride);
                 }
             }
         }
@@ -158,17 +134,17 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
 
     volatile uint32_t* ready = signals->preprocess_ready;
     auto* smem = reinterpret_cast<uint32_t*>(smem_buf);
-    uint32_t parity = generation & 1u;
-    const uint32_t* local_pushed_counts = layout::bank_data<uint32_t>(buffers.staging_counts, signals, parity);
+    const auto* token_topk = sched.dispatch_token_topk + (generation & 1u) * (sched.staging.tokens / sizeof(uint32_t));
 
-    if (blockIdx.x == 0) {
-        prepare_expert_metadata<BlockM, kNumRanks, kNumLocalExperts, NumThreads>(
-            sched, signals, generation, smem, local_pushed_counts,
+    if (!DG_MEGAMOE_SPLIT_SYNC && blockIdx.x == 0) {
+        prepare_stage1_metadata<TileScheduler, NumThreads>(
+            sched, signals, buffers, smem_buf, generation, capacity,
             gridDim.x - TileScheduler::kNumCopyBlocks);
     } else {
-        const bool is_compute_cta = blockIdx.x >= TileScheduler::kNumCopyBlocks;
-        if (threadIdx.x == 0) comm::wait_expert_metadata(ready, generation);
-        if (is_compute_cta) {
+        if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
+            if (threadIdx.x == 0) comm::wait_expert_metadata(ready, generation);
+        }
+        if (blockIdx.x >= TileScheduler::kNumCopyBlocks) {
             __syncthreads();
             const uint32_t work_stride = gridDim.x - TileScheduler::kNumCopyBlocks;
             if (__ldbl(sched.copy_grouped_layout + 2) != 0) {
@@ -180,8 +156,8 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                         smem[kNumRanks] = entry.w;
                     const uint32_t row_begin = (work - entry.z) * BlockM;
                     reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads, true>(
-                        layout::bank_data<uint16_t>(buffers.staging_scales, signals, parity),
-                        layout::bank_data<uint32_t>(buffers.staging_tokens, signals, parity), sched.expert_rank_prefix,
+                        buffers.staging_scales[1].data<uint16_t>(signals),
+                        token_topk, sched.expert_rank_prefix,
                         entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, capacity, row_begin, BlockM);
                     __ppu_threadfence_uncache();
                     __syncthreads();
@@ -205,8 +181,8 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     if (threadIdx.x == 0)
                         smem[kNumRanks] = __ldbl(sched.expert_base + expert_local);
                     reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads>(
-                        layout::bank_data<uint16_t>(buffers.staging_scales, signals, parity),
-                        layout::bank_data<uint32_t>(buffers.staging_tokens, signals, parity), sched.expert_rank_prefix,
+                        buffers.staging_scales[1].data<uint16_t>(signals),
+                        token_topk, sched.expert_rank_prefix,
                         expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info, capacity);
 
                     __ppu_threadfence_uncache();

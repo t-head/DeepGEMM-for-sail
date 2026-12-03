@@ -18,6 +18,7 @@
 #include <deep_gemm/epilogue/fp4_epilogue_silu_and_mul_post_quant.cuh>
 #include <deep_gemm/epilogue/mega_moe_l2_epilogue.cuh>
 #include <deep_gemm/impls/fp4_mega_moe_dispatch.cuh>
+#include <deep_gemm/impls/mega_moe_dispatch.cuh>
 #include <deep_gemm/comm/barrier.cuh>
 
 namespace deep_gemm {
@@ -119,6 +120,9 @@ struct MegaMoEMxfp4Kernel {
                 static_assert(sizeof(CopyRankMetadataShared<BM, Ranks>) <= SharedStorageSize,
                               "copy rank metadata must fit the GEMM shared allocation");
                 const uint32_t capacity = scheduler_params.shape_m / Ranks;
+                if constexpr (!DG_MEGAMOE_SPLIT_SYNC)
+                    publish_routes_by_token<Scheduler, MaxThreadsPerBlock, SharedStorageSize, true>(
+                        scheduler_params, smem_buf, generation, capacity);
                 prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
                     scheduler_params, signals, smem_buf, generation, capacity);
 
@@ -275,7 +279,7 @@ void sm89_fp4_fp4_mega_moe_l1(typename Kernel::MainloopArguments mainloop, typen
                               MegaMoEReplicaWeights replicas) {
     extern __shared__ char smem[];
     Kernel op;
-    op(mainloop, epilogue, scheduler, signals, smem, replicas, resolve_fused_round_generation(*signals));
+    op(mainloop, epilogue, scheduler, signals, smem, replicas, comm::next_dispatch_generation(scheduler.sym_buffer));
 }
 
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,

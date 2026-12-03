@@ -12,25 +12,23 @@
 namespace deep_gemm::sm80 {
 
 using mega_moe_common::CopyRankMetadataShared;
-using comm::resolve_fused_round_generation;
 
-// INT8 broadcasts contiguous source-token scales, then compacts expert rows.
-// The publication, metadata, row copy and scheduler protocols remain shared.
-template <uint32_t BlockK>
+// INT8 shares route publication and counts with FP4, then compacts FP32 scales.
+template <uint32_t BlockK, uint32_t SharedBytes = 0>
 struct Int8FusedDispatch {
     template <class Scheduler>
     static constexpr uint32_t shared_bytes() {
-        return (Scheduler::kNumRanks + 1) * sizeof(uint32_t);
+        constexpr uint32_t prefix_bytes = (Scheduler::kNumRanks + 1) * sizeof(uint32_t);
+        return SharedBytes > prefix_bytes ? SharedBytes : prefix_bytes;
     }
 
     // Like FP4, compute CTAs compact scale rows while NCB copies payloads.
     // INT8 has one FP32 scale per token, so only the routed row order changes.
     template <class Scheduler, uint32_t Threads>
     __device__ static __forceinline__ void reshape_scales(
-        const typename Scheduler::Arguments& sched, char* shared, uint32_t generation) {
+        const typename Scheduler::Arguments& sched, char* shared, uint32_t generation, uint32_t capacity) {
         constexpr uint32_t ranks = Scheduler::kNumRanks;
         constexpr uint32_t groups = Scheduler::kNumGroups;
-        const uint32_t capacity = sched.shape_m / ranks;
         constexpr uint32_t topk = Scheduler::kNumTopK;
         const layout::Int8MegaMoEBuffer buffers(
             ranks, ranks * groups, capacity, topk, Scheduler::SHAPE_K, Scheduler::SHAPE_N / 2,
@@ -38,8 +36,7 @@ struct Int8FusedDispatch {
         auto* prefix = reinterpret_cast<uint32_t*>(shared);
         auto* base = sched.sym_buffer.template get_base_ptr<layout::MegaMoESignals*>();
         auto* ready = base->preprocess_ready;
-        const auto* scales = buffers.staging_scales[0].data<float>(base) +
-            uint64_t(generation & 1u) * (sched.staging.scales / sizeof(float));
+        const auto* scales = buffers.staging_scales[1].data<float>(base);
         const auto* tokens = sched.dispatch_token_topk +
             uint64_t(generation & 1u) * (sched.staging.tokens / sizeof(uint32_t));
         auto* sources = sched.src_info;
@@ -51,8 +48,9 @@ struct Int8FusedDispatch {
             const uint32_t row_base = prefix[ranks];
             for (uint32_t row = threadIdx.x; row < prefix[ranks - 1]; row += Threads) {
                 const auto source = mega_moe_common::load_route_source<ranks, topk>(tokens, prefix, expert, row, capacity);
-                __stbl(sched.local_sfa_buf + row_base + row,
-                       __ldbl(scales + uint64_t(source.rank_idx) * capacity + source.token_idx));
+                MegaMoEScaleFormat<true>::copy_vector(
+                    scales + uint64_t(source.rank_idx) * capacity + source.token_idx,
+                    sched.local_sfa_buf + row_base + row);
                 __stbl(&sources[row_base + row].rank_idx, source.rank_idx);
                 __stbl(&sources[row_base + row].token_idx, source.token_idx);
                 __stbl(&sources[row_base + row].topk_idx, source.topk_idx);
@@ -66,26 +64,6 @@ struct Int8FusedDispatch {
         }
     }
 
-    template <class Scheduler, uint32_t Threads>
-    __device__ static void prepare_metadata(const sched::Int8MegaMoESchedulerArguments& sched,
-                                           char* smem, uint32_t generation) {
-        constexpr uint32_t ranks = Scheduler::kNumRanks;
-        constexpr uint32_t groups = Scheduler::kNumGroups;
-        const uint32_t capacity = sched.shape_m / ranks;
-        constexpr uint32_t topk = Scheduler::kNumTopK;
-        const layout::Int8MegaMoEBuffer buffers(
-            ranks, ranks * groups, capacity, topk, Scheduler::SHAPE_K, Scheduler::SHAPE_N / 2,
-            sched.staging);
-        auto* base = sched.sym_buffer.get_base_ptr<layout::MegaMoESignals*>();
-        const auto* counts = buffers.staging_counts[0].data<uint32_t>(base) +
-            (generation & 1u) * (sched.staging.counts / sizeof(uint32_t));
-        if (blockIdx.x == 0) {
-            prepare_expert_metadata<Scheduler::BLOCK_M, ranks, groups, Threads, false>(
-                sched, base, generation, reinterpret_cast<uint32_t*>(smem), counts);
-        }
-        wait_metadata(sched, generation);
-    }
-
     __device__ static __forceinline__ void wait_metadata(
         const sched::Int8MegaMoESchedulerArguments& sched, uint32_t generation) {
         auto* ready = sched.sym_buffer.get_base_ptr<layout::MegaMoESignals*>()->preprocess_ready;
@@ -95,14 +73,24 @@ struct Int8FusedDispatch {
 
     template <class Scheduler, uint32_t Threads>
     __device__ static void prepare_copy(const sched::Int8MegaMoESchedulerArguments& sched, char* smem) {
-        const uint32_t generation = resolve_fused_round_generation(
-            *sched.sym_buffer.get_base_ptr<layout::MegaMoESignals*>());
-        auto* ready = sched.sym_buffer.get_base_ptr<layout::MegaMoESignals*>()->preprocess_ready;
-        prepare_metadata<Scheduler, Threads>(sched, smem, generation);
+        const uint32_t capacity = sched.shape_m / Scheduler::kNumRanks;
+        auto* signals = sched.sym_buffer.get_base_ptr<layout::MegaMoESignals*>();
+        const uint32_t generation = comm::next_dispatch_generation(sched.sym_buffer);
+        auto* ready = signals->preprocess_ready;
+        if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
+            if (blockIdx.x == 0) {
+                const layout::Int8MegaMoEBuffer buffers(
+                    Scheduler::kNumRanks, Scheduler::kNumRanks * Scheduler::kNumGroups,
+                    capacity, Scheduler::kNumTopK, Scheduler::SHAPE_K,
+                    Scheduler::SHAPE_N / 2, sched.staging);
+                prepare_stage1_metadata<Scheduler, Threads>(sched, signals, buffers, smem, generation, capacity);
+            }
+            wait_metadata(sched, generation);
+        }
         mega_moe_common::run_copy_block<Scheduler::BLOCK_M, Scheduler::kNumRanks,
                        BlockK, Scheduler::kKTilesPerFlag, Scheduler::SHAPE_K, Threads,
                        Scheduler::kNumTopK>(
-            sched, sched.copy_grouped_layout[0], smem, generation, sched.shape_m / Scheduler::kNumRanks,
+            sched, sched.copy_grouped_layout[0], smem, generation, capacity,
             [&](uint32_t expert, bool last_stripe) {
                 // Only the last payload stripe joins per-token scale compaction.
                 if (last_stripe)
@@ -112,12 +100,14 @@ struct Int8FusedDispatch {
 
     template <class Scheduler, uint32_t Threads>
     __device__ static void prepare(const typename Scheduler::Arguments& sched, char* smem) {
-        const uint32_t generation = resolve_fused_round_generation(
-            *sched.sym_buffer.template get_base_ptr<layout::MegaMoESignals*>());
-        // Independent copy CTAs publish metadata. GEMM CTAs compact scales
-        // and consume payload stripes through the mainloop readiness checks.
-        wait_metadata(sched, generation);
-        reshape_scales<Scheduler, Threads>(sched, smem, generation);
+        const uint32_t capacity = sched.shape_m / Scheduler::kNumRanks;
+        const uint32_t generation = comm::next_dispatch_generation(sched.sym_buffer);
+        if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
+            publish_routes_by_token<Scheduler, Threads, SharedBytes, false>(sched, smem, generation, capacity);
+            // Copy CTAs build metadata while GEMM CTAs publish routes and scales.
+            wait_metadata(sched, generation);
+        }
+        reshape_scales<Scheduler, Threads>(sched, smem, generation, capacity);
         __threadfence();
     }
 };

@@ -634,8 +634,8 @@ top-k is 1–16 and no larger than the expert count. `num_experts` counts global
 physical expert slots, including replicas, and is divisible by EP. Valid expert
 IDs are in `[0, num_experts)` and distinct within each token; use `-1` for masked
 slots, which may repeat. All ranks, including empty ranks, call in the same
-order. Reuse each workspace serially on one stream; graph
-replay may update inputs and routes in place without changing shapes. The
+order. Run MegaMoE forwards serially per device and reuse each workspace on one
+stream. Graph replay may update inputs and routes in place without changing shapes. The
 activation is selected by each complete compute call, and the same workspace
 can be reused across activations supported by its precision. The library
 recycles dispatch counts and applies routing weights exactly once,

@@ -5,12 +5,16 @@
 
 namespace deep_gemm {
 
-// preprocess_ready_flags[0] is also the graph-safe round handoff. Quant writes
-// the raw generation; fused GEMM1 sets this bit after metadata is complete.
+// Stage 1 publishes this bit with the generation once the expert metadata is ready.
 static constexpr uint32_t kPreprocessMetadataReadyBit = 1u << 31;
 // Copy flags encode (generation << 3) | K-stripe watermark.
 // Wrap to generation 2 after clearing flags, preserving parity alternation.
 static constexpr uint32_t kFusedRoundGenerationLimit = (1u << 27) - 1u;
+
+// Leave one CTA per peer for counts when token writers still fit.
+__host__ __device__ constexpr uint32_t stage1_token_cta_budget(uint32_t route_ctas, uint32_t ranks) {
+    return route_ctas > ranks ? route_ctas - ranks : route_ctas;
+}
 
 // M-block count, block offset, row offset and token count per expert.
 static constexpr int kExpertMetadataAuxFields = 4;
