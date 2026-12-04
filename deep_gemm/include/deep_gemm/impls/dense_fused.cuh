@@ -492,52 +492,58 @@ __device__ __forceinline__ void panel_to_tsm(uint8_t* dst, const uint8_t* base, 
                     "r"(col),"r"(row),"r"(0),"r"(Width==128?0:1) : "memory");
 }
 
-template<bool Segmented, bool A4, bool B4, typename Out>
+template<bool Segmented, bool A4, bool B4, typename Out, int Reuse>
 __device__ void aiu_narrow_gemm(BlockArgs p) {
     constexpr int ak=A4?64:128,bk=B4?64:128;
-    __shared__ __align__(128) uint8_t a[2][16][ak],b[2][64][bk];
-    const int warp=threadIdx.x/32,lane=threadIdx.x%32,m0=blockIdx.y*16,n0=blockIdx.x*64;
+    __shared__ __align__(128) uint8_t a[2][16 * Reuse][ak],b[2][64][bk];
+    const int warp=threadIdx.x/32,lane=threadIdx.x%32,m0=blockIdx.y*16*Reuse,n0=blockIdx.x*64;
     const int i=lane/4,j=warp*16+2*(lane%4);
     auto issue=[&](int g) {
         const int off=Segmented ? (g/2)*384+(g%2)*128 : g*ak;
-        if (warp==0) panel_to_tsm<16,ak>(&a[g%2][0][0],p.a,p.m,p.pitch_a,m0,off);
+        if (warp==0) panel_to_tsm<16 * Reuse,ak>(&a[g%2][0][0],p.a,p.m,p.pitch_a,m0,off);
         if (warp==1) panel_to_tsm<64,bk>(&b[g%2][0][0],p.b,p.n,p.pitch_b,n0,g*bk);
         asm volatile("ppu.cp.async.commit_group;" ::: "memory");
     };
-    float acc[8]={};
+    float acc[Reuse][8]={};
     issue(0);
     for(int g=0;g<p.k/128;++g) {
         asm volatile("ppu.cp.async.wait_all;" ::: "memory");
         __syncthreads();
         if(g+1<p.k/128) issue(g+1);
-        const int am0=min(m0+i,p.m-1),am1=min(m0+i+8,p.m-1);
-        const uint32_t as[2]={scale_word(p.sa,am0,g),scale_word(p.sa,am1,g)};
         const uint32_t bs[4]={scale_word(p.sb,n0+j,g),scale_word(p.sb,n0+j+1,g),
                               scale_word(p.sb,n0+j+8,g),scale_word(p.sb,n0+j+9,g)};
         const auto& ar=a[g%2]; const auto& br=b[g%2];
         #pragma unroll
         for(int part=0;part<4;++part) {
             const int k=part*32+4*(lane%4), rB=16*warp+i;
-            float v[8];
-            cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
-                v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
-                aligned_fragment<A4>(ar[i],k),aligned_fragment<A4>(ar[i+8],k),
-                aligned_fragment<A4>(ar[i],k+16),aligned_fragment<A4>(ar[i+8],k+16),
-                aligned_fragment<B4>(br[rB],k),aligned_fragment<B4>(br[rB],k+16),
-                aligned_fragment<B4>(br[rB+8],k),aligned_fragment<B4>(br[rB+8],k+16),
-                0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
             #pragma unroll
-            for(int r=0;r<8;++r)
-                acc[r]+=(v[r]*exponent_scale(as[(r/2)%2],part))*exponent_scale(bs[(r/4)*2+r%2],part);
+            for(int t=0;t<Reuse;++t) {
+                const uint32_t as0 = scale_word(p.sa,min(m0+16*t+i,p.m-1),g);
+                const uint32_t as1 = scale_word(p.sa,min(m0+16*t+i+8,p.m-1),g);
+                float v[8];
+                cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
+                    v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
+                    aligned_fragment<A4>(ar[16 * t + i],k),aligned_fragment<A4>(ar[16 * t + i+8],k),
+                    aligned_fragment<A4>(ar[16 * t + i],k+16),aligned_fragment<A4>(ar[16 * t + i+8],k+16),
+                    aligned_fragment<B4>(br[rB],k),aligned_fragment<B4>(br[rB],k+16),
+                    aligned_fragment<B4>(br[rB+8],k),aligned_fragment<B4>(br[rB+8],k+16),
+                    0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+                #pragma unroll
+                for(int r=0;r<8;++r)
+                    acc[t][r]+=(v[r]*exponent_scale((r / 2) % 2 ? as1 : as0,part))*exponent_scale(bs[(r/4)*2+r%2],part);
+            }
         }
     }
     #pragma unroll
-    for(int r=0;r<8;++r) {
-        const int m=m0+i+(r/2%2)*8,n=n0+j+(r/4)*8+r%2;
-        if(m<p.m) {
-            float sum=acc[r];
-            if(p.addend) sum+=float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
-            static_cast<Out*>(p.out)[m*p.pitch_d+n]=Out(sum);
+    for(int t=0;t<Reuse;++t) {
+        #pragma unroll
+        for(int r=0;r<8;++r) {
+            const int m=m0+16*t+i+(r/2%2)*8,n=n0+j+(r/4)*8+r%2;
+            if(m<p.m) {
+                float sum=acc[t][r];
+                if(p.addend) sum+=float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
+                static_cast<Out*>(p.out)[m*p.pitch_d+n]=Out(sum);
+            }
         }
     }
 }
