@@ -4,6 +4,7 @@
 #include <hggc_bf16.h>
 #include <hggc_fp8.h>
 #include <cstdint>
+#include <deep_gemm/common/api_builtin.cuh>
 namespace deep_gemm::mhc {
 struct Args {
     const __ppu_bfloat16 *x, *residual, *weight;
@@ -163,15 +164,15 @@ __device__ __forceinline__ __ppu_bfloat16 bf16x8_amax_bf16(uint4 v) {
 }
 
 __device__ __forceinline__ __ppu_bfloat16 bf16_shfl_xor(__ppu_bfloat16 v, int mask) {
-    return __ushort_as_bfloat16(static_cast<uint16_t>(
-        __shfl_xor_sync(0xffffffff, static_cast<uint32_t>(__bfloat16_as_ushort(v)), mask)));
+    return DG_USHORT_AS_BF16(static_cast<uint16_t>(
+        __shfl_xor_sync(0xffffffff, static_cast<uint32_t>(DG_BF16_AS_USHORT(v)), mask)));
 }
 
 __device__ __forceinline__ uint32_t mxfp4_biased_exp_from_amax(__ppu_bfloat16 local_amax) {
     __ppu_bfloat16 g_amax = __hmax(local_amax, bf16_shfl_xor(local_amax, 1));
     g_amax = __hmax(g_amax, bf16_shfl_xor(g_amax, 2));
-    const __ppu_bfloat16 scale_inv_bf16 = __hmul(g_amax, __float2bfloat16(0.16666667f));
-    const uint16_t scale_inv_bits = __bfloat16_as_ushort(scale_inv_bf16);
+    const __ppu_bfloat16 scale_inv_bf16 = __hmul(g_amax, DG_FLOAT2BF16(0.16666667f));
+    const uint16_t scale_inv_bits = DG_BF16_AS_USHORT(scale_inv_bf16);
     return (static_cast<uint32_t>(scale_inv_bits) + 0x7fu) >> 7;
 }
 
@@ -179,17 +180,17 @@ __device__ __forceinline__ void quantize_mxfp4_word(uint4 output, uint32_t local
                                                       uint32_t& fp4_word, uint32_t& sf_word) {
     uint32_t g_amax = max(local_amax, __shfl_xor_sync(0xffffffff, local_amax, 1));
     g_amax = max(g_amax, __shfl_xor_sync(0xffffffff, g_amax, 2));
-    const __ppu_bfloat16 amax_bf16 = __ushort_as_bfloat16(static_cast<uint16_t>(g_amax));
-    const __ppu_bfloat16 scale_inv_bf16 = __hmul(amax_bf16, __float2bfloat16(0.16666667f));
-    const uint16_t scale_inv_bits = __bfloat16_as_ushort(scale_inv_bf16);
+    const __ppu_bfloat16 amax_bf16 = DG_USHORT_AS_BF16(static_cast<uint16_t>(g_amax));
+    const __ppu_bfloat16 scale_inv_bf16 = __hmul(amax_bf16, DG_FLOAT2BF16(0.16666667f));
+    const uint16_t scale_inv_bits = DG_BF16_AS_USHORT(scale_inv_bf16);
     const uint32_t biased_exp = (static_cast<uint32_t>(scale_inv_bits) + 0x7fu) >> 7;
     const __ppu_bfloat162 scale_bf16x2 =
-        __bfloat162bfloat162(__ushort_as_bfloat16(static_cast<uint16_t>((254u - biased_exp) << 7)));
+        DG_BF162BF162(DG_USHORT_AS_BF16(static_cast<uint16_t>((254u - biased_exp) << 7)));
     const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&output);
-    const float2 f0 = __bfloat1622float2(__hmul2(pairs[0], scale_bf16x2));
-    const float2 f1 = __bfloat1622float2(__hmul2(pairs[1], scale_bf16x2));
-    const float2 f2 = __bfloat1622float2(__hmul2(pairs[2], scale_bf16x2));
-    const float2 f3 = __bfloat1622float2(__hmul2(pairs[3], scale_bf16x2));
+    const float2 f0 = DG_BF1622FLOAT2(__hmul2(pairs[0], scale_bf16x2));
+    const float2 f1 = DG_BF1622FLOAT2(__hmul2(pairs[1], scale_bf16x2));
+    const float2 f2 = DG_BF1622FLOAT2(__hmul2(pairs[2], scale_bf16x2));
+    const float2 f3 = DG_BF1622FLOAT2(__hmul2(pairs[3], scale_bf16x2));
     const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y, f0.x);
     const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y, f1.x);
     const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y, f2.x);
@@ -262,7 +263,7 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
         #pragma unroll
         for(int part=0;part<Parts;++part) {
             exponent[part]=max((amax[part]+31u)>>7,113u)-8u;
-            inverse[part]=__bfloat162bfloat162(__ushort_as_bfloat16((254u-exponent[part])<<7));
+            inverse[part]=DG_BF162BF162(DG_USHORT_AS_BF16((254u-exponent[part])<<7));
         }
         if constexpr(Parts==2) {
             #pragma unroll
@@ -270,8 +271,8 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
                 #pragma unroll
                 for(int part=0;part<Parts;++part) {
                     const auto* pairs=reinterpret_cast<const __ppu_bfloat162*>(values+part);
-                    const float2 lo=__bfloat1622float2(__hmul2(pairs[i*2],inverse[part]));
-                    const float2 hi=__bfloat1622float2(__hmul2(pairs[i*2+1],inverse[part]));
+                    const float2 lo=DG_BF1622FLOAT2(__hmul2(pairs[i*2],inverse[part]));
+                    const float2 hi=DG_BF1622FLOAT2(__hmul2(pairs[i*2+1],inverse[part]));
                     converted[part][i]=__hg_fp8x4_e4m3(make_float4(lo.x,lo.y,hi.x,hi.y)).__x;
                 }
             }
@@ -281,7 +282,7 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
                 #pragma unroll
                 for(int part=0;part<Parts;++part) {
                     const auto* pairs=reinterpret_cast<const __ppu_bfloat162*>(values+part);
-                    const float2 scaled=__bfloat1622float2(__hmul2(pairs[i],inverse[part]));
+                    const float2 scaled=DG_BF1622FLOAT2(__hmul2(pairs[i],inverse[part]));
                     converted[part][i]=__hg_fp8x2_e4m3(scaled).__x;
                 }
             }
@@ -331,7 +332,7 @@ __device__ __forceinline__ void store_token_fp8(Args a, Load load,
     for(int shift=1;shift<Lanes;shift*=2)
         maximum=max(maximum,__shfl_xor_sync(0xffffffff,maximum,shift,Lanes));
     float scale, inverse;
-    compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(maximum)), scale, inverse);
+    compute_token_fp8_scale(DG_BF162FLOAT(DG_USHORT_AS_BF16(maximum)), scale, inverse);
     const int lane=threadIdx.x%Lanes;
     if(valid) {
         if(lane==0) reinterpret_cast<float*>(a.primary_sf)[int64_t(token)*a.sf_stride_token]=scale;
@@ -348,8 +349,8 @@ __device__ __forceinline__ void store_token_fp8(Args a, Load load,
                 uint2 packed;
                 #pragma unroll
                 for(int i=0;i<2;++i) {
-                    const float2 lo=__bfloat1622float2(pairs[i*2]);
-                    const float2 hi=__bfloat1622float2(pairs[i*2+1]);
+                    const float2 lo=DG_BF1622FLOAT2(pairs[i*2]);
+                    const float2 hi=DG_BF1622FLOAT2(pairs[i*2+1]);
                     reinterpret_cast<uint32_t*>(&packed)[i]=__hg_fp8x4_e4m3(
                         make_float4(lo.x*inverse,lo.y*inverse,hi.x*inverse,hi.y*inverse)).__x;
                 }
@@ -371,7 +372,7 @@ __device__ __forceinline__ uint4 mix_normal_fragment(const uint4 (&input)[4], co
         const auto* pairs=reinterpret_cast<const __ppu_bfloat162*>(&input[route]);
         #pragma unroll
         for(int i=0;i<4;++i) {
-            const float2 v=__bfloat1622float2(pairs[i]);
+            const float2 v=DG_BF1622FLOAT2(pairs[i]);
             values[2*i]=fmaf(v.x,weights[route],values[2*i]);
             values[2*i+1]=fmaf(v.y,weights[route],values[2*i+1]);
         }
@@ -379,9 +380,9 @@ __device__ __forceinline__ uint4 mix_normal_fragment(const uint4 (&input)[4], co
     uint4 packed;
     #pragma unroll
     for(int i=0;i<4;++i) {
-        const auto rounded=__floats2bfloat162_rn(values[2*i],values[2*i+1]);
+        const auto rounded=DG_FLOATS2BF162_RN(values[2*i],values[2*i+1]);
         reinterpret_cast<__ppu_bfloat162*>(&packed)[i]=rounded;
-        const float2 v=__bfloat1622float2(rounded);
+        const float2 v=DG_BF1622FLOAT2(rounded);
         square_sum=fmaf(v.x,v.x,square_sum);
         square_sum=fmaf(v.y,v.y,square_sum);
     }
@@ -546,18 +547,18 @@ __device__ void finish(Args a, int block_m, __ppu_bfloat16* norm_tile, int first
                 const auto* wv=reinterpret_cast<const __ppu_bfloat16*>(&weight);
                 #pragma unroll
                 for(int z=0;z<4;z+=2) {
-                    const float2 u=__bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(uv)[z/2]);
-                    const float2 w=__bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(wv)[z/2]);
+                    const float2 u=DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(uv)[z/2]);
+                    const float2 w=DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(wv)[z/2]);
                     const float w0=w.x*a.norm_scale,w1=w.y*a.norm_scale;
-                    reinterpret_cast<__ppu_bfloat162*>(&output)[z/2]=__floats2bfloat162_rn((u.x*interleaved_inv)*w0,(u.y*interleaved_inv)*w1);
+                    reinterpret_cast<__ppu_bfloat162*>(&output)[z/2]=DG_FLOATS2BF162_RN((u.x*interleaved_inv)*w0,(u.y*interleaved_inv)*w1);
                 }
                 normalize_columns();
                 #pragma unroll
                 for(int z=4;z<8;z+=2) {
-                    const float2 u=__bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(uv)[z/2]);
-                    const float2 w=__bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(wv)[z/2]);
+                    const float2 u=DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(uv)[z/2]);
+                    const float2 w=DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(wv)[z/2]);
                     const float w0=w.x*a.norm_scale,w1=w.y*a.norm_scale;
-                    reinterpret_cast<__ppu_bfloat162*>(&output)[z/2]=__floats2bfloat162_rn((u.x*interleaved_inv)*w0,(u.y*interleaved_inv)*w1);
+                    reinterpret_cast<__ppu_bfloat162*>(&output)[z/2]=DG_FLOATS2BF162_RN((u.x*interleaved_inv)*w0,(u.y*interleaved_inv)*w1);
                 }
                 token_amax=max(token_amax,store_norm<H,StoreBF16,StoreFP8,SFBlockM,1,PerTokenFP8,false,StoreFP4>(
                     a,&output,t,h,a.y+(int64_t)t*H+h,valid));
@@ -593,11 +594,11 @@ __device__ void finish(Args a, int block_m, __ppu_bfloat16* norm_tile, int first
                         const auto* wv=reinterpret_cast<const __ppu_bfloat162*>(&packed_weight[tile]);
                         #pragma unroll
                         for(int z=0;z<4;++z) {
-                            const float2 u=__bfloat1622float2(uv[z]);
-                            const float2 w=__bfloat1622float2(wv[z]);
+                            const float2 u=DG_BF1622FLOAT2(uv[z]);
+                            const float2 w=DG_BF1622FLOAT2(wv[z]);
                             const float w0=UnitScale ? w.x : w.x*a.norm_scale;
                             const float w1=UnitScale ? w.y : w.y*a.norm_scale;
-                            reinterpret_cast<__ppu_bfloat162*>(&output)[z]=__floats2bfloat162_rn((u.x*inv)*w0,(u.y*inv)*w1);
+                            reinterpret_cast<__ppu_bfloat162*>(&output)[z]=DG_FLOATS2BF162_RN((u.x*inv)*w0,(u.y*inv)*w1);
                         }
                         token_amax=max(token_amax,store_norm<H,StoreBF16,StoreFP8,SFBlockM,1,PerTokenFP8,false,StoreFP4>(
                             a,&output,t,h,a.y+(int64_t)t*H+h,valid));
@@ -841,11 +842,11 @@ __device__ void finish_normal_bf16(Args a, int mb, __ppu_bfloat16* norm_tile,
                     const auto* wv=reinterpret_cast<const __ppu_bfloat162*>(&packed_weight[tile]);
                     #pragma unroll
                     for(int z=0;z<4;++z) {
-                        const float2 u=__bfloat1622float2(uv[z]);
-                        const float2 w=__bfloat1622float2(wv[z]);
+                        const float2 u=DG_BF1622FLOAT2(uv[z]);
+                        const float2 w=DG_BF1622FLOAT2(wv[z]);
                         const float w0=UnitScale ? w.x : w.x*a.norm_scale;
                         const float w1=UnitScale ? w.y : w.y*a.norm_scale;
-                        reinterpret_cast<__ppu_bfloat162*>(&output)[z]=__floats2bfloat162_rn((u.x*inv)*w0,(u.y*inv)*w1);
+                        reinterpret_cast<__ppu_bfloat162*>(&output)[z]=DG_FLOATS2BF162_RN((u.x*inv)*w0,(u.y*inv)*w1);
                     }
                     *reinterpret_cast<uint4*>(a.y+(int64_t)t*H+h)=output;
                 }
@@ -1113,10 +1114,10 @@ __device__ __forceinline__ void single_ring_finish_shifted_token(Args a, void* s
             const auto* wv = reinterpret_cast<const __ppu_bfloat162*>(&w_packed);
             #pragma unroll
             for (int z = 0; z < 2; ++z) {
-                const float2 u = __bfloat1622float2(uv[z]);
-                const float2 w = __bfloat1622float2(wv[z]);
+                const float2 u = DG_BF1622FLOAT2(uv[z]);
+                const float2 w = DG_BF1622FLOAT2(wv[z]);
                 reinterpret_cast<__ppu_bfloat162*>(&output)[z] =
-                    __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
+                    DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
                                           __fmul_rn(__fmul_rn(u.y, inverse), __fmul_rn(w.y, norm_scale)));
             }
             sum = c + __shfl_xor_sync(0xffffffff, c, 4);
@@ -1124,10 +1125,10 @@ __device__ __forceinline__ void single_ring_finish_shifted_token(Args a, void* s
             c = c * __ppu_rcpf(sum + a.sink_eps);
             #pragma unroll
             for (int z = 2; z < 4; ++z) {
-                const float2 u = __bfloat1622float2(uv[z]);
-                const float2 w = __bfloat1622float2(wv[z]);
+                const float2 u = DG_BF1622FLOAT2(uv[z]);
+                const float2 w = DG_BF1622FLOAT2(wv[z]);
                 reinterpret_cast<__ppu_bfloat162*>(&output)[z] =
-                    __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
+                    DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
                                           __fmul_rn(__fmul_rn(u.y, inverse), __fmul_rn(w.y, norm_scale)));
             }
             if constexpr (StoreFP4 && (PerTokenFP8 || !StoreFP8)) {
@@ -1292,10 +1293,10 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                 uint4 output;
                 #pragma unroll
                 for (int z = 0; z < 4; ++z) {
-                    const float2 u = __bfloat1622float2(uv[z]);
-                    const float2 w = __bfloat1622float2(wv[z]);
+                    const float2 u = DG_BF1622FLOAT2(uv[z]);
+                    const float2 w = DG_BF1622FLOAT2(wv[z]);
                     reinterpret_cast<__ppu_bfloat162*>(&output)[z] =
-                        __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
+                        DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
                                               __fmul_rn(__fmul_rn(u.y, inverse), __fmul_rn(w.y, norm_scale)));
                 }
                 if constexpr (PerTokenFP8) {
@@ -1329,7 +1330,7 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                 __syncthreads();
                 token_amax = max(storage.warp_amax[0], storage.warp_amax[1]);
                 float scale, fp8_inv;
-                compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(token_amax)), scale, fp8_inv);
+                compute_token_fp8_scale(DG_BF162FLOAT(DG_USHORT_AS_BF16(token_amax)), scale, fp8_inv);
                 if (tid == 0)
                     reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
                 uint8_t* dst = a.y_fp8 + int64_t(t) * H + tid * 8;
@@ -1340,8 +1341,8 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                     uint2 packed;
                     #pragma unroll
                     for (int i = 0; i < 2; ++i) {
-                        const float2 lo = __bfloat1622float2(pairs[i * 2]);
-                        const float2 hi = __bfloat1622float2(pairs[i * 2 + 1]);
+                        const float2 lo = DG_BF1622FLOAT2(pairs[i * 2]);
+                        const float2 hi = DG_BF1622FLOAT2(pairs[i * 2 + 1]);
                         reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                             make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
                     }
@@ -1417,10 +1418,10 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                     uint4 output;
                     #pragma unroll
                     for (int z = 0; z < 4; ++z) {
-                        const float2 u = __bfloat1622float2(uv[z]);
-                        const float2 w = __bfloat1622float2(wv[z]);
+                        const float2 u = DG_BF1622FLOAT2(uv[z]);
+                        const float2 w = DG_BF1622FLOAT2(wv[z]);
                         reinterpret_cast<__ppu_bfloat162*>(&output)[z] =
-                            __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
+                            DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
                                                   __fmul_rn(__fmul_rn(u.y, inverse), __fmul_rn(w.y, norm_scale)));
                     }
                     token_amax = max(token_amax, store_norm<H, StoreBF16, StoreFP8, SFBlockM, 1, PerTokenFP8, false, StoreFP4>(
@@ -1689,7 +1690,7 @@ __device__ __forceinline__ void single_ring_finish(Args a, void* scratch, uint32
                 const auto* raw=reinterpret_cast<const __ppu_bfloat16*>(&packed_weight[pack]);
                 float scaled[8];
                 #pragma unroll
-                for(int z=0;z<8;++z) scaled[z]=__bfloat162float(raw[z])*a.norm_scale;
+                for(int z=0;z<8;++z) scaled[z]=DG_BF162FLOAT(raw[z])*a.norm_scale;
                 const int wi=(pack*Threads+tid)*8;
                 float* dest=storage.weight+(wi^((wi>>3)&4));
                 *reinterpret_cast<float4*>(dest)=*reinterpret_cast<float4*>(scaled);
@@ -1884,9 +1885,9 @@ __device__ __forceinline__ void single_ring_finish(Args a, void* scratch, uint32
                     *reinterpret_cast<float4*>(scaled+4)=*reinterpret_cast<const float4*>(storage.weight+((h+part*128+4)^(((h+part*128+4)>>3)&4)));
                     #pragma unroll
                     for(int z=0;z<8;z+=2) {
-                        const float u0=__bfloat162float(uv[z]),u1=__bfloat162float(uv[z+1]);
+                        const float u0=DG_BF162FLOAT(uv[z]),u1=DG_BF162FLOAT(uv[z+1]);
                         reinterpret_cast<__ppu_bfloat162*>(&output)[z/2]=
-                            __floats2bfloat162_rn((u0*inverse)*scaled[z],(u1*inverse)*scaled[z+1]);
+                            DG_FLOATS2BF162_RN((u0*inverse)*scaled[z],(u1*inverse)*scaled[z+1]);
                     }
                     return output;
                 };
@@ -2031,12 +2032,12 @@ __device__ __forceinline__ void ppu_mega_mhc_fn_bf16_device(Args a) {
         uint2 hi2, lo2;
         auto* ph = reinterpret_cast<__ppu_bfloat162*>(&hi2);
         auto* pl = reinterpret_cast<__ppu_bfloat162*>(&lo2);
-        ph[0] = __floats2bfloat162_rn(cx, cy);
-        ph[1] = __floats2bfloat162_rn(cz, cw);
-        const float2 fh0 = __bfloat1622float2(ph[0]);
-        const float2 fh1 = __bfloat1622float2(ph[1]);
-        pl[0] = __floats2bfloat162_rn(fv.x - fh0.x, fv.y - fh0.y);
-        pl[1] = __floats2bfloat162_rn(fv.z - fh1.x, fv.w - fh1.y);
+        ph[0] = DG_FLOATS2BF162_RN(cx, cy);
+        ph[1] = DG_FLOATS2BF162_RN(cz, cw);
+        const float2 fh0 = DG_BF1622FLOAT2(ph[0]);
+        const float2 fh1 = DG_BF1622FLOAT2(ph[1]);
+        pl[0] = DG_FLOATS2BF162_RN(fv.x - fh0.x, fv.y - fh0.y);
+        pl[1] = DG_FLOATS2BF162_RN(fv.z - fh1.x, fv.w - fh1.y);
         *reinterpret_cast<uint2*>(a.fn_bf16 + idx * 4) = hi2;
         *reinterpret_cast<uint2*>(fn_lo + idx * 4) = lo2;
     }
@@ -2048,7 +2049,7 @@ __device__ __forceinline__ void ppu_mega_mhc_fn_bf16_device(Args a) {
         float sc[8];
         #pragma unroll
         for (int z = 0; z < 4; ++z) {
-            const float2 f2 = __bfloat1622float2(pairs[z]);
+            const float2 f2 = DG_BF1622FLOAT2(pairs[z]);
             sc[z * 2]     = f2.x * ns;
             sc[z * 2 + 1] = f2.y * ns;
         }
@@ -2102,7 +2103,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
         return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
     };
     auto bf2_u32 = [](float a0, float a1) -> uint32_t {
-        const __ppu_bfloat162 p = __floats2bfloat162_rn(a0, a1);
+        const __ppu_bfloat162 p = DG_FLOATS2BF162_RN(a0, a1);
         return *reinterpret_cast<const uint32_t*>(&p);
     };
     auto ld_smem_v4 = [](uint32_t addr) -> uint4 {
@@ -2175,9 +2176,9 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
                     f0 = a.comb[b_tok * 16 + 3 * 4 + b_route];
                 }
             }
-            const __ppu_bfloat162 bh = __floats2bfloat162_rn(f0, f1);
-            const float2 bhf = __bfloat1622float2(bh);
-            const __ppu_bfloat162 bl = __floats2bfloat162_rn(f0 - bhf.x, f1 - bhf.y);
+            const __ppu_bfloat162 bh = DG_FLOATS2BF162_RN(f0, f1);
+            const float2 bhf = DG_BF1622FLOAT2(bh);
+            const __ppu_bfloat162 bl = DG_FLOATS2BF162_RN(f0 - bhf.x, f1 - bhf.y);
             tc_b_hi[pair_idx] = *reinterpret_cast<const uint32_t*>(&bh);
             tc_b_lo[pair_idx] = *reinterpret_cast<const uint32_t*>(&bl);
         }
@@ -2285,15 +2286,15 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
                     float uu = usq[0];
                     #pragma unroll
                     for (int z = 0; z < 4; ++z) {
-                        const float2 v0 = __bfloat1622float2(p0[z]);
-                        const float2 v1 = __bfloat1622float2(p1[z]);
-                        const float2 v2 = __bfloat1622float2(p2[z]);
-                        const float2 v3 = __bfloat1622float2(p3[z]);
+                        const float2 v0 = DG_BF1622FLOAT2(p0[z]);
+                        const float2 v1 = DG_BF1622FLOAT2(p1[z]);
+                        const float2 v2 = DG_BF1622FLOAT2(p2[z]);
+                        const float2 v3 = DG_BF1622FLOAT2(p3[z]);
                         const float ux = fmaf(v3.x, pv.w, fmaf(v2.x, pv.z, fmaf(v1.x, pv.y, v0.x * pv.x)));
                         const float uy = fmaf(v3.y, pv.w, fmaf(v2.y, pv.z, fmaf(v1.y, pv.y, v0.y * pv.x)));
-                        const __ppu_bfloat162 yb = __floats2bfloat162_rn(ux, uy);
+                        const __ppu_bfloat162 yb = DG_FLOATS2BF162_RN(ux, uy);
                         yv[z] = yb;
-                        const float2 yf = __bfloat1622float2(yb);
+                        const float2 yf = DG_BF1622FLOAT2(yb);
                         uu = fmaf(yf.x, yf.x, fmaf(yf.y, yf.y, uu));
                     }
                     usq[0] = usq[1];
@@ -2480,10 +2481,10 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                                      uint4 v, float inv) {
             const uint32_t biased_exp = sf_ptr[iter * 8];
             const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&v);
-            const float2 f0 = __bfloat1622float2(pairs[0]);
-            const float2 f1 = __bfloat1622float2(pairs[1]);
-            const float2 f2 = __bfloat1622float2(pairs[2]);
-            const float2 f3 = __bfloat1622float2(pairs[3]);
+            const float2 f0 = DG_BF1622FLOAT2(pairs[0]);
+            const float2 f1 = DG_BF1622FLOAT2(pairs[1]);
+            const float2 f2 = DG_BF1622FLOAT2(pairs[2]);
+            const float2 f3 = DG_BF1622FLOAT2(pairs[3]);
             uint2 packed;
             packed.x = __hg_fp8x4_e4m3(make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv)).__x;
             packed.y = __hg_fp8x4_e4m3(make_float4(f2.x * inv, f2.y * inv, f3.x * inv, f3.y * inv)).__x;
@@ -2549,7 +2550,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
             sum += __shfl_xor_sync(0xffffffff, sum, 2, 16);
             c = fmaf(c, __ppu_rcpf(sum), sink_eps);
 
-            __ppu_bfloat16 token_amax = __ushort_as_bfloat16(0);
+            __ppu_bfloat16 token_amax = DG_USHORT_AS_BF16(0);
             auto consume = [&](int iter) {
                 if (iter > 0) {
                     sum = c + __shfl_xor_sync(0xffffffff, c, 1, 16);
@@ -2567,16 +2568,16 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 const float4 w0 = *reinterpret_cast<const float4*>(fst.weight + (h ^ swz));
                 const float4 w1 = *reinterpret_cast<const float4*>(fst.weight + ((h + 4) ^ swz));
                 const auto* uv = reinterpret_cast<const __ppu_bfloat162*>(&input);
-                const float2 u0 = __bfloat1622float2(uv[0]);
-                const float2 u1 = __bfloat1622float2(uv[1]);
-                const float2 u2 = __bfloat1622float2(uv[2]);
-                const float2 u3 = __bfloat1622float2(uv[3]);
+                const float2 u0 = DG_BF1622FLOAT2(uv[0]);
+                const float2 u1 = DG_BF1622FLOAT2(uv[1]);
+                const float2 u2 = DG_BF1622FLOAT2(uv[2]);
+                const float2 u3 = DG_BF1622FLOAT2(uv[3]);
                 uint4 output;
                 auto* ov = reinterpret_cast<__ppu_bfloat162*>(&output);
-                ov[0] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u0.x, norm_inv), w0.x), __fmul_rn(__fmul_rn(u0.y, norm_inv), w0.y));
-                ov[1] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u1.x, norm_inv), w0.z), __fmul_rn(__fmul_rn(u1.y, norm_inv), w0.w));
-                ov[2] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u2.x, norm_inv), w1.x), __fmul_rn(__fmul_rn(u2.y, norm_inv), w1.y));
-                ov[3] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
+                ov[0] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u0.x, norm_inv), w0.x), __fmul_rn(__fmul_rn(u0.y, norm_inv), w0.y));
+                ov[1] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u1.x, norm_inv), w0.z), __fmul_rn(__fmul_rn(u1.y, norm_inv), w0.w));
+                ov[2] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u2.x, norm_inv), w1.x), __fmul_rn(__fmul_rn(u2.y, norm_inv), w1.y));
+                ov[3] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
                 if constexpr (StoreBF16) {
                     if (valid) {
                         primitives::st_global_wt_v4(y_row + iter * 256, output);
@@ -2631,7 +2632,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                     token_amax = __hmax(token_amax, bf16_shfl_xor(token_amax, shift));
                 }
                 float scale;
-                compute_token_fp8_scale(__bfloat162float(token_amax), scale, prev_inv);
+                compute_token_fp8_scale(DG_BF162FLOAT(token_amax), scale, prev_inv);
                 if (lane == 0) reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
                 prev_fp8_dst = y_fp8_base + int64_t(t) * H + h_lane;
                 prev_fp4_dst = y_fp4_base + int64_t(t) * (H / 2) + (h_lane >> 1);
@@ -2697,8 +2698,8 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
             uint2 packed;
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const float2 lo = __bfloat1622float2(pairs[i * 2]);
-                const float2 hi = __bfloat1622float2(pairs[i * 2 + 1]);
+                const float2 lo = DG_BF1622FLOAT2(pairs[i * 2]);
+                const float2 hi = DG_BF1622FLOAT2(pairs[i * 2 + 1]);
                 reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                     make_float4(lo.x * inv, lo.y * inv, hi.x * inv, hi.y * inv)).__x;
             }
@@ -2773,16 +2774,16 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 const float4 w0 = *reinterpret_cast<const float4*>(fst.weight + (h ^ swz));
                 const float4 w1 = *reinterpret_cast<const float4*>(fst.weight + ((h + 4) ^ swz));
                 const auto* uv = reinterpret_cast<const __ppu_bfloat162*>(&input);
-                const float2 u0 = __bfloat1622float2(uv[0]);
-                const float2 u1 = __bfloat1622float2(uv[1]);
-                const float2 u2 = __bfloat1622float2(uv[2]);
-                const float2 u3 = __bfloat1622float2(uv[3]);
+                const float2 u0 = DG_BF1622FLOAT2(uv[0]);
+                const float2 u1 = DG_BF1622FLOAT2(uv[1]);
+                const float2 u2 = DG_BF1622FLOAT2(uv[2]);
+                const float2 u3 = DG_BF1622FLOAT2(uv[3]);
                 uint4 output;
                 auto* ov = reinterpret_cast<__ppu_bfloat162*>(&output);
-                ov[0] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u0.x, norm_inv), w0.x), __fmul_rn(__fmul_rn(u0.y, norm_inv), w0.y));
-                ov[1] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u1.x, norm_inv), w0.z), __fmul_rn(__fmul_rn(u1.y, norm_inv), w0.w));
-                ov[2] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u2.x, norm_inv), w1.x), __fmul_rn(__fmul_rn(u2.y, norm_inv), w1.y));
-                ov[3] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
+                ov[0] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u0.x, norm_inv), w0.x), __fmul_rn(__fmul_rn(u0.y, norm_inv), w0.y));
+                ov[1] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u1.x, norm_inv), w0.z), __fmul_rn(__fmul_rn(u1.y, norm_inv), w0.w));
+                ov[2] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u2.x, norm_inv), w1.x), __fmul_rn(__fmul_rn(u2.y, norm_inv), w1.y));
+                ov[3] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
                 if constexpr (StoreBF16) {
                     if (valid) {
                         primitives::st_global_wt_v4(y_row + iter * 256, output);
@@ -2822,7 +2823,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                     token_amax = max(token_amax, __shfl_xor_sync(0xffffffff, token_amax, shift));
                 }
                 float scale;
-                compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(token_amax)), scale, prev_inv);
+                compute_token_fp8_scale(DG_BF162FLOAT(DG_USHORT_AS_BF16(token_amax)), scale, prev_inv);
                 if (lane == 0) reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
                 prev_fp8_dst = y_fp8_base + int64_t(t) * H + h_lane;
                 has_prev = true;
@@ -2942,16 +2943,16 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 const float4 w0 = *reinterpret_cast<const float4*>(fst.weight + (h ^ swz));
                 const float4 w1 = *reinterpret_cast<const float4*>(fst.weight + ((h + 4) ^ swz));
                 const auto* uv = reinterpret_cast<const __ppu_bfloat162*>(&input);
-                const float2 u0 = __bfloat1622float2(uv[0]);
-                const float2 u1 = __bfloat1622float2(uv[1]);
-                const float2 u2 = __bfloat1622float2(uv[2]);
-                const float2 u3 = __bfloat1622float2(uv[3]);
+                const float2 u0 = DG_BF1622FLOAT2(uv[0]);
+                const float2 u1 = DG_BF1622FLOAT2(uv[1]);
+                const float2 u2 = DG_BF1622FLOAT2(uv[2]);
+                const float2 u3 = DG_BF1622FLOAT2(uv[3]);
                 uint4 output;
                 auto* ov = reinterpret_cast<__ppu_bfloat162*>(&output);
-                ov[0] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u0.x, norm_inv), w0.x), __fmul_rn(__fmul_rn(u0.y, norm_inv), w0.y));
-                ov[1] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u1.x, norm_inv), w0.z), __fmul_rn(__fmul_rn(u1.y, norm_inv), w0.w));
-                ov[2] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u2.x, norm_inv), w1.x), __fmul_rn(__fmul_rn(u2.y, norm_inv), w1.y));
-                ov[3] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
+                ov[0] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u0.x, norm_inv), w0.x), __fmul_rn(__fmul_rn(u0.y, norm_inv), w0.y));
+                ov[1] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u1.x, norm_inv), w0.z), __fmul_rn(__fmul_rn(u1.y, norm_inv), w0.w));
+                ov[2] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u2.x, norm_inv), w1.x), __fmul_rn(__fmul_rn(u2.y, norm_inv), w1.y));
+                ov[3] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
                 if constexpr (StoreBF16) {
                     if (valid) {
                         primitives::st_global_wt_v4(y_row + iter * 256, output);
@@ -2962,11 +2963,11 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                     sf_ptr[iter * 8] = biased_exp;
                 }
                 const __ppu_bfloat162 scale_bf16x2 =
-                    __bfloat162bfloat162(__ushort_as_bfloat16(static_cast<uint16_t>((254u - biased_exp) << 7)));
-                const float2 f0 = __bfloat1622float2(__hmul2(ov[0], scale_bf16x2));
-                const float2 f1 = __bfloat1622float2(__hmul2(ov[1], scale_bf16x2));
-                const float2 f2 = __bfloat1622float2(__hmul2(ov[2], scale_bf16x2));
-                const float2 f3 = __bfloat1622float2(__hmul2(ov[3], scale_bf16x2));
+                    DG_BF162BF162(DG_USHORT_AS_BF16(static_cast<uint16_t>((254u - biased_exp) << 7)));
+                const float2 f0 = DG_BF1622FLOAT2(__hmul2(ov[0], scale_bf16x2));
+                const float2 f1 = DG_BF1622FLOAT2(__hmul2(ov[1], scale_bf16x2));
+                const float2 f2 = DG_BF1622FLOAT2(__hmul2(ov[2], scale_bf16x2));
+                const float2 f3 = DG_BF1622FLOAT2(__hmul2(ov[3], scale_bf16x2));
                 const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y, f0.x);
                 const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y, f1.x);
                 const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y, f2.x);
@@ -3113,16 +3114,16 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 const float4 w0 = *reinterpret_cast<const float4*>(fst.weight + (hw_off ^ swz));
                 const float4 w1 = *reinterpret_cast<const float4*>(fst.weight + ((hw_off + 4) ^ swz));
                 const auto* uv = reinterpret_cast<const __ppu_bfloat162*>(&input);
-                const float2 u0 = __bfloat1622float2(uv[0]);
-                const float2 u1 = __bfloat1622float2(uv[1]);
-                const float2 u2 = __bfloat1622float2(uv[2]);
-                const float2 u3 = __bfloat1622float2(uv[3]);
+                const float2 u0 = DG_BF1622FLOAT2(uv[0]);
+                const float2 u1 = DG_BF1622FLOAT2(uv[1]);
+                const float2 u2 = DG_BF1622FLOAT2(uv[2]);
+                const float2 u3 = DG_BF1622FLOAT2(uv[3]);
                 uint4 output;
                 auto* ov = reinterpret_cast<__ppu_bfloat162*>(&output);
-                ov[0] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u0.x, norm_inv), w0.x), __fmul_rn(__fmul_rn(u0.y, norm_inv), w0.y));
-                ov[1] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u1.x, norm_inv), w0.z), __fmul_rn(__fmul_rn(u1.y, norm_inv), w0.w));
-                ov[2] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u2.x, norm_inv), w1.x), __fmul_rn(__fmul_rn(u2.y, norm_inv), w1.y));
-                ov[3] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
+                ov[0] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u0.x, norm_inv), w0.x), __fmul_rn(__fmul_rn(u0.y, norm_inv), w0.y));
+                ov[1] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u1.x, norm_inv), w0.z), __fmul_rn(__fmul_rn(u1.y, norm_inv), w0.w));
+                ov[2] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u2.x, norm_inv), w1.x), __fmul_rn(__fmul_rn(u2.y, norm_inv), w1.y));
+                ov[3] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
                 return output;
             };
             if constexpr (StoreFP8) {
@@ -3325,11 +3326,11 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             float old[5][2];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float2 f2 = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&old_v[j])[z >> 1]);
+                const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&old_v[j])[z >> 1]);
                 old[j][0] = f2.x; old[j][1] = f2.y;
             }
             {
-                const float2 f2 = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&x_cur)[z >> 1]);
+                const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&x_cur)[z >> 1]);
                 old[4][0] = f2.x; old[4][1] = f2.y;
             }
             #pragma unroll
@@ -3342,7 +3343,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                     v0 = fmaf(old[j][0], c, v0);
                     v1 = fmaf(old[j][1], c, v1);
                 }
-                reinterpret_cast<__ppu_bfloat162*>(&packed_r[route])[z >> 1] = __floats2bfloat162_rn(v0, v1);
+                reinterpret_cast<__ppu_bfloat162*>(&packed_r[route])[z >> 1] = DG_FLOATS2BF162_RN(v0, v1);
             }
         }
 
@@ -3353,7 +3354,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             const float pre = pre_f[route];
             #pragma unroll
             for (int z = 0; z < 8; z += 2) {
-                const float2 v = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&packed_r[route])[z >> 1]);
+                const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_r[route])[z >> 1]);
                 sq[part] = fmaf(v.x, v.x, sq[part]);
                 sq[part] = fmaf(v.y, v.y, sq[part]);
                 u[z] = fmaf(v.x, pre, u[z]);
@@ -3372,13 +3373,13 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
         uint4 packed_u;
         #pragma unroll
         for (int z = 0; z < 8; z += 2)
-            reinterpret_cast<__ppu_bfloat162*>(&packed_u)[z >> 1] = __floats2bfloat162_rn(u[z], u[z + 1]);
+            reinterpret_cast<__ppu_bfloat162*>(&packed_u)[z >> 1] = DG_FLOATS2BF162_RN(u[z], u[z + 1]);
         if (part == 1) {
             delayed_u = packed_u;
         } else {
             #pragma unroll
             for (int z = 0; z < 8; z += 2) {
-                const float2 v = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&packed_u)[z >> 1]);
+                const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_u)[z >> 1]);
                 usq[0] = fmaf(v.x, v.x, usq[0]);
                 usq[0] = fmaf(v.y, v.y, usq[0]);
             }
@@ -3451,7 +3452,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
         if (route == 2) {
             #pragma unroll
             for (int z = 0; z < 8; z += 2) {
-                const float2 v = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&delayed_u)[z >> 1]);
+                const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&delayed_u)[z >> 1]);
                 usq[1] = fmaf(v.x, v.x, usq[1]);
                 usq[1] = fmaf(v.y, v.y, usq[1]);
             }
@@ -3590,10 +3591,10 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             uint4 output;
             #pragma unroll
             for (int z = 0; z < 4; ++z) {
-                const float2 u = __bfloat1622float2(uv[z]);
-                const float2 w = __bfloat1622float2(wv[z]);
+                const float2 u = DG_BF1622FLOAT2(uv[z]);
+                const float2 w = DG_BF1622FLOAT2(wv[z]);
                 reinterpret_cast<__ppu_bfloat162*>(&output)[z] =
-                    __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
+                    DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
                                           __fmul_rn(__fmul_rn(u.y, inverse), __fmul_rn(w.y, norm_scale)));
             }
             if constexpr (PerTokenFP8) {
@@ -3668,7 +3669,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                                     max(fst.warp_amax[2], fst.warp_amax[3]));
                 if constexpr (NormWarps == 5) amax = max(amax, fst.warp_amax[4]);
                 float scale, fp8_inv;
-                compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(amax)), scale, fp8_inv);
+                compute_token_fp8_scale(DG_BF162FLOAT(DG_USHORT_AS_BF16(amax)), scale, fp8_inv);
                 if (finish_tid == 0)
                     reinterpret_cast<float*>(a.primary_sf)[int64_t(norm_t) * a.sf_stride_token] = scale;
                 uint8_t* dst = a.y_fp8 + int64_t(norm_t) * H + finish_tid * 8;
@@ -3679,8 +3680,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                     uint2 packed;
                     #pragma unroll
                     for (int i = 0; i < 2; ++i) {
-                        const float2 lo = __bfloat1622float2(pairs[i * 2]);
-                        const float2 hi = __bfloat1622float2(pairs[i * 2 + 1]);
+                        const float2 lo = DG_BF1622FLOAT2(pairs[i * 2]);
+                        const float2 hi = DG_BF1622FLOAT2(pairs[i * 2 + 1]);
                         reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                             make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
                     }
@@ -3903,11 +3904,11 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 float old[5][2];
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float2 f2 = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&old_v[j])[z >> 1]);
+                    const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&old_v[j])[z >> 1]);
                     old[j][0] = f2.x; old[j][1] = f2.y;
                 }
                 {
-                    const float2 f2 = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&x_cur)[z >> 1]);
+                    const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&x_cur)[z >> 1]);
                     old[4][0] = f2.x; old[4][1] = f2.y;
                 }
                 #pragma unroll
@@ -3920,7 +3921,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                         v0 = fmaf(old[j][0], c, v0);
                         v1 = fmaf(old[j][1], c, v1);
                     }
-                    reinterpret_cast<__ppu_bfloat162*>(&packed_r[route])[z >> 1] = __floats2bfloat162_rn(v0, v1);
+                    reinterpret_cast<__ppu_bfloat162*>(&packed_r[route])[z >> 1] = DG_FLOATS2BF162_RN(v0, v1);
                 }
             }
 
@@ -3931,7 +3932,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 const float pre = pre_f[route];
                 #pragma unroll
                 for (int z = 0; z < 8; z += 2) {
-                    const float2 v = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&packed_r[route])[z >> 1]);
+                    const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_r[route])[z >> 1]);
                     sq[part] = fmaf(v.x, v.x, sq[part]);
                     sq[part] = fmaf(v.y, v.y, sq[part]);
                     u[z] = fmaf(v.x, pre, u[z]);
@@ -3950,13 +3951,13 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
             uint4 packed_u;
             #pragma unroll
             for (int z = 0; z < 8; z += 2)
-                reinterpret_cast<__ppu_bfloat162*>(&packed_u)[z >> 1] = __floats2bfloat162_rn(u[z], u[z + 1]);
+                reinterpret_cast<__ppu_bfloat162*>(&packed_u)[z >> 1] = DG_FLOATS2BF162_RN(u[z], u[z + 1]);
             if (part == 1) {
                 delayed_u = packed_u;
             } else {
                 #pragma unroll
                 for (int z = 0; z < 8; z += 2) {
-                    const float2 v = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&packed_u)[z >> 1]);
+                    const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_u)[z >> 1]);
                     usq[0] = fmaf(v.x, v.x, usq[0]);
                     usq[0] = fmaf(v.y, v.y, usq[0]);
                 }
@@ -4030,7 +4031,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
             if (route == 2) {
                 #pragma unroll
                 for (int z = 0; z < 8; z += 2) {
-                    const float2 v = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&delayed_u)[z >> 1]);
+                    const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&delayed_u)[z >> 1]);
                     usq[1] = fmaf(v.x, v.x, usq[1]);
                     usq[1] = fmaf(v.y, v.y, usq[1]);
                 }
@@ -4136,10 +4137,10 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 uint4 output;
                 #pragma unroll
                 for (int z = 0; z < 4; ++z) {
-                    const float2 u = __bfloat1622float2(uv[z]);
-                    const float2 w = __bfloat1622float2(wv[z]);
+                    const float2 u = DG_BF1622FLOAT2(uv[z]);
+                    const float2 w = DG_BF1622FLOAT2(wv[z]);
                     reinterpret_cast<__ppu_bfloat162*>(&output)[z] =
-                        __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
+                        DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
                                               __fmul_rn(__fmul_rn(u.y, inverse), __fmul_rn(w.y, norm_scale)));
                 }
                 if constexpr (PerTokenFP8) {
@@ -4196,7 +4197,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 }
                 token_amax = max(max(st.warp_amax[0], st.warp_amax[1]), max(st.warp_amax[2], st.warp_amax[3]));
                 float scale, fp8_inv;
-                compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(token_amax)), scale, fp8_inv);
+                compute_token_fp8_scale(DG_BF162FLOAT(DG_USHORT_AS_BF16(token_amax)), scale, fp8_inv);
                 if (tid == 0)
                     reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
                 uint8_t* dst = a.y_fp8 + int64_t(t) * H + tid * 8;
@@ -4207,8 +4208,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     uint2 packed;
                     #pragma unroll
                     for (int i = 0; i < 2; ++i) {
-                        const float2 lo = __bfloat1622float2(pairs[i * 2]);
-                        const float2 hi = __bfloat1622float2(pairs[i * 2 + 1]);
+                        const float2 lo = DG_BF1622FLOAT2(pairs[i * 2]);
+                        const float2 hi = DG_BF1622FLOAT2(pairs[i * 2 + 1]);
                         reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                             make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
                     }
@@ -4283,7 +4284,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
         float inverse = rsqrtf(fmaf(st.warp_sum[slot][0] + st.warp_sum[slot][1], 1.f / float(H), a.norm_eps));
         asm volatile("" : "+f"(inverse));
         uint32_t token_amax = 0;
-        __ppu_bfloat16 token_amax_bf16 = __ushort_as_bfloat16(0);
+        __ppu_bfloat16 token_amax_bf16 = DG_USHORT_AS_BF16(0);
         uint4 norm_out[PerTokenFP8 ? Packs : 1];
         const float norm_scale = a.norm_scale;
         uint32_t* sf_ptr = &st.fp4_sf[slot][ltid >> 2];
@@ -4310,9 +4311,9 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
             auto* ov = reinterpret_cast<__ppu_bfloat162*>(&output);
             #pragma unroll
             for (int z = 0; z < 4; ++z) {
-                const float2 u = __bfloat1622float2(uv[z]);
-                const float2 w = __bfloat1622float2(wv[z]);
-                ov[z] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
+                const float2 u = DG_BF1622FLOAT2(uv[z]);
+                const float2 w = DG_BF1622FLOAT2(wv[z]);
+                ov[z] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
                                               __fmul_rn(__fmul_rn(u.y, inverse), __fmul_rn(w.y, norm_scale)));
             }
             if constexpr (PerTokenFP8) {
@@ -4348,11 +4349,11 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     sf_ptr[pack * 16] = biased_exp;
                 }
                 const __ppu_bfloat162 scale_bf16x2 =
-                    __bfloat162bfloat162(__ushort_as_bfloat16(static_cast<uint16_t>((254u - biased_exp) << 7)));
-                const float2 f0 = __bfloat1622float2(__hmul2(ov[0], scale_bf16x2));
-                const float2 f1 = __bfloat1622float2(__hmul2(ov[1], scale_bf16x2));
-                const float2 f2 = __bfloat1622float2(__hmul2(ov[2], scale_bf16x2));
-                const float2 f3 = __bfloat1622float2(__hmul2(ov[3], scale_bf16x2));
+                    DG_BF162BF162(DG_USHORT_AS_BF16(static_cast<uint16_t>((254u - biased_exp) << 7)));
+                const float2 f0 = DG_BF1622FLOAT2(__hmul2(ov[0], scale_bf16x2));
+                const float2 f1 = DG_BF1622FLOAT2(__hmul2(ov[1], scale_bf16x2));
+                const float2 f2 = DG_BF1622FLOAT2(__hmul2(ov[2], scale_bf16x2));
+                const float2 f3 = DG_BF1622FLOAT2(__hmul2(ov[3], scale_bf16x2));
                 const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y, f0.x);
                 const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y, f1.x);
                 const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y, f2.x);
@@ -4380,7 +4381,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 #pragma unroll
                 for (int shift = 1; shift < 32; shift <<= 1)
                     token_amax_bf16 = __hmax(token_amax_bf16, bf16_shfl_xor(token_amax_bf16, shift));
-                if (lane == 0) st.warp_amax[slot][lw] = static_cast<uint32_t>(__bfloat16_as_ushort(token_amax_bf16));
+                if (lane == 0) st.warp_amax[slot][lw] = static_cast<uint32_t>(DG_BF16_AS_USHORT(token_amax_bf16));
             } else {
                 #pragma unroll
                 for (int shift = 1; shift < 32; shift <<= 1)
@@ -4398,7 +4399,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 }
                 token_amax = max(st.warp_amax[slot][0], st.warp_amax[slot][1]);
                 float scale, fp8_inv;
-                compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(token_amax)), scale, fp8_inv);
+                compute_token_fp8_scale(DG_BF162FLOAT(DG_USHORT_AS_BF16(token_amax)), scale, fp8_inv);
                 if (ltid == 0)
                     reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
                 uint8_t* dst = a.y_fp8 + int64_t(t) * H + ltid * 8;
@@ -4408,10 +4409,10 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     const uint32_t biased_exp = StoreFP4 ? sf_ptr[pack * 16] : 0u;
                     const uint4 in = norm_out[pack];
                     const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&in);
-                    const float2 f0 = __bfloat1622float2(pairs[0]);
-                    const float2 f1 = __bfloat1622float2(pairs[1]);
-                    const float2 f2 = __bfloat1622float2(pairs[2]);
-                    const float2 f3 = __bfloat1622float2(pairs[3]);
+                    const float2 f0 = DG_BF1622FLOAT2(pairs[0]);
+                    const float2 f1 = DG_BF1622FLOAT2(pairs[1]);
+                    const float2 f2 = DG_BF1622FLOAT2(pairs[2]);
+                    const float2 f3 = DG_BF1622FLOAT2(pairs[3]);
                     uint2 packed;
                     packed.x = __hg_fp8x4_e4m3(make_float4(f0.x * fp8_inv, f0.y * fp8_inv, f1.x * fp8_inv, f1.y * fp8_inv)).__x;
                     packed.y = __hg_fp8x4_e4m3(make_float4(f2.x * fp8_inv, f2.y * fp8_inv, f3.x * fp8_inv, f3.y * fp8_inv)).__x;
@@ -4881,8 +4882,8 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             #pragma unroll
                             for(int j=0;j<5;++j) {
                                 const auto* value=reinterpret_cast<const __ppu_bfloat16*>(&packed[j]);
-                                old[j][0]=__bfloat162float(value[z]);
-                                old[j][1]=__bfloat162float(value[z+1]);
+                                old[j][0]=DG_BF162FLOAT(value[z]);
+                                old[j][1]=DG_BF162FLOAT(value[z+1]);
                             }
                             #pragma unroll
                             for(int route=0;route<4;++route) {
@@ -4894,7 +4895,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                                     v0=fmaf(old[j][0],comb,v0);
                                     v1=fmaf(old[j][1],comb,v1);
                                 }
-                                const auto rounded=__floats2bfloat162_rn(v0,v1);
+                                const auto rounded=DG_FLOATS2BF162_RN(v0,v1);
                                 reinterpret_cast<__ppu_bfloat162*>(&packed_r[route][half])[z/2]=rounded;
                             }
                         }
@@ -4906,7 +4907,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             #pragma unroll
                             for(int z=0;z<LaneK;z+=2) {
                                 const auto rounded=reinterpret_cast<const __ppu_bfloat162*>(packed_r[route])[z/2];
-                                const float2 v=__bfloat1622float2(rounded);
+                                const float2 v=DG_BF1622FLOAT2(rounded);
                                 if constexpr(!UseBf16TcSq) { sq[part]=fmaf(v.x,v.x,sq[part]); sq[part]=fmaf(v.y,v.y,sq[part]); }
                                 if constexpr(Shifted) {u[z]=fmaf(v.x,pre,u[z]);u[z+1]=fmaf(v.y,pre,u[z+1]);}
                             }
@@ -4944,10 +4945,10 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             uint4 packed_u[Copies];
                             #pragma unroll
                             for(int z=0;z<LaneK;z+=2) {
-                                auto packed=__floats2bfloat162_rn(u[z],u[z+1]);
+                                auto packed=DG_FLOATS2BF162_RN(u[z],u[z+1]);
                                 reinterpret_cast<__ppu_bfloat162*>(&packed_u)[z/2]=packed;
                                 if(part!=1) {
-                                    float2 v=__bfloat1622float2(packed);
+                                    float2 v=DG_BF1622FLOAT2(packed);
                                     usq[part]=fmaf(v.x,v.x,usq[part]);usq[part]=fmaf(v.y,v.y,usq[part]);
                                 }
                             }
@@ -4997,7 +4998,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             float old[5][2];
                             #pragma unroll
                             for(int j=0;j<5;++j) {
-                                const float2 pair=__bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&packed[j])[z/2]);
+                                const float2 pair=DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed[j])[z/2]);
                                 old[j][0]=pair.x;
                                 old[j][1]=pair.y;
                             }
@@ -5011,7 +5012,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                                     v0=fmaf(old[j][0],comb,v0);
                                     v1=fmaf(old[j][1],comb,v1);
                                 }
-                                const auto rounded=__floats2bfloat162_rn(v0,v1);
+                                const auto rounded=DG_FLOATS2BF162_RN(v0,v1);
                                 reinterpret_cast<__ppu_bfloat162*>(packed_r[route])[z/2]=rounded;
                             }
                         }
@@ -5022,7 +5023,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             #pragma unroll
                             for(int z=0;z<16;z+=2) {
                                 const auto rounded=reinterpret_cast<const __ppu_bfloat162*>(packed_r[route])[z/2];
-                                const float2 v=__bfloat1622float2(rounded);
+                                const float2 v=DG_BF1622FLOAT2(rounded);
                                 sq[part]=fmaf(v.x,v.x,sq[part]);sq[part]=fmaf(v.y,v.y,sq[part]);
                                 if constexpr(Shifted) {u[z]=fmaf(v.x,pre,u[z]);u[z+1]=fmaf(v.y,pre,u[z+1]);}
                             }
@@ -5038,9 +5039,9 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             uint4 packed_u[Copies];
                             #pragma unroll
                             for(int z=0;z<16;z+=2) {
-                                auto packed=__floats2bfloat162_rn(u[z],u[z+1]);
+                                auto packed=DG_FLOATS2BF162_RN(u[z],u[z+1]);
                                 reinterpret_cast<__ppu_bfloat162*>(&packed_u)[z/2]=packed;
-                                float2 v=__bfloat1622float2(packed);
+                                float2 v=DG_BF1622FLOAT2(packed);
                                 usq[part]=fmaf(v.x,v.x,usq[part]);usq[part]=fmaf(v.y,v.y,usq[part]);
                             }
                             #pragma unroll
@@ -5062,7 +5063,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                     for(int j=0;j<5;++j) {
                         const auto* v=reinterpret_cast<const __ppu_bfloat16*>(&packed[j]);
                         #pragma unroll
-                        for(int z=0;z<16;++z) old[j][z]=__bfloat162float(v[z]);
+                        for(int z=0;z<16;++z) old[j][z]=DG_BF162FLOAT(v[z]);
                     }
                     float4 coeff_vec[6];
                     #pragma unroll
@@ -5086,9 +5087,9 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                                 v0=fmaf(old[j][z],comb[j],v0);
                                 v1=fmaf(old[j][z+1],comb[j],v1);
                             }
-                            auto packed=__floats2bfloat162_rn(v0,v1);
+                            auto packed=DG_FLOATS2BF162_RN(v0,v1);
                             reinterpret_cast<__ppu_bfloat162*>(&packed_r)[z/2]=packed;
-                            float2 v=__bfloat1622float2(packed);
+                            float2 v=DG_BF1622FLOAT2(packed);
                             sq[part]=fmaf(v.x,v.x,sq[part]);sq[part]=fmaf(v.y,v.y,sq[part]);
                             if constexpr(Shifted) {u[z]=fmaf(v.x,pre,u[z]);u[z+1]=fmaf(v.y,pre,u[z+1]);}
                         }
@@ -5102,9 +5103,9 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                         uint4 packed_u[2];
                         #pragma unroll
                         for(int z=0;z<16;z+=2) {
-                            auto packed=__floats2bfloat162_rn(u[z],u[z+1]);
+                            auto packed=DG_FLOATS2BF162_RN(u[z],u[z+1]);
                             reinterpret_cast<__ppu_bfloat162*>(&packed_u)[z/2]=packed;
-                            float2 v=__bfloat1622float2(packed);
+                            float2 v=DG_BF1622FLOAT2(packed);
                             usq[part]=fmaf(v.x,v.x,usq[part]);usq[part]=fmaf(v.y,v.y,usq[part]);
                         }
                         #pragma unroll
@@ -5220,7 +5221,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             #pragma unroll
                             for (int z = 0; z < LaneK; z += 2) {
                                 const auto rounded = reinterpret_cast<const __ppu_bfloat162*>(delayed_u)[z / 2];
-                                const float2 v = __bfloat1622float2(rounded);
+                                const float2 v = DG_BF1622FLOAT2(rounded);
                                 usq[1] = fmaf(v.x, v.x, usq[1]);
                                 usq[1] = fmaf(v.y, v.y, usq[1]);
                             }
@@ -5282,7 +5283,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                 for(int i=0;i<32;++i) {
                     int row=warp*16+(i&1)*8+lane/4;
                     int k=(i/4)*8+((i%4)/2)*4+lane%4;
-                    r[i]=__bfloat162float(inputs[route][row*64+(k^((row&7)*8))]);
+                    r[i]=DG_BF162FLOAT(inputs[route][row*64+(k^((row&7)*8))]);
                 }
                 }
                 if(route==3 && !SingleKernel) {
@@ -5388,7 +5389,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             #pragma unroll
                             for(int z=0;z<LaneK;z+=2) {
                                 const auto rounded=reinterpret_cast<const __ppu_bfloat162*>(delayed_u)[z/2];
-                                const float2 v=__bfloat1622float2(rounded);
+                                const float2 v=DG_BF1622FLOAT2(rounded);
                                 usq[1]=fmaf(v.x,v.x,usq[1]);
                                 usq[1]=fmaf(v.y,v.y,usq[1]);
                             }

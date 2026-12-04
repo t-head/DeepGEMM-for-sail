@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/tix/cvt.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/utils.cuh>
@@ -561,12 +562,12 @@ public:
                     const uint32_t rel_lo = kv_offset + mma_offset + v_offset_mine - seq_k_start[lq_lo];
                     const uint32_t rel_hi = kv_offset + mma_offset + v_offset_mine - seq_k_start[lq_hi];
                     if (rel_lo < seq_k_end[lq_lo] - seq_k_start[lq_lo])
-                        params.logits[q_idx_lo * params.stride_k + rel_lo] = __low2bfloat16(out2);
+                        params.logits[q_idx_lo * params.stride_k + rel_lo] = DG_LOW2BF16(out2);
                     if (rel_hi < seq_k_end[lq_hi] - seq_k_start[lq_hi])
-                        params.logits[q_idx_hi * params.stride_k + rel_hi] = __high2bfloat16(out2);
+                        params.logits[q_idx_hi * params.stride_k + rel_hi] = DG_HIGH2BF16(out2);
                 } else {
-                    params.logits[q_idx_lo * params.stride_k + kv_offset + mma_offset + v_offset_mine] = __low2bfloat16(out2);
-                    params.logits[q_idx_hi * params.stride_k + kv_offset + mma_offset + v_offset_mine] = __high2bfloat16(out2);
+                    params.logits[q_idx_lo * params.stride_k + kv_offset + mma_offset + v_offset_mine] = DG_LOW2BF16(out2);
+                    params.logits[q_idx_hi * params.stride_k + kv_offset + mma_offset + v_offset_mine] = DG_HIGH2BF16(out2);
                 }
             } else {
                 // BF16 vectorized epilogue: separate cvt and fma2 phases with __ppu_sched_bound()
@@ -590,20 +591,20 @@ public:
                 if constexpr (decltype(full_kv_tag)::value) {
                     const uint32_t column = kv_offset - seq_k_start[warp_q_idx];
                     const StrideKType base = q_idx * params.stride_k + column + mma_offset;
-                    params.logits[base + v_0_offset] = __low2bfloat16(packed);
-                    params.logits[base + v_1_offset] = __high2bfloat16(packed);
+                    params.logits[base + v_0_offset] = DG_LOW2BF16(packed);
+                    params.logits[base + v_1_offset] = DG_HIGH2BF16(packed);
                 } else if constexpr (kIsCompressedLogits) {
                     // Finish each uint32 relative column before adding the row base.
                     const uint32_t rel_lo = kv_offset + mma_offset + v_0_offset - seq_k_start[warp_q_idx];
                     const uint32_t rel_hi = kv_offset + mma_offset + v_1_offset - seq_k_start[warp_q_idx];
                     const uint32_t len = seq_k_end[warp_q_idx] - seq_k_start[warp_q_idx];
                     if (rel_lo < len)
-                        params.logits[q_idx * params.stride_k + rel_lo] = __low2bfloat16(packed);
+                        params.logits[q_idx * params.stride_k + rel_lo] = DG_LOW2BF16(packed);
                     if (rel_hi < len)
-                        params.logits[q_idx * params.stride_k + rel_hi] = __high2bfloat16(packed);
+                        params.logits[q_idx * params.stride_k + rel_hi] = DG_HIGH2BF16(packed);
                 } else {
-                    params.logits[q_idx * params.stride_k + kv_offset + mma_offset + v_0_offset] = __low2bfloat16(packed);
-                    params.logits[q_idx * params.stride_k + kv_offset + mma_offset + v_1_offset] = __high2bfloat16(packed);
+                    params.logits[q_idx * params.stride_k + kv_offset + mma_offset + v_0_offset] = DG_LOW2BF16(packed);
+                    params.logits[q_idx * params.stride_k + kv_offset + mma_offset + v_1_offset] = DG_HIGH2BF16(packed);
                 }
             }
         }

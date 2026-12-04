@@ -3,6 +3,7 @@
 #include <hggc_bf16.h>
 #include <hggc_fp16.h>
 #include <hggc_fp8.h>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/tix/sys_atomics.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 #include <deep_gemm/layout/routed_moe.cuh>
@@ -108,7 +109,7 @@ __device__ __forceinline__ void load_combine_vector(
         const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&packed);
         #pragma unroll
         for (int i = 0; i < 4; ++i)
-            values[i] = __bfloat1622float2(pairs[i]);
+            values[i] = DG_BF1622FLOAT2(pairs[i]);
     }
 }
 
@@ -153,7 +154,7 @@ __device__ __forceinline__ void barrier_reduce_kernel(
         auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed);
         #pragma unroll
         for (int i = 0; i < 4; ++i)
-            pairs[i] = __float22bfloat162_rn(acc[i]);
+            pairs[i] = DG_FLOAT22BF162_RN(acc[i]);
         store_bf16x8(output + static_cast<int64_t>(token) * hidden + vector * 8, packed);
     }
 }

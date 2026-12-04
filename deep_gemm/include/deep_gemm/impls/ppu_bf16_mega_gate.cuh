@@ -1,7 +1,13 @@
 #pragma once
 #include <hggc_runtime.h>
 #include <hggc_bf16.h>
+#include <deep_gemm/common/api_builtin.cuh>
+#if DG_PPU_HAS_SDK_23_API
+#include <sail/cooperative_groups.h>
+#else
 #include <cooperative_groups.h>
+namespace sail { namespace cooperative_groups = ::cooperative_groups; }
+#endif
 #include <type_traits>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/layout/mega_gate.cuh>
@@ -209,7 +215,7 @@ __device__ __forceinline__ void route_parallel_row(
         if (!HasBias && !valid) return Candidate::empty();
         float logit = HasBias ? logits[expert / Threads]
                                 : reduced_score<E, S, ScoreBlockTokens>(a, token, expert);
-        if constexpr (Rounded) logit = __bfloat162float(__float2bfloat16_rn(logit));
+        if constexpr (Rounded) logit = DG_BF162FLOAT(DG_FLOAT2BF16_RN(logit));
         if constexpr (HasBias) {
             auto* scores = reinterpret_cast<float*>(lists + Warps * Topk);
             if constexpr (Score == mega_gate_layout::kSigmoidScore)
@@ -443,7 +449,7 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
                 selected = int(fixed);
                 value = mega_gate_detail::reduced_score<E, S, ScoreBlockTokens>(a, token, selected);
                 if constexpr (RoundLogits)
-                    value = __bfloat162float(__float2bfloat16_rn(value));
+                    value = DG_BF162FLOAT(DG_FLOAT2BF16_RN(value));
                 if constexpr (Score == kSoftmaxScore && (S > 1 || RoundLogits))
                     gate_is_valid &= isfinite(value);
                 if constexpr (Score != kSoftmaxScore) value = gate_score<Score>(value);
@@ -469,7 +475,7 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
             const int expert = (v / 4) * 128 + lane * 4 + v % 4;
             values[v] = mega_gate_detail::reduced_score<E, S, ScoreBlockTokens>(a, token, expert);
             if constexpr (RoundLogits)
-                values[v] = __bfloat162float(__float2bfloat16_rn(values[v]));
+                values[v] = DG_BF162FLOAT(DG_FLOAT2BF16_RN(values[v]));
             if constexpr (Score == kSigmoidScore && S > 1)
                 gate_is_valid &= expert >= a.routing.num_routed_experts || !isnan(values[v]);
             if constexpr (Score == kSoftmaxScore && (S > 1 || RoundLogits))
@@ -484,7 +490,7 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
                     float rank = -INFINITY;
                     if (seed_expert >= 0) {
                         seed_logit = mega_gate_detail::reduced_score<E, S, ScoreBlockTokens>(a, token, seed_expert);
-                        if constexpr (RoundLogits) seed_logit = __bfloat162float(__float2bfloat16_rn(seed_logit));
+                        if constexpr (RoundLogits) seed_logit = DG_BF162FLOAT(DG_FLOAT2BF16_RN(seed_logit));
                         rank = sqrt_softplus(seed_logit) + seed_bias;
                     }
                     #pragma unroll
@@ -675,7 +681,7 @@ __device__ void ppu_bf16_mega_gate_impl(mega_gate_layout::KernelArgs a) {
     if constexpr (PersistentGroups) {
         if (producer == 0 and tid == 0) a.score_barriers[first_token_tile] = 0;
         // Initialization is part of this kernel, including Graph replays.
-        cooperative_groups::this_grid().sync();
+        sail::cooperative_groups::this_grid().sync();
     }
     const int tile_stride = PersistentGroups ? gridDim.x / Producers : token_tiles;
     const int rounds = PersistentGroups ? (token_tiles - first_token_tile + tile_stride - 1) / tile_stride : 1;
@@ -850,7 +856,7 @@ __device__ void ppu_bf16_mega_gate_impl(mega_gate_layout::KernelArgs a) {
         __syncthreads();
     }
     if constexpr (Cooperative) {
-        if constexpr (!PersistentGroups) cooperative_groups::this_grid().sync();
+        if constexpr (!PersistentGroups) sail::cooperative_groups::this_grid().sync();
         if constexpr (S == 1) {
             ppu_mega_gate_topk_impl<E, S, Topk, HasPhysicalMap, HasUnmapped, Threads, M,
                                     HasBias, HasImageTokenMask, HasMask, Score, RoundLogits, 1, false, Producers>(

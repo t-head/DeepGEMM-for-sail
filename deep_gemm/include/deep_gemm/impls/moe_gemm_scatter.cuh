@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/impls/int8_gemm_cutlass3.cuh>
 #include <ppu_include.hpp>
 
@@ -535,7 +536,7 @@ public:
                     get<0>(residue_mnk),
                     get<1>(residue_mnk)))) {
           const __ppu_bfloat16 value =
-              __float2bfloat16_rn(
+              DG_FLOAT2BF16_RN(
                   static_cast<float>(accumulators(i)));
           thread_shared_output(i) = value;
         }
