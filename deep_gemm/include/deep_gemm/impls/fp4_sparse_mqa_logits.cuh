@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/utils.cuh>
 #include <deep_gemm/impls/sparse_mqa_logits_layout.cuh>
@@ -393,8 +394,8 @@ public:
             deep_gemm::cvt_accum_to_bf16x2_buf<kTotalTransforms>(accum, m_block, cvt_buf);
             __ppu_sched_bound();
             deep_gemm::fma2_phase_tCrW<kTotalTransforms>(cvt_buf, tCrW, sum_0, sum_1);
-            __ppu_bfloat16 v_0_bf = __hadd(__low2bfloat16(sum_0), __high2bfloat16(sum_0));
-            __ppu_bfloat16 v_1_bf = __hadd(__low2bfloat16(sum_1), __high2bfloat16(sum_1));
+            __ppu_bfloat16 v_0_bf = __hadd(DG_LOW2BF16(sum_0), DG_HIGH2BF16(sum_0));
+            __ppu_bfloat16 v_1_bf = __hadd(DG_LOW2BF16(sum_1), DG_HIGH2BF16(sum_1));
             __ppu_bfloat162 packed = deep_gemm::shfl_xor_reduce_bf16x2({v_0_bf, v_1_bf});
             if (warp_q_idx >= num_q_tokens)
                 return;
@@ -403,7 +404,7 @@ public:
             const uint32_t output_row_offset = (q_token_base + warp_q_idx) * params.logits_stride;
             const uint32_t rows[2] = {warp_offset + m_block * InstM + v_0_offset,
                                       warp_offset + m_block * InstM + v_1_offset};
-            const __ppu_bfloat16 values[2] = {__low2bfloat16(packed), __high2bfloat16(packed)};
+            const __ppu_bfloat16 values[2] = {DG_LOW2BF16(packed), DG_HIGH2BF16(packed)};
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const uint32_t token_in_block = rows[i] % SPARSE_BLOCK_KV;

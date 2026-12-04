@@ -1,6 +1,7 @@
 #pragma once
 #include <hggc_bf16.h>
 #include <hggc_fp8.h>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/common/math.cuh>
 
 namespace deep_gemm::epilogue::quant {
@@ -28,10 +29,10 @@ CUTLASS_DEVICE float warp_amax(float value) {
     return value;
 }
 
-CUTLASS_DEVICE __ppu_bfloat16 bf16(float value) { return __float2bfloat16(value); }
+CUTLASS_DEVICE __ppu_bfloat16 bf16(float value) { return DG_FLOAT2BF16(value); }
 
 CUTLASS_DEVICE uint32_t bf16_pair(float lo, float hi) {
-    auto pair = __floats2bfloat162_rn(lo, hi);
+    auto pair = DG_FLOATS2BF162_RN(lo, hi);
     return *reinterpret_cast<uint32_t*>(&pair);
 }
 

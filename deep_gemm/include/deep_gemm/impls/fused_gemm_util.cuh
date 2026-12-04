@@ -1,6 +1,13 @@
 #pragma once
+#include <deep_gemm/common/api_builtin.cuh>
+#if DG_PPU_HAS_SDK_23_API
+#include <sail/cub/block/block_scan.cuh>
+#include <sail/cub/block/block_reduce.cuh>
+#else
 #include <cub/block/block_scan.cuh>
 #include <cub/block/block_reduce.cuh>
+namespace sail { namespace cub = ::cub; }
+#endif
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/common/epilogue_utils.cuh>
 #include <deep_gemm/tix/cvt.cuh>
@@ -537,7 +544,7 @@ reduce_expert_counts_impl(
     int sum = 0;
     for (int b = threadIdx.x; b < num_blocks; b += BLOCK_SIZE)
         sum += block_counts[b * kNumGroups + eid];
-    using BlockReduce = cub::BlockReduce<int32_t, BLOCK_SIZE>;
+    using BlockReduce = sail::cub::BlockReduce<int32_t, BLOCK_SIZE>;
     __shared__ typename BlockReduce::TempStorage temp_storage;
     sum = BlockReduce(temp_storage).Sum(sum);
     if (threadIdx.x == 0) {
@@ -581,7 +588,7 @@ cumsum_expert_ids_impl(
     }
 
     // CUB BlockScan: parallel prefix sum over padded counts
-    using BlockScan = cub::BlockScan<int32_t, BLOCK_SIZE>;
+    using BlockScan = sail::cub::BlockScan<int32_t, BLOCK_SIZE>;
     __shared__ typename BlockScan::TempStorage temp_storage;
 
     int cumsum_val = 0;

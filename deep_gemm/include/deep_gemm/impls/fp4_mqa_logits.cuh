@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/utils.cuh>
 #include <deep_gemm/common/math.cuh>
@@ -489,8 +490,8 @@ public:
             if constexpr (kCompressedBF16DSA) {
                 return deep_gemm::sum_bf16_head_pairs(sum_0, sum_1);
             } else {
-                return __ppu_bfloat162{__hadd(__low2bfloat16(sum_0), __high2bfloat16(sum_0)),
-                                       __hadd(__low2bfloat16(sum_1), __high2bfloat16(sum_1))};
+                return __ppu_bfloat162{__hadd(DG_LOW2BF16(sum_0), DG_HIGH2BF16(sum_0)),
+                                       __hadd(DG_LOW2BF16(sum_1), DG_HIGH2BF16(sum_1))};
             }
         };
 
@@ -498,8 +499,8 @@ public:
             const uint32_t peer = __shfl_xor_sync(0xffffffffu, send, 2);
             const auto reduced = __hadd2(reinterpret_cast<const __ppu_bfloat162&>(local),
                                          reinterpret_cast<const __ppu_bfloat162&>(peer));
-            dst[0] = __low2bfloat16(reduced);
-            dst[InstM] = __high2bfloat16(reduced);
+            dst[0] = DG_LOW2BF16(reduced);
+            dst[InstM] = DG_HIGH2BF16(reduced);
         };
 
         auto epilogue_mblock = [&](uint32_t kv_start, uint32_t kv_block_idx, int m_block, auto full_kv_tag) {
@@ -527,7 +528,7 @@ public:
                     const __ppu_bfloat16 total = deep_gemm::bf16_epilogue_reduce_wq2(accum, m, lane_idx);
                     const float scale = kInvSqrtHeadDim * q_scale;
                     const uint32_t scale2 = deep_gemm::tix::cvt_rte_bf16x2_f32(scale, scale);
-                    const ElementLogits value = __hmul(total, __low2bfloat16(reinterpret_cast<const __ppu_bfloat162&>(scale2)));
+                    const ElementLogits value = __hmul(total, DG_LOW2BF16(reinterpret_cast<const __ppu_bfloat162&>(scale2)));
                     if (q_idx < static_cast<uint32_t>(params.seq_len_q)) {
                         if constexpr (kIsCompressedLogits) {
                             const uint32_t column = kv_idx - seq_k_start[local_q];
@@ -569,9 +570,9 @@ public:
                             const uint32_t lo = kv_offset + mma_offset + v_0_offset - query_starts[q];
                             const uint32_t hi = kv_offset + mma_offset + v_1_offset - query_starts[q];
                             if (lo < query_lengths[q])
-                                params.logits[row + lo] = __low2bfloat16(packed);
+                                params.logits[row + lo] = DG_LOW2BF16(packed);
                             if (hi < query_lengths[q])
-                                params.logits[row + hi] = __high2bfloat16(packed);
+                                params.logits[row + hi] = DG_HIGH2BF16(packed);
                         }
                     }
                 } else if constexpr (kCompressedBF16DSA && decltype(full_kv_tag)::value) {
@@ -608,12 +609,12 @@ public:
                             const uint32_t rel_lo = static_cast<uint32_t>(logits_kv_offset) + v_0_offset - row_k_start;
                             const uint32_t rel_hi = static_cast<uint32_t>(logits_kv_offset) + v_1_offset - row_k_start;
                             if (rel_lo < row_k_len)
-                                params.logits[store_base + v_0_offset] = __low2bfloat16(packed);
+                                params.logits[store_base + v_0_offset] = DG_LOW2BF16(packed);
                             if (rel_hi < row_k_len)
-                                params.logits[store_base + v_1_offset] = __high2bfloat16(packed);
+                                params.logits[store_base + v_1_offset] = DG_HIGH2BF16(packed);
                         } else {
-                            params.logits[logits_q_offset + logits_kv_offset + v_0_offset] = __low2bfloat16(packed);
-                            params.logits[logits_q_offset + logits_kv_offset + v_1_offset] = __high2bfloat16(packed);
+                            params.logits[logits_q_offset + logits_kv_offset + v_0_offset] = DG_LOW2BF16(packed);
+                            params.logits[logits_q_offset + logits_kv_offset + v_1_offset] = DG_HIGH2BF16(packed);
                         }
                     } else {
                         if constexpr (kQOwnerEpilogue) {
@@ -656,13 +657,13 @@ public:
                                 const uint32_t rel_hi = kv_offset + mma_offset + v_1_offset - seq_k_start[lq];
                                 const uint32_t len = seq_k_end[lq] - seq_k_start[lq];
                                 if (rel_lo < len)
-                                    params.logits[q_idx * params.stride_k + rel_lo] = __low2bfloat16(out2);
+                                    params.logits[q_idx * params.stride_k + rel_lo] = DG_LOW2BF16(out2);
                                 if (rel_hi < len)
-                                    params.logits[q_idx * params.stride_k + rel_hi] = __high2bfloat16(out2);
+                                    params.logits[q_idx * params.stride_k + rel_hi] = DG_HIGH2BF16(out2);
                             } else {
                                 auto* out_ptr = params.logits + q_idx * params.stride_k + kv_offset + mma_offset + v_0_offset;
-                                out_ptr[0] = __low2bfloat16(out2);
-                                out_ptr[8] = __high2bfloat16(out2);
+                                out_ptr[0] = DG_LOW2BF16(out2);
+                                out_ptr[8] = DG_HIGH2BF16(out2);
                             }
                         } else {
                             // BF16 t-packed epilogue: each bf16x2 packs the two q tokens of one
@@ -707,12 +708,12 @@ public:
                                 const uint32_t rel_lo = kv_offset + mma_offset + v_offset_mine - seq_k_start[lq_lo];
                                 const uint32_t rel_hi = kv_offset + mma_offset + v_offset_mine - seq_k_start[lq_hi];
                                 if (rel_lo < seq_k_end[lq_lo] - seq_k_start[lq_lo])
-                                    params.logits[q_idx_lo * params.stride_k + rel_lo] = __low2bfloat16(out2);
+                                    params.logits[q_idx_lo * params.stride_k + rel_lo] = DG_LOW2BF16(out2);
                                 if (rel_hi < seq_k_end[lq_hi] - seq_k_start[lq_hi])
-                                    params.logits[q_idx_hi * params.stride_k + rel_hi] = __high2bfloat16(out2);
+                                    params.logits[q_idx_hi * params.stride_k + rel_hi] = DG_HIGH2BF16(out2);
                             } else {
-                                params.logits[q_idx_lo * params.stride_k + kv_offset + mma_offset + v_offset_mine] = __low2bfloat16(out2);
-                                params.logits[q_idx_hi * params.stride_k + kv_offset + mma_offset + v_offset_mine] = __high2bfloat16(out2);
+                                params.logits[q_idx_lo * params.stride_k + kv_offset + mma_offset + v_offset_mine] = DG_LOW2BF16(out2);
+                                params.logits[q_idx_hi * params.stride_k + kv_offset + mma_offset + v_offset_mine] = DG_HIGH2BF16(out2);
                             }
                         }
                     }

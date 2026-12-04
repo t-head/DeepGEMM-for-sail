@@ -1,7 +1,13 @@
 #pragma once
 #include <hggc_runtime.h>
 #include <hggc_bf16.h>
+#include <deep_gemm/common/api_builtin.cuh>
+#if DG_PPU_HAS_SDK_23_API
+#include <sail/cooperative_groups.h>
+#else
 #include <cooperative_groups.h>
+namespace sail { namespace cooperative_groups = ::cooperative_groups; }
+#endif
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/layout/mega_gate.cuh>
 #include <deep_gemm/tix/utils.cuh>
@@ -438,7 +444,7 @@ __device__ void ppu_bf16_mega_gate_impl(mega_gate_layout::KernelArgs a) {
     if constexpr (PersistentGroups) {
         if (producer == 0 and tid == 0) a.score_barriers[first_token_tile] = 0;
         // Initialization is part of this kernel, including Graph replays.
-        cooperative_groups::this_grid().sync();
+        sail::cooperative_groups::this_grid().sync();
     }
     const int tile_stride = PersistentGroups ? gridDim.x / Producers : token_tiles;
     const int rounds = PersistentGroups ? (token_tiles - first_token_tile + tile_stride - 1) / tile_stride : 1;
@@ -539,7 +545,7 @@ __device__ void ppu_bf16_mega_gate_impl(mega_gate_layout::KernelArgs a) {
         __syncthreads();
     }
     if constexpr (Cooperative) {
-        if constexpr (!PersistentGroups) cooperative_groups::this_grid().sync();
+        if constexpr (!PersistentGroups) sail::cooperative_groups::this_grid().sync();
         if constexpr (S == 1) {
             ppu_mega_gate_topk_impl<E, S, Topk, HasPhysicalMap, HasUnmapped, Threads, M,
                                     false, S, false, Features, 1, false, Producers>(a, token_base, gate_is_valid, producer);

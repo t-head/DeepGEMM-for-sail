@@ -3,6 +3,7 @@
 #include <cutlass/cutlass.h>
 #include <cutlass/functional.h>
 #include <hggc_bf16.h>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/common/math.cuh>
 
 namespace deep_gemm {
@@ -163,7 +164,7 @@ CUTLASS_DEVICE float routed_gated_activation(float gate, float up, float limit, 
             return GatedActivationOp<Kind, false, true, FastMath>::apply(gate, up, {beta, linear_beta});
         return GatedActivationOp<Kind, false, false, FastMath>::apply(gate, up, {beta, linear_beta});
     } else {
-        const float bound = __bfloat162float(__float2bfloat16(limit));
+        const float bound = DG_BF162FLOAT(DG_FLOAT2BF16(limit));
         if constexpr (Kind == GatedActivation::SwiGLUOAI) {
             if (limit >= 0) return GatedActivationOp<Kind, true, true, FastMath>::apply(gate, up, {bound, alpha});
             return GatedActivationOp<Kind, false, true, FastMath>::apply(gate, up, {bound, alpha});
