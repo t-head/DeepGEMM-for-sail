@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>BF16 Dense GEMM · NoTSM 写回对比</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        font:
+          15px/1.5 Inter,
+          -apple-system,
+          BlinkMacSystemFont,
+          "PingFang SC",
+          sans-serif;
+        color: #182638;
+        background: #f5f7fa;
+        margin: 0;
+      }
+      main {
+        max-width: 1320px;
+        margin: auto;
+        padding: 24px 3vw;
+      }
+      h1 {
+        font-size: 26px;
+        margin: 0;
+      }
+      h2 {
+        font-size: 17px;
+        margin: 10px 0;
+      }
+      p {
+        margin: 5px 0;
+        color: #485a70;
+      }
+      section {
+        background: white;
+        border: 1px solid #dce2ea;
+        border-radius: 10px;
+        padding: 14px 18px;
+        margin: 14px 0;
+      }
+      .filters,
+      .legend {
+        display: flex;
+        gap: 10px 22px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      label,
+      select {
+        font-size: 14px;
+      }
+      select {
+        padding: 5px;
+        border: 1px solid #adbaca;
+        border-radius: 5px;
+        background: white;
+      }
+      canvas {
+        width: 100%;
+        height: 260px;
+        display: block;
+      }
+      .legend span:before {
+        content: "";
+        display: inline-block;
+        height: 3px;
+        width: 18px;
+        margin-right: 5px;
+        vertical-align: middle;
+        background: var(--c);
+      }
+      .readout {
+        font-variant-numeric: tabular-nums;
+        color: #162941;
+        min-height: 22px;
+      }
+      table {
+        border-collapse: collapse;
+        font-variant-numeric: tabular-nums;
+      }
+      th,
+      td {
+        text-align: right;
+        padding: 4px 12px;
+        border-bottom: 1px solid #dce2ea;
+      }
+      th:first-child,
+      td:first-child {
+        text-align: left;
+      }
+      header {
+        margin-bottom: 10px;
+      }
+      .scroll {
+        overflow: auto;
+      }
+      #pct {
+        height: 230px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>BF16 Dense GEMM · NoTSM 写回对比</h1>
+        <p>连续 D · 同一设备、同一主循环、固定 tile 与 Split-K=1 · 每个整数 N 单独计时</p>
+      </header>
+      <section>
+        <h2>两个实验方案均 ≥100 µs 的 N 尾组</h2>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>设备</th>
+                <th>输出</th>
+                <th>配对用例</th>
+                <th>GCD 相对 16B 检查写</th>
+                <th>GCD 相对主线写回</th>
+              </tr>
+            </thead>
+            <tbody id="totals"></tbody>
+          </table>
+        </div>
+        <p>表内为各用例耗时比的中位变化，负值表示耗时降低。主线列使用同样的固定 tile。</p>
+      </section>
+      <section>
+        <div class="filters">
+          <label
+            >设备
+            <select id="chip"></select></label
+          ><label
+            >输出
+            <select id="dtype">
+              <option>BF16</option>
+              <option>FP32</option>
+            </select></label
+          ><label
+            >M × K
+            <select id="family"></select></label
+          ><label
+            >GCD 写宽
+            <select id="width"></select
+          ></label>
+        </div>
+        <p id="scope"></p>
+        <div class="legend">
+          <span style="--c: #68778a">主线原写法</span><span style="--c: #cc5c1c">16B 检查写</span
+          ><span style="--c: #1474a5">GCD 固定宽度写</span>
+        </div>
+        <h2>单次 GEMM 设备耗时（µs）</h2>
+        <canvas id="time" tabindex="0" aria-label="单次 GEMM 设备耗时，左右方向键查看每个 N"></canvas>
+        <h2>GCD 相对 16B 检查写的耗时变化（%）</h2>
+        <canvas id="pct" tabindex="0" aria-label="耗时变化，左右方向键查看每个 N"></canvas>
+        <p id="point" class="readout"></p>
+      </section>
+      <p>
+        横轴为实际 N。把鼠标移到图上，或用左右方向键逐个查看。按 GCD
+        写宽筛选可单独观察奇数、部分对齐和完全对齐的 N。
+      </p>
+    </main>
+    <script id="data" type="application/json">
+      DATA_GOES_HERE
+    </script>
+    <script>
+      const rows = JSON.parse(document.getElementById("data").textContent);
+      const el = (id) => document.getElementById(id),
+        median = (a) => {
+          const b = a.slice().sort((x, y) => x - y),
+            i = b.length >> 1;
+          return b.length % 2 ? b[i] : (b[i - 1] + b[i]) / 2;
+        };
+      function options(id, values) {
+        el(id).replaceChildren(...values.map((v) => new Option(v, v)));
+      }
+      const chips = [...new Set(rows.map((r) => r[0]))];
+      options("chip", chips);
+      options("family", [...new Set(rows.map((r) => r[2] + " × " + r[3]))]);
+      el("family").value = "2048 × 7168";
+      for (const chip of chips)
+        for (const dtype of ["BF16", "FP32"]) {
+          const g = rows.filter(
+            (r) =>
+              r[0] === chip &&
+              r[1] === dtype &&
+              r[5] < (dtype === "BF16" ? 8 : 4) &&
+              Math.min(r[7], r[8]) >= 100,
+          );
+          const ratio = (i) => ((median(g.map((r) => r[8] / r[i])) - 1) * 100).toFixed(2) + "%";
+          const tr = el("totals").insertRow();
+          for (const s of [chip, dtype, g.length, ratio(7), ratio(6)]) tr.insertCell().textContent = s;
+        }
+      let points = [],
+        index = 0,
+        limit = 1;
+      function populateWidth() {
+        options("width", ["全部", ...(el("dtype").value === "BF16" ? [1, 2, 4, 8] : [1, 2, 4])]);
+      }
+      function apply() {
+        const family = el("family").value,
+          group = rows.filter(
+            (r) => r[0] === el("chip").value && r[1] === el("dtype").value && r[2] + " × " + r[3] === family,
+          );
+        limit = group[group.length - 1][4];
+        points = group.filter((r) => el("width").value === "全部" || r[5] === Number(el("width").value));
+        index = 0;
+        el("scope").textContent = "N = 1…" + limit + "，当前显示 " + points.length + " 个用例。";
+        draw();
+      }
+      function chart(id, series, percent) {
+        const c = el(id),
+          w = c.clientWidth,
+          h = c.clientHeight,
+          z = devicePixelRatio || 1;
+        c.width = w * z;
+        c.height = h * z;
+        const ctx = c.getContext("2d");
+        ctx.scale(z, z);
+        const l = 66,
+          right = w - 22,
+          t = 8,
+          b = h - 34,
+          vals = points.flatMap((r) => series.map((s) => s[0](r)));
+        const lo = percent ? Math.min(0, ...vals) : 0,
+          hi = Math.max(0, ...vals),
+          span = hi - lo || 1;
+        const x = (n) => l + ((n - 1) * (right - l)) / (limit - 1 || 1),
+          y = (v) => b - ((v - lo) * (b - t)) / span;
+        ctx.font = "12px sans-serif";
+        ctx.textAlign = "right";
+        for (let i = 0; i <= 4; i++) {
+          const v = lo + (span * i) / 4,
+            yy = y(v);
+          ctx.strokeStyle = "#e0e6ec";
+          ctx.beginPath();
+          ctx.moveTo(l, yy);
+          ctx.lineTo(right, yy);
+          ctx.stroke();
+          ctx.fillText(v.toFixed(percent ? 1 : 0), l - 7, yy + 4);
+        }
+        if (percent) {
+          ctx.setLineDash([4, 4]);
+          ctx.strokeStyle = "#8292a4";
+          ctx.beginPath();
+          ctx.moveTo(l, y(0));
+          ctx.lineTo(right, y(0));
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.textAlign = "center";
+        for (let i = 0; i <= 4; i++) {
+          const n = Math.round(1 + (i * (limit - 1)) / 4);
+          ctx.fillText(n, x(n), b + 15);
+        }
+        ctx.fillText("N（列数）", (l + right) / 2, h - 1);
+        for (const [value, color] of series) {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          points.forEach((r, i) => (i ? ctx.lineTo(x(r[4]), y(value(r))) : ctx.moveTo(x(r[4]), y(value(r)))));
+          ctx.stroke();
+        }
+        const r = points[index];
+        ctx.strokeStyle = "#647489";
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x(r[4]), t);
+        ctx.lineTo(x(r[4]), b);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      const delta = (r) => (r[8] / r[7] - 1) * 100;
+      function draw() {
+        if (!points.length) return;
+        chart(
+          "time",
+          [
+            [(r) => r[6], "#68778a"],
+            [(r) => r[7], "#cc5c1c"],
+            [(r) => r[8], "#1474a5"],
+          ],
+          false,
+        );
+        chart("pct", [[delta, "#1474a5"]], true);
+        const r = points[index];
+        el("point").textContent =
+          "N = " +
+          r[4] +
+          "，GCD 每组 " +
+          r[5] +
+          " 个元素。主线 " +
+          r[6].toFixed(2) +
+          " µs，16B 检查写 " +
+          r[7].toFixed(2) +
+          " µs，GCD " +
+          r[8].toFixed(2) +
+          " µs（" +
+          delta(r).toFixed(2) +
+          "%）。";
+      }
+      for (const id of ["time", "pct"]) {
+        el(id).addEventListener("pointermove", (e) => {
+          const rect = el(id).getBoundingClientRect(),
+            n = 1 + ((e.clientX - rect.left - 66) * (limit - 1)) / (rect.width - 88);
+          let a = 0,
+            b = points.length - 1;
+          while (a < b) {
+            const mid = (a + b) >> 1;
+            if (points[mid][4] < n) a = mid + 1;
+            else b = mid;
+          }
+          if (a && Math.abs(n - points[a - 1][4]) < Math.abs(n - points[a][4])) a--;
+          if (index !== a) {
+            index = a;
+            draw();
+          }
+        });
+        el(id).addEventListener("keydown", (e) => {
+          if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+            e.preventDefault();
+            index = Math.max(0, Math.min(points.length - 1, index + (e.key === "ArrowRight" ? 1 : -1)));
+            draw();
+          }
+        });
+      }
+      for (const id of ["chip", "family", "width"]) el(id).onchange = apply;
+      el("dtype").onchange = () => {
+        populateWidth();
+        apply();
+      };
+      populateWidth();
+      apply();
+      window.addEventListener("resize", draw);
+    </script>
+  </body>
+</html>
