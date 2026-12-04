@@ -13,25 +13,6 @@
 
 namespace deep_gemm::mega_moe::w4a8 {
 
-template <class WaitForInput>
-struct SingleTile {
-    int curr_group_m;
-    WaitForInput wait_input;
-    int curr_group_idx = 0;
-    bool pending = true;
-    CUTLASS_DEVICE void wait_for_input() {
-        wait_input();
-    }
-    CUTLASS_DEVICE int64_t curr_offset_a() const { return 0; }
-    CUTLASS_DEVICE int64_t curr_offset_c() const { return 0; }
-    CUTLASS_DEVICE bool fetch_next_work(uint32_t& m, uint32_t& n) {
-        m = n = 0;
-        const bool result = pending;
-        pending = false;
-        return result;
-    }
-};
-
 template <int BlockM, int BlockN, int K, int WarpM, int WarpN, int Stages, GatedActivation Activation,
           w4fa8::FragmentPolicy Fragment, w4fa8::ALoadPolicy ALoad, uint32_t WorkBatch = 1,
           bool BatchDecode = false>
@@ -162,7 +143,7 @@ struct Gemm1 {
         params.ptr_scale = b_scale;
         params.ptr_d = reinterpret_cast<cutlass::bfloat16_t*>(out);
         params.ptr_a_scale = a_scale;
-        SingleTile<WaitForInput> scheduler{valid_m, wait_for_input};
+        sched::DeferredSingleTileScheduler<WaitForInput> scheduler{{valid_m}, wait_for_input};
         Kernel{}.run(params, smem, scheduler,
                      Epilogue{out, a_scale, stride, limit, alpha, inv_scale, situ_beta, situ_linear_beta,
                               queue_counter, next_ticket});
