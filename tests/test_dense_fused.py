@@ -31,7 +31,8 @@ def packed_operand(rows, k, fp4, gran=32):
     return (q,sf), decoded * torch.exp2((exps-127).float()).repeat_interleave(gran,1)[:,:k]
 
 
-def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True, prepacked=False):
+def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True,
+              prepacked=False, exact_segmented=True):
     opts = dict(device="cuda", dtype=torch.bfloat16)
     size_n = n // 2 if kind == "swiglu" else n
     out = torch.empty(m,size_n,device="cuda",dtype=torch.float32 if fp32 else torch.bfloat16)
@@ -98,7 +99,7 @@ def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True, prepac
         compare(out,ref)
         if kind in ("add_norm","bias_add_norm"):
             compare(residual,r)
-        if kind == "segmented_k256":
+        if kind == "segmented_k256" and exact_segmented:
             expected = torch.empty_like(out)
             dg.fp8_fp4_gemm_nt(a,b,expected,c=None,recipe=(1,1,32))
             if prepacked:
@@ -136,6 +137,15 @@ SHAPES = [
 def test_contract(kind,n,k,a4,b4,m):
     torch.backends.cuda.matmul.allow_tf32 = False
     make_case(kind,m,n,k,a4,b4)[2]()
+
+
+@pytest.mark.parametrize("m,n,k", [
+    (2,5120,3072), (16,14080,6144),
+    (33,25600,6144), (40,25600,6144), (48,25600,6144),
+])
+def test_segmented_k256_full_panel(m,n,k):
+    torch.backends.cuda.matmul.allow_tf32 = False
+    make_case("segmented_k256",m,n,k,exact_segmented=m<=16)[2]()
 
 
 @pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])

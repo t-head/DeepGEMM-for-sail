@@ -548,6 +548,69 @@ __device__ void aiu_narrow_gemm(BlockArgs p) {
     }
 }
 
+// A Segmented K256 group is 256 valid bytes followed by a 128-byte hole.
+// One AIU request per operand covers both K128 halves and halves the number
+// of copy commits and waits in the long-K mainloop.
+template<typename Out, int Reuse>
+__device__ void aiu_k256_segmented_gemm(BlockArgs p) {
+    __shared__ __align__(128) uint8_t a[2][16*Reuse][256],b[2][64][256];
+    const int warp=threadIdx.x/32,lane=threadIdx.x%32;
+    const int m0=blockIdx.y*16*Reuse,n0=blockIdx.x*64;
+    const int i=lane/4,j=warp*16+2*(lane%4);
+    auto issue=[&](int g) {
+        if(warp==0) panel_to_tsm<16*Reuse,256>(&a[g%2][0][0],p.a,p.m,p.pitch_a,m0,g*384);
+        if(warp==1) panel_to_tsm<64,256>(&b[g%2][0][0],p.b,p.n,p.pitch_b,n0,g*256);
+        asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+    };
+    float acc[Reuse][8]={};
+    issue(0);
+    for(int g=0;g<p.k/256;++g) {
+        asm volatile("ppu.cp.async.wait_all;" ::: "memory");
+        __syncthreads();
+        if(g+1<p.k/256) issue(g+1);
+        const auto& ar=a[g%2];const auto& br=b[g%2];
+        #pragma unroll
+        for(int half=0;half<2;++half) {
+            const int group=2*g+half;
+            const uint32_t bs[4]={scale_word(p.sb,n0+j,group),scale_word(p.sb,n0+j+1,group),
+                                  scale_word(p.sb,n0+j+8,group),scale_word(p.sb,n0+j+9,group)};
+            #pragma unroll
+            for(int part=0;part<4;++part) {
+                const int k=half*128+part*32+4*(lane%4),rB=16*warp+i;
+                #pragma unroll
+                for(int t=0;t<Reuse;++t) {
+                    const uint32_t as0=scale_word(p.sa,min(m0+16*t+i,p.m-1),group);
+                    const uint32_t as1=scale_word(p.sa,min(m0+16*t+i+8,p.m-1),group);
+                    float v[8];
+                    cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
+                        v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
+                        aligned_fragment<false>(ar[16*t+i],k),aligned_fragment<false>(ar[16*t+i+8],k),
+                        aligned_fragment<false>(ar[16*t+i],k+16),aligned_fragment<false>(ar[16*t+i+8],k+16),
+                        aligned_fragment<false>(br[rB],k),aligned_fragment<false>(br[rB],k+16),
+                        aligned_fragment<false>(br[rB+8],k),aligned_fragment<false>(br[rB+8],k+16),
+                        0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+                    #pragma unroll
+                    for(int r=0;r<8;++r)
+                        acc[t][r]+=(v[r]*exponent_scale((r/2)%2?as1:as0,part))*
+                                   exponent_scale(bs[(r/4)*2+r%2],part);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<Reuse;++t) {
+        #pragma unroll
+        for(int r=0;r<8;++r) {
+            const int m=m0+16*t+i+(r/2%2)*8,n=n0+j+(r/4)*8+r%2;
+            if(m<p.m) {
+                float sum=acc[t][r];
+                if(p.addend) sum+=float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
+                static_cast<Out*>(p.out)[m*p.pitch_d+n]=Out(sum);
+            }
+        }
+    }
+}
+
 // One warp computes four output columns. Each logical column occupies four
 // consecutive MMA columns, one per K32 slice of the same K128 group.
 // Four adjacent groups of four lanes therefore fetch a complete 128-byte

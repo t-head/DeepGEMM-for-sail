@@ -382,6 +382,24 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         DenseRuntime<BlockArgs>::run({{dim3(n/64,1),dim3(128),0},kind,fn,args});
         return;
     }
+    // One Segmented K256 row tile uses two K128 AIU requests in the ordinary
+    // path. A 256-byte panel covers both valid halves before the 128-byte
+    // physical hole, halving the number of copy commits and waits. The six
+    // released Engram N/K widths won for M=2..16. At the 25,600-column,
+    // K>=6144 width, M=17..48 also won: M<=32 retains separate row CTAs,
+    // while M=33..48 shares each B panel over three 16-row output tiles.
+    const bool segmented_k256_panel = packed && segmented && !a4 && !b4 &&
+        m>1 && m<=48 && n>=5120 && n%64==0 && k%256==0 &&
+        (m<=16 || (n>=25600 && k>=6144)) &&
+        x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
+        aligned(x,16) && aligned(w,16);
+    if (segmented_k256_panel) {
+        const int reuse = m<=32 ? 1 : 3;
+        const int row_tiles = (int(m)+15)/16;
+        const auto fn=fmt::format("aiu_k256_segmented_gemm<{}, {}>",output,reuse);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64,ceil_div(row_tiles,reuse)),dim3(128),0},kind,fn,args});
+        return;
+    }
     if (packed && ((m>48 && m<64 && n>=5120 && k>=4096) || mid_m_preparation) && n%64==0 &&
         aligned(x,a4 ? 8 : 16) && aligned(w,b4 ? 8 : 16) && d.is_contiguous() &&
         reinterpret_cast<uintptr_t>(d.data_ptr())%16==0 &&
