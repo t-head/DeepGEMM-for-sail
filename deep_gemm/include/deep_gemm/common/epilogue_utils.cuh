@@ -153,7 +153,8 @@ __device__ __forceinline__ void epilogue_no_tsm_float4(
             const uint32_t row = get<0>(tCcC(make_coord(_0{}, mm, _0{}), wm, _0{}));
             const uint32_t first_row = row_base + (row & ~(kRows - 1));
             auto address = [&](int wn, int r) {
-                const auto col = get<1>(tCcC(make_coord(_0{}, mm, _0{}), wm, wn + lane_column)) +
+                // The second row consumes the paired N atoms in reverse order.
+                const auto col = get<1>(tCcC(make_coord(_0{}, mm, _0{}), wm, wn + (lane_column ^ r))) +
                     (odd_lane ? 6 : 0);
                 return c_ptr + static_cast<size_t>(first_row + r) * STRIDE_CM + n_offset + col;
             };
@@ -177,28 +178,43 @@ __device__ __forceinline__ void epilogue_no_tsm_float4(
             CUTLASS_PRAGMA_UNROLL
             for (int wn = 0; wn < kVectors; wn += kRows) {
                 float4 fragment[kRows];
-                for_each(make_int_sequence<kRows>{}, [&](auto i) {
-                    const auto* a = raw_pointer_cast(accum(make_coord(_, mm, _0{}), wm, wn + i).data());
-                    const auto* b = raw_pointer_cast(accum(make_coord(_, mm, _1{}), wm, wn + i).data());
-                    const float x = __shfl_xor_sync(0xffffffffu, odd_lane ? a[0] : b[0], 1);
-                    const float y = __shfl_xor_sync(0xffffffffu, odd_lane ? a[1] : b[1], 1);
-                    fragment[i] = odd_lane ? float4{x, y, b[0], b[1]} : float4{a[0], a[1], x, y};
-                });
                 if constexpr (kPairRows) {
-                    // Lane bit 2 owns the adjacent row; exchange one float4.
-                    const bool upper = (threadIdx.x & 4) != 0;
-                    const auto send = upper ? fragment[0] : fragment[1];
-                    const float4 peer{__shfl_xor_sync(0xffffffffu, send.x, 4),
-                                      __shfl_xor_sync(0xffffffffu, send.y, 4),
-                                      __shfl_xor_sync(0xffffffffu, send.z, 4),
-                                      __shfl_xor_sync(0xffffffffu, send.w, 4)};
-                    if (upper) fragment[0] = peer;
-                    else fragment[1] = peer;
+                    for_each(make_int_sequence<kRows>{}, [&](auto i) {
+                        constexpr int atom = decltype(i)::value;
+                        const auto* left = raw_pointer_cast(accum(make_coord(_, mm, _0{}), wm, wn + i).data());
+                        const auto* right = raw_pointer_cast(accum(make_coord(_, mm, _1{}), wm, wn + i).data());
+                        float x = odd_lane ? right[0] : left[0];
+                        float y = odd_lane ? right[1] : left[1];
+                        // Atom 1 swaps rows first, then combines both peers in one XOR5.
+                        if constexpr (atom == 1) {
+                            x = __shfl_xor_sync(0xffffffffu, x, 4);
+                            y = __shfl_xor_sync(0xffffffffu, y, 4);
+                        }
+                        constexpr int peer_mask = atom == 0 ? 1 : 5;
+                        const float peer_x = __shfl_xor_sync(0xffffffffu, odd_lane ? left[0] : right[0], peer_mask);
+                        const float peer_y = __shfl_xor_sync(0xffffffffu, odd_lane ? left[1] : right[1], peer_mask);
+                        fragment[i] = odd_lane ? float4{peer_x, peer_y, x, y} : float4{x, y, peer_x, peer_y};
+                    });
+                } else {
+                    for_each(make_int_sequence<kRows>{}, [&](auto i) {
+                        const auto* a = raw_pointer_cast(accum(make_coord(_, mm, _0{}), wm, wn + i).data());
+                        const auto* b = raw_pointer_cast(accum(make_coord(_, mm, _1{}), wm, wn + i).data());
+                        const float x = __shfl_xor_sync(0xffffffffu, odd_lane ? a[0] : b[0], 1);
+                        const float y = __shfl_xor_sync(0xffffffffu, odd_lane ? a[1] : b[1], 1);
+                        fragment[i] = odd_lane ? float4{x, y, b[0], b[1]} : float4{a[0], a[1], x, y};
+                    });
                 }
                 CUTLASS_PRAGMA_UNROLL
                 for (int r = 0; r < kRows; ++r) {
                     const auto old = previous[wn + r];
-                    const auto data = fragment[r];
+                    const float4 data = [&] {
+                        if constexpr (kPairRows) {
+                            // Match the N-atom permutation used by address().
+                            return lane_column == r ? fragment[0] : fragment[1];
+                        } else {
+                            return fragment[r];
+                        }
+                    }();
                     const float4 value{old.x + data.x, old.y + data.y, old.z + data.z, old.w + data.w};
                     if constexpr (kPairRows) {
                         asm volatile("ppu.st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};"

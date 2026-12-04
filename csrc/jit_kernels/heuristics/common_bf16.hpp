@@ -575,11 +575,24 @@ ConfigResult get_best_configs(int m, int n, int k, int num_groups, int num_sms,
                         warp_m, warp_n, best_num_stages, best_smem_config};
 }
 
+inline int estimate_k_grouped_resident_ctas(const hggcDeviceProp& prop,
+                                   int bm, int bn, int bk, int wm, int wn, int stages) {
+    const int smem = static_cast<int>(gemm_smem_total_size(2, stages, bm, bn, bk));
+    if (smem > prop.sharedMemPerBlockOptin)
+        return 0;
+    return estimate_gemm_occupancy(
+        bm, bn, bk, wm, wn, bk, smem, 16, 16, 32,
+        prop.sharedMemPerMultiprocessor, prop.maxThreadsPerBlock,
+        prop.maxThreadsPerMultiProcessor / prop.warpSize,
+        prop.regsPerMultiprocessor / prop.warpSize).occ;
+}
+
 // Compare persistent CTA work while keeping the baseline K pipeline.
 inline ConfigResult select_k_grouped_tiles(
         int m, int n, int sum_k, const std::vector<int>& ks, int num_sms, ConfigResult best) {
     const auto prop = device_runtime->get_prop();
-    const int groups = static_cast<int>(std::count_if(ks.begin(), ks.end(), [](int k) { return k > 0; }));
+    // Active groups have K > 0.
+    const int active_group_count = static_cast<int>(std::count_if(ks.begin(), ks.end(), [](int k) { return k > 0; }));
     constexpr int warp_size = 32;
     constexpr int max_registers_per_thread = 256;
     const int max_warps = std::min(prop->maxThreadsPerMultiProcessor / warp_size,
@@ -603,7 +616,7 @@ inline ConfigResult select_k_grouped_tiles(
         const int64_t full_rounds = tiles_per_group / sms;
         const int tail_ctas = static_cast<int>(tiles_per_group % sms);
         std::vector<int64_t> k_iters(sms, full_rounds * (sum_k / bk));
-        std::vector<int64_t> output_tiles(sms, full_rounds * groups);
+        std::vector<int64_t> output_tiles(sms, full_rounds * active_group_count);
         // KGroupedScheduler assigns linear tile indices modulo gridDim.x.
         // Empty groups still advance those indices, but contribute no work.
         int first_cta = 0;
@@ -636,7 +649,7 @@ inline ConfigResult select_k_grouped_tiles(
             // Full tiles retain the vector epilogue used by this candidate family.
             if (m % bm != 0 || n % bn != 0)
                 continue;
-            const int64_t ctas = ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn) * groups;
+            const int64_t ctas = ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn) * active_group_count;
             const int sms = static_cast<int>(std::min<int64_t>(num_sms, ctas));
             const auto candidate_cost = cost(sms, bm, bn, warp_tile, warp_tile);
             if (candidate_cost.mma_work_per_warp <= best_cost.mma_work_per_warp &&
@@ -661,8 +674,6 @@ inline ConfigResult get_k_grouped_configs(int m, int n, int sum_k, int max_k,
     if (from_runtime_lut || std::get<3>(baseline) != 64)
         return baseline;
     auto config = select_k_grouped_tiles(m, n, sum_k, ks, num_sms, baseline);
-    if (!is_ppu1v5_device())
-        return config;
 
     const auto prop = device_runtime->get_prop();
     auto& [sms, bm, bn, bk, wm, wn, stages, smem_config] = config;
@@ -679,12 +690,36 @@ inline ConfigResult get_k_grouped_configs(int m, int n, int sum_k, int max_k,
 
     // S=2 waits for all committed copy groups; S=3 may leave one pending.
     // The current sweep supports S2/S3 candidates, not a universal upper bound.
-    const int base_ctas = resident_ctas(2);
-    if (base_ctas == 0)
+    const int stage2_resident_ctas = resident_ctas(2);
+    if (stage2_resident_ctas > 0) {
+        stages = max_k > bk && resident_ctas(3) == stage2_resident_ctas ? 3 : 2;
+        smem_config = {static_cast<int>(gemm_smem_total_size(2, stages, bm, bn, bk)), 128, 0};
+    }
+
+    // Only two long-K candidate families survived the full regression matrix.
+    if (max_k < 2048)
         return config;
-    stages = max_k > bk && resident_ctas(3) == base_ctas ? 3 : 2;
-    smem_config = {static_cast<int>(gemm_smem_total_size(2, stages, bm, bn, bk)), 128, 0};
-    return config;
+    if (static_cast<int64_t>(bm) * bn <= 4096) {
+        if (stages != 2 || estimate_k_grouped_resident_ctas(*prop, bm, bn, bk, wm, wn, 3) == 0)
+            return config;
+        stages = 3;
+        smem_config = {static_cast<int>(gemm_smem_total_size(2, 3, bm, bn, bk)), 128, 0};
+        return config;
+    }
+
+    const bool use_128x128_cta = std::min(m, n) == 128 && std::max(m, n) >= 4096 &&
+        ((bm == 128 && bn == 256) || (bm == 256 && bn == 128));
+    if (!use_128x128_cta || estimate_k_grouped_resident_ctas(*prop, 128, 128, bk, 64, 64, stages) == 0)
+        return config;
+
+    // Active groups have K > 0.
+    const int active_group_count = static_cast<int>(std::count_if(
+        ks.begin(), ks.end(), [](int k) { return k > 0; }));
+    const int64_t tiles_per_group = ceil_div<int64_t>(m, 128) * ceil_div<int64_t>(n, 128);
+    const int candidate_num_sms = static_cast<int>(std::min<int64_t>(num_sms, tiles_per_group * active_group_count));
+    const int candidate_smem_bytes = static_cast<int>(gemm_smem_total_size(2, stages, 128, 128, bk));
+    return ConfigResult{candidate_num_sms, 128, 128, bk, 64, 64, stages,
+                        {candidate_smem_bytes, 128, 0}};
 }
 
 inline ConfigResult get_k_grouped_device_configs(int m, int n, int num_groups, int num_sms) {
@@ -700,18 +735,8 @@ inline ConfigResult get_k_grouped_device_configs(int m, int n, int num_groups, i
             ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn) * num_groups));
     }
     const auto prop = device_runtime->get_prop();
-    const auto resident_ctas = [&](int candidate_stages) {
-        const auto smem = gemm_smem_total_size(2, candidate_stages, bm, bn, bk);
-        if (smem > prop->sharedMemPerBlockOptin)
-            return 0;
-        return estimate_gemm_occupancy(
-            bm, bn, bk, wm, wn, bk, smem, 16, 16, 32,
-            prop->sharedMemPerMultiprocessor, prop->maxThreadsPerBlock,
-            prop->maxThreadsPerMultiProcessor / prop->warpSize,
-            prop->regsPerMultiprocessor / prop->warpSize).occ;
-    };
-    const int base_ctas = resident_ctas(2);
-    stages = base_ctas > 0 && resident_ctas(3) == base_ctas ? 3 : 2;
+    const int stage2_resident_ctas = estimate_k_grouped_resident_ctas(*prop, bm, bn, bk, wm, wn, 2);
+    stages = stage2_resident_ctas > 0 && estimate_k_grouped_resident_ctas(*prop, bm, bn, bk, wm, wn, 3) == stage2_resident_ctas ? 3 : 2;
     smem_config = {static_cast<int>(gemm_smem_total_size(2, stages, bm, bn, bk)), 128, 0};
     return config;
 }

@@ -259,7 +259,7 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_impl(const KGroupedGemmArgs 
         // Epilogue: reuse fused MoE's no-TSM store with FP32 beta=1.
         using TCcC = decltype(tCcC);
         if constexpr (cute::is_same_v<AccT, float> && cute::is_same_v<DstT, float> &&
-                      SHAPE_N % 4 == 0 && size<0,2>(TCcC{}) == 2) {
+                      SHAPE_N % 4 == 0 && size<0,2>(TCcC{}) == 2 && size<2>(TCcC{}) > 1) {
             // A partial output shape can still contain complete vectorizable CTAs.
             // Compile-time divisibility keeps the existing full-shape path unchanged.
             if ((SHAPE_M % BLOCK_M == 0 || num_valid_rows == BLOCK_M) &&
