@@ -267,6 +267,16 @@ GroupedContiguous,data_type:bf16,groups:32,m:8192,n:2048,k:2048,distribution:uni
 # Optional C with row IDs and prefix sums, including repeated in-place accumulation.
 GroupedContiguous,data_type:bf16,groups:4,m:479,n:256,k:256,distribution:[119,0,247,113],bf16_regression:accumulation,configs:[1,128,128,64,32,32,3],c_offset:1
 GroupedContiguous,data_type:bf16,groups:5,m:143,n:456,k:192,distribution:[0,3,139,1,0],bf16_regression:accumulation,configs:[1,128,256,64,32,64,2],use_psum_layout:1
+GroupedContiguous,data_type:bf16,groups:3,m:146,n:136,k:72,distribution:[17,0,129],bf16_regression:accumulation,configs:[1,64,64,64,32,16,2],use_psum_layout:1
+GroupedContiguous,data_type:bf16,groups:3,m:146,n:200,k:128,distribution:[17,0,129],bf16_regression:accumulation,configs:[1,128,128,32,64,16,2],b_layout:mn_major,use_psum_layout:1
+# Short K with an N tail, and a warp tile spanning two AIU strips.
+GroupedContiguous,data_type:bf16,groups:5,m:143,n:456,k:128,distribution:[0,3,139,1,0],bf16_regression:accumulation,configs:[1,256,64,64,64,32,2],use_psum_layout:1
+GroupedContiguous,data_type:bf16,groups:3,m:270,n:136,k:136,distribution:[7,0,263],bf16_regression:accumulation,configs:[1,128,64,32,64,32,3],use_psum_layout:1
+
+# Direct C reads from an offset in-place view.
+GroupedContiguous,data_type:bf16,groups:3,m:146,n:256,k:256,distribution:[17,0,129],bf16_regression:accumulation,d_offset:1,accumulation_modes:["alias","alias"],use_psum_layout:1
+# An odd row stride forces direct reads, including a separate C after two in-place updates.
+GroupedContiguous,data_type:bf16,groups:3,m:146,n:137,k:64,distribution:[17,0,129],bf16_regression:accumulation
 
 # Transposed B with N/K tails and an empty expert.
 GroupedContiguous,data_type:bf16,groups:3,m:146,n:136,k:72,distribution:[17,0,129],bf16_regression:layout,b_layout:mn_major,c_offset:1,accumulation_modes:["overwrite","separate","alias"]
