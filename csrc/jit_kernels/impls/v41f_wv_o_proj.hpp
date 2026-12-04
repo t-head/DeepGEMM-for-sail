@@ -1,0 +1,152 @@
+#pragma once
+
+#include <torch/extension.h>
+#include <deep_gemm/common/profiling_interface.cuh>
+
+#include "../../jit/compiler.hpp"
+#include "../../jit/kernel_runtime.hpp"
+#include "../heuristics/v41f_wv_o_proj.hpp"
+
+namespace deep_gemm::v41f_projection {
+
+struct ProjectionArgs {
+    ProjectionPlan plan;
+    LaunchArgs launch_args;
+    int m;
+    const void* x;
+    const float* x_scale;
+    const void* wv_weight;
+    const float* wv_scale;
+    const void* o_weight;
+    const float* o_scale;
+    void* mid_bf16;
+    void* mid_fp8;
+    float* mid_scale;
+    void* y;
+};
+
+class Runtime final : public LaunchRuntime<Runtime> {
+public:
+    using Args = ProjectionArgs;
+
+    static auto compile_key(const Args& args) {
+        const auto& p = args.plan;
+        return std::tuple_cat(p.wv.key(), p.o.key(),
+                              std::make_tuple(p.threads, p.wv_group_rows, p.o_group_rows,
+                                              p.split_wv_tail, p.split_o_tail, p.prefetch_mask,
+                                              p.row_fringe, p.balance_o, p.group_o_columns,
+                                              p.quant_row_threads, p.packed_amax));
+    }
+
+    static std::string generate_impl(const Args& args) {
+        const auto& p = args.plan;
+        return fmt::format(R"(
+#include <deep_gemm/impls/v41f_wv_o_proj.cuh>
+extern "C" __global__ __launch_bounds__({12})
+void v41f_wv_o_proj(int m, const void* x, const float* x_scale,
+                   const void* wv, const float* wv_scale, const void* wo, const float* wo_scale,
+                   void* mid_bf16, void* mid_fp8, float* mid_scale, void* y) {{
+    extern __shared__ __align__(128) char smem[];
+    deep_gemm::v41f_projection::run<{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {10}, {11}, {12}, {13}, {14}, {15}, {16}, {17}, {18}, {19}, {20}, {21}, {22}>(
+        m, x, x_scale, wv, wv_scale, wo, wo_scale, mid_bf16, mid_fp8, mid_scale, y, smem);
+}}
+)", p.wv.m, p.wv.n, p.wv.k, p.wv.warp_m, p.wv.warp_n, p.wv.stages,
+            p.o.m, p.o.n, p.o.k, p.o.warp_m, p.o.warp_n, p.o.stages,
+            p.threads, p.wv_group_rows, p.o_group_rows, p.split_wv_tail, p.split_o_tail,
+            p.prefetch_mask, p.row_fringe, p.balance_o, p.group_o_columns, p.quant_row_threads, p.packed_amax);
+    }
+
+    static int resident_blocks_per_cu(const KernelHandle& kernel, const LaunchArgs& args) {
+        int blocks = 0;
+#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
+        DG_HGGC_RUNTIME_CHECK(hggcFuncSetAttribute(
+            kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, args.smem_size));
+        DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks, kernel, args.block_dim.x, args.smem_size));
+#else
+        DG_HGGC_DRIVER_CHECK(lazy_hgFuncSetAttribute(
+            kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, args.smem_size));
+        DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks, kernel, args.block_dim.x, args.smem_size));
+#endif
+        return blocks;
+    }
+
+    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, const Args& args) {
+        LaunchAttrHandle attr{};
+#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
+        attr.id = hggcLaunchAttributeCooperative;
+        attr.val.cooperative = 1;
+#else
+        attr.id = HG_LAUNCH_ATTRIBUTE_COOPERATIVE;
+        attr.value.cooperative = 1;
+#endif
+        config.attrs = &attr;
+        config.numAttrs = 1;
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.m, args.x, args.x_scale,
+            args.wv_weight, args.wv_scale, args.o_weight, args.o_scale,
+            args.mid_bf16, args.mid_fp8, args.mid_scale, args.y));
+    }
+};
+
+inline const HGCCCompiler& projection_hgcc() {
+    // Scope the measured scheduling flags and their cache signature to this operator.
+    static const auto compiler = [] {
+        HGCCCompiler configured;
+        configured.flags +=
+            " -Xllvm -ppu-blksync-nb-schedule-boundary=true -Xllvm -ppu-adjust-tsm-valu-war=13"
+            " -Xllvm -ppu-reassign-subregs=true -Xllvm -ppu-pref-fma-reuse=true -Xllvm -ppu-pref-mma-reuse=true";
+        return configured;
+    }();
+    return compiler;
+}
+
+inline void launch_projection(ProjectionArgs& args, int cus) {
+    const auto kernel = get_env<int>("DG_JIT_USE_HGRTC", 0)
+        ? compiler->build_cached<Runtime>("v41f_wv_o_proj", args)
+        : projection_hgcc().build_cached<Runtime>("v41f_wv_o_proj", args);
+    const int resident = Runtime::resident_blocks_per_cu(kernel->kernel, args.launch_args);
+    TORCH_CHECK(resident > 0, "v41f_wv_o_proj: cooperative grid has no resident blocks");
+    const auto& plan = args.plan;
+    // A cooperative grid must fit on the device without waiting for another CTA.
+    args.launch_args.grid_dim = dim3(std::min(cus * resident, plan.tile_count));
+    if (get_env<int>("show_log", 0)) {
+        const auto tile = [](const Tile& t) {
+            return fmt::format("{}x{}x{} warp={}x{} stages={}", t.m, t.n, t.k, t.warp_m, t.warp_n, t.stages);
+        };
+        fmt::print("[DeepGemm] v41f_wv_o_proj M={} path=cooperative plan={} Wv=[{}] O=[{}] "
+                   "grid={} threads={} smem={} resident_blocks_per_cu={} CUs={} "
+                   "row_groups={}/{} prefetch_mask={} split_tail={}/{} row_fringe={} "
+                   "balanced_o={} grouped_o_columns={} quant_row_threads={} packed_amax={}\n",
+                   args.m, plan.tuned ? "tuned" : "general", tile(plan.wv), tile(plan.o),
+                   args.launch_args.grid_dim.x, plan.threads, plan.smem, resident, cus,
+                   plan.wv_group_rows, plan.o_group_rows, plan.prefetch_mask,
+                   plan.split_wv_tail, plan.split_o_tail, plan.row_fringe, plan.balance_o,
+                   plan.group_o_columns, plan.quant_row_threads, plan.packed_amax);
+    }
+    DgProfParam profile;
+    if (profiling_enabled()) {
+        profile = DgProfParam("V41fWvOProj", "fp8");
+        profile.add_params("quant_type", "channel");
+        profile.add_params("m", args.m);
+    }
+    auto profiling_guard = show_gemm_ut(profile);
+    Runtime::launch(kernel, args);
+}
+
+inline void run_projection(const ProjectionPlan& plan, int m, int cus,
+        const std::pair<torch::Tensor, torch::Tensor>& x,
+        const std::pair<torch::Tensor, torch::Tensor>& wv_weight,
+        const std::pair<torch::Tensor, torch::Tensor>& o_weight, const torch::Tensor& y) {
+    const auto mid_bf16 = at::empty({m, 8192}, x.first.options().dtype(torch::kBFloat16));
+    const auto mid_fp8 = at::empty({m, 8192}, x.first.options());
+    const auto mid_scale = at::empty({m, 1}, x.first.options().dtype(torch::kFloat32));
+    ProjectionArgs args{plan, {dim3(cus), dim3(plan.threads), plan.smem}, m,
+        x.first.data_ptr(), x.second.data_ptr<float>(),
+        wv_weight.first.data_ptr(), wv_weight.second.data_ptr<float>(),
+        o_weight.first.data_ptr(), o_weight.second.data_ptr<float>(), mid_bf16.data_ptr(),
+        mid_fp8.data_ptr(), mid_scale.data_ptr<float>(), y.data_ptr()};
+    launch_projection(args, cus);
+}
+
+} // namespace deep_gemm::v41f_projection

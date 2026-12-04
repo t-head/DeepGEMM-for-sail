@@ -140,7 +140,7 @@ from ._C import (
     int8_paged_sparse_mqa_logits,
 )
 
-from ._C import epilogue
+from ._C import epilogue, experimental
 
 _C.init(
     os.path.dirname(os.path.abspath(__file__)), # Library root directory path

@@ -1,0 +1,266 @@
+import pytest
+import torch
+
+import deep_gemm
+from deep_gemm.testing import bench
+
+
+def fp8_operand(shape, generator, row_scales=None):
+    values = torch.randn(shape, generator=generator).clamp(-4, 4).to(torch.float8_e4m3fn)
+    scales = torch.rand((shape[0], 1), generator=generator) * 0.08 + 0.02
+    if row_scales is not None:
+        scales[:len(row_scales), 0] = torch.tensor(row_scales)
+    return values, scales
+
+
+def normalize(values, weight, eps, multiplier=1, *, keep_fp32=False):
+    values = values.float()
+    inverse = (values.square().mean(dim=-1, keepdim=True) + eps).rsqrt()
+    normalized = (values * inverse) * (weight.float() * multiplier)
+    return normalized if keep_fp32 else normalized.bfloat16()
+
+
+def gemm_reference(a, b):
+    return ((a[0].float() @ b[0].float().T) * a[1] * b[1].T).bfloat16()
+
+
+def cache_reference(kv, weight, cos_sin, positions, eps, *, keep_fp32=False):
+    kv = normalize(kv, weight, eps, keep_fp32=keep_fp32).float()
+    cos, sin = cos_sin[positions.long()].chunk(2, dim=-1)
+    even, odd = kv[:, 448::2].clone(), kv[:, 449::2].clone()
+    if keep_fp32:
+        kv[:, 448::2] = torch.addcmul(even * cos, odd, sin, value=-1)
+        kv[:, 449::2] = torch.addcmul(odd * cos, even, sin)
+    else:
+        kv[:, 448::2] = (even * cos - odd * sin).bfloat16().float()
+        kv[:, 449::2] = (even * sin + odd * cos).bfloat16().float()
+    groups = kv.view(-1, 16, 32)
+    mantissa, exponent = torch.frexp(groups.abs().amax(dim=-1))
+    # 448 = 0.875 * 2**9. Compare mantissas to handle exact FP32 scale boundaries.
+    exp = (exponent - 9 + (mantissa > 0.875)).clamp_min(-13)
+    exp = torch.where(mantissa == 0, -13, exp)
+    payload = (groups * (-exp).exp2().unsqueeze(-1)).to(torch.float8_e4m3fn)
+    return payload.view(torch.uint8).flatten(1), (exp + 127).to(torch.uint8)
+
+
+def require_m890():
+    if not torch.cuda.is_available() or not torch.cuda.get_device_name().startswith("ZW-M890"):
+        pytest.skip("requires PPU1.5")
+
+
+@pytest.mark.parametrize("n", [32768, 36864])
+@pytest.mark.parametrize("m", [7, 32, 33, 64, 129])
+def test_v41f_qkv_lora(n, m):
+    require_m890()
+    run_case(m, n, check_replay=m in (32, 129))
+
+
+def test_v41f_qkv_lora_general(monkeypatch):
+    require_m890()
+    monkeypatch.setenv("DG_V41F_QKV_LORA_GENERAL", "1")
+    run_case(320, 36864, check_replay=True)
+
+
+def test_v41f_qkv_lora_prefill_tail():
+    require_m890()
+    run_case(513, 32768, check_replay=True)
+
+
+def test_v41f_qkv_lora_mega_mhc():
+    require_m890()
+    run_case(129, 36864, cos_rows=73, cache_pages=10, slots_per_page=17,
+             page_stride_bytes=8988, eps=1e-5, check_replay=True, check_producer=True)
+
+
+def test_v41f_qkv_lora_factored_rms_overflow():
+    require_m890()
+    m, n = 129, 32768
+
+    def first_element_pair(rows, columns, scale):
+        values = torch.zeros((rows, columns), dtype=torch.bfloat16, device="cuda")
+        values[0, 0] = 1
+        scales = torch.full((rows, 1), scale, dtype=torch.float32, device="cuda")
+        return values.to(torch.float8_e4m3fn), scales
+
+    x = first_element_pair(m, 5120, 1e19)
+    w_a = first_element_pair(1792, 5120, 1.)
+    w_b = first_element_pair(n, 1280, 1.)
+    norm_q = torch.full((1280,), 1e20, dtype=torch.bfloat16, device="cuda")
+    norm_kv = torch.ones(512, dtype=torch.bfloat16, device="cuda")
+    unused = torch.full((m,), -1, dtype=torch.int32, device="cuda")
+    rope = torch.zeros((1, 64), device="cuda")
+    q = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+    cache = torch.empty((1, 1, 1, 528), dtype=torch.uint8, device="cuda")
+
+    # The raw projected value times the weight overflows, but RMS-normalizing first is finite.
+    deep_gemm.experimental.v41f_qkv_lora(x, w_a, w_b, norm_q, norm_kv, unused, rope, unused, q, cache, 1e-6)
+    torch.testing.assert_close(q[0, 0].float(), norm_q[0].float() * (2 * 1280 ** 0.5), rtol=0.01, atol=0.)
+    assert q.count_nonzero() == 1
+
+
+def replay_v41f_qkv_lora(case, *, check_accuracy, benchmark=False):
+    if case["data_type"] != torch.float8_e4m3fn:
+        raise ValueError("V41fQkvLora requires data_type:fp8")
+    return run_case(
+        case["m"], case["n"], cos_rows=case.get("cos_rows"), cache_pages=case.get("cache_pages"),
+        slots_per_page=case.get("slots_per_page", 8), page_stride_bytes=case.get("page_stride_bytes"),
+        eps=case.get("eps", 1e-6), check_accuracy=check_accuracy, benchmark=benchmark,
+    )
+
+
+def run_case(m, n, *, cos_rows=None, cache_pages=None, slots_per_page=8,
+             page_stride_bytes=None, eps=1e-6, check_accuracy=True, check_replay=False,
+             check_producer=False, benchmark=False):
+    generator = torch.Generator().manual_seed(41)
+    x = fp8_operand((m, 5120), generator, row_scales=[0., 1e-6][:m])
+    w_a = fp8_operand((1792, 5120), generator)
+    w_b = fp8_operand((n, 1280), generator)
+    w_q_norm = (torch.rand(1280, generator=generator) + 0.5).bfloat16()
+    w_kv_norm = (torch.rand(512, generator=generator) + 0.5).bfloat16()
+    cos_rows = m if cos_rows is None else cos_rows
+    positions = torch.arange(m, dtype=torch.int32).flip(0).remainder(cos_rows)
+    angles = torch.randn((cos_rows, 32), generator=generator)
+    cos_sin = torch.cat((angles.cos(), angles.sin()), dim=-1)
+
+    page_slots = slots_per_page
+    page_count = (m + page_slots - 1) // page_slots if cache_pages is None else cache_pages
+    capacity = page_count * page_slots
+    page_stride = 528 * page_slots + 12 if page_stride_bytes is None else page_stride_bytes
+    sentinels = min(2, m - 1)
+    num_slots = min(capacity, m - sentinels)
+    slots = torch.full((m,), -1, dtype=torch.int32)
+    selected_slots = torch.linspace(0, min(capacity, 2 ** 31) - 1, steps=num_slots, dtype=torch.float64)
+    slots[:num_slots] = selected_slots.to(torch.int32)[torch.randperm(num_slots, generator=generator)]
+    if sentinels == 2 and capacity < 2 ** 31:
+        slots[-1] = capacity
+    backing = torch.full((page_count, page_stride), 0xA5, device="cuda", dtype=torch.uint8)
+    cache = backing.as_strided((page_count, page_slots, 1, 528), (page_stride, 528, 528, 1))
+    if check_accuracy:
+        q_storage = torch.empty(m * n + 128, device="cuda", dtype=torch.bfloat16)
+        q = q_storage[:m * n].view(m, n)
+        q.fill_(float("nan"))
+        q_guard = q_storage[m * n:]
+        q_guard.fill_(1024)
+    else:
+        q = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    operands = [tuple(t.cuda() for t in pair) for pair in (x, w_a, w_b)]
+    row_args = [t.cuda() for t in (w_q_norm, w_kv_norm, positions, cos_sin, slots)]
+
+    def run():
+        deep_gemm.experimental.v41f_qkv_lora(*operands, *row_args, q, cache, eps)
+
+    def report_benchmark():
+        elapsed = bench(run)
+        print(f" > Perf (M={m}, N={n}): {elapsed * 1e6:.2f} us")
+
+    if not check_accuracy:
+        return report_benchmark() if benchmark else run()
+
+    a_reference = gemm_reference(x, w_a).float()
+    projected = torch.empty((m, 1792), device="cuda", dtype=torch.bfloat16)
+    deep_gemm.fp8_gemm_nt(operands[0], operands[1], projected)
+    a = projected.cpu()
+    a_error = (a.float() - a_reference).norm() / a_reference.norm().clamp_min(1e-10)
+    assert a_error < 0.006, a_error
+    keep_fp32 = m > 128
+    qa = normalize(a[:, :1280], w_q_norm, eps, multiplier=2, keep_fp32=keep_fp32).float()
+    maximum = qa.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
+    qa_fp8 = (qa * (maximum.reciprocal() * 448)).to(torch.float8_e4m3fn)
+    q_reference = gemm_reference((qa_fp8, maximum * (1 / 448)), w_b).float()
+    q_from_reference_qa = torch.empty_like(q)
+    deep_gemm.fp8_gemm_nt((qa_fp8.cuda(), (maximum * (1 / 448)).cuda()), operands[2], q_from_reference_qa)
+    expected_q = q_from_reference_qa.cpu().float()
+    assert (q_reference - expected_q).norm() < 0.004 * q_reference.norm().clamp_min(1e-10)
+    expected_kv, expected_scale = cache_reference(a[:, 1280:], w_kv_norm, cos_sin, positions, eps,
+                                                  keep_fp32=keep_fp32)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    stream.synchronize()
+    eager_q, eager_cache = q.cpu().clone(), backing.cpu().clone()
+    assert torch.isfinite(eager_q).all()
+    for sl in (slice(0, 32768), slice(32768, n)):
+        if sl.start != sl.stop:
+            actual, expected = eager_q[:, sl].float(), expected_q[:, sl]
+            relative_error = (actual - expected).norm() / expected.norm().clamp_min(1e-10)
+            assert relative_error < 0.01, relative_error
+    assert eager_q[0].count_nonzero() == 0
+
+    untouched = torch.ones_like(eager_cache, dtype=torch.bool)
+    valid_slots = slots[:num_slots].long()
+    page_ids, page_offsets = valid_slots // page_slots, valid_slots % page_slots
+    cache_view = eager_cache.as_strided((page_count, page_slots, 1, 528), (page_stride, 528, 528, 1))
+    actual = cache_view[page_ids, page_offsets, 0]
+    for page, col in zip(page_ids.tolist(), page_offsets.tolist()):
+        start = col * 528
+        untouched[page, start:start + 528] = False
+    assert torch.all(eager_cache[untouched] == 0xA5)
+    assert torch.equal(actual[:, 512:], expected_scale[:num_slots])
+    assert torch.equal(actual[:2, :512], expected_kv[:min(2, num_slots)])
+
+    # The SWA consumer addresses slots independently and expands the UE8M0
+    # exponent before consuming the E4M3 data.
+    exponents = (actual[:, 512:].float() - 127).exp2().unsqueeze(-1)
+    actual_kv = actual[:, :512].contiguous().view(torch.float8_e4m3fn).float().view(-1, 16, 32)
+    reference_kv = expected_kv[:num_slots].contiguous().view(torch.float8_e4m3fn).float().view(-1, 16, 32)
+    # FP32 reduction order can move a value across an FP8 rounding boundary.
+    errors = ((actual_kv - reference_kv) * exponents).flatten(1).norm(dim=1)
+    assert torch.all(errors <= 0.02 * (reference_kv * exponents).flatten(1).norm(dim=1))
+
+    if benchmark:
+        report_benchmark()
+
+    if check_replay:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+        q.fill_(float("nan"))
+        backing.fill_(0xA5)
+        graph.replay()
+        assert torch.equal(q.cpu(), eager_q)
+        assert torch.equal(backing.cpu(), eager_cache)
+
+        # Update tensors in place so the captured pointers and capacities stay fixed.
+        operands[0][0].view(torch.uint8).copy_(operands[0][0].view(torch.uint8).flip(0))
+        if m == 1:
+            operands[0][0].view(torch.uint8).fill_(0x38)
+            operands[0][1].fill_(0.125)
+        row_args[2].add_(1).remainder_(cos_rows)
+        row_args[4].copy_(row_args[4].roll(1))
+        backing.fill_(0xA5)
+        run()
+        new_q, new_cache = q.clone(), backing.clone()
+        assert not torch.equal(new_q.cpu(), eager_q)
+        assert not torch.equal(new_cache.cpu(), eager_cache)
+        q.fill_(float("nan"))
+        backing.fill_(0xA5)
+        graph.replay()
+        assert torch.equal(q, new_q)
+        assert torch.equal(backing, new_cache)
+
+    if check_producer:
+        from test_mega_mhc import make_case
+
+        mhc_args, mhc_outputs, _ = make_case(
+            tokens=m, hidden=5120, sf_layout="token", store_bf16=False, mode="shifted")
+        deep_gemm.mega_mhc(**mhc_args, **mhc_outputs)
+        operands[0] = mhc_outputs["y_fp8"], mhc_outputs["y_token_sf"]
+        # A sparse Q-B fixture gives distinct column markers on both sides of
+        # the main/indexer boundary and detects a write-back permutation.
+        columns = [0, 32767] if n == 32768 else [0, 32767, 32768, n - 1]
+        rows = torch.zeros((n, 1280), dtype=torch.float32)
+        rows[columns, 17] = torch.arange(1, len(columns) + 1, dtype=torch.float32)
+        weights = rows.to(torch.float8_e4m3fn).cuda(), torch.ones_like(operands[2][1])
+        operands[2] = weights
+        backing.fill_(0xA5)
+        run()
+        q_columns = q[:, columns]
+        assert q.count_nonzero() == q_columns.count_nonzero()
+        assert q_columns[:, 0].count_nonzero() > 0
+        expected = (q_columns[:, :1].float() * torch.arange(
+            1, len(columns) + 1, device=q.device)).bfloat16()
+        torch.testing.assert_close(q_columns, expected, rtol=0.008, atol=0)
+
+    assert torch.all(q_guard == 1024)
