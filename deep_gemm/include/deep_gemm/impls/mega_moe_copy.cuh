@@ -9,6 +9,22 @@
 
 namespace deep_gemm::mega_moe_common {
 
+// Copy and scale reshape use the same rank prefixes and token slots.
+template <uint32_t NumRanks, uint32_t TopK>
+__device__ __forceinline__ layout::TokenSrcMetadata load_route_source(
+    const uint32_t* tokens, const uint32_t* rank_prefix, uint32_t expert, uint32_t row, uint32_t capacity) {
+    static_assert(is_supported_megamoe_rank_count(NumRanks));
+    uint32_t rank = 0;
+    for (uint32_t step = NumRanks / 2; step; step /= 2) {
+        const uint32_t next = rank + step;
+        if (row >= rank_prefix[next - 1]) rank = next;
+    }
+    const uint32_t begin = rank ? rank_prefix[rank - 1] : 0;
+    const uint64_t slot = (uint64_t(expert) * NumRanks + rank) * capacity + row - begin;
+    const uint32_t route = __ldbl(tokens + slot);
+    return {rank, route / TopK, route % TopK};
+}
+
 // Copy CTAs reuse GEMM shared storage for the current M-block's rank metadata.
 template <uint32_t BlockM, uint32_t NumRanks>
 struct alignas(16) CopyRankMetadataShared {
@@ -21,10 +37,10 @@ struct alignas(16) CopyRankMetadataShared {
 // including packed FP4 rows.
 template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t RowBytes,
-          uint32_t SourceCapacity, uint32_t TopK, class SchedulerArguments>
+          uint32_t TopK, class SchedulerArguments>
 __device__ __forceinline__ void build_copy_row_map(
     const SchedulerArguments& sched, uint32_t expert_local,
-    uint32_t m_block_in_expert, uint32_t generation,
+    uint32_t m_block_in_expert, uint32_t generation, uint32_t capacity,
     CopyRankMetadataShared<BlockM, NumRanks>& metadata) {
     const auto* token_topk = sched.dispatch_token_topk +
         (generation & 1u) * (sched.staging.tokens / sizeof(uint32_t));
@@ -39,19 +55,11 @@ __device__ __forceinline__ void build_copy_row_map(
     uint32_t total = metadata.rank_prefix[NumRanks - 1];
     for (uint32_t row = threadIdx.x; row < BlockM && block_begin + row < total;
          row += blockDim.x) {
-        uint32_t query = block_begin + row;
-        uint32_t owner = 0;
-        for (uint32_t step = NumRanks / 2; step; step /= 2) {
-            uint32_t candidate = owner + step;
-            if (query >= metadata.rank_prefix[candidate - 1]) owner = candidate;
-        }
-        uint32_t begin = owner ? metadata.rank_prefix[owner - 1] : 0;
-        const uint64_t source_index = (uint64_t(expert_local) * NumRanks + owner) * SourceCapacity +
-            (query - begin);
-        const uint32_t source_token = __ldbl(token_topk + source_index) / TopK;
-        const uint8_t* source = sched.sym_buffer.map(sched.dispatch_data, owner);
+        const auto route = load_route_source<NumRanks, TopK>(
+            token_topk, metadata.rank_prefix, expert_local, block_begin + row, capacity);
+        const uint8_t* source = sched.sym_buffer.map(sched.dispatch_data, route.rank_idx);
         metadata.row_addr[row] = reinterpret_cast<uint64_t>(source) +
-            static_cast<uint64_t>(source_token) * RowBytes;
+            static_cast<uint64_t>(route.token_idx) * RowBytes;
     }
     // Finish row lookup before replacing the global prefixes.
     __syncthreads();
@@ -262,10 +270,10 @@ __device__ __forceinline__ void copy_rank_rows(
 template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t BlockK,
           uint32_t KTilesPerFlag, uint32_t ShapeK, uint32_t NumThreads,
-          uint32_t SourceCapacity, uint32_t TopK, class SchedulerArguments, class BeforePublish>
+          uint32_t TopK, class SchedulerArguments, class BeforePublish>
 __device__ void run_copy_block(
     const SchedulerArguments& sched, uint32_t total_m_blocks,
-    char* smem_buf, uint32_t generation, BeforePublish before_publish)
+    char* smem_buf, uint32_t generation, uint32_t capacity, BeforePublish before_publish)
 {
     constexpr uint32_t kStripeVectors = KTilesPerFlag * BlockK / 16;
     constexpr uint32_t kRowVectors = ShapeK / 16;
@@ -301,12 +309,8 @@ __device__ void run_copy_block(
         uint4 gl = (reinterpret_cast<const uint4*>(sched.copy_grouped_layout) + 1)[mb];
         uint32_t m_block_in_expert = mb - gl.z;
 
-        build_copy_row_map<
-            BlockM, NumRanks, ShapeK,
-            SourceCapacity, TopK>(
-                sched, gl.x, m_block_in_expert,
-                generation,
-                shared_rank_metadata);
+        build_copy_row_map<BlockM, NumRanks, ShapeK, TopK>(
+            sched, gl.x, m_block_in_expert, generation, capacity, shared_rank_metadata);
 
         uint64_t row_base = static_cast<uint64_t>(gl.w) +
             static_cast<uint64_t>(m_block_in_expert) * BlockM;

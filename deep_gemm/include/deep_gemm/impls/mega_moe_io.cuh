@@ -12,10 +12,10 @@ namespace deep_gemm::mega_moe::detail {
 
 template <int TopK>
 __device__ __forceinline__ void invalidate_unused_routes(
-    int64_t* ids, float* weights, int num_tokens, int capacity, int first_block) {
-    const int start = num_tokens * TopK + (int(blockIdx.x) - first_block) * blockDim.x + threadIdx.x;
-    const int stride = (int(gridDim.x) - first_block) * blockDim.x;
-    for (int slot = start; slot < capacity * TopK; slot += stride) {
+    int64_t* ids, float* weights, uint32_t num_tokens, uint32_t capacity, uint32_t first_block) {
+    const uint32_t start = num_tokens * TopK + (blockIdx.x - first_block) * blockDim.x + threadIdx.x;
+    const uint32_t stride = (gridDim.x - first_block) * blockDim.x;
+    for (uint32_t slot = start; slot < capacity * TopK; slot += stride) {
         ids[slot] = -1;
         weights[slot] = 0.0f;
     }
