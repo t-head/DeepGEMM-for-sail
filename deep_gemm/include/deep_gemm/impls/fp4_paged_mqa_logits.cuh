@@ -2,6 +2,7 @@
 
 #include <type_traits>
 #include <cutlass/arch/barrier.h>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/utils.cuh>
 #include <deep_gemm/common/exception.cuh>
@@ -763,7 +764,7 @@ public:
                     const __ppu_bfloat162 total2 = __hadd2(
                         partial, reinterpret_cast<const __ppu_bfloat162&>(recv));
                     const __ppu_bfloat16 total =
-                        r_mine ? __high2bfloat16(total2) : __low2bfloat16(total2);
+                        r_mine ? DG_HIGH2BF16(total2) : DG_LOW2BF16(total2);
                     const uint32_t token = token_base + 2 * t + lane_in_quad / 2;
                     if (token < kNextN) {
                         if constexpr (kReuseAvgLogitsBase) {
@@ -806,10 +807,10 @@ public:
                     const uint32_t column = logits_kv_offset + v_offset_mine;
                     if ((lane_idx & 2) == 0 && column < output_context_cached)
                         params.logits[logits_q_offset + column] = r_mine
-                            ? __high2bfloat16(packed) : __low2bfloat16(packed);
+                            ? DG_HIGH2BF16(packed) : DG_LOW2BF16(packed);
                 } else {
-                    params.logits[logits_q_offset + logits_kv_offset + v_0_offset] = __low2bfloat16(packed);
-                    params.logits[logits_q_offset + logits_kv_offset + v_1_offset] = __high2bfloat16(packed);
+                    params.logits[logits_q_offset + logits_kv_offset + v_0_offset] = DG_LOW2BF16(packed);
+                    params.logits[logits_q_offset + logits_kv_offset + v_1_offset] = DG_HIGH2BF16(packed);
                 }
             }
         };
@@ -830,7 +831,7 @@ public:
             const uint32_t base_column = kv * BLOCK_KV + warp_offset;
             const bool full = base_column + WARP_M <= output_context_cached;
             const auto packed = (lane_idx & 2) ? high : low;
-            const auto value = r_mine ? __high2bfloat16(packed) : __low2bfloat16(packed);
+            const auto value = r_mine ? DG_HIGH2BF16(packed) : DG_LOW2BF16(packed);
             const uint32_t column = base_column + (2 * pair) * InstM +
                 ((lane_idx & 2) ? InstM : 0) + v_offset_mine;
             if (full) output_base_cached[column] = value;
