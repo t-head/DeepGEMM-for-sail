@@ -357,6 +357,19 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         DenseRuntime<BlockArgs>::run({{dim3(n/16,(m+15)/16),dim3(128),0},kind,fn,args});
         return;
     }
+    // The 2,079-case M=2..64 FP4 sweep found that at least 40 N64 CTAs
+    // and 16 K128 stages amortize native FP4 staging across the measured
+    // Qwen widths. The narrow-N cases stay on their faster existing paths.
+    const bool native_fp4_aiu = packed && !prepacked_b && !segmented && a4 && b4 &&
+        m>=2 && m<=64 && n>=2560 && n%64==0 && k>=2048 && k%128==0 &&
+        x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
+        aligned(x,16) && aligned(w,16);
+    if (native_fp4_aiu) {
+        const int row_tiles=(int(m)+15)/16;
+        const auto fn=fmt::format("aiu_native_fp4_gemm<{}, 1>",output);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64,row_tiles),dim3(128),0},kind,fn,args});
+        return;
+    }
     // On measured wide-N, long-K cases, four 16-row AIU tiles make the
     // serial panel loop slower than preparing each operand once for BF16 GEMM.
     // M<=32 lost, M=40/48 varied by format, and M=56/63 won in all four

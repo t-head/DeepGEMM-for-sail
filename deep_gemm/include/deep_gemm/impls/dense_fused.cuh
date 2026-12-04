@@ -611,6 +611,132 @@ __device__ void aiu_k256_segmented_gemm(BlockArgs p) {
     }
 }
 
+// Packed FP4 K32 products use native TC02 with one AIU-staged K128 panel.
+// Each K32 gets a separate FP32 fragment before the final addend, preserving
+// cancellation; exceptional scale codes take the established FP8 decode path.
+template<typename Out,int Reuse>
+__device__ void aiu_native_fp4_gemm(BlockArgs p) {
+    __shared__ __align__(128) uint8_t a[2][16*Reuse][64],b[2][64][64];
+    const int warp=threadIdx.x/32,lane=threadIdx.x%32;
+    const int m0=blockIdx.y*16*Reuse,n0=blockIdx.x*64;
+    const int i=lane/4,j=warp*16+2*(lane%4),rB=16*warp+i;
+    auto issue=[&](int g) {
+        if(warp==0) panel_to_tsm<16*Reuse,64>(&a[g%2][0][0],p.a,p.m,p.pitch_a,m0,g*64);
+        if(warp==1) panel_to_tsm<64,64>(&b[g%2][0][0],p.b,p.n,p.pitch_b,n0,g*64);
+        asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+    };
+    const SafeScaleRange<true> safe_range(p.k);
+    float acc[Reuse][8]={};
+    issue(0);
+    for(int g=0;g<p.k/128;++g) {
+        asm volatile("ppu.cp.async.wait_all;" ::: "memory");
+        __syncthreads();
+        if(g+1<p.k/128) issue(g+1);
+        const auto& ar=a[g%2];const auto& br=b[g%2];
+        const uint32_t sb0=scale_word(p.sb,n0+rB,g),sb1=scale_word(p.sb,n0+rB+8,g);
+        // Match the established FP4 safe range. Outside it, compute the
+        // K32 fragments with FP8 decode so overflow, underflow and UE8M0
+        // exceptional codes have the same behavior as the original kernel.
+        uint32_t a_scales0[Reuse],a_scales1[Reuse];
+        #pragma unroll
+        for(int t=0;t<Reuse;++t) {
+            a_scales0[t]=scale_word(p.sa,min(m0+16*t+i,p.m-1),g);
+            a_scales1[t]=scale_word(p.sa,min(m0+16*t+i+8,p.m-1),g);
+        }
+        bool unsafe=false;
+        #pragma unroll
+        for(int code=0;code<4;++code) {
+            unsafe |= !safe_range.contains((sb0>>(8*code))&255u) ||
+                      !safe_range.contains((sb1>>(8*code))&255u);
+        }
+        #pragma unroll
+        for(int t=0;t<Reuse;++t) {
+            const uint32_t sa0=a_scales0[t];
+            const uint32_t sa1=a_scales1[t];
+            #pragma unroll
+            for(int code=0;code<4;++code) {
+                unsafe |= !safe_range.contains((sa0>>(8*code))&255u) ||
+                          !safe_range.contains((sa1>>(8*code))&255u);
+            }
+        }
+        if(__any_sync(0xffffffffu,unsafe)) {
+            const uint32_t bs[4]={scale_word(p.sb,n0+j,g),scale_word(p.sb,n0+j+1,g),
+                                  scale_word(p.sb,n0+j+8,g),scale_word(p.sb,n0+j+9,g)};
+            #pragma unroll
+            for(int part=0;part<4;++part) {
+                const int k=part*32+4*(lane%4);
+                #pragma unroll
+                for(int t=0;t<Reuse;++t) {
+                    const uint32_t as0=a_scales0[t];
+                    const uint32_t as1=a_scales1[t];
+                    float v[8];
+                    cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
+                        v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
+                        aligned_fragment<true>(ar[16*t+i],k),aligned_fragment<true>(ar[16*t+i+8],k),
+                        aligned_fragment<true>(ar[16*t+i],k+16),aligned_fragment<true>(ar[16*t+i+8],k+16),
+                        aligned_fragment<true>(br[rB],k),aligned_fragment<true>(br[rB],k+16),
+                        aligned_fragment<true>(br[rB+8],k),aligned_fragment<true>(br[rB+8],k+16),
+                        0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+                    #pragma unroll
+                    for(int r=0;r<8;++r)
+                        acc[t][r]+=(v[r]*exponent_scale((r/2%2)?as1:as0,part))*
+                                   exponent_scale(bs[(r/4)*2+r%2],part);
+                }
+            }
+            continue;
+        }
+        #pragma unroll
+        for(int half=0;half<2;++half) {
+            const int byte=half*32+4*(lane%4);
+            const uint32_t bs=((sb0>>(16*half))&0xffffu)|((sb1>>(16*half))<<16);
+            const uint32_t b0=*reinterpret_cast<const uint32_t*>(br[rB]+byte);
+            const uint32_t b1=*reinterpret_cast<const uint32_t*>(br[rB]+byte+16);
+            const uint32_t b2=*reinterpret_cast<const uint32_t*>(br[rB+8]+byte);
+            const uint32_t b3=*reinterpret_cast<const uint32_t*>(br[rB+8]+byte+16);
+            #pragma unroll
+            for(int t=0;t<Reuse;++t) {
+                const uint32_t sa0=a_scales0[t];
+                const uint32_t sa1=a_scales1[t];
+                const uint32_t as=((sa0>>(16*half))&0xffffu)|((sa1>>(16*half))<<16);
+                const uint32_t a0=*reinterpret_cast<const uint32_t*>(ar[16*t+i]+byte);
+                const uint32_t a1=*reinterpret_cast<const uint32_t*>(ar[16*t+i+8]+byte);
+                const uint32_t a2=*reinterpret_cast<const uint32_t*>(ar[16*t+i]+byte+16);
+                const uint32_t a3=*reinterpret_cast<const uint32_t*>(ar[16*t+i+8]+byte+16);
+                // A K64 tensor accumulator can discard a much smaller K32
+                // contribution. Keep one native instruction per K32 and
+                // combine the two FP32 fragments before bias is applied.
+                const auto broadcast_half=[](uint32_t x) {return (x&0x00ff00ffu)*0x101u;};
+                float lo[8],hi[8];
+                cute::PPU0015_16x16x64_F32F4F4F32_TN::fma(
+                    lo[0],lo[1],lo[2],lo[3],lo[4],lo[5],lo[6],lo[7],
+                    a0,a1,0,0,b0,0,b2,0,
+                    0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,
+                    broadcast_half(as),broadcast_half(bs),0u,0u);
+                cute::PPU0015_16x16x64_F32F4F4F32_TN::fma(
+                    hi[0],hi[1],hi[2],hi[3],hi[4],hi[5],hi[6],hi[7],
+                    0,0,a2,a3,0,b1,0,b3,
+                    0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,
+                    broadcast_half(as>>8),broadcast_half(bs>>8),0u,0u);
+                #pragma unroll
+                for(int r=0;r<8;++r)
+                    acc[t][r]=__fadd_rn(__fadd_rn(acc[t][r],lo[r]),hi[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<Reuse;++t) {
+        #pragma unroll
+        for(int r=0;r<8;++r) {
+            const int m=m0+16*t+i+(r/2%2)*8,n=n0+j+(r/4)*8+r%2;
+            if(m<p.m) {
+                float sum=acc[t][r];
+                if(p.addend)sum+=float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
+                static_cast<Out*>(p.out)[m*p.pitch_d+n]=Out(sum);
+            }
+        }
+    }
+}
+
 // One warp computes four output columns. Each logical column occupies four
 // consecutive MMA columns, one per K32 slice of the same K128 group.
 // Four adjacent groups of four lanes therefore fetch a complete 128-byte
