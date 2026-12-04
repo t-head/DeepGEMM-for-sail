@@ -16,6 +16,7 @@ struct Args {
     uint8_t* y_fp8;
     int32_t *primary_sf, *shared_sf;
     int64_t sf_stride_token, sf_stride_word, shared_sf_stride_word;
+    const __ppu_bfloat16* shared_expert;
 };
 }
 
@@ -1312,6 +1313,24 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                     }
                 }
             }
+#ifdef DG_MHC_SHARED_ADD
+            // Issue the shared-expert reads while the routed/residual tile is in flight.
+            uint4 shared_pre[2][2];
+            #pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int row = mb * M + warp * 16 + part * 8 + lane / 4;
+                const int col = kb * K + (lane % 4) * 16;
+                if (FullRows || row < tokens) {
+                    #pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        auto& v = shared_pre[part][half];
+                        asm volatile("ppu.ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                            : "l"(a.shared_expert + int64_t(row) * H + col + half * 8));
+                    }
+                }
+            }
+#endif
             uint4 delayed_u[2];
             uint4 x_preload[2][2];
             if constexpr(SingleKernel) if(kb==begin && subtask==0) load_x(kb);
@@ -1456,6 +1475,17 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             #pragma unroll
                             for(int half=0;half<2;++half) packed[j][half]=*reinterpret_cast<uint4*>(inputs[j]+(offset^(half*8)));
                         }
+#ifdef DG_MHC_SHARED_ADD
+                        // Match the BF16 add before applying the FP32 post coefficients.
+                        #pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            auto* routed = reinterpret_cast<__ppu_bfloat162*>(&packed[4][half]);
+                            const auto* shared = reinterpret_cast<const __ppu_bfloat162*>(&shared_pre[part][half]);
+                            #pragma unroll
+                            for (int pair = 0; pair < 4; ++pair)
+                                routed[pair] = __hadd2(routed[pair], shared[pair]);
+                        }
+#endif
                         float4 coeff_vec[6];
                         #pragma unroll
                         for(int j=Shifted?0:1;j<6;++j) coeff_vec[j]=*reinterpret_cast<const float4*>(storage.coeff[row]+j*4);
