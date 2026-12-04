@@ -139,7 +139,9 @@ public:
                                info.dense_s2_opt, is_aligned_n, info.kernel_name);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(
+        const Args& args,
+        const char* kernel_type = "cutlass::gemm::kernel::DenseGemmKernel") {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
         // IsAlignedN is derived from the runtime problem N and block_n (n % block_n == 0),
@@ -233,7 +235,7 @@ using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     IsAlignedN>;
 
 using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
-using GemmKernel = cutlass::gemm::kernel::DenseGemmKernel<
+using GemmKernel = {15}<
     Shape<int,int,int,int>,
     CollectiveMainloop,
     CollectiveEpilogue,
@@ -270,7 +272,8 @@ __global__ void {10}(
                        args.launch_info.dense_s2_opt,
                        is_aligned_n ? "true" : "false",
                        args.launch_info.kernel_name,
-                       hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu);
+                       hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
+                       kernel_type);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
