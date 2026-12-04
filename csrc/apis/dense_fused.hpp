@@ -370,6 +370,18 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     const bool mid_m_preparation = m>32 && m<=48 && k>=5120 &&
         ((segmented && n>=25600 && k>=6144) ||
          (!segmented && a4==b4 && n>=7168));
+    // Three 16-row tiles can share one B panel without starving the device
+    // when the resulting N grid supplies at least 1.5 CTAs per CU. Below that
+    // point, the reduced CTA count costs more than the saved panel reads.
+    const bool three_tile_fp8_reuse = packed && !segmented && !a4 && !b4 &&
+        m>32 && m<=48 && k>=3584 && n%64==0 &&
+        2*(n/64)>=3*get_num_sms() && x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
+        aligned(x,16) && aligned(w,16);
+    if (three_tile_fp8_reuse) {
+        const auto fn=fmt::format("aiu_narrow_gemm<false, false, false, {}, 3>",output);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64,1),dim3(128),0},kind,fn,args});
+        return;
+    }
     if (packed && ((m>48 && m<64 && n>=5120 && k>=4096) || mid_m_preparation) && n%64==0 &&
         aligned(x,a4 ? 8 : 16) && aligned(w,b4 ? 8 : 16) && d.is_contiguous() &&
         reinterpret_cast<uintptr_t>(d.data_ptr())%16==0 &&
