@@ -411,26 +411,44 @@ def test_paged_mqa_logits_loop():
         case = 'PagedMqaLogits,data_type:int8,batch_size:8,next_n:1,num_heads:32,head_dim:128,pre_distribution:[4090,0,1,0,1],distribution:[4090,0,1,0,1,100,200,300]'
         set_acc_check(False)
         test_paged_mqa_logits(parse_deepgemm_string_re(case))
-    test_fp8_paged_mqa_logits_h8_graph_replay()
+    test_fp8_paged_mqa_logits_grouped_graph_replay(8, 65)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(32, 32769)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(32, 513, num_queries=4097)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(32, 640, num_queries=321)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(32, 65, num_queries=625, page_size=32)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(64, 32769)
+    for capacity in (64, 768, 769):
+        test_fp8_paged_mqa_logits_grouped_graph_replay(64, capacity, head_dim=64)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(64, 513, head_dim=64, num_queries=1025)
     print("Passed\n")
 
 
-def test_fp8_paged_mqa_logits_h8_graph_replay():
+def test_fp8_paged_mqa_logits_grouped_graph_replay(
+        num_heads, max_context_len, head_dim=128, num_queries=3, page_size=64):
     if not is_ppu1v5_device():
         return
-    page_size, max_context_len = 64, 65
-    q = torch.ones((3, 1, 8, 128), device='cuda').to(torch.float8_e4m3fn)
-    weights = torch.arange(1, 25, device='cuda', dtype=torch.float32).view(3, 8)
-    keys = torch.zeros((4, page_size, 1, 128), device='cuda')
+    q = torch.ones((num_queries, 1, num_heads, head_dim), device='cuda').to(torch.float8_e4m3fn)
+    weights = (torch.arange(1, num_queries * num_heads + 1, device='cuda', dtype=torch.float32) % 193).view(num_queries, num_heads)
+    keys = torch.zeros((4, page_size, 1, head_dim), device='cuda')
     keys[..., 0] = torch.tensor([448, 896, 1792, 3584], device='cuda').view(4, 1, 1)
     cache = kv_cache_cast_to_fp8(keys)
-    indices = torch.tensor([0, 0, 1], device='cuda', dtype=torch.int32)
-    lengths = torch.ones((3, 1), device='cuda', dtype=torch.int32)
-    table = torch.tensor([[0, 1], [0, 1], [2, 3]], device='cuda', dtype=torch.int32)
+    indices = torch.tensor([0, 0, 1], device='cuda', dtype=torch.int32).repeat((num_queries + 2) // 3)[:num_queries]
+    lengths = torch.ones((num_queries, 1), device='cuda', dtype=torch.int32)
+    pages = (max_context_len + page_size - 1) // page_size
+    table = (torch.arange(pages, device='cuda', dtype=torch.int32) % 2).expand(num_queries, -1).clone()
+    table[2::3].add_(2)
+
+    def make_metadata():
+        return deep_gemm.get_paged_mqa_logits_metadata(
+            lengths, page_size, deep_gemm.get_num_sms(), indices=indices, metadata_extra=(1, num_heads, head_dim, q.dtype))
+
+    # Callers own a fixed-size schedule buffer, sized from the matching plan.
+    meta = torch.empty_like(make_metadata())
 
     def run():
-        meta = deep_gemm.get_paged_mqa_logits_metadata(
-            lengths, page_size, deep_gemm.get_num_sms(), indices=indices, metadata_extra=(1, 8, 128, q.dtype))
+        fresh_meta = make_metadata()
+        assert fresh_meta.shape == meta.shape
+        meta.copy_(fresh_meta)
         return deep_gemm.fp8_paged_mqa_logits(q, cache, weights, lengths, table, meta, max_context_len, indices=indices)
 
     run()
@@ -440,13 +458,13 @@ def test_fp8_paged_mqa_logits_h8_graph_replay():
     # Move the middle query to the other request and extend the last query across a page boundary.
     indices[1] = 1
     table[1].copy_(table[2])
-    lengths.copy_(lengths.new_tensor([[0], [33], [65]]))
+    lengths.copy_(lengths.new_tensor([0, 33, max_context_len]).repeat((num_queries + 2) // 3)[:num_queries, None])
     logits.fill_(float('nan'))
     graph.replay()
     expected = ref_paged_mqa_logits(q.float(), keys, weights, lengths, table, max_context_len)
     valid = torch.arange(max_context_len, device='cuda') < lengths
     torch.testing.assert_close(logits[valid], expected[valid], rtol=0, atol=0)
-    assert torch.isnan(logits[0]).all()
+    assert torch.isnan(logits[::3]).all()
 
 
 def _run_mqa_avg_cases(prefill_cases, paged_cases):
@@ -924,7 +942,7 @@ def test_paged_fp4_varlen_metadata_scan():
 
     sms = deep_gemm.get_num_sms()
     for heads, block_q, split_kv, workers_per_cu in ((32, 4, 128, 5), (64, 2, 256, 3)):
-        for nq in (255, 256, 257, 1023, 1024, 1025):
+        for nq in (255, 256, 257, 1023, 1024, 1025, 65536):
             ids = torch.empty(nq, dtype=torch.int32, device='cuda')
             lengths = torch.empty((nq, 1), dtype=torch.int32, device='cuda')
 

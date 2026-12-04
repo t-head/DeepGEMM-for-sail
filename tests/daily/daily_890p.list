@@ -2,6 +2,11 @@ python ./tests/test_core.py
 python ./tests/test_fp4_core.py
 python ./tests/test_fp8_core.py
 python ./tests/test_attention.py
+# Grouped FP8 paged MQA at 128K: packed KV tails, N5 and uniform/mixed singletons.
+python ./tests/run_deep_gemm.py --format 'PagedMqaLogits,data_type:fp8,batch_size:4,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,1,1],context_lens:[131072,131073,65537,0],page_kv:64,max_context_len:131073,logits_dtype:fp32' --require_supported
+python ./tests/run_deep_gemm.py --format 'PagedMqaLogits,data_type:fp8,batch_size:20,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,0,0,1,1,1,1,1,2,2,2,2,2,3,3,3,3,3],distribution:[131924,131924,131924,131924],page_kv:64,max_context_len:131928,logits_dtype:fp32' --require_supported
+python ./tests/run_deep_gemm.py --format 'PagedMqaLogits,data_type:fp8,batch_size:32,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31],distribution:[131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928,131928],page_kv:64,max_context_len:131928,logits_dtype:fp32' --require_supported
+python ./tests/run_deep_gemm.py --format 'PagedMqaLogits,data_type:fp8,batch_size:32,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31],context_lens:[0,1,31,32,63,64,65,127,128,129,255,256,257,511,512,513,1023,1024,8191,8192,8193,32767,32768,32769,65535,65536,65537,131071,131072,131073,131927,131928],page_kv:64,max_context_len:131928,logits_dtype:fp32' --require_supported
 python ./tests/test_activation.py
 python -m pytest ./tests/test_deep_gemm_tuner.py -v
 python ./tests/run_deep_gemm.py --caselist ./tests/daily/bf16xfp32.list --require_supported
