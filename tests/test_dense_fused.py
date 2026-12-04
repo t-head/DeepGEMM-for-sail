@@ -31,7 +31,7 @@ def packed_operand(rows, k, fp4, gran=32):
     return (q,sf), decoded * torch.exp2((exps-127).float()).repeat_interleave(gran,1)[:,:k]
 
 
-def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True):
+def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True, prepacked=False):
     opts = dict(device="cuda", dtype=torch.bfloat16)
     size_n = n // 2 if kind == "swiglu" else n
     out = torch.empty(m,size_n,device="cuda",dtype=torch.float32 if fp32 else torch.bfloat16)
@@ -42,16 +42,19 @@ def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True):
         a, x = packed_operand(m,k,a4)
         b, w = packed_operand(n,k,b4)
         arrays.extend((*a,*b))
+        pre=dg.experimental.prepare_scaled_weight_nt(b) if prepacked else None
         if kind == "segmented_k256":
             s = k // 256
             storage = torch.full((m,s,384),float("nan"),device="cuda",dtype=a[0].dtype)
             segmented = storage[:,:,:256]
             segmented.copy_(a[0].view(m,s,256))
-            run = lambda: dg.experimental.fp8_gemm_nt_segmented_k256((segmented,a[1]),b,out)
+            run = (lambda: dg.experimental.fp8_fp4_gemm_nt_prepacked((segmented,a[1]),b,pre,out,None,True)) if prepacked else (
+                lambda: dg.experimental.fp8_gemm_nt_segmented_k256((segmented,a[1]),b,out))
         else:
             if with_c:
                 arrays.append(bias)
-            run = lambda: dg.fp8_fp4_gemm_nt(a,b,out,c=bias if with_c else None,recipe=(1,1,32))
+            run = (lambda: dg.experimental.fp8_fp4_gemm_nt_prepacked(a,b,pre,out,bias if with_c else None)) if prepacked else (
+                lambda: dg.fp8_fp4_gemm_nt(a,b,out,c=bias if with_c else None,recipe=(1,1,32)))
         ref = x @ w.T
         if kind == "raw_scaled_gemm" and with_c:
             ref += bias.float()
@@ -98,15 +101,25 @@ def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True):
         if kind == "segmented_k256":
             expected = torch.empty_like(out)
             dg.fp8_fp4_gemm_nt(a,b,expected,c=None,recipe=(1,1,32))
-            assert torch.equal(out,expected)
+            if prepacked:
+                compare(out,expected)
+            else:
+                assert torch.equal(out,expected)
     return run, reset, check, sum(t.numel()*t.element_size() for t in arrays)
 
 
 def replay_case(fields):
     torch.backends.cuda.matmul.allow_tf32 = False
+    if fields["variant"] == "prepare_scaled_weight":
+        b,w=packed_operand(int(fields["n"]),int(fields["k"]),bool(int(fields.get("b4",0))))
+        converted,flags=dg.experimental.prepare_scaled_weight_nt(b)
+        assert torch.equal(converted,w.bfloat16())
+        assert torch.count_nonzero(flags).item()==0
+        return
     _,_,check,_ = make_case(fields["variant"],int(fields["m"]),int(fields["n"]),int(fields["k"]),
                             bool(int(fields.get("a4",0))),bool(int(fields.get("b4",0))),
-                            bool(int(fields.get("fp32_out",0))),bool(int(fields.get("with_c",1))))
+                            bool(int(fields.get("fp32_out",0))),bool(int(fields.get("with_c",1))),
+                            bool(int(fields.get("prepacked_b",0))))
     check()
 
 
@@ -123,6 +136,106 @@ SHAPES = [
 def test_contract(kind,n,k,a4,b4,m):
     torch.backends.cuda.matmul.allow_tf32 = False
     make_case(kind,m,n,k,a4,b4)[2]()
+
+
+@pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
+@pytest.mark.parametrize("m", [1,2,3,4,16,61,128])
+@pytest.mark.parametrize("fp32", [False,True])
+def test_explicit_prepacked_weight(m,a4,b4,fp32):
+    n,k=128,512
+    a,_=packed_operand(m,k,a4)
+    b,_=packed_operand(n,k,b4)
+    # The first weight row must be replayed from the original low-bit data.
+    # A finite but large UE8M0 exponent exceeds the proven BF16 range.
+    b[1][0,0]=int.from_bytes(bytes([190 if b4 else 180]*4),"little",signed=True)
+    pre=dg.experimental.prepare_scaled_weight_nt(b)
+    assert pre[1][0].item()==1
+    dtype=torch.float32 if fp32 else torch.bfloat16
+    bias=torch.randn(1,n,device="cuda",dtype=dtype)
+    expected=torch.empty(m,n,device="cuda",dtype=dtype)
+    actual=torch.empty_like(expected)
+    dg.fp8_fp4_gemm_nt(a,b,expected,c=bias,recipe=(1,1,32))
+    dg.experimental.fp8_fp4_gemm_nt_prepacked(a,b,pre,actual,bias)
+    e=(actual.float()-expected.float()).square().sum()/(
+        actual.float().square()+expected.float().square()).sum().clamp_min(1e-30)
+    assert e.item()<1e-5,(m,a4,b4,fp32,e.item())
+
+
+@pytest.mark.parametrize("m", [1,2,3,4,61,128])
+def test_explicit_prepacked_segmented(m):
+    n,k=128,512
+    a,_=packed_operand(m,k,False)
+    b,_=packed_operand(n,k,False)
+    storage=torch.empty(m,k//256,384,device="cuda",dtype=a[0].dtype)
+    segmented=storage[:,:,:256].copy_(a[0].view(m,k//256,256))
+    pre=dg.experimental.prepare_scaled_weight_nt(b)
+    expected=torch.empty(m,n,device="cuda",dtype=torch.bfloat16)
+    actual=torch.empty_like(expected)
+    dg.experimental.fp8_gemm_nt_segmented_k256((segmented,a[1]),b,expected)
+    dg.experimental.fp8_fp4_gemm_nt_prepacked((segmented,a[1]),b,pre,actual,None,True)
+    e=(actual.float()-expected.float()).square().sum()/(
+        actual.float().square()+expected.float().square()).sum().clamp_min(1e-30)
+    assert e.item()<1e-5,(m,e.item())
+
+
+def test_explicit_prepacked_graph_replay_updates_a():
+    m,n,k=17,128,512
+    a,_=packed_operand(m,k,False)
+    b,_=packed_operand(n,k,True)
+    pre=dg.experimental.prepare_scaled_weight_nt(b)
+    bias=torch.randn(1,n,device="cuda",dtype=torch.bfloat16)
+    actual=torch.empty(m,n,device="cuda",dtype=torch.bfloat16)
+    expected=torch.empty_like(actual)
+    run=lambda:dg.experimental.fp8_fp4_gemm_nt_prepacked(a,b,pre,actual,bias)
+    run()  # Build every specialization before graph capture.
+    stream=torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph=torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph,stream=stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    for seed in (11,23):
+        torch.manual_seed(seed)
+        changed,_=packed_operand(m,k,False)
+        a[0].copy_(changed[0]);a[1].copy_(changed[1])
+        graph.replay()
+        dg.fp8_fp4_gemm_nt(a,b,expected,c=bias,recipe=(1,1,32))
+        torch.cuda.synchronize()
+        e=(actual.float()-expected.float()).square().sum()/(
+            actual.float().square()+expected.float().square()).sum().clamp_min(1e-30)
+        assert e.item()<1e-5,(seed,e.item())
+
+
+@pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
+def test_explicit_prepacked_zero_nan_scale(a4,b4):
+    m,n,k=61,128,512
+    a,_=packed_operand(m,k,a4)
+    b,_=packed_operand(n,k,b4)
+    b[1][0,0]=0
+    b[1][1,0]=-1  # Four UE8M0 bytes with exponent code 255.
+    pre=dg.experimental.prepare_scaled_weight_nt(b)
+    assert pre[1][:2].tolist()==[1,1]
+    expected=torch.empty(m,n,device="cuda",dtype=torch.bfloat16)
+    actual=torch.empty_like(expected)
+    dg.fp8_fp4_gemm_nt(a,b,expected,c=None,recipe=(1,1,32))
+    dg.experimental.fp8_fp4_gemm_nt_prepacked(a,b,pre,actual)
+    assert torch.equal(torch.isnan(actual),torch.isnan(expected))
+    assert torch.equal(torch.isinf(actual),torch.isinf(expected))
+    assert torch.equal(torch.signbit(actual[torch.isinf(actual)]),
+                       torch.signbit(expected[torch.isinf(expected)]))
+    good=torch.isfinite(expected)&torch.isfinite(actual)
+    e=(actual[good].float()-expected[good].float()).square().sum()/(
+        actual[good].float().square()+expected[good].float().square()).sum().clamp_min(1e-30)
+    assert e.item()<1e-5,(a4,b4,e.item())
+
+
+def test_explicit_prepacked_rejects_inplace_addend_for_small_m():
+    a,_=packed_operand(1,512,False)
+    b,_=packed_operand(128,512,False)
+    pre=dg.experimental.prepare_scaled_weight_nt(b)
+    out=torch.zeros(1,128,device="cuda",dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError,match="disjoint row bias"):
+        dg.experimental.fp8_fp4_gemm_nt_prepacked(a,b,pre,out,out)
 
 
 def test_bf16_alias_and_empty_k():

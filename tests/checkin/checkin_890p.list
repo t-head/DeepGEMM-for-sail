@@ -14,6 +14,9 @@ DenseFused,data_type:bf16,variant:bias_add_norm,m:17,n:1024,k:1024
 DenseFused,data_type:bf16,variant:swiglu,m:17,n:5632,k:1024
 DenseFused,data_type:bf16,variant:raw_scaled_gemm,m:17,n:80,k:256,a4:0,b4:1,with_c:1,fp32_out:1
 DenseFused,data_type:bf16,variant:segmented_k256,m:17,n:80,k:512
+DenseFused,data_type:bf16,variant:prepare_scaled_weight,m:0,n:128,k:512,b4:1
+DenseFused,data_type:bf16,variant:raw_scaled_gemm,m:4,n:128,k:512,a4:0,b4:1,with_c:1,fp32_out:1,prepacked_b:1
+DenseFused,data_type:bf16,variant:segmented_k256,m:17,n:128,k:512,prepacked_b:1
 
 # --- DenseGemm / BF16xFP32 representative cases ---
 # Decode, prefill, a small aligned GEMM, and explicit config with both output types.

@@ -133,6 +133,12 @@ The NT BF16 API accepts a contiguous independent `c[1,N]` as row bias in
 the output dtype. With `M=1`, `c=d` retains in-place accumulation.
 For raw FP8/FP4 scaled inputs and fixed-shape experimental GEMMs on M890,
 see [dense fused operator contracts](docs/api/dense_fused.md).
+For reused static low-bit weights, M890 also provides explicit
+`experimental.prepare_scaled_weight_nt(b)` and
+`experimental.fp8_fp4_gemm_nt_prepacked(a,b,prepared,d,c)` entry points. The
+caller retains the original weight and prepares again whenever its values or
+scales change. The returned BF16 weight uses `2*N*K` additional bytes; see the
+same contract page for layouts, exceptional-scale repair and supported bias.
 
 To perform a basic non-grouped FP8 GEMM, call the `deep_gemm.gemm_fp8_fp8_bf16_nt` function. For more details, please refer to the function documentation.
 

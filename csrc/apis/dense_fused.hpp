@@ -161,21 +161,23 @@ static Scales check_scales(const Tensor& sf, int rows, int k, OperandRecipe reci
 // once per output. No hidden tensor cache: all scratch lives on this stream.
 static void prepared_product(const Tensor& x, const Tensor& w, const Tensor& d,
                              const Addend& c, BlockArgs args, bool segmented, bool a4, bool b4,
-                             bool general_scales) {
-    auto row_flags = torch::empty({int64_t(args.m)+args.n},x.options().dtype(torch::kUInt8));
+                             bool general_scales, const Pair* prepacked_b = nullptr) {
+    auto row_flags = torch::empty({int64_t(args.m)+(prepacked_b ? 0 : args.n)},
+                                  x.options().dtype(torch::kUInt8));
     args.unsafe_a = row_flags.data_ptr<uint8_t>();
-    args.unsafe_b = args.unsafe_a + args.m;
+    args.unsafe_b = prepacked_b ? prepacked_b->second.data_ptr<uint8_t>() : args.unsafe_a + args.m;
     const auto bf16_options = x.options().dtype(torch::kBFloat16);
     auto lhs = torch::empty({args.m,args.k},bf16_options);
-    auto rhs = torch::empty({args.n,args.k},bf16_options);
+    auto rhs = prepacked_b ? prepacked_b->first : torch::empty({args.n,args.k},bf16_options);
     constexpr int rows_per_block = 4;
     const int blocks_a = ceil_div(args.m,rows_per_block);
     auto flags = row_flags.data_ptr<uint8_t>();
     PrepareArgs prep{
         {args.a,args.sa,lhs.data_ptr(),flags,args.pitch_a,args.m,args.k},
-        {args.b,args.sb,rhs.data_ptr(),flags+args.m,args.pitch_b,args.n,args.k},blocks_a};
+        {args.b,args.sb,rhs.data_ptr(),prepacked_b ? nullptr : flags+args.m,
+         args.pitch_b,args.n,args.k},blocks_a};
     const auto prepare = fmt::format("prepare_operands<{}, {}, {}, {}>",a4,b4,segmented,general_scales);
-    DenseRuntime<PrepareArgs>::run({{dim3(blocks_a+ceil_div(args.n,rows_per_block)),dim3(128),0},
+    DenseRuntime<PrepareArgs>::run({{dim3(blocks_a+(prepacked_b ? 0 : ceil_div(args.n,rows_per_block))),dim3(128),0},
                                     "prepare_scaled_operands",prepare,prep});
     // Long dependent native FP4 accumulations can drift when later K32
     // slices are tiny. BF16 input preparation is exact in the checked
@@ -195,6 +197,41 @@ static void prepared_product(const Tensor& x, const Tensor& w, const Tensor& d,
         ceil_div(int64_t(m_tiles)*n_tiles,std::max<int64_t>(1,slots)),1,8));
     DenseRuntime<BlockArgs>::run({{dim3(n_tiles,ceil_div(m_tiles,tiles_per_strip)),dim3(threads),0},
                                    "repair_scaled_tiles",fn,args});
+}
+
+// Explicit model-load preparation. The caller owns the returned BF16 weight
+// and exceptional-row flags, and must prepare again after mutating raw weights.
+static Pair prepare_scaled_weight(const Pair& b, OperandRecipe recipe_b) {
+    check_board(b.first);
+    TORCH_CHECK(b.first.dim()==2 && b.first.stride(1)==1 && b.first.size(0)>0,
+                "Prepacked weight requires a nonempty K-major matrix");
+    const bool b4 = b.first.scalar_type()==torch::kInt8;
+    TORCH_CHECK(b4 || b.first.scalar_type()==torch::kFloat8_e4m3fn,
+                "Prepacked weight requires E4M3FN or packed E2M1");
+    const int64_t n=b.first.size(0), k=b.first.size(1)*(b4 ? 2 : 1);
+    TORCH_CHECK(n<=INT_MAX-64 && n%64==0 && k>0 && k<=INT_MAX-32 && k%128==0 &&
+                b.first.stride(0)<=INT_MAX, "Prepacked weight requires N%64 and K%128");
+    TORCH_CHECK(b.second.device()==b.first.device() && !overlaps(b.first,b.second),
+                "Weight and scales must be disjoint on the current device");
+    const auto sb=check_scales(b.second,int(n),int(k),recipe_b,false);
+    TORCH_CHECK(sb.packed && sb.gran_rows==1 && sb.gran_k==32,
+                "Prepacked weight requires per-row K32 packed UE8M0 scales");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(b.first.data_ptr())%(b4 ? 8 : 16)==0 &&
+                b.first.stride(0)%(b4 ? 8 : 16)==0, "Unaligned raw weight");
+    DgProfParam prof;
+    if (profiling_enabled()) {
+        prof.set_dense_fused_params("prepare_scaled_weight",0,int(n),int(k),current_stream());
+        prof.add_params("b4",int(b4));
+    }
+    auto guard=show_gemm_ut(prof);
+    auto result=torch::empty({n,k},b.first.options().dtype(torch::kBFloat16));
+    auto flags=torch::empty({n},b.first.options().dtype(torch::kUInt8));
+    PrepareArgs prep{{},{static_cast<const uint8_t*>(b.first.data_ptr()),sb,result.data_ptr(),
+                         flags.data_ptr<uint8_t>(),b.first.stride(0),int(n),int(k)},0};
+    const auto fn=fmt::format("prepare_operands<false, {}, false, false>",b4);
+    DenseRuntime<PrepareArgs>::run({{dim3(ceil_div(n,int64_t(4))),dim3(128),0},
+                                    "prepare_scaled_weight",fn,prep});
+    return {result,flags};
 }
 
 // An MN-major E2M1 byte holds two adjacent rows; K-major holds two adjacent
@@ -224,7 +261,7 @@ static Tensor k_major_operand(const Tensor& t, bool fp4) {
 static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend& c,
                      const std::optional<Recipe>& recipe,
                      const std::optional<OperandRecipe>& ra, const std::optional<OperandRecipe>& rb,
-                     bool segmented) {
+                     bool segmented, const Pair* prepacked_b = nullptr) {
     check_board(a.first);
     TORCH_CHECK(a.first.dim() == (segmented ? 3 : 2) && b.first.dim() == 2 && d.dim() == 2, "Invalid GEMM tensor ranks");
     const bool a4 = a.first.scalar_type() == torch::kInt8, b4 = b.first.scalar_type() == torch::kInt8;
@@ -263,13 +300,26 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         TORCH_CHECK(alias || !overlaps(*c,d), "C and D overlap");
         c_stride = row ? 0 : c->stride(0);
     }
+    if (prepacked_b) {
+        const auto& [converted,flags]=*prepacked_b;
+        TORCH_CHECK(converted.device()==d.device() && flags.device()==d.device() &&
+                    converted.scalar_type()==torch::kBFloat16 && flags.scalar_type()==torch::kUInt8 &&
+                    converted.sizes()==at::IntArrayRef({n,k}) && converted.is_contiguous() &&
+                    flags.sizes()==at::IntArrayRef({n}) && flags.is_contiguous(),
+                    "Invalid explicitly prepacked weight");
+        TORCH_CHECK(!overlaps(d,converted) && !overlaps(d,flags) &&
+                    !overlaps(converted,flags) && !overlaps(converted,x) &&
+                    !overlaps(flags,x) && !overlaps(converted,w) && !overlaps(flags,w),
+                    "Prepacked weight overlaps a GEMM tensor");
+    }
     if (!m || !n) return;
     const char* kind = segmented ? "segmented_k256" : "raw_scaled_gemm";
     DgProfParam prof;
     if (profiling_enabled()) {
         prof.set_dense_fused_params(kind,m,n,k,current_stream());
         prof.add_params("a4",int(a4)).add_params("b4",int(b4)).add_params("with_c",int(c.has_value()))
-            .add_params("fp32_out",int(d.scalar_type() == torch::kFloat));
+            .add_params("fp32_out",int(d.scalar_type() == torch::kFloat))
+            .add_params("prepacked_b",int(prepacked_b != nullptr));
     }
     auto guard = show_gemm_ut(prof);
     BlockArgs args{static_cast<const uint8_t*>(x.data_ptr()),static_cast<const uint8_t*>(w.data_ptr()),sa,sb,
@@ -282,6 +332,21 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     const bool packed = k > 0 && k%128 == 0 && n%16 == 0 && sa.packed && sb.packed &&
                         sa.gran_rows == 1 && sb.gran_rows == 1 && sa.gran_k == 32 && sb.gran_k == 32 &&
                         aligned(x,a4 ? 2 : 4) && aligned(w,b4 ? 2 : 4);
+    // One to three output rows have too little work to amortize the BF16
+    // GEMM launch, even with B prepared. The measured crossover begins at
+    // four rows across the tested low-bit formats and wide-N weights.
+    if (prepacked_b) {
+        TORCH_CHECK(packed && n%64==0 && aligned(x,a4 ? 8 : 16) &&
+                    aligned(w,b4 ? 8 : 16) && d.is_contiguous() &&
+                    reinterpret_cast<uintptr_t>(d.data_ptr())%16==0 &&
+                    (!c || (reinterpret_cast<uintptr_t>(c->data_ptr())%16==0 &&
+                            c->size(0)==1 && c->data_ptr()!=d.data_ptr())),
+                    "Prepacked GEMM requires aligned K32 operands, contiguous output and disjoint row bias");
+        if (m >= 4) {
+            prepared_product(x,w,d,c,args,segmented,a4,b4,false,prepacked_b);
+            return;
+        }
+    }
     const bool split = packed && m == 1 && k >= 512 && (!(a4 && b4) || (aligned(x,4) && aligned(w,4)));
     // One CTA normally covers 16 rows and 64 columns. Split its four warps
     // across K only when the ordinary grid would leave entire CUs idle.
@@ -395,5 +460,13 @@ static void register_apis(pybind11::module_& m) {
     ex.def("fp8_gemm_nt_segmented_k256", [](const Pair& a,const Pair& b,const Tensor& d) {
         raw_gemm(a,b,d,std::nullopt,Recipe{1,1,32},std::nullopt,std::nullopt,true);
     },py::arg("a"),py::arg("b"),py::arg("d"));
+    ex.def("prepare_scaled_weight_nt", [](const Pair& b) {
+        return prepare_scaled_weight(b,OperandRecipe{1,32});
+    },py::arg("b"));
+    ex.def("fp8_fp4_gemm_nt_prepacked", [](const Pair& a,const Pair& b,const Pair& prepacked_b,
+                                               const Tensor& d,const Addend& c,bool segmented) {
+        raw_gemm(a,b,d,c,Recipe{1,1,32},std::nullopt,std::nullopt,segmented,&prepacked_b);
+    },py::arg("a"),py::arg("b"),py::arg("prepacked_b"),py::arg("d"),
+       py::arg("c")=std::nullopt,py::arg("segmented")=false);
 }
 }  // namespace deep_gemm::dense_fused

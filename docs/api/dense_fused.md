@@ -2,7 +2,8 @@
 
 Reference revision: [deepseek-ai/DeepGEMM 09e7d8e](https://github.com/deepseek-ai/DeepGEMM/commit/09e7d8e).
 Inputs, outputs and temporary allocations use the caller's current PPU and stream.
-All functions write preallocated outputs and return `None`.
+GEMM functions write preallocated outputs and return `None`. The explicit
+weight preparation API returns a caller-owned pair of tensors.
 
 | API | Inputs and outputs |
 | --- | --- |
@@ -12,6 +13,8 @@ All functions write preallocated outputs and return `None`.
 | `experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024(a,b,bias,gamma,residual,d)` | The same with K=1024 and a BF16 column-wise bias of length 1024. |
 | `experimental.bf16_gemm_nt_with_swiglu_n5632_k1024(a,b,d)` | BF16 A[M,1024], B[5632,1024], D[M,2816]. Gate weights occupy the first half of B. |
 | `experimental.fp8_gemm_nt_segmented_k256(a,b,d)` | E4M3FN A[M,S,256] with strides (384S,384,1), E4M3FN B[N,256S] and BF16 D[M,N]. Both SF inputs are MN-major packed int32 per 32 elements of K. |
+| `experimental.prepare_scaled_weight_nt(b)` | Explicitly converts a static raw E4M3FN or E2M1 K-major B and packed per-row K32 UE8M0 scales into `(BF16_B[N,K], unsafe_rows[N])`. The caller owns both outputs. Requires N%64=0, K%128=0 and aligned input rows. |
+| `experimental.fp8_fp4_gemm_nt_prepacked(a,b,prepacked_b,d,c=None,segmented=False)` | Uses the explicit converted B and exceptional-row flags, while retaining original B and scales for exact exceptional-tile repair. A and B use packed per-row K32 UE8M0 scales; D is BF16 or FP32 and optional C is a disjoint contiguous row bias. `segmented=True` uses the segmented A layout and BF16 output without C. M<4 follows the original direct path. |
 
 The three-argument positional call selects the raw path for E4M3 or packed
 int8 weights and the existing W4FA8 path for prepared uint8 weights. The
@@ -27,6 +30,28 @@ row stride is one (except the singleton case), column stride is at least the
 row count and a multiple of four. The segmented interface requires S>0.
 Independent output storage is required except exact C=D dense accumulation.
 Explicit alpha, custom epilogues and FP8 output are outside the raw API.
+
+The explicit prepacked API is a separate M890 integration contract; upstream
+DeepGEMM 09e7d8e has no matching weight-lifetime parameter on these entries.
+Prepare once after model loading or each weight/scale update. The caller must
+keep the original B pair and both returned tensors alive until all calls and
+graph replays that use them finish. Repreparation is required after mutating
+either raw B tensor. The prepacked BF16 copy occupies `2*N*K` bytes and the
+exceptional-row flags `N` bytes in addition to the original B. A is prepared
+afresh on each call. The API never caches raw-data-dependent results
+implicitly; CUDA graph replay uses the supplied B, scales, converted B and
+flags at their captured addresses. If input contents change without a new
+preparation, results are outside this API's contract.
+
+The ordinary raw API supports arbitrary K32 row scales, more output layouts,
+full-sized addends and in-place C=D. Those remain on the ordinary API.
+The prepacked entry intentionally requires packed per-row UE8M0 K32 scales,
+K-major input, N%64=0, K%128=0, aligned contiguous output, and a disjoint
+aligned row bias if C is present. It rejects unsupported combinations rather
+than silently dropping C or ignoring the scale format. For M=1–3, validation
+still runs but computation uses the original direct low-bit kernel because a
+BF16 GEMM launch costs more than it saves at that row count in measured
+wide-N cases. The preparation cost is separate from subsequent call timing.
 
 On PPU 1.5, dense BF16 NT with an independent row bias adds the bias to
 the FP32 accumulator in the tensor GEMM epilogue for M>2 and N>1, and in
