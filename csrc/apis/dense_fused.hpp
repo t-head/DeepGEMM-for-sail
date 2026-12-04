@@ -292,6 +292,12 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         DenseRuntime<BlockArgs>::run({{dim3(n/16,(m+15)/16),dim3(128),0},kind,fn,args});
         return;
     }
+    if (packed && m>1 && m<64 && n%64==0 && x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
+        aligned(x,16) && aligned(w,16)) {
+        const auto fn = fmt::format("aiu_narrow_gemm<{}, {}, {}, {}>",segmented,a4,b4,output);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64,(m+15)/16),dim3(128),0},kind,fn,args});
+        return;
+    }
     if (m>=64 && k>0 && n%64==0 && aligned(x,a4 ? 8 : 16) && aligned(w,b4 ? 8 : 16)) {
         // A separate output is necessary for replay of exceptional scale tiles.
         if (d.is_contiguous() &&
