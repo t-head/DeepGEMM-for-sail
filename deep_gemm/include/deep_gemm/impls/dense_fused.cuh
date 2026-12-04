@@ -418,10 +418,10 @@ __device__ void prepare_operands(PrepareArgs p) {
     else expand_scaled_operand<B4,false,General>(p.b,block-p.blocks_a);
 }
 
-template <bool Segmented, bool A4, bool B4, typename Out>
+template <bool Segmented, bool A4, bool B4, typename Out, bool SplitK=false>
 __device__ void packed_gemm(BlockArgs p) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int tile_n = (blockIdx.x * 4 + warp) * 16;
+    const int tile_n = (SplitK ? blockIdx.x : blockIdx.x * 4 + warp) * 16;
     if (tile_n >= p.n) return;
     const int k_lane = (lane % 4) * 4;
     const int row = blockIdx.y * 16 + lane / 4;
@@ -430,7 +430,7 @@ __device__ void packed_gemm(BlockArgs p) {
     const auto a0 = p.a + p.pitch_a * ar[0], a1 = p.a + p.pitch_a * ar[1];
     const auto b0 = p.b + p.pitch_b * (tile_n+lane/4), b1 = b0 + 8*p.pitch_b;
     float accum[8] = {};
-    for (int kb = 0; kb < p.k/128; ++kb) {
+    for (int kb = SplitK ? warp : 0; kb < p.k/128; kb += SplitK ? 4 : 1) {
         const uint32_t sa[] = {scale_word(p.sa,ar[0],kb),scale_word(p.sa,ar[1],kb)};
         const uint32_t sb[] = {scale_word(p.sb,col,kb),scale_word(p.sb,col+1,kb),
                                scale_word(p.sb,col+8,kb),scale_word(p.sb,col+9,kb)};
@@ -454,6 +454,19 @@ __device__ void packed_gemm(BlockArgs p) {
                             exponent_scale(sb[(r/4)*2 + r%2],j);
         }
     }
+    if constexpr (SplitK) {
+        // Four warps own disjoint K128 slices of one 16x16 output tile.
+        // A single CTA reduces in fixed warp order before rounding and bias.
+        __shared__ float partial[4][8][32];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) partial[warp][r][lane] = accum[r];
+        __syncthreads();
+        if (warp != 0) return;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r)
+            accum[r] = (partial[0][r][lane] + partial[1][r][lane]) +
+                       (partial[2][r][lane] + partial[3][r][lane]);
+    }
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         const int m = row + (r/2%2)*8, n = col + (r/4)*8 + r%2;
@@ -465,11 +478,59 @@ __device__ void packed_gemm(BlockArgs p) {
     }
 }
 
+// One warp computes four output columns. Each logical column occupies four
+// consecutive MMA columns, one per K32 slice of the same K128 group.
+// Four adjacent groups of four lanes therefore fetch a complete 128-byte
+// weight row. The diagonal dot products use matching activation slices.
+template <bool Segmented, typename Out>
+__device__ void striped_gemv(BlockArgs p) {
+    const int lane = threadIdx.x % 32;
+    const int first_n = blockIdx.x * 16 + (threadIdx.x / 32) * 4;
+    const int slice = (lane / 4) % 4;
+    const int offset = 32 * slice + 8 * (lane % 4);
+    const auto b0 = p.b + (first_n + lane / 16) * p.pitch_b;
+    const auto b1 = b0 + 2 * p.pitch_b;
+    const int output_row = first_n + (lane % 4) / 2 + 2 * (lane / 16);
+    float sum = 0;
+    for (int group = 0; group < p.k / 128; ++group) {
+        const int64_t ka = Segmented ? int64_t(group / 2) * 384 + (group % 2) * 128 : group * 128;
+        const auto a = *reinterpret_cast<const uint2*>(p.a + ka + offset);
+        const auto x = *reinterpret_cast<const uint2*>(b0 + group * 128 + offset);
+        const auto y = *reinterpret_cast<const uint2*>(b1 + group * 128 + offset);
+        const float sa = exponent_scale(scale_word(p.sa, 0, group), slice);
+        const float sb = exponent_scale(scale_word(p.sb, output_row, group), slice);
+        float v[8];
+        cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
+            v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
+            a.x,a.x,a.y,a.y,x.x,x.y,y.x,y.y,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+        const float near = (slice % 2) ? v[1] : v[0];
+        const float far = (slice % 2) ? v[5] : v[4];
+        sum += ((lane < 16 ? near : far) * sa) * sb;
+    }
+    const int n = lane % 4;
+    float dot = 0;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int source = (n / 2) * 16 + 4 * t + 2 * (n % 2) + t / 2;
+        dot += __shfl_sync(0xffffffffu, sum, source);
+    }
+    if (lane < 4) {
+        if (p.addend) dot += float(static_cast<const Out*>(p.addend)[first_n + n]);
+        static_cast<Out*>(p.out)[first_n + n] = Out(dot);
+    }
+}
+
 // Each warp covers K128 chunks of the same 16 output columns. Only one
 // MMA row is live. FP4 masks each K32 half separately. A lane carries
 // exponent pairs for B rows lane/4 and lane/4+8.
 template <bool Segmented, bool A4, bool B4, typename Out, bool General=false>
 __device__ void single_row_gemm(BlockArgs p) {
+    if constexpr (!A4 && !B4 && !General) {
+        if (((reinterpret_cast<uintptr_t>(p.a) | reinterpret_cast<uintptr_t>(p.b) | p.pitch_b) & 7) == 0) {
+            striped_gemv<Segmented,Out>(p);
+            return;
+        }
+    }
     constexpr int warps = 4;
     const SafeScaleRange<true> fp4_range(p.k);
     const int warp = threadIdx.x/32, lane = threadIdx.x%32;

@@ -283,6 +283,15 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
                         sa.gran_rows == 1 && sb.gran_rows == 1 && sa.gran_k == 32 && sb.gran_k == 32 &&
                         aligned(x,a4 ? 2 : 4) && aligned(w,b4 ? 2 : 4);
     const bool split = packed && m == 1 && k >= 512 && (!(a4 && b4) || (aligned(x,4) && aligned(w,4)));
+    // One CTA normally covers 16 rows and 64 columns. Split its four warps
+    // across K only when the ordinary grid would leave entire CUs idle.
+    // Four independent K128 slices are needed to use all four warps.
+    if (packed && m > 1 && m < 64 && k >= 4 * 128 &&
+        ((m + 15) / 16) * ((n + 63) / 64) < get_num_sms()) {
+        const auto fn = fmt::format("packed_gemm<{}, {}, {}, {}, true>",segmented,a4,b4,output);
+        DenseRuntime<BlockArgs>::run({{dim3(n/16,(m+15)/16),dim3(128),0},kind,fn,args});
+        return;
+    }
     if (m>=64 && k>0 && n%64==0 && aligned(x,a4 ? 8 : 16) && aligned(w,b4 ? 8 : 16)) {
         // A separate output is necessary for replay of exceptional scale tiles.
         if (d.is_contiguous() &&
