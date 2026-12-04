@@ -292,6 +292,19 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         DenseRuntime<BlockArgs>::run({{dim3(n/16,(m+15)/16),dim3(128),0},kind,fn,args});
         return;
     }
+    // On measured wide-N, long-K cases, four 16-row AIU tiles make the
+    // serial panel loop slower than preparing each operand once for BF16 GEMM.
+    // M<=32 lost, M=40/48 varied by format, and M=56/63 won in all four
+    // low-bit groups. The fourth row tile starts at M=49.
+    // Keep all alias and alignment requirements of the large-M preparation.
+    if (packed && m>48 && m<64 && n>=5120 && k>=4096 && n%64==0 &&
+        aligned(x,a4 ? 8 : 16) && aligned(w,b4 ? 8 : 16) && d.is_contiguous() &&
+        reinterpret_cast<uintptr_t>(d.data_ptr())%16==0 &&
+        (!c || (reinterpret_cast<uintptr_t>(c->data_ptr())%16==0 && c->size(0)==1 &&
+                c->data_ptr()!=d.data_ptr()))) {
+        prepared_product(x,w,d,c,args,segmented,a4,b4,false);
+        return;
+    }
     if (packed && m>1 && m<64 && n%64==0 && x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
         aligned(x,16) && aligned(w,16)) {
         const int row_tiles = (m + 15) / 16;
