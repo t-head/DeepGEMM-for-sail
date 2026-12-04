@@ -11,6 +11,7 @@ constexpr int kExpertBias      = 1 << 3;
 constexpr int kImageTokenMask  = 1 << 4;
 constexpr int kSharedExperts   = 1 << 5;
 constexpr int kSigmoidScore    = 1 << 6;  // Clear for the default sqrtsoftplus.
+constexpr int kSoftmaxScore    = 1 << 7;
 
 constexpr uint32_t BLOCK_K = 64;
 constexpr uint32_t kBlockTokens = 16;

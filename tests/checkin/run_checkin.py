@@ -21,14 +21,18 @@ import xml.etree.ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SUITES = {'ZW-810E': 'checkin_810e.list', 'ZW-M890P': 'checkin_890p.list'}
+BF16XFP32_CHECKIN = (
+    '-P -m pytest -q -s --disable-warnings -x tests/test_gemm_bf16xfp32.py '
+    '-k "signature or replay_parser or replay_requires_metadata or automatic_registration or rejects_invalid_inputs or rejects_zero_dimensions or 810e_even_n"'
+)
 SCRIPT_SUITES = {
     'ZW-810E': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py -k bf16',
-        '-P -m pytest -q -s --disable-warnings -x tests/test_gemm_bf16xfp32.py',
+        BF16XFP32_CHECKIN,
     ],
     'ZW-M890P': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py',
-        '-P -m pytest -q -s --disable-warnings -x tests/test_gemm_bf16xfp32.py',
+        BF16XFP32_CHECKIN,
     ],
     'ZW-M890P-MegaMoE': [
         '-m pytest -q -s --disable-warnings -x -k smoke tests/test_mega_moe.py',
@@ -36,6 +40,7 @@ SCRIPT_SUITES = {
         'tests/test_mega_gate.py::test_mega_gate_scoring_modes '
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_infinite_logits '
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_routing_controls '
+        'tests/test_mega_gate.py::test_mega_gate_softmax_routing_controls '
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_partial_scores '
         'tests/test_mega_gate.py::test_mega_gate_api_contract',
     ],

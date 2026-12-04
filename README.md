@@ -150,7 +150,8 @@ Unsupported inputs/configurations raise host errors; see [810E checkin cases](te
 
 BF16 x FP32 dense GEMM: `deep_gemm.gemm_bf16xfp32(x, w_high, w_low,
 scale, use_fp32_output=False)` computes `x @ (w_high + scale * w_low).T`
-from contiguous BF16 tensors in NT layout, with FP32 accumulation and even N.
+from contiguous BF16 tensors in NT layout, with FP32 accumulation.
+M, N and K must be positive, and N must be even.
 The wrapper accepts only these five arguments and returns BF16 by default
 or FP32 when requested. No external workspace is accepted. The native
 `deep_gemm.bf16xfp32_gemm_nt` additionally accepts optional `configs`.
@@ -244,6 +245,8 @@ First call `deep_gemm.moe_align_block_size` with the LHS/RHS inputs and `topk_id
 - `deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_fused`: fused MoE grouped GEMM with FP4 (mxfp4) LHS/RHS (with scales) and BF16 output. Note that this path expects the **LHS scale (SFA) in uint16 K-major layout**, that is a plain contiguous `(num_token, ceil_div(k // 32, 2))` uint16 tensor, rather than the uint16 M-major layout produced by `preprocess_mxfp4_scales` that the masked/nopad/dense FP4 interfaces expect; the RHS scale (SFB) stays MN-major. To build it, pad the `ceil_div(k, 32)` uint8 E8M0 scales to an even count along K and then view them as uint16; passing a `preprocess_mxfp4_scales` output as SFA here will fail the contiguity assertion. When `out_scale` is provided to `m_grouped_gemm_fp4_fp4_bf16_nt_fused`, also pass `enable_act_and_quant_fusing=True` to `moe_align_block_size`, so that its auto-selected config satisfies the fused epilogue requirements.
 - `deep_gemm.m_grouped_gemm_fp8_fp4_bf16_nt_fused`: fused routing gather with per-row E4M3 activations, group-32 MXFP4 weights, and BF16 output on M890.
 - `deep_gemm.m_grouped_gemm_w4a16_fused`: fused MoE grouped GEMM with 4-bit group-quantized weights and BF16 activation (W4A16), producing BF16 output.
+
+The W4A16 NoPad, Masked, and Fused APIs require an 8-byte-aligned BF16 output address.
 
 `moe_align_block_size` does not guarantee stable route ordering within an expert, even for identical inputs. Use the routing metadata from the same align invocation together, and use its `inv_perm` to map the corresponding grouped outputs back to the original route slots. Do not mix `sorted_token_ids` from one invocation with `inv_perm` or other routing metadata from another. This also applies to CUDA Graph replay: consume the metadata produced by the current execution rather than assuming the ordering matches a previous replay.
 
@@ -496,8 +499,10 @@ and logits. Rows in a group share a KV page mapping and keep their own context l
 Regenerate metadata with the current indices and contexts, including inside
 CUDA Graph capture when those inputs change on replay.
 
-AVG indexers use no weights, default to BF16 output and retain paged
-`next_n=1–6`. MXFP4 AVG supports 4 or 8 Q heads; FP8 AVG supports 4. H4 retains optional FP32 output; MXFP4 H8 requires BF16 output.
+AVG indexers use no weights and retain paged `next_n=1–6`.
+MXFP4 AVG supports 4 or 8 Q heads with fixed BF16 output; its entry points
+no longer accept `logits_dtype`. FP8 AVG supports 4 heads and retains
+`logits_dtype` selection (BF16 by default, or FP32) through the FP8-only APIs.
 Non-paged AVG requires a positive `max_seqlen_k`. The paged
 `fp8_fp4` AVG entry point accepts MXFP4 only; ordinary FP8 uses the separate
 FP8 entry point. All AVG entry points omit `clean_logits`. 810E also provides
@@ -539,7 +544,9 @@ positive multiple of 4, at most 4096. The selected KV block indices are
 contiguous int32 `[T,num_max_sparse_blocks]`, with a strictly increasing
 valid prefix in each row. Paged MXFP4 sparse MQA requires a positive `page_kv`
 that is a multiple of `sparse_block_kv`; its fused uint8 KV cache has shape
-`[num_pages,page_kv,1,68]` and a 512-byte-aligned page stride.
+`[num_pages,page_kv,1,68]`. Both paged sparse formats accept a 128-byte-aligned
+page stride. Their shared metadata builder accepts contiguous `[T]` and `[T,1]`
+context lengths, and page tables with column stride 1 and optional row padding.
 
 The MXFP4 output is BF16 with shape
 `[T,num_max_sparse_blocks*sparse_block_kv]`, with an aligned physical row stride.
@@ -570,10 +577,14 @@ selects the top-K experts using the scores plus optional bias. The selected
 unbiased scores are normalized and scaled to produce routing weights; expert
 indices can optionally be mapped from logical to physical IDs.
 
-Two scoring functions are supported: `scoring_func="sqrtsoftplus"` (default),
-which applies `sqrt(softplus(x))`, and `scoring_func="sigmoid"`. If sigmoid scores round
-to the same FP32 value and their biases are equal, the smaller expert ID wins.
-Both scoring modes use the same BF16 GEMM backend.
+Three scoring functions are supported: `scoring_func="sqrtsoftplus"` (default),
+which applies `sqrt(softplus(x))`, `scoring_func="sigmoid"`, and
+`scoring_func="softmax"`. If sigmoid scores round to the same FP32 value and
+their biases are equal, the smaller expert ID wins. For `softmax`, unbiased
+routing ranks directly on FP32 logits and normalizes over the selected K logits,
+whereas biased routing computes full-row FP32 softmax before adding bias and
+ranking (so explicit all-zero bias can differ on underflowed FP32 ties). All
+three scoring modes use the same BF16 GEMM backend.
 
 The outputs are INT64 indices and FP32 weights, each shaped `[T, K]`. When
 shared experts are included as routed experts, each output is `[T, K + S]`,

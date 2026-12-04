@@ -6,7 +6,20 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ## unreleased
 
+### Changed
+
+- **M890 FP4 AVG output**: non-paged and paged H4/H8 AVG now return BF16 only.
+  Removed `logits_dtype` from `fp8_fp4_mqa_avg_logits` and
+  `fp8_fp4_paged_mqa_avg_logits`, along with FP32 epilogues and scheduling
+  policies. Callers must omit this argument. The separate FP8 AVG APIs retain
+  BF16/FP32 output selection through `logits_dtype`.
+
 ### Added
+
+- **Mega Gate softmax scoring**: `bf16_mega_gate` adds `scoring_func="softmax"`
+  on Zhenwu 810E and 890P, supporting both unbiased routing (direct top-K on
+  FP32 logits followed by K-way softmax) and biased / `image_bias` routing
+  (warp-level full-row softmax before adding bias).
 
 - **BF16 x FP32 dense GEMM**: adds `bf16xfp32_gemm_nt` (alias `gemm_bf16xfp32`). Computes
   `D = x @ (w_high + w_low * scale)^T` on the
@@ -17,9 +30,14 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   Zhenwu M890P (PPU1.5) uses a fused dual-B cute-free kernel:
   A is streamed once per K partition, high/low products accumulate
   separately in FP32, and the final result is combined and stored once.
-  The public entry currently requires PPU1.5 and rejects PPU1.0.
+  On PPU1.0, two BF16 GEMMs produce FP32 products that are combined before output conversion.
+  The public API requires positive even N on both PPU generations.
   The convenience wrapper accepts only `x`, `w_high`, `w_low`, `scale`, and
-  `use_fp32_output=False`; GEMM requires no external workspace. Requires `N % 2 == 0`.
+  `use_fp32_output=False`; GEMM requires no external workspace.
+
+- **Paged sparse MQA**: INT8 and MXFP4 accept KV page strides aligned to
+  128 bytes. Their shared metadata builder accepts contiguous `[Q]` or
+  `[Q,1]` context lengths and row-padded page tables with column stride 1.
 
 - **Zhenwu810E INT8 AVG MQA**: adds `int8_mqa_avg_logits` and
   `int8_paged_mqa_avg_logits` with H4/H8, logical D128 and BF16 output.

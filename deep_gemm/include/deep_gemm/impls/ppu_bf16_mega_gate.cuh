@@ -135,12 +135,14 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
     if constexpr (!(Features & kImageTokenMask)) a.image_token_mask = nullptr, a.image_bias = nullptr;
     if constexpr (!(Features & kSharedExperts)) a.routing.num_shared_experts = 0;
     constexpr bool UseSigmoid = Features >= 0 and (Features & kSigmoidScore);
+    constexpr bool UseSoftmax = Features >= 0 and (Features & kSoftmaxScore);
+    static_assert(!(UseSigmoid and UseSoftmax), "Sigmoid and softmax scoring are mutually exclusive");
     // Rank rounded sigmoid scores even without bias so saturation ties use expert ID.
     const bool score_for_ranking = UseSigmoid or
         (Features < 0 ? (a.bias or a.image_token_mask) : bool(Features & (kExpertBias | kImageTokenMask)));
     const int lane = threadIdx.x % 32, warp = WarpLocal ? 0 : threadIdx.x / 32;
     // The candidate bound below is specific to sqrtsoftplus.
-    constexpr bool PruneCandidates = !UseSigmoid and !PreActivated and !CompactScores and E >= 256 and ((M >= 32 and M > Warps) or (WarpLocal and Topk * 2 <= E / 32)) and Features >= 0 and (Features & kExpertBias) and !(Features & kImageTokenMask);
+    constexpr bool PruneCandidates = !UseSigmoid and !UseSoftmax and !PreActivated and !CompactScores and E >= 256 and ((M >= 32 and M > Warps) or (WarpLocal and Topk * 2 <= E / 32)) and Features >= 0 and (Features & kExpertBias) and !(Features & kImageTokenMask);
     constexpr bool CacheBias = Features >= 0 and (Features & kExpertBias) and !(Features & kImageTokenMask) and (M > Warps or WarpLocal);
     float bias_cache[E / 32];
     if constexpr (CacheBias) {
@@ -222,9 +224,12 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
                 device_check(fixed >= 0 and fixed < a.routing.num_routed_experts);
                 selected = int(fixed);
                 value = mega_gate_detail::reduced_score<E,S,CompactScores,ScoreStride,ScoreBlockTokens>(a, token, selected);
-                if (!PreActivated or !score_for_ranking) value = gate_score<UseSigmoid>(value);
+                if constexpr (UseSoftmax && S > 1)
+                    gate_is_valid &= isfinite(value);
+                if (!UseSoftmax and (!PreActivated or !score_for_ranking)) value = gate_score<UseSigmoid>(value);
             }
-            gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, UseSigmoid>(a.routing, a.routing.logical_count, token, lane, selected, value);
+            if constexpr (UseSoftmax) value = topk_softmax_exp<Topk>(value, lane);
+            gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, UseSigmoid, UseSoftmax>(a.routing, a.routing.logical_count, token, lane, selected, value);
             continue;
         }
         const float* bias = a.image_token_mask and a.image_token_mask[token] ? a.image_bias : a.bias;
@@ -246,6 +251,8 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
                 mega_gate_detail::reduced_score<E,S,CompactScores,ScoreStride,ScoreBlockTokens>(a, token, expert);
             if constexpr (UseSigmoid && S > 1)
                 gate_is_valid &= expert >= a.routing.num_routed_experts || !isnan(values[v]);
+            if constexpr (UseSoftmax && S > 1)
+                gate_is_valid &= expert >= a.routing.num_routed_experts || isfinite(values[v]);
         }
         if constexpr (PruneCandidates) {
             if (worth_pruning) {
@@ -357,7 +364,7 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
                 }
             }
         }
-        if (score_for_ranking and !PreActivated) gate_score<UseSigmoid>(values);
+        if (score_for_ranking and !PreActivated) gate_score<UseSigmoid, UseSoftmax>(values, lane, a.routing.num_routed_experts);
         #pragma unroll
         for (int v = 0; v < Values; ++v) {
             const int expert = (v / 4) * 128 + lane * 4 + v % 4;
@@ -375,8 +382,11 @@ __device__ __forceinline__ void ppu_mega_gate_topk_impl(mega_gate_layout::Kernel
         } else {
             value = select_warp_expert_value<Waves>(values, selected);
         }
-        if (!score_for_ranking and lane < Topk) value = sqrt_softplus(value);
-        gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, UseSigmoid>(a.routing, a.routing.logical_count, token, lane, selected, value);
+        if (!score_for_ranking) {
+            if constexpr (UseSoftmax) value = topk_softmax_exp<Topk>(value, lane);
+            else if (lane < Topk) value = sqrt_softplus(value);
+        }
+        gate_is_valid &= store_topk_token<Topk, HasUnmapped, HasPhysicalMap, UseSigmoid, UseSoftmax>(a.routing, a.routing.logical_count, token, lane, selected, value);
     }
 }
 
@@ -402,6 +412,9 @@ __device__ void ppu_bf16_mega_gate_impl(mega_gate_layout::KernelArgs a) {
     constexpr bool PersistentGroups = Cooperative and Persistent;
     static_assert(Producers == 1 or Cooperative, "Multiple producers require a resident cooperative grid");
     static_assert(H % (S * K) == 0 and E % N == 0 and E <= 512);
+    constexpr bool UseSigmoid = Features >= 0 and (Features & kSigmoidScore);
+    constexpr bool UseSoftmax = Features >= 0 and (Features & kSoftmaxScore);
+    static_assert(!(UseSigmoid and UseSoftmax), "Sigmoid and softmax scoring are mutually exclusive");
     constexpr bool PruneAfterReduction = S > 1 and Groups == 1 and E >= 256 and M >= 32 and M > Warps and
         Features >= 0 and (Features & kExpertBias) and !(Features & kImageTokenMask);
     // Wide-K routers benefit from contiguous rows within each K plane; shorter
@@ -430,8 +443,7 @@ __device__ void ppu_bf16_mega_gate_impl(mega_gate_layout::KernelArgs a) {
     const int tile_stride = PersistentGroups ? gridDim.x / Producers : token_tiles;
     const int rounds = PersistentGroups ? (token_tiles - first_token_tile + tile_stride - 1) / tile_stride : 1;
     bool gate_is_valid = true;
-    constexpr bool UseSigmoid = Features >= 0 and (Features & kSigmoidScore);
-    const bool check_activated = !UseSigmoid and S == 1 and
+    const bool check_activated = !UseSigmoid and !UseSoftmax and S == 1 and
         (Features < 0 ? (a.bias or a.image_token_mask) : bool(Features & (kExpertBias | kImageTokenMask)));
     for (int round = 0; round < rounds; ++round) {
     const int token_tile = first_token_tile + round * tile_stride;

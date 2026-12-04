@@ -117,6 +117,7 @@ struct FusedAClearInst {
 
 template <typename SrcT, typename ACopyInst, typename TilerA,
          uint32_t BLOCK_M, uint32_t BLOCK_K, uint32_t STRIDE_AM,
+         bool UnrollM = true,
          class TAsA, class... Ts>
 __forceinline__ __device__ void copy_A_to_tsm(TAsA&& tAsA, const void* src_ptr, const int* blk_token_base,
                                               uint32_t stage_offset, uint32_t shape_m, uint32_t thread_idx) {
@@ -130,17 +131,30 @@ __forceinline__ __device__ void copy_A_to_tsm(TAsA&& tAsA, const void* src_ptr, 
   uint32_t tid_k = thread_idx % NumThreads_CPY_K;
   uint32_t tid_m = thread_idx / NumThreads_CPY_K;
   if (tid_m < BLOCK_M) {
-    CUTLASS_PRAGMA_UNROLL
-    for(uint32_t m_iter = 0; m_iter < M_ITER; ++m_iter) {
+    auto copy_m = [&](uint32_t m_iter) {
+      const uint32_t row = m_iter * TILER_M + tid_m;
+      if constexpr (BLOCK_M % TILER_M != 0) {
+        if (row >= BLOCK_M)
+          return;
+      }
       CUTLASS_PRAGMA_UNROLL
       for(uint32_t k_iter = 0; k_iter < K_ITER; ++k_iter) {
-        uint32_t token_offset = __ldg(blk_token_base + (m_iter * TILER_M) + tid_m);
+        uint32_t token_offset = __ldg(blk_token_base + row);
         bool token_mask = token_offset < shape_m;
         const cutlass::uint128_t* src_ptr128 = reinterpret_cast<const cutlass::uint128_t*>(reinterpret_cast<const SrcT*>(src_ptr)
               + token_offset * STRIDE_AM + (k_iter * TILER_N) + tid_k * KPerThread + stage_offset);
         cutlass::uint128_t* dst_ptr128 = reinterpret_cast<cutlass::uint128_t*>(cute::raw_pointer_cast(tAsA(_,m_iter,k_iter).data()));
         ACopyInst::copy(*src_ptr128, *dst_ptr128, token_mask);
       }
+    };
+    if constexpr (UnrollM) {
+      CUTLASS_PRAGMA_UNROLL
+      for (uint32_t m_iter = 0; m_iter < M_ITER; ++m_iter)
+        copy_m(m_iter);
+    } else {
+      #pragma clang loop unroll(disable)
+      for (uint32_t m_iter = 0; m_iter < M_ITER; ++m_iter)
+        copy_m(m_iter);
     }
   }
 };

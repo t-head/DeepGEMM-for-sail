@@ -29,6 +29,10 @@
 using namespace deep_gemm_bf16_common;
 namespace deep_gemm {
 
+static bool is_810e_device() {
+    return std::string(device_runtime->get_prop()->name).find("ZW810E") != std::string::npos;
+}
+
 // Output type and B layout are part of the generated source (and JIT cache key).
 // Keep the host stride type in sync with the generated device LayoutB.
 // Existing callers retain packed K-major B through the default specialization.
@@ -130,6 +134,29 @@ public:
         GemmKernelParams kernel_params;
     };
 
+    // The 810E register-store epilogue shares the EVT parameter layout.
+    // Its template arguments specialize the generated source and thus the JIT key.
+    static std::string get_evt_epilogue_type(const Args& args, int min_k, bool grid_covers_tensor_cus = false) {
+        if (args.launch_info.gemm_type != "Normal" || !is_810e_device())
+            return "CollectiveEpilogue_withTsm";
+
+        const auto& params = args.kernel_params.with_tsm;
+        const int m = cute::get<0>(params.problem_shape), n = cute::get<1>(params.problem_shape);
+        const int block_m = args.launch_info.block_m, block_n = args.launch_info.block_n;
+        const bool full_n = n % block_n == 0;
+        const bool m_tail = m % block_m != 0;
+        // Use packed stores on an M tail when enough CTAs cover the device.
+        const bool pack_m_tail = m_tail && full_n && (grid_covers_tensor_cus ||
+            (m <= block_m && n / block_n >= device_runtime->get_prop()->multiProcessorCount));
+        // A uniform CTA guard avoids register spills under HGCC's short-K register cap.
+        const bool full_m = !m_tail && min_k > 64;
+        const auto& output = params.collective_epilogue_params;
+        const bool pair_aligned = reinterpret_cast<uintptr_t>(output.ptr_D) % (2 * sizeof(ElementOutput)) == 0 &&
+                                  cute::get<0>(output.stride_D) % 2 == 0 && cute::get<2>(output.stride_D) % 2 == 0;
+        return fmt::format("BF16GemmNoTsmEpilogue810E<CollectiveEpilogue_withTsm, {}, {}, {}, {}>",
+                           pack_m_tail, full_m, full_n, pair_aligned);
+    }
+
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace, bool with_c = false) {
         auto problem_shape = args.problem_shape;
         auto problem_shape_MNKL = cute::append<4>(problem_shape, 1);
@@ -151,7 +178,7 @@ public:
                        args.epilogueargs.callback.beta == (with_c ? 1.0f : 0.0f) &&
                        args.epilogueargs.callback.beta_ptr == nullptr);
 
-        // Same decision source as the injected kWithTsmEpilogue; must match the device compile.
+        // Keep the active Params layout in sync with generate_impl.
         // Initialize the selected union member directly to start its lifetime.
         if (with_c || is_ppu1v5_device()) {
             return KernelParams{.no_tsm = GemmKernelParamsT<EpilogueParamNoTsm>{
@@ -169,24 +196,31 @@ public:
     }
 
     static std::string generate_impl(const Args& args) {
-        // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
+        if (args.launch_info.with_c || is_ppu1v5_device()) {
+            const auto& params = args.kernel_params.no_tsm;
+            const char* epilogue = args.launch_info.stage_c
+                ? "Bf16StagedCEpilogueNoTsm<CollectiveEpilogue_noTsm, BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SHAPE_K>"
+                : args.launch_info.with_c ? "Bf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm>"
+                : ScalarNoC ? "Bf16ScalarEpilogueNoTsm<CollectiveEpilogue_noTsm>" : "CollectiveEpilogue_noTsm";
+            return generate_source(args.launch_info, cute::get<1>(params.problem_shape), cute::get<2>(params.problem_shape),
+                                   sizeof(params), epilogue);
+        }
+        const auto& params = args.kernel_params.with_tsm;
+        const int n = cute::get<1>(params.problem_shape), k = cute::get<2>(params.problem_shape);
+        return generate_source(args.launch_info, n, k, sizeof(params), get_evt_epilogue_type(args, k));
+    }
+
+    static std::string generate_source(const LaunchInfo& info, int scheduler_n, int scheduler_k,
+                                       size_t host_params_size, const std::string& epilogue_type) {
         const PpuHwParams& hw = PpuHwParams::instance();
-        // Match the host Params union member selected by to_underlying_arguments_rtc.
-        const bool with_c = args.launch_info.with_c;
-        const bool stage_c = args.launch_info.stage_c;
-        const bool with_tsm_epilogue = !with_c && !is_ppu1v5_device();
-        const GemmProblemSize problem_shape = with_tsm_epilogue ? args.kernel_params.with_tsm.problem_shape
-                                                               : args.kernel_params.no_tsm.problem_shape;
-        // sizeof of what the driver copies; the device asserts it equals its own Params size.
-        const auto host_params_size = with_tsm_epilogue ? sizeof(args.kernel_params.with_tsm)
-                                                        : sizeof(args.kernel_params.no_tsm);
         return fmt::format(
             R"(
 #include <deep_gemm/impls/bf16_gemm_cutlass3.cuh>
+#include <deep_gemm/epilogue/bf16_gemm_notsm_810e.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/epilogue/bf16_add_c.cuh>
 #include <deep_gemm/epilogue/grouped_bf16_stage_c.cuh>
-{23}namespace deep_gemm {{
+{22}namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
 
@@ -300,13 +334,7 @@ using CollectiveEpilogue_withTsm = typename cutlass::epilogue::collective::Colle
     DefaultOperation
 >::CollectiveOp;
 
-// Injected epilogue choice (is_ppu1v5_device()); matches to_underlying_arguments_rtc.
-static constexpr bool kWithTsmEpilogue = {17};
-using CollectiveEpilogue = typename cutlass::platform::conditional<
-    kWithTsmEpilogue,
-    CollectiveEpilogue_withTsm,
-    {22}
->::type;
+using CollectiveEpilogue = {17};
 
 using TileScheduler = DeepGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N * N_EXPAND, NUM_GROUPS>;
 using GemmKernel = cutlass::gemm::kernel::DeepGemmUniversal<
@@ -337,18 +365,14 @@ __global__ void {12}(
 }}
 }}
 )",
-            cute::get<1>(problem_shape), cute::get<2>(problem_shape),
-            args.launch_info.block_m, args.launch_info.block_n, args.launch_info.block_k, args.launch_info.num_groups,
-            args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.num_stages, args.launch_info.gemm_type,
-            args.launch_info.kernel_strategy, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_name,
+            scheduler_n, scheduler_k,
+            info.block_m, info.block_n, info.block_k, info.num_groups,
+            info.warp_m, info.warp_n, info.num_stages, info.gemm_type,
+            info.kernel_strategy, info.enable_sbo_overlap, info.kernel_name,
             hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-            with_tsm_epilogue, host_params_size,
-            std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
+            epilogue_type, host_params_size, std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             BIsMNMajor ? "cutlass::layout::RowMajor" : "cutlass::layout::ColumnMajor",
-            args.launch_info.denseS2Opt ? "BF16GemmMainloop810E<CollectiveMainloop>" : "CollectiveMainloop",
-            stage_c ? "Bf16StagedCEpilogueNoTsm<CollectiveEpilogue_noTsm, BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SHAPE_K>" :
-            with_c  ? "Bf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm>" :
-            ScalarNoC ? "Bf16ScalarEpilogueNoTsm<CollectiveEpilogue_noTsm>" : "CollectiveEpilogue_noTsm",
+            info.denseS2Opt ? "BF16GemmMainloop810E<CollectiveMainloop>" : "CollectiveMainloop",
             ScalarNoC ? "#include <deep_gemm/epilogue/bf16_scalar.cuh>\n" : "");
     }
 
@@ -894,7 +918,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         auto launch = [&](auto* output) {
             using OutputType = std::remove_pointer_t<decltype(output)>;
             using Runtime = BF16GemmCutlass3RuntimeT<OutputType>;
-            // Standard and custom TSM kernels share the same FP32 EVT staging.
+            // Standard and custom kernels retain the same shared-memory launch budget.
             const int smem_size = get_smem_size_bf16_810e(block_m, block_n, block_k, warp_m, num_stages);
             const auto gemm_args = typename Runtime::GemmArguments{
                 .mode = cutlass::gemm::GemmUniversalMode::kGemm,
@@ -1037,14 +1061,10 @@ public:
     using Base = BF16GemmCutlass3RuntimeT<Output>;
     using Args = typename Base::Args;
     static std::string generate_impl(const Args& args) {
-        // The replacement kernel uses runtime dimensions. SHAPE_N/K belong to
-        // the unused standard scheduler/epilogue declarations, so normalize
-        // only this codegen copy to share JIT kernels across problem shapes.
-        auto codegenArgs = args;
-        cute::get<1>(codegenArgs.kernel_params.with_tsm.problem_shape) = 128;
-        cute::get<2>(codegenArgs.kernel_params.with_tsm.problem_shape) = 128;
-        auto code = Base::generate_impl(codegenArgs);
-        const int splits = cute::get<3>(args.kernel_params.with_tsm.problem_shape);
+        // Direct stores its own output. The unused standard scheduler has fixed N/K for JIT reuse.
+        const auto& params = args.kernel_params.with_tsm;
+        auto code = Base::generate_source(args.launch_info, 128, 128, sizeof(params), "CollectiveEpilogue_withTsm");
+        const int splits = cute::get<3>(params.problem_shape);
         replace_bf16_gemm_source(code, "GemmKernel::SharedStorageSize,",
             "sizeof(typename CollectiveMainloop::SharedStorage),");
         replace_bf16_gemm_source(code, "GemmKernel op;\n  op(params, smem);",
@@ -1171,22 +1191,23 @@ public:
         bool narrowNTail = false;
     };
     static std::string generate_impl(const Args& args) {
-        auto codegenArgs = static_cast<const typename Base::Args&>(args);
-        // The custom kernel and EVT epilogue use real dimensions from Params
-        // (or a validated static K). The unused standard scheduler
-        // remains a fixed dummy type.
-        cute::get<1>(codegenArgs.kernel_params.with_tsm.problem_shape) = 128;
-        cute::get<2>(codegenArgs.kernel_params.with_tsm.problem_shape) = 128;
-        auto code = Base::generate_impl(codegenArgs);
-        const int splits = SplitK ? cute::get<3>(args.kernel_params.with_tsm.problem_shape) : 1;
+        const auto& params = args.kernel_params.with_tsm;
+        const int k = cute::get<2>(params.problem_shape), bk = args.launch_info.block_k;
+        const int splits = SplitK ? cute::get<3>(params.problem_shape) : 1;
+        const int min_k = SplitK ? (k / bk / splits) * bk : k;
+        const auto grid = args.launch_args.grid_dim;
+        const bool grid_covers_tensor_cus = !SplitK && uint64_t(grid.x) * grid.y * grid.z >= get_tensor_cu_count_810e();
+        // Only the unused standard scheduler gets fixed N/K. The epilogue sees the real shape.
+        auto code = Base::generate_source(args.launch_info, 128, 128, sizeof(params),
+                                          Base::get_evt_epilogue_type(args, min_k, grid_covers_tensor_cus));
         auto kernelType = fmt::format("BF16GemmTsmKernel810E<{}, CollectiveEpilogue, {}, {}, {}, {}, {}>",
                                       fmt::format("deep_gemm::BF16GemmMainloop810E<CollectiveMainloop, {}, {}>",
                                                   args.peelFirstK ? "true" : "false",
-                                                  args.unrollK ? cute::get<2>(args.kernel_params.with_tsm.problem_shape) / args.launch_info.block_k : 0),
+                                                  args.unrollK ? k / bk : 0),
                                       SplitK ? "true" : "false", splits,
                                       args.tileOrder,
-                                      args.unrollK ? cute::get<2>(args.kernel_params.with_tsm.problem_shape) : 0,
-                                      args.kernel_params.with_tsm.hw_info.cu_count < get_tensor_cu_count_810e() ? "true" : "false");
+                                      args.unrollK ? k : 0,
+                                      params.hw_info.cu_count < get_tensor_cu_count_810e() ? "true" : "false");
         if (args.narrowNTail) {
             // Both alternatives use 256 threads. The smaller mainloop reuses
             // the primary allocation and writes only valid scalar outputs.
@@ -1343,10 +1364,6 @@ static void bf16_gemm_tsm_810e(const torch::Tensor& a, const torch::Tensor& b, c
     auto code = Reduce::generate(args);
     auto runtime = compiler->build("bf16_gemm_split_k_reduce_810e", code);
     Reduce::launch(runtime, args);
-}
-
-static bool is_810e_device() {
-    return std::string(device_runtime->get_prop()->name).find("ZW810E") != std::string::npos;
 }
 
 template <typename Output>

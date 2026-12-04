@@ -41,7 +41,7 @@ The first seven arguments are required. Define `K = num_topk` and
 | `num_shared_experts` | int | Number of shared experts when enabled |
 | `routed_scaling_factor` | finite float | Multiply normalized routed weights by this value |
 | `ep_rank` | nonnegative int | Rank-dependent selection among physical expert replicas |
-| `scoring_func` | str | `"sqrtsoftplus"` (default) or `"sigmoid"` |
+| `scoring_func` | str | `"sqrtsoftplus"` (default), `"sigmoid"`, or `"softmax"` |
 | `mask` | bool `[T]` | False entries disable the corresponding token |
 | `bias` | FP32 `[E]` | Expert bias used for ranking |
 | `image_bias` | FP32 `[E]` | Ranking bias for image tokens |
@@ -61,6 +61,7 @@ For each token, normal routing computes:
 logits = x @ weight.T
 scores = sqrt(log(1 + exp(logits)))   # sqrtsoftplus
 scores = sigmoid(logits)             # sigmoid
+scores = softmax(logits, dim=-1)     # softmax
 ranking = scores + selected_bias
 logical_ids = topk(ranking, K)
 selected_scores = gather(scores, logical_ids)
@@ -72,8 +73,13 @@ Routing weights use the selected unbiased scores.
 
 For `sqrtsoftplus`, routed weights are
 `selected_scores / (sum(selected_scores) + 1e-20) * routed_scaling_factor`.
-For `sigmoid`, the denominator is the selected-score sum when positive,
-otherwise 1, so an all-zero selection produces zero weights.
+For `sigmoid` and `softmax`, the denominator is the selected-score sum when
+positive, otherwise 1, so an all-zero selection produces zero weights. Without
+bias (`bias` and `image_token_mask` both absent), `softmax` selects top-K
+directly on the FP32 logits and normalizes via softmax over the selected K
+logits (avoiding FP32 underflow ties from full-row softmax when logit spread is
+large); when `bias` or `image_token_mask` is supplied, full-row FP32 softmax is
+computed before adding bias and ranking.
 Normal ranking breaks equal scores plus bias by the smaller logical expert ID.
 
 The return value is `(topk_idx, topk_weights)`, with INT64 and FP32 tensors
@@ -91,7 +97,10 @@ Random routing emits distinct physical IDs and random weights in `(0,1]`;
 logical-ID output is `-1`.
 Fixed routing reads the first K logical IDs from `unmapped_topk_idx`,
 preserves their slot order, and computes their weights using the selected
-scoring function before applying physical mapping.
+scoring function before applying physical mapping. For `softmax`, fixed routing
+always applies K-way softmax directly over the selected K logits (even when
+`bias` is supplied), so weights remain normalized and do not underflow to zero
+when an unselected expert has a much larger logit.
 
 ## Layout and value requirements
 

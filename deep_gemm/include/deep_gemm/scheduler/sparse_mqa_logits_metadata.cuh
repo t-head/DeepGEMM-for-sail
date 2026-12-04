@@ -153,7 +153,8 @@ template <uint32_t kNumThreads, uint32_t kNumMaxBlocksCap, uint32_t kNumSlots,
 __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     const uint32_t num_q_tokens, const uint32_t num_kv_tokens,
     const uint32_t* cu_seq_len_k_start, const uint32_t* cu_seq_len_k_end,
-    const uint32_t* context_lens, const uint32_t* block_table, const uint32_t block_table_stride,
+    const uint32_t* context_lens, const uint32_t* block_table,
+    const uint32_t block_table_width, const uint32_t block_table_stride,
     const uint32_t* indices,
     const uint32_t* sparse_kv_block_indices, const uint32_t num_max_sparse_blocks,
     uint8_t* metadata, uint8_t* workspace) {
@@ -379,7 +380,7 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
             if constexpr (kIsPaged) {
                 constexpr uint32_t kNumKVBlocksPerPage = PAGE_KV / SPARSE_BLOCK_KV;
                 const uint32_t logical_page_idx = logical_kv_block_idx / kNumKVBlocksPerPage;
-                DG_DEVICE_ASSERT(logical_page_idx < block_table_stride);
+                DG_DEVICE_ASSERT(logical_page_idx < block_table_width);
                 const uint64_t block_table_idx = static_cast<uint64_t>(q_token_base) * block_table_stride + logical_page_idx;
                 physical_kv_block_idx = block_table[block_table_idx] * kNumKVBlocksPerPage +
                                         logical_kv_block_idx % kNumKVBlocksPerPage;

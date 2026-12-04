@@ -23,6 +23,7 @@
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/tix/cvt.cuh>
 #include <deep_gemm/common/utils_cutlass3.cuh>
+#include <deep_gemm/epilogue/w4_bf16_store.cuh>
 
 using namespace cute;
 
@@ -675,6 +676,51 @@ public:
         // Each m16n16 accumulator has two rows per lane (v=0/1/4/5
         // and v=2/3/6/7). Reuse each input row scale across N.
         static_assert(size<0>(accum) == 8);
+        auto row_scale = [&](int m, int row, int local_row) {
+          if constexpr (WideM) {
+            return apply_inv_scale(storage.row_scales[scale_buffer][local_row]);
+          } else if constexpr (CacheRowScale) {
+            return cached_row_scale(m, row);
+          } else {
+            int64_t scale_row;
+            if constexpr (Fused)
+              scale_row = params.sorted_token_ids[deep_scheduler.cumsum_m_block_idx * BlockM + local_row];
+            else
+              scale_row = deep_scheduler.curr_offset_a() / K + m_block_idx * BlockM + local_row;
+            return apply_inv_scale(params.ptr_a_scale[scale_row]);
+          }
+        };
+
+        // The M64 tile is faster with the original two-element stores.
+        if (WarpM != 64 && reinterpret_cast<uintptr_t>(params.ptr_d) % 8 == 0) {
+          const bool odd_lane = (lane_idx & 1) != 0;
+          CUTLASS_PRAGMA_UNROLL
+          for (int m = 0; m < UsedM; ++m) {
+            const int row0 = get<0>(tDcD(0, m, 0));
+            const int row1 = get<0>(tDcD(2, m, 0));
+            const bool valid0 = row0 < residual_m;
+            const bool valid1 = row1 < residual_m;
+            // Both lanes must supply their partner's pair even at an M tail.
+            const float scale0 = valid0 ? row_scale(m, 0, row0) : 0.f;
+            const float scale1 = valid1 ? row_scale(m, 1, row1) : 0.f;
+            CUTLASS_PRAGMA_UNROLL
+            for (int n = 0; n < size<2>(accum); ++n) {
+              CUTLASS_PRAGMA_UNROLL
+              for (int v = 0; v < 8; v += 4) {
+                const auto packed = deep_gemm::epilogue::pack_bf16_row4(
+                    accum(v, m, n) * scale0, accum(v + 1, m, n) * scale0,
+                    accum(v + 2, m, n) * scale1, accum(v + 3, m, n) * scale1, odd_lane);
+                bool valid = odd_lane ? valid1 : valid0;
+                if constexpr (N % BlockN)
+                  valid = valid && get<1>(tDcD(v, m, n)) < N - n_block_idx * BlockN;
+                if (valid)
+                  *reinterpret_cast<uint2*>(&tDgD(v, m, n) + (odd_lane ? 8 * N - 2 : 0)) = packed;
+              }
+            }
+          }
+          return;
+        }
+
         CUTLASS_PRAGMA_UNROLL
         for (int m = 0; m < UsedM; ++m) {
           CUTLASS_PRAGMA_UNROLL
@@ -682,17 +728,7 @@ public:
             const int local_row = get<0>(tDcD(2 * row, m, 0));
             if (local_row >= residual_m)
               continue;
-            int64_t scale_row;
-            if constexpr (Fused) {
-              scale_row = params.sorted_token_ids[deep_scheduler.cumsum_m_block_idx * BlockM + local_row];
-            } else
-              scale_row = deep_scheduler.curr_offset_a() / K + m_block_idx * BlockM + local_row;
-            const float a_scale = [&]() {
-              if constexpr (WideM)
-                return apply_inv_scale(storage.row_scales[scale_buffer][local_row]);
-              else
-                return CacheRowScale ? cached_row_scale(m, row) : apply_inv_scale(params.ptr_a_scale[scale_row]);
-            }();
+            const float a_scale = row_scale(m, row, local_row);
             CUTLASS_PRAGMA_UNROLL
             for (int n = 0; n < size<2>(accum); ++n) {
               CUTLASS_PRAGMA_UNROLL

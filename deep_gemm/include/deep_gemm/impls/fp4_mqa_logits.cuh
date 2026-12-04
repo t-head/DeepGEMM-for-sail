@@ -15,7 +15,7 @@ namespace cutlass::gemm::kernel {
 //   - Additional q_sf (Q scale factor, uint32_t packed from uint8 e8m0) parameter
 //   - k_sf is uint32_t (packed e8m0), not float32 per-token scale
 //   - Q/K/SFA/SFB/weights all use AIU load
-//   - Output dtype controlled by ElementLogits (float or bfloat16)
+//   - BF16 output (FP32 MMA accumulation)
 //   - MMA atom: PPU10500_16x16x64_F32F4F4F32_TN (6-operand)
 //   - Non-paged scheduling using cu_seq_len_k_start / cu_seq_len_k_end
 // ============================================================================
@@ -26,7 +26,7 @@ template <typename ElementQK, typename ElementAcc, typename ElementLogits, typen
           typename StrideKType = uint32_t,
           bool kIsCompressedLogits = false,
           uint32_t kScaleMode = deep_gemm::kScaleModeWeights,
-          int kMBlockGroup = cute::is_same_v<ElementLogits, float> ? 0 : 1,
+          int kMBlockGroup = 1,
           bool kQOwnerEpilogue = false, bool kBalanceOutputTiles = false>
 class PPUMqaLogitsFP4 {
 public:
@@ -66,10 +66,8 @@ public:
     static constexpr int NumThreadsPerCTA = size(TiledMma{});
     static constexpr int MaxThreadsPerBlock = CUTE_STATIC_V(size(TiledMma{}));
     static constexpr int MinBlocksPerMultiprocessor = 1;
-    // G=0 selects the original FP32 coarse schedule; positive G groups M blocks.
-    static_assert(kMBlockGroup >= 0, "M-block group must be nonnegative");
-    static_assert(cute::is_same_v<ElementLogits, float> || kMBlockGroup > 0,
-                  "BF16 M-block group must be positive");
+    static_assert(cute::is_same_v<ElementLogits, __ppu_bfloat16>, "FP4 MQA requires BF16 output");
+    static_assert(kMBlockGroup > 0, "M-block group must be positive");
     static constexpr bool WarpInterleaving = NumThreadsPerCTA == 512;
     // Output ownership and task distribution are independent of M-block grouping.
     static constexpr bool kIsAvg = kScaleMode != deep_gemm::kScaleModeWeights;
@@ -341,21 +339,21 @@ public:
         // The S2R helper copies or converts weights into the epilogue tensor.
         ElementLogits weights[elem_weights];
         // Avg variants
-        // FP32 Q-owner combines the two output factors once per Q load.
-        // Arithmetic remains FP32; reassociation may change the final rounding.
         float scale_q = 1.0f;
         if constexpr (kScaleMode == deep_gemm::kScaleModeQScalar) {
             scale_q = __ldg(params.weights);
-            if constexpr (cute::is_same_v<ElementLogits, float> && kQOwnerEpilogue)
-                scale_q *= kInvSqrtHeadDim;
         }
         // Only kScaleModeQRow reads scale_q_row
         float scale_q_row[WARP_Q];
 
-        constexpr bool kLoadWeightsInEpilogue = kNumHeads == 32 && kIsCompressedLogits &&
+        static constexpr bool kCompressedBF16DSA = kIsCompressedLogits &&
             kScaleMode == deep_gemm::kScaleModeWeights &&
-            cute::is_same_v<ElementWeights, __ppu_bfloat16> &&
-            cute::is_same_v<ElementLogits, __ppu_bfloat16>;
+            cute::is_same_v<ElementWeights, __ppu_bfloat16>;
+        static_assert(!kCompressedBF16DSA ||
+                      (WARP_N == 64 && MmaIterM == 4 && (WARP_Q == 1 || WARP_Q == 2) &&
+                       kNumKVStages == 3 && kMBlockGroup == 1 && WarpInterleaving),
+                      "Compressed BF16 DSA requires the interleaved wide tile");
+        constexpr bool kTwoQueriesPerWarp = kCompressedBF16DSA && WARP_Q == 2;
         Tensor tCrW = make_tensor(static_cast<ElementLogits*>(weights), WeightRegLayout{});
 
         // ── Block scheduler (non-paged) ───────────────────────────────────
@@ -397,8 +395,10 @@ public:
         uint32_t seq_k_start[BLOCK_Q], seq_k_end[BLOCK_Q];
         uint32_t full_kv_start = 0, full_kv_end = 0;
         uint32_t row_k_start = 0, row_k_len = 0;
-        // Only initialized for a nonempty interior; includes this warp's KV offset.
+        // Initialized for a nonempty interior. The two-query path also folds in the lane's output column.
         StrideKType full_output_offset = 0;
+        __ppu_bfloat162 previous_m_blocks[kTwoQueriesPerWarp ? 1 : 3];
+        uint32_t query_starts[2], query_lengths[2];
 
         // ── Variables ─────────────────────────────────────────────────────
         clear(accum);
@@ -413,7 +413,9 @@ public:
         const auto& v_1_offset = lane_idx / 4 + 8;
         uint32_t warp_q_idx = warp_idx / WarpOnM;
         int warp_group_id = warp_idx / 8;
-        // Lane-parity kv row half used by the kWq4 epilogue split
+        // For DSA, the first warp of group 1 issues both K and K-scale copies.
+        int kv_copy_warp = kCompressedBF16DSA ? warp_idx - NumThreadsPerCTA / (2 * 32) : warp_idx;
+        // Lane bit 0 selects a query for H32 and a KV column for H64.
         const uint32_t r_mine = lane_idx & 1;
         const uint32_t v_offset_mine = r_mine ? v_1_offset : v_0_offset;
 
@@ -435,47 +437,69 @@ public:
             int residual_m = kv_end - (kv_start + kv_block_idx * BLOCK_KV);
             gmem_tiled_copy_A.desc_.dim_h = residual_m;
             gmem_tiled_copy_SFA.desc_.dim_w = residual_m;
-            copy_aiu<true>(gmem_tiled_copy_A, tAgA(_, _, _, 0), tAsA(_, _, _, smem_stage), gmem_tiled_copy_SFA,
-                           tSFAgSFA(_, _, _, 0), tSFAsSFA(_, _, _, smem_stage), warp_idx);
+            copy_aiu<!kCompressedBF16DSA>(gmem_tiled_copy_A, tAgA(_, _, _, 0), tAsA(_, _, _, smem_stage), gmem_tiled_copy_SFA,
+                                     tSFAgSFA(_, _, _, 0), tSFAsSFA(_, _, _, smem_stage), kv_copy_warp);
             tAgA.data() = tAgA.data() + BLOCK_KV * BLOCK_K;
             tSFAgSFA.data() = tSFAgSFA.data() + BLOCK_KV;
         };
 
         auto load_weights_s2r = [&](uint32_t q_stage_idx) {
-            copy(smem_tiled_copy_weights, tCsW(_, _, _, q_stage_idx), tCrW_copy_view);
-            deep_gemm::load_weights_from_copy_view<ElementWeights, ElementLogits>(
-                tCrW_copy_view, weights, elem_weights);
+            if constexpr (kCompressedBF16DSA) {
+                deep_gemm::load_weights_from_smem_ld_shared<ElementWeights, ElementLogits, WARP_N>(
+                    sW(_, _, q_stage_idx), weights, lane_idx, warp_q_idx);
+            } else {
+                copy(smem_tiled_copy_weights, tCsW(_, _, _, q_stage_idx), tCrW_copy_view);
+                deep_gemm::load_weights_from_copy_view<ElementWeights, ElementLogits>(
+                    tCrW_copy_view, weights, elem_weights);
+            }
         };
 
         auto load_q_s2r = [&](uint32_t q_stage_idx) {
             copy(smem_tiled_copy_B, tCsB(_, _, _, q_stage_idx), tCrB_copy_view);
             copy(smem_tiled_copy_SFB, tCsSFB(_, _, _, q_stage_idx), tCrSFB_copy_view);
             if constexpr (kScaleMode == deep_gemm::kScaleModeWeights) {
-                if constexpr (!kLoadWeightsInEpilogue)
-                    load_weights_s2r(q_stage_idx);
+                load_weights_s2r(q_stage_idx);
             } else if constexpr (kScaleMode == deep_gemm::kScaleModeQRow) {
                 // The weights slot carries the per-Q-row float scale; clamped for partial tail blocks
                 #pragma unroll
                 for (uint32_t i = 0; i < WARP_Q; ++i) {
                     const uint32_t q_idx = min(block_q_idx * BLOCK_Q + warp_q_idx * WARP_Q + i, params.seq_len_q - 1);
                     scale_q_row[i] = __ldg(params.weights + q_idx);
-                    if constexpr (cute::is_same_v<ElementLogits, float> && kQOwnerEpilogue)
-                        scale_q_row[i] *= kInvSqrtHeadDim;
                 }
             }
         };
 
-        auto load_kv_s2r = [&](int k_block, uint32_t kv_stage_idx) {
-            copy(smem_tiled_copy_A, tCsA(_, _, k_block, kv_stage_idx), tCrA_copy_view(_, _, k_block));
-            copy(smem_tiled_copy_SFA, tCsSFA(_, _, k_block, kv_stage_idx), tCrSFA_copy_view(_, _, k_block));
+        auto load_kv_sfa_s2r_group = [&](uint32_t kv_stage_idx, int scale_group) {
+            deep_gemm::load_fp4_kv_scale_group<InstM / 2>(tCsSFA, tCrSFA, scale_group, kv_stage_idx);
         };
 
         auto load_kv_a_s2r_mblock = [&](int k_block, uint32_t kv_stage_idx, int m_block) {
             copy(smem_tiled_copy_A, tCsA(_, m_block, k_block, kv_stage_idx), tCrA_copy_view(_, m_block, k_block));
         };
 
-        auto load_kv_sfa_s2r_group = [&](int k_block, uint32_t kv_stage_idx, int scale_group) {
-            copy(smem_tiled_copy_SFA, tCsSFA(_, scale_group, k_block, kv_stage_idx), tCrSFA_copy_view(_, scale_group, k_block));
+        auto weighted_columns = [&](int m_block, int query) {
+            constexpr int kMmaPerQuery = kTwoQueriesPerWarp ? kNumHeads / InstN : MmaIterN;
+            constexpr int kTransformsPerQuery = 4 * kMmaPerQuery;
+            const int first_n = query * kMmaPerQuery;
+            uint32_t cvt[kTransformsPerQuery];
+            __ppu_bfloat162 sum_0 = {0, 0}, sum_1 = {0, 0};
+            deep_gemm::cvt_accum_to_bf16x2_buf<kTransformsPerQuery>(accum, m_block, cvt, first_n);
+            __ppu_sched_bound();
+            deep_gemm::fma2_phase_tCrW<kTransformsPerQuery>(cvt, tCrW, sum_0, sum_1, first_n);
+            if constexpr (kCompressedBF16DSA) {
+                return deep_gemm::sum_bf16_head_pairs(sum_0, sum_1);
+            } else {
+                return __ppu_bfloat162{__hadd(__low2bfloat16(sum_0), __high2bfloat16(sum_0)),
+                                       __hadd(__low2bfloat16(sum_1), __high2bfloat16(sum_1))};
+            }
+        };
+
+        auto reduce_and_store_m_blocks = [](ElementLogits* dst, uint32_t local, uint32_t send) {
+            const uint32_t peer = __shfl_xor_sync(0xffffffffu, send, 2);
+            const auto reduced = __hadd2(reinterpret_cast<const __ppu_bfloat162&>(local),
+                                         reinterpret_cast<const __ppu_bfloat162&>(peer));
+            dst[0] = __low2bfloat16(reduced);
+            dst[InstM] = __high2bfloat16(reduced);
         };
 
         auto epilogue_mblock = [&](uint32_t kv_start, uint32_t kv_block_idx, int m_block, auto full_kv_tag) {
@@ -500,7 +524,6 @@ public:
                     else if constexpr (kScaleMode == deep_gemm::kScaleModeQScalar)
                         q_scale = scale_q;
 
-                    static_assert(cute::is_same_v<ElementLogits, __ppu_bfloat16>, "H8 AVG requires BF16 output");
                     const __ppu_bfloat16 total = deep_gemm::bf16_epilogue_reduce_wq2(accum, m, lane_idx);
                     const float scale = kInvSqrtHeadDim * q_scale;
                     const uint32_t scale2 = deep_gemm::tix::cvt_rte_bf16x2_f32(scale, scale);
@@ -514,134 +537,80 @@ public:
                             params.logits[q_idx * params.stride_k + kv_idx] = value;
                         }
                     }
-                } else if constexpr (cute::is_same_v<ElementLogits, float>) {
-                    float v_0, v_1;
-                    if constexpr (kScaleMode == deep_gemm::kScaleModeWeights) {
-                        deep_gemm::float_epilogue_reduce_tCrW(accum, m, tCrW, v_0, v_1);
-                        deep_gemm::shfl_xor_reduce_2(v_0, v_1);
-                        if constexpr (kIsCompressedLogits) {
-                            // Finish each uint32 relative column before adding the row base.
-                            const uint32_t rel_lo = static_cast<uint32_t>(logits_kv_offset) + v_0_offset - seq_k_start[warp_q_idx];
-                            const uint32_t rel_hi = static_cast<uint32_t>(logits_kv_offset) + v_1_offset - seq_k_start[warp_q_idx];
-                            const uint32_t len = seq_k_end[warp_q_idx] - seq_k_start[warp_q_idx];
-                            if (rel_lo < len)
-                                params.logits[logits_q_offset + rel_lo] = v_0;
-                            if (rel_hi < len)
-                                params.logits[logits_q_offset + rel_hi] = v_1;
-                        } else {
-                            params.logits[logits_q_offset + logits_kv_offset + v_0_offset] = v_0;
-                            params.logits[logits_q_offset + logits_kv_offset + v_1_offset] = v_1;
+                } else if constexpr (kTwoQueriesPerWarp) {
+                    if constexpr (decltype(full_kv_tag)::value) {
+                        // Lane bit 0 selects the query. Exchange the other query's
+                        // contribution in the first reduction, then reduce within that query.
+                        const auto q0 = weighted_columns(m, 0);
+                        const auto q1 = weighted_columns(m, 1);
+                        const auto local = r_mine ? q1 : q0;
+                        const auto send = r_mine ? q0 : q1;
+                        const auto peer = __shfl_xor_sync(0xffffffffu, reinterpret_cast<const uint32_t&>(send), 1);
+                        const auto pair = __hadd2(local, reinterpret_cast<const __ppu_bfloat162&>(peer));
+                        if (m % 2 == 0) {
+                            previous_m_blocks[0] = pair;
+                            return;
                         }
-                    } else {
-                        if constexpr (kQOwnerEpilogue) {
-                            // Adjacent lanes own
-                            // different Q tokens, each writing both KV row halves.
-                            // Exactly two xor shuffles, unchanged head-pair grouping.
-                            CUTE_STATIC_ASSERT(MmaIterN == 1);
-                            CUTE_STATIC_ASSERT(WARP_Q == 4 && kNumHeads == 4);
-                            float sums[2][2];
-                            deep_gemm::float_epilogue_reduce_wq4(accum, m, sums);
-                            const uint32_t lane_in_quad = lane_idx % 4;
-                            const uint32_t q_owner = lane_idx & 1;
-                            const uint32_t local_q_warp = 2 * q_owner + lane_in_quad / 2;
-                            const uint32_t q_idx = block_q_idx * BLOCK_Q + warp_q_idx * WARP_Q + local_q_warp;
-                            float scale_q_t = kInvSqrtHeadDim;
-                            if constexpr (kScaleMode == deep_gemm::kScaleModeQRow)
-                                scale_q_t = scale_q_row[local_q_warp];
-                            else if constexpr (kScaleMode == deep_gemm::kScaleModeQScalar)
-                                scale_q_t = scale_q;
 
-                            // A single Q-row base serves both outputs. Lane T^1 sends
-                            // the same Q token's complementary head pair for each row.
-                            const float recv_lo = __shfl_xor_sync(0xffffffffu, sums[q_owner ^ 1][0], 1);
-                            const float total_lo = sums[q_owner][0] + recv_lo;
-                            const float recv_hi = __shfl_xor_sync(0xffffffffu, sums[q_owner ^ 1][1], 1);
-                            const float total_hi = sums[q_owner][1] + recv_hi;
-                            const float out_lo = total_lo * scale_q_t;
-                            const float out_hi = total_hi * scale_q_t;
-                            if constexpr (kIsCompressedLogits) {
-                                const uint32_t lq = warp_q_idx * WARP_Q + local_q_warp;
-                                // Finish each unsigned relative column before adding the 64-bit row base.
-                                const uint32_t rel_lo = kv_offset + mma_offset + v_0_offset - seq_k_start[lq];
-                                const uint32_t rel_hi = kv_offset + mma_offset + v_1_offset - seq_k_start[lq];
-                                const uint32_t len = seq_k_end[lq] - seq_k_start[lq];
-                                if (rel_lo < len)
-                                    params.logits[q_idx * params.stride_k + rel_lo] = out_lo;
-                                if (rel_hi < len)
-                                    params.logits[q_idx * params.stride_k + rel_hi] = out_hi;
-                            } else {
-                                auto* out_ptr = params.logits + q_idx * params.stride_k + kv_offset + mma_offset + v_0_offset;
-                                out_ptr[0] = out_lo;
-                                out_ptr[8] = out_hi;
-                            }
-                        } else {
-                            static constexpr int kQPerLane = 2;
-                            // CUTE_STATIC_ASSERT(MmaIterN{} == 1);
-                            float sums[kQPerLane][2];
-                            deep_gemm::float_epilogue_reduce_wq4(accum, m, sums);
-                            const uint32_t q_base = block_q_idx * BLOCK_Q + warp_q_idx * WARP_Q;
-                            const uint32_t lane_in_quad = lane_idx % 4;
-                            #pragma unroll
-                            for (int t = 0; t < kQPerLane; ++t) {
-                                // sums[t] belongs to warp-local q token 2*t + lane_in_quad/2
-                                const uint32_t local_q_warp = 2 * t + lane_in_quad / 2;
-                                float scale_q_t = 1.0f;
-                                if constexpr (kScaleMode == deep_gemm::kScaleModeQRow)
-                                    scale_q_t = scale_q_row[local_q_warp];
-                                else if constexpr (kScaleMode == deep_gemm::kScaleModeQScalar)
-                                    scale_q_t = scale_q;
-                                const float recv = __shfl_xor_sync(0xffffffffu, sums[t][r_mine ^ 1], 1);
-                                const float total = sums[t][r_mine] + recv;
-                                const uint32_t q_idx = q_base + local_q_warp;
-                                if constexpr (kIsCompressedLogits) {
-                                    const uint32_t lq = warp_q_idx * WARP_Q + local_q_warp;
-                                    const uint32_t rel_kv = kv_offset + mma_offset + v_offset_mine - seq_k_start[lq];
-                                    const uint32_t len = seq_k_end[lq] - seq_k_start[lq];
-                                    if (rel_kv < len)
-                                        params.logits[q_idx * params.stride_k + rel_kv] = total * kInvSqrtHeadDim * scale_q_t;
-                                } else {
-                                    params.logits[q_idx * params.stride_k + kv_offset + mma_offset + v_offset_mine] = total * kInvSqrtHeadDim * scale_q_t;
-                                }
-                            }
+                        // Same query in both lanes. Exchange the other lane's column from two M blocks.
+                        const uint32_t column_selector = 0x5410 + 0x1111 * (lane_idx & 2);
+                        const uint32_t other_selector = 0x5410 + 0x1111 * ((lane_idx & 2) ^ 2);
+                        const uint32_t first = reinterpret_cast<const uint32_t&>(previous_m_blocks[0]);
+                        const uint32_t second = reinterpret_cast<const uint32_t&>(pair);
+                        const uint32_t local_columns = __byte_perm(first, second, column_selector);
+                        const uint32_t send_columns = __byte_perm(first, second, other_selector);
+                        auto* dst = params.logits + full_output_offset + mma_offset - InstM;
+                        reduce_and_store_m_blocks(dst, local_columns, send_columns);
+                    } else {
+                        #pragma unroll
+                        for (int q = 0; q < WARP_Q; ++q) {
+                            const auto packed = deep_gemm::shfl_xor_reduce_bf16x2(weighted_columns(m, q));
+                            const StrideKType row = (block_q_idx * BLOCK_Q + warp_q_idx * WARP_Q + q) * params.stride_k;
+                            const uint32_t lo = kv_offset + mma_offset + v_0_offset - query_starts[q];
+                            const uint32_t hi = kv_offset + mma_offset + v_1_offset - query_starts[q];
+                            if (lo < query_lengths[q])
+                                params.logits[row + lo] = __low2bfloat16(packed);
+                            if (hi < query_lengths[q])
+                                params.logits[row + hi] = __high2bfloat16(packed);
                         }
                     }
+                } else if constexpr (kCompressedBF16DSA && decltype(full_kv_tag)::value) {
+                    const auto columns = weighted_columns(m, 0);
+                    const uint32_t bits = reinterpret_cast<const uint32_t&>(columns);
+                    const uint32_t peer = __shfl_xor_sync(0xffffffffu, bits, 1);
+                    const auto packed = __hadd2(columns, reinterpret_cast<const __ppu_bfloat162&>(peer));
+                    // Complete the first reduction per M block, then exchange two blocks at once.
+                    if (m + 1 < MmaIterM) {
+                        previous_m_blocks[m] = packed;
+                        return;
+                    }
+
+                    const uint32_t selector = 0x5410 + 0x2222 * r_mine;
+                    const uint32_t m01 = __byte_perm(reinterpret_cast<const uint32_t&>(previous_m_blocks[0]),
+                                                     reinterpret_cast<const uint32_t&>(previous_m_blocks[1]), selector);
+                    const uint32_t m23 = __byte_perm(reinterpret_cast<const uint32_t&>(previous_m_blocks[2]),
+                                                     reinterpret_cast<const uint32_t&>(packed), selector);
+                    const bool late = lane_idx & 2;
+                    const uint32_t own = late ? m23 : m01;
+                    const uint32_t send = late ? m01 : m23;
+                    // Lane bit 1 chooses M0/M1 or M2/M3. Bit 0 chooses the KV column.
+                    const auto column = mma_offset - (MmaIterM - 1) * InstM
+                        + (late ? 2 * InstM : 0) + v_offset_mine;
+                    reduce_and_store_m_blocks(params.logits + full_output_offset + column, own, send);
                 } else {
                     if constexpr (kScaleMode == deep_gemm::kScaleModeWeights) {
-                        // Keep H32 weights out of the MMA live range, allowing
-                        // four resident CTAs without a register cap or spills.
-                        if constexpr (kLoadWeightsInEpilogue)
-                            load_weights_s2r(q_iter_idx % kNumQStages);
-                        // bf16 output: separate cvt and fma2 phases with __ppu_sched_bound()
-                        constexpr int kTotalTransforms = 4 * size<2>(accum);
-                        __ppu_bfloat162 sum_0 = {0, 0};
-                        __ppu_bfloat162 sum_1 = {0, 0};
-                        uint32_t cvt_buf[kTotalTransforms];
-
-                        // cvt phase: issue all ppu.cvt.rtte.bf16x2.f32.relu
-                        deep_gemm::cvt_accum_to_bf16x2_buf<kTotalTransforms>(accum, m, cvt_buf);
-                        __ppu_sched_bound();
-                        // fma2 phase: issue all __hfma2
-                        deep_gemm::fma2_phase_tCrW<kTotalTransforms>(cvt_buf, tCrW, sum_0, sum_1);
-                        __ppu_bfloat16 v_0_bf = __hadd(__low2bfloat16(sum_0), __high2bfloat16(sum_0));
-                        __ppu_bfloat16 v_1_bf = __hadd(__low2bfloat16(sum_1), __high2bfloat16(sum_1));
-                        __ppu_bfloat162 packed = deep_gemm::shfl_xor_reduce_bf16x2({v_0_bf, v_1_bf});
+                        const auto packed = deep_gemm::shfl_xor_reduce_bf16x2(weighted_columns(m, 0));
                         if constexpr (kIsCompressedLogits) {
-                            if constexpr (decltype(full_kv_tag)::value) {
-                                params.logits[full_output_offset + mma_offset + v_0_offset] = __low2bfloat16(packed);
-                                params.logits[full_output_offset + mma_offset + v_1_offset] = __high2bfloat16(packed);
-                            } else {
-                                // Widen before subtracting an unaligned request start.
-                                const StrideKType store_base = logits_q_offset
-                                    + static_cast<StrideKType>(logits_kv_offset)
-                                    - static_cast<StrideKType>(row_k_start);
-                                const uint32_t rel_lo = static_cast<uint32_t>(logits_kv_offset) + v_0_offset - row_k_start;
-                                const uint32_t rel_hi = static_cast<uint32_t>(logits_kv_offset) + v_1_offset - row_k_start;
-                                const uint32_t len = row_k_len;
-                                if (rel_lo < len)
-                                    params.logits[store_base + v_0_offset] = __low2bfloat16(packed);
-                                if (rel_hi < len)
-                                    params.logits[store_base + v_1_offset] = __high2bfloat16(packed);
-                            }
+                            // Widen before subtracting an unaligned request start.
+                            const StrideKType store_base = logits_q_offset
+                                + static_cast<StrideKType>(logits_kv_offset)
+                                - static_cast<StrideKType>(row_k_start);
+                            const uint32_t rel_lo = static_cast<uint32_t>(logits_kv_offset) + v_0_offset - row_k_start;
+                            const uint32_t rel_hi = static_cast<uint32_t>(logits_kv_offset) + v_1_offset - row_k_start;
+                            if (rel_lo < row_k_len)
+                                params.logits[store_base + v_0_offset] = __low2bfloat16(packed);
+                            if (rel_hi < row_k_len)
+                                params.logits[store_base + v_1_offset] = __high2bfloat16(packed);
                         } else {
                             params.logits[logits_q_offset + logits_kv_offset + v_0_offset] = __low2bfloat16(packed);
                             params.logits[logits_q_offset + logits_kv_offset + v_1_offset] = __high2bfloat16(packed);
@@ -787,10 +756,7 @@ public:
                 }
             }
 
-
-            if constexpr (kIsCompressedLogits &&
-                          kScaleMode == deep_gemm::kScaleModeWeights &&
-                          cute::is_same_v<ElementLogits, __ppu_bfloat16>) {
+            if constexpr (kCompressedBF16DSA) {
                 full_kv_start = 0;
                 full_kv_end = params.seq_len_k;
                 // Only the intersection is valid for every output row of this CTA.
@@ -798,9 +764,16 @@ public:
                 for (int q = 0; q < BLOCK_Q; ++q) {
                     full_kv_start = max(full_kv_start, seq_k_start[q]);
                     full_kv_end = min(full_kv_end, seq_k_end[q]);
-                    if (q == warp_q_idx) {
-                        row_k_start = seq_k_start[q];
-                        row_k_len = seq_k_end[q] - seq_k_start[q];
+                    if constexpr (kTwoQueriesPerWarp) {
+                        if (q / WARP_Q == warp_q_idx) {
+                            query_starts[q % WARP_Q] = seq_k_start[q];
+                            query_lengths[q % WARP_Q] = seq_k_end[q] - seq_k_start[q];
+                        }
+                    } else {
+                        if (q == warp_q_idx) {
+                            row_k_start = seq_k_start[q];
+                            row_k_len = seq_k_end[q] - seq_k_start[q];
+                        }
                     }
                 }
             }
@@ -812,7 +785,7 @@ public:
             tSFBgSFB.data() = tSFQgSFQ.data() + block_q_idx * BLOCK_Q * kNumHeads;
             tWgW.data() = tWgW_base.data() + block_q_idx * BLOCK_Q * kNumHeads;
 
-            uint32_t current_stage_kv = 0;
+            uint32_t read_stage_kv = 0, current_stage_kv = 0;
             if (num_kv_blocks > 0) {
                 // ── Load Q + q_sf + weights (AIU) ──────────────────────────
                 load_q_g2s(block_q_idx, q_stage_idx);
@@ -822,7 +795,8 @@ public:
                     if (kv_pipe < num_kv_blocks) {
                         load_kv_g2s(kv_start, kv_end, kv_pipe, kv_pipe);
                     }
-                    current_stage_kv++;
+                    if constexpr (!kCompressedBF16DSA)
+                        ++current_stage_kv;
                     cp_async_fence();
                 }
 
@@ -836,49 +810,74 @@ public:
 
             deep_gemm::warp_interleave_start<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
 
-            // Shared block body: segment dispatch only selects the store masks.
-            auto process_kv_block = [&](uint32_t kv_block_idx, auto full_kv_tag) {
-                uint32_t kv_stage_idx = kv_block_idx % kNumKVStages;
+            // Segment dispatch selects the store masks and whether a future KV block is known to exist.
+            auto process_kv_block = [&](uint32_t kv_block_idx, auto full_kv_tag, auto has_next_kv_tag) {
+                const uint32_t kv_stage_idx = kCompressedBF16DSA ? read_stage_kv : kv_block_idx % kNumKVStages;
                 deep_gemm::warp_interleave_sync<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
 
                 // Issue next K block
                 uint32_t next_kv_block_idx = kv_block_idx + kNumKVStages - 1;
-                if (next_kv_block_idx < num_kv_blocks) {
-                    load_kv_g2s(kv_start, kv_end, next_kv_block_idx, current_stage_kv);
+                if (decltype(has_next_kv_tag)::value || next_kv_block_idx < num_kv_blocks) {
+                    // After the prologue, the free ring slot precedes the read slot.
+                    const uint32_t write_stage = kCompressedBF16DSA
+                        ? (kv_stage_idx ? kv_stage_idx - 1 : kNumKVStages - 1) : current_stage_kv;
+                    load_kv_g2s(kv_start, kv_end, next_kv_block_idx, write_stage);
                 }
                 cp_async_fence();
-                current_stage_kv = (current_stage_kv + 1) % kNumKVStages;
+                if constexpr (kCompressedBF16DSA)
+                    read_stage_kv = kv_stage_idx + 1 == kNumKVStages ? 0 : kv_stage_idx + 1;
+                else
+                    current_stage_kv = (current_stage_kv + 1) % kNumKVStages;
 
                 constexpr int M_BLOCK = size<1>(accum);
                 constexpr int N_BLOCK = size<2>(accum);
                 constexpr int K_BLOCK = size<2>(tCrA);
-                // FP32 defaults to the original coarse path; positive G shares the
-                // grouped schedule below while retaining the FP32 epilogue.
-                if constexpr (cute::is_same_v<ElementLogits, float> && kMBlockGroup == 0) {
-                    for_each(make_int_sequence<K_BLOCK>{}, [&](auto k_block) {
-                        load_kv_s2r(k_block, kv_stage_idx);
-                        cute::gemm(tiled_mma, accum, tCrA(_, _, k_block), tCrSFA(_, _, k_block), tCrB(_, _, k_block),
-                                    tCrSFB(_, _, k_block), accum);
-                    });
-                    deep_gemm::warp_interleave_arrive<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
-                    #pragma unroll
-                    for (int m_block = 0; m_block < size<1>(accum); m_block++) {
+                static_assert(kMBlockGroup > 0 && M_BLOCK % kMBlockGroup == 0, "invalid M-block group");
+                // Each packed SFA entry serves m_group MMA M blocks.
+                constexpr int m_group = M_BLOCK / size<1>(tCrSFA);
+                constexpr int n_group = N_BLOCK / size<1>(tCrSFB);
+                // G=1 keeps the original grouped schedule. Larger groups expose independent
+                // MMA work before each handoff.
+                if constexpr (kMBlockGroup == 1) {
+                    for_each(make_int_sequence<M_BLOCK>{}, [&](auto m_block) {
+                        if constexpr (m_block > 0)
+                            deep_gemm::warp_interleave_sync<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
+                        for_each(make_int_sequence<K_BLOCK>{}, [&](auto k_block) {
+                            load_kv_a_s2r_mblock(k_block, kv_stage_idx, m_block);
+                            if constexpr (k_block == 0 && m_block % m_group == 0) {
+                                load_kv_sfa_s2r_group(kv_stage_idx, m_block / m_group);
+                            }
+                            for_each(make_int_sequence<N_BLOCK>{}, [&](auto n_block) {
+                                Tensor s = make_tensor<uint32_t>(Int<4>{});
+                                MMA_Atom<MmaInst> mma_atom;
+                                Tensor d = accum(_, m_block, n_block);
+                                Tensor a = tCrA(_, m_block, k_block);
+                                Tensor b = tCrB(_, n_block, k_block);
+                                Tensor c = accum(_, m_block, n_block);
+                                s[0] = tCrSFA(_, _, k_block)[m_block / m_group];
+                                s[1] = tCrSFB(_, _, k_block)[n_block / n_group];
+                                s[2] = m_block % m_group;
+                                s[3] = n_block % n_group;
+                                cute::mma_unpack(mma_atom, d, a, b, c, s);
+                            });
+                        });
+                        // The next tile can start as soon as the other group arrives.
+                        if constexpr (kCompressedBF16DSA && m_block + 1 == M_BLOCK) {
+                            if (warp_group_id == 1)
+                                cp_async_wait<kNumKVStages - 2>();
+                        }
+                        deep_gemm::warp_interleave_arrive<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
                         epilogue_mblock(kv_start, kv_block_idx, m_block, full_kv_tag);
-                    }
-                } else { // Grouped S2R/MMA and epilogue, independent of output precision
-                    static_assert(kMBlockGroup > 0 && M_BLOCK % kMBlockGroup == 0, "invalid M-block group");
-                    // Each packed SFA entry serves m_group MMA M blocks.
-                    constexpr int m_group = M_BLOCK / size<1>(tCrSFA);
-                    constexpr int n_group = N_BLOCK / size<1>(tCrSFB);
-                    // G=1 keeps the original grouped schedule. Larger groups expose independent
-                    // MMA work before each handoff; epilogue arithmetic stays dtype-specific.
-                    if constexpr (kMBlockGroup == 1) {
-                        for_each(make_int_sequence<M_BLOCK>{}, [&](auto m_block) {
-                            if constexpr(m_block > 0) deep_gemm::warp_interleave_sync<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
+                    });
+                } else {
+                    for_each(make_int_sequence<M_BLOCK / kMBlockGroup>{}, [&](auto group_block) {
+                        if constexpr(group_block > 0) deep_gemm::warp_interleave_sync<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
+                        for_each(make_int_sequence<kMBlockGroup>{}, [&](auto group_offset) {
+                            constexpr int m_block = decltype(group_block)::value * kMBlockGroup + decltype(group_offset)::value;
                             for_each(make_int_sequence<K_BLOCK>{}, [&](auto k_block) {
                                 load_kv_a_s2r_mblock(k_block, kv_stage_idx, m_block);
-                                if constexpr (m_block % m_group == 0) {
-                                    load_kv_sfa_s2r_group(k_block, kv_stage_idx, m_block / m_group);
+                                if constexpr (k_block == 0 && m_block % m_group == 0) {
+                                    load_kv_sfa_s2r_group(kv_stage_idx, m_block / m_group);
                                 }
                                 for_each(make_int_sequence<N_BLOCK>{}, [&](auto n_block) {
                                     Tensor s = make_tensor<uint32_t>(Int<4>{});
@@ -894,41 +893,13 @@ public:
                                     cute::mma_unpack(mma_atom, d, a, b, c, s);
                                 });
                             });
-                            deep_gemm::warp_interleave_arrive<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
+                        });
+                        deep_gemm::warp_interleave_arrive<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
+                        for_each(make_int_sequence<kMBlockGroup>{}, [&](auto group_offset) {
+                            constexpr int m_block = decltype(group_block)::value * kMBlockGroup + decltype(group_offset)::value;
                             epilogue_mblock(kv_start, kv_block_idx, m_block, full_kv_tag);
                         });
-                    } else {
-                        for_each(make_int_sequence<M_BLOCK / kMBlockGroup>{}, [&](auto group_block) {
-                            if constexpr(group_block > 0) deep_gemm::warp_interleave_sync<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
-                            for_each(make_int_sequence<kMBlockGroup>{}, [&](auto group_offset) {
-                                constexpr int m_block = decltype(group_block)::value * kMBlockGroup + decltype(group_offset)::value;
-                                for_each(make_int_sequence<K_BLOCK>{}, [&](auto k_block) {
-                                    load_kv_a_s2r_mblock(k_block, kv_stage_idx, m_block);
-                                    if constexpr (m_block % m_group == 0) {
-                                        load_kv_sfa_s2r_group(k_block, kv_stage_idx, m_block / m_group);
-                                    }
-                                    for_each(make_int_sequence<N_BLOCK>{}, [&](auto n_block) {
-                                        Tensor s = make_tensor<uint32_t>(Int<4>{});
-                                        MMA_Atom<MmaInst> mma_atom;
-                                        Tensor d = accum(_, m_block, n_block);
-                                        Tensor a = tCrA(_, m_block, k_block);
-                                        Tensor b = tCrB(_, n_block, k_block);
-                                        Tensor c = accum(_, m_block, n_block);
-                                        s[0] = tCrSFA(_, _, k_block)[m_block / m_group];
-                                        s[1] = tCrSFB(_, _, k_block)[n_block / n_group];
-                                        s[2] = m_block % m_group;
-                                        s[3] = n_block % n_group;
-                                        cute::mma_unpack(mma_atom, d, a, b, c, s);
-                                    });
-                                });
-                            });
-                            deep_gemm::warp_interleave_arrive<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);
-                            for_each(make_int_sequence<kMBlockGroup>{}, [&](auto group_offset) {
-                                constexpr int m_block = decltype(group_block)::value * kMBlockGroup + decltype(group_offset)::value;
-                                epilogue_mblock(kv_start, kv_block_idx, m_block, full_kv_tag);
-                            });
-                        });
-                    }
+                    });
                 }
 
                 // Wait for next K
@@ -938,9 +909,7 @@ public:
                 }
                 clear(accum);
             };
-            if constexpr (kIsCompressedLogits &&
-                          kScaleMode == deep_gemm::kScaleModeWeights &&
-                          cute::is_same_v<ElementLogits, __ppu_bfloat16>) {
+            if constexpr (kCompressedBF16DSA) {
                 const uint32_t first_full = min(num_kv_blocks,
                     deep_gemm::math::ceil_div(max(full_kv_start, kv_start) - kv_start,
                                               static_cast<uint32_t>(BLOCK_KV)));
@@ -950,22 +919,38 @@ public:
                 // An empty intersection has no unmasked segment.
                 uint32_t kv_block_idx = 0;
                 for (; kv_block_idx < first_full; ++kv_block_idx)
-                    process_kv_block(kv_block_idx, cute::false_type{});
+                    process_kv_block(kv_block_idx, cute::false_type{}, cute::false_type{});
                 if (first_full < last_full) {
-                    const StrideKType row_base = (block_q_idx * BLOCK_Q + warp_q_idx) * params.stride_k;
-                    // The full-tile intersection guarantees a nonnegative column.
-                    const uint32_t first_column = kv_start + first_full * BLOCK_KV - row_k_start;
-                    full_output_offset = row_base + first_column + warp_offset;
+                    const uint32_t first_kv = kv_start + first_full * BLOCK_KV;
+                    auto tile_offset = [&](uint32_t query, uint32_t query_start) {
+                        const StrideKType row_base = (block_q_idx * BLOCK_Q + query) * params.stride_k;
+                        // The full-tile intersection guarantees a nonnegative column.
+                        return row_base + (first_kv - query_start) + warp_offset;
+                    };
+                    if constexpr (kTwoQueriesPerWarp) {
+                        const auto q0 = tile_offset(warp_q_idx * WARP_Q, query_starts[0]);
+                        const auto q1 = tile_offset(warp_q_idx * WARP_Q + 1, query_starts[1]);
+                        full_output_offset = (r_mine ? q1 : q0) + v_0_offset + ((lane_idx & 2) ? 8 : 0);
+                    } else {
+                        full_output_offset = tile_offset(warp_q_idx, row_k_start);
+                    }
+                    // The steady loop always has a future block to load.
+                    const uint32_t steady_end = min(last_full,
+                        num_kv_blocks - min(num_kv_blocks, static_cast<uint32_t>(kNumKVStages - 1)));
+                    for (; kv_block_idx < steady_end; ++kv_block_idx) {
+                        process_kv_block(kv_block_idx, cute::true_type{}, cute::true_type{});
+                        full_output_offset += BLOCK_KV;
+                    }
                     for (; kv_block_idx < last_full; ++kv_block_idx) {
-                        process_kv_block(kv_block_idx, cute::true_type{});
+                        process_kv_block(kv_block_idx, cute::true_type{}, cute::false_type{});
                         full_output_offset += BLOCK_KV;
                     }
                 }
                 for (; kv_block_idx < num_kv_blocks; ++kv_block_idx)
-                    process_kv_block(kv_block_idx, cute::false_type{});
+                    process_kv_block(kv_block_idx, cute::false_type{}, cute::false_type{});
             } else {
                 for (uint32_t kv_block_idx = 0; kv_block_idx < num_kv_blocks; ++kv_block_idx)
-                    process_kv_block(kv_block_idx, cute::false_type{});
+                    process_kv_block(kv_block_idx, cute::false_type{}, cute::false_type{});
             } // end KV loop
 
             deep_gemm::warp_interleave_end<WarpInterleaving>(warp_group_id, NumThreadsPerCTA);

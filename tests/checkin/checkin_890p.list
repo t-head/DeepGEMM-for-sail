@@ -9,29 +9,14 @@
 
 # ============ DenseGemm ============
 
-# --- DenseGemm / BF16xFP32 dual-B fusion ---
+# --- DenseGemm / BF16xFP32 representative cases ---
+# Decode, prefill, a small aligned GEMM, and explicit config with both output types.
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:0
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:16,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:16,n:384,k:7168,scale:0.00390625,use_fp32_output:1
 DenseGemm,data_type:bf16xfp32,m:128,n:384,k:7168,scale:0.00390625,use_fp32_output:0
 DenseGemm,data_type:bf16xfp32,m:128,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:256,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:256,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:512,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:512,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:1024,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:1024,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:2048,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:2048,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:4096,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:4096,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:8192,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:8192,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:16384,n:384,k:7168,scale:0.00390625,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:16384,n:384,k:7168,scale:0.00390625,use_fp32_output:1
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:13,scale:0.0078125,use_fp32_output:0
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:13,scale:0.0078125,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:5,n:8,k:128,scale:0.0078125,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:5,n:8,k:128,scale:0.0078125,use_fp32_output:1
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:0,configs:[20,64,64,64,16,16,2]
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1,configs:[20,64,64,64,16,16,2]
 
@@ -141,6 +126,8 @@ MegaGate,data_type:bf16,num_tokens:8192,hidden:5120,num_routed_experts:384,num_t
 MegaGate,data_type:bf16,num_tokens:32,hidden:5120,num_routed_experts:128,num_topk:3,with_bias:0,with_physical_map:0
 MegaGate,data_type:bf16,num_tokens:8192,hidden:5120,num_routed_experts:128,num_topk:3
 MegaGate,data_type:bf16,num_tokens:128,hidden:6144,num_routed_experts:256,num_topk:8,scoring_func:sigmoid,with_mask:1,with_unmapped_topk_idx:1,with_fix_routing_mask:1,with_force_random:1
+MegaGate,data_type:bf16,num_tokens:64,hidden:2560,num_routed_experts:512,num_topk:10,scoring_func:softmax,with_bias:0,with_physical_map:0
+MegaGate,data_type:bf16,num_tokens:128,hidden:2560,num_routed_experts:256,num_topk:8,scoring_func:softmax,with_bias:1,with_mask:1,with_unmapped_topk_idx:1,with_fix_routing_mask:1,with_force_random:1
 
 # ============ BatchGemm ============
 
@@ -427,10 +414,10 @@ MqaAvgLogits,data_type:fp8,seq_len_q:129,seq_len_kv:1024,num_heads:4,head_dim:12
 MqaAvgLogits,data_type:fp8,seq_len_q:256,seq_len_kv:1024,num_heads:4,head_dim:128,q_scale:1,logits_dtype:bf16,compressed_logits:1
 
 # --- MqaAvgLogits / fp4 ---
-# Compressed output: Q-scale modes, output dtypes, Q/KV tails and balancing.
-MqaAvgLogits,data_type:fp4,seq_len_q:129,seq_len_kv:258,num_heads:4,head_dim:128,q_scale:0,logits_dtype:fp32,compressed_logits:1
+# Compressed BF16 output: Q-scale modes, Q/KV tails and balancing.
+MqaAvgLogits,data_type:fp4,seq_len_q:129,seq_len_kv:258,num_heads:4,head_dim:128,q_scale:0,logits_dtype:bf16,compressed_logits:1
 MqaAvgLogits,data_type:fp4,seq_len_q:129,seq_len_kv:1025,num_heads:4,head_dim:128,q_scale:1,logits_dtype:bf16,compressed_logits:1
-MqaAvgLogits,data_type:fp4,seq_len_q:129,seq_len_kv:8193,num_heads:4,head_dim:128,q_scale:2,logits_dtype:fp32,compressed_logits:1
+MqaAvgLogits,data_type:fp4,seq_len_q:129,seq_len_kv:8193,num_heads:4,head_dim:128,q_scale:2,logits_dtype:bf16,compressed_logits:1
 # Multiple M-block groups and balancing fallback for every Q-scale mode.
 MqaAvgLogits,data_type:fp4,seq_len_q:4096,seq_len_kv:4096,num_heads:4,head_dim:128,q_scale:0,logits_dtype:bf16,compressed_logits:1
 MqaAvgLogits,data_type:fp4,seq_len_q:4096,seq_len_kv:4096,num_heads:4,head_dim:128,q_scale:1,logits_dtype:bf16,compressed_logits:1
@@ -452,8 +439,8 @@ PagedMqaAvgLogits,data_type:fp8,batch_size:4,next_n:1,num_heads:4,head_dim:128,d
 # --- PagedMqaAvgLogits / fp4 ---
 # Both Q layouts/dtypes, page sizes, empty contexts, page tails and request switches.
 PagedMqaAvgLogits,data_type:fp4,batch_size:1249,next_n:1,num_heads:4,head_dim:128,context_pattern:[17],page_kv:32,max_context_len:128,logits_dtype:bf16
-PagedMqaAvgLogits,data_type:fp4,batch_size:7,next_n:4,num_heads:4,head_dim:128,distribution:[513,1,65,0,63,131,64],page_kv:64,max_context_len:1024,logits_dtype:fp32
-PagedMqaAvgLogits,data_type:fp4,batch_size:1249,next_n:5,num_heads:4,head_dim:128,context_pattern:[17,0,1,63,64,65,129,257,513],page_kv:64,max_context_len:1024,logits_dtype:fp32
+PagedMqaAvgLogits,data_type:fp4,batch_size:7,next_n:4,num_heads:4,head_dim:128,distribution:[513,1,65,0,63,131,64],page_kv:64,max_context_len:1024,logits_dtype:bf16
+PagedMqaAvgLogits,data_type:fp4,batch_size:1249,next_n:5,num_heads:4,head_dim:128,context_pattern:[17,0,1,63,64,65,129,257,513],page_kv:64,max_context_len:1024,logits_dtype:bf16
 PagedMqaAvgLogits,data_type:fp4,batch_size:1,next_n:6,num_heads:4,head_dim:128,distribution:[129],page_kv:128,max_context_len:256,logits_dtype:bf16
 
 # --- PagedMqaAvgLogits / fp4 H8 ---

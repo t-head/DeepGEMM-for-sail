@@ -128,7 +128,16 @@ def check_topk_weights(inputs: dict[str, Any], outputs: dict[str, torch.Tensor |
 
     if score_based.any():
         use_sigmoid = scoring_func == 'sigmoid'
-        scores = logits.sigmoid() if use_sigmoid else F.softplus(logits).sqrt()
+        use_softmax = scoring_func == 'softmax'
+        use_unbiased_softmax = (
+            use_softmax and inputs['bias'] is None and inputs['image_token_mask'] is None
+        )
+        if use_softmax:
+            scores = logits.softmax(dim=-1)
+        elif use_sigmoid:
+            scores = logits.sigmoid()
+        else:
+            scores = F.softplus(logits).sqrt()
         logical_topk_idx = outputs['unmapped_topk_idx']
         if logical_topk_idx is None:
             logical_topk_idx = fused_idx[:, :num_topk]
@@ -146,11 +155,19 @@ def check_topk_weights(inputs: dict[str, Any], outputs: dict[str, torch.Tensor |
         if inputs['image_token_mask'] is not None:
             ranking_bias = torch.where(
                 inputs['image_token_mask'][:, None], inputs['image_bias'], ranking_bias)
-        ranking = scores + ranking_bias
+        ranking = logits if use_unbiased_softmax else scores + ranking_bias
 
         def reference_weights(row_mask: torch.Tensor, topk_idx: torch.Tensor) -> torch.Tensor:
+            if use_unbiased_softmax:
+                return logits[row_mask].gather(1, topk_idx).softmax(dim=-1) * routed_scaling_factor
             topk_scores = scores[row_mask].gather(1, topk_idx)
-            return normalized_weights(topk_scores, sigmoid=use_sigmoid, scale=routed_scaling_factor)
+            ref = normalized_weights(topk_scores, sigmoid=use_sigmoid or use_softmax, scale=routed_scaling_factor)
+            if use_softmax and fix_routing_mask is not None:
+                fixed_in_mask = fix_routing_mask[row_mask]
+                if fixed_in_mask.any():
+                    fixed_logits = logits[row_mask][fixed_in_mask].gather(1, topk_idx[fixed_in_mask])
+                    ref[fixed_in_mask] = fixed_logits.softmax(dim=-1) * routed_scaling_factor
+            return ref
 
         weight_diff = float(calc_diff(fused_weights[score_based, :num_topk],
                                       reference_weights(score_based, selected_idx)))
@@ -360,15 +377,20 @@ def test_mega_gate_scoring_modes() -> None:
         bias[8:12] = 0
         logits = weight[:, 0].float()
         # Interleave activations with identical shapes to exercise JIT cache reuse.
-        for mode in (None, 'sigmoid', 'sqrtsoftplus', 'sigmoid'):
+        for mode in (None, 'sigmoid', 'softmax', 'sqrtsoftplus', 'sigmoid', 'softmax'):
             outputs = make_outputs(inputs, num_topk=8)
             kwargs = {} if mode is None else {'scoring_func': mode}
             ids, weights = run_mega_gate(inputs, outputs, num_topk=8, **kwargs)
-            scores = logits.sigmoid() if mode == 'sigmoid' else F.softplus(logits).sqrt()
+            if mode == 'softmax':
+                scores = logits.softmax(dim=-1)
+            elif mode == 'sigmoid':
+                scores = logits.sigmoid()
+            else:
+                scores = F.softplus(logits).sqrt()
             expected_ids = (scores + bias).topk(8).indices.sort().values
             assert torch.equal(ids.sort(dim=1).values, expected_ids.expand(rows, -1))
             selected = scores[ids]
-            expected_weights = normalized_weights(selected, sigmoid=mode == 'sigmoid')
+            expected_weights = normalized_weights(selected, sigmoid=mode in ('sigmoid', 'softmax'))
             torch.testing.assert_close(weights, expected_weights, rtol=3e-4, atol=2e-5)
 
         # Bias fixes the winning set while all eight unbiased scores are tiny or zero.
@@ -405,6 +427,18 @@ def test_mega_gate_scoring_modes() -> None:
         torch.testing.assert_close(weights[mask], torch.full_like(weights[mask], ROUTED_SCALING_FACTOR / 8))
         assert (ids[~mask] == -1).all().item() and (weights[~mask] == 0).all().item()
 
+        # Exercise unbiased softmax with large shifted logits and non-finite graph padding.
+        weight[:, 0] = 80
+        weight[:8, 0] = 100 + torch.arange(8, device='cuda', dtype=torch.bfloat16)
+        ids, weights = run_mega_gate(inputs, outputs, num_topk=8, scoring_func='softmax', mask=mask)
+        expected_softmax_ids = torch.arange(7, -1, -1, device='cuda').expand(rows, -1)
+        expected_softmax_w = weight[:8, 0].float().flip(0).softmax(dim=-1) * ROUTED_SCALING_FACTOR
+        assert torch.equal(ids[mask], expected_softmax_ids[mask])
+        torch.testing.assert_close(weights[mask],
+                                   expected_softmax_w.expand(mask.sum().item(), -1),
+                                   rtol=3e-4, atol=2e-5)
+        assert (ids[~mask] == -1).all().item() and (weights[~mask] == 0).all().item()
+
 
 @test_filter(lambda: get_arch_major() >= 8)
 @torch.no_grad()
@@ -434,6 +468,89 @@ def test_mega_gate_sigmoid_routing_controls() -> None:
             assert ((ids[1] >= 0) & (ids[1] < weight.size(0))).all().item()
             assert ids[1].unique().numel() == 8
             assert ((weights[1] > 0) & (weights[1] <= 1)).all().item()
+    finally:
+        deep_gemm.use_deterministic_algorithms(False)
+
+
+@test_filter(lambda: get_arch_major() >= 8)
+@torch.no_grad()
+def test_mega_gate_softmax_routing_controls() -> None:
+    inputs = make_inputs(2, 6144, 132, with_bias=False, with_physical_map=False)
+    x, weight = inputs['x'], inputs['weight']
+    x.zero_()
+    x[:, 0] = 1
+    weight.zero_()
+    weight[:8, 0] = torch.arange(-4, 4, device='cuda')
+    weight[8:, 0] = 120  # Much larger unselected logits (>89 gap); fixed softmax must not underflow to zero.
+    fixed_ids = torch.tensor([7, 2, 4, 0, 5, 1, 6, 3], device='cuda')
+    fixed = torch.tensor([True, False], device='cuda')
+    expected = weight[fixed_ids, 0].float().softmax(dim=-1) * ROUTED_SCALING_FACTOR
+    try:
+        for deterministic in (True, False):  # One K split, then multiple splits on M890.
+            deep_gemm.use_deterministic_algorithms(deterministic)
+            outputs = make_outputs(inputs, with_unmapped_topk_idx=True, num_topk=8)
+            logical = outputs['unmapped_topk_idx']
+            logical.copy_(fixed_ids.expand_as(logical))
+            ids, weights = run_mega_gate(inputs, outputs, num_topk=8, scoring_func='softmax',
+                                         fix_routing_mask=fixed, force_random=~fixed)
+            assert torch.equal(ids[0], fixed_ids) and torch.equal(logical[0], fixed_ids)
+            torch.testing.assert_close(weights[0], expected, rtol=3e-4, atol=2e-5)
+            assert logical[1].eq(-1).all().item()
+            assert ((ids[1] >= 0) & (ids[1] < weight.size(0))).all().item()
+            assert ids[1].unique().numel() == 8
+            assert ((weights[1] > 0) & (weights[1] <= 1)).all().item()
+
+        # Verify unbiased softmax routing on Qwen3.8-Flash decode (T=64) and prefill (T=4096) shapes.
+        for num_tokens in (64, 4096):
+            qwen_inputs = make_inputs(num_tokens, 2560, 512, with_bias=False, with_physical_map=False)
+            qwen_outputs = make_outputs(qwen_inputs, num_topk=10)
+            run_mega_gate(qwen_inputs, qwen_outputs, num_topk=10, scoring_func='softmax')
+            logits = run_reference_gemm(qwen_inputs)
+            check_topk_weights(qwen_inputs, qwen_outputs, logits, num_topk=10, scoring_func='softmax')
+
+        # Non-128-aligned experts (E=132) with bias (covers warp_softmax tail lanes) and K>16 (kSumWidth=32).
+        tail_inputs = make_inputs(32, 2560, 132, with_bias=True, with_physical_map=False)
+        tail_outputs = make_outputs(tail_inputs, num_topk=20)
+        run_mega_gate(tail_inputs, tail_outputs, num_topk=20, scoring_func='softmax')
+        check_topk_weights(tail_inputs, tail_outputs, run_reference_gemm(tail_inputs),
+                           num_topk=20, scoring_func='softmax')
+
+        # Biased softmax where all selected experts underflow to 0 -> zero-safe denominator yields all-zero weights.
+        zero_inputs = make_inputs(4, 2560, 132, with_bias=True, with_physical_map=False)
+        zero_inputs['x'].zero_()
+        zero_inputs['x'][:, 0] = 1
+        zero_inputs['weight'].zero_()
+        zero_inputs['weight'][0, 0] = 200  # Forces experts 1..131 softmax probabilities to underflow to 0.
+        zero_inputs['bias'].zero_()
+        zero_inputs['bias'][1:9] = 10  # Forces top-8 selection onto underflowed experts.
+        zero_outputs = make_outputs(zero_inputs, num_topk=8)
+        z_ids, z_weights = run_mega_gate(zero_inputs, zero_outputs, num_topk=8, scoring_func='softmax')
+        assert torch.equal(z_ids, torch.arange(1, 9, device='cuda').expand(4, -1))
+        assert (z_weights == 0).all().item()
+
+        # Unbiased softmax with FP32-underflow gap (>89): must rank by raw FP32 logits rather than underflowed ties.
+        uf_inputs = make_inputs(4, 2560, 132, with_bias=False, with_physical_map=False)
+        uf_inputs['x'].zero_()
+        uf_inputs['x'][:, 0] = 1
+        uf_inputs['weight'].zero_()
+        expected_uf_ids = torch.tensor([0, 50, 40, 30, 20, 15, 12, 10], device='cuda')
+        uf_inputs['weight'][expected_uf_ids, 0] = torch.tensor(
+            [200, 7, 6, 5, 4, 3, 2, 1], dtype=torch.bfloat16, device='cuda')
+        uf_outputs = make_outputs(uf_inputs, num_topk=8)
+        uf_ids, uf_weights = run_mega_gate(uf_inputs, uf_outputs, num_topk=8, scoring_func='softmax')
+        assert torch.equal(uf_ids, expected_uf_ids.expand(4, -1))
+        check_topk_weights(uf_inputs, uf_outputs, run_reference_gemm(uf_inputs),
+                           num_topk=8, scoring_func='softmax')
+
+        # image_bias + image_token_mask (with bias=None) + shared experts + physical map.
+        img_inputs = make_inputs(32, 2560, 256, use_shared_as_routed=True, with_bias=False,
+                                 with_image_bias=True, with_physical_map=True, num_shared_experts=1)
+        img_outputs = make_outputs(img_inputs, use_shared_as_routed=True, num_topk=8,
+                                   num_shared_experts=1, with_unmapped_topk_idx=True)
+        run_mega_gate(img_inputs, img_outputs, num_topk=8, use_shared_as_routed=True,
+                      num_shared_experts=1, scoring_func='softmax')
+        check_topk_weights(img_inputs, img_outputs, run_reference_gemm(img_inputs),
+                           num_topk=8, scoring_func='softmax')
     finally:
         deep_gemm.use_deterministic_algorithms(False)
 
@@ -489,6 +606,7 @@ def test_mega_gate_sigmoid_infinite_logits() -> None:
 
 if __name__ == '__main__':
     test_mega_gate_sigmoid_routing_controls()
+    test_mega_gate_softmax_routing_controls()
     test_mega_gate_sigmoid_infinite_logits()
     test_mega_gate_scoring_modes()
     test_mega_gate_api_contract()

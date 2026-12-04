@@ -8,15 +8,16 @@
 
 # ============ DenseGemm ============
 
-# --- DenseGemm / BF16xFP32 public disablement ---
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:13,scale:0.00390625,use_fp32_output:0,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:13,scale:0.00390625,use_fp32_output:1,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:0,n:14,k:13,scale:0.00390625,use_fp32_output:0,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:0,n:14,k:13,scale:0.00390625,use_fp32_output:1,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:5,n:0,k:13,scale:0.00390625,use_fp32_output:0,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:5,n:0,k:13,scale:0.00390625,use_fp32_output:1,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:0,scale:0.00390625,use_fp32_output:0,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
-DenseGemm,data_type:bf16xfp32,m:5,n:14,k:0,scale:0.00390625,use_fp32_output:1,expect_error:BF16xFP32 GEMM is disabled on PPU1.0
+# --- DenseGemm / BF16xFP32 representative cases ---
+# Decode, prefill, a small aligned GEMM, and explicit config with both output types.
+DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:128,n:384,k:7168,scale:0.00390625,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:128,n:384,k:7168,scale:0.00390625,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:5,n:8,k:128,scale:0.0078125,use_fp32_output:0
+DenseGemm,data_type:bf16xfp32,m:5,n:8,k:128,scale:0.0078125,use_fp32_output:1
+DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:0,configs:[20,64,64,64,16,16,2]
+DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1,configs:[20,64,64,64,16,16,2]
 
 # --- DenseGemm / bf16 ---
 # Empty products and legacy automatic CU-budget selection.
@@ -64,6 +65,11 @@ DenseGemm,data_type:bf16,m:37,n:41,k:160,device:810e,num_sms:1,accumulate:alias
 DenseGemm,data_type:bf16,m:7,n:16,k:128,device:810e,output_alias:input,expect_error:output must not overlap
 DenseGemm,data_type:bf16,m:7,n:16,k:128,device:810e,accumulate:separate,c_stride:32,num_sms:1
 
+# NoTSM: M/N tails in the custom kernel, split-K partials, and standard short-K writes.
+DenseGemm,data_type:bf16,m:127,n:136,k:128,device:810e,check_api:1
+DenseGemm,data_type:bf16,m:512,n:48,k:4096,device:810e,check_api:1
+DenseGemm,data_type:bf16,m:1024,n:4096,k:64,device:810e,num_sms:1
+
 # --- DenseGemm / int8 ---
 # Small M with N/K tails, retained from the legacy shape sweep.
 DenseGemm,data_type:int8,m:64,n:2112,k:576
@@ -78,6 +84,9 @@ DenseGemm,data_type:bf16_bf16_fp32,m:96,n:8192,k:448,device:810e,accumulate:sepa
 DenseGemm,data_type:bf16_bf16_fp32,m:2,n:8192,k:7168
 # Direct split-K product with FP32 output and separate C/D.
 DenseGemm,data_type:bf16_bf16_fp32,m:32,n:128,k:6144,device:810e,accumulate:separate
+
+# NoTSM: FP32 output with aliased C/D, M and N tails.
+DenseGemm,data_type:bf16_bf16_fp32,m:129,n:136,k:128,device:810e,accumulate:alias,pattern:cancellation
 
 # --- DenseGemm / fp32 (full FP32 operands, TF32-disabled reference) ---
 # Vector load tail, scalar load via misalignment, and static specialization.
@@ -110,6 +119,8 @@ MegaGate,data_type:bf16,num_tokens:8192,hidden:5120,num_routed_experts:384,num_t
 MegaGate,data_type:bf16,num_tokens:32,hidden:5120,num_routed_experts:128,num_topk:3,with_bias:0,with_physical_map:0
 MegaGate,data_type:bf16,num_tokens:8192,hidden:5120,num_routed_experts:128,num_topk:3
 MegaGate,data_type:bf16,num_tokens:128,hidden:6144,num_routed_experts:256,num_topk:8,scoring_func:sigmoid,with_mask:1,with_unmapped_topk_idx:1,with_fix_routing_mask:1,with_force_random:1
+MegaGate,data_type:bf16,num_tokens:64,hidden:2560,num_routed_experts:512,num_topk:10,scoring_func:softmax,with_bias:0,with_physical_map:0
+MegaGate,data_type:bf16,num_tokens:128,hidden:2560,num_routed_experts:256,num_topk:8,scoring_func:softmax,with_bias:1,with_mask:1,with_unmapped_topk_idx:1,with_fix_routing_mask:1,with_force_random:1
 
 # ============ BatchGemm ============
 

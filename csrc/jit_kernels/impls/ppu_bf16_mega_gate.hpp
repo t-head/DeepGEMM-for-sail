@@ -137,7 +137,7 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
     args.features = (mask ? kTokenMask : 0) | (force_random ? kForceRandom : 0) |
         (fix_routing_mask ? kFixRouting : 0) | (bias ? kExpertBias : 0) |
         (image_token_mask ? kImageTokenMask : 0) | (routing.num_shared_experts ? kSharedExperts : 0) |
-        (scoring_func == "sigmoid" ? kSigmoidScore : 0);
+        (scoring_func == "sigmoid" ? kSigmoidScore : (scoring_func == "softmax" ? kSoftmaxScore : 0));
     // Devices or CU budgets that cannot hold a producer group use one CTA per token tile.
     if (producers > 1 and !cooperative) {
         ppu_bf16_mega_gate(x, weight, bias, image_bias, image_token_mask, mask, fix_routing_mask, force_random,

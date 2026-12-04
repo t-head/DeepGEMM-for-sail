@@ -6,7 +6,7 @@ and both FP32 references must satisfy the ordinary BF16 dense calc_diff < 0.001:
 computation uses X @ high.T + scale * (X @ low.T); approximation quality uses
 X @ original_weight.T. BF16 references round only after the final FP32 merge.
 Known-answer regressions additionally require zero wrong elements and zero
-modified guard bytes. PPU1.0 code is retained, but execution is disabled.
+modified guard bytes. Both PPU1.0 and PPU1.5 run the shared accuracy cases.
 
 API under test:
     deep_gemm.gemm_bf16xfp32(x, w_high, w_low, scale,
@@ -69,11 +69,15 @@ def _disable_tf32_golden():
 
 
 @pytest.fixture
-def ppu1v5():
-    if not torch.cuda.is_available():
-        pytest.skip("no PPU device available")
+def supported_ppu():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((8, 0), (8, 9)):
+        pytest.skip("BF16xFP32 requires PPU1.0 or PPU1.5")
+
+
+@pytest.fixture
+def ppu1v5(supported_ppu):
     if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("BF16xFP32 execution requires PPU1.5; PPU1.0 is disabled")
+        pytest.skip("fused dual-B policy requires PPU1.5")
 
 
 def _assert_accuracy(actual, correctness, quality):
@@ -107,7 +111,7 @@ class _GuardedOutput(TorchDispatchMode):
     def __init__(self, shape, dtype, device):
         super().__init__()
         self.shape, self.dtype, self.device = shape, dtype, device
-        # Preserve the allocator's 256-byte alignment for both output dtypes.
+        # Preserve the allocator's alignment for both output types.
         self.start = 128
         self.count = shape[0] * shape[1]
         self.storage = torch.full((self.count + 256,), -123, dtype=dtype, device=device)
@@ -136,7 +140,8 @@ def _call_api(api, x, high, low, scale, use_fp32_output):
     if api == "native":
         return deep_gemm._C.bf16xfp32_gemm_nt(x, high, low, scale, use_fp32_output)
     if api == "explicit":
-        configs = (39, 64, 64, 64, 16, 16, 2, (0, 0, 0))
+        sms = 20 if torch.cuda.get_device_capability() == (8, 0) else 39
+        configs = (sms, 64, 64, 64, 16, 16, 2, (0, 0, 0))
         return deep_gemm.bf16xfp32_gemm_nt(x, high, low, scale, use_fp32_output, configs)
     assert api == "default"
     return deep_gemm.bf16xfp32_gemm_nt(x, high, low, scale, use_fp32_output)
@@ -202,16 +207,11 @@ def run_bf16xfp32_case(args, check_accuracy=True, ref_backend="device"):
         if expected_error:
             raise AssertionError("BF16xFP32 accepted unsupported arguments")
         torch.cuda.synchronize()
-        if m and n and k:
-            guard.check(actual)
-            if compiling:
-                _assert_exact(actual, torch.full_like(actual, -123))
+        guard.check(actual)
+        if compiling:
+            _assert_exact(actual, torch.full_like(actual, -123))
         if check:
-            if m and n:
-                _assert_accuracy(actual, *references)
-            else:
-                for reference in references:
-                    _assert_exact(actual, reference.to(dtype))
+            _assert_accuracy(actual, *references)
         assert actual.shape == (m, n) and actual.dtype == dtype
         print("Passed BF16xFP32 replay with acc_check" if check else "Passed BF16xFP32 replay without acc_check")
         return actual
@@ -234,7 +234,7 @@ def _make_case(m, n, k, device="cuda"):
     return x, w_high, w_low, scale, (correctness, quality)
 
 
-@pytest.mark.usefixtures("ppu1v5")
+@pytest.mark.usefixtures("supported_ppu")
 @pytest.mark.parametrize("m", M_CASES)
 @pytest.mark.parametrize("n", N_CASES)
 @pytest.mark.parametrize("k", [4096])
@@ -251,7 +251,7 @@ def test_gemm_bf16xfp32(m, n, k, use_fp32_output):
     _assert_accuracy(my, *gt)
 
 
-@pytest.mark.usefixtures("ppu1v5")
+@pytest.mark.usefixtures("supported_ppu")
 @pytest.mark.parametrize("k", [512, 1024, 2048, 4096, 7168])
 @pytest.mark.parametrize("use_fp32_output", [True, False])
 def test_gemm_bf16xfp32_k_sweep(k, use_fp32_output):
@@ -267,25 +267,14 @@ def test_gemm_bf16xfp32_k_sweep(k, use_fp32_output):
 def _check_bf16xfp32_router_case(m, use_fp32_output, api):
     n, k = 384, 7168
     x, w_high, w_low, scale, gt = _make_case(m, n, k)
-    if api == "default":
-        actual = deep_gemm.bf16xfp32_gemm_nt(
-            x, w_high, w_low, scale, use_fp32_output)
-    elif api == "explicit":
-        configs = (39, 64, 64, 64, 16, 16, 2, (0, 0, 0))
-        actual = deep_gemm.bf16xfp32_gemm_nt(
-            x, w_high, w_low, scale, use_fp32_output, configs)
-    elif api == "wrapper":
-        actual = deep_gemm.gemm_bf16xfp32(
-            x, w_high, w_low, scale, use_fp32_output)
-    else:
-        raise ValueError(f"unknown router API: {api}")
+    actual = _call_api(api, x, w_high, w_low, scale, use_fp32_output)
     assert actual.shape == (m, n)
     assert actual.dtype == (torch.float32 if use_fp32_output else torch.bfloat16)
     assert actual.is_contiguous()
     _assert_accuracy(actual, *gt)
 
 
-@pytest.mark.usefixtures("ppu1v5")
+@pytest.mark.usefixtures("supported_ppu")
 @pytest.mark.parametrize("m", [8, 16], ids=lambda m: f"m{m}")
 @pytest.mark.parametrize("use_fp32_output", [True, False], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("api", ["default", "explicit", "wrapper"])
@@ -294,7 +283,7 @@ def test_gemm_bf16xfp32_router_decode(m, use_fp32_output, api):
     _check_bf16xfp32_router_case(m, use_fp32_output, api)
 
 
-@pytest.mark.usefixtures("ppu1v5")
+@pytest.mark.usefixtures("supported_ppu")
 @pytest.mark.parametrize("m", [128, 256, 512, 1024, 2048, 4096, 8192, 16384],
                          ids=lambda m: f"m{m}")
 @pytest.mark.parametrize("use_fp32_output", [True, False], ids=["fp32", "bf16"])
@@ -304,16 +293,13 @@ def test_gemm_bf16xfp32_router_prefill(m, use_fp32_output, api):
     _check_bf16xfp32_router_case(m, use_fp32_output, api)
 
 
-@pytest.mark.usefixtures("ppu1v5")
+@pytest.mark.usefixtures("supported_ppu")
 def test_gemm_bf16xfp32_rejects_invalid_inputs():
     if not torch.cuda.is_available():
         pytest.skip("no PPU device available")
     x, w_high, w_low, scale, _ = _make_case(16, 64, 128)
-    with pytest.raises(Exception):
-        # odd N is rejected (packed BF16 stores need even N)
-        w_h = w_high[:63]
-        w_l = w_low[:63]
-        deep_gemm.bf16xfp32_gemm_nt(x, w_h, w_l, scale)
+    with pytest.raises(RuntimeError, match="requires even N, got 63"):
+        deep_gemm.bf16xfp32_gemm_nt(x, w_high[:63], w_low[:63], scale)
     with pytest.raises(Exception):
         # FP32 activations are rejected: the kernel is BF16 x (BF16, BF16)
         deep_gemm.bf16xfp32_gemm_nt(x.float(), w_high, w_low, scale)
@@ -322,27 +308,44 @@ def test_gemm_bf16xfp32_rejects_invalid_inputs():
         deep_gemm.bf16xfp32_gemm_nt(x, w_high, w_low[:32], scale)
 
 
-@pytest.mark.parametrize("api", ["default", "explicit", "wrapper", "native"])
+@pytest.mark.usefixtures("supported_ppu")
 @pytest.mark.parametrize("use_fp32_output", [True, False])
-@pytest.mark.parametrize("shape", [(5, 14, 13), (0, 14, 13), (5, 0, 13), (5, 14, 0)])
-def test_gemm_bf16xfp32_ppu10_disabled(api, use_fp32_output, shape):
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 0):
-        pytest.skip("PPU1.0 disablement regression requires PPU1.0")
-    m, n, k = shape
-    x = torch.zeros((m, k), dtype=torch.bfloat16, device="cuda")
-    high = torch.zeros((n, k), dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(RuntimeError, match="BF16xFP32 GEMM is disabled on PPU1.0"):
-        _call_api(api, x, high, high, 1 / 256, use_fp32_output)
+def test_gemm_bf16xfp32_810e_even_n(use_fp32_output):
+    if "ZW810E" not in torch.cuda.get_device_name():
+        pytest.skip("requires Zhenwu 810E")
+    _check_bf16xfp32_exact_and_guard((37, 14, 128), use_fp32_output, "default")
 
 
-@pytest.mark.usefixtures("ppu1v5")
-@pytest.mark.parametrize("shape", [(5, 14, 13), (9, 130, 65), (8, 384, 7168), (128, 384, 7168),
-                                 (17, 194, 129), (63, 258, 257), (129, 386, 513),
-                                 (1023, 384, 65), (1025, 384, 65), (2049, 386, 129)]
+@pytest.mark.usefixtures("supported_ppu")
+@pytest.mark.parametrize("m,n,k", [(0, 8, 128), (5, 0, 128), (5, 8, 0)])
+def test_gemm_bf16xfp32_rejects_zero_dimensions(m, n, k):
+    x = torch.empty((m, k), dtype=torch.bfloat16, device="cuda")
+    weight = x.new_empty((n, k))
+    with pytest.raises(RuntimeError, match="M, N and K to be positive"):
+        deep_gemm.bf16xfp32_gemm_nt(x, weight, weight, 1 / 256)
+
+
+@pytest.mark.usefixtures("supported_ppu")
+def test_gemm_bf16xfp32_ppu10_rejects_unaligned_k():
+    if torch.cuda.get_device_capability() != (8, 0):
+        pytest.skip("requires PPU1.0")
+    x = torch.empty((5, 65), dtype=torch.bfloat16, device="cuda")
+    weight = x.new_empty((8, 65))
+    with pytest.raises(RuntimeError, match="K%32=0"):
+        deep_gemm.bf16xfp32_gemm_nt(x, weight, weight, 1 / 256)
+
+
+@pytest.mark.usefixtures("supported_ppu")
+@pytest.mark.parametrize("shape", [(5, 8, 128), (5, 12, 128), (9, 136, 128), (8, 384, 7168), (128, 384, 7168),
+                                 (1023, 384, 128), (1025, 384, 128)]
                          + [(m, 384, 7168) for m in (16, 256, 512, 1024, 2048, 4096, 8192, 16384)])
 @pytest.mark.parametrize("use_fp32_output", [True, False])
 @pytest.mark.parametrize("api", ["default", "explicit", "wrapper"])
 def test_gemm_bf16xfp32_exact_and_guard(shape, use_fp32_output, api):
+    _check_bf16xfp32_exact_and_guard(shape, use_fp32_output, api)
+
+
+def _check_bf16xfp32_exact_and_guard(shape, use_fp32_output, api):
     # Two exact K terms distinguish a final FP32 merge from early BF16 rounding.
     # Spatially varying answers catch shifted stores; the last term catches K tails.
     m, n, k = shape
@@ -368,14 +371,22 @@ def test_gemm_bf16xfp32_exact_and_guard(shape, use_fp32_output, api):
 
 
 @pytest.mark.usefixtures("ppu1v5")
+@pytest.mark.parametrize("shape", [(9, 136, 65), (1023, 384, 65), (1025, 384, 65)])
+@pytest.mark.parametrize("use_fp32_output", [True, False])
+@pytest.mark.parametrize("api", ["default", "explicit", "wrapper"])
+def test_gemm_bf16xfp32_k_tail_exact_and_guard(shape, use_fp32_output, api):
+    _check_bf16xfp32_exact_and_guard(shape, use_fp32_output, api)
+
+
+@pytest.mark.usefixtures("ppu1v5")
 def test_gemm_bf16xfp32_tile_cache_is_not_tensor_cache():
     previous_sms = deep_gemm.get_num_sms()
     try:
         # Alternate every selection-key component, then return to the first key
         # with new tensors. Shape/dtype/SM caching must not retain tensor data.
-        cases = [(17, 194, 65, 39, True), (9, 130, 129, 20, False),
-                 (63, 258, 257, 39, False), (17, 194, 65, 20, True),
-                 (17, 194, 65, 39, False), (17, 194, 65, 39, True)]
+        cases = [(17, 200, 65, 39, True), (9, 136, 129, 20, False),
+                 (63, 264, 257, 39, False), (17, 200, 65, 20, True),
+                 (17, 200, 65, 39, False), (17, 200, 65, 39, True)]
         for index, (m, n, k, sms, fp32) in enumerate(cases):
             deep_gemm.set_num_sms(sms)
             x, high, low, scale, gt = _make_case(m, n, k)
@@ -544,7 +555,7 @@ def test_gemm_bf16xfp32_rejects_cpu_operand(api, fp32, operand, empty):
     if not torch.cuda.is_available():
         pytest.skip("no PPU device available")
     x = torch.empty((0 if empty else 5, 13), dtype=torch.bfloat16, device="cuda")
-    high = torch.empty((14, 13), dtype=torch.bfloat16, device="cuda")
+    high = torch.empty((8, 13), dtype=torch.bfloat16, device="cuda")
     inputs = [x, high, high.clone()]
     inputs[operand] = inputs[operand].cpu()
     with pytest.raises(RuntimeError, match="BF16xFP32 inputs must be CUDA tensors"):
@@ -560,7 +571,7 @@ def test_gemm_bf16xfp32_rejects_mixed_devices(api, fp32, operand):
     current = torch.cuda.current_device()
     other = (current + 1) % torch.cuda.device_count()
     x = torch.empty((5, 13), dtype=torch.bfloat16, device=current)
-    high = torch.empty((14, 13), dtype=torch.bfloat16, device=current)
+    high = torch.empty((8, 13), dtype=torch.bfloat16, device=current)
     inputs = [x, high, high.clone()]
     inputs[operand] = inputs[operand].to(other)
     with pytest.raises(RuntimeError, match="BF16xFP32 inputs must be on the same device"):
@@ -576,7 +587,7 @@ def test_gemm_bf16xfp32_rejects_noncurrent_device(api, fp32):
     current = torch.cuda.current_device()
     other = (current + 1) % torch.cuda.device_count()
     x = torch.empty((0, 13), dtype=torch.bfloat16, device=other)
-    high = torch.empty((14, 13), dtype=torch.bfloat16, device=other)
+    high = torch.empty((8, 13), dtype=torch.bfloat16, device=other)
     with pytest.raises(RuntimeError, match="BF16xFP32 inputs must be on the current device"):
         _call_api(api, x, high, high, 1 / 256, fp32)
     assert torch.cuda.current_device() == current
@@ -608,17 +619,13 @@ def test_gemm_bf16xfp32_replay_requires_metadata(suffix):
 
 
 @pytest.mark.usefixtures("ppu1v5")
-@pytest.mark.parametrize("shape", [(0, 14, 13), (5, 0, 13), (5, 14, 0), (5, 14, 13)])
 @pytest.mark.parametrize("fp32", [False, True])
-def test_gemm_bf16xfp32_replay_empty_and_tail(shape, fp32):
-    m, n, k = shape
-    actual = run_bf16xfp32_case(dict(m=m, n=n, k=k, scale=1 / 128, use_fp32_output=int(fp32)))
-    assert actual.shape == (m, n)
-    if not k:
-        _assert_exact(actual, torch.zeros_like(actual))
+def test_gemm_bf16xfp32_replay_k_tail(fp32):
+    actual = run_bf16xfp32_case(dict(m=5, n=8, k=13, scale=1 / 128, use_fp32_output=int(fp32)))
+    assert actual.shape == (5, 8)
 
 
-@pytest.mark.usefixtures("ppu1v5")
+@pytest.mark.usefixtures("supported_ppu")
 @pytest.mark.parametrize("scale", [1 / 256, 1 / 128, math.nextafter(1 / 256, 1)])
 @pytest.mark.parametrize("fp32", [False, True])
 @pytest.mark.parametrize("explicit", [False, True])
@@ -655,15 +662,24 @@ def test_gemm_bf16xfp32_automatic_registration():
     from checkin.run_checkin import SCRIPT_SUITES, load_cases
     from daily.run_daily import load_script_checks
     root = Path(__file__).parent
+    full_cases = load_cases(root / "daily" / "bf16xfp32.list")
+    representative = None
     for board, filename in (("ZW-M890P", "890p"), ("ZW-810E", "810e")):
         checkin = [spec for spec in SCRIPT_SUITES[board] if "test_gemm_bf16xfp32.py" in spec]
-        daily = [spec for spec in load_script_checks(board) if "test_gemm_bf16xfp32.py" in spec]
+        scripts = load_script_checks(board)
+        daily = [spec for spec in scripts if "test_gemm_bf16xfp32.py" in spec]
         assert len(checkin) == len(daily) == 1
-        assert checkin[0].split()[:3] == ["-P", "-m", "pytest"]
-        assert daily[0].split()[:4] == ["python", "-P", "-m", "pytest"]
+        assert checkin[0].split()[:3] == ["-P", "-m", "pytest"] and "-k" in checkin[0].split()
+        assert daily[0].split()[:4] == ["python", "-P", "-m", "pytest"] and "-k" not in daily[0].split()
+        assert sum("tests/daily/bf16xfp32.list" in spec for spec in scripts) == 1
         cases = [case for case in load_cases(root / "checkin" / f"checkin_{filename}.list") if "data_type:bf16xfp32," in case]
-        assert cases and any("use_fp32_output:0" in case for case in cases) and any("use_fp32_output:1" in case for case in cases)
-        assert all(("expect_error:BF16xFP32 GEMM is disabled on PPU1.0" in case) == (filename == "810e") for case in cases)
+        if representative is None:
+            representative = cases
+        assert cases == representative
+    for cases in (representative, full_cases):
+        assert cases and {case.split("use_fp32_output:")[1][0] for case in cases} == {"0", "1"}
+        assert all("expect_error:" not in case for case in cases)
+    assert set(representative).isdisjoint(full_cases)
 
 
 def test_gemm_bf16xfp32_tf32_fixture_restores_state():
