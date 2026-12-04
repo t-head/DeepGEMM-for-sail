@@ -179,6 +179,7 @@ __device__ __forceinline__ void store_token_fp8(Args a, Load load,
     }
 }
 
+template<int H>
 __device__ __forceinline__ uint4 mix_normal_fragment(const uint4 (&input)[4], const float (&weights)[4],
                                                      float& square_sum) {
     float values[8]={};
@@ -197,7 +198,7 @@ __device__ __forceinline__ uint4 mix_normal_fragment(const uint4 (&input)[4], co
     for(int i=0;i<4;++i) {
         const auto rounded=__floats2bfloat162_rn(values[2*i],values[2*i+1]);
         reinterpret_cast<__ppu_bfloat162*>(&packed)[i]=rounded;
-        const float2 v=__bfloat1622float2(rounded);
+        const float2 v=H==4096 ? make_float2(values[2*i],values[2*i+1]) : __bfloat1622float2(rounded);
         square_sum=fmaf(v.x,v.x,square_sum);
         square_sum=fmaf(v.y,v.y,square_sum);
     }
@@ -226,7 +227,7 @@ __device__ __forceinline__ float mix_normal_row(const __ppu_bfloat16* __restrict
         #pragma unroll
         for(int tile=0;tile<Tiles;++tile) {
             step(h/TileWidth+tile);
-            const uint4 packed=mix_normal_fragment(input[tile],weights,square_sum);
+            const uint4 packed=mix_normal_fragment<H>(input[tile],weights,square_sum);
             *reinterpret_cast<uint4*>(mixed+h+tile*TileWidth)=packed;
         }
     }
@@ -490,7 +491,7 @@ __device__ __forceinline__ float mix_normal_bf16_row(const __ppu_bfloat16* __res
             #pragma unroll
             for(int tile=0;tile<Window/TileWidth;++tile) {
                 step(pos/TileWidth+tile);
-                const uint4 packed=mix_normal_fragment(input[tile],weights,square_sum);
+                const uint4 packed=mix_normal_fragment<H>(input[tile],weights,square_sum);
                 const int piece=pos/TileWidth+tile;
                 if(Keep && piece<Keep) kept[piece]=packed;
                 else *reinterpret_cast<uint4*>(mixed+pos+tile*TileWidth+lane*8)=packed;
@@ -510,7 +511,7 @@ __device__ __forceinline__ float mix_normal_bf16_row(const __ppu_bfloat16* __res
                 for(int route=0;route<4;++route)
                     input[route]=*reinterpret_cast<const uint4*>(stage+slot*StageSize+route*Window+tile*TileWidth+lane*8);
                 step(pos/TileWidth+tile);
-                const uint4 packed=mix_normal_fragment(input,weights,square_sum);
+                const uint4 packed=mix_normal_fragment<H>(input,weights,square_sum);
                 *reinterpret_cast<uint4*>(mixed+pos+tile*TileWidth+lane*8)=packed;
             }
             if(pos+Slots*Window<H) {

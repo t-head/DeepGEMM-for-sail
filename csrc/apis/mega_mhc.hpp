@@ -166,6 +166,7 @@ static void mega_mhc(
 }
 
 static void register_apis(pybind11::module_& m) {
+    m.attr("mega_mhc_h4096_fp32_variance") = true;
     m.def("mega_mhc", &mega_mhc,
           py::arg("x"), py::arg("residual"), py::arg("shifted_prev_mix"), py::arg("post_mix"),
           py::arg("comb_res_mix"), py::arg("fn"), py::arg("mix_scales"), py::arg("mix_bases"),
