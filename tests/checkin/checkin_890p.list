@@ -307,6 +307,7 @@ GroupedContiguous,data_type:fp8,groups:4,m:128,n:512,k:1024,quant_type:channel
 # ============ KGroupedContiguous ============
 
 # BF16 TN, FP32 beta=1; exercise in-place and separate-C accumulation.
+KGroupedContiguous,data_type:bf16,groups:4,m:32,n:32,k:512,distribution:[128,128,128,128]
 KGroupedContiguous,data_type:bf16,groups:14,m:3072,n:3584,k:65536,distribution:[4736,4736,4736,4736,4736,4736,4736,4736,4608,4608,4608,4608,4608,4608]
 KGroupedContiguous,data_type:bf16,groups:14,m:3584,n:3072,k:65536,distribution:[12288,8064,6272,5376,4736,4096,3712,3584,3328,3072,2944,2816,2688,2560],separate_c:1
 
