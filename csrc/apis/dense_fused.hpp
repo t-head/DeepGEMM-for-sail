@@ -358,16 +358,19 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         return;
     }
     // The 2,079-case M=2..64 FP4 sweep found that at least 40 N64 CTAs
-    // and 16 K128 stages amortize native FP4 staging across the measured
-    // Qwen widths. The narrow-N cases stay on their faster existing paths.
+    // and 16 K128 stages amortize native FP4 staging. A further 42 Qwen
+    // M=65..96 cases all won: N<7168 prefers separate M16 row CTAs, while
+    // N>=7168 reuses each B panel over three row tiles. Narrow N stays on
+    // its faster existing path; M>=97 retains the prepared BF16 path.
     const bool native_fp4_aiu = packed && !prepacked_b && !segmented && a4 && b4 &&
-        m>=2 && m<=64 && n>=2560 && n%64==0 && k>=2048 && k%128==0 &&
+        m>=2 && m<=96 && n>=2560 && n%64==0 && k>=2048 && k%128==0 &&
         x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
         aligned(x,16) && aligned(w,16);
     if (native_fp4_aiu) {
         const int row_tiles=(int(m)+15)/16;
-        const auto fn=fmt::format("aiu_native_fp4_gemm<{}, 1>",output);
-        DenseRuntime<BlockArgs>::run({{dim3(n/64,row_tiles),dim3(128),0},kind,fn,args});
+        const int reuse=m>64 && n>=7168 ? 3 : 1;
+        const auto fn=fmt::format("aiu_native_fp4_gemm<{}, {}>",output,reuse);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64,ceil_div(row_tiles,reuse)),dim3(128),0},kind,fn,args});
         return;
     }
     // On measured wide-N, long-K cases, four 16-row AIU tiles make the

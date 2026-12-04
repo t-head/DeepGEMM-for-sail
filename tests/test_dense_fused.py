@@ -148,6 +148,13 @@ def test_segmented_k256_full_panel(m,n,k):
     make_case("segmented_k256",m,n,k,exact_segmented=m<=16)[2]()
 
 
+@pytest.mark.parametrize("m,n,k", [(65,2560,2048),(96,7168,5120)])
+@pytest.mark.parametrize("fp32", [False,True])
+def test_native_fp4_row_reuse_full_product(m,n,k,fp32):
+    torch.backends.cuda.matmul.allow_tf32 = False
+    make_case("raw_scaled_gemm",m,n,k,True,True,fp32)[2]()
+
+
 @pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
 @pytest.mark.parametrize("m", [1,2,3,4,16,61,128])
 @pytest.mark.parametrize("fp32", [False,True])
@@ -382,14 +389,17 @@ def test_segmented_rejects_tight_pitch():
 
 @pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16,torch.float32])
-@pytest.mark.parametrize("m,k", [(1,512),(31,2048),(40,5120),(61,5120),(65,256),(513,256)])
+@pytest.mark.parametrize("m,k", [(1,512),(31,2048),(40,5120),(61,5120),
+                                (65,256),(65,2048),(96,5120),(513,256)])
 def test_packed_scaled_cancellation_and_extreme_rows(a4,b4,out_dtype,m,k):
     # Two nonzero K groups contribute 256 and 0.25. Converting the
     # projection to BF16 before adding bias would lose the entire answer.
     # M31/N1152/K2048 enters the long-K AIU path. M40/N7168/K5120 checks
     # the three-row-tile reuse crossover; M61/N5120/K5120 checks preparation.
-    # Other cases cover decode and the existing large-M preparation path.
-    n = 7168 if m == 40 else (5120 if m == 61 else (1152 if m == 31 else 128))
+    # M65/96 exercises the native FP4 row-tail and three-tile B-panel reuse;
+    # other cases cover decode and the existing large-M preparation path.
+    n = (7168 if m in (40,96) else 5120 if m == 61 else
+         2560 if m == 65 and k == 2048 else 1152 if m == 31 else 128)
     def operand(rows, fp4):
         if fp4:
             data = torch.zeros(rows,k//2,dtype=torch.int8,device="cuda")
