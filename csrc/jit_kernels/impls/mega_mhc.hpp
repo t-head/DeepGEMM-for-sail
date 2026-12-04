@@ -39,6 +39,14 @@ public:
     }
 
     static std::string generate_impl(const Args& args) {
+        // Distinguish the by-value argument ABI in the on-disk JIT cache, even
+        // for entry points that do not read the optional shared expert.
+        return fmt::format("// MegaMHC Args: {} bytes\n", sizeof(mhc::Args)) +
+               (args.kernel_args.shared_expert ? "#define DG_MHC_SHARED_ADD 1\n" : "") +
+               generate_kernel_source(args);
+    }
+
+    static std::string generate_kernel_source(const Args& args) {
         const auto& c = args.config;
         if (c.phase == MegaMhcPhase::Pre) return fmt::format(R"(
 #include <deep_gemm/impls/ppu_mega_mhc_tc01.cuh>
