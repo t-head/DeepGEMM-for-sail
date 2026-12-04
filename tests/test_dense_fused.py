@@ -259,11 +259,13 @@ def test_segmented_rejects_tight_pitch():
 
 @pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16,torch.float32])
-@pytest.mark.parametrize("m,k", [(1,512),(65,256),(513,256)])
+@pytest.mark.parametrize("m,k", [(1,512),(31,2048),(65,256),(513,256)])
 def test_packed_scaled_cancellation_and_extreme_rows(a4,b4,out_dtype,m,k):
     # Two nonzero K groups contribute 256 and 0.25. Converting the
     # projection to BF16 before adding bias would lose the entire answer.
-    n = 128
+    # M31/N1152/K2048 enters the long-K AIU narrow path; the other shapes
+    # cover the single-row and BF16 preparation paths.
+    n = 1152 if m == 31 else 128
     def operand(rows, fp4):
         if fp4:
             data = torch.zeros(rows,k//2,dtype=torch.int8,device="cuda")
