@@ -23,15 +23,14 @@ namespace deep_gemm {
 
 class Bf16KGroupedNopadRuntime final : public LaunchRuntime<Bf16KGroupedNopadRuntime> {
 public:
+    static constexpr const char* kKernelName = "bf16_k_grouped_gemm_nopad";
+
     struct LaunchInfo {
         int shape_m, shape_n, num_groups;
         int block_m, block_n, block_k;
         int warp_m, warp_n;
         int num_stages;
         int swizzle_m;
-        std::string kernel_name;
-        bool use_psum_layout;
-        bool use_nopad_k;
         bool separate_c;
         bool one_tile;
         bool virtual_tail;
@@ -48,8 +47,8 @@ public:
     static auto compile_key(const Args& args) {
         const auto& l = args.launch_info;
         return std::make_tuple(l.shape_m, l.shape_n, l.num_groups, l.block_m, l.block_n,
-                               l.block_k, l.warp_m, l.warp_n, l.num_stages, l.swizzle_m, l.use_psum_layout,
-                               l.use_nopad_k, l.separate_c, l.one_tile, l.virtual_tail, l.packed_planes, l.rolling_c);
+                               l.block_k, l.warp_m, l.warp_n, l.num_stages, l.swizzle_m,
+                               l.separate_c, l.one_tile, l.virtual_tail, l.packed_planes, l.rolling_c);
     }
 
     static std::string generate_impl(const Args& args) {
@@ -69,7 +68,6 @@ constexpr uint32_t WARP_M = {};
 constexpr uint32_t WARP_N = {};
 constexpr uint32_t NUM_STAGES = {};
 constexpr uint32_t SWIZZLE_M = {};
-constexpr bool NOPAD_K = {};
 constexpr bool SEPARATE_C = {};
 constexpr bool ONE_TILE = {};
 constexpr bool VIRTUAL_TAIL = {};
@@ -81,10 +79,10 @@ extern "C"
 __launch_bounds__(BLOCK_SIZE, 1)
 __global__ void {}(const KGroupedNopadGemmArgs args) {{
     bf16_k_grouped_gemm_nopad_impl<
-        cutlass::bfloat16_t, float, GemmType::{},
+        cutlass::bfloat16_t, float,
         SHAPE_M, SHAPE_N, NUM_GROUPS, BLOCK_M, BLOCK_N, BLOCK_K,
         WARP_M, WARP_N, BLOCK_SIZE, NUM_STAGES, true,
-        NOPAD_K, SEPARATE_C, ONE_TILE, SWIZZLE_M, VIRTUAL_TAIL, PACKED_PLANES, ROLLING_C
+        SEPARATE_C, ONE_TILE, SWIZZLE_M, VIRTUAL_TAIL, PACKED_PLANES, ROLLING_C
     >(args);
 }}
 
@@ -100,14 +98,12 @@ __global__ void {}(const KGroupedNopadGemmArgs args) {{
             args.launch_info.warp_n,
             args.launch_info.num_stages,
             args.launch_info.swizzle_m,
-            args.launch_info.use_nopad_k,
             args.launch_info.separate_c,
             args.launch_info.one_tile,
             args.launch_info.virtual_tail,
             args.launch_info.packed_planes,
             args.launch_info.rolling_c,
-            args.launch_info.kernel_name,
-            args.launch_info.use_psum_layout ? "KGroupedContiguousWithPsumLayout" : "KGroupedContiguous");
+            kKernelName);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -117,19 +113,13 @@ __global__ void {}(const KGroupedNopadGemmArgs args) {{
 
 static void k_grouped_bf16_gemm_tn_nopad_impl(
     const torch::Tensor& a, const torch::Tensor& b,
-    const std::optional<torch::Tensor>& c, const torch::Tensor& d,
-    const int& m, const int& n, const int& sum_k,
-    const std::optional<std::vector<int>>& ks_cpu, const torch::Tensor& grouped_layout,
-    bool use_psum_layout) {
-    constexpr bool use_nopad_k = true;
-    const int k_capacity = std::min(a.size(0), b.size(0));
+    const torch::Tensor& c, const torch::Tensor& d,
+    int m, int n, int k_capacity, const torch::Tensor& grouped_layout) {
     const auto num_groups = static_cast<int>(d.size(0));
-    const bool has_host_ks = ks_cpu.has_value() && !ks_cpu->empty();
-    const int max_k = has_host_ks ? *std::max_element(ks_cpu->begin(), ks_cpu->end()) : k_capacity;
-    const bool separate_c = use_nopad_k && c->data_ptr() != d.data_ptr();
+    const bool separate_c = c.data_ptr() != d.data_ptr();
     const int sms = get_num_sms();
     auto config = [&] {
-        if (use_nopad_k && m <= 256 && n <= 256 && num_groups <= 32) {
+        if (m <= 256 && n <= 256 && num_groups <= 32) {
             using Config = decltype(deep_gemm_bf16_common::get_k_grouped_device_configs(m, n, num_groups, sms));
             const bool use_narrow_tile = !separate_c && n <= 128 && (m % 64 != 0 || n % 64 != 0) &&
                 num_groups * ceil_div(m, 32) * ceil_div(n, 32) <= 2 * sms;
@@ -137,9 +127,7 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
                 return Config{sms, 32, 32, 64, 16, 16, 2, {}};
             return Config{sms, 64, n >= 256 ? 128 : 64, 64, 32, 32, 2, {}};
         }
-        return has_host_ks
-            ? deep_gemm_bf16_common::get_k_grouped_configs(m, n, sum_k, max_k, *ks_cpu, sms)
-            : deep_gemm_bf16_common::get_k_grouped_device_configs(m, n, num_groups, sms);
+        return deep_gemm_bf16_common::get_k_grouped_device_configs(m, n, num_groups, sms);
     }();
     auto& [num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages, _smem_config] = config;
     const int mean_k = k_capacity / num_groups;
@@ -205,14 +193,13 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
     const bool rolling_c = tuned_s3 && (short_square || long_rectangle || packed_tall || packed_square);
     const int block_size = 32 * (block_m / warp_m) * (block_n / warp_n);
     const int64_t tiles = static_cast<int64_t>(num_groups) * ceil_div(m, block_m) * ceil_div(n, block_n);
-    const bool one_tile = use_nopad_k && tiles <= 2 * num_sms;
+    const bool one_tile = tiles <= 2 * num_sms;
     const int smem_size = static_cast<int>(gemm_smem_total_size(
         2, num_stages, block_m, block_n, block_k));
-    const std::string kernel_name = use_nopad_k ? "bf16_k_grouped_gemm_nopad" : "bf16_k_grouped_gemm";
 
     auto args = Bf16KGroupedNopadRuntime::Args{
         .launch_info = {m, n, num_groups, block_m, block_n, block_k,
-                        warp_m, warp_n, num_stages, swizzle_m, kernel_name, use_psum_layout, use_nopad_k,
+                        warp_m, warp_n, num_stages, swizzle_m,
                         separate_c, one_tile, virtual_tail, packed_planes, rolling_c},
         .launch_args = {get_grid_shape(num_sms), dim3(block_size), smem_size},
         .kernel_params = {
@@ -220,14 +207,13 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
             .b_ptr = b.data_ptr(),
             .c_ptr = d.data_ptr(),
             .grouped_layout = grouped_layout.data_ptr<int32_t>(),
-            .source_c_ptr = use_nopad_k ? c->data_ptr() : d.data_ptr(),
+            .source_c_ptr = c.data_ptr(),
             .k_capacity = k_capacity,
         }
     };
 
-    const auto runtime = use_nopad_k
-        ? compiler->build_cached<Bf16KGroupedNopadRuntime>(kernel_name, args)
-        : compiler->build(kernel_name, Bf16KGroupedNopadRuntime::generate(args));
+    const auto runtime = compiler->build_cached<Bf16KGroupedNopadRuntime>(
+        Bf16KGroupedNopadRuntime::kKernelName, args);
     const auto& kernel = runtime->kernel;
 
     int blocks_per_cu = 1;
@@ -242,11 +228,7 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
         DG_HOST_ASSERT(blocks_per_cu > 0 and "K-grouped tile exceeds the device's launch resources");
     }
     const int64_t grid = static_cast<int64_t>(num_sms) * blocks_per_cu;
-    if (one_tile) {
-        args.launch_args.grid_dim.x = tiles;
-    } else {
-        args.launch_args.grid_dim.x = use_nopad_k ? std::min(grid, tiles) : grid;
-    }
+    args.launch_args.grid_dim.x = one_tile ? tiles : std::min(grid, tiles);
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -272,9 +254,9 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
         DG_HGGC_DRIVER_CHECK(lazy_hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel));
 #endif
 
-        std::printf("[KGroupedContiguous_BF16:]\n");
-        std::printf("groups:%d, m:%d, n:%d, %s:%d, max_k_upper_bound:%d, use_psum_layout:%d\n",
-                    num_groups, m, n, has_host_ks ? "sum_k" : "k_capacity", sum_k, max_k, use_psum_layout);
+        std::printf("[%s_BF16:]\n", GemmTypeS[static_cast<int>(GemmType::KGroupedNopad)]);
+        std::printf("groups:%d, m:%d, n:%d, k_capacity:%d, separate_c:%d\n",
+                    num_groups, m, n, k_capacity, separate_c);
         std::printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%u, threads:%d\n",
                     num_sms, blocks_per_cu, args.launch_args.grid_dim.x, block_size);
         std::printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n",

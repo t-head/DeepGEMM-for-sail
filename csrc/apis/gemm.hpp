@@ -1078,11 +1078,10 @@ static void k_grouped_bf16_gemm_tn_nopad(
     }
     if (a.is_neg() || b.is_neg() || c.is_neg() || grouped_layout.is_neg()) {
         k_grouped_bf16_gemm_tn_nopad_impl(a.resolve_neg(), b.resolve_neg(), c.resolve_neg(),
-            d, m, n, k_capacity, std::nullopt, grouped_layout.resolve_neg(), true);
+            d, m, n, k_capacity, grouped_layout.resolve_neg());
         return;
     }
-    k_grouped_bf16_gemm_tn_nopad_impl(a, b, c, d, m, n, k_capacity, std::nullopt,
-                                                   grouped_layout, true);
+    k_grouped_bf16_gemm_tn_nopad_impl(a, b, c, d, m, n, k_capacity, grouped_layout);
 }
 
 void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& lhs, const torch::Tensor& rhs,

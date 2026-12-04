@@ -4,7 +4,6 @@
 
 #include <deep_gemm/common/fused_gemm_common.cuh>
 #include <deep_gemm/common/k_grouped_bf16_nopad_args.cuh>
-#include <deep_gemm/common/types.cuh>
 #include <deep_gemm/impls/k_grouped_bf16_nopad_epilogue.cuh>
 #include <deep_gemm/scheduler/k_grouped_nopad_scheduler.cuh>
 
@@ -55,24 +54,20 @@ constexpr bool bf16_k_grouped_stages_pack_planes() {
     return true;
 }
 
-template <class _SrcT, class _DstT, GemmType kGemmType,
+template <class _SrcT, class _DstT,
           uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t kNumGroups,
           uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t WARP_M, uint32_t WARP_N,
           uint32_t BLOCK_SIZE, int kNumStages, bool kWithAccumulation,
-          bool kNopadK = false, bool kSeparateC = false, bool kOneTile = false,
-          uint32_t kSwizzleM = 2, bool kVirtualTail = false, bool kPackedPlanes = false, bool kRollingC = false>
+          bool kSeparateC, bool kOneTile, uint32_t kSwizzleM,
+          bool kVirtualTail, bool kPackedPlanes, bool kRollingC>
 __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNopadGemmArgs args) {
-    static_assert(is_k_grouped_contiguous(kGemmType), "K-grouped GEMM type required");
     static_assert(kWithAccumulation, "K-grouped wgrad requires beta=1");
     static_assert(SHAPE_M > 0 and SHAPE_N > 0 and kNumGroups > 0, "M, N and groups must be positive");
     static_assert(kNumStages >= 2, "The multistage pipeline requires at least two stages");
-    static_assert(BLOCK_K > 0 && 128 % BLOCK_K == 0,
-                  "BLOCK_K must divide the 128-element K-group alignment");
-    static_assert(kNopadK && kGemmType == GemmType::KGroupedContiguousWithPsumLayout);
-    static_assert(!kSeparateC || kNopadK);
-    static_assert(!kVirtualTail || (kNopadK && BLOCK_K == 64));
-    static_assert(!kPackedPlanes || (kNopadK && !kSeparateC && !kVirtualTail));
+    static_assert(BLOCK_K > 0);
+    static_assert(!kVirtualTail || BLOCK_K == 64, "Virtual K tail requires two panels per 128 rows");
+    static_assert(!kPackedPlanes || (!kSeparateC && !kVirtualTail));
     static_assert(!kSeparateC || (SHAPE_N % 4 == 0 && BLOCK_N % 4 == 0));
 
     constexpr uint32_t STRIDE_CM = SHAPE_N;
@@ -104,8 +99,8 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
     using TiledMma = TiledMMA<MMA_Atom<MmaInst>, WarpLayout, PermutationMNK>;
     static_assert(BLOCK_SIZE == 32 * (BLOCK_M / WARP_M) * (BLOCK_N / WARP_N));
     static_assert(BLOCK_SIZE >= 64, "Split A/B AIU copy requires at least two warps");
-    using TileScheduler = KGroupedNopadScheduler<kGemmType, SHAPE_N, BLOCK_M, BLOCK_N, kNumGroups,
-                                            math::ceil_div(SHAPE_N, BLOCK_N), kSwizzleM, kSeparateC>;
+    using TileScheduler = KGroupedNopadScheduler<SHAPE_N, BLOCK_M, BLOCK_N, kNumGroups,
+                                                 math::ceil_div(SHAPE_N, BLOCK_N), kSwizzleM, kSeparateC>;
 
     constexpr uint32_t kSmemASize = smem_a_size(sizeof(SrcT), kNumStages, BLOCK_M, BLOCK_K);
     extern __shared__ __align__(128) uint8_t smem_buffer[];
@@ -115,7 +110,7 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
     const uint32_t thread_idx = threadIdx.x;
     int warp_idx = cutlass::canonical_warp_idx_sync();
 
-    if constexpr (kNopadK && kOneTile && kNumGroups <= 32) {
+    if constexpr (kOneTile && kNumGroups <= 32) {
         // A zero final end can only describe an in-place no-op. CTA 0 checks
         // every entry; no CTA writes anything along this path.
         if constexpr (!kSeparateC) {
@@ -138,7 +133,7 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
                 asm("ppu.trap;");
             return;
         }
-    } else if constexpr (kNopadK) {
+    } else {
         // Each CTA validates all offsets before it can read input or write output.
         for (uint32_t group = thread_idx; group < kNumGroups; group += BLOCK_SIZE) {
             const int32_t begin = group == 0 ? 0 : args.grouped_layout[group - 1];
@@ -272,8 +267,8 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
         // Bind A/B to the current group's base and current M/N tile.
         auto blk_coord_mnkl = make_coord(m_block_idx, n_block_idx, _, _1{});
         const uint32_t k_begin = scheduler.current_k_start;
-        constexpr bool kUseAOrigin = kNopadK && SHAPE_M % 64 != 0;
-        constexpr bool kUseBOrigin = kNopadK && SHAPE_N % 64 != 0;
+        constexpr bool kUseAOrigin = SHAPE_M % 64 != 0;
+        constexpr bool kUseBOrigin = SHAPE_N % 64 != 0;
         // Eight rows preserve 128-byte base alignment for every supported width.
         const uint32_t a_origin = kUseAOrigin ? k_begin % 8 : 0;
         const uint32_t b_origin = kUseBOrigin ? k_begin % 8 : 0;
@@ -331,7 +326,7 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
                     cute::gemm(tiled_mma, accum, tCrA(_,_,atom_idx), tCrB(_,_,atom_idx), accum);
             }
         };
-        if (kNopadK && group_k <= BLOCK_K) {
+        if (group_k <= BLOCK_K) {
             // A single panel is enough for short groups. The AIU zero-fills the
             // partial final fragment, and no other groups or panels are read.
             copy_aiu<false>(
@@ -352,7 +347,7 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
         } else {
             // Prologue: actlize multistage reserves one stage for the first refill.
             int k_tile_iter = 0;
-            int k_tile_count = kNopadK ? math::ceil_div(group_k, BLOCK_K) : group_k / BLOCK_K;
+            int k_tile_count = math::ceil_div(group_k, BLOCK_K);
             const bool has_empty_panel = kVirtualTail && (k_tile_count % 2 != 0);
             CUTLASS_PRAGMA_UNROLL
             for (int k_pipe = 0; k_pipe < kNumStages - 1; ++k_pipe) {
@@ -421,7 +416,7 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
                     multiply_k_block(k_block, masked, valid_atoms);
                 });
             };
-            const uint32_t tail = kNopadK && !kVirtualTail ? group_k % BLOCK_K : 0;
+            const uint32_t tail = kVirtualTail ? 0 : group_k % BLOCK_K;
             // The compact multistage path starts with a full tile. Leave a
             // partial last tile for a specialization with predicated MMAs.
             compute_k_tile(cute::false_type{}, 0);
@@ -429,10 +424,8 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
             while (k_tile_count > -(kNumStages - 1) + (tail != 0)) {
                 compute_k_tile(cute::false_type{}, 0);
             }
-            if constexpr (kNopadK) {
-                if (tail != 0)
-                    compute_k_tile(cute::true_type{}, math::ceil_div(tail, kInstK));
-            }
+            if (tail != 0)
+                compute_k_tile(cute::true_type{}, math::ceil_div(tail, kInstK));
             cp_async_wait<0>();
             if constexpr (kVirtualTail) {
                 if (has_empty_panel) {
@@ -472,17 +465,6 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
                 accum, tCcC, c_group, c_row_base, num_valid_rows, blk_n_offset, source_c);
         }
     } while (!kOneTile && scheduler.fetch_next_work(curr_group_idx, m_block_idx, n_block_idx));
-}
-
-template <class _SrcT, class _DstT, GemmType kGemmType,
-          uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t kNumGroups,
-          uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
-          uint32_t WARP_M, uint32_t WARP_N,
-          uint32_t BLOCK_SIZE, int kNumStages, bool kWithAccumulation>
-__global__ void __launch_bounds__(BLOCK_SIZE, 1)
-bf16_k_grouped_gemm_nopad_kernel(const KGroupedNopadGemmArgs args) {
-    bf16_k_grouped_gemm_nopad_impl<_SrcT, _DstT, kGemmType, SHAPE_M, SHAPE_N, kNumGroups,
-                             BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, BLOCK_SIZE, kNumStages, kWithAccumulation>(args);
 }
 
 }  // namespace deep_gemm

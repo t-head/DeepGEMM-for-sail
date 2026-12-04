@@ -1,29 +1,23 @@
 #pragma once
 
 #include <deep_gemm/common/math.cuh>
-#include <deep_gemm/common/types.cuh>
 
 namespace deep_gemm {
 
-template <GemmType kGemmType,
-          uint32_t SHAPE_N_,
+template <uint32_t SHAPE_N_,
           uint32_t BLOCK_M_, uint32_t BLOCK_N_,
           uint32_t kNumGroups_,
           uint32_t kNumNBlocks = math::ceil_div(SHAPE_N_, BLOCK_N_),
           uint32_t kNum1DBlocksPerGroup = 2,
           bool kSeparateC = false>
 struct KGroupedNopadScheduler {
-    static_assert(is_k_grouped_contiguous(kGemmType), "KGroupedNopadScheduler requires a K-grouped GEMM type");
-    static_assert(kGemmType == GemmType::KGroupedContiguousWithPsumLayout,
-                  "Compact K grouping requires prefix-sum layout");
-
     static constexpr uint32_t SHAPE_N = SHAPE_N_;
     static constexpr uint32_t BLOCK_M = BLOCK_M_;
     static constexpr uint32_t BLOCK_N = BLOCK_N_;
     static constexpr uint32_t kNumGroups = kNumGroups_;
     static constexpr uint32_t NUM_N_BLOCKS = kNumNBlocks;
 
-    const int32_t* grouped_layout;
+    const int32_t* grouped_layout;  // Exclusive K ends in device memory.
     uint32_t current_iter = 0;
     uint32_t num_blocks;
     uint32_t num_m_blocks;

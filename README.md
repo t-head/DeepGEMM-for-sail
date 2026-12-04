@@ -214,12 +214,12 @@ the expert intervals. The ends must be nonnegative, nondecreasing, and
 bounded by both input capacities. Repeated ends indicate empty experts.
 Both feature widths must be positive multiples of 8, and the BF16 input
 addresses must be aligned to 128 bytes.
-The AIU stops at each expert's end and zero-fills the tail in shared memory.
-The general compact path skips fully empty MMA fragments. A tuned virtual-tail
-path keeps the padded MMA sequence and obtains zero rows from AIU without
-materializing a padded input tensor. The kernel accumulates FP32 C into D
-directly. For an empty expert, it preserves in-place C or copies the separate
-C slice into D.
+The AIU bounds its reads by each expert's end and zero-fills a partial
+panel in shared memory. The general compact path skips fully empty MMA
+fragments. The tuned virtual-tail path keeps the padded MMA sequence and uses
+zero operands in registers for a fully empty panel. The kernel accumulates
+FP32 C into D directly. For an empty expert, it preserves in-place C or copies
+the separate C slice into D.
 
 With `PPU_LIB_SHOW_PARAMS=1`, an eager launch on the configured dump device
 emits a `KGroupedNopad` case with the expert lengths, their total `k`, both
