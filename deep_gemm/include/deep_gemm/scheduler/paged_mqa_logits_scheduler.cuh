@@ -251,7 +251,10 @@ __device__ __forceinline__ void paged_mqa_grouped_metadata(uint32_t nq, const ui
     __shared__ uint64_t warp_cost[Warps];
     __shared__ PagedMqaCostInfo local_costs[ScratchRows ? ScratchRows : 1];
     __shared__ uint64_t local_prefix[ScratchRows ? ScratchRows : 1];
-    __shared__ uint32_t request_heads[ScratchRows ? math::ceil_div(ScratchRows, 32u) : 1];
+    // The metadata API accepts up to 65536 Q rows. Even when costs spill to
+    // global scratch, their request boundary bitmap fits in 8 KiB.
+    constexpr uint32_t HeadWords = math::ceil_div(ScratchRows ? ScratchRows : 65536u, 32u);
+    __shared__ uint32_t request_heads[HeadWords];
     if constexpr (ScratchRows != 0) {
         costs = local_costs;
         prefix = local_prefix;
@@ -264,13 +267,11 @@ __device__ __forceinline__ void paged_mqa_grouped_metadata(uint32_t nq, const ui
                 prefix[q] = 0;
                 if constexpr (ScratchRows != 0) costs[q].unit = lengths[q];
             }
-            if constexpr (ScratchRows != 0) {
-                const uint32_t id = q < nq ? __ldg(indices + q) : 0;
-                const uint32_t previous = __shfl_up_sync(0xffffffffu, id, 1);
-                const bool head = q < nq && (!q || id != (lane ? previous : __ldg(indices + q - 1)));
-                const uint32_t heads = __ballot_sync(0xffffffffu, head);
-                if (lane == 0 && q < nq) request_heads[q / 32] = heads;
-            }
+            const uint32_t id = q < nq ? __ldg(indices + q) : 0;
+            const uint32_t previous = __shfl_up_sync(0xffffffffu, id, 1);
+            const bool head = q < nq && (!q || id != (lane ? previous : __ldg(indices + q - 1)));
+            const uint32_t heads = __ballot_sync(0xffffffffu, head);
+            if (lane == 0 && q < nq) request_heads[q / 32] = heads;
         }
         __syncthreads();
     }
@@ -297,34 +298,62 @@ __device__ __forceinline__ void paged_mqa_grouped_metadata(uint32_t nq, const ui
         const uint32_t setup = valid == 1 ? SingletonSetupSteps : 0;
         prefix[start] = context ? (uint64_t(math::ceil_div(context, SplitKV * pack)) + setup) * unit : 0;
     };
-    for (uint32_t q = tid; q < nq; q += Threads) {
-        uint32_t end = q + 1;
-        if constexpr (GroupRequests && ScratchRows != 0) {
+    const auto emit = [&](uint32_t start, uint32_t valid, uint32_t count) {
+        if constexpr (ParallelCost) {
+            costs[start].q_span = valid;
+            prefix[start] = count;
+        } else {
+            write_cost(start, valid, count, PairQBlocks ? context_len(start + count - 1) : 0);
+        }
+    };
+    const auto emit_run = [&](uint32_t q, uint32_t count, uint32_t b, uint32_t stride) {
+        const uint32_t blocks = math::ceil_div(count, BlockQ);
+        const uint32_t base = paged_mqa_balanced_q_size(count, blocks), remainder = count - base * blocks;
+        for (; b < (PairQBlocks ? 1 : blocks); b += stride)
+            emit(q + b * base + min(b, remainder), base + (b < remainder), count);
+    };
+    constexpr bool GlobalGroups = GroupRequests && !ScratchRows;
+    const uint32_t words = math::ceil_div(nq, 32u);
+    for (uint32_t q = tid; (GlobalGroups ? q - lane : q) < nq; q += Threads) {
+        if constexpr (!GroupRequests) {
+            emit(q, 1, 1);
+        } else {
             uint32_t word = q / 32;
             const uint32_t heads = request_heads[word];
-            if ((heads & (1u << lane)) == 0) continue;
             uint32_t following = heads & (0xfffffffeu << lane);
-            while (!following && ++word < math::ceil_div(nq, 32u)) following = request_heads[word];
-            end = following ? word * 32 + __ffs(following) - 1 : nq;
-        } else {
-            if (GroupRequests && q && indices[q] == indices[q - 1]) continue;
-            while (GroupRequests && end < nq && indices[end] == indices[q])
-                ++end;
-        }
-        // FP4 callers retain the last-row-maximum contract.
-        const uint32_t context = PairQBlocks ? context_len(end - 1) : 0;
-        const uint32_t count = end - q, blocks = math::ceil_div(count, BlockQ);
-        const uint32_t base = paged_mqa_balanced_q_size(count, blocks), remainder = count - base * blocks;
-        uint32_t start = q;
-        for (uint32_t b = 0; b < (PairQBlocks ? 1 : blocks); ++b) {
-            const uint32_t valid = base + (b < remainder);
-            if constexpr (ParallelCost) {
-                costs[start].q_span = valid;
-                prefix[start] = count;
+            if constexpr (GlobalGroups) {
+                if (!heads) continue;
+                // A full word of singletons needs no boundary search.
+                if (heads == 0xffffffffu && (word + 1 == words || (request_heads[word + 1] & 1))) {
+                    emit(q, 1, 1);
+                    continue;
+                }
+                // Only the last request starting in this word can cross its boundary.
+                const uint32_t last = word * 32 + 31 - __clz(heads);
+                uint32_t next = word + 1;
+                while (next < words && !request_heads[next]) {
+                    const uint32_t w = next + lane;
+                    const uint32_t mask = __ballot_sync(0xffffffffu, w < words && request_heads[w]);
+                    next += mask ? __ffs(mask) - 1 : 32;
+                }
+                const uint32_t end = next < words ? next * 32 + __ffs(request_heads[next]) - 1 : nq;
+                if constexpr (!PairQBlocks) {
+                    if (end - last > BlockQ) {
+                        emit_run(last, end - last, lane, 32);
+                        if (!following) continue;
+                    }
+                }
+                if (heads & (1u << lane)) {
+                    const uint32_t count = (following ? word * 32 + __ffs(following) - 1 : end) - q;
+                    if (count <= BlockQ) emit(q, count, count);
+                    else emit_run(q, count, 0, 1);
+                }
             } else {
-                write_cost(start, valid, count, context);
+                if (!(heads & (1u << lane))) continue;
+                while (!following && ++word < words) following = request_heads[word];
+                const uint32_t end = following ? word * 32 + __ffs(following) - 1 : nq;
+                emit_run(q, end - q, 0, 1);
             }
-            start += valid;
         }
     }
     __syncthreads();

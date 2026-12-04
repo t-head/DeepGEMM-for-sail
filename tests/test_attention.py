@@ -942,7 +942,7 @@ def test_paged_fp4_varlen_metadata_scan():
 
     sms = deep_gemm.get_num_sms()
     for heads, block_q, split_kv, workers_per_cu in ((32, 4, 128, 5), (64, 2, 256, 3)):
-        for nq in (255, 256, 257, 1023, 1024, 1025):
+        for nq in (255, 256, 257, 1023, 1024, 1025, 65536):
             ids = torch.empty(nq, dtype=torch.int32, device='cuda')
             lengths = torch.empty((nq, 1), dtype=torch.int32, device='cuda')
 
