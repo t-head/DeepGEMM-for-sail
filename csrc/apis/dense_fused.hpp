@@ -362,7 +362,15 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     // M<=32 lost, M=40/48 varied by format, and M=56/63 won in all four
     // low-bit groups. The fourth row tile starts at M=49.
     // Keep all alias and alignment requirements of the large-M preparation.
-    if (packed && m>48 && m<64 && n>=5120 && k>=4096 && n%64==0 &&
+    // Three 16-row output tiles begin at M=33. In the measured wide-N,
+    // long-K regimes below, repeating the K128 AIU panel loop for those
+    // tiles costs more than one BF16 expansion of each input row. Restrict
+    // this crossover to formats whose M=40/48 A/B probes beat direct AIU;
+    // mixed FP8xFP4 remains on the faster direct path.
+    const bool mid_m_preparation = m>32 && m<=48 && k>=5120 &&
+        ((segmented && n>=25600 && k>=6144) ||
+         (!segmented && a4==b4 && n>=7168));
+    if (packed && ((m>48 && m<64 && n>=5120 && k>=4096) || mid_m_preparation) && n%64==0 &&
         aligned(x,a4 ? 8 : 16) && aligned(w,b4 ? 8 : 16) && d.is_contiguous() &&
         reinterpret_cast<uintptr_t>(d.data_ptr())%16==0 &&
         (!c || (reinterpret_cast<uintptr_t>(c->data_ptr())%16==0 && c->size(0)==1 &&
