@@ -22,7 +22,6 @@
 #include "../jit_kernels/impls/fused_moe_gemm.hpp"
 #include "../jit_kernels/impls/k_grouped_bf16_gemm.hpp"
 #include "../jit_kernels/impls/k_grouped_bf16_nopad_gemm.hpp"
-#include "../jit_kernels/impls/k_grouped_bf16_zero.hpp"
 #include "../jit_kernels/impls/moe_align.hpp"
 #include "../jit_kernels/impls/m_grouped_w4a16_gemm.hpp"
 #include "../jit_kernels/impls/m_grouped_w4a8_gemm.hpp"
@@ -1070,15 +1069,12 @@ static void k_grouped_bf16_gemm_tn_nopad(
         DG_HOST_UNREACHABLE("No-pad K grouping requires PPU1.5");
 
     const int k_capacity = std::min(a.size(0), b.size(0));
-    if (k_capacity == 0) {
-        const auto layout = grouped_layout.is_neg() ? grouped_layout.resolve_neg() : grouped_layout;
-        const auto source = c.is_neg() ? c.resolve_neg() : c;
-        launch_k_grouped_bf16_zero(layout, source, d, a.size(0), b.size(0));
-        return;
-    }
-    if (a.is_neg() || b.is_neg() || c.is_neg() || grouped_layout.is_neg()) {
-        k_grouped_bf16_gemm_tn_nopad_impl(a.resolve_neg(), b.resolve_neg(), c.resolve_neg(),
-            d, m, n, k_capacity, grouped_layout.resolve_neg());
+    // Zero capacity only consumes C and the device offsets.
+    const bool resolve_operands = k_capacity > 0 && (a.is_neg() || b.is_neg());
+    if (resolve_operands || c.is_neg() || grouped_layout.is_neg()) {
+        k_grouped_bf16_gemm_tn_nopad_impl(
+            resolve_operands ? a.resolve_neg() : a, resolve_operands ? b.resolve_neg() : b,
+            c.resolve_neg(), d, m, n, k_capacity, grouped_layout.resolve_neg());
         return;
     }
     k_grouped_bf16_gemm_tn_nopad_impl(a, b, c, d, m, n, k_capacity, grouped_layout);

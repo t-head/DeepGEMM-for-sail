@@ -1778,24 +1778,26 @@ def _check_k_grouped_bf16_bad_ends(ks, capacities, m, n, *, warm_up):
     # This workload has 12 output tiles. A budget of 8 CUs selects one tile
     # per CTA, whereas a budget of 1 CU selects the persistent scheduler.
     schedules = (("one_tile", 8), ("persistent", 1))
+    zero_capacity_cases = [
+        (f"zero_capacity/{schedule}/{mode}", no_capacity, zeros, invalid_zero, budget, separate_c)
+        for schedule, budget in schedules
+        for mode, separate_c in (("alias", False), ("copy", True))
+    ]
     if warm_up:
         saved_cus = deep_gemm.get_num_sms()
         try:
             for _, budget in schedules:
                 _run_k_grouped_bf16_bad_ends(m, n, capacities, valid, None, budget, False, device)
-            for separate_c in (False, True):
-                _run_k_grouped_bf16_bad_ends(m, n, no_capacity, zeros, None, None, separate_c, device)
+            for _, bounds, good, _, budget, separate_c in zero_capacity_cases:
+                _run_k_grouped_bf16_bad_ends(m, n, bounds, good, None, budget, separate_c, device)
         finally:
             deep_gemm.set_num_sms(saved_cus)
         return
 
     cases = [(f"{schedule}/{kind}", bounds, valid, bad, budget, False)
              for schedule, budget in schedules for kind, bounds, bad in malformed]
-    cases.extend((
-        ("one_tile/final_zero", capacities, zeros, invalid_zero, schedules[0][1], False),
-        ("zero_capacity/alias", no_capacity, zeros, invalid_zero, None, False),
-        ("zero_capacity/copy", no_capacity, zeros, invalid_zero, None, True),
-    ))
+    cases.append(("one_tile/final_zero", capacities, zeros, invalid_zero, schedules[0][1], False))
+    cases.extend(zero_capacity_cases)
     child = ("import json, sys; sys.path[:] = json.loads(sys.argv[1]); "
              "from utils import _run_k_grouped_bf16_bad_ends; "
              "_run_k_grouped_bf16_bad_ends(*json.loads(sys.argv[2]))")

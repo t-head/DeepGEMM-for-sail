@@ -327,7 +327,7 @@ KGroupedNopad,data_type:bf16,groups:128,m:2048,n:768,k:32768,graph_replay:1
 KGroupedNopad,data_type:bf16,groups:128,m:2048,n:768,k:262144,graph_replay:1
 KGroupedNopad,data_type:bf16,groups:96,m:1536,n:512,k:24576,graph_replay:1
 
-# The runner derives eleven malformed-prefix checks from this workload.
+# The runner derives 13 malformed-prefix checks, including zero capacity with both schedules.
 KGroupedNopad,data_type:bf16,groups:3,m:128,n:128,k:12,distribution:[4,4,4],a_capacity:12,b_capacity:16
 
 # ============ GroupedFused ============
