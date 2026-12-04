@@ -434,7 +434,26 @@ def test_paged_mqa_logits_loop():
             test_paged_mqa_logits(parse_deepgemm_string_re(case))
             if data_type == 'int8':
                 test_paged_mqa_logits(parse_deepgemm_string_re(case + ',weights_dtype:bf16'))
-    if not is_ppu1v5_device():
+    if is_ppu1v5_device():
+        # Grouped FP8 at 128K: packed KV tails, five-query verification and uniform/mixed decode.
+        set_acc_check(True)
+        mixed_lengths = [0, 1, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513,
+                         1023, 1024, 8191, 8192, 8193, 32767, 32768, 32769, 65535, 65536, 65537,
+                         131071, 131072, 131073, 131927, 131928]
+        for ids, length_key, lengths, max_len in (
+            ([0, 0, 1, 1], 'context_lens', [131072, 131073, 65537, 0], 131073),
+            ([i // 5 for i in range(20)], 'distribution', [131924] * 4, 131928),
+            (list(range(32)), 'distribution', [131928] * 32, 131928),
+            (list(range(32)), 'context_lens', mixed_lengths, 131928),
+        ):
+            case = (f'PagedMqaLogits,data_type:fp8,batch_size:{len(ids)},next_n:1,num_heads:32,head_dim:128,'
+                    f'is_varlen:1,varlen_indices:{ids},{length_key}:{lengths},page_kv:64,'
+                    f'max_context_len:{max_len},logits_dtype:fp32')
+            # Match the standalone runner's seed without changing inputs for later cases.
+            with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+                torch.cuda.manual_seed(0)
+                test_paged_mqa_logits(parse_deepgemm_string_re(case))
+    else:
         # CUDA graph replay with changing context lengths.
         case = 'PagedMqaLogits,data_type:int8,batch_size:8,next_n:1,num_heads:32,head_dim:128,pre_distribution:[4090,0,1,0,1],distribution:[4090,0,1,0,1,100,200,300]'
         set_acc_check(False)
@@ -483,7 +502,7 @@ def test_fp8_paged_mqa_logits_grouped_graph_replay(
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         logits = run()
-    # Move the middle query to the other request and extend the last query across a page boundary.
+    # Regroup the second query and update the per-row lengths before replay.
     indices[1] = 1
     table[1].copy_(table[2])
     lengths.copy_(lengths.new_tensor([0, 33, max_context_len]).repeat((num_queries + 2) // 3)[:num_queries, None])

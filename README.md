@@ -580,10 +580,11 @@ M890 AVG supports the same sizes, plus 16 for FP8 H4 and MXFP4 H4/H8.
 810E rejects page32 due to an actlize TSM addressing issue;
 use a positive multiple of 64.
 
-On M890, FP8 H8/H32/H64 share a request-grouped backend. H8/H32 and
-weighted MXFP4 reuse KV pages across consecutive queries from the same request;
-FP8 H64 retains single-query tiles to preserve singleton latency. Pass matching
-request `indices` to metadata and logits. Rows in a group share a KV page
+For weighted paged FP8 on M890, pass matching request `indices` to metadata
+and logits to enable grouped scheduling for H8/H32/H64. With `indices=None`,
+each query runs independently. H8/H32 can reuse KV loads across consecutive
+queries in a request. H64 keeps single-query tiles. Weighted MXFP4 requires
+`indices` and can also reuse KV loads. Rows in a group share a KV page
 mapping and keep their own context lengths. Regenerate metadata with the current
 indices and contexts, including inside CUDA Graph capture when those inputs
 change on replay. See the [Indexer API guide](docs/api/indexer.md#paged-dsa-indexer)

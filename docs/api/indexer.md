@@ -118,8 +118,8 @@ int32 `[Q,1]`, and block tables have one int32 row per query with unit column
 stride. On M890, weighted paged MQA supports page size 32 or
 any positive multiple of 64 (for example 192, 256, 512 or 1024). On 810E,
 weighted paged MQA supports positive multiples of 64. There is no fixed
-128-token page-size cap. Larger pages do not increase tile resources.
-For pages of 64 or more tokens, tile loads remain within a physical page.
+128-token page-size cap. For pages of 64 or more tokens, tile loads
+remain within a physical page.
 810E page32 is rejected by metadata generation and compute due to an
 actlize TSM cross-cube addressing issue. Logits have logical shape
 `[Q,max_context_len]`. INT8 and legacy FP8 take Q values directly; MXFP4
@@ -171,11 +171,16 @@ query/head rows (four queries for H32, two for H64), masks incomplete blocks,
 and can reuse KV data across query blocks of a run. Use a unique ID per query for
 independent per-query scheduling in weighted MXFP4.
 
+For weighted paged DSA, metadata generation accepts 1 to 65,536 flattened
+query rows per call. This limit applies to Q, independently of the KV length.
+
 For grouped FP8, metadata has shape `[num_sms * tb_per_cu + 1, 2]`, with
 `tb_per_cu` selected from H, D and page size as M890's scheduling capacity.
 Execution may coalesce adjacent scheduling ranges into fewer CTAs.
-With enough query rows and short KV, execution may instead use independent
-query workers while retaining the same metadata interface.
+With enough query rows and a small `max_context_len`, H32 may use independent
+query workers while retaining the same metadata interface. Changing this
+capacity can also change the FP8 compute tile or epilogue for the same live
+lengths. Each row still uses its own `context_lens` value.
 Unlike [upstream SM100](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/csrc/apis/attention.hpp), do not assume `[num_sms+1,2]`.
 If preallocating, use `torch.empty_like` on metadata generated with matching
 `metadata_extra`, page size, `num_sms` and presence of `indices`. Copies and
@@ -835,6 +840,6 @@ PPU_LIB_SHOW_PARAMS=1 python tests/run_deep_gemm.py --format \
 Pass the emitted `--format` value back to `tests/run_deep_gemm.py` for replay.
 These are UT/replay fields; the compute API continues to take GPU `indices`
 and `context_lens` tensors. UTs without varlen fields retain legacy metadata.
-The focused Graph, nonconsecutive-ID, masking and metadata-boundary tests are
-also included in `tests/test_attention.py` as `test_paged_fp4_varlen` and
+In `tests/test_attention.py`, `test_paged_mqa_logits_loop` exercises grouped
+FP8 Graph replay. For MXFP4, see `test_paged_fp4_varlen_metadata_scan` and
 `test_paged_fp4_varlen_replay`.
