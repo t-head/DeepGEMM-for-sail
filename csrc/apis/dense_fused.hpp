@@ -404,6 +404,19 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     // released Engram N/K widths won for M=2..16. At the 25,600-column,
     // K>=6144 width, M=17..48 also won: M<=32 retains separate row CTAs,
     // while M=33..48 shares each B panel over three 16-row output tiles.
+    // One dense FP8 M16 tile can load a contiguous K256 panel in one AIU
+    // request per operand, halving K-stage barriers versus the K128 path.
+    // A complete N-grid wave keeps the CUs occupied while each CTA holds
+    // the larger double-buffered panel.
+    const bool dense_k256_panel = packed && !segmented && !a4 && !b4 &&
+        m>1 && m<=16 && n%64==0 && n/64>=get_num_sms() && k%256==0 &&
+        x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
+        aligned(x,16) && aligned(w,16);
+    if (dense_k256_panel) {
+        const auto fn=fmt::format("aiu_k256_segmented_gemm<{}, 1, false>",output);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64,1),dim3(128),0},kind,fn,args});
+        return;
+    }
     const bool segmented_k256_panel = packed && segmented && !a4 && !b4 &&
         m>1 && m<=48 && n>=5120 && n%64==0 && k%256==0 &&
         (m<=16 || (n>=25600 && k>=6144)) &&
@@ -412,7 +425,7 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     if (segmented_k256_panel) {
         const int reuse = m<=32 ? 1 : 3;
         const int row_tiles = (int(m)+15)/16;
-        const auto fn=fmt::format("aiu_k256_segmented_gemm<{}, {}>",output,reuse);
+        const auto fn=fmt::format("aiu_k256_segmented_gemm<{}, {}, true>",output,reuse);
         DenseRuntime<BlockArgs>::run({{dim3(n/64,ceil_div(row_tiles,reuse)),dim3(128),0},kind,fn,args});
         return;
     }

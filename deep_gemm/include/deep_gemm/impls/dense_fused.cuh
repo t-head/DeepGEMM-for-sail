@@ -556,17 +556,18 @@ __device__ void aiu_narrow_gemm(BlockArgs p) {
     }
 }
 
-// A Segmented K256 group is 256 valid bytes followed by a 128-byte hole.
-// One AIU request per operand covers both K128 halves and halves the number
-// of copy commits and waits in the long-K mainloop.
-template<typename Out, int Reuse>
+// A K256 panel covers two K128 halves with one AIU request per operand.
+// Segmented A advances 384 physical bytes and skips its 128-byte hole;
+// contiguous A advances 256 bytes. Both halve mainloop commits and waits.
+template<typename Out, int Reuse, bool Segmented>
 __device__ void aiu_k256_segmented_gemm(BlockArgs p) {
     __shared__ __align__(128) uint8_t a[2][16*Reuse][256],b[2][64][256];
     const int warp=threadIdx.x/32,lane=threadIdx.x%32;
     const int m0=blockIdx.y*16*Reuse,n0=blockIdx.x*64;
     const int i=lane/4,j=warp*16+2*(lane%4);
     auto issue=[&](int g) {
-        if(warp==0) panel_to_tsm<16*Reuse,256>(&a[g%2][0][0],p.a,p.m,p.pitch_a,m0,g*384);
+        if(warp==0) panel_to_tsm<16*Reuse,256>(&a[g%2][0][0],p.a,p.m,p.pitch_a,m0,
+                                                 Segmented ? g*384 : g*256);
         if(warp==1) panel_to_tsm<64,256>(&b[g%2][0][0],p.b,p.n,p.pitch_b,n0,g*256);
         asm volatile("ppu.cp.async.commit_group;" ::: "memory");
     };
