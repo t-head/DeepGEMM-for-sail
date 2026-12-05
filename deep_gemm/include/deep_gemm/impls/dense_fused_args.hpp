@@ -42,6 +42,14 @@ struct PrepareArgs {
     int blocks_a;
 };
 
+// Only packed scale metadata is expanded; FP8 operands retain their storage.
+struct K32ScalesArgs {
+    Scales sa, sb;
+    float* scale_a;
+    float* scale_b;
+    int m, n, k, aligned_m;
+};
+
 struct RepackArgs {
     const uint8_t* input;
     uint8_t* output;

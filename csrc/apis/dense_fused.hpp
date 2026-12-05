@@ -258,10 +258,24 @@ static Tensor k_major_operand(const Tensor& t, bool fp4) {
     return packed;
 }
 
+// Decode only metadata. FP8 operands keep their original storage and lifetime.
+static void native_segmented_k32_product(const Tensor& x,const Tensor& w,const Tensor& d,
+                                   BlockArgs args,std::optional<ConfigTuple> config) {
+    const int aligned_m=(args.m+3)/4*4;
+    auto sa=torch::empty({args.k/32,aligned_m},x.options().dtype(torch::kFloat)).transpose(0,1).narrow(0,0,args.m);
+    auto sb=torch::empty({args.n,args.k/32},x.options().dtype(torch::kFloat));
+    K32ScalesArgs prep{args.sa,args.sb,sa.data_ptr<float>(),sb.data_ptr<float>(),
+                       args.m,args.n,args.k,aligned_m};
+    DenseRuntime<K32ScalesArgs>::run({{dim3(ceil_div(args.m,16)+ceil_div(args.n,16),ceil_div(args.k,1024)),dim3(128),0},
+                                      "prepare_segmented_k32_scales","prepare_segmented_k32_scales",prep});
+    fp8_segmented_k32(x,sa,w,sb,d,args.m,args.n,args.k,config);
+}
+
 static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend& c,
                      const std::optional<Recipe>& recipe,
                      const std::optional<OperandRecipe>& ra, const std::optional<OperandRecipe>& rb,
-                     bool segmented, const Pair* prepacked_b = nullptr) {
+                     bool segmented, const Pair* prepacked_b = nullptr,
+                     bool force_segmented_k32 = false, std::optional<ConfigTuple> k32_config = std::nullopt) {
     check_board(a.first);
     TORCH_CHECK(a.first.dim() == (segmented ? 3 : 2) && b.first.dim() == 2 && d.dim() == 2, "Invalid GEMM tensor ranks");
     const bool a4 = a.first.scalar_type() == torch::kInt8, b4 = b.first.scalar_type() == torch::kInt8;
@@ -333,6 +347,14 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     const bool packed = k > 0 && k%128 == 0 && n%16 == 0 && sa.packed && sb.packed &&
                         sa.gran_rows == 1 && sb.gran_rows == 1 && sa.gran_k == 32 && sb.gran_k == 32 &&
                         aligned(x,a4 ? 2 : 4) && aligned(w,b4 ? 2 : 4);
+    if (force_segmented_k32) {
+        TORCH_CHECK(segmented && !a4 && !b4 && packed && n%128==0 && !c && !prepacked_b &&
+                    w.is_contiguous() && d.is_contiguous() && aligned(x,16) && aligned(w,16) &&
+                    reinterpret_cast<uintptr_t>(d.data_ptr())%16==0,
+                    "Native segmented K32 requires aligned FP8, N%128 and contiguous B/D");
+        native_segmented_k32_product(x,w,d,args,k32_config);
+        return;
+    }
     // One to three output rows have too little work to amortize the BF16
     // GEMM launch, even with B prepared. The measured crossover begins at
     // four rows across the tested low-bit formats and wide-N weights.
@@ -538,6 +560,10 @@ static void register_apis(pybind11::module_& m) {
     ex.def("fp8_gemm_nt_segmented_k256", [](const Pair& a,const Pair& b,const Tensor& d) {
         raw_gemm(a,b,d,std::nullopt,Recipe{1,1,32},std::nullopt,std::nullopt,true);
     },py::arg("a"),py::arg("b"),py::arg("d"));
+    ex.def("fp8_gemm_nt_segmented_k256_fused", [](const Pair& a,const Pair& b,const Tensor& d,
+                                                std::optional<ConfigTuple> configs) {
+        raw_gemm(a,b,d,std::nullopt,Recipe{1,1,32},std::nullopt,std::nullopt,true,nullptr,true,configs);
+    },py::arg("a"),py::arg("b"),py::arg("d"),py::arg("configs")=std::nullopt);
     ex.def("prepare_scaled_weight_nt", [](const Pair& b) {
         return prepare_scaled_weight(b,OperandRecipe{1,32});
     },py::arg("b"));

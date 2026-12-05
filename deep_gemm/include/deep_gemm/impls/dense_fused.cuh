@@ -361,6 +361,30 @@ struct SafeScaleRange {
     }
 };
 
+// A 16-row by 32-scale tile coalesces the packed input and transposes B
+// through TSM; A remains MN-major, B becomes K-major for its AIU descriptor.
+__device__ void prepare_segmented_k32_scales(K32ScalesArgs p) {
+    __shared__ float tile[16][33];
+    const int t=threadIdx.x,blocks_a=(p.m+15)/16;
+    const bool left=int(blockIdx.x)<blocks_a;
+    const int row0=(left?int(blockIdx.x):int(blockIdx.x)-blocks_a)*16;
+    const int row=row0+t%16,word=int(blockIdx.y)*8+t/16;
+    const int rows=left?p.m:p.n,groups=p.k/32;
+    const Scales sf=left?p.sa:p.sb;
+    uint32_t codes=0;
+    if(row<rows && word<p.k/128) codes=scale_word(sf,row,word);
+    #pragma unroll
+    for(int j=0;j<4;++j) tile[t%16][t/16*4+j]=exponent_scale(codes,j);
+    __syncthreads();
+    for(int index=t;index<512;index+=128) {
+        const int r=index/32,g=index%32,global_g=int(blockIdx.y)*32+g;
+        if(row0+r<rows && global_g<groups) {
+            if(left) p.scale_a[int64_t(global_g)*p.aligned_m+row0+r]=tile[r][g];
+            else p.scale_b[int64_t(row0+r)*groups+global_g]=tile[r][g];
+        }
+    }
+}
+
 // Each warp writes a contiguous BF16 row. Eight values per lane match a
 // 16-byte output vector and the segmented operand's 256-element payload.
 template <bool FP4, bool Segmented, bool General>

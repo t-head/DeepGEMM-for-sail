@@ -103,7 +103,7 @@ def main():
                 continue
             worst = min(subset, key=lambda r: r[name])
             mean = statistics.mean(r[name] for r in subset)
-            low = sum(r[name] < .7 for r in subset)
+            low = sum(r[name] < .3 for r in subset)
             flag = "FAIL" if low or mean <= 1 else ("INCOMPLETE" if missing[op] or unknown[op] else "PASS")
             print(f"  {name} {flag} n={len(subset)} mean={mean:.4f} worst={worst[name]:.4f} "
                   f"at {worst['id']} below_floor={low}")

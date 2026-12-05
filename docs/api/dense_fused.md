@@ -13,6 +13,7 @@ weight preparation API returns a caller-owned pair of tensors.
 | `experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024(a,b,bias,gamma,residual,d)` | The same with K=1024 and a BF16 column-wise bias of length 1024. |
 | `experimental.bf16_gemm_nt_with_swiglu_n5632_k1024(a,b,d)` | BF16 A[M,1024], B[5632,1024], D[M,2816]. Gate weights occupy the first half of B. |
 | `experimental.fp8_gemm_nt_segmented_k256(a,b,d)` | E4M3FN A[M,S,256] with strides (384S,384,1), E4M3FN B[N,256S] and BF16 D[M,N]. Both SF inputs are MN-major packed int32 per 32 elements of K. |
+| `experimental.fp8_gemm_nt_segmented_k256_fused(a,b,d,configs=None)` | Explicit native K32 candidate using the same segmented data and scale semantics. Requires N%128=0, contiguous B/D, and 16-byte aligned operands/output. Optional configuration uses the standard FP8 GEMM tuple and requires block K=128. |
 | `experimental.prepare_scaled_weight_nt(b)` | Explicitly converts a static raw E4M3FN or E2M1 K-major B and packed per-row K32 UE8M0 scales into `(BF16_B[N,K], unsafe_rows[N])`. The caller owns both outputs. Requires N%64=0, K%128=0 and aligned input rows. |
 | `experimental.fp8_fp4_gemm_nt_prepacked(a,b,prepacked_b,d,c=None,segmented=False)` | Uses the explicit converted B and exceptional-row flags, while retaining original B and scales for exact exceptional-tile repair. A and B use packed per-row K32 UE8M0 scales; D is BF16 or FP32 and optional C is a disjoint contiguous row bias. `segmented=True` uses the segmented A layout and BF16 output without C. M<4 follows the original direct path. |
 
@@ -168,3 +169,31 @@ failed, so the old deterministic times include incorrect results.
 On this 39-CU M890P2, path TFU uses 415.3 TFLOP/s for BF16 and 830.6 TFLOP/s
 for single-row quantized E4M3-equivalent work. Logical MBU uses 3276.8 GB/s,
 recovered from ACU DRAM byte counts, duration and throughput percentages.
+
+### Native segmented K32 candidate
+
+`fp8_gemm_nt_segmented_k256_fused` expands only the packed scale metadata.
+A scales are MN-major with a four-row aligned pitch; B scales are K-major.
+The FP8 operands remain in their original storage. The GEMM addresses A's
+K128 payload tiles as physical tiles `0,1,3,4,...`, skipping every 128-byte
+hole. Each K32 partial result is scaled as `(partial * scaleA) * scaleB`
+before accumulation, including UE8M0 code 0 (`2**-127`) and code 255 (NaN).
+There is no tensor-address cache, and graph replay observes changed inputs
+and scales.
+
+The mainloop keeps the scale read stage fixed until the final K32 group of
+the current K128 tile has been consumed. A/B may already have advanced their
+next-stage reader at that point. The tracked Actlize override supplies this
+fix without changing the pinned submodule; its file contents are included
+in the JIT signature so editing it invalidates compiled kernels.
+
+The entry point remains explicit because the measured full-specification
+candidate does not yet meet the B200 comparison gates and regresses some
+compute-bound cases relative to the existing path. It does not alter the
+selection made by `fp8_gemm_nt_segmented_k256`. Tests in
+`tests/test_segmented_k32_fused.py` cover scale-stage transitions, all UE8M0
+pairs, all FP8 encodings, multiple warp/stage geometries, and graph replay.
+Without `configs`, it uses the fixed `(BM,BN,BK)=(32,64,128)`,
+`(WM,WN)=(16,32)`, three-stage geometry. This experimental path does not
+consult the ordinary GEMM's timing lookup table. The full-manifest replay
+script supplies its stated geometries explicitly.
