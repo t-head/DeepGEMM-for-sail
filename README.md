@@ -129,6 +129,17 @@ This library focuses on high-performance tensor cell kernels and related LLM com
 
 #### Normal dense GEMMs (non-grouped)
 
+The NT BF16 API accepts a contiguous independent `c[1,N]` as row bias in
+the output dtype. With `M=1`, `c=d` retains in-place accumulation.
+For raw FP8/FP4 scaled inputs and fixed-shape experimental GEMMs on M890,
+see [dense fused operator contracts](docs/api/dense_fused.md).
+For reused static low-bit weights, M890 also provides explicit
+`experimental.prepare_scaled_weight_nt(b)` and
+`experimental.fp8_fp4_gemm_nt_prepacked(a,b,prepared,d,c)` entry points. The
+caller retains the original weight and prepares again whenever its values or
+scales change. The returned BF16 weight uses `2*N*K` additional bytes; see the
+same contract page for layouts, exceptional-scale repair and supported bias.
+
 To perform a basic non-grouped FP8 GEMM, call the `deep_gemm.gemm_fp8_fp8_bf16_nt` function. For more details, please refer to the function documentation.
 
 BF16 dense GEMM: `deep_gemm.bf16_gemm_nt(a, b, out)` computes `out = a @ b.T`
@@ -138,8 +149,9 @@ and partial outputs; tiled paths require `K>=64`, `K%32=0` and aligned inputs.
 N=1 GEMV requires `K%8=0` and 16-byte-aligned inputs.
 
 Use `deep_gemm.bf16_gemm_nt(a, b, d, c=c)` for optional accumulation.
-C must match D's shape, dtype and device; C/D must be disjoint or exactly aliased
-with identical strides. The product and C are added in FP32 before output conversion.
+C must match D's dtype and device. A full C has D's shape and may alias D exactly
+with identical strides. A separate contiguous row C broadcasts across M.
+The product and C are added in FP32 before output conversion.
 All tensors must be on the current accelerator; D must not overlap A or B.
 Empty outputs are no-ops; K=0 writes C or zero. Compile-only mode preserves C/D.
 

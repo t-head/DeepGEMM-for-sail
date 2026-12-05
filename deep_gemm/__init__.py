@@ -140,7 +140,7 @@ from ._C import (
     int8_paged_sparse_mqa_logits,
 )
 
-from ._C import epilogue
+from ._C import epilogue, experimental
 
 _C.init(
     os.path.dirname(os.path.abspath(__file__)), # Library root directory path
@@ -232,9 +232,22 @@ m_grouped_gemm_fp4_fp4_bf16_nt_fused = m_grouped_fp4_gemm_nt_fused
 
 # --- FP8 FP4 dense GEMM ---
 gemm_fp8_fp4_bf16_nt = fp8_fp4_gemm_nt
-fp8_fp4_gemm_nn = unimplemented
-fp8_fp4_gemm_tn = unimplemented
-fp8_fp4_gemm_tt = unimplemented
+
+def _transpose_raw_pair(pair):
+    values, scales = pair
+    return values.T, scales.T
+
+
+def fp8_fp4_gemm_nn(a, b, d, c=None, **kwargs):
+    return fp8_fp4_gemm_nt(a, _transpose_raw_pair(b), d, c=c, **kwargs)
+
+
+def fp8_fp4_gemm_tn(a, b, d, c=None, **kwargs):
+    return fp8_fp4_gemm_nt(_transpose_raw_pair(a), _transpose_raw_pair(b), d, c=c, **kwargs)
+
+
+def fp8_fp4_gemm_tt(a, b, d, c=None, **kwargs):
+    return fp8_fp4_gemm_nt(_transpose_raw_pair(a), b, d, c=c, **kwargs)
 
 # --- FP8 FP4 M-grouped GEMM ---
 m_grouped_fp8_fp4_gemm_nt_contiguous = unimplemented

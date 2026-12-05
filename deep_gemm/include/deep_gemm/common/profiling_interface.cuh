@@ -262,6 +262,12 @@ void set_params(GemmType gemm_type, bool is_gemv,
     add_params("gpu", gpu);
 }
 
+void set_dense_fused_params(const char* variant, int m, int n, int k, hggcStream_t stream) {
+    set_params(GemmType::Normal, false, "bf16", 1, m, n, k, 1, nullptr, stream);
+    op_name_ = "DenseFused";
+    add_params("variant", variant);
+}
+
 void set_hc_prenorm_params(int m, int n, int k, hggcStream_t stream = 0) {
     set_params(GemmType::Normal, false, "tf32", 1, m, n, k, 1, nullptr, stream);
     op_name_ = "HcPrenormGemm";

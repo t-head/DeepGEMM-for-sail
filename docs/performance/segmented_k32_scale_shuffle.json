@@ -1,0 +1,53 @@
+{
+  "time_ratio": {
+    "count": 3129,
+    "mean": 0.4882408252933679,
+    "min": 0.2216020614606491,
+    "below_30": 326
+  },
+  "tfu_ratio": {
+    "count": 2282,
+    "mean": 0.46276639870919156,
+    "min": 0.2790502955337254,
+    "below_30": 180
+  },
+  "mbu_ratio": {
+    "count": 847,
+    "mean": 0.5568744043548678,
+    "min": 0.2216020614606491,
+    "below_30": 146
+  },
+  "max_error": 4.117735223292725e-06,
+  "old_over_new": {
+    "mean": 1.0241419571331283,
+    "median": 1.0159427677452533,
+    "min": 0.9894099599551825,
+    "faster": 3041,
+    "regress_5pct": 0
+  },
+  "candidate": "experimental.fp8_gemm_nt_segmented_k256_fused",
+  "baseline_commit": "5b6b88f32005106a7a8165709a304aaf668d3f47",
+  "change": "warp shuffle packed-scale transpose; GEMM loop unchanged",
+  "board": "M890P2 39 CU",
+  "application_cu_mhz": 1300,
+  "ppu_fp8_tflops": 830.6688,
+  "ppu_hbm_gbps": 3276,
+  "b200_fp8_tflops": 4500,
+  "b200_hbm_gbps": 8000,
+  "strict_tests": 49,
+  "regression_tests": 181,
+  "correctness_note": "Full matrix checks in strict tests; 3 rows and up to 10 columns per frozen network case.",
+  "gate": "means >1; all minima >=0.30; NOT MET",
+  "acu_m91": {
+    "original_prepare_us": 21.78,
+    "new_prepare_us": 14.321538462,
+    "new_smem_bytes": 0,
+    "unchanged_core_issued_instructions": 32960526
+  },
+  "sha256": {
+    "segmented-k32-scale-shuffle-full.jsonl": "26451f60b2dba40d15bf7ea829cd600d1498b8f2a0a3b661d5a9c2a5130357d9",
+    "segmented-k32-scale-shuffle-paired.jsonl": "669001d323409a83b860c30cdf2a7e9fa76966868fcdb6c5030f168b1831a479",
+    "segmented-k32-scale-shuffle-m91-full.raw.csv": "d1b4ae9954a55c8f2ec51b7d47d018c6c9cef5b9692c7a03603abaaea4dbdf9b",
+    "k32shufflefull-clocks.jsonl": "4ec1acc71c171c75864f7f3cafe98ac7ee67504a3391d748bff585de5ed91e17"
+  }
+}

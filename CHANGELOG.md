@@ -6,6 +6,16 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ## unreleased
 
+- M890 adds explicit preparation of static E4M3FN/E2M1 weights and a
+  prepacked low-bit GEMM entry. The caller owns the BF16 weight and exceptional
+  row flags and must refresh them after a weight or scale change. Reusing them
+  removes repeated weight conversion from the low-bit dense and segmented
+  paths; the ordinary APIs and their output contracts are unchanged.
+
+- Dense BF16 NT GEMM supports broadcasting a contiguous row bias. M890 adds
+  raw block-scaled FP8/FP4 GEMM with optional row bias, two BF16 residual RMSNorm
+  projections, a BF16 SwiGLU projection, and segmented K256 FP8 GEMM.
+
 ### Changed
 
 - **M890 FP4 AVG output**: non-paged and paged H4/H8 AVG now return BF16 only.

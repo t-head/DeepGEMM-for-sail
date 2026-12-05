@@ -21,6 +21,8 @@ def device_version_supported(one_case):
     caselist can run on both PPU1.0 and PPU1.5.
     """
     data_type = one_case.get('data_type')
+    if one_case.get('gemm_type') == 'DenseFused' and get_arch_version() != 89:
+        return False, 'Dense fused replay requires PPU1.5'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):
         return False, 'BF16xFP32 requires a supported PPU architecture'
     if (one_case.get('gemm_type') in ('MqaLogits', 'PagedMqaLogits', 'MqaAvgLogits', 'PagedMqaAvgLogits')
@@ -88,6 +90,9 @@ def run_moe_align(args):
 
 
 def call_test_func(gemm_type, func_args):
+    if gemm_type == "DenseFused":
+        from test_dense_fused import replay_case
+        return replay_case(func_args)
     supported_call_funcs = {
         "KGroupedContiguous": test_k_grouped_gemm_contiguous,
         "GroupedContiguous": test_m_grouped_gemm_contiguous,
