@@ -419,7 +419,7 @@ __device__ void prepare_operands(PrepareArgs p) {
     else expand_scaled_operand<B4,false,General>(p.b,block-p.blocks_a);
 }
 
-template <bool Segmented, bool A4, bool B4, typename Out, bool SplitK=false>
+template <bool Segmented, bool A4, bool B4, typename Out, bool SplitK=false, bool RowBias=false>
 __device__ void packed_gemm(BlockArgs p) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int tile_n = (SplitK ? blockIdx.x : blockIdx.x * 4 + warp) * 16;
@@ -468,12 +468,22 @@ __device__ void packed_gemm(BlockArgs p) {
             accum[r] = (partial[0][r][lane] + partial[1][r][lane]) +
                        (partial[2][r][lane] + partial[3][r][lane]);
     }
+    // A row bias is shared by both output rows held by this lane. Fetch its
+    // four distinct columns before the first store, then reuse the registers.
+    // The no-bias and full-C variants retain their original epilogues.
+    float row_bias[4];
+    if constexpr (RowBias) {
+        #pragma unroll
+        for (int q = 0; q < 4; ++q)
+            row_bias[q] = float(static_cast<const Out*>(p.addend)[col + (q/2)*8 + q%2]);
+    }
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         const int m = row + (r/2%2)*8, n = col + (r/4)*8 + r%2;
         if (m < p.m) {
             float sum = accum[r];
-            if (p.addend) sum += float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
+            if constexpr (RowBias) sum += row_bias[(r/4)*2 + r%2];
+            else if (p.addend) sum += float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
             static_cast<Out*>(p.out)[m*p.pitch_d+n] = Out(sum);
         }
     }

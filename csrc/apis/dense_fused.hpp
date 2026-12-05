@@ -313,6 +313,7 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
                     "Prepacked weight overlaps a GEMM tensor");
     }
     if (!m || !n) return;
+    const bool row_bias = c && c->size(0) == 1 && c->data_ptr() != d.data_ptr();
     const char* kind = segmented ? "segmented_k256" : "raw_scaled_gemm";
     DgProfParam prof;
     if (profiling_enabled()) {
@@ -353,7 +354,7 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     // Four independent K128 slices are needed to use all four warps.
     if (packed && m > 1 && m < 64 && k >= 4 * 128 &&
         ((m + 15) / 16) * ((n + 63) / 64) < get_num_sms()) {
-        const auto fn = fmt::format("packed_gemm<{}, {}, {}, {}, true>",segmented,a4,b4,output);
+        const auto fn = fmt::format("packed_gemm<{}, {}, {}, {}, true, {}>",segmented,a4,b4,output,row_bias);
         DenseRuntime<BlockArgs>::run({{dim3(n/16,(m+15)/16),dim3(128),0},kind,fn,args});
         return;
     }
@@ -473,7 +474,8 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
                                aligned(x,a4 ? 2 : 4) && aligned(w,b4 ? 2 : 4);
     const int cols = (split || general_split) ? 16 : 64;
     auto function = general_split ? fmt::format("single_row_gemm<{}, {}, {}, {}, true>",segmented,a4,b4,output)
-                  : packed ? fmt::format("{}<{}, {}, {}, {}>",split ? "single_row_gemm" : "packed_gemm",segmented,a4,b4,output)
+                  : packed ? (split ? fmt::format("single_row_gemm<{}, {}, {}, {}>",segmented,a4,b4,output)
+                                    : fmt::format("packed_gemm<{}, {}, {}, {}, false, {}>",segmented,a4,b4,output,row_bias))
                            : fmt::format("block_gemm<{}, {}, {}, {}>",segmented,a4,b4,output);
     DenseRuntime<BlockArgs>::run({{dim3((n+cols-1)/cols,(m+15)/16),dim3(128),0},kind,function,args});
 }
