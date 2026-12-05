@@ -370,7 +370,9 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     if (native_fp4_aiu) {
         const int row_tiles=(int(m)+15)/16;
         const int reuse=m>64 && n>=7168 ? 3 : 1;
-        const auto fn=fmt::format("aiu_native_fp4_gemm<{}, {}>",output,reuse);
+        // Below one complete M16 tile, most lanes have no output. Loading
+        // bias in those lanes costs more than the duplicate epilogue reads.
+        const auto fn=fmt::format("aiu_native_fp4_gemm<{}, {}, {}>",output,reuse,row_bias && m>=16);
         DenseRuntime<BlockArgs>::run({{dim3(n/64,ceil_div(row_tiles,reuse)),dim3(128),0},kind,fn,args});
         return;
     }

@@ -644,7 +644,7 @@ __device__ void aiu_k256_segmented_gemm(BlockArgs p) {
 // Packed FP4 K32 products use native TC02 with one AIU-staged K128 panel.
 // Each K32 gets a separate FP32 fragment before the final addend, preserving
 // cancellation; exceptional scale codes take the established FP8 decode path.
-template<typename Out,int Reuse>
+template<typename Out,int Reuse,bool RowBias=false>
 __device__ void aiu_native_fp4_gemm(BlockArgs p) {
     __shared__ __align__(128) uint8_t a[2][16*Reuse][64],b[2][64][64];
     const int warp=threadIdx.x/32,lane=threadIdx.x%32;
@@ -753,6 +753,14 @@ __device__ void aiu_native_fp4_gemm(BlockArgs p) {
             }
         }
     }
+    // Each lane owns four distinct output columns. A broadcast bias is the
+    // same for both output rows and every reused M tile, so load it once.
+    float row_bias[4];
+    if constexpr (RowBias) {
+        #pragma unroll
+        for(int q=0;q<4;++q)
+            row_bias[q]=float(static_cast<const Out*>(p.addend)[n0+j+(q/2)*8+q%2]);
+    }
     #pragma unroll
     for(int t=0;t<Reuse;++t) {
         #pragma unroll
@@ -760,7 +768,8 @@ __device__ void aiu_native_fp4_gemm(BlockArgs p) {
             const int m=m0+16*t+i+(r/2%2)*8,n=n0+j+(r/4)*8+r%2;
             if(m<p.m) {
                 float sum=acc[t][r];
-                if(p.addend)sum+=float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
+                if constexpr (RowBias) sum+=row_bias[(r/4)*2+r%2];
+                else if(p.addend) sum+=float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
                 static_cast<Out*>(p.out)[m*p.pitch_d+n]=Out(sum);
             }
         }
