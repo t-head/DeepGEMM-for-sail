@@ -266,7 +266,7 @@ static void native_segmented_k32_product(const Tensor& x,const Tensor& w,const T
     auto sb=torch::empty({args.n,args.k/32},x.options().dtype(torch::kFloat));
     K32ScalesArgs prep{args.sa,args.sb,sa.data_ptr<float>(),sb.data_ptr<float>(),
                        args.m,args.n,args.k,aligned_m};
-    DenseRuntime<K32ScalesArgs>::run({{dim3(ceil_div(args.m,16)+ceil_div(args.n,16),ceil_div(args.k,1024)),dim3(128),0},
+    DenseRuntime<K32ScalesArgs>::run({{dim3(ceil_div(args.m,32)+ceil_div(args.n,32),ceil_div(args.k,2048)),dim3(128),0},
                                       "prepare_segmented_k32_scales","prepare_segmented_k32_scales",prep});
     fp8_segmented_k32(x,sa,w,sb,d,args.m,args.n,args.k,config);
 }

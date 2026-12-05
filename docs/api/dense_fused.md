@@ -197,3 +197,12 @@ Without `configs`, it uses the fixed `(BM,BN,BK)=(32,64,128)`,
 `(WM,WN)=(16,32)`, three-stage geometry. This experimental path does not
 consult the ordinary GEMM's timing lookup table. The full-manifest replay
 script supplies its stated geometries explicitly.
+
+The native K32 candidate prepares a 32-row by 64-scale metadata tile per
+CTA. For B, each warp first reads eight adjacent packed row words across
+four K groups. One warp shuffle transposes those words, then each lane
+decodes four UE8M0 bytes and writes a contiguous 16-byte vector. A keeps
+its MN-major layout with coalesced row stores. No shared-memory transpose
+or CTA barrier is needed in this metadata kernel. Tail words remain guarded,
+and codes 0 / 255 still decode to 2^-127 / NaN. The GEMM's per-K32 scale
+order and original segmented FP8 storage are unchanged.
