@@ -23,6 +23,7 @@
 #include <ppu_include.hpp>
 #include <deep_gemm/common/utils_cutlass3.cuh>
 #include <deep_gemm/common/types.cuh>
+#include <deep_gemm/common/epilogue_args.cuh>
 #include <deep_gemm/epilogue/mega_moe_l2_epilogue.cuh>
 #include <deep_gemm/comm/barrier.cuh>
 #include <deep_gemm/common/batch_gemm_args.cuh>
@@ -64,6 +65,8 @@ struct MainloopPPUAiuA8W8OverlapPrologue {
 
 
 namespace deep_gemm {
+
+
 // Shared channelwise tile computation. Scatter policies retain their own
 // transport/scheduling, while standard GEMM and fused scatter use one SF/MMA path.
 template <typename CollectiveMainloop, int ShapeN, bool kCanonicalNResidue = true,
