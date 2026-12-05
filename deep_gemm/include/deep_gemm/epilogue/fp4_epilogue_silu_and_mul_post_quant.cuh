@@ -321,7 +321,10 @@ public:
     // 4. Each warp owns the rows [warp_idx, residue_m) with a stride of WARP_NUM, so the M
     // boundary predicate is monotonic along step_m and can be folded into a trip count. That
     // removes one taken branch per unrolled step and lets the body be emitted only once.
-    const int rows_left = get<0>(residue_mnk) - warp_idx;
+    int rows_left = get<0>(residue_mnk) - warp_idx;
+    // A nonfinal tile can see more rows than this CTA owns.
+    if constexpr (BlockM % WARP_NUM != 0)
+      rows_left = min(rows_left, static_cast<int>(BlockM) - warp_idx);
     const int num_iter_m = rows_left <= 0 ? 0 : min(WARP_ITER_NUM_M, cute::ceil_div(rows_left, WARP_NUM));
 
     // 4.1 store predicates are loop invariant along M, hoist them out of the quant loop

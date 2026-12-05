@@ -221,8 +221,56 @@ static int select_l1_copy_blocks(
     return best_ncb;
 }
 
+// Retile lightly loaded grids only when the K stripe and expert layout are preserved.
+static MegaMoEL1Config tune_fused_l1(
+    int n, int k, int groups, int expected_m, MegaMoEL1Config base) {
+    const int bm = base.block_m;
+    if (base.block_n != 256 || base.block_k != 64 || base.warp_n != 64 || base.num_stages != 3 ||
+        (bm != 32 && bm != 64 && bm != 128) || base.warp_m != std::max(32, bm / 2) ||
+        n % base.block_n != 0 || k % 512 != 0 || k < 2048 || k > 3072 || expected_m > bm)
+        return base;
+
+    const auto candidate = [&](int bn, int bk, int wn, int stages) {
+        const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            stages, bm, bn, base.warp_m, wn, bk, n, false, false));
+        return MegaMoEL1Config{{base.num_sms, bm, bn, bk, base.warp_m, wn, stages, smem},
+                               base.copy_blocks, base.k_tiles_per_flag * base.block_k / bk};
+    };
+    const auto slots = [](const MegaMoEL1Config& tile) {
+        return tile.num_sms * (deep_gemm_fp4_common::kPpuSmemCapacity / tile.smem_size);
+    };
+    const int tasks = groups * (n / base.block_n);
+    if (tasks > slots(base)) return base;
+
+    // One warp row needs more independent N warps. Double K to halve the loop count.
+    if (bm == 32) {
+        const auto narrow = candidate(128, 128, 16, 4);
+        const int jobs = groups * (n / narrow.block_n);
+        if (ceil_div(jobs, slots(narrow) - base.copy_blocks) ==
+            ceil_div(jobs, slots(candidate(128, 128, 32, 3)) - base.copy_blocks))
+            return narrow;
+        return base;
+    }
+
+    // Reuse A across three narrow tiles when both widths need the same number
+    // of waves and the last wide wave is at least half full.
+    if (n % 384 == 0 && 2 * expected_m <= bm) {
+        const auto wide = candidate(384, 128, bm == 64 ? 32 : 48, 3);
+        const int jobs = groups * (n / wide.block_n);
+        const int waves = ceil_div(jobs, slots(wide) - base.copy_blocks);
+        const auto narrow = candidate(128, bm == 64 ? 128 : 64, 32, 3);
+        if (waves == ceil_div(3 * jobs, slots(narrow) - base.copy_blocks) &&
+            2 * jobs >= (2 * waves - 1) * slots(wide))
+            return wide;
+    }
+    // For nearly full M tiles, reduce the accumulator footprint per warp.
+    if (bm == 128 && 2 * expected_m > bm) return candidate(256, 64, 32, 3);
+    return base;
+}
+
 static MegaMoEL1Config get_l1_config(
-    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m,
+    bool split_sync) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 32));
@@ -242,7 +290,13 @@ static MegaMoEL1Config get_l1_config(
         }
     }
     const int k_tiles_per_flag = aligned_copy_ktpf(k, config.block_k);
-    return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
+    const int copy_blocks = select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag);
+    MegaMoEL1Config l1{config, copy_blocks, k_tiles_per_flag};
+    if (!split_sync && num_ranks == 16 && num_sms == 39 && !record) {
+        l1 = tune_fused_l1(n, k, num_experts_per_rank, expected_m, l1);
+        DG_HOST_ASSERT(fused_tile_fits(l1, num_ranks, num_experts_per_rank));
+    }
+    return l1;
 }
 
 static MegaMoEL2Config get_l2_config(
@@ -267,11 +321,11 @@ static MegaMoEL2Config get_l2_config(
 
 static MegaMoEConfig get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
-    int hidden, int intermediate_hidden, int expected_m, int num_sms) {
+    int hidden, int intermediate_hidden, int expected_m, int num_sms, bool split_sync) {
     return {
         get_l1_config(expected_m * num_experts_per_rank,
             intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
-            num_sms, num_ranks, expected_m),
+            num_sms, num_ranks, expected_m, split_sync),
         get_l2_config(num_ranks * num_max_tokens_per_rank, expected_m,
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms)
