@@ -221,7 +221,7 @@ static int select_l1_copy_blocks(
     return best_ncb;
 }
 
-// Retile lightly loaded grids only when the K stripe and expert layout are preserved.
+// Tune the common FP4 L1 tile family on the fused dispatch path.
 static MegaMoEL1Config tune_fused_l1(
     int n, int k, int groups, int expected_m, MegaMoEL1Config base) {
     const int bm = base.block_m;
@@ -240,7 +240,28 @@ static MegaMoEL1Config tune_fused_l1(
         return tile.num_sms * (deep_gemm_fp4_common::kPpuSmemCapacity / tile.smem_size);
     };
     const int tasks = groups * (n / base.block_n);
-    if (tasks > slots(base)) return base;
+    if (tasks > slots(base)) {
+        // Full waves need the copy CTAs to rejoin compute. Give each expert
+        // a producer only when at most one wave of compute slots is borrowed.
+        auto tile = candidate(256, 64, bm == 32 ? 32 : 64, bm == 64 ? 3 : 4);
+        const int grid = slots(tile);
+        if (tasks % grid != 0 || groups <= base.copy_blocks || groups >= base.num_sms ||
+            (tasks / grid) * groups > grid)
+            return base;
+
+        // Under uniform routing the standard deviation is at most sqrt(expected_m).
+        // Near overflow, keep compute slots for extra M blocks and publish K sooner.
+        const int spare = bm - expected_m;
+        if (spare * spare < 4 * expected_m) {
+            if (bm != 128) return base;
+            tile.copy_blocks = 6;
+            tile.k_tiles_per_flag /= 2;
+        } else {
+            tile.copy_blocks = groups;
+            if (bm < 128) tile.k_tiles_per_flag = k / tile.block_k;
+        }
+        return tile;
+    }
 
     // One warp row needs more independent N warps. Double K to halve the loop count.
     if (bm == 32) {
