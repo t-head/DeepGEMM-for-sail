@@ -101,19 +101,23 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
         const std::optional<torch::Tensor>& image_token_mask, const std::optional<torch::Tensor>& mask,
         const std::optional<torch::Tensor>& fix_routing_mask, const std::optional<torch::Tensor>& force_random,
         const mega_gate_layout::RoutingArgs& routing, int tokens, int hidden, int experts, int topk,
-        bool use_shared_as_routed, int num_shared_experts, const std::string& scoring_func, bool single_producer = false) {
+        bool use_shared_as_routed, int num_shared_experts, const std::string& scoring_func,
+        bool round_logits_to_bf16, bool single_producer = false) {
     using namespace mega_gate_layout;
     DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16u == 0u);
     DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16u == 0u);
     DG_HOST_ASSERT(get_ppu_arch() == AC_PPU0010 or get_ppu_arch() == AC_PPU0015);
-    const auto config = [&]() -> MegaGateConfig {
-        if (get_ppu_arch() == AC_PPU0010 and !single_producer) {
-            return mega_gate::get_sm80_mega_gate_config(tokens, hidden, experts,
-                device_runtime->get_num_sms(), topk, bias.has_value() and !image_token_mask.has_value());
-        }
-        return mega_gate::get_sm89_mega_gate_config(tokens, hidden, experts, device_runtime->get_num_sms(),
-                                    bias.has_value() and !image_token_mask.has_value(), topk, single_producer);
-    }();
+    const ScoreFunc score = scoring_func == "sigmoid" ? kSigmoidScore :
+                            scoring_func == "softmax" ? kSoftmaxScore : kSqrtSoftplusScore;
+    const int features = (mask ? kTokenMask : 0) | (force_random ? kForceRandom : 0) |
+        (fix_routing_mask ? kFixRouting : 0) | (bias ? kExpertBias : 0) |
+        (image_token_mask ? kImageTokenMask : 0) | (routing.num_shared_experts ? kSharedExperts : 0) |
+        score | (round_logits_to_bf16 ? kRoundLogitsToBf16 : 0);
+    const int sms = device_runtime->get_num_sms();
+    const auto config = get_ppu_arch() == AC_PPU0010 && !single_producer
+        ? mega_gate::get_sm80_mega_gate_config(tokens, hidden, experts, sms, topk, bias && !image_token_mask)
+        : mega_gate::get_sm89_mega_gate_config(tokens, hidden, experts, sms, topk, single_producer,
+                                               features, routing.to_physical_map || routing.unmapped_topk_idx);
     const auto& [num_sms, m, n, k, wm, wn, stages, smem] = config.gemm;
     const int blocks = (tokens + m - 1) / m;
     const int padded_experts = config.aligned_experts, producers = config.producers;
@@ -134,14 +138,11 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
     args.block_tokens = m;
     args.warp_n = wn;
     args.warp_m = wm;
-    args.features = (mask ? kTokenMask : 0) | (force_random ? kForceRandom : 0) |
-        (fix_routing_mask ? kFixRouting : 0) | (bias ? kExpertBias : 0) |
-        (image_token_mask ? kImageTokenMask : 0) | (routing.num_shared_experts ? kSharedExperts : 0) |
-        (scoring_func == "sigmoid" ? kSigmoidScore : (scoring_func == "softmax" ? kSoftmaxScore : 0));
+    args.features = features;
     // Devices or CU budgets that cannot hold a producer group use one CTA per token tile.
     if (producers > 1 and !cooperative) {
         ppu_bf16_mega_gate(x, weight, bias, image_bias, image_token_mask, mask, fix_routing_mask, force_random,
-                          routing, tokens, hidden, experts, topk, use_shared_as_routed, num_shared_experts, scoring_func, true);
+                          routing, tokens, hidden, experts, topk, use_shared_as_routed, num_shared_experts, scoring_func, round_logits_to_bf16, true);
         return;
     }
     auto kernel = compiler->build("ppu_bf16_mega_gate", PPUMegaGateRuntime::generate(args));
@@ -157,7 +158,7 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
             const int resident_groups = std::min(blocks, capacity / producers);
             if (resident_groups == 0) {
                 ppu_bf16_mega_gate(x, weight, bias, image_bias, image_token_mask, mask, fix_routing_mask, force_random,
-                                  routing, tokens, hidden, experts, topk, use_shared_as_routed, num_shared_experts, scoring_func, true);
+                                  routing, tokens, hidden, experts, topk, use_shared_as_routed, num_shared_experts, scoring_func, round_logits_to_bf16, true);
                 return;
             }
             args.launch_args.grid_dim = dim3(resident_groups * producers);

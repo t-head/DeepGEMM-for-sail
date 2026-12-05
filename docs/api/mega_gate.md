@@ -109,7 +109,7 @@ when an unselected expert has a much larger logit.
   rows with unit column stride.
 - `x` and `weight` data pointers are 16-byte aligned.
 - `0 <= T <= 2**20`; `H > 0` and `H % 256 == 0`.
-- `0 < E <= 512` and `E % 4 == 0`; `1 <= K <= E` and `K+S <= 32`.
+- `0 < E <= 1024` and `E % 4 == 0`; `1 <= K <= E` and `K+S <= 32`.
 - When shared routing is enabled, `S` is 1 or 2, `K % S == 0`, and
   `E % (K // S) == 0`.
 - Supply `image_bias` and `image_token_mask` together.
