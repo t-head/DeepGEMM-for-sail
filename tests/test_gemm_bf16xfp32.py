@@ -298,20 +298,22 @@ def test_gemm_bf16xfp32_rejects_invalid_inputs():
     if not torch.cuda.is_available():
         pytest.skip("no PPU device available")
     x, w_high, w_low, scale, _ = _make_case(16, 64, 128)
-    if torch.cuda.get_device_capability() == (8, 0):
-        invalid_n = 12  # Divisible by 4, but the PPU1.0 API requires a multiple of 8.
-        error = r"PPU1\.0 requires N to be a multiple of 8, got 12"
-    else:
-        invalid_n = 63
-        error = "requires even N, got 63"
-    with pytest.raises(RuntimeError, match=error):
-        deep_gemm.bf16xfp32_gemm_nt(x, w_high[:invalid_n], w_low[:invalid_n], scale)
+    with pytest.raises(RuntimeError, match="requires even N, got 63"):
+        deep_gemm.bf16xfp32_gemm_nt(x, w_high[:63], w_low[:63], scale)
     with pytest.raises(Exception):
         # FP32 activations are rejected: the kernel is BF16 x (BF16, BF16)
         deep_gemm.bf16xfp32_gemm_nt(x.float(), w_high, w_low, scale)
     with pytest.raises(Exception):
         # mismatched high/low shapes are rejected
         deep_gemm.bf16xfp32_gemm_nt(x, w_high, w_low[:32], scale)
+
+
+@pytest.mark.usefixtures("supported_ppu")
+@pytest.mark.parametrize("use_fp32_output", [True, False])
+def test_gemm_bf16xfp32_810e_even_n(use_fp32_output):
+    if "ZW810E" not in torch.cuda.get_device_name():
+        pytest.skip("requires Zhenwu 810E")
+    _check_bf16xfp32_exact_and_guard((37, 14, 128), use_fp32_output, "default")
 
 
 @pytest.mark.usefixtures("supported_ppu")
@@ -334,7 +336,7 @@ def test_gemm_bf16xfp32_ppu10_rejects_unaligned_k():
 
 
 @pytest.mark.usefixtures("supported_ppu")
-@pytest.mark.parametrize("shape", [(5, 8, 128), (9, 136, 128), (8, 384, 7168), (128, 384, 7168),
+@pytest.mark.parametrize("shape", [(5, 8, 128), (5, 12, 128), (9, 136, 128), (8, 384, 7168), (128, 384, 7168),
                                  (1023, 384, 128), (1025, 384, 128)]
                          + [(m, 384, 7168) for m in (16, 256, 512, 1024, 2048, 4096, 8192, 16384)])
 @pytest.mark.parametrize("use_fp32_output", [True, False])

@@ -1881,7 +1881,7 @@ def test_k_grouped_gemm_contiguous(args) -> None:
 _GROUPED_BF16_MODES = ("alias", "alias", "separate")
 
 
-def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0,
+def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0, d_offset=0,
                            check=True, device="cpu", benchmark=False, compact=False, transpose_b=False):
     alignment = 1 if compact else get_m_alignment_for_contiguous_layout()
     m = sum(round_up(length, alignment) for length in lengths)
@@ -1914,8 +1914,8 @@ def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0,
     b = b.transpose(1, 2).contiguous().cuda().transpose(1, 2) if transpose_b else b.cuda()
 
     c_store = torch.full((m * n + 32 + c_offset,), -117, device="cuda", dtype=torch.bfloat16)
-    d_store = torch.full((m * n + 32,), -117, device="cuda", dtype=torch.bfloat16)
-    c, d = c_store[16 + c_offset:-16].view(m, n), d_store[16:-16].view(m, n)
+    d_store = torch.full((m * n + 32 + d_offset,), -117, device="cuda", dtype=torch.bfloat16)
+    c, d = c_store[16 + c_offset:-16].view(m, n), d_store[16 + d_offset:-16].view(m, n)
     c.copy_(initial)
     d.copy_(initial)
     op = deep_gemm.m_grouped_bf16_gemm_nt_contiguous
@@ -1938,7 +1938,7 @@ def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0,
             print(f"Grouped BF16 {mode}: {seconds * 1e6:.2f} us, {2 * sum(lengths) * n * k / seconds / 1e12:.2f} TFLOPS")
     if check:
         torch.testing.assert_close(c.to(device), initial, rtol=0, atol=0)
-        for storage, first in ((d_store, 16), (c_store, 16 + c_offset)):
+        for storage, first in ((d_store, 16 + d_offset), (c_store, 16 + c_offset)):
             assert (storage[:first] == -117).all() and (storage[-16:] == -117).all()
         if transpose_b and not compact:
             bad = torch.empty((len(lengths), k, n + 8), device="cuda", dtype=b.dtype)[..., :n].transpose(1, 2)
@@ -2105,7 +2105,7 @@ def _run_grouped_bf16_case(args):
     modes = tuple(args.get("accumulation_modes", _GROUPED_BF16_MODES)) if regression else (accumulation,)
     device = "cpu" if regression or (check and get_ref_backend() == "host") else "cuda"
     _exercise_grouped_bf16(lengths, n, k, modes, configs=configs, c_offset=args.get("c_offset", 0),
-                           check=check, device=device, benchmark=get_benchmark() and not regression,
+                           d_offset=args.get("d_offset", 0), check=check, device=device, benchmark=get_benchmark() and not regression,
                            compact=bool(args.get("use_psum_layout")), transpose_b=b_layout == "mn_major")
 
 

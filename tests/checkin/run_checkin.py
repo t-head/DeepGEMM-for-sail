@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SUITES = {'ZW-810E': 'checkin_810e.list', 'ZW-M890P': 'checkin_890p.list'}
 BF16XFP32_CHECKIN = (
     '-P -m pytest -q -s --disable-warnings -x tests/test_gemm_bf16xfp32.py '
-    '-k "signature or replay_parser or replay_requires_metadata or automatic_registration or rejects_invalid_inputs or rejects_zero_dimensions"'
+    '-k "signature or replay_parser or replay_requires_metadata or automatic_registration or rejects_invalid_inputs or rejects_zero_dimensions or 810e_even_n"'
 )
 SCRIPT_SUITES = {
     'ZW-810E': [
