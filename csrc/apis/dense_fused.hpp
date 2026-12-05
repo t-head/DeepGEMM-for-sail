@@ -394,7 +394,7 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         2*(n/64)>=3*get_num_sms() && x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
         aligned(x,16) && aligned(w,16);
     if (three_tile_fp8_reuse) {
-        const auto fn=fmt::format("aiu_narrow_gemm<false, false, false, {}, 3>",output);
+        const auto fn=fmt::format("aiu_narrow_gemm<false, false, false, {}, 3, false>",output);
         DenseRuntime<BlockArgs>::run({{dim3(n/64,1),dim3(128),0},kind,fn,args});
         return;
     }
@@ -432,7 +432,14 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         // Limit reuse by the row CTA count needed to fill one device wave.
         const int cta_rows = std::max(1, int(ceil_div(int64_t(get_num_sms()), n / 64)));
         const int reuse = segmented ? std::max(1, row_tiles / cta_rows) : 1;
-        const auto fn = fmt::format("aiu_narrow_gemm<{}, {}, {}, {}, {}>",segmented,a4,b4,output,reuse);
+        // For a single M16 FP8 tile, begin MMA before the next AIU copy only
+        // when the N grid already fills one CU wave. Smaller N grids have too
+        // little parallel work to amortize the shifted copy, and M17-32
+        // loses slightly at long N in the paired sweep.
+        const bool post_mma_copy = m <= 16 && !segmented && !a4 &&
+                                   n / 64 >= get_num_sms();
+        const auto fn = fmt::format("aiu_narrow_gemm<{}, {}, {}, {}, {}, {}>",
+                                    segmented,a4,b4,output,reuse,post_mma_copy);
         DenseRuntime<BlockArgs>::run({{dim3(n/64,ceil_div(row_tiles,reuse)),dim3(128),0},kind,fn,args});
         return;
     }

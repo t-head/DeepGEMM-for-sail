@@ -492,8 +492,9 @@ __device__ __forceinline__ void panel_to_tsm(uint8_t* dst, const uint8_t* base, 
                     "r"(col),"r"(row),"r"(0),"r"(Width==128?0:1) : "memory");
 }
 
-template<bool Segmented, bool A4, bool B4, typename Out, int Reuse>
+template<bool Segmented, bool A4, bool B4, typename Out, int Reuse, bool PostMmaCopy>
 __device__ void aiu_narrow_gemm(BlockArgs p) {
+    static_assert(!PostMmaCopy || Reuse == 1);
     constexpr int ak=A4?64:128,bk=B4?64:128;
     __shared__ __align__(128) uint8_t a[2][16 * Reuse][ak],b[2][64][bk];
     const int warp=threadIdx.x/32,lane=threadIdx.x%32,m0=blockIdx.y*16*Reuse,n0=blockIdx.x*64;
@@ -509,7 +510,11 @@ __device__ void aiu_narrow_gemm(BlockArgs p) {
     for(int g=0;g<p.k/128;++g) {
         asm volatile("ppu.cp.async.wait_all;" ::: "memory");
         __syncthreads();
-        if(g+1<p.k/128) issue(g+1);
+        // One FP8 output-row tile starts its first MMA before the next
+        // panel copy, leaving three K32 groups to overlap that transfer.
+        if constexpr (!PostMmaCopy) {
+            if(g+1<p.k/128) issue(g+1);
+        }
         const uint32_t bs[4]={scale_word(p.sb,n0+j,g),scale_word(p.sb,n0+j+1,g),
                               scale_word(p.sb,n0+j+8,g),scale_word(p.sb,n0+j+9,g)};
         const auto& ar=a[g%2]; const auto& br=b[g%2];
@@ -531,6 +536,9 @@ __device__ void aiu_narrow_gemm(BlockArgs p) {
                 #pragma unroll
                 for(int r=0;r<8;++r)
                     acc[t][r]+=(v[r]*exponent_scale((r / 2) % 2 ? as1 : as0,part))*exponent_scale(bs[(r/4)*2+r%2],part);
+            }
+            if constexpr (PostMmaCopy) {
+                if(part == 0 && g+1<p.k/128) issue(g+1);
             }
         }
     }
@@ -567,7 +575,13 @@ __device__ void aiu_k256_segmented_gemm(BlockArgs p) {
     for(int g=0;g<p.k/256;++g) {
         asm volatile("ppu.cp.async.wait_all;" ::: "memory");
         __syncthreads();
-        if(g+1<p.k/256) issue(g+1);
+        // Reusing three output row tiles needs the full compute window to
+        // overlap the next panel. For one tile, issuing immediately delays
+        // the first MMA group on the two copy warps; the measured crossover
+        // favors issuing after that first group instead.
+        if constexpr (Reuse != 1) {
+            if(g+1<p.k/256) issue(g+1);
+        }
         const auto& ar=a[g%2];const auto& br=b[g%2];
         #pragma unroll
         for(int half=0;half<2;++half) {
@@ -593,6 +607,11 @@ __device__ void aiu_k256_segmented_gemm(BlockArgs p) {
                     for(int r=0;r<8;++r)
                         acc[t][r]+=(v[r]*exponent_scale((r/2)%2?as1:as0,part))*
                                    exponent_scale(bs[(r/4)*2+r%2],part);
+                }
+                // The seven remaining K32 groups hide the next 2D copy while
+                // the first group reaches the tensor pipe without copy issue.
+                if constexpr (Reuse == 1) {
+                    if (half == 0 && part == 0 && g+1<p.k/256) issue(g+1);
                 }
             }
         }
