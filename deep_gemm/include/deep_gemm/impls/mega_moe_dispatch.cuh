@@ -301,8 +301,8 @@ __device__ __forceinline__ void publish_routes_by_peer(
     }
 }
 
-// A warp assigns one token's slots and pushes its scales once per destination.
-template <class Scheduler, uint32_t Threads, uint32_t MetadataCTAs>
+// Keep one scale write per destination even when several warps publish a token.
+template <class Scheduler, uint32_t Threads, uint32_t MetadataCTAs, bool SplitRoutes>
 __device__ __forceinline__ void publish_routes_by_token(
     const typename Scheduler::Arguments& sched, char* smem, uint32_t generation, uint32_t capacity) {
     constexpr uint32_t Ranks = Scheduler::kNumRanks, Groups = Scheduler::kNumGroups;
@@ -314,7 +314,10 @@ __device__ __forceinline__ void publish_routes_by_token(
     const uint32_t n = sched.num_source_tokens, worker = blockIdx.x - MetadataCTAs;
     const uint32_t route_ctas = gridDim.x - MetadataCTAs;
     const uint32_t token_budget = stage1_token_cta_budget(route_ctas, Ranks);
-    const uint32_t workers = min(token_budget, max(1u, math::ceil_div(n, Warps)));
+    // For light whole-row copies, parallelize the serial destination loop when a scale row fits one warp.
+    constexpr uint32_t Parts = SplitRoutes && Vectors > 1 && Vectors <= 32 ? TopK : 1;
+    const uint32_t jobs = n * Parts;
+    const uint32_t workers = min(token_budget, max(1u, math::ceil_div(jobs, Warps)));
     // Avoid adding a second wave of counts work behind the token writers.
     const uint32_t count_workers = route_ctas - token_budget;
     const uint32_t participants = workers + count_workers;
@@ -345,13 +348,15 @@ __device__ __forceinline__ void publish_routes_by_token(
         auto* dst = sched.sym_buffer.map(counts, peer) + source * Groups;
         write_route_counts<Threads>(dst, histogram, 0, Groups, {capacity, generation});
     } else {
-        for (uint32_t t = worker * Warps + warp; t < n; t += workers * Warps) {
+        for (uint32_t job = worker * Warps + warp; job < jobs; job += workers * Warps) {
+            const uint32_t t = job / Parts;
+            const bool assigned = Parts == 1 || lane == job % Parts;
             const uint32_t route = t * TopK + lane;
             const uint32_t id = lane < TopK ? uint32_t(__ldg(ids + route)) : ~0u;
             const bool valid = id < Ranks * Groups;
             const uint32_t owner = valid ? id / Groups : Ranks;
             const uint32_t same = __match_any_sync(0xffffffffu, owner);
-            const uint32_t owners = __ballot_sync(0xffffffffu, valid && !(same & __ppu_read_lanemask_lt()));
+            const uint32_t owners = __ballot_sync(0xffffffffu, assigned && valid && !(same & __ppu_read_lanemask_lt()));
             if constexpr (Vectors == 1) {
                 const Vector value = __ldbl(scales + t);
                 if (owners & (1u << lane))
@@ -368,7 +373,7 @@ __device__ __forceinline__ void publish_routes_by_token(
                     }
                 }
             }
-            if (valid) {
+            if (assigned && valid) {
                 const uint32_t slot = atomicAdd(counters + id, 1u);
                 if (slot < capacity) {
                     const uint64_t row = (uint64_t(id % Groups) * Ranks + source) * capacity + slot;
@@ -402,7 +407,7 @@ __device__ __forceinline__ void publish_routes_by_token(
 }
 
 template <class Scheduler, uint32_t Threads, uint32_t SharedBytes, Stage1RoutePolicy Routes,
-          bool MetadataInThisGrid>
+          bool MetadataInThisGrid, bool SplitRoutes = false>
 __device__ __forceinline__ void publish_stage1_routes(
     const typename Scheduler::Arguments& sched, char* smem, uint32_t generation, uint32_t capacity) {
     static_assert(SharedBytes / sizeof(uint32_t) >= Scheduler::kNumGroups, "routing histogram must fit in shared memory");
@@ -411,7 +416,7 @@ __device__ __forceinline__ void publish_stage1_routes(
     if constexpr (Routes == Stage1RoutePolicy::PerPeer)
         publish_routes_by_peer<Scheduler, Threads, SharedBytes, MetadataCTAs>(sched, smem, generation, capacity);
     else
-        publish_routes_by_token<Scheduler, Threads, MetadataCTAs>(sched, smem, generation, capacity);
+        publish_routes_by_token<Scheduler, Threads, MetadataCTAs, SplitRoutes>(sched, smem, generation, capacity);
 }
 
 template <bool Int8, int Hidden, int Intermediate, int BlockM, int Groups, int Ranks,
