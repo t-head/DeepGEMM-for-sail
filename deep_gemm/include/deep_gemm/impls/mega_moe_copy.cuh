@@ -270,7 +270,7 @@ __device__ __forceinline__ void copy_rank_rows(
 template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t BlockK,
           uint32_t KTilesPerFlag, uint32_t ShapeK, uint32_t NumThreads,
-          uint32_t TopK, bool ShareRows = false, class SchedulerArguments, class BeforePublish>
+          uint32_t TopK, bool PairedCopy = false, class SchedulerArguments, class BeforePublish>
 __device__ void run_copy_block(
     const SchedulerArguments& sched, uint32_t total_m_blocks,
     char* smem_buf, uint32_t generation, uint32_t capacity, BeforePublish before_publish)
@@ -288,9 +288,12 @@ __device__ void run_copy_block(
 
     // Keep this runtime load; constexpr added scalar waits in the EP16 check.
     uint32_t num_copy = sched.num_copy_blocks;
-    // Include the partial tail stripe when publishing readiness.
-    constexpr uint32_t kNumStripes =
-        math::ceil_div(kRowVectors, kStripeVectors);
+    // BM16 flag storage fits two words per BM32+ block with aligned rank pools.
+    static_assert(!PairedCopy || (NumRanks >= 2 && BlockM >= 32 && kStripeVectors <= kRowVectors));
+    constexpr uint32_t kWriters = PairedCopy ? 2 : 1;
+    constexpr bool kShareRows = PairedCopy && kStripeVectors == kRowVectors;
+    constexpr bool kSplitK = PairedCopy && !kShareRows;
+    constexpr uint32_t kNumStripes = kSplitK ? 2 : math::ceil_div(kRowVectors, kStripeVectors);
     auto& shared_rank_metadata =
         *reinterpret_cast<CopyRankMetadataShared<BlockM, NumRanks>*>(smem_buf);
     constexpr uint32_t kPBulkLanes = 32;
@@ -305,11 +308,7 @@ __device__ void run_copy_block(
 
     static_assert(NumThreads % 32 == 0, "bulk copy requires complete warps");
 
-    // BM16 flag storage fits two words per BM32+ block with aligned rank pools.
-    static_assert(!ShareRows || (NumRanks >= 2 && BlockM >= 32 && kNumStripes == 1));
-    constexpr uint32_t writers = ShareRows ? 2 : 1;
-    // Pair the first and last copy_blocks CTAs using disjoint warp indices.
-    const uint32_t side = ShareRows && blockIdx.x >= gridDim.x - num_copy;
+    const uint32_t side = PairedCopy && blockIdx.x >= gridDim.x - num_copy;
     const uint32_t worker = side ? blockIdx.x - (gridDim.x - num_copy) : blockIdx.x;
     for (uint32_t mb = worker; mb < total_m_blocks; mb += num_copy) {
         uint4 gl = (reinterpret_cast<const uint4*>(sched.copy_grouped_layout) + 1)[mb];
@@ -322,27 +321,27 @@ __device__ void run_copy_block(
             static_cast<uint64_t>(m_block_in_expert) * BlockM;
         auto* local_block_dst = reinterpret_cast<int4*>(sched.local_data_buf + row_base * ShapeK);
 
-        for (uint32_t ks = 0; ks < kNumStripes; ++ks) {
+        // Partners own different K stripes or disjoint rows of a single stripe.
+        for (uint32_t ks = kSplitK ? side : 0; ks < kNumStripes; ks += kWriters) {
             uint32_t stripe_col_start =
                 ks * kStripeVectors;
-            // Clamp the tail stripe to the row width.
-            uint32_t stripe_int4s = min(
-                kStripeVectors,
-                kRowVectors - stripe_col_start);
+            // With paired writers the tail can be one bulk transfer longer.
+            const uint32_t stripe_int4s = kSplitK && ks == 1
+                ? kTailVectors : min(kStripeVectors, kRowVectors - stripe_col_start);
             copy_rank_rows<
                 kFullStripeChunks, kFinalStripeChunks, kHalfLastStripe>(
                     shared_rank_metadata,
                     local_block_dst, sched.sym_buffer.rank_idx,
                     stripe_int4s,
                     kRowVectors, stripe_col_start,
-                    kStripeVectors, threadIdx.x + side * NumThreads,
-                    writers * NumThreads);
+                    kStripeVectors, threadIdx.x + (kShareRows ? side * NumThreads : 0),
+                    kShareRows ? 2 * NumThreads : NumThreads);
             // Finish stripe stores before publishing readiness.
             __ppu_threadfence_uncache();
             __syncthreads();
             if (threadIdx.x == 0) {
                 before_publish(gl.x, ks + 1 == kNumStripes);
-                __stbl(const_cast<uint32_t*>(sched.copy_ready_flags + mb * writers + side),
+                __stbl(const_cast<uint32_t*>(sched.copy_ready_flags + mb * kWriters + side),
                        (generation << 3) | (ks + 1u));
             }
         }

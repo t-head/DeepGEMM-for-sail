@@ -32,11 +32,12 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           bool WarpPipeline = false,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
-          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, bool kShareRows = false>
+          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, bool PairedCopy = false>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
+    static constexpr bool kShareRows = PairedCopy && KTilesPerFlag * BK == K;
     static_assert(!WarpPipeline || (!kIsLinear1 && BM == 128 && BN == 256 &&
                   BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N % BN == 0),
                   "unsupported scatter warp pipeline geometry");
@@ -72,7 +73,7 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline, kShareRows>;
+        WarpPipeline, kShareRows, PairedCopy && !kShareRows>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -128,8 +129,8 @@ struct MegaMoEMxfp4Kernel {
                     scheduler_params, signals, smem_buf, generation, capacity);
 
                 // Copy CTAs join the GEMM1 queue after finishing their own blocks.
-                if (blockIdx.x < CopyBlocks || (kShareRows && blockIdx.x >= gridDim.x - CopyBlocks)) {
-                    mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK, kShareRows>(
+                if (blockIdx.x < CopyBlocks || (PairedCopy && blockIdx.x >= gridDim.x - CopyBlocks)) {
+                    mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK, PairedCopy>(
                         scheduler_params, scheduler_params.copy_grouped_layout[0], smem_buf, generation, capacity,
                         [](uint32_t, bool) {});
                 }
@@ -202,7 +203,7 @@ struct MegaMoEMxfp4Kernel {
                         const auto sfa_base_m = FusedSfaPartitionLayout::row_offset(base_m, scheduler.problem_index());
                         tile.ptr_scale_A = sfa + sfa_base_m * ((K + 31u) / 32u);
                         get<1>(tile.dSFA) = FusedSfaPartitionLayout::align_rows(m);
-                        tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx * (kShareRows ? 2 : 1);
+                        tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx * (PairedCopy ? 2 : 1);
                         tile.generation = generation;
                         tile.copy_k_tiles_per_flag = KTilesPerFlag;
                         tile.sfa_ready_flags = signals->preprocess_ready + 1 +

@@ -69,7 +69,7 @@ template <
   class SmemLayoutAtomSFB_,
   deep_gemm::FP4DynamicTileId kDynamicTileId = deep_gemm::FP4DynamicTileId::Disabled,
   uint32_t SfaScaleBlocks_ = 0,
-  bool WarpSpecialized_ = false, bool ShareRows = false>
+  bool WarpSpecialized_ = false, bool ShareRows = false, bool SplitCopyK = false>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -497,8 +497,7 @@ struct CollectiveMmaScaleFp4
       }
     };
 
-    // Before issuing the async load of K tile t, wait until the copy CTA has
-    // published stripe floor(t / KTilesPerFlag) into the local buffer.
+    // Independent writers can finish out of order, so each has its own ready word.
     int ks_loaded_k = 0;
     int ks_next_bnd = 0;
     uint32_t ks_cur_stripe = 0;
@@ -517,12 +516,15 @@ struct CollectiveMmaScaleFp4
         if (warp_idx == 0 && ks_flags != nullptr &&
             ks_loaded_k >= ks_next_bnd) {
           const uint32_t stripe_ready = ks_cur_stripe + 1;
-          deep_gemm::comm::wait_copy_stripe(ks_flags, ks_generation, stripe_ready);
+          deep_gemm::comm::wait_copy_stripe(ks_flags + (SplitCopyK ? ks_cur_stripe : 0), ks_generation, stripe_ready);
           // Both row groups contribute to the first K tile.
           if constexpr (ShareRows)
             deep_gemm::comm::wait_copy_stripe(ks_flags + 1, ks_generation, stripe_ready);
           ++ks_cur_stripe;
-          ks_next_bnd += ks_ktpf;
+          if constexpr (SplitCopyK)
+            ks_next_bnd = ks_cur_stripe == 1 ? ks_ktpf : SfaTotalKTiles;
+          else
+            ks_next_bnd += ks_ktpf;
         }
         // The independent SFA producer warp waits at the first K tile that can
         // touch each reshape partition.  These boundaries come from the shared

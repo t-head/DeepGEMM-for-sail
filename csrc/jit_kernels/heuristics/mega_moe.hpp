@@ -54,7 +54,7 @@ struct MegaMoEPhaseConfig {
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
-    bool share_copy_rows = false;
+    bool paired_copy = false;
 };
 
 static constexpr int fp4_pre_dispatch_threads(int hidden) {
@@ -254,6 +254,7 @@ static MegaMoEL1Config tune_fused_l1(
         // Under uniform routing the standard deviation is at most sqrt(expected_m).
         // Near overflow, keep compute slots for extra M blocks and publish K sooner.
         const int spare = bm - expected_m;
+        const bool can_pair = groups > kMaxDefaultCopyBlocks && 2 * groups < tile.num_sms;
         if (spare * spare < 4 * expected_m) {
             if (bm != 128) return base;
             tile.copy_blocks = kMaxDefaultCopyBlocks;
@@ -266,8 +267,11 @@ static MegaMoEL1Config tune_fused_l1(
                 // plus one standard deviation exceeds two rows per warp.
                 const int warps = (bm / tile.warp_m) * (tile.block_n / tile.warp_n);
                 const int headroom = 2 * warps - expected_m;
-                tile.share_copy_rows = groups > kMaxDefaultCopyBlocks && 2 * groups < tile.num_sms &&
-                                       (headroom < 0 || headroom * headroom < expected_m);
+                tile.paired_copy = can_pair && (headroom < 0 || headroom * headroom < expected_m);
+            } else if (can_pair && tile.k_tiles_per_flag * tile.block_k < k) {
+                // Publish the first half early, rounded down to whole 512-byte transfers.
+                tile.k_tiles_per_flag = (k / 1024) * (512 / tile.block_k);
+                tile.paired_copy = true;
             }
         }
         return tile;

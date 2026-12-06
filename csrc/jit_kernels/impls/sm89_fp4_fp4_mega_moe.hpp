@@ -56,7 +56,7 @@ public:
         bool has_linear_beta = true;
         bool fast_math = true;
         Stage1RoutePolicy routes = Stage1RoutePolicy::PerToken;
-        bool share_copy_rows = false;
+        bool paired_copy = false;
     };
 
     struct Args {
@@ -106,7 +106,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), info.share_copy_rows,
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), info.paired_copy,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -196,7 +196,7 @@ static auto make_linear1_args(
                         .topk = num_topk,
                         .apply_clamp = apply_clamp, .has_linear_beta = has_linear_beta, .fast_math = fast_math,
                         .routes = select_stage1_routes(scheduler.num_source_tokens, Ranks, num_topk, k / 256, config, true),
-                        .share_copy_rows = config.share_copy_rows},
+                        .paired_copy = config.paired_copy},
         .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, compact_m,
             scheduler.local_data_buf, scheduler.local_sfa_buf, l1_weights, l1_weights_sf),
