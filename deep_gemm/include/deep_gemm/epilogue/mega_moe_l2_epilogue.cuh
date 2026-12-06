@@ -42,7 +42,7 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    bool kWaitScatterPair = false>
+    int kScatterWaitKiB = 0>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -324,22 +324,17 @@ private:
             }
         }
 
+        // Bound each warp's scatter payload and drain partial groups at the subtile boundary.
+        constexpr int kRowsPerKiB = 1024 / (kSmemN * sizeof(ElementD));
+        constexpr int kRowsPerGroup = kScatterWaitKiB > 0 && kScatterWaitKiB <= kRowsPerSubtile / kRowsPerKiB
+            ? kScatterWaitKiB * kRowsPerKiB : kRowsPerSubtile;
         CUTLASS_PRAGMA_UNROLL
-        for (int row_base = 0; row_base < kSmemM;
-             row_base += 2 * kRowsPerIteration) {
-            const int rows[2] = {
-                row_lane + row_base,
-                row_lane + row_base + kRowsPerIteration};
-            const layout::TokenSrcMetadata infos[2] = {
-                metadata[row_base / kRowsPerIteration],
-                metadata[(row_base + kRowsPerIteration) /
-                         kRowsPerIteration]};
-
+        for (int base = 0; base < kRowsPerSubtile; base += kRowsPerGroup) {
             bool pending_remote = false;
             CUTLASS_PRAGMA_UNROLL
-            for (int pair = 0; pair < 2; ++pair) {
-                const int row = rows[pair];
-                const layout::TokenSrcMetadata token_info = infos[pair];
+            for (int i = base; i < base + kRowsPerGroup && i < kRowsPerSubtile; ++i) {
+                const int row = row_lane + i * kRowsPerIteration;
+                const layout::TokenSrcMetadata token_info = metadata[i];
                 const uint32_t expert_row = subtile_m_begin + row;
                 const uint32_t destination_rank = token_info.rank_idx;
                 if (row < kSmemM && expert_row < valid_rows) {
@@ -392,12 +387,11 @@ private:
                         else
                             __ppu_remote_store_bulk_volatile_b32x2(destination, packed);
                     }
-                    if constexpr (kWaitScatterPair)
+                    if constexpr (kScatterWaitKiB > 0)
                         pending_remote |= destination_rank != scatter_buffer.rank_idx;
                 }
             }
-            // Opt-in pacing applies to every remote row pair, independent of EP or tile width.
-            if constexpr (kWaitScatterPair) {
+            if constexpr (kScatterWaitKiB > 0) {
                 if (pending_remote)
                     __ppu_wait_remote_vstcnt(0);
             }

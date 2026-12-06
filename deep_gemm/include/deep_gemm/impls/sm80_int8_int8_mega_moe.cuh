@@ -14,7 +14,7 @@ namespace deep_gemm {
 template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           int Groups, int Stages, int Ranks, MegaMoEPhaseKind Stage,
           int TopK, int KTilesPerFlag = 0, bool WideScatterOffset = false,
-          bool WaitScatterPair = false, bool ApplyClamp = false,
+          int ScatterWaitKiB = 0, bool ApplyClamp = false,
           uint32_t ActivationLimitBits = 0xffffffffu,
           GatedActivation Activation = GatedActivation::SwiGLU, uint32_t BetaBits = 0,
           uint32_t LinearBetaBits = 0, uint32_t AlphaBits = 0, bool FastMath = true,
@@ -58,7 +58,7 @@ struct MegaMoEInt8Kernel {
         cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<128>, float>,
         float, cutlass::bfloat16_t,
         cutlass::epilogue::thread::LinearCombination<cutlass::bfloat16_t, 16, float, float>,
-        Ranks, WideScatterOffset, false, WaitScatterPair>;
+        Ranks, WideScatterOffset, false, ScatterWaitKiB>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::SM80MegaMoEScheduler<N, K, BM, BN, Groups, Stage,
         Ranks, kIsLinear1 ? KTilesPerFlag : 0, TopK, sm80::Int8FusedDispatch<BK, Stages * (BM + BN) * BK, Routes>>;
