@@ -263,7 +263,8 @@ struct MegaMoEMxfp4Kernel {
     };
 
     static_assert(is_supported_megamoe_rank_count(Ranks), "unsupported MegaMoE rank count");
-    static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256,
+    static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256 ||
+                  (kIsLinear1 && BM == 192),
                   "unsupported MegaMoE block M");
     static_assert(!kIsLinear1 ||
                   (K > 0 && N > 0 && Groups > 0 && N % 64 == 0 &&

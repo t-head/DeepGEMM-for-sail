@@ -254,9 +254,22 @@ static MegaMoEL1Config tune_fused_l1(
         // Under uniform routing the standard deviation is at most sqrt(expected_m).
         // Near overflow, keep compute slots for extra M blocks and publish K sooner.
         const int spare = bm - expected_m;
+        const int prefix_tiles = (k / 1024) * (512 / tile.block_k);
         const bool can_pair = groups > kMaxDefaultCopyBlocks && 2 * groups < tile.num_sms;
         if (spare * spare < 4 * expected_m) {
             if (bm != 128) return base;
+            // Near a one-sigma overflow, a taller M tile can remove a short
+            // last wave. Require a full grid and room for both writers.
+            if (can_pair && spare * spare <= expected_m) {
+                constexpr CopyTile tall{192, 128, 64, 48, 64, 3};
+                const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+                    tall.stages, tall.bm, tall.bn, tall.wm, tall.wn, tall.bk, n, false, false));
+                const int grid = base.num_sms * (deep_gemm_fp4_common::kPpuSmemCapacity / smem);
+                const int jobs = groups * (n / tall.bn);
+                if (jobs % grid == 0 && (jobs / grid) * 2 * groups <= grid)
+                    return {{base.num_sms, tall.bm, tall.bn, tall.bk, tall.wm, tall.wn, tall.stages, smem},
+                            groups, prefix_tiles, true};
+            }
             tile.copy_blocks = kMaxDefaultCopyBlocks;
             tile.k_tiles_per_flag /= 2;
         } else {
@@ -270,7 +283,7 @@ static MegaMoEL1Config tune_fused_l1(
                 tile.paired_copy = can_pair && (headroom < 0 || headroom * headroom < expected_m);
             } else if (can_pair && tile.k_tiles_per_flag * tile.block_k < k) {
                 // Publish the first half early, rounded down to whole 512-byte transfers.
-                tile.k_tiles_per_flag = (k / 1024) * (512 / tile.block_k);
+                tile.k_tiles_per_flag = prefix_tiles;
                 tile.paired_copy = true;
             }
         }
