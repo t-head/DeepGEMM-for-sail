@@ -202,14 +202,15 @@ static int select_l1_copy_blocks(
     int best_ncb = 3;
     int64_t best_cost = INT64_MAX;
     // Visit the existing candidates first; NCB2 must strictly reduce cost.
-    for (const int ncb : {3, 4, 6, 2}) {
+    for (const int ncb : {3, 4, kMaxDefaultCopyBlocks, 2}) {
         if (ncb >= config.num_sms) continue;
         const int64_t copy = ceil_div<int64_t>(copy_tasks, ncb) * copy_cost;
         const int64_t compute = ceil_div<int64_t>(
             copy_tasks * ceil_div(n, config.block_n), cta_slots - ncb) * gemm_cost;
         const bool low_headroom = copy * 3 > compute * 2;
         // For Qwen3.8 (H8192/I2048), keep NCB6 when NCB3 has insufficient supply headroom.
-        if (n == 4096 && k == 4096 && config.num_sms > 6 && ncb == 3 && low_headroom) return 6;
+        if (n == 4096 && k == 4096 && config.num_sms > kMaxDefaultCopyBlocks && ncb == 3 && low_headroom)
+            return kMaxDefaultCopyBlocks;
         // Two copy CTAs need headroom for unmodeled peer-load and publication latency.
         if (ncb == 2 && low_headroom) continue;
 
@@ -254,7 +255,7 @@ static MegaMoEL1Config tune_fused_l1(
         const int spare = bm - expected_m;
         if (spare * spare < 4 * expected_m) {
             if (bm != 128) return base;
-            tile.copy_blocks = 6;
+            tile.copy_blocks = kMaxDefaultCopyBlocks;
             tile.k_tiles_per_flag /= 2;
         } else {
             tile.copy_blocks = groups;
