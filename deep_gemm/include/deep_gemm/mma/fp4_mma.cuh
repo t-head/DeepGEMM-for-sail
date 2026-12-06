@@ -103,7 +103,6 @@ struct CollectiveMmaScaleFp4
   using TransformB = TransformB_;
   using GmemTiledCopySFA = GmemTiledCopySFA_;
   using SmemLayoutAtomSFA = SmemLayoutAtomSFA_;
-  using GmemTiledCopySFB = GmemTiledCopySFB_;
   using SmemLayoutAtomSFB = SmemLayoutAtomSFB_;
   using ElementSFA = ElementSFA_;
   using StrideSFA = StrideSFA_;
@@ -206,7 +205,21 @@ struct CollectiveMmaScaleFp4
 
   static constexpr int SwizzlePaddingSFB = deduce_smem_swizzle_padding_sf(shape<1>(TileShape{}));
   static constexpr auto smem_layout_sfb = deduce_smem_layout_sf(SmemLayoutSFB_{}, Int<SwizzlePaddingSFB>{});
-  using SmemLayoutSFB = decltype(smem_layout_sfb);
+  // A 256 by 2 scale panel fits in one contiguous 1 KiB AIU request.
+  static constexpr int PanelN = 256, PanelK = 2;
+  static constexpr bool WideSFB = ShareRows && warp_on_m == 1 &&
+                                  size<1>(TileShape{}) % PanelN == 0 && BlockKSF == PanelK;
+  using ScaleLoad = PPU0015_AIU_LOAD<Int<PanelN * PanelK * 16>, uint16_t, true, PanelK, PanelN, false>;
+  using GmemTiledCopySFB = std::conditional_t<WideSFB, decltype(make_tiled_copy(
+      Copy_Atom<ScaleLoad, uint16_t>{}, Layout<Shape<_1, _1>, Stride<_1, _1>>{},
+      Layout<Shape<Int<PanelN>, Int<PanelK>>>{})), GmemTiledCopySFB_>;
+  // Preserve the allocation and stage pitch expected by the host.
+  using AllocatedSFB = decltype(smem_layout_sfb);
+  using SmemLayoutSFB = const std::conditional_t<WideSFB,
+      Layout<Shape<Shape<Int<PanelN>, Int<size<1>(TileShape{}) / PanelN>>, Int<PanelK>, Int<DispatchPolicy::Stages>>,
+             Stride<Stride<_1, Int<PanelN * PanelK>>, Int<PanelN>, decltype(stride<2>(AllocatedSFB{}))>>,
+      AllocatedSFB>;
+  static_assert(cosize_v<SmemLayoutSFB> <= cosize_v<AllocatedSFB>);
 
   static_assert(DispatchPolicy::Stages >= 2, "CpAsync mainloop must have at least 2 stages in the pipeline.");
 
@@ -225,7 +238,7 @@ struct CollectiveMmaScaleFp4
     cute::array_aligned<ElementA, cute::cosize_v<SmemLayoutA>> smem_a;
     cute::array_aligned<ElementB, cute::cosize_v<SmemLayoutB>> smem_b;
     cute::array_aligned<ElementSFA, cute::cosize_v<SmemLayoutSFA>> smem_sfa;
-    cute::array_aligned<ElementSFB, cute::cosize_v<SmemLayoutSFB>> smem_sfb;
+    cute::array_aligned<ElementSFB, cute::cosize_v<AllocatedSFB>> smem_sfb;
   };
 
   // Host side kernel arguments
