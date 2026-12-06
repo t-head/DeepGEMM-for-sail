@@ -3,6 +3,7 @@
 #include <type_traits>
 
 #include <deep_gemm/impls/ppu_mega_mhc.cuh>
+#include <deep_gemm/tix/utils.cuh>
 #include <cute/arch/mma_ppu0010.hpp>
 #include <cute/arch/copy_ppu0010_aiu.hpp>
 #include <cutlass/arch/memory_ppu.h>
@@ -15,33 +16,70 @@ __device__ __forceinline__ float2 tc01_bf16_pair(uint32_t bits) {
                        __uint_as_float(__byte_perm(bits,0,0x3254)));
 }
 
-template<int H>
+template<int H, bool StoreInt8>
 __device__ __forceinline__ void ppu_mega_mhc_tc01_store_norm(Args a, int t, const __ppu_bfloat16* u_buffer,
                                                             const uint4* norm_weight, float inv) {
-    const int tid=threadIdx.x;
-    constexpr int E=8;
-    using OutPack=uint4;
-    #pragma unroll (H/(128*8))
-    for(int i=0;i<H/(128*8);++i) {
-        const int h=tid*8+i*128*8;
-        OutPack up=*reinterpret_cast<const OutPack*>(u_buffer+h);
-        const OutPack wp=norm_weight[i];
-        OutPack output;
+    const int tid = threadIdx.x;
+    constexpr int kElements = 8, kPacks = H / (128 * kElements);
+    uint4 rounded[kPacks];
+    uint32_t maximum = 0;
+    #pragma unroll (kPacks)
+    for (int i = 0; i < kPacks; ++i) {
+        const int h = tid * kElements + i * 128 * kElements;
+        uint4 up = *reinterpret_cast<const uint4*>(u_buffer + h);
+        const uint4 wp = norm_weight[i];
+        uint4 output;
         #pragma unroll
-        for(int z=0;z<E/2;++z) {
-            const float2 u=tc01_bf16_pair(reinterpret_cast<const uint32_t*>(&up)[z]);
-            const float2 w=tc01_bf16_pair(reinterpret_cast<const uint32_t*>(&wp)[z]);
-            reinterpret_cast<__ppu_bfloat162*>(&output)[z]=__floats2bfloat162_rn(
-                (u.x*inv)*(w.x*a.norm_scale),(u.y*inv)*(w.y*a.norm_scale));
+        for (int z = 0; z < kElements / 2; ++z) {
+            const float2 u = tc01_bf16_pair(reinterpret_cast<const uint32_t*>(&up)[z]);
+            const float2 w = tc01_bf16_pair(reinterpret_cast<const uint32_t*>(&wp)[z]);
+            reinterpret_cast<__ppu_bfloat162*>(&output)[z] = __floats2bfloat162_rn(
+                (u.x * inv) * (w.x * a.norm_scale), (u.y * inv) * (w.y * a.norm_scale));
         }
-        *reinterpret_cast<OutPack*>(a.y+(int64_t)t*H+h)=output;
+        if (!StoreInt8 || a.y)
+            *reinterpret_cast<uint4*>(a.y + int64_t(t) * H + h) = output;
+        if constexpr (StoreInt8) {
+            rounded[i] = output;
+            #pragma unroll
+            for (int z = 0; z < kElements / 2; ++z) {
+                const uint32_t bits = reinterpret_cast<const uint32_t*>(&output)[z];
+                maximum = __vmaxu2(maximum, bits & 0x7fff7fffu);
+            }
+        }
+    }
+    if constexpr (StoreInt8) {
+        __shared__ float warp_max[4];
+        const uint32_t bits = max(maximum >> 16, maximum & 0xffffu);
+        // BF16 magnitude keys fit exactly in FP32 and NaN keys sort above infinity.
+        const uint32_t row_bits = static_cast<uint32_t>(
+            tix::block_reduce_max<128>(static_cast<float>(bits), warp_max, 0.0f));
+        const float amax = __uint_as_float(row_bits << 16);
+        // Taking the reciprocal of the rounded scale can change a tie by one INT8 unit.
+        if (tid == 0)
+            a.y_int8_sf[t] = __fdiv_rn(amax, 127.0f);
+        const float multiplier = amax > 0.0f ? __fdiv_rn(127.0f, amax) : 0.0f;
+        #pragma unroll
+        for (int i = 0; i < kPacks; ++i) {
+            const int h = tid * kElements + i * 128 * kElements;
+            const uint4 values = rounded[i];
+            uint2 packed;
+            #pragma unroll
+            for (int z = 0; z < kElements; ++z) {
+                const float v = __bfloat162float(reinterpret_cast<const __ppu_bfloat16*>(&values)[z]);
+                const int q = isinf(multiplier) ? 127 * ((v > 0.0f) - (v < 0.0f))
+                                                : __float2int_rn(__fmul_rn(v, multiplier));
+                reinterpret_cast<int8_t*>(&packed)[z] = static_cast<int8_t>(q);
+            }
+            *reinterpret_cast<uint2*>(a.y_int8 + int64_t(t) * H + h) = packed;
+        }
     }
 }
 
-template<int H, int S, bool RoundB, int Chunk, bool Shifted>
+template<int H, int S, bool RoundB, int Chunk, bool Shifted, bool StoreInt8>
 __device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
     static_assert(H%1024==0 && (Chunk==512 || Chunk==1024));
+    constexpr bool direct_load = StoreInt8 && Chunk == 1024;
     constexpr int V=Chunk/128;
     using Pack=std::conditional_t<Chunk==512,uint2,uint4>;
     __shared__ float shared_coeff[24], sums[4][2], inv;
@@ -70,7 +108,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
         cute::cp_async_fence();
     };
     float sq=0,usq=0;
-    load(0,0);
+    if constexpr (!direct_load) load(0,0);
     uint4 norm_weight[Shifted ? H/(128*8) : 1];
     if constexpr(Shifted) {
         #pragma unroll
@@ -80,11 +118,19 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
     #pragma unroll 1
     for(int base=0;base<H;base+=Chunk) {
         const int stage=(base/Chunk)%2;
-        cute::cp_async_wait<0>();__syncthreads();
-        if(base+Chunk<H) load(base+Chunk,stage^1);
         Pack packed[5];
-        #pragma unroll
-        for(int j=0;j<5;++j) packed[j]=*reinterpret_cast<const Pack*>(&input[stage][j][tid*V]);
+        if constexpr (direct_load) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                packed[j] = *reinterpret_cast<const Pack*>(a.residual + (int64_t(t) * 4 + j) * H + base + tid * V);
+            packed[4] = *reinterpret_cast<const Pack*>(a.x + int64_t(t) * H + base + tid * V);
+        } else {
+            cute::cp_async_wait<0>();
+            __syncthreads();
+            if(base+Chunk<H) load(base+Chunk,stage^1);
+            #pragma unroll
+            for(int j=0;j<5;++j) packed[j]=*reinterpret_cast<const Pack*>(&input[stage][j][tid*V]);
+        }
         float u[V]={};
         #pragma unroll
         for(int route=0;route<4;++route) {
@@ -139,7 +185,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
     }
     if constexpr(Shifted) {
         __syncthreads();
-        ppu_mega_mhc_tc01_store_norm<H>(a,t,u_buffer,norm_weight,inv);
+        ppu_mega_mhc_tc01_store_norm<H, StoreInt8>(a,t,u_buffer,norm_weight,inv);
     }
     if constexpr(RoundB) {
         auto* rounded=reinterpret_cast<uint32_t*>(a.partials+(int64_t)((a.tokens+63)/64)*S*64*P);
@@ -155,32 +201,10 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
 #endif
 }
 
-template<int H, int Iters, int W, bool Unroll, bool Shifted>
-__device__ __forceinline__ void ppu_mega_mhc_tc01_store_coeff(Args a, int t, float v, float v1, float sq, float* pre_mix) {
+template<int Iters, int W, bool Unroll>
+__device__ __forceinline__ void tc01_store_sinkhorn(Args a, int t, float v, float v1) {
     const int lane=threadIdx.x%W;
     const uint32_t mask=W==32?0xffffffffu:0xffffu<<((threadIdx.x%32)/16*16);
-    if(Shifted || threadIdx.x<32) {
-        if(lane>=24) v=0.f;
-        if(lane<24) {
-            v=v*rsqrtf(sq/(4*H)+a.hc_eps);
-            v=v*a.scales[lane<4?0:lane<8?1:2]+a.bases[lane];
-        }
-        if constexpr(W==16) if(lane<8) {
-            v1=v1*rsqrtf(sq/(4*H)+a.hc_eps);
-            v1=v1*a.scales[2]+a.bases[lane+16];
-        }
-        if(lane<4) {
-            const float pre=__ppu_sgmdf(v)+a.pre_eps;
-            if constexpr(Shifted) a.new_pre[t*4+lane]=pre;
-            else pre_mix[lane]=pre;
-        }
-        if(lane>=4 && lane<8) a.new_post[t*4+lane-4]=__ppu_sgmdf(v)*a.post_scale;
-    }
-    if constexpr(!Shifted) {
-        // Other warps start input mixing while warp 0 finishes Sinkhorn.
-        __syncthreads();
-        if(threadIdx.x>=32) return;
-    }
     float c;
     if constexpr(W==16) {
         float c0=__shfl_sync(mask,v,(lane%8)+8,W);
@@ -208,7 +232,36 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_store_coeff(Args a, int t, flo
     if(lane<16) a.new_comb[t*16+lane]=c;
 }
 
-template<int H,int S,int Iters,bool Shifted>
+template<int H, int Iters, int W, bool Unroll, bool Shifted, bool DeferSinkhorn = false>
+__device__ __forceinline__ float ppu_mega_mhc_tc01_store_coeff(Args a, int t, float v, float v1, float sq, float* pre_mix) {
+    const int lane=threadIdx.x%W;
+    if(Shifted || threadIdx.x<32) {
+        if(lane>=24) v=0.f;
+        if(lane<24) {
+            v=v*rsqrtf(sq/(4*H)+a.hc_eps);
+            v=v*a.scales[lane<4?0:lane<8?1:2]+a.bases[lane];
+        }
+        if constexpr(W==16) if(lane<8) {
+            v1=v1*rsqrtf(sq/(4*H)+a.hc_eps);
+            v1=v1*a.scales[2]+a.bases[lane+16];
+        }
+        if(lane<4) {
+            const float pre=__ppu_sgmdf(v)+a.pre_eps;
+            if constexpr(Shifted) a.new_pre[t*4+lane]=pre;
+            else pre_mix[lane]=pre;
+        }
+        if(lane>=4 && lane<8) a.new_post[t*4+lane-4]=__ppu_sgmdf(v)*a.post_scale;
+    }
+    if constexpr (!Shifted) {
+        __syncthreads();
+        if (threadIdx.x >= 32) return 0;
+    }
+    if constexpr (!DeferSinkhorn)
+        tc01_store_sinkhorn<Iters, W, Unroll>(a, t, v, v1);
+    return v;
+}
+
+template<int H,int S,int Iters,bool Shifted,bool StoreInt8>
 __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
     if constexpr(Shifted) {
         constexpr int W=S<32?16:32;
@@ -227,9 +280,21 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
         __shared__ float pre[4], sums[4], inv;
         __shared__ __align__(16) __ppu_bfloat16 u_buffer[H];
         uint4 norm_weight[H / (128 * 8)];
-        #pragma unroll
-        for(int i = 0; i < H / (128 * 8); ++i)
-            norm_weight[i] = *reinterpret_cast<const uint4*>(a.weight + tid * 8 + i * 128 * 8);
+        const auto load_norm_weight = [&]() {
+            #pragma unroll
+            for (int i = 0; i < H / (128 * 8); ++i)
+                norm_weight[i] = *reinterpret_cast<const uint4*>(a.weight + tid * 8 + i * 128 * 8);
+        };
+        if constexpr (!StoreInt8) load_norm_weight();
+        const auto load_residual = [&](int route, int h) {
+            return *reinterpret_cast<const uint4*>(a.new_residual + (int64_t(t) * 4 + route) * H + h);
+        };
+        uint4 first_residual[4];
+        if constexpr (StoreInt8) {
+            #pragma unroll
+            for (int route = 0; route < 4; ++route)
+                first_residual[route] = load_residual(route, tid * 8);
+        }
         float v = 0, residual_sq = 0;
         if(warp == 0) {
             const volatile float* p = a.partials + (int64_t)(t / 64) * S * 64 * P + (t % 64) * P;
@@ -239,7 +304,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
                     v += p[split * 64 * P + lane];
             residual_sq = p[24];
         }
-        ppu_mega_mhc_tc01_store_coeff<H, Iters, 32, false, false>(a, t, v, 0, residual_sq, pre);
+        v = ppu_mega_mhc_tc01_store_coeff<H, Iters, 32, false, false, StoreInt8>(a, t, v, 0, residual_sq, pre);
         float sq = 0;
         #pragma unroll
         for(int i = 0; i < H / (128 * 8); ++i) {
@@ -247,7 +312,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
             float u[8] = {};
             #pragma unroll
             for(int route = 0; route < 4; ++route) {
-                const uint4 input = *reinterpret_cast<const uint4*>(a.new_residual + ((int64_t)t * 4 + route) * H + h);
+                const uint4 input = StoreInt8 && i == 0 ? first_residual[route] : load_residual(route, h);
                 #pragma unroll
                 for(int z = 0; z < 4; ++z) {
                     const float2 r = tc01_bf16_pair(reinterpret_cast<const uint32_t*>(&input)[z]);
@@ -280,7 +345,10 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
             inv = rsqrtf(sq / H + a.norm_eps);
         }
         __syncthreads();
-        ppu_mega_mhc_tc01_store_norm<H>(a, t, u_buffer, norm_weight, inv);
+        if constexpr (StoreInt8) load_norm_weight();
+        ppu_mega_mhc_tc01_store_norm<H, StoreInt8>(a, t, u_buffer, norm_weight, inv);
+        if (StoreInt8 && warp == 0)
+            tc01_store_sinkhorn<Iters, 32, false>(a, t, v, 0);
     }
 }
 

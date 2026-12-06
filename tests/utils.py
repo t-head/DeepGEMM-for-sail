@@ -3802,18 +3802,24 @@ def test_mega_mhc(args):
 
     dtype = args['data_type']
     mode = args.get('mode', 'shifted')
-    if dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-        raise ValueError('MegaMhc supports data_type:bf16 or fp8')
+    if dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.int8):
+        raise ValueError('MegaMhc supports data_type:bf16, fp8 or int8')
     if mode not in ('shifted', 'normal'):
         raise ValueError('MegaMhc supports mode:shifted or normal')
-    if dtype == torch.bfloat16 and ('sf_layout' in args or 'shared_sf_block_m' in args):
-        raise ValueError('MegaMhc BF16 output does not use scale layouts')
+    if dtype != torch.float8_e4m3fn and ('sf_layout' in args or 'shared_sf_block_m' in args):
+        raise ValueError('MegaMhc scale layout options require FP8 output')
+    if dtype == torch.int8 and args.get('case') in ('layout', 'interface_graph'):
+        raise ValueError('MegaMhc layout and interface_graph fixtures allocate BF16 outputs')
     if get_acc_check() and get_ref_backend() != 'device':
         raise ValueError("ref_backend only supports 'device' for MegaMhc")
+    if dtype == torch.float8_e4m3fn:
+        sf_layout = args.get('sf_layout', 'col')
+    else:
+        sf_layout = 'int8' if dtype == torch.int8 else 'bf16'
     kwargs = dict(tokens=args['m'], hidden=args.get('hidden', 4096 if mode == 'normal' else 5120),
                   num_sinkhorn_iters=args.get('sinkhorn_iters', 20),
                   benchmark=get_benchmark(), check_accuracy=get_acc_check(),
-                  sf_layout=args.get('sf_layout', 'col') if dtype == torch.float8_e4m3fn else 'bf16',
+                  sf_layout=sf_layout,
                   shared_sf_block_m=args.get('shared_sf_block_m', 224),
                   store_bf16=args.get('store_bf16', 1), mode=mode)
     if kwargs['store_bf16'] not in (0, 1):
