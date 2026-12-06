@@ -250,7 +250,7 @@ static MegaMoEL2Config get_l2_config(
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 128));
-    // BN128 uses ordinary scatter; BN256 uses remote bulk scatter.
+    // Scatter uses b32x2 bulk stores for BN128 and b32x4 for BN256.
     // The owner protocol lets each reader match its writer's layout.
     const int old_wn = config.warp_n;
     config.warp_n = std::max(config.warp_n, 32);

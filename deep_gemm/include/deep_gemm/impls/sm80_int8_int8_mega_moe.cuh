@@ -73,11 +73,10 @@ template <class Kernel, int Hidden, int TopK, int Groups, int Ranks, bool kOutpu
 __device__ __forceinline__ void mega_moe_int8_reduce_impl(
         typename Kernel::Params const& params, const int64_t* ids, const float* weights,
         __ppu_bfloat16* output, int tokens, uint64_t writer_mask) {
-    moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Kernel::MaxThreadsPerBlock,
+    moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Ranks, Kernel::MaxThreadsPerBlock,
                         kColumnSplits, kReduceGroupThreads>(
         reinterpret_cast<const __ppu_bfloat16*>(params.scatter_buffer.base),
-        ids, weights, output, params.epilogue.token_capacity, Groups,
-        params.scatter_buffer.rank_idx, tokens, writer_mask);
+        ids, weights, output, params.epilogue.token_capacity, Groups, tokens, writer_mask);
 }
 
 template <class Kernel, int Hidden, int TopK, int Groups, int Ranks, bool kOutputAligned,
