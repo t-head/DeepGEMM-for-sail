@@ -99,6 +99,7 @@ public:
         uint32_t* metadata;
         uint32_t* units;
         uint64_t* suffix;
+        bool context_hint;
     };
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
@@ -106,11 +107,12 @@ public:
 extern "C" __global__ void attention_paged_mqa_logits_metadata_varlen(
     uint32_t nq, const uint32_t* lengths, const uint32_t* indices,
     uint32_t* metadata, uint32_t* units, uint64_t* suffix) {{
-    deep_gemm::fp4_varlen_metadata<{}, {}, {}, {}, {}, {}>(nq, lengths, indices,
+    deep_gemm::fp4_varlen_metadata<{}, {}, {}, {}, {}, {}, {}>(nq, lengths, indices,
         reinterpret_cast<deep_gemm::FP4VarlenCTAStart*>(metadata),
         units, suffix);
 }}
-)", args.block_q, args.split_kv, args.workers, args.singleton_cost_multiplier, args.shared_rows, args.num_cus);
+)", args.block_q, args.split_kv, args.workers, args.singleton_cost_multiplier,
+            args.shared_rows, args.num_cus, args.context_hint);
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.nq, args.lengths,
@@ -308,15 +310,63 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
     const int next_n = config.next_n, num_threads = launch.block_dim.x, smem_size = launch.smem_size;
 
     std::string kernel_template_args;
+    std::string selected_kernel_class = kernel_class;
+    int adaptive_row_policy = -1;
+    bool specialized_fp4_plan = false;
+    bool combined_page_enabled = false;
+    bool independent_groups_enabled = false;
+    int register_ctas_per_cu = tile.tb_per_cu;
+    if (is_fp4 && grouped && num_heads == 32 && page_kv == 64 && get_num_sms() == 39 &&
+        tile.stage_q == 1 && tile.stage_k == 4 && tile.split_kv == 128 && tile.warp_kv == 64 && tile.split_mblock) {
+        const uint64_t rows = kernel_params.batch_size;
+        const uint64_t context = kernel_params.logits_stride;
+        // Logits rows align to 1024 bytes. Include one 512-column row tile
+        // beyond the calibrated live length for page-table padding.
+        const bool dense_groups = context >= 8192 && context <= 131584 && rows <= 2048 &&
+            rows * (context - 512) <= uint64_t(1024) * 131072 &&
+            (rows >= 512 || (rows >= 128 && context >= 16384) ||
+             (rows >= 32 && context >= 65536));
+        // Fixed wide-capacity plans avoid sharing registers between short and
+        // long operators. The 33..64 row range selects a pure two-stage tile
+        // before launch; the adjacent ranges use this static grouped tile.
+        const bool wide_small_groups = ((rows > 16 && rows <= 32) ||
+                                         (rows > 64 && rows <= 128)) &&
+            context > 131584 && context <= 1049088;
+        const bool full_groups = dense_groups || wide_small_groups;
+        combined_page_enabled = full_groups;
+        independent_groups_enabled = full_groups;
+        if (combined_page_enabled) {
+            kernel_template_args = fmt::format(", {}, {}, {}, {}, {}", tile.tb_per_cu,
+                wide_table_offset ? "uint64_t" : "uint32_t", combined_page_enabled,
+                register_ctas_per_cu, independent_groups_enabled);
+            specialized_fp4_plan = true;
+        }
+    }
+    // Graph capacity is not live KV work. A device metadata hint selects the
+    // calibrated stages/transfers when the output rows are much wider.
+    // Four-row S64 keeps four stages here for singleton and mixed groups.
+    if (is_fp4 && grouped && num_heads == 32 && page_kv == 64 && get_num_sms() == 39 &&
+        tile.stage_q == 1 && tile.stage_k == 4 && tile.warp_kv == 64 && tile.split_mblock &&
+        tile.split_kv == 128 &&
+        kernel_params.batch_size > 4 && kernel_params.batch_size <= 2048 &&
+        !(kernel_params.batch_size > 16 && kernel_params.batch_size <= 128) &&
+        kernel_params.logits_stride > 131584 && kernel_params.logits_stride <= 1049088) {
+        selected_kernel_class = "PPUAdaptiveGroupedPagedMqaLogitsFP4";
+        const uint32_t rows = kernel_params.batch_size;
+        adaptive_row_policy = rows <= 8 ? 0 : rows <= 16 ? 1 : rows <= 256 ? 3 : 4;
+        kernel_template_args = fmt::format(", {}, {}, {}", tile.tb_per_cu,
+            wide_table_offset ? "uint64_t" : "uint32_t", adaptive_row_policy);
+        specialized_fp4_plan = true;
+    }
     if (not is_fp4)
         kernel_template_args = fmt::format(", {}, {}", tile.direct_k_scale, grouped);
-    else if (grouped)
+    else if (grouped && !specialized_fp4_plan)
         kernel_template_args = fmt::format(", {}", tile.tb_per_cu);
-    if (wide_table_offset)
+    if (wide_table_offset && !specialized_fp4_plan)
         kernel_template_args += is_fp4 and not grouped ? ", false, uint64_t" : ", uint64_t";
 
     const auto& args = typename Runtime::Args{
-        .launch_info = {include_header, kernel_class, element_qk, element_acc, element_logits, element_weights,
+        .launch_info = {include_header, selected_kernel_class, element_qk, element_acc, element_logits, element_weights,
                         next_n, num_heads, head_dim, page_kv, tile.split_kv, block_kv, tile.warp_kv,
                         tile.stage_q, tile.stage_k, tile.split_mblock, scale_mode, smem_size, num_threads, kernel_name,
                         kernel_template_args},
@@ -337,6 +387,8 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
         hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel);
 
         printf("[paged_mqa_logits%s:]\n", is_fp4 ? "_fp4" : "");
+        printf("kernel_class:%s\n", selected_kernel_class.c_str());
+        if (adaptive_row_policy >= 0) printf("adaptive_row_policy:%d\n", adaptive_row_policy);
         printf("kNumHeads:%d, kHeadDim:%d%s, kNextN:%d, PAGE_KV:%d, SPLIT_KV:%d\n", num_heads, head_dim,
                is_fp4 ? "(packed)" : "", next_n, page_kv, tile.split_kv);
         printf("ThreadblockShape[%d, %d], WarpShape[%d, %d], kNumQStages:%d, kNumKVStages:%d\n", block_kv,
@@ -347,6 +399,9 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
         printf("weights_bf16:%s\n", element_weights == "__ppu_bfloat16" ? "true" : "false");
         if (grouped)
             printf("schedule:request_grouped, block_q:%d\n", next_n);
+        if (is_fp4 && grouped && num_heads == 32)
+            printf("combined_page_copy:%d, register_ctas_per_cu:%d, independent_group_sync:%d\n",
+                   combined_page_enabled, register_ctas_per_cu, independent_groups_enabled);
         if (num_sms * tile.tb_per_cu != num_blocks) {
             printf("Warning: num_blocks(%d) differs from metadata plan: num_sms(%d) * scheduled_blocks_per_cu(%d) = %d\n",
                    num_blocks, num_sms, tile.tb_per_cu, num_sms * tile.tb_per_cu);
@@ -414,6 +469,7 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
             .metadata = reinterpret_cast<uint32_t*>(metadata.data_ptr()),
             .units = shared_rows ? nullptr : scratch + metadata_words,
             .suffix = shared_rows ? nullptr : reinterpret_cast<uint64_t*>(scratch + suffix_offset),
+            .context_hint = num_heads == 32 && page_kv == 64 && num_sms == 39,
         };
         const auto& runtime = compiler->build("attention_paged_mqa_logits_metadata_varlen",
                                               FP4VarlenMetadataRuntime::generate(args));
@@ -468,8 +524,38 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
 
     const bool is_int8_avg = is_avg and not is_fp4 and qk_dtype == torch::kInt8;
     // Grouped dispatch follows indices, never the opaque metadata shape.
-    const auto config = deep_gemm_mqa_common::get_paged_mqa_config(
-        next_n, page_kv, num_heads, head_dim, qk_dtype, is_fp4, indices.has_value());
+    auto config = deep_gemm_mqa_common::get_paged_mqa_config(
+        next_n, page_kv, num_heads, head_dim, qk_dtype, is_fp4, indices.has_value(), batch_size);
+    // Pipeline depth changes compute storage only; metadata keeps its split,
+    // query tile and six persistent workers. Short work avoids empty prefetches.
+    const int tuning_context = align(max_context_len,
+        deep_gemm_mqa_common::get_logits_stride_alignment(logits_dtype));
+    if (is_fp4 && config.grouped && num_heads == 32 && head_dim == 64 &&
+        page_kv == 64 && get_num_sms() == 39 && next_n == 1 &&
+        config.tile.stage_q == 1 && config.tile.stage_k == 4 &&
+        config.tile.warp_kv == 64 && config.tile.split_mblock &&
+        (config.tile.split_kv == 64 || config.tile.split_kv == 128) &&
+        batch_size >= 4 && batch_size <= 2048 &&
+        tuning_context >= 8192 && tuning_context <= 131584) {
+        if (batch_size == 4)
+            config.tile.stage_k = tuning_context <= 8192 ? 3 : 4;
+        else if (batch_size <= 8)
+            config.tile.stage_k = tuning_context <= 8192 ? 3 : 2;
+        else if (batch_size <= 16 ||
+                 (batch_size <= 128 && tuning_context <= 16384) ||
+                 (batch_size <= 256 && tuning_context <= 8192))
+            config.tile.stage_k = 2;
+    }
+    // A captured graph can reuse this capacity at short and long live lengths.
+    // For 33..64 rows, the standalone two-stage operator avoids the adaptive
+    // register frame and remains nonregressing across the calibrated lengths.
+    if (is_fp4 && config.grouped && num_heads == 32 && head_dim == 64 &&
+        page_kv == 64 && get_num_sms() == 39 && next_n == 1 &&
+        config.tile.stage_q == 1 && config.tile.stage_k == 4 &&
+        config.tile.warp_kv == 64 && config.tile.split_mblock && config.tile.split_kv == 128 &&
+        batch_size > 32 && batch_size <= 64 &&
+        tuning_context > 131584 && tuning_context <= 1049088)
+        config.tile.stage_k = 2;
     const bool grouped = config.grouped;
     const auto& tile = config.tile;
     if (grouped) {

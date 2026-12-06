@@ -278,9 +278,15 @@ template <uint32_t BlockQ> __device__ __forceinline__ uint32_t fp4_varlen_q_span
     return 1u << fp4_varlen_q_shift<BlockQ>(valid);
 }
 
+// The terminal boundary has source_q == nq, so schedulers do not consume
+// its kv_split. A flagged value there may carry the live-context maximum.
+static constexpr uint32_t kFP4VarlenContextHintFlag = 0x80000000u;
+static constexpr uint32_t kFP4VarlenContextHintMask = 0x7fffffffu;
+
 // Only CTA boundaries are returned. Scan request cost from the end so a
 // single CTA can find the next request head across tiles with bounded storage.
-template <uint32_t BlockQ, uint32_t SplitKV, uint32_t NumWorkers, uint32_t SingletonCostMultiplier, uint32_t SharedRows, uint32_t NumCUs = 0>
+template <uint32_t BlockQ, uint32_t SplitKV, uint32_t NumWorkers, uint32_t SingletonCostMultiplier,
+          uint32_t SharedRows, uint32_t NumCUs = 0, bool ContextHint = false>
 __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t *lengths, const uint32_t *indices,
                                                     FP4VarlenCTAStart *metadata, uint32_t *units,
                                                     uint64_t *suffix) {
@@ -289,6 +295,7 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
     // Charge H32 request setup before dividing the remaining work into KV tiles.
     constexpr uint64_t Startup = BlockQ == 4 ? 192 : 0;
     const uint32_t tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    uint32_t max_context = 0;
     __shared__ uint64_t warp_cost[Warps], carried_cost;
     __shared__ uint32_t warp_first[Warps], next_run;
     if constexpr (SharedRows > 0) {
@@ -347,7 +354,9 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
                 }
             }
             unit *= pack;
-            const uint32_t splits = math::ceil_div(lengths[end - 1], SplitKV);
+            const uint32_t live_context = lengths[end - 1];
+            if constexpr (ContextHint) max_context = max(max_context, live_context);
+            const uint32_t splits = math::ceil_div(live_context, SplitKV);
             cost = uint64_t((splits + pack - 1) >> shift) * unit + (splits ? Startup : 0);
             units[q] = unit;
         }
@@ -436,12 +445,29 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
         }
         metadata[worker] = FP4VarlenCTAStart{q, split};
     }
+    if constexpr (ContextHint) {
+#pragma unroll
+        for (uint32_t offset = 16; offset; offset >>= 1) {
+            const uint32_t next = __shfl_down_sync(0xffffffffu, max_context, offset);
+            if (lane + offset < 32) max_context = max(max_context, next);
+        }
+        if (!lane) warp_first[warp] = max_context;
+    }
     __syncthreads();
+    if constexpr (ContextHint) {
+        if (!tid) {
+#pragma unroll
+            for (uint32_t w = 0; w < Warps; ++w) max_context = max(max_context, warp_first[w]);
+            metadata[NumWorkers].kv_split = kFP4VarlenContextHintFlag | max_context;
+        }
+    }
 }
 
-// Owns worker permutation, request ranges and two-Q-block reuse windows.
-template <uint32_t BlockQ, uint32_t SplitKV, uint32_t BlockKV, uint32_t WorkersPerCU>
+// Owns worker permutation, request ranges and bounded resident-Q windows.
+template <uint32_t BlockQ, uint32_t SplitKV, uint32_t BlockKV, uint32_t WorkersPerCU,
+          uint32_t MaxResidentQBlocks = 2>
 struct FP4GroupedPagedScheduler {
+    static_assert(MaxResidentQBlocks == 1 || MaxResidentQBlocks == 2);
     const FP4VarlenCTAStart* starts;
     const uint32_t* indices;
     const uint32_t* lengths;
@@ -474,9 +500,10 @@ struct FP4GroupedPagedScheduler {
             if (begin < end) {
                 if (blocks > 1 || (BlockQ == 4 && valid == 3)) {
                     uint32_t source = q;
-                    for (uint32_t block = 0; block < blocks; block += 2) {
+                    for (uint32_t block = 0; block < blocks; block += MaxResidentQBlocks) {
                         const uint32_t count0 = base + (block < remainder);
-                        const uint32_t count1 = block + 1 < blocks ? base + (block + 1 < remainder) : 0;
+                        const uint32_t count1 = MaxResidentQBlocks == 2 && block + 1 < blocks
+                            ? base + (block + 1 < remainder) : 0;
                         on_request(FP4VarlenQBlock{source, count0, context, q},
                                    FP4VarlenQBlock{source + count0, count1, context, q}, begin, end);
                         source += count0 + count1;

@@ -880,7 +880,7 @@ def test_sparse_workspace():
 
 
 # Request-grouped FP4 regressions: keep broad shape/performance sweeps offline.
-def test_paged_fp4_varlen_metadata_scan():
+def test_paged_fp4_varlen_metadata_scan(h32_workers_per_cu=None):
     if not is_ppu1v5_device():
         return
     from bisect import bisect_right
@@ -944,7 +944,9 @@ def test_paged_fp4_varlen_metadata_scan():
         return torch.tensor(boundaries, dtype=torch.int32)
 
     sms = deep_gemm.get_num_sms()
-    for heads, block_q, split_kv, workers_per_cu in ((32, 4, 128, 5), (64, 2, 256, 3)):
+    if h32_workers_per_cu is None:
+        h32_workers_per_cu = 6 if sms == 39 else 5
+    for heads, block_q, split_kv, workers_per_cu in ((32, 4, 128, h32_workers_per_cu), (64, 2, 256, 3)):
         for nq in (255, 256, 257, 1023, 1024, 1025):
             ids = torch.empty(nq, dtype=torch.int32, device='cuda')
             lengths = torch.empty((nq, 1), dtype=torch.int32, device='cuda')
@@ -967,8 +969,17 @@ def test_paged_fp4_varlen_metadata_scan():
                 return deep_gemm.get_paged_mqa_logits_metadata(
                     lengths, 64, sms, indices=ids, metadata_extra=(1, heads, 128, torch.int8))
 
+            def check_metadata(actual, expected, phase):
+                host = actual.cpu()
+                word = int(host[-1, 1]) & 0xffffffff
+                if word & 0x80000000:
+                    assert heads == 32 and sms == 39
+                    assert (word & 0x7fffffff) == int(lengths.max().item())
+                    host[-1, 1] = 0
+                assert torch.equal(host, expected), (heads, nq, phase)
+
             expected = update(0)
-            assert torch.equal(schedule().cpu(), expected), (heads, nq, 'eager')
+            check_metadata(schedule(), expected, 'eager')
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 metadata = schedule()
@@ -976,15 +987,15 @@ def test_paged_fp4_varlen_metadata_scan():
                 expected = update(phase)
                 metadata.fill_(-1)
                 graph.replay()
-                assert torch.equal(metadata.cpu(), expected), (heads, nq, phase)
+                check_metadata(metadata, expected, phase)
     print('PASS grouped FP4 metadata scan and Graph replay', flush=True)
 
 
 class _PagedFP4VarlenCase:
-    def __init__(self, heads, page, context=4097):
+    def __init__(self, heads, page, context=4097, runs=None):
         self.heads, self.page, self.context = heads, page, context
         # H32 splits the 12-query request into (4, 4) and (4, 0) reuse windows.
-        self.runs = [1, 2, 3, 4, 5, 6, 9, 12]
+        self.runs = [1, 2, 3, 4, 5, 6, 9, 12] if runs is None else list(runs)
         self.nq = sum(self.runs)
         self.pages = (context + page - 1) // page
         self.ids = torch.empty(self.nq, device='cuda', dtype=torch.int32)
@@ -1039,7 +1050,9 @@ class _PagedFP4VarlenCase:
         assert not torch.isnan(diff) and diff < 1.5e-3, diff
 
 
-def _check_paged_fp4_varlen_graph_replay():
+def _check_paged_fp4_varlen_graph_replay(h32_workers_per_cu=None):
+    if h32_workers_per_cu is None:
+        h32_workers_per_cu = 6 if deep_gemm.get_num_sms() == 39 else 5
     torch.manual_seed(34)
     for heads in (32, 64):
         for page in (32, 64, 128):
@@ -1048,7 +1061,7 @@ def _check_paged_fp4_varlen_graph_replay():
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 meta, output = case.run()
-            workers_per_cu = 5 if heads == 32 else 3
+            workers_per_cu = h32_workers_per_cu if heads == 32 else 3
             assert meta.shape == (workers_per_cu * deep_gemm.get_num_sms() + 1, 2)
             # Changing run boundaries, lengths and page mappings must affect replay.
             for phase in (0, 1):

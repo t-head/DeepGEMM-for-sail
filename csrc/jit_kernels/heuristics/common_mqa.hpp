@@ -125,7 +125,7 @@ struct FP4PagedVarlenConfig {
     static constexpr bool kSplitMBlock = true;
 
     // Keep eight math warps per CTA for both supported head counts: H32
-    // uses split128, H64 split256. Their shared storage fits five/three
+    // uses split128, H64 split256. Their original storage fits five/three
     // resident blocks respectively; the schedule uses the same block counts.
     static constexpr uint32_t split_kv(uint32_t num_heads) {
         return kMathWarps * kWarpKV * num_heads / kQueryHeadRows;
@@ -141,8 +141,11 @@ struct FP4PagedVarlenConfig {
 
 static PagedTile get_fp4_varlen_tile(int num_heads) {
     using Config = FP4PagedVarlenConfig;
-    return {Config::kQStages, Config::kKVSlots, static_cast<int>(Config::split_kv(num_heads)), Config::kWarpKV,
-            Config::kSplitMBlock, static_cast<int>(Config::blocks_per_cu(num_heads))};
+    const bool calibrated_h32 = num_heads == 32 && deep_gemm::get_num_sms() == 39;
+    const int q_stages = calibrated_h32 ? 1 : Config::kQStages;
+    const int workers_per_cu = calibrated_h32 ? 6 : Config::blocks_per_cu(num_heads);
+    return {q_stages, Config::kKVSlots, static_cast<int>(Config::split_kv(num_heads)), Config::kWarpKV,
+            Config::kSplitMBlock, workers_per_cu};
 }
 
 // Dynamic shared memory of the paged kernel, mirroring `PPUPagedMqaLogits::SharedStorage`.
@@ -156,7 +159,8 @@ static int get_paged_smem_config(const PagedTile& tile, int block_n, int head_di
     const int smem_k_scale = block_m * tile.stage_k * 4;
     // Grouped FP4 caches only Q stage 0 scales.
     const int smem_q_scale = is_fp4 ? block_n * (grouped ? 1 : tile.stage_q) * 4 : 0;
-    const int smem_weight = block_n * tile.stage_q * weights_element_size;
+    const bool direct_grouped_weights = is_fp4 && grouped && block_n == 128 && tile.stage_q == 1;
+    const int smem_weight = direct_grouped_weights ? 16 : block_n * tile.stage_q * weights_element_size;
     return smem_q + smem_k + smem_k_scale + smem_q_scale + smem_weight;
 }
 
@@ -258,7 +262,7 @@ static PagedTile get_paged_mqa_logits_tile(int query_tiles, int mma_heads, int h
 }
 
 static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_heads, int head_dim, torch::ScalarType qk_dtype,
-                                          bool is_fp4, bool has_indices) {
+                                          bool is_fp4, bool has_indices, int query_rows = 0) {
     DG_HOST_ASSERT(page_kv == 32 or (page_kv > 0 and page_kv % 64 == 0));
     const bool is_fp8_h8 = qk_dtype == torch::kFloat8_e4m3fn and num_heads == 8;
     // H32/H64 FP8 and INT8 already have one block-table row per query.
@@ -274,6 +278,10 @@ static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_head
     PagedTile tile;
     if (grouped and is_fp4) {
         tile = get_fp4_varlen_tile(num_heads);
+        // Four query rows benefit from finer KV work partitions.
+        // Keep six workers and the opaque metadata shape unchanged.
+        if (num_heads == 32 && page_kv == 64 && deep_gemm::get_num_sms() == 39 && query_rows == 4)
+            tile.split_kv = 64;
     } else if (not is_fp4 and qk_dtype == torch::kInt8 and num_heads <= 8) {
         tile = get_int8_avg_paged_tile();
     } else if (is_fp8_h8 or (is_fp4 and num_heads == 8)) {
@@ -290,7 +298,7 @@ static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_head
 static PagedMetadataConfig get_paged_mqa_logits_metadata_config(
         int next_n, int page_kv, int num_heads, int head_dim, torch::ScalarType qk_dtype, int batch_size, int num_sms,
         bool is_fp4, bool has_indices) {
-    const auto config = get_paged_mqa_config(next_n, page_kv, num_heads, head_dim, qk_dtype, is_fp4, has_indices);
+    const auto config = get_paged_mqa_config(next_n, page_kv, num_heads, head_dim, qk_dtype, is_fp4, has_indices, batch_size);
     const int workers = num_sms * config.tile.tb_per_cu;
     const int block_q = config.grouped ? config.next_n : 0;
     if (config.grouped and is_fp4)
