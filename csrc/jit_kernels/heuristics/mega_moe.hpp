@@ -54,6 +54,7 @@ struct MegaMoEPhaseConfig {
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
+    bool share_copy_rows = false;
 };
 
 static constexpr int fp4_pre_dispatch_threads(int hidden) {
@@ -259,7 +260,15 @@ static MegaMoEL1Config tune_fused_l1(
             tile.k_tiles_per_flag /= 2;
         } else {
             tile.copy_blocks = groups;
-            if (bm < 128) tile.k_tiles_per_flag = k / tile.block_k;
+            if (bm < 128) {
+                tile.k_tiles_per_flag = k / tile.block_k;
+                // A three-row tail uses two bulk windows. Pair writers if the mean
+                // plus one standard deviation exceeds two rows per warp.
+                const int warps = (bm / tile.warp_m) * (tile.block_n / tile.warp_n);
+                const int headroom = 2 * warps - expected_m;
+                tile.share_copy_rows = groups > kMaxDefaultCopyBlocks && 2 * groups < tile.num_sms &&
+                                       (headroom < 0 || headroom * headroom < expected_m);
+            }
         }
         return tile;
     }

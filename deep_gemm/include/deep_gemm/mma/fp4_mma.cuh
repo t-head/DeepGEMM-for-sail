@@ -69,7 +69,7 @@ template <
   class SmemLayoutAtomSFB_,
   deep_gemm::FP4DynamicTileId kDynamicTileId = deep_gemm::FP4DynamicTileId::Disabled,
   uint32_t SfaScaleBlocks_ = 0,
-  bool WarpSpecialized_ = false>
+  bool WarpSpecialized_ = false, bool ShareRows = false>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -518,6 +518,9 @@ struct CollectiveMmaScaleFp4
             ks_loaded_k >= ks_next_bnd) {
           const uint32_t stripe_ready = ks_cur_stripe + 1;
           deep_gemm::comm::wait_copy_stripe(ks_flags, ks_generation, stripe_ready);
+          // Both row groups contribute to the first K tile.
+          if constexpr (ShareRows)
+            deep_gemm::comm::wait_copy_stripe(ks_flags + 1, ks_generation, stripe_ready);
           ++ks_cur_stripe;
           ks_next_bnd += ks_ktpf;
         }

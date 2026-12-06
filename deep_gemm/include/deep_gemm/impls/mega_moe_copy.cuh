@@ -270,7 +270,7 @@ __device__ __forceinline__ void copy_rank_rows(
 template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t BlockK,
           uint32_t KTilesPerFlag, uint32_t ShapeK, uint32_t NumThreads,
-          uint32_t TopK, class SchedulerArguments, class BeforePublish>
+          uint32_t TopK, bool ShareRows = false, class SchedulerArguments, class BeforePublish>
 __device__ void run_copy_block(
     const SchedulerArguments& sched, uint32_t total_m_blocks,
     char* smem_buf, uint32_t generation, uint32_t capacity, BeforePublish before_publish)
@@ -305,7 +305,13 @@ __device__ void run_copy_block(
 
     static_assert(NumThreads % 32 == 0, "bulk copy requires complete warps");
 
-    for (uint32_t mb = blockIdx.x; mb < total_m_blocks; mb += num_copy) {
+    // BM16 flag storage fits two words per BM32+ block with aligned rank pools.
+    static_assert(!ShareRows || (NumRanks >= 2 && BlockM >= 32 && kNumStripes == 1));
+    constexpr uint32_t writers = ShareRows ? 2 : 1;
+    // Pair the first and last copy_blocks CTAs using disjoint warp indices.
+    const uint32_t side = ShareRows && blockIdx.x >= gridDim.x - num_copy;
+    const uint32_t worker = side ? blockIdx.x - (gridDim.x - num_copy) : blockIdx.x;
+    for (uint32_t mb = worker; mb < total_m_blocks; mb += num_copy) {
         uint4 gl = (reinterpret_cast<const uint4*>(sched.copy_grouped_layout) + 1)[mb];
         uint32_t m_block_in_expert = mb - gl.z;
 
@@ -329,14 +335,14 @@ __device__ void run_copy_block(
                     local_block_dst, sched.sym_buffer.rank_idx,
                     stripe_int4s,
                     kRowVectors, stripe_col_start,
-                    kStripeVectors, threadIdx.x,
-                    NumThreads);
+                    kStripeVectors, threadIdx.x + side * NumThreads,
+                    writers * NumThreads);
             // Finish stripe stores before publishing readiness.
             __ppu_threadfence_uncache();
             __syncthreads();
             if (threadIdx.x == 0) {
                 before_publish(gl.x, ks + 1 == kNumStripes);
-                __stbl(const_cast<uint32_t*>(sched.copy_ready_flags + mb),
+                __stbl(const_cast<uint32_t*>(sched.copy_ready_flags + mb * writers + side),
                        (generation << 3) | (ks + 1u));
             }
         }
