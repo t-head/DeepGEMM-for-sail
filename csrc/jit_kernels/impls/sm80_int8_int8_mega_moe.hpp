@@ -119,7 +119,13 @@ public:
         const auto activation = a.activation == GatedActivation::SwiGLU ? "SwiGLU" :
             a.activation == GatedActivation::SiTU ? "SiTU" :
             a.activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" : "SwiGLUOAI";
-        const bool wait_scatter_pair = !kIsLinear1 && get_env<int>("DG_MEGAMOE_SCATTER_WAIT", 0) != 0;
+        const bool reduce_only = a.split_sync && std::strcmp(a.kernel_name, kReduceName) == 0;
+        int scatter_wait_kib = 0;
+        if (!kIsLinear1 && !reduce_only) {
+            const int threshold = get_env<int>("DG_MEGAMOE_SCATTER_WAIT_THRESHOLD", 2048);
+            scatter_wait_kib = get_env<int>("DG_MEGAMOE_SCATTER_WAIT", a.tokens >= threshold ? 1 : 0);
+            DG_HOST_ASSERT(threshold >= 0 && scatter_wait_kib >= 0);
+        }
         const int ktpf = [&] {
             if constexpr (kIsLinear1) return c.k_tiles_per_flag;
             else return 0;
@@ -128,7 +134,7 @@ public:
             "deep_gemm::MegaMoEInt8Kernel<{},{},{},{},{},{},{},{},{},{},deep_gemm::MegaMoEPhaseKind::{},{},{},{},{},{},{}u,deep_gemm::GatedActivation::{},{}u,{}u,{}u,{},static_cast<deep_gemm::Stage1RoutePolicy>({})>",
             kIsLinear1 ? a.intermediate * 2 : a.hidden, kIsLinear1 ? a.hidden : a.intermediate,
             c.block_m, c.block_n, c.block_k, c.warp_m, c.warp_n, a.groups, c.num_stages, Ranks,
-            kIsLinear1 ? "Linear1" : "Linear2", a.topk, ktpf, a.wide_scatter_offset, wait_scatter_pair,
+            kIsLinear1 ? "Linear1" : "Linear2", a.topk, ktpf, a.wide_scatter_offset, scatter_wait_kib,
             a.apply_clamp, a.activation_limit_bits, activation, a.beta_bits, a.linear_beta_bits,
             a.alpha_bits, a.fast_math, static_cast<int>(a.routes));
         mega::ReduceConfig reduce;
@@ -139,7 +145,6 @@ public:
                 printf("[%s] reduce column_splits:%d group_threads:%d\n",
                        a.kernel_name, reduce.column_splits, reduce.group_threads);
         }
-        const bool reduce_only = a.split_sync && std::strcmp(a.kernel_name, kReduceName) == 0;
         const std::string execute = kIsLinear1 ? "Kernel{}(params, smem);" : reduce_only ? fmt::format(
             "deep_gemm::mega_moe_int8_reduce_impl<Kernel,{},{},{},{},{},{},{}>(params, ids, weights, output, tokens, params.signals->scatter_writer_mask);",
             a.hidden, a.topk, a.groups, Ranks, is_bf16x8_aligned(a.reduce_output),

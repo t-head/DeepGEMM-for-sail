@@ -14,7 +14,7 @@ namespace deep_gemm {
 template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           int Groups, int Stages, int Ranks, MegaMoEPhaseKind Stage,
           int TopK, int KTilesPerFlag = 0, bool WideScatterOffset = false,
-          bool WaitScatterPair = false, bool ApplyClamp = false,
+          int ScatterWaitKiB = 0, bool ApplyClamp = false,
           uint32_t ActivationLimitBits = 0xffffffffu,
           GatedActivation Activation = GatedActivation::SwiGLU, uint32_t BetaBits = 0,
           uint32_t LinearBetaBits = 0, uint32_t AlphaBits = 0, bool FastMath = true,
@@ -58,7 +58,7 @@ struct MegaMoEInt8Kernel {
         cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<128>, float>,
         float, cutlass::bfloat16_t,
         cutlass::epilogue::thread::LinearCombination<cutlass::bfloat16_t, 16, float, float>,
-        Ranks, WideScatterOffset, false, WaitScatterPair>;
+        Ranks, WideScatterOffset, false, ScatterWaitKiB>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::SM80MegaMoEScheduler<N, K, BM, BN, Groups, Stage,
         Ranks, kIsLinear1 ? KTilesPerFlag : 0, TopK, sm80::Int8FusedDispatch<BK, Stages * (BM + BN) * BK, Routes>>;
@@ -73,11 +73,10 @@ template <class Kernel, int Hidden, int TopK, int Groups, int Ranks, bool kOutpu
 __device__ __forceinline__ void mega_moe_int8_reduce_impl(
         typename Kernel::Params const& params, const int64_t* ids, const float* weights,
         __ppu_bfloat16* output, int tokens, uint64_t writer_mask) {
-    moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Kernel::MaxThreadsPerBlock,
+    moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Ranks, Kernel::MaxThreadsPerBlock,
                         kColumnSplits, kReduceGroupThreads>(
         reinterpret_cast<const __ppu_bfloat16*>(params.scatter_buffer.base),
-        ids, weights, output, params.epilogue.token_capacity, Groups,
-        params.scatter_buffer.rank_idx, tokens, writer_mask);
+        ids, weights, output, params.epilogue.token_capacity, Groups, tokens, writer_mask);
 }
 
 template <class Kernel, int Hidden, int TopK, int Groups, int Ranks, bool kOutputAligned,

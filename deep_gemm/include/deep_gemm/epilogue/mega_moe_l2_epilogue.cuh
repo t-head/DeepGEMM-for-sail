@@ -42,7 +42,7 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    bool kWaitScatterPair = false>
+    int kScatterWaitKiB = 0>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -324,22 +324,17 @@ private:
             }
         }
 
+        // Bound each warp's scatter payload and drain partial groups at the subtile boundary.
+        constexpr int kRowsPerKiB = 1024 / (kSmemN * sizeof(ElementD));
+        constexpr int kRowsPerGroup = kScatterWaitKiB > 0 && kScatterWaitKiB <= kRowsPerSubtile / kRowsPerKiB
+            ? kScatterWaitKiB * kRowsPerKiB : kRowsPerSubtile;
         CUTLASS_PRAGMA_UNROLL
-        for (int row_base = 0; row_base < kSmemM;
-             row_base += 2 * kRowsPerIteration) {
-            const int rows[2] = {
-                row_lane + row_base,
-                row_lane + row_base + kRowsPerIteration};
-            const layout::TokenSrcMetadata infos[2] = {
-                metadata[row_base / kRowsPerIteration],
-                metadata[(row_base + kRowsPerIteration) /
-                         kRowsPerIteration]};
-
+        for (int base = 0; base < kRowsPerSubtile; base += kRowsPerGroup) {
             bool pending_remote = false;
             CUTLASS_PRAGMA_UNROLL
-            for (int pair = 0; pair < 2; ++pair) {
-                const int row = rows[pair];
-                const layout::TokenSrcMetadata token_info = infos[pair];
+            for (int i = base; i < base + kRowsPerGroup && i < kRowsPerSubtile; ++i) {
+                const int row = row_lane + i * kRowsPerIteration;
+                const layout::TokenSrcMetadata token_info = metadata[i];
                 const uint32_t expert_row = subtile_m_begin + row;
                 const uint32_t destination_rank = token_info.rank_idx;
                 if (row < kSmemM && expert_row < valid_rows) {
@@ -349,12 +344,12 @@ private:
                         destination +=
                             (static_cast<uint64_t>(token_info.topk_idx) *
                                  params_.token_capacity +
-                             token_info.token_idx) * N + column;
+                             token_info.token_idx) * N;
                     } else {
                         destination +=
                             (token_info.topk_idx *
                                  params_.token_capacity +
-                             token_info.token_idx) * N + column;
+                             token_info.token_idx) * N;
                     }
 
                     const auto* source = &shared_accumulator_stage(row, column);
@@ -373,37 +368,30 @@ private:
                             value.bf16[2] = __floats2bfloat162_rn(high.x, high.y);
                             value.bf16[3] = __floats2bfloat162_rn(high.z, high.w);
                         }
-                        if (destination_rank == scatter_buffer.rank_idx) {
-                            asm volatile(
-                                "ppu.st.global.bl.v4.b32 [%0], {%1, %2, %3, %4};"
-                                :: "l"(destination), "r"(value.packed.x),
-                                   "r"(value.packed.y), "r"(value.packed.z),
-                                   "r"(value.packed.w) : "memory");
-                        } else {
-                            __ppu_remote_store_bulk_volatile_b32x4(
-                                reinterpret_cast<volatile void*>(destination),
-                                *reinterpret_cast<uint4*>(&value.packed));
-                        }
+                        const auto packed = *reinterpret_cast<const uint4*>(&value.packed);
+                        if (destination_rank == scatter_buffer.rank_idx)
+                            __ppu_global_stbl_bulk_b32x4(destination, packed);
+                        else
+                            __ppu_remote_store_bulk_volatile_b32x4(destination, packed);
                     } else {
                         const float4 values = *reinterpret_cast<const float4*>(source);
                         const __ppu_bfloat162 low =
                             __floats2bfloat162_rn(values.x, values.y);
                         const __ppu_bfloat162 high =
                             __floats2bfloat162_rn(values.z, values.w);
-                        const int2 packed = {
-                            *reinterpret_cast<const int32_t*>(&low),
-                            *reinterpret_cast<const int32_t*>(&high)};
-                        asm volatile(
-                            "ppu.st.global.bl.v2.b32 [%0], {%1, %2};"
-                            :: "l"(destination), "r"(packed.x),
-                               "r"(packed.y) : "memory");
+                        const uint2 packed = {
+                            *reinterpret_cast<const uint32_t*>(&low),
+                            *reinterpret_cast<const uint32_t*>(&high)};
+                        if (destination_rank == scatter_buffer.rank_idx)
+                            __ppu_global_stbl_bulk_b32x2(destination, packed);
+                        else
+                            __ppu_remote_store_bulk_volatile_b32x2(destination, packed);
                     }
-                    if constexpr (kWaitScatterPair)
+                    if constexpr (kScatterWaitKiB > 0)
                         pending_remote |= destination_rank != scatter_buffer.rank_idx;
                 }
             }
-            // Opt-in pacing applies to every remote row pair, independent of EP or tile width.
-            if constexpr (kWaitScatterPair) {
+            if constexpr (kScatterWaitKiB > 0) {
                 if (pending_remote)
                     __ppu_wait_remote_vstcnt(0);
             }
@@ -416,35 +404,46 @@ private:
 
 }  // namespace deep_gemm::epilogue
 
-#ifndef DG_MEGAMOE_OWNER_MODE
-#define DG_MEGAMOE_OWNER_MODE 0
-#endif
-
-#ifndef DG_MEGAMOE_OWNER_READER_OPT
-#define DG_MEGAMOE_OWNER_READER_OPT 1
-#endif
-
 namespace deep_gemm {
 
-template <bool kBulkRemote>
+template <bool kPaired128>
 __device__ __forceinline__ int4 moe_reduce_load(
-        const __ppu_bfloat16* source, bool remote) {
-    if constexpr (kBulkRemote) {
-        if (remote) {
-            const uint4 bulk = __ppu_global_ldbl_bulk_b32x4(source);
-            return *reinterpret_cast<const int4*>(&bulk);
-        }
+        const __ppu_bfloat16* source, bool wide_writer) {
+    const int lane = threadIdx.x % 32;
+    const auto* base = source - lane * 8;
+    if constexpr (!kPaired128) {
+        const uint4 bulk = __ppu_global_ldbl_bulk_b32x4(base);
+        return *reinterpret_cast<const int4*>(&bulk);
     }
-    return __ldbl(reinterpret_cast<const int4*>(source));
+    if (!wide_writer) {
+        // Each lane owns four BF16 values in each of two adjacent 128-column tiles.
+        const uint2 low = __ppu_global_ldbl_bulk_b32x2(base);
+        const uint2 high = __ppu_global_ldbl_bulk_b32x2(base + 128);
+        return int4{int(low.x), int(low.y), int(high.x), int(high.y)};
+    }
+    // Mixed widths: remap a BN256 writer's eight contiguous values to the paired layout.
+    const uint4 v = __ppu_global_ldbl_bulk_b32x4(base);
+    int4 result;
+    auto* pairs = reinterpret_cast<int2*>(&result);
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int src = half * 16 + lane / 2;
+        const int a = __shfl_sync(0xffffffffu, v.x, src);
+        const int b = __shfl_sync(0xffffffffu, v.y, src);
+        const int c = __shfl_sync(0xffffffffu, v.z, src);
+        const int d = __shfl_sync(0xffffffffu, v.w, src);
+        pairs[half] = lane & 1 ? int2{c, d} : int2{a, b};
+    }
+    return result;
 }
 
-template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kBulkRemote,
+template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
           int kThreads, int kColumnSplits = 1>
 __device__ __forceinline__ void moe_reduce_token(
         const __ppu_bfloat16* __restrict__ input,
         __ppu_bfloat16* __restrict__ output,
         const int64_t (&slots)[kTopK], const float (&weights)[kTopK],
-        const bool (&remote_slots)[kTopK], int token, int column_part, unsigned int reduce_thread) {
+        const bool (&wide_slots)[kTopK], int token, int column_part, unsigned int reduce_thread) {
     constexpr int kVector = sizeof(int4) / sizeof(__ppu_bfloat16);
     constexpr int kStride = kThreads * kVector;
     constexpr int kColumns = kHidden / kColumnSplits;
@@ -458,8 +457,8 @@ __device__ __forceinline__ void moe_reduce_token(
             if constexpr (kCheckInvalid) {
                 if (slots[index] < 0) continue;
             }
-            inputs[index] = moe_reduce_load<kBulkRemote>(
-                input + slots[index] * kHidden + column, remote_slots[index]);
+            inputs[index] = moe_reduce_load<kPaired128>(
+                input + slots[index] * kHidden + column, wide_slots[index]);
         }
         float accumulator[kVector] = {0.0f};
         #pragma unroll
@@ -481,29 +480,43 @@ __device__ __forceinline__ void moe_reduce_token(
             pairs[pair] = __floats2bfloat162_rn(
                 accumulator[2 * pair], accumulator[2 * pair + 1]);
         }
-        tix::store_bf16x8<kOutputAligned>(output + static_cast<int64_t>(token) * kHidden + column, packed_output);
+        auto* dst = output + static_cast<int64_t>(token) * kHidden + column;
+        if constexpr (!kPaired128) {
+            tix::store_bf16x8<kOutputAligned>(dst, packed_output);
+        } else {
+            dst -= (threadIdx.x % 32) * 4;
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                if constexpr (kOutputAligned)
+                    *reinterpret_cast<int2*>(dst + half * 128) = reinterpret_cast<const int2*>(&packed_output)[half];
+                else
+                    for (int i = 0; i < 4; ++i)
+                        dst[half * 128 + i] = reinterpret_cast<const __ppu_bfloat16*>(&packed_output)[half * 4 + i];
+            }
+        }
     }
 }
 
 // GEMM2 scatter completes peer synchronization before this weighted reduction.
-template <bool kOutputAligned, int kTopK, int kHidden, bool kBulkRemote, int kThreads, int kColumnSplits = 1>
+template <bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
+          int kThreads, int kColumnSplits = 1>
 __device__ __forceinline__ void moe_reduce_impl(
         const __ppu_bfloat16* __restrict__ input,
         const int64_t* __restrict__ topk_indices,
         const float* __restrict__ topk_weights,
         __ppu_bfloat16* __restrict__ output,
-        int max_m, int local_experts, int rank_idx, int token, int column_part, uint64_t writer_mask, unsigned int reduce_thread) {
+        int max_m, int local_experts, int token, int column_part, uint64_t writer_mask, unsigned int reduce_thread) {
     static_assert(kThreads % 32 == 0);
     static_assert(kHidden % kColumnSplits == 0 && (kHidden / kColumnSplits) % 256 == 0,
                   "each column split must contain complete 256-element warp rows");
     int64_t slots[kTopK];
     float weights[kTopK];
-    bool remote_slots[kTopK];
+    bool wide_slots[kTopK];
     bool all_valid = true;
-    // Expert IDs are contiguous within each rank. Reuse the local interval
-    // across TopK instead of dividing every expert ID by local_experts.
-    const int local_expert_begin = rank_idx * local_experts;
-    const int local_expert_end = local_expert_begin + local_experts;
+    // Only mixed widths require a per-route lookup of the expert's rank.
+    auto is_wide = [&](int expert) {
+        return !kPaired128 || (writer_mask && ((writer_mask >> (expert / local_experts)) & 1));
+    };
     // Publication validates each int64 route before storing an in-range ID or -1.
     int32_t expert_ids[kTopK];
     bool metadata_valid = true;
@@ -519,18 +532,10 @@ __device__ __forceinline__ void moe_reduce_impl(
         for (int index = 0; index < kTopK; ++index) {
             slots[index] = index * static_cast<int64_t>(max_m) + token;
             weights[index] = __ldg(topk_weights + token * kTopK + index);
-            remote_slots[index] = kBulkRemote &&
-                (expert_ids[index] < local_expert_begin || expert_ids[index] >= local_expert_end);
-#if DG_MEGAMOE_OWNER_MODE
-#if DG_MEGAMOE_OWNER_READER_OPT
-            // Uniform all-bulk launches need no per-route owner calculation.
-            if (writer_mask != UINT64_MAX && remote_slots[index])
-#endif
-                remote_slots[index] &= ((writer_mask >> (expert_ids[index] / local_experts)) & 1) != 0;
-#endif
+            wide_slots[index] = is_wide(expert_ids[index]);
         }
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits>(
-            input, output, slots, weights, remote_slots, token, column_part, reduce_thread);
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
         return;
     }
     #pragma unroll
@@ -539,20 +544,7 @@ __device__ __forceinline__ void moe_reduce_impl(
             __ldg(topk_indices + token * kTopK + index));
         const bool valid = expert >= 0;
         all_valid &= valid;
-        if constexpr (kBulkRemote) {
-            remote_slots[index] = valid &&
-                (expert < local_expert_begin || expert >= local_expert_end);
-        } else {
-            remote_slots[index] = false;
-        }
-#if DG_MEGAMOE_OWNER_MODE
-#if DG_MEGAMOE_OWNER_READER_OPT
-        if (writer_mask != UINT64_MAX && remote_slots[index])
-#else
-        if (valid)
-#endif
-            remote_slots[index] &= ((writer_mask >> (expert / local_experts)) & 1) != 0;
-#endif
+        wide_slots[index] = valid && is_wide(expert);
         slots[index] = valid
             ? index * static_cast<int64_t>(max_m) + token
             : -1;
@@ -563,21 +555,20 @@ __device__ __forceinline__ void moe_reduce_impl(
 
     // Skip invalid slots before loading scatter data, even when their weight is zero.
     if (all_valid) {
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits>(
-            input, output, slots, weights, remote_slots, token, column_part, reduce_thread);
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
     } else {
-        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits>(
-            input, output, slots, weights, remote_slots, token, column_part, reduce_thread);
+        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
     }
 }
 
 // Distribute token/column tasks across warp-aligned groups for every operand type.
-template <bool kOutputAligned, int kTopK, int kHidden, int kCtaThreads,
+template <bool kOutputAligned, int kTopK, int kHidden, int kRanks, int kCtaThreads,
           int kColumnSplits = 1, int kReduceGroupThreads = 0>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
-        __ppu_bfloat16* output, int token_capacity, int local_experts, int rank_idx,
-        int tokens, uint64_t writer_mask) {
+        __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask) {
     constexpr int kReduceThreads = kReduceGroupThreads > 0 ? kReduceGroupThreads : kCtaThreads;
     static_assert(kReduceThreads % 32 == 0 && kCtaThreads % kReduceThreads == 0);
     constexpr int kTokenGroups = kCtaThreads / kReduceThreads;
@@ -588,16 +579,22 @@ __device__ __forceinline__ void moe_reduce_dispatch(
         // Group boundaries are warp-aligned; keep token metadata and owner decisions scalar.
         token_group = __ppu_read_firstlane(threadIdx.x / kReduceThreads);
     }
-    if (kColumnSplits == 1 || reduce_thread * 8 < kHidden / kColumnSplits) {
+    if (kColumnSplits != 1 && reduce_thread * 8 >= kHidden / kColumnSplits)
+        return;
+    auto reduce = [&](auto paired, uint64_t wide_writers) {
         for (int work = blockIdx.x * kTokenGroups + token_group;
              work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
-            moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits>(
-                input,
-                ids, weights, output,
-                token_capacity, local_experts,
-                rank_idx, work / kColumnSplits, work % kColumnSplits, writer_mask, reduce_thread);
+            moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits>(
+                input, ids, weights, output, token_capacity, local_experts,
+                work / kColumnSplits, work % kColumnSplits, wide_writers, reduce_thread);
         }
-    }
+    };
+    // The barrier sets unused bits to one. Mask them out so all-BN128 groups get zero.
+    constexpr uint64_t kActiveRanks = UINT64_MAX >> (64 - kRanks);
+    if (writer_mask == UINT64_MAX)
+        reduce(std::false_type{}, writer_mask);
+    else
+        reduce(std::true_type{}, writer_mask & kActiveRanks);
 }
 
 }  // namespace deep_gemm

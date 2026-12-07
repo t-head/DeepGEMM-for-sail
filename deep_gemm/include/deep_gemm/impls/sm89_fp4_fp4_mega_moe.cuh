@@ -288,11 +288,11 @@ template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
 __device__ __forceinline__ void mega_moe_reduce(
         const layout::SymBuffer<Ranks>& scatter_buffer, uint32_t token_capacity,
         const MegaMoEReduceParams& reduce, uint64_t writer_mask) {
-    moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Kernel::MaxThreadsPerBlock,
+    moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Ranks, Kernel::MaxThreadsPerBlock,
                         kColumnSplits, kReduceGroupThreads>(
         scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>(),
         reduce.ids, reduce.weights, static_cast<__ppu_bfloat16*>(reduce.output),
-        static_cast<int>(token_capacity), Groups, scatter_buffer.rank_idx, reduce.tokens, writer_mask);
+        static_cast<int>(token_capacity), Groups, reduce.tokens, writer_mask);
 }
 
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
