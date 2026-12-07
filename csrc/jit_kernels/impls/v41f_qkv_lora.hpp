@@ -123,14 +123,20 @@ static_assert(Projection::SharedStorageSize <= {});
     sizeof(V41fProjectionArgs), args.launch_args.block_dim.x, args.launch_args.smem_size);
         if constexpr (Cooperative) {
             return code + fmt::format(R"(
+#include <deep_gemm/common/api_builtin.cuh>
+#if DG_PPU_HAS_SDK_23_API
+#include <sail/cooperative_groups.h>
+#else
 #include <cooperative_groups.h>
+namespace sail {{ namespace cooperative_groups = ::cooperative_groups; }}
+#endif
 #include <deep_gemm/impls/ppu_v41f_qkv_lora.cuh>
 static_assert(sizeof(V41fQkvRowsArgs) == {});
 extern "C" __global__ __launch_bounds__(Projection::MaxThreadsPerBlock, 1)
 void ppu_v41f_projection_rows(V41fProjectionArgs projection, V41fQkvRowsArgs rows) {{
     extern __shared__ char smem[];
     Projection::run(projection, smem);
-    cooperative_groups::this_grid().sync();
+    sail::cooperative_groups::this_grid().sync();
     const int rows_per_cta = blockDim.x / 64;
     for (int row = blockIdx.x * rows_per_cta + threadIdx.x / 64;
          row < rows.m; row += gridDim.x * rows_per_cta)
