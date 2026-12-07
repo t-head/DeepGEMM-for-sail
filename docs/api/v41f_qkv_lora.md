@@ -90,6 +90,20 @@ output channel. Callers moving from upstream need to prepare operands in
 the FP32 scale layout. The SWA cache retains its packed UE8M0 format, which
 is shared with the attention reader.
 
+## Uniform FP8 SWA variant
+
+`deep_gemm.experimental.v41f_qkv_lora_uniform_fp8` takes the same projection
+arguments, but uses an E4M3FN cache view of shape
+`[pages, slots_per_page, 1, 512]` with a 512-byte slot stride. KV is normalized
+and rotated in FP32, rounded to BF16, and converted to E4M3FN at scale 1. No
+scale bytes are written. This variant uses the supplied Q-A RMSNorm weight
+without doubling it, and rounds the normalized Q-A to BF16 before quantization.
+
+Set `skip_slot_zero=True` for a pool with a reserved dummy slot 0; negative
+and out-of-capacity locations also skip writes. The Q output is unchanged by
+which slots are written. Use this variant only with an attention reader
+configured for uniform FP8.
+
 ## Caller integration
 
 Select Mega-mHC's FP8 output `(y_fp8, y_token_sf)`. For the 64 main Q heads,
@@ -135,6 +149,19 @@ QKV-A and row processing into one kernel for `129 <= M <= 320` or
 `385 <= M <= 511`. Compiled occupancy sizes the cooperative grid.
 The two GEMMs specialize their N and K at compilation.
 
+On the 512-byte uniform-FP8 cache path, call
+`experimental.v41f_qkv_lora_uniform_fp8_packet_q_b` with the same arguments
+when the 32,768 Q-B weight rows and scales were prepared with
+`prepare_q_b_packet_weights`. It uses the packet Q-B GEMM to write BF16
+queries directly in MegaAttention's projected order. No output reindexing is
+needed. For a combined projection, append 4,096 **unpermuted** indexer rows
+and scales to the prepared main weights and pass a separate, contiguous
+BF16 `index_q[M,4096]` output. The same GEMM writes the indexer columns in
+their original order without an intermediate copy. The two output buffers
+must not overlap. The QKV-A projection, row processing, and 512-byte SWA store are
+identical to `v41f_qkv_lora_uniform_fp8`. Pass ordinary projected-order
+weights to the original uniform-FP8 entry point.
+
 Set `DG_V41F_QKV_LORA_GENERAL=1` to disable tuned tile overrides and dense
 shape-to-tile lookup tables. For Q-B above 128 tokens, the general heuristic
 uses a single M tile where weight loads dominate. At larger M it ranks tiles
@@ -168,6 +195,8 @@ are outside the record's scope.
 The replay device selects its own plan. Both Q widths and the three-kernel
 path can be replayed on M890. Use a cooperative M890 with 39 configured
 tensor CUs and an M in the intervals above to replay the two-kernel path.
+Uniform FP8 records include `cache_slot_bytes:512` and `skip_slot_zero`; a record
+without these fields uses the original 528-byte layout.
 The [operator tests](../../tests/test_v41f_qkv_lora.py) cover the general
 plan, Graph replay, a custom cache layout and epsilon, Mega-mHC integration,
 and the FP32 overflow fallback.
