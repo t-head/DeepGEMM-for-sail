@@ -26,6 +26,7 @@ struct MegaMhcConfig {
     bool tc01_round_b = false;
     int tc01_pre_chunk = 1024;
     int tc01_stages = 2;
+    bool store_fp4 = false;
 };
 
 struct MegaMhcPlan {
@@ -103,7 +104,7 @@ static int select_normal_splits(int tokens, int hidden, bool ring, int fallback,
 static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sms, int tensor_cu_count,
                                        bool tc01, bool store_bf16, bool store_fp8,
                                        int shared_sf_block_m, bool per_token_fp8,
-                                       int physical_sms, bool shifted) {
+                                       int physical_sms, bool shifted, bool store_fp4 = false) {
     const int sms = tc01 && !shifted ? std::min(num_sms, tensor_cu_count) : num_sms;
     DG_HOST_ASSERT(t > 0 and sms > 0);
     if (tc01) {
@@ -169,6 +170,7 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         c.vector_coefficients = true;
         c.store_bf16 = store_bf16;
         c.store_fp8 = store_fp8;
+        c.store_fp4 = store_fp4;
         c.shared_sf_block_m = shared_sf_block_m;
         c.per_token_fp8 = per_token_fp8;
         c.shifted = true;
@@ -181,6 +183,48 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         plan.num_partials = ceil_div<int64_t>(t, 64) * kDecodeSplits * 64 * 33 +
                             (align<int64_t>(t, kDecodeTileM) - t) * 5 * h / 2;
         return plan;
+    }
+    // Cooperative TileM=64 shifted compact-K path (128 threads, 28 KB SMEM, 6 CTAs/SM):
+    // halves fn weight traffic and pairs 2 tokens per Norm CTA for 2-group (M=97..128) and 3-4 group (M=161..256).
+    if (shifted && iterations == 20 && h == 5120 && ((t > 96 && t <= 128) || (t > 160 && t <= 256))) {
+        constexpr int kHighMTileM = 64;
+        const int hm_groups = ceil_div(t, kHighMTileM);
+        const int hm_max_splits = std::min(160, (sms * 6) / hm_groups);
+        if (hm_max_splits >= 48) {
+            int hm_splits = hm_max_splits;
+            if (hm_groups == 4 && hm_max_splits >= 58) hm_splits = 58;
+            else if (hm_groups == 3 && hm_max_splits >= 64) hm_splits = 64;
+            else if (hm_groups == 2 && hm_max_splits >= 96) hm_splits = 96;
+            else if (hm_groups == 2 && hm_max_splits >= 58) hm_splits = 58;
+            else if (hm_splits % 2 != 0) --hm_splits;
+            MegaMhcPlan plan{};
+            auto& c = plan.config;
+            c.hidden = h;
+            c.splits = hm_splits;
+            c.iterations = iterations;
+            c.tile_m = kHighMTileM;
+            c.task_splits = 1;
+            c.full_rows = false;
+            c.single = true;
+            c.local = true;
+            c.tail_rows = (t % kHighMTileM != 0);
+            c.tail_tokens = (t % (kHighMTileM / 8) != 0);
+            c.vector_coefficients = true;
+            c.store_bf16 = store_bf16;
+            c.store_fp8 = store_fp8;
+            c.store_fp4 = store_fp4;
+            c.shared_sf_block_m = shared_sf_block_m;
+            c.per_token_fp8 = per_token_fp8;
+            c.shifted = true;
+            c.stream_chunk = 0;
+            c.compact_k = true;
+            plan.launch_args = {dim3(hm_groups, hm_splits), dim3(128), 0};
+            plan.num_sms = sms;
+            plan.num_counters = hm_groups + 4;
+            plan.num_partials = ceil_div<int64_t>(t, 64) * hm_splits * 64 * 26 +
+                                (align<int64_t>(t, kHighMTileM) - t) * 5 * h / 2;
+            return plan;
+        }
     }
     constexpr int kGeneralCtasPerSm = 4, kRingCtasPerSm = 8, kCompactCtasPerSm = 12;
     constexpr int kRingTileM = 32;
@@ -196,7 +240,7 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
     const int normal_groups = ceil_div(t, kRingTileM);
     const int compact_splits = compact_slots / normal_groups;
     const int k_tiles = h / 64;
-    const bool normal_compact_k = ring_size && !shifted && h == 4096 && store_bf16 && !store_fp8 &&
+    const bool normal_compact_k = ring_size && !shifted && h == 4096 && store_bf16 && !store_fp8 && !store_fp4 &&
                            compact_splits >= 20 && compact_splits <= 24 &&
                            2 * ceil_div(2 * k_tiles, splits) - ceil_div(2 * k_tiles, compact_splits) >= 3;
     const int shifted_compact_max = std::min(160, compact_slots / normal_groups);
@@ -207,7 +251,7 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
     const bool shifted_single_split = ring_size && shifted && iterations == 20 &&
                                       (shifted_compact_k || (splits >= 8 && splits <= 80 && normal_groups * splits <= single_slots));
     const bool single_split = compact_k || shifted_single_split ||
-                              (ring_size && !shifted && h == 4096 && store_bf16 && !store_fp8 &&
+                              (ring_size && !shifted && h == 4096 && store_bf16 && !store_fp8 && !store_fp4 &&
                                splits >= 10 && splits <= 22 && normal_groups * (splits / 2) <= single_slots);
     if (shifted_compact_k) {
         const int cap = std::min(t <= 96 ? 160 : 80, shifted_compact_max);
@@ -217,7 +261,7 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         if (cs % 2 != 0 && cs + 1 <= cap) ++cs;
         // Align CTA counts to CU waves to avoid partial trailing waves and trim Mix reduction cost.
         if (sms == 39) {
-            if (normal_groups == 4 && shifted_compact_max >= 58) cs = 58;
+            if (normal_groups == 4 && shifted_compact_max >= 64) cs = 64;
             else if (normal_groups == 5 && shifted_compact_max >= 54) cs = 54;
             else if (normal_groups == 6 && shifted_compact_max >= 52) cs = 52;
             else if (normal_groups == 8 && shifted_compact_max >= 48) cs = 48;
@@ -252,22 +296,79 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         if (100 * fine_waves * ceil_div(80, splits) <
             98 * pair_waves * ceil_div(160, splits)) task_splits = 1;
     }
-    const bool fn_bf16 = single && shifted && iterations == 20 && !local && !compact_k && t >= 2048;
+    const bool fn_bf16 = single && shifted && iterations == 20 && !compact_k && h == 5120 && t >= 2048;
+    if (fn_bf16) {
+        constexpr int kPrefillTileM = 32;
+        const int pf_groups = ceil_div(t, kPrefillTileM);
+        const int pf_slots = sms * 8;
+        int pf_splits = 4;
+        // Select K-split count minimizing wave-quantized critical-path K-tiles (+ per-wave overhead).
+        int best_cost = INT_MAX;
+        for (int s_cand : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            const int w = ceil_div(pf_groups * s_cand, pf_slots);
+            const int cost = w * (ceil_div(80, s_cand) + 1);
+            if (cost < best_cost) {
+                best_cost = cost;
+                pf_splits = s_cand;
+            }
+        }
+        const bool use_256_triple_finish = store_fp8 && per_token_fp8 && store_fp4;
+        const bool use_32w_finish = store_fp8 && per_token_fp8;
+        MegaMhcPlan plan{};
+        auto& c = plan.config;
+        c.hidden = h;
+        c.splits = pf_splits;
+        c.iterations = iterations;
+        c.tile_m = kPrefillTileM;
+        c.task_splits = 1;
+        c.full_rows = (t % 64 == 0);
+        c.single = true;
+        c.local = false;
+        c.tail_rows = (t % kPrefillTileM != 0);
+        c.tail_tokens = false;
+        c.vector_coefficients = true;
+        c.store_bf16 = store_bf16;
+        c.store_fp8 = store_fp8;
+        c.store_fp4 = store_fp4;
+        c.shared_sf_block_m = shared_sf_block_m;
+        c.per_token_fp8 = per_token_fp8;
+        c.shifted = true;
+        c.stream_chunk = 0;
+        c.compact_k = false;
+        c.per_group_barrier = false;
+        c.fn_bf16 = true;
+        plan.launch_args = {dim3(pf_groups, pf_splits), dim3(128), 0};
+        const int triple_grid = std::min(sms * (t >= 8192 ? 4 : 8), ceil_div(t, 8));
+        const int fp4_only_grid = std::min(sms * (t >= 16384 ? 8 : 32), ceil_div(t, 4));
+        plan.finish_launch = use_256_triple_finish
+            ? LaunchArgs{dim3(triple_grid), dim3(256), 0}
+            : (store_fp4 && !store_fp8)
+            ? LaunchArgs{dim3(fp4_only_grid), dim3(128), 0}
+            : LaunchArgs{dim3(std::min(sms * (use_32w_finish ? 32 : 16), ceil_div(t, 4))),
+                         dim3(use_32w_finish ? 128 : 64), 0};
+        plan.num_sms = sms;
+        plan.num_counters = 0;
+        plan.num_partials = ceil_div<int64_t>(t, 64) * pf_splits * 64 * 26;
+        return plan;
+    }
     const int effective_slots = local ? single_slots : ring_slots;
     const int total_tasks = groups * (splits / task_splits);
     const int waves = ceil_div(total_tasks, effective_slots);
     const int rem = total_tasks % effective_slots;
-    const bool per_group_barrier = single && shifted && !local &&
+    const bool per_group_barrier = single && shifted && !local && !fn_bf16 &&
         waves <= 3 && rem > 0 && rem * 10 <= effective_slots * 9;
     const int general_blocks = ceil_div(t, kMegaMhcGeneralTileM);
     const int grid_x = stream_k ? single_slots : local ? groups :
                        single ? std::min(groups * (splits / task_splits), effective_slots) :
                                 std::min(general_blocks * splits, general_slots);
+    MegaMhcConfig cfg{
+        h, splits, iterations, kRingTileM, task_splits, t % 64 == 0,
+        single, local, t % kRingTileM != 0, t % (kRingTileM / 8) != 0, local || t != 1248,
+        store_bf16, store_fp8, shared_sf_block_m, per_token_fp8, shifted, chunk, compact_k, per_group_barrier,
+        fn_bf16};
+    cfg.store_fp4 = store_fp4;
     return {
-        {h, splits, iterations, kRingTileM, task_splits, t % 64 == 0,
-         single, local, t % kRingTileM != 0, t % (kRingTileM / 8) != 0, local || t != 1248,
-         store_bf16, store_fp8, shared_sf_block_m, per_token_fp8, shifted, chunk, compact_k, per_group_barrier,
-         fn_bf16},
+        cfg,
         {dim3(grid_x, local && !stream_k ? splits / task_splits : 1),
          dim3(single ? kRingTileM * 2 : 128), 0}, sms,
         ceil_div<int64_t>(t, ring ? kRingTileM : kMegaMhcGeneralTileM) + 4,
