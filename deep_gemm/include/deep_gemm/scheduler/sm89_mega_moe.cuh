@@ -190,7 +190,7 @@ template <uint32_t SHAPE_N_, uint32_t SHAPE_K_,
           uint32_t BLOCK_M_, uint32_t BLOCK_N_, uint32_t kNumGroups_,
           MegaMoEPhaseKind Stage, uint32_t kNumRanks_,
           uint32_t kNumCopyBlocks_ = 0, uint32_t kKTilesPerFlag_ = 0,
-          uint32_t kSourceCapacity_ = 1, uint32_t kNumTopK_ = 1,
+          uint32_t kNumTopK_ = 1,
           uint32_t kGroupSpan = 2>
 struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
     static constexpr uint32_t SHAPE_N = SHAPE_N_;
@@ -201,7 +201,6 @@ struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
     static constexpr uint32_t kNumRanks = kNumRanks_;
     static constexpr uint32_t kNumCopyBlocks = kNumCopyBlocks_;
     static constexpr uint32_t kKTilesPerFlag = kKTilesPerFlag_;
-    static constexpr uint32_t kSourceCapacity = kSourceCapacity_;
     static constexpr uint32_t kNumTopK = kNumTopK_;
     static constexpr GemmType GEMM_TYPE = GemmType::MegaMoE;
     static constexpr bool kIsMegaMoE = true;
@@ -319,9 +318,9 @@ template <uint32_t N, uint32_t K, uint32_t BlockM, uint32_t BlockN,
           uint32_t Groups, uint32_t Ranks, uint32_t GroupSpan = 2>
 struct RoutedMegaMoEScheduler
     : SM89MegaMoEScheduler<N, K, BlockM, BlockN, Groups,
-                          MegaMoEPhaseKind::Linear2, Ranks, 0, 0, 1, 1, GroupSpan> {
+                          MegaMoEPhaseKind::Linear2, Ranks, 0, 0, 1, GroupSpan> {
     using Base = SM89MegaMoEScheduler<N, K, BlockM, BlockN, Groups,
-                                    MegaMoEPhaseKind::Linear2, Ranks, 0, 0, 1, 1, GroupSpan>;
+                                    MegaMoEPhaseKind::Linear2, Ranks, 0, 0, 1, GroupSpan>;
     using Params = typename Base::Params;
     static constexpr GemmType GEMM_TYPE = GemmType::MGroupedNoPad;
     static constexpr bool kIsMegaMoE = false;  // Uses the routed transport, not FP4's fused copy protocol.

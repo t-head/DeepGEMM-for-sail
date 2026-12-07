@@ -17,7 +17,7 @@ template <uint32_t SHAPE_N_, uint32_t SHAPE_K_,
           uint32_t BLOCK_M_, uint32_t BLOCK_N_, uint32_t kNumGroups_,
           MegaMoEPhaseKind Stage, uint32_t kNumRanks_,
           uint32_t kKTilesPerFlag_ = 0,
-          uint32_t kSourceCapacity_ = 1, uint32_t kNumTopK_ = 1,
+          uint32_t kNumTopK_ = 1,
           class Dispatch_ = void>
 struct SM80MegaMoEScheduler {
     using Dispatch = Dispatch_;
@@ -28,7 +28,6 @@ struct SM80MegaMoEScheduler {
     static constexpr uint32_t kNumGroups = kNumGroups_;
     static constexpr uint32_t kNumRanks = kNumRanks_;
     static constexpr uint32_t kKTilesPerFlag = kKTilesPerFlag_;
-    static constexpr uint32_t kSourceCapacity = kSourceCapacity_;
     static constexpr uint32_t kNumTopK = kNumTopK_;
     static constexpr GemmType GEMM_TYPE = GemmType::MegaMoE;
     static constexpr bool kIsMegaMoE = true;
@@ -77,8 +76,7 @@ struct SM80MegaMoEScheduler {
     CUTLASS_DEVICE explicit SM80MegaMoEScheduler(Params const& params_, const int warp_group_id = 0)
         : params(params_), current_iter(warp_group_id) {
         if constexpr (kIsFusedDispatch)
-            round_generation = comm::resolve_fused_round_generation(
-                *params_.sym_buffer.template get_base_ptr<layout::MegaMoESignals*>());
+            round_generation = comm::next_dispatch_generation(params_.sym_buffer);
         num_aligned_m_blocks = math::ceil_div(params_.shape_m, BLOCK_M);
         if constexpr (kIsFusedDispatch) {
             // Reuse the block-granular metadata already produced for copy CTAs.
