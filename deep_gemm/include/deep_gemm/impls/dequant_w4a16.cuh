@@ -12,6 +12,7 @@ struct DequantW4A16;
 template <>
 struct DequantW4A16<cutlass::bfloat16_t, cutlass::int4b_t, 8>
 {
+    template <bool Interleave = false>
     CUTLASS_DEVICE
     static void convert(const int* src, cutlass::bfloat16_t* dst)
     {
@@ -21,6 +22,24 @@ struct DequantW4A16<cutlass::bfloat16_t, cutlass::int4b_t, 8>
         static constexpr uint32_t immLut = (0xf0 & 0xcc) | 0xaa;
         static constexpr uint32_t MASK = 0x000f000f;
         static constexpr uint32_t I4s_TO_BF16s_MAGIC_NUM = 0x43004300;
+
+        static constexpr uint32_t BF16_BIAS = 0xC308C308;
+        static constexpr uint32_t BF16_ONE = 0x3F803F80;
+
+        // Let independent nibble extractions overlap the BF16 bias removal in GEMM1.
+        if constexpr (Interleave) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < 4; ++i) {
+                uint32_t packed;
+                asm("ppu.lop3.b32 %0, %1, %2, %3, %4;"
+                    : "=r"(packed)
+                    : "r"(i4s >> (4 * i)), "n"(MASK), "n"(I4s_TO_BF16s_MAGIC_NUM), "n"(immLut));
+                asm volatile("ppu.fma.rtte.bf16x2 %0, %1, %2, %3;"
+                             : "=r"(h[i])
+                             : "r"(packed), "r"(BF16_ONE), "r"(BF16_BIAS));
+            }
+            return;
+        }
 
         asm volatile("ppu.lop3.b32 %0, %1, %2, %3, %4;\n"
                      : "=r"(h[0])
@@ -33,9 +52,6 @@ struct DequantW4A16<cutlass::bfloat16_t, cutlass::int4b_t, 8>
                          : "=r"(h[ii])
                          : "r"(i4s), "n"(MASK), "n"(I4s_TO_BF16s_MAGIC_NUM), "n"(immLut));
         }
-
-        static constexpr uint32_t BF16_BIAS = 0xC308C308;
-        static constexpr uint32_t BF16_ONE = 0x3F803F80;
 
         CUTLASS_PRAGMA_UNROLL
         for (int ii = 0; ii < 4; ++ii)

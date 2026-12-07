@@ -19,6 +19,7 @@
 #include <deep_gemm/impls/dequant_w4a16.cuh>
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
 #include <deep_gemm/scheduler/fused_scheduler.cuh>
+#include <deep_gemm/scheduler/mega_moe_common.cuh>
 #include <deep_gemm/impls/fused_gemm_util.cuh>
 #include <deep_gemm/common/utils_cutlass3.cuh>
 #include <deep_gemm/impls/w4fa16_gemm.cuh>
@@ -133,8 +134,17 @@ public:
   using SmemLayoutAtomScale = typename DefaultOperandScale::SmemLayoutAtom;
   using GmemTiledCopyScale = typename DefaultOperandScale::GmemTiledCopy;
   using SmemLayoutScale = decltype(tile_to_shape(SmemLayoutAtomScale{}, make_shape(Int<GroupsPerBlock>{}, Int<BlockN>{}, Int<kNumStages>{})));
-  // custom s2r copy scale
-  using ScaleCopyOp = cute::conditional_t<E8M0_scale, UniversalCopy<cute::uint64_t>, UniversalCopy<cute::uint128_t>>;
+  // The single-M-warp layout permits row-wise activation stores and tail trimming.
+  static constexpr bool kInt4Gemm1Rows =
+      deep_gemm::MegaMoEDispatchTraits<Scheduler>::kIsLinear1 &&
+      cute::is_same_v<ElementB, cutlass::int4b_t> && BlockM == 64 && WarpM == 64 &&
+      BlockN == 256 && WarpsOnK == 1;
+  // H6144/I2048 stalled on repeated EP16 forwards with the new operand pipeline.
+  // Keep its original copy and dequant schedule independent of row processing.
+  static constexpr bool kInt4Gemm1 = kInt4Gemm1Rows && !(K == 6144 && N == 4096);
+  static constexpr bool kUse64BitScaleCopy =
+      E8M0_scale || (deep_gemm::MegaMoEDispatchTraits<Scheduler>::kIsLinear1 && WarpsOnK == 1 && !kInt4Gemm1);
+  using ScaleCopyOp = cute::conditional_t<kUse64BitScaleCopy, UniversalCopy<cute::uint64_t>, UniversalCopy<cute::uint128_t>>;
   using ScaleCopyTraits = Copy_Traits<ScaleCopyOp>;
   using SmemCopyAtomScale = Copy_Atom<ScaleCopyTraits, ElementScale>;
   using SmemThrLayoutScale = Layout<
@@ -257,10 +267,15 @@ public:
         return full;
       }
     }();
+    constexpr bool kLookAheadB = !cute::is_same_v<Output, std::false_type> &&
+        (kInt4Gemm1 || !deep_gemm::MegaMoEDispatchTraits<Scheduler>::kIsLinear1) &&
+        cute::is_same_v<ElementB, cutlass::int4b_t> && WarpsOnK == 1;
+    // Compact tiles need a second slot when the next N fragment is decoded early.
+    constexpr int kBSlots = kLookAheadB ? 2 : 1;
     auto tCrB = [&]() {
       auto full_shape = partition_shape_B(tiled_mma, take<1,3>(TileShape{}));
       if constexpr (CompactFragments)
-        return make_tensor<typename TiledMma::FrgTypeB>(make_shape(get<0>(full_shape), _1{}, _1{}));
+        return make_tensor<typename TiledMma::FrgTypeB>(make_shape(get<0>(full_shape), Int<kBSlots>{}, _1{}));
       else
         return make_tensor<typename TiledMma::FrgTypeB>(full_shape);
     }();
@@ -418,6 +433,13 @@ public:
         constexpr int copy_warp_idx = SplitAIU ? 1 : 0;
         if (warp_idx == copy_warp_idx) {
           copy(gmem_tiled_copy_B, tBgB(_,_,_,k_tile_iter), tBsB(_,_,_,k_pipe));
+        }
+        // The four-warp CTA has a spare warp to issue scale transfers alongside B.
+        constexpr bool split_scale = kInt4Gemm1 || (!cute::is_same_v<Output, std::false_type> &&
+            !deep_gemm::MegaMoEDispatchTraits<Scheduler>::kIsLinear1 &&
+            cute::is_same_v<ElementB, cutlass::int4b_t> && BlockM == 64 && WarpM == 64 &&
+            BlockN == 256 && WarpsOnK == 1);
+        if (warp_idx == (split_scale ? 2 : copy_warp_idx)) {
           copy(gmem_tiled_copy_scale, tSgS(_,_,_,k_tile_iter), tSsS(_,_,_,k_pipe));
         }
       };
@@ -452,34 +474,64 @@ public:
         }
       };
 
-      auto mix_gemm = [&](int k_block) {
+      auto mix_gemm_rows = [&](int k_block, auto row_groups) {
         const int fragment_k = CompactFragments ? 0 : k_block;
-        auto dequant = [&](int n_idx, int fragment_n) {
+        auto unpack_at = [&](int n_idx, int fragment_n, int source_k) {
           constexpr int InterleavedElems = 8;
           using Dequant = deep_gemm::DequantW4A16<ElementA, ElementB, InterleavedElems>;
 
-          const int* src = tCrB_i32(n_idx,_,fragment_k).data();
-          cutlass::bfloat16_t* dst = reinterpret_cast<cutlass::bfloat16_t*>(tCrB(_,fragment_n,fragment_k).data());
-          Dequant::convert(src, dst);
+          const int* src = tCrB_i32(n_idx,_,source_k).data();
+          cutlass::bfloat16_t* dst = reinterpret_cast<cutlass::bfloat16_t*>(tCrB(_,fragment_n,source_k).data());
+          if constexpr (kInt4Gemm1)
+            Dequant::template convert<true>(src, dst);
+          else
+            Dequant::convert(src, dst);
           cute::transform(
-            tCrB_dequant_view(_,_,fragment_n,fragment_k),
-            tCrS_dequant_view(_,_,n_idx,fragment_k/MmaPerGroup),
-            tCrB_dequant_view(_,_,fragment_n,fragment_k),
+            tCrB_dequant_view(_,_,fragment_n,source_k),
+            tCrS_dequant_view(_,_,n_idx,source_k/MmaPerGroup),
+            tCrB_dequant_view(_,_,fragment_n,source_k),
             cute::multiplies{}
           );
         };
 
+        // EP8 single-K-warp GEMM1 has the next K16 operands in registers.
+        // Decode three N fragments ahead, starting after the first M atom.
+        // Keep the original schedule for other grids and compact fragments.
+        constexpr bool cross_k = [] {
+          if constexpr (kInt4Gemm1 && WarpK == 64) return Scheduler::kNumRanks == 8;
+          return false;
+        }();
+        if constexpr (cross_k) {
+          if (k_block == 0) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int f = 0; f < 3; ++f) unpack_at(f, f, 0);
+          }
+        } else if constexpr (kLookAheadB) {
+          unpack_at(0, 0, fragment_k);
+        }
         CUTLASS_PRAGMA_UNROLL
         for (int n_idx = 0; n_idx < 4; n_idx++) {
-          const int fragment_n = CompactFragments ? 0 : n_idx;
-          dequant(n_idx, fragment_n);
+          const int fragment_n = CompactFragments ? n_idx % kBSlots : n_idx;
+          if constexpr (!kLookAheadB) {
+            unpack_at(n_idx, fragment_n, fragment_k);
+          } else if constexpr (!cross_k) {
+            if (n_idx < 3)
+              unpack_at(n_idx + 1, CompactFragments ? (n_idx + 1) % kBSlots : n_idx + 1, fragment_k);
+          }
           CUTLASS_PRAGMA_UNROLL
-          for (int m_idx = 0; m_idx < size<1>(accum); m_idx++) {
+          for (int m_idx = 0; m_idx < row_groups; m_idx++) {
+            if constexpr (cross_k) {
+              const int next_k = k_block + (n_idx + 3) / 4;
+              const int next_n = (n_idx + 3) % 4;
+              if (m_idx == 1 && next_k < K_BLOCK_MAX)
+                unpack_at(next_n, next_n, next_k);
+            }
             cute::gemm(tiled_mma, tCrA(_,m_idx,fragment_k), tCrB(_,fragment_n,fragment_k), accum(_,m_idx,n_idx));
           }
         }
       };
 
+      auto mix_gemm = [&](int k_block) { mix_gemm_rows(k_block, size<1>(accum)); };
       auto epilogue_cta_reduce = [&]() {
         #pragma unroll
         for (int m_idx = 0; m_idx < size<1>(accum); m_idx++) {
@@ -524,25 +576,14 @@ public:
       };
 
       #if __HGGC_ARCH__ == 100
-      // Four lanes exchange packed pairs to store contiguous columns.
       const int lane_col = lane_idx & 3;
-      const bool odd_col = (lane_col & 1) != 0;
-      const bool high_col = (lane_col & 2) != 0;
       auto store_row_fragment = [&](float v0, float v1, float v2, float v3, auto coord, ElementD* dst) {
-        const uint32_t even_cols = deep_gemm::tix::cvt_rte_bf16x2_f32(v2, v0);
-        const uint32_t odd_cols = deep_gemm::tix::cvt_rte_bf16x2_f32(v3, v1);
-        const uint32_t peer = __shfl_xor_sync(0xffffffffu, odd_col ? even_cols : odd_cols, 1);
-        const uint32_t local = odd_col ? odd_cols : even_cols;
-        const uint32_t lo = __byte_perm(local, peer, odd_col ? 0x1054 : 0x5410);
-        const uint32_t hi = __byte_perm(local, peer, odd_col ? 0x3276 : 0x7632);
-        const uint32_t other = __shfl_xor_sync(0xffffffffu, high_col ? lo : hi, 2);
-
+        const auto packed = deep_gemm::epilogue::pack_bf16_row4_sm80(v0, v1, v2, v3, lane_col);
         bool valid = get<0>(coord) < residual_m;
         if constexpr (N % BlockN)
           valid = valid && get<1>(coord) < N - n_block_idx * BlockN;
         if (valid)
-          *reinterpret_cast<uint2*>(dst + 3 * lane_col) =
-              make_uint2(high_col ? other : lo, high_col ? hi : other);
+          *reinterpret_cast<uint2*>(dst + 3 * lane_col) = packed;
       };
       #else
       // Adjacent lanes exchange one pair so each stores four values of one row.
@@ -682,6 +723,10 @@ public:
         if constexpr (!CompactFragments)
           s2r_prologue();
 
+        // Keep the next fragments out of registers while issuing the shared-memory refill.
+        constexpr bool kDeferFragmentLoad = !cute::is_same_v<Output, std::false_type> &&
+                                            cute::is_same_v<ElementB, cutlass::int4b_t> && WarpsOnK > 1;
+        auto run_k = [&](auto row_groups) {
         auto process_kblock_iterations = [&](int k_block) {
           auto g2s_next = [&]() {
             if (k_block == 0) {
@@ -705,7 +750,7 @@ public:
               copy(smem_tiled_copy_scale, tCsS_p(_,k_block/MmaPerGroup,_), tCrS_copy_view(_,0,_));
               if constexpr (E8M0_scale) dequant_scale_e8m0(0);
             }
-            mix_gemm(k_block);
+            mix_gemm_rows(k_block, row_groups);
           }
           if (k_block == K_BLOCK_MAX - 1) {
             update_s2r_source(smem_pipe_read);
@@ -714,9 +759,10 @@ public:
           }
 
           if constexpr (!CompactFragments) {
-            s2r_next(k_block);
+            if constexpr (!kDeferFragmentLoad) s2r_next(k_block);
             g2s_next();
-            mix_gemm(k_block);
+            if constexpr (kDeferFragmentLoad) s2r_next(k_block);
+            mix_gemm_rows(k_block, row_groups);
           }
         };
 
@@ -734,6 +780,22 @@ public:
             process_kblock_iterations(k_block);
           });
         }
+        };
+        if constexpr (!std::is_same_v<Output,std::false_type>) {
+          if constexpr (kInt4Gemm1Rows) {
+            // Skip the upper two M fragments only when the expert tail fits in 32 rows.
+            static_assert(decltype(size<1>(accum))::value == 4);
+            if (residual_m <= 32) run_k(Int<2>{});
+            else run_k(Int<4>{});
+          } else if constexpr (BlockM==128 && WarpM==64 && WarpsOnK==1) {
+            static_assert(decltype(size<1>(accum))::value==4);
+            if (residual_m <= 32) run_k(Int<1>{});
+            else if (residual_m <= 64) run_k(Int<2>{});
+            else if (residual_m <= 96) run_k(Int<3>{});
+            else run_k(Int<4>{});
+          } else run_k(size<1>(accum));
+        } else run_k(size<1>(accum));
+
       }
 
       cp_async_wait<0>();
@@ -741,13 +803,19 @@ public:
         __syncthreads();
 
       if constexpr (!std::is_same_v<Output, std::false_type>) {
-        if constexpr (WarpsOnK > 1) {
-          epilogue_cta_reduce();
-          // MegaMoE reuses the reduction scratch immediately for its epilogue.
-          __syncthreads();
+        auto coords = thr_mma.partition_C(cD);
+        if constexpr (WarpsOnK == 2 || WarpsOnK == 4 || WarpsOnK == 8) {
+          deep_gemm::epilogue::reduce_split_k_to_rows<WarpsOnK, NumThreadsPerWarp>(
+              accum, sReduce_tile, lane_idx, warpn_idx, warpk_idx,
+              [&](int i, float v0, float v1, float v2, float v3) {
+                output.store_fragment(coords(i), deep_scheduler.curr_cumsum_m, m_block_idx,
+                                      n_block_idx, residual_m, v0, v1, v2, v3);
+              });
+        } else {
+          static_assert(WarpsOnK == 1);
+          output.template store<kInt4Gemm1Rows>(accum, coords, tiled_mma, deep_scheduler.curr_cumsum_m,
+                       m_block_idx, n_block_idx, residual_m, smem_buf);
         }
-        output.store(accum, thr_mma.partition_C(cD), tiled_mma, warpk_idx, deep_scheduler.curr_cumsum_m,
-                     m_block_idx, n_block_idx, residual_m, smem_buf);
       } else if constexpr (WarpsOnK == 1) {
         epilogue_no_tsm();
       } else if constexpr (WarpsOnK == 2 || WarpsOnK == 4 || WarpsOnK == 8) {

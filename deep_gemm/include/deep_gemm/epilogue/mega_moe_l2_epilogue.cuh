@@ -100,7 +100,7 @@ public:
     }
 
     template <
-        int kWarpsOnK = 1, class ProblemShapeMNKL, class BlockShapeMNK, class BlockCoordMNKL,
+        int kWarpsOnK = 1, bool kCacheRoutes = false, class ProblemShapeMNKL, class BlockShapeMNK, class BlockCoordMNKL,
         class FrgEngine, class FrgLayout, class TiledMma, class ResidueMNK>
     CUTLASS_DEVICE void operator()(
             ProblemShapeMNKL problem_shape_mnkl,
@@ -137,10 +137,25 @@ public:
         constexpr int kSmemN = size<1>(shared_accumulator);
         // After CTA K reduction only the leading K=0 warps own final accumulators.
         // The whole CTA still participates in both shared-memory barriers.
-        constexpr int kNumThreads = CUTE_STATIC_V(size(TiledMma{})) / kWarpsOnK;
-        const bool writes_output = kWarpsOnK == 1 || thread_idx < kNumThreads;
+        constexpr int kCtaThreads = CUTE_STATIC_V(size(TiledMma{}));
+        constexpr int kAccumulatorThreads = kCtaThreads / kWarpsOnK;
+        // After the shared-memory barrier each warp can scatter an independent row.
+        constexpr int kScatterThreads = cute::min(kCtaThreads, kSmemM * 32);
         const uint32_t tile_row = m_coord * get<0>(block_shape_mnk);
         const uint32_t block_row = offset_m + tile_row;
+        // Each warp handles one row per iteration. Cache one destination per lane
+        // before the first shared store, then broadcast it when its row is due.
+        uint2 route{};
+        if constexpr (kCacheRoutes) {
+            constexpr int kWarps = kScatterThreads / 32;
+            static_assert(!kWideScatterOffset && get<0>(BlockShapeMNK{}) <= kWarps * 32);
+            const uint32_t row = thread_idx / 32 + (thread_idx % 32) * kWarps;
+            if (row < get<0>(block_shape_mnk) && tile_row + row < get<0>(problem_shape_mnkl)) {
+                const auto src = params_.src_info[block_row + row];
+                route.x = src.rank_idx;
+                route.y = (src.topk_idx * params_.token_capacity + src.token_idx) * N;
+            }
+        }
         const uint32_t valid_rows = get<0>(problem_shape_mnkl);
 
         CUTLASS_PRAGMA_UNROLL
@@ -171,7 +186,7 @@ public:
                             step_m * size<1>(shared_r2s) + pipe_m;
                         const int mma_n =
                             step_n * size<2>(shared_r2s) + pipe_n;
-                        if (writes_output)
+                        if (thread_idx < kAccumulatorThreads)
                             copy(tiled_r2s,
                                  register_accumulator(_, mma_m, mma_n),
                                  shared_r2s(_, pipe_m, pipe_n));
@@ -179,10 +194,10 @@ public:
                 }
                 __syncthreads();
 
-                if (writes_output)
-                    scatter_subtile<kNumThreads>(shared_accumulator_stage, N,
+                if (thread_idx < kScatterThreads)
+                    scatter_subtile<kScatterThreads, kCacheRoutes>(shared_accumulator_stage, N,
                         thread_idx, block_row + step_m * kSmemM, subtile_m_begin,
-                        valid_rows, n_base, scatter_buffer);
+                        valid_rows, n_base, scatter_buffer, route, step_m);
 
             }
         }
@@ -299,11 +314,12 @@ public:
     }
 
 private:
-    template <int kNumThreads, class SharedTensor>
+    template <int kNumThreads, bool kCacheRoutes = false, class SharedTensor>
     CUTLASS_DEVICE void scatter_subtile(SharedTensor shared_accumulator_stage,
             int N, int thread_idx, uint32_t global_row, uint32_t subtile_m_begin,
             uint32_t valid_rows, uint32_t n_base,
-            layout::SymBuffer<kWorldSize> const& scatter_buffer) {
+            layout::SymBuffer<kWorldSize> const& scatter_buffer,
+            uint2 route = {}, int step_m = 0) {
         using namespace cute;
         constexpr int kSmemM = size<0>(SmemLayout{});
         constexpr int kSmemN = size<1>(SmemLayout{});
@@ -311,7 +327,8 @@ private:
         constexpr int kRowsPerIteration = kNumThreads / 32;
         constexpr int kRowsPerSubtile = kSmemM / kRowsPerIteration;
         static_assert(kNumThreads % 32 == 0 && kSmemM % kRowsPerIteration == 0);
-        static_assert(kRowsPerSubtile % 2 == 0 && (kVector == 4 || kVector == 8));
+        constexpr int kRowsPerBatch = kRowsPerSubtile == 1 ? 1 : 2;
+        static_assert(kRowsPerSubtile % kRowsPerBatch == 0 && (kVector == 4 || kVector == 8));
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
         auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + n_base;
@@ -322,34 +339,31 @@ private:
             // Compact metadata has no padding after the last expert.
             // Mask the load itself, not only the later scatter store.
             metadata[i] = {};
-            if (subtile_m_begin + row < valid_rows) {
+            if constexpr (kCacheRoutes) {
+                const int lane = step_m * kRowsPerSubtile + i;
+                metadata[i].rank_idx = __shfl_sync(0xffffffffu, route.x, lane);
+                metadata[i].token_idx = __shfl_sync(0xffffffffu, route.y, lane);
+            } else if (subtile_m_begin + row < valid_rows) {
                 metadata[i] = params_.src_info[
                     global_row + row];
             }
         }
 
         CUTLASS_PRAGMA_UNROLL
-        for (int row_base = 0; row_base < kSmemM;
-             row_base += 2 * kRowsPerIteration) {
-            const int rows[2] = {
-                row_lane + row_base,
-                row_lane + row_base + kRowsPerIteration};
-            const layout::TokenSrcMetadata infos[2] = {
-                metadata[row_base / kRowsPerIteration],
-                metadata[(row_base + kRowsPerIteration) /
-                         kRowsPerIteration]};
-
+        for (int base = 0; base < kRowsPerSubtile; base += kRowsPerBatch) {
             bool pending_remote = false;
             CUTLASS_PRAGMA_UNROLL
-            for (int pair = 0; pair < 2; ++pair) {
-                const int row = rows[pair];
-                const layout::TokenSrcMetadata token_info = infos[pair];
+            for (int i = 0; i < kRowsPerBatch; ++i) {
+                const int row = row_lane + (base + i) * kRowsPerIteration;
+                const layout::TokenSrcMetadata token_info = metadata[base + i];
                 const uint32_t expert_row = subtile_m_begin + row;
                 const uint32_t destination_rank = token_info.rank_idx;
                 if (row < kSmemM && expert_row < valid_rows) {
                     __ppu_bfloat16* destination = scatter_buffer.map(
                         local_tile_base, destination_rank);
-                    if constexpr (kWideScatterOffset) {
+                    if constexpr (kCacheRoutes) {
+                        destination += token_info.token_idx + column;
+                    } else if constexpr (kWideScatterOffset) {
                         destination +=
                             (static_cast<uint64_t>(token_info.topk_idx) *
                                  params_.token_capacity +
@@ -501,6 +515,40 @@ __device__ __forceinline__ void moe_reduce_impl(
     static_assert(kThreads % 32 == 0);
     static_assert(kHidden % kColumnSplits == 0 && (kHidden / kColumnSplits) % 256 == 0,
                   "each column split must contain complete 256-element warp rows");
+    // Consume each route immediately to keep the TopK16 split-K kernel at three CTAs per CU.
+    if constexpr (kSkipZeroWeight && kTopK == 16 && kThreads == 512 && kColumnSplits == 1) {
+        constexpr int kVector = sizeof(int4) / sizeof(__ppu_bfloat16);
+        for (int column = reduce_thread * kVector; column < kHidden; column += kThreads * kVector) {
+            float accumulator[kVector]{};
+            #pragma unroll 1
+            for (int route = 0; route < kTopK; ++route) {
+                const int offset = token * kTopK + route;
+                const int expert = static_cast<int>(__ldg(topk_indices + offset));
+                const float weight = __ldg(topk_weights + offset);
+                if (expert < 0 || weight == 0.0f) continue;
+
+                const int owner = expert / local_experts;
+                bool remote = kBulkRemote && owner != rank_idx;
+#if DG_MEGAMOE_OWNER_MODE
+                if (remote) remote = ((writer_mask >> owner) & 1) != 0;
+#endif
+                const int64_t slot = static_cast<int64_t>(route) * max_m + token;
+                const int4 packed = moe_reduce_load<kBulkRemote>(input + slot * kHidden + column, remote);
+                const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
+                #pragma unroll
+                for (int lane = 0; lane < kVector; ++lane)
+                    accumulator[lane] += __bfloat162float(values[lane]) * weight;
+            }
+            int4 packed_output;
+            auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed_output);
+            #pragma unroll
+            for (int pair = 0; pair < kVector / 2; ++pair)
+                pairs[pair] = __floats2bfloat162_rn(accumulator[2 * pair], accumulator[2 * pair + 1]);
+            tix::store_bf16x8<kOutputAligned>(
+                output + static_cast<int64_t>(token) * kHidden + column, packed_output);
+        }
+        return;
+    }
     int64_t slots[kTopK];
     float weights[kTopK];
     bool remote_slots[kTopK];
