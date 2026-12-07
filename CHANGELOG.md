@@ -14,6 +14,13 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   policies. Callers must omit this argument. The separate FP8 AVG APIs retain
   BF16/FP32 output selection through `logits_dtype`.
 
+- **M890 paged FP8 DSA**: H8/H32/H64 share request-grouped scheduling when
+  `indices` is supplied. H8/H32 reuse KV loads across query rows; FP32
+  epilogue pipelining accelerates long-context H32/H64 tiles. Q blocks expose
+  independent KV tasks to preserve parallelism within a request. Metadata remains
+  opaque and its capacity depends on the selected tile and CU budget; size
+  caller-owned buffers from metadata generated with matching configuration.
+
 ### Added
 
 - **Mega Gate softmax scoring**: `bf16_mega_gate` adds `scoring_func="softmax"`
