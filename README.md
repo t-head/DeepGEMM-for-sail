@@ -203,6 +203,36 @@ The grouped GEMMs above group tokens along the M axis while N and K stay fixed. 
 
 For more information, please refer to the `k_grouped_bf16_gemm_tn_contiguous` function documentation.
 
+#### K-grouped GEMMs (nopad layout)
+
+Use `deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, d, grouped_layout, c)` on
+M890 with unpadded, contiguous BF16 inputs `a [capacity_a, M]` and
+`b [capacity_b, N]`. The required FP32 tensors `c` and `d` both have shape
+`[G, M, N]` and may be exactly aliased or disjoint. Supply a contiguous
+device int32 tensor `grouped_layout [G]` containing the exclusive ends of
+the expert intervals. The ends must be nonnegative, nondecreasing, and
+bounded by both input capacities. Repeated ends indicate empty experts.
+Both feature widths must be positive multiples of 8, and the BF16 input
+addresses must be aligned to 128 bytes.
+The AIU bounds its reads by each expert's end and zero-fills a partial
+panel in shared memory. The general compact path skips fully empty MMA
+fragments. The tuned virtual-tail path keeps the padded MMA sequence and uses
+zero operands in registers for a fully empty panel. The kernel accumulates
+FP32 C into D directly. For an empty expert, it preserves in-place C or copies
+the separate C slice into D.
+
+With `PPU_LIB_SHOW_PARAMS=1`, an eager launch on the configured dump device
+emits a `KGroupedNopad` case with the expert lengths, their total `k`, both
+input capacities, and the C/D mode. Pass the emitted case to
+`tests/run_deep_gemm.py --format` or use the same format in a check-in list.
+When the profiler cannot read the device prefix, such as during graph
+capture, it marks the record `replayable:0`.
+
+```python
+ends = counts.cumsum(0, dtype=torch.int32)
+deep_gemm.k_grouped_bf16_gemm_tn_nopad(dy, x, main_grad, ends, main_grad)
+```
+
 #### Fused MoE (with implicit permute)
 
 Unlike the standalone grouped GEMM layouts above (which expect tokens to already be routed and grouped per expert), the fused MoE path takes raw MoE routing results (`topk_ids`) and fuses the token permutation, per-expert block alignment, and grouped GEMM into a single flow. The "with implicit permute" naming distinguishes it from a plain grouped MoE GEMM: the permutation from token order to expert-grouped order is computed and applied inside these kernels, so no separate gather/scatter step is required.

@@ -21,6 +21,7 @@
 #include "../jit_kernels/impls/m_grouped_fp4_gemm.hpp"
 #include "../jit_kernels/impls/fused_moe_gemm.hpp"
 #include "../jit_kernels/impls/k_grouped_bf16_gemm.hpp"
+#include "../jit_kernels/impls/k_grouped_bf16_nopad_gemm.hpp"
 #include "../jit_kernels/impls/moe_align.hpp"
 #include "../jit_kernels/impls/m_grouped_w4a16_gemm.hpp"
 #include "../jit_kernels/impls/m_grouped_w4a8_gemm.hpp"
@@ -67,17 +68,20 @@ static bool early_return(const int& m, const int &n, const int& k,
     return false;
 }
 
+static void check_k_grouped_layout(const torch::Tensor& grouped_layout, const int& num_groups) {
+    DG_HOST_ASSERT(grouped_layout.is_cuda() and grouped_layout.dim() == 1);
+    DG_HOST_ASSERT(grouped_layout.is_contiguous());
+    DG_HOST_ASSERT(grouped_layout.scalar_type() == torch::kInt);
+    DG_HOST_ASSERT(grouped_layout.numel() == num_groups);
+}
+
 static int check_k_grouped_args(const std::optional<std::vector<int>>& ks_cpu,
                                 const torch::Tensor& grouped_layout,
                                 const int& num_groups,
                                 const bool& use_psum_layout,
                                 const int& k_alignment,
                                 const int& sum_k_if_ks_cpu_missing = 0) {
-    DG_HOST_ASSERT(grouped_layout.is_cuda() and grouped_layout.dim() == 1);
-    DG_HOST_ASSERT(grouped_layout.is_contiguous());
-    DG_HOST_ASSERT(grouped_layout.scalar_type() == torch::kInt);
-    DG_HOST_ASSERT(grouped_layout.numel() == num_groups);
-
+    check_k_grouped_layout(grouped_layout, num_groups);
     if (ks_cpu.has_value() and not ks_cpu.value().empty()) {
         DG_HOST_ASSERT(ks_cpu.value().size() == static_cast<size_t>(num_groups));
         int sum_k = 0;
@@ -1020,6 +1024,60 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
+}
+
+static void k_grouped_bf16_gemm_tn_nopad(
+    const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
+    const torch::Tensor& grouped_layout, const torch::Tensor& c) {
+    DG_HOST_ASSERT(a.is_cuda() and a.dim() == 2);
+    DG_HOST_ASSERT(b.is_cuda() and b.dim() == 2);
+    DG_HOST_ASSERT(d.is_cuda() and d.dim() == 3);
+    DG_HOST_ASSERT(a.device() == b.device() and a.device() == d.device());
+    DG_HOST_ASSERT(grouped_layout.device() == a.device());
+    DG_HOST_ASSERT(c.device() == d.device() and c.sizes() == d.sizes());
+    constexpr auto max_size = std::numeric_limits<int>::max();
+    DG_HOST_ASSERT(a.size(0) <= max_size && b.size(0) <= max_size &&
+                   d.size(0) <= max_size && d.size(1) <= max_size && d.size(2) <= max_size);
+
+    const auto [num_groups, m, n] = get_shape<3>(d);
+    DG_HOST_ASSERT(num_groups > 0);
+    DG_HOST_ASSERT(a.size(1) == m and b.size(1) == n);
+    check_k_grouped_layout(grouped_layout, num_groups);
+    TORCH_CHECK(m > 0 && n > 0 && m % 8 == 0 && n % 8 == 0,
+                "no-pad K requires positive M and N divisible by 8");
+    DG_HOST_ASSERT(a.is_contiguous() and b.is_contiguous() and c.is_contiguous() and d.is_contiguous());
+    DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16 and b.scalar_type() == torch::kBFloat16);
+    DG_HOST_ASSERT(c.scalar_type() == torch::kFloat and d.scalar_type() == torch::kFloat);
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(a.data_ptr()) |
+                 reinterpret_cast<uintptr_t>(b.data_ptr())) % 128 == 0,
+                "no-pad K requires 128-byte-aligned operands");
+    TORCH_CHECK(!d.is_neg(), "no-pad K output must not be a lazy negative view");
+
+    const auto dst = reinterpret_cast<uintptr_t>(d.data_ptr());
+    const auto overlaps_output = [&](const torch::Tensor& input) {
+        if (input.numel() == 0) return false;
+        const auto src = reinterpret_cast<uintptr_t>(input.data_ptr());
+        return dst < src ? src - dst < d.nbytes() : dst - src < input.nbytes();
+    };
+    TORCH_CHECK(!overlaps_output(a) && !overlaps_output(b) && !overlaps_output(grouped_layout),
+                "no-pad K output must be disjoint from A, B and the prefix sums");
+    TORCH_CHECK(d.data_ptr() == c.data_ptr() || !overlaps_output(c),
+                "no-pad K C and D must be disjoint or exactly aliased");
+
+    const c10::DeviceGuard guard(a.device());
+    if (get_ppu_arch() != AC_PPU0015)
+        DG_HOST_UNREACHABLE("No-pad K grouping requires PPU1.5");
+
+    const int k_capacity = std::min(a.size(0), b.size(0));
+    // Zero capacity only consumes C and the device offsets.
+    const bool resolve_operands = k_capacity > 0 && (a.is_neg() || b.is_neg());
+    if (resolve_operands || c.is_neg() || grouped_layout.is_neg()) {
+        k_grouped_bf16_gemm_tn_nopad_impl(
+            resolve_operands ? a.resolve_neg() : a, resolve_operands ? b.resolve_neg() : b,
+            c.resolve_neg(), d, m, n, k_capacity, grouped_layout.resolve_neg());
+        return;
+    }
+    k_grouped_bf16_gemm_tn_nopad_impl(a, b, c, d, m, n, k_capacity, grouped_layout);
 }
 
 void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& lhs, const torch::Tensor& rhs,
@@ -2115,6 +2173,11 @@ static void register_apis(pybind11::module_& m) {
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("ks_cpu"), py::arg("grouped_layout"),
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "mn", py::arg("use_psum_layout") = false,
           py::arg("epilogue") = nullptr);
+    m.def("k_grouped_bf16_gemm_tn_nopad", &k_grouped_bf16_gemm_tn_nopad,
+          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"), py::arg("c"),
+          "Accumulate unpadded K-grouped BF16 inputs into FP32 D on M890. "
+          "grouped_layout is a contiguous device int32 tensor of exclusive group ends. "
+          "C may alias D exactly; empty groups preserve or copy C.");
     m.def("m_grouped_bf16_gemm_nt_contiguous", &m_grouped_bf16_gemm_nt_contiguous, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("m_indices"), py::arg("compiled_dims") = "nk",
           py::arg("use_psum_layout") = false, py::arg("ensure_zero_padding") = true,
