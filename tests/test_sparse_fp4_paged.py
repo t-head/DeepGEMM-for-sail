@@ -12,7 +12,7 @@ def test_sparse_fp4_paged(check_accuracy=True):
         return
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.manual_seed(20261207)
-    page, block, capacity, requests = 64, 8, 2048, 8
+    block, capacity, requests = 8, 2048, 8
 
     def scales(n):
         values = torch.randint(122, 130, (n, 4), device='cuda', dtype=torch.int32)
@@ -20,15 +20,18 @@ def test_sparse_fp4_paged(check_accuracy=True):
 
     cases = [(32, 4, 2049), (256, 32, 32769)]
     cases += [(rows, rows // requests, 1025) for rows in (64, 128, 512, 1024, 2048, 4096)]
-    for rows, group, context in cases:
+    for page, rows, group, context in [(p, *case) for p in (64, 128) for case in cases]:
+        payload_bytes, scale_bytes = page * 64, page * 4
+        page_stride = ((payload_bytes + scale_bytes + 511) // 512) * 512
         pages = (context + page - 1) // page
         q = (torch.randint(-128, 128, (rows, 1, 32, 64), device='cuda', dtype=torch.int8),
              scales(rows * 32).view(rows, 1, 32))
         weights = torch.randn(rows, 32, device='cuda', dtype=torch.bfloat16)
-        storage = torch.full((requests * pages, 4608), 0xAC, device='cuda', dtype=torch.uint8)
-        storage[:, :4096].random_(0, 256)
-        storage[:, 4096:4352].copy_(scales(requests * pages * page).view(torch.uint8).view(-1, 256))
-        cache = storage.as_strided((requests * pages, page, 1, 68), (4608, 68, 68, 1))
+        storage = torch.full((requests * pages, page_stride), 0xAC, device='cuda', dtype=torch.uint8)
+        storage[:, :payload_bytes].random_(0, 256)
+        storage[:, payload_bytes:payload_bytes + scale_bytes].copy_(
+            scales(requests * pages * page).view(torch.uint8).view(-1, scale_bytes))
+        cache = storage.as_strided((requests * pages, page, 1, 68), (page_stride, 68, 68, 1))
         backing = torch.zeros((rows, pages + 5), device='cuda', dtype=torch.int32)
         table = backing[:, :pages]
         physical = torch.randperm(requests * pages, device='cuda', dtype=torch.int32).view(requests, pages)
@@ -63,8 +66,8 @@ def test_sparse_fp4_paged(check_accuracy=True):
                 q[0].bitwise_xor_(-120)
                 q[1].add_(0x01000100)
                 weights.mul_(0.75)
-                storage[:, :4096].bitwise_xor_(0x88)
-                storage[:, 4096:4352].view(torch.int32).add_(0x01000100)
+                storage[:, :payload_bytes].bitwise_xor_(0x88)
+                storage[:, payload_bytes:payload_bytes + scale_bytes].view(torch.int32).add_(0x01000100)
                 table.copy_(table.flip(1))
                 lengths.copy_(lengths.flip(0))
                 new, counts = make_sparse_kv_block_indices(
@@ -86,8 +89,8 @@ def test_sparse_fp4_paged(check_accuracy=True):
                 continue
             qr = cast_back_from_fp4(q[0].view(-1, 64), q[1].view(-1, 1), gran_k=32,
                                     use_packed_ue8m0=True).view(rows, 32, 128).float()
-            kr = cast_back_from_fp4(storage[:, :4096].contiguous().view(-1, 64).view(torch.int8),
-                                    storage[:, 4096:4352].contiguous().view(torch.int32).view(-1, 1),
+            kr = cast_back_from_fp4(storage[:, :payload_bytes].contiguous().view(-1, 64).view(torch.int8),
+                                    storage[:, payload_bytes:payload_bytes + scale_bytes].contiguous().view(torch.int32).view(-1, 1),
                                     gran_k=32, use_packed_ue8m0=True).view(-1, page, 128).float()
             # All valid positions fit this width; the full-capacity canary
             # above still checks every unwritten output slot.
@@ -107,10 +110,10 @@ def test_sparse_fp4_paged(check_accuracy=True):
             assert torch.isfinite(actual).all().item()
             error = ((actual.double() - expected.double()).square().sum() /
                      expected.double().square().sum().clamp_min(1e-30)).sqrt().item()
-            # Other CU budgets deliberately retain the original BF16 head sum.
-            limit = 0.004 if deep_gemm.get_num_sms() == 39 else 0.01
+            # P128 and other CU budgets retain the original BF16 head sum.
+            limit = 0.004 if page == 64 and deep_gemm.get_num_sms() == 39 else 0.01
             assert error <= limit, (rows, state, error)
-            print('SPARSE_FP4_PAGED_CONTRACT_PASS', rows, state, error, flush=True)
+            print('SPARSE_FP4_PAGED_CONTRACT_PASS', page, rows, state, error, flush=True)
 
 
 if __name__ == '__main__':

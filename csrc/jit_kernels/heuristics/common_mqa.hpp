@@ -139,9 +139,9 @@ struct FP4PagedVarlenConfig {
     static constexpr uint32_t kSingletonCostMultiplier = 2;
 };
 
-static PagedTile get_fp4_varlen_tile(int num_heads) {
+static PagedTile get_fp4_varlen_tile(int num_heads, int page_kv) {
     using Config = FP4PagedVarlenConfig;
-    const bool calibrated_h32 = num_heads == 32 && deep_gemm::get_num_sms() == 39;
+    const bool calibrated_h32 = num_heads == 32 && page_kv == 64 && deep_gemm::get_num_sms() == 39;
     const int q_stages = calibrated_h32 ? 1 : Config::kQStages;
     const int workers_per_cu = calibrated_h32 ? 6 : Config::blocks_per_cu(num_heads);
     return {q_stages, Config::kKVSlots, static_cast<int>(Config::split_kv(num_heads)), Config::kWarpKV,
@@ -277,7 +277,7 @@ static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_head
     const int query_tiles = ceil_div(next_n, mma_heads / num_heads);
     PagedTile tile;
     if (grouped and is_fp4) {
-        tile = get_fp4_varlen_tile(num_heads);
+        tile = get_fp4_varlen_tile(num_heads, page_kv);
         // Four query rows benefit from finer KV work partitions.
         // Keep six workers and the opaque metadata shape unchanged.
         if (num_heads == 32 && page_kv == 64 && deep_gemm::get_num_sms() == 39 && query_rows == 4)

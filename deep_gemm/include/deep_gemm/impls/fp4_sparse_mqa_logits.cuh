@@ -25,8 +25,9 @@ namespace SML = deep_gemm::sparse_mqa_logits;
 //     to its compressed column (slot_base + slot_offset) * sparse_block_kv +
 //     token_in_block.
 // Split metadata (slot bases / offsets) is read straight from global by the
-// consuming threads. Both KV layouts use a three-stage asynchronous ring
-// with the dense kernel's warp-interleave schedule and prefetched SF indices.
+// consuming threads. The original path uses a three-stage asynchronous ring;
+// calibrated P64/P128 block8 shapes use two/three stages and threaded 16B gathers
+// with the same shared byte layout as the AIU writer.
 // Full contiguous splits use one whole-tile AIU copy; other splits retain
 // per-block gathers.
 // ============================================================================
@@ -40,6 +41,10 @@ public:
     static_assert(SPARSE_BLOCK_KV == 8 or SPARSE_BLOCK_KV == 16, "Invalid sparse block size");
     static_assert(BLOCK_KV == deep_gemm::sparse_mqa_logits::kSplitKV, "BLOCK_KV must equal one split");
     static_assert(not kIsPaged or (PAGE_KV > 0 and PAGE_KV % SPARSE_BLOCK_KV == 0), "Invalid page shape");
+    // The shared tile remains 8x64 bytes at either page size; only global
+    // page/block resolution changes. Each block stays inside its physical page.
+    static_assert(not kOptimizedPaged || (kIsPaged && (PAGE_KV == 64 || PAGE_KV == 128) && SPARSE_BLOCK_KV == 8),
+                  "Threaded gather requires paged P64/P128 with block8");
 
     static constexpr int kNumHeads = SML::kNumHeads;            // 32
     static constexpr int kHeadDim = 64;                          // packed (128 / 2)
