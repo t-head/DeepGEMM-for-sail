@@ -199,7 +199,7 @@ __device__ __forceinline__ void reshape_sfa(
     uint32_t* smem_rank_prefix,
     layout::TokenSrcMetadata* __restrict__ src_info,
     uint32_t row_begin = 0,
-    uint32_t row_count = 0xffffffffu)
+    uint32_t row_count = 0xffffffffu, const layout::SymBuffer<>* peers=nullptr)
 {
     constexpr uint32_t kScaleBlocks = Hidden / 64;
     static_assert(FusedSfaPartitionLayout::kNumPartitions == 3,
@@ -284,7 +284,11 @@ __device__ __forceinline__ void reshape_sfa(
                 uint32_t source_token = token_topk / TopK;
                 if (partition_idx == 0 && vector_warp == 0) {
                     auto* token_dst = src_info + compact_base_m;
-                    token_dst[row] = {source_rank, source_token, token_topk % TopK};
+                    if(peers) {
+                        const uint64_t slot=token_topk%TopK;
+                        uint64_t delta=uint64_t(peers->offsets[source_rank])+((uint64_t(source_token)/1)*1*TopK*Hidden+((slot*1)+source_token%1)*256)*sizeof(__ppu_bfloat16);
+                        reinterpret_cast<uint64_t*>(src_info)[compact_base_m+row]=delta|uint64_t(source_rank!=peers->rank_idx);
+                    } else token_dst[row] = {source_rank, source_token, token_topk % TopK};
                 }
                 uint64_t scale_row = uint64_t(source_rank) * SourceCapacity + source_token;
                 const uint16_t* src = staging + scale_row * kScaleBlocks;

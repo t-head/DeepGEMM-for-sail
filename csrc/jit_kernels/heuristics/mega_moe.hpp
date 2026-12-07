@@ -238,7 +238,7 @@ static MegaMoEL2Config get_l2_config(
 static MegaMoEConfig get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
     int hidden, int intermediate_hidden, int expected_m, int num_sms) {
-    return {
+    MegaMoEConfig config{
         get_l1_config(expected_m * num_experts_per_rank,
             intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
             num_sms, num_ranks, expected_m),
@@ -246,6 +246,35 @@ static MegaMoEConfig get_mega_moe_config(
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms)
     };
+    // Random Flash prefill uses a smaller K tile once expert rows fill the large M tile.
+    // Leave an explicit request for the scatter warp pipeline on its supported geometry.
+    if (num_ranks == 8 && num_experts_per_rank == 48 && hidden == 5120 &&
+        intermediate_hidden == 2304 && expected_m >= 256 &&
+        !get_env<int>("DG_MEGAMOE_SCATTER_WARP_PIPELINE", 0)) {
+        auto& tile = config.l2;
+        tile.block_m = 128;
+        tile.block_n = 256;
+        tile.block_k = 64;
+        tile.warp_m = tile.warp_n = 64;
+        tile.num_stages = 4;
+        tile.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            tile.num_stages, tile.block_m, tile.block_n, tile.warp_m, tile.warp_n,
+            tile.block_k, hidden, false, false));
+    }
+    // Flash decode keeps the grouped GEMM M tile. The wider warp grid at BM32
+    // and fourth K stage at BM128 were measured with ordinary scatter.
+    auto& l2 = config.l2;
+    if (num_ranks == 8 && num_experts_per_rank == 48 && hidden == 5120 &&
+        intermediate_hidden == 2304 && expected_m <= 65 &&
+        l2.block_n == 256 && l2.block_k == 64 && l2.warp_n == 64 && l2.num_stages == 3 &&
+        ((l2.block_m == 32 && l2.warp_m == 32) || (l2.block_m == 128 && l2.warp_m == 64)) &&
+        !get_env<int>("DG_MEGAMOE_SCATTER_WARP_PIPELINE", 0)) {
+        if (l2.block_m == 32) l2.warp_n = 32;
+        l2.num_stages = 4;
+        l2.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            l2.num_stages, l2.block_m, l2.block_n, l2.warp_m, l2.warp_n, l2.block_k, hidden, false, false));
+    }
+    return config;
 }
 
 // Split-copy uses eight vector-CU warps independently of the MMA tile width.

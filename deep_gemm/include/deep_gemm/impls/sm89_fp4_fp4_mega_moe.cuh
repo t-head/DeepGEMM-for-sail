@@ -38,6 +38,10 @@ struct MegaMoEMxfp4Kernel {
     static_assert(!WarpPipeline || (!kIsLinear1 && BM == 128 && BN == 256 &&
                   BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N % BN == 0),
                   "unsupported scatter warp pipeline geometry");
+    // Limit the extra ordinary-scatter specializations to the profiled EP8 Flash geometry.
+    static constexpr bool kFlashPrefill = !kIsLinear1 && !WarpPipeline && !HasReplicas &&
+        Ranks == 8 && Groups == 48 && N == 5120 && K == 1152 &&
+        BN == 256 && WM == 64 && WN == 64;
     using WarpOnM = Int<BM / WM>;
     using WarpOnN = Int<BN / WN>;
     using Arch = cutlass::arch::PPU0015;
@@ -70,7 +74,7 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline>;
+        WarpPipeline, !kIsLinear1 && !WarpPipeline && (BM == 256 || (BM == 128 && kFlashPrefill)) && BN == 256>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -82,12 +86,13 @@ struct MegaMoEMxfp4Kernel {
         StrideCD, StrideCD, Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
-        Ranks, WideScatterOffset, WarpPipeline>;
+        Ranks, WideScatterOffset, WarpPipeline, false, true, (!DG_MEGAMOE_SPLIT_SYNC && !kIsLinear1 && !WarpPipeline && !HasReplicas && Ranks==8 && Groups==14 && N==5120 && K==1152 && BM==256 && BN==256 && BK==128 && WM==64 && WN==64 && Stages==3), (kFlashPrefill && BM == 128)>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::SM89MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
         Ranks, CopyBlocks, KTilesPerFlag, SourceCapacity, TopK>;
     struct Kernel {
+        static constexpr bool LocalBulkRows=(!DG_MEGAMOE_SPLIT_SYNC && !kIsLinear1 && !WarpPipeline && !HasReplicas && Ranks==8 && Groups==14 && N==5120 && K==1152 && BM==256 && BN==256 && BK==128 && WM==64 && WN==64 && Stages==3);
         using ProblemShape = Shape<int, int, int, int>;
         using TileShape = typename Mainloop::TileShape;
         using MainloopArguments = typename Mainloop::ArgumentsBase;
@@ -112,7 +117,7 @@ struct MegaMoEMxfp4Kernel {
         CUTLASS_DEVICE void operator()(MainloopArguments mainloop, const EpilogueParams& epilogue_params,
                                       const SchedulerParams& scheduler_params, layout::MegaMoESignals* signals,
                                       char* smem_buf, const MegaMoEReplicaWeights& replicas, uint32_t generation,
-                                      const layout::SymBuffer<Ranks>* scatter_buffer = nullptr) {
+                                      const layout::SymBuffer<Ranks>* scatter_buffer = nullptr, int route_slots=1) {
             if constexpr (kIsLinear1) {
                 static_assert(Groups * (Ranks + kExpertMetadataAuxFields) * sizeof(uint32_t) <= SharedStorageSize,
                               "dispatch preprocess must fit the GEMM shared allocation");
@@ -141,6 +146,67 @@ struct MegaMoEMxfp4Kernel {
             Scheduler scheduler{scheduler_params};
             const int tid = threadIdx.x;
             uint32_t sequence = 0, m_block, n_block;
+            constexpr bool Handoff = !kIsLinear1 && !WarpPipeline && !HasReplicas && (BM==256 || (BM==128 && kFlashPrefill)) && BN==256 && WM==64 && WN==64 && ((BK==128 && Stages==3) || (BM==128 && BK==64 && Stages==4 && Groups==48)) && K >= 2*BK;
+            using MS=typename Mainloop::SharedStorage;
+            if constexpr (Handoff) {
+                static_assert(offsetof(MS,smem_b)==BM*BK*Stages && offsetof(MS,smem_sfa)>=(BM+BN)*BK*Stages);
+                static_assert(cute::cosize_v<typename Mainloop::SmemLayoutA> == BM*BK*Stages && cute::cosize_v<typename Mainloop::SmemLayoutB> == BN*BK*Stages);
+                static_assert(sizeof(typename Epilogue::SharedStorage)/2 <= (Stages-2)*BM*BK && sizeof(typename Epilogue::SharedStorage)/2 <= (Stages-2)*BN*BK);
+                epilogue_smem=smem_buf+2*BM*BK;
+            }
+            bool more=false; int warmed=0;
+            unsigned row_count=0, prefix_rows=0, prefix_blocks=0, count_blocks=0;
+            if constexpr(Handoff && Groups<=32){
+                unsigned lane=tid%32;row_count=lane<Groups?__ldg(scheduler_params.grouped_layout+lane):0;
+                prefix_rows=row_count;prefix_blocks=count_blocks=math::ceil_div(row_count,uint32_t(BM));
+                #pragma unroll
+                for(int j=1;j<32;j*=2){auto r=__shfl_up_sync(0xffffffffu,prefix_rows,j);auto k=__shfl_up_sync(0xffffffffu,prefix_blocks,j);if(lane>=j){prefix_rows+=r;prefix_blocks+=k;}}
+            }
+            uint32_t i_ticket=0, first_ticket=0;
+            auto next_l2=[&](){
+                if constexpr(Handoff && N==5120 && K==1152 && Ranks==8 && Groups==14){
+                    constexpr int W=6, B=1;
+                    uint32_t seq=i_ticket++, id=seq*gridDim.x+blockIdx.x;
+                    if(seq>=W){
+                        uint32_t part=(seq-W)%B;
+                        if(part==0){
+                            __shared__ uint32_t claim;
+                            if(tid==0)claim=atomicAdd(&signals->l2_ticket,uint32_t(B));
+                            __ppu_barrier_sync_nocnt(0,1);
+                            first_ticket=*reinterpret_cast<volatile uint32_t*>(&claim);
+                        }
+                        id=W*gridDim.x+first_ticket+part;
+                    }
+                    constexpr unsigned cols=N/BN;unsigned global=id/cols;
+                    unsigned valid=__ballot_sync(0xffffffffu,(tid%32)<Groups && global<prefix_blocks);
+                    if(!valid)return false;
+                    unsigned expert=__ffs(valid)-1, blocks=__shfl_sync(0xffffffffu,count_blocks,expert);
+                    unsigned first=__shfl_sync(0xffffffffu,prefix_blocks-count_blocks,expert);
+                    scheduler.curr_group_idx=expert;scheduler.curr_group_m=__shfl_sync(0xffffffffu,row_count,expert);
+                    scheduler.curr_cumsum_m=__shfl_sync(0xffffffffu,prefix_rows-row_count,expert);
+                    if(blocks==1){m_block=0;n_block=id%cols;}
+                    else sched::MegaMoETileOrder<cols,Ranks,2>::get_block_idx(blocks,id-first*cols,m_block,n_block);
+                    return true;
+                } else return scheduler.fetch_next_work(m_block,n_block);
+            };
+            constexpr bool preload_routes=Handoff && Groups==48 && Ranks==8 && K==1152 && N==5120;
+            constexpr bool absolute=preload_routes && BM==128 && BN==256 && BK==64 && Stages==4;
+            uint64_t future_route=0;
+            auto stage_route=[&](){
+                if constexpr(preload_routes){
+                    constexpr int warps=MaxThreadsPerBlock/32;
+                    uint32_t row=tid/32+(tid%32)*warps;
+                    if(tid%32<BM/warps && m_block*BM+row<scheduler.curr_problem_m()) {
+                        future_route=__ldg(reinterpret_cast<const uint64_t*>(epilogue_params.src_info)+scheduler.curr_offset_m()+m_block*BM+row);
+                        if constexpr(absolute){
+                            const auto* base=scatter_buffer->template get_base_ptr<__ppu_bfloat16*>();
+                            future_route+=reinterpret_cast<uint64_t>(base+uint64_t(n_block)*BN*route_slots);
+                        }
+                    }
+                }
+            };
+            if constexpr(Handoff)more=next_l2();
+            if(more)stage_route();
 
             // Hoist L1 staging pointers out of the LICM-disabled tile loop.
             const uint8_t* fp4 = nullptr;
@@ -164,7 +230,7 @@ struct MegaMoEMxfp4Kernel {
                     for (int slot = 0; slot < Epilogue::kPipelineSlots; ++slot)
                         __ppu_barrier_arrive(Epilogue::kFreeBarrier + slot, scatter_pipeline::kCtaThreads, 0);
 
-                    Epilogue consumer{epilogue_params, shared.epilogue};
+                    Epilogue consumer{epilogue_params, shared.epilogue};consumer.route_slots=route_slots;
                     while (scheduler.fetch_next_work(m_block, n_block)) {
                         auto shape = ProblemShape{scheduler.curr_problem_m(), n, k, 1};
                         consumer.consume(shape, TileShape{}, make_coord(m_block, n_block, _, 0),
@@ -178,7 +244,7 @@ struct MegaMoEMxfp4Kernel {
                     if constexpr (kIsLinear1) {
                         if (!scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
                             break;
-                    } else if (!scheduler.fetch_next_work(m_block, n_block)) {
+                    } else if constexpr (Handoff) { if (!more) break; } else if (!scheduler.fetch_next_work(m_block, n_block)) {
                         break;
                     }
                     const uint32_t m = scheduler.curr_problem_m();
@@ -219,23 +285,39 @@ struct MegaMoEMxfp4Kernel {
                         tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
                     }
 
+                    uint64_t warp_routes=future_route;
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
-                    auto residue = Mainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf);
+                    auto residue = Mainloop::template compute_tile<kFlashPrefill>(tile, shape, coord, accum, tid, smem_buf, warmed);
+                    const uint32_t this_expert=scheduler.problem_index(), this_offset=scheduler.curr_offset_m();
+                    if constexpr (Handoff) {
+                        more=next_l2();
+                        if(more) {
+                            stage_route();
+                            auto ahead=tile;
+                            const uint32_t rows=scheduler.curr_problem_m();
+                            auto problem=ProblemShape{rows,n,k,1}; ahead.problem_shape={rows,n,k};
+                            ahead.ptr_A=mainloop.ptr_A+scheduler.curr_offset_a();
+                            ahead.ptr_B=mainloop.ptr_B+scheduler.curr_offset_b(m_block);
+                            ahead.ptr_scale_A=mainloop.ptr_scale_A+scheduler.curr_offset_mxfp4_scalea();
+                            ahead.ptr_scale_B=mainloop.ptr_scale_B+scheduler.curr_offset_mxfp4_scaleb(m_block);
+                            Mainloop::template prefetch_start<2>(ahead,problem,make_coord(m_block,n_block,_,0),tid,smem_buf);
+                            warmed=2;
+                        }
+                    }
                     auto output = epilogue_params;
                     if constexpr (kIsLinear1) {
                         output.ptr_D += scheduler.curr_offset_c();
                         output.ptr_SFD += scheduler.curr_offset_c_scales();
                     }
-                    Epilogue epilogue{output, shared.epilogue};
+                    Epilogue epilogue{output, shared.epilogue}; if constexpr (!kIsLinear1) epilogue.route_slots=route_slots; if constexpr(preload_routes){epilogue.absolute_routes=absolute;epilogue.cached=true;epilogue.warp_routes=warp_routes;}
                     if constexpr (kIsLinear1) {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
                     } else if constexpr (WarpPipeline) {
                         epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
-                            static_cast<uint32_t>(scheduler.problem_index()),
-                            static_cast<uint32_t>(scheduler.curr_offset_m()), *scatter_buffer);
+                            this_expert, this_offset, *scatter_buffer, Handoff ? int((Stages-2)*BM*BK+2*BN*BK-sizeof(typename ScatterEpilogue::SharedStorage)/2) : 0);
                     }
                 }
 
@@ -249,7 +331,7 @@ struct MegaMoEMxfp4Kernel {
 
             if constexpr (WarpPipeline) __syncthreads();
             if constexpr (!kIsLinear1) {
-                comm::scatter_release<Ranks>(*signals, *scatter_buffer,
+                comm::scatter_release<Ranks, !WarpPipeline && BN == 256 && (BM == 256 || (Ranks==8 && Groups==48 && N==5120 && K==1152 && BM==128 && BK==64 && WM==64 && WN==64 && Stages==4))>(*signals, *scatter_buffer,
                     gridDim.x, blockIdx.x, threadIdx.x, generation, BN == 256);
             }
         }
@@ -274,6 +356,7 @@ void sm89_fp4_fp4_mega_moe_l1(typename Kernel::MainloopArguments mainloop, typen
                               MegaMoEReplicaWeights replicas) {
     extern __shared__ char smem[];
     Kernel op;
+    if(blockIdx.x==0 && threadIdx.x==0)signals->l2_ticket=0;
     op(mainloop, epilogue, scheduler, signals, smem, replicas, resolve_fused_round_generation(*signals));
 }
 
@@ -283,7 +366,7 @@ __device__ __forceinline__ void mega_moe_reduce(
         const layout::SymBuffer<Ranks>& scatter_buffer, uint32_t token_capacity,
         const MegaMoEReduceParams& reduce, uint64_t writer_mask) {
     moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Kernel::MaxThreadsPerBlock,
-                        kColumnSplits, kReduceGroupThreads>(
+                        kColumnSplits, kReduceGroupThreads, true, Kernel::LocalBulkRows>(
         scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>(),
         reduce.ids, reduce.weights, static_cast<__ppu_bfloat16*>(reduce.output),
         static_cast<int>(token_capacity), Groups, scatter_buffer.rank_idx, reduce.tokens, writer_mask);
@@ -299,7 +382,7 @@ void sm89_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, typen
     extern __shared__ char smem[];
     const uint32_t generation = __ldbl(signals->preprocess_ready) & ~kPreprocessMetadataReadyBit;
     Kernel op;
-    op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
+    op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer, TopK);
     if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
         comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation,
                                         reinterpret_cast<uint32_t*>(smem));

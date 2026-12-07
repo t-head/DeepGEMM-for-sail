@@ -64,7 +64,7 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kSourceCapacity, kHidden, NumThreads, true>(
                         buffers.staging_scales[parity].data<uint16_t>(signals),
                         buffers.staging_tokens[parity].data<uint32_t>(signals), sched.expert_rank_prefix,
-                        entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, row_begin, BlockM);
+                        entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, row_begin, BlockM, &sched.sym_buffer);
                     __ppu_threadfence_uncache();
                     __syncthreads();
                     if (threadIdx.x == 0) {
@@ -89,7 +89,7 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kSourceCapacity, kHidden, NumThreads>(
                         buffers.staging_scales[parity].data<uint16_t>(signals),
                         buffers.staging_tokens[parity].data<uint32_t>(signals), sched.expert_rank_prefix,
-                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info);
+                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info, 0, 0xffffffffu, &sched.sym_buffer);
 
                     __ppu_threadfence_uncache();
                     __syncthreads();

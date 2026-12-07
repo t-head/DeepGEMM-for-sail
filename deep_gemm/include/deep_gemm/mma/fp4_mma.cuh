@@ -69,7 +69,7 @@ template <
   class SmemLayoutAtomSFB_,
   deep_gemm::FP4DynamicTileId kDynamicTileId = deep_gemm::FP4DynamicTileId::Disabled,
   uint32_t SfaScaleBlocks_ = 0,
-  bool WarpSpecialized_ = false>
+  bool WarpSpecialized_ = false, bool SharedSync = false>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -89,6 +89,8 @@ struct CollectiveMmaScaleFp4
       static_assert(CUTE_STATIC_V(size(TiledMma{})) == 256,
                     "scatter pipeline needs eight compute warps");
       __ppu_barrier_sync(3, 256);
+    } else if constexpr (SharedSync) {
+      __ppu_barrier_sync_nocnt(0, 1);
     } else {
       __syncthreads();
     }
@@ -215,7 +217,7 @@ struct CollectiveMmaScaleFp4
   // Ordinary GEMMs retain their original single-producer 256x256 policy.
   static constexpr bool SplitAIU =
       (warp_on_m * warp_on_n) > 1 &&
-      (SfaScaleBlocks > 0 || size<0>(TileShape{}) != 256 ||
+      (SharedSync || SfaScaleBlocks > 0 || size<0>(TileShape{}) != 256 ||
        size<1>(TileShape{}) != 256);
   static constexpr int AIU_SFA_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 2) ? 2 : 0;
   static constexpr int AIU_SFB_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 3) ? 3 : 0;
@@ -387,10 +389,90 @@ struct CollectiveMmaScaleFp4
     ld_mat_m8n8_x1_b16(*reinterpret_cast<uint128_t const*>(smem_ptr_lane_sf), vreg);
   }
 
+
+  template <int Depth, class ProblemShape, class BlockCoord>
+  static CUTLASS_DEVICE void prefetch_start(Params const& p, ProblemShape const& shape, BlockCoord const& coord, int tid, char* base) {
+    CollectiveMmaScaleFp4 mma(p,shape);
+    auto inputs=mma.load_init(shape,coord,p);
+    mma.template issue_start<Depth>(inputs,tid,base);
+  }
+  template <int Depth, class Inputs>
+  CUTLASS_DEVICE void issue_start(Inputs const& load_inputs,int thread_idx,char* smem_buf) {
+    using namespace cute;
+    int warp_idx = canonical_warp_idx_sync();
+    int lane_idx = threadIdx.x % 32;
+    int aiu_warp_group_thread_idx = warp_idx * 32;
+
+    int warp_m_idx = warp_idx % warp_on_m;
+    int warp_n_idx = warp_idx / warp_on_m;
+
+    auto M = get<0>(params_.problem_shape);
+    auto N = get<1>(params_.problem_shape);
+    auto K = get<2>(params_.problem_shape);
+
+    Tensor gA = get<0>(load_inputs);
+    Tensor gB = get<1>(load_inputs);
+
+    // Construct shared memory tiles
+    SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem_buf);
+    Tensor sA = make_tensor(make_smem_ptr(storage.smem_a.data()), SmemLayoutA{}); // (BLK_M,BLK_K,PIPE)
+    Tensor sB = make_tensor(make_smem_ptr(storage.smem_b.data()), SmemLayoutB{}); // (BLK_N,BLK_K,PIPE)
+
+    CUTE_STATIC_ASSERT_V(size<0>(gA) == size<0>(sA));                          // BLK_M
+    CUTE_STATIC_ASSERT_V(size<1>(gA) == size<1>(sA));                          // BLK_K
+    CUTE_STATIC_ASSERT_V(size<0>(gB) == size<0>(sB));                          // BLK_N
+    CUTE_STATIC_ASSERT_V(size<1>(gB) == size<1>(sB));                          // BLK_K
+    CUTE_STATIC_ASSERT_V(size<1>(sA) == size<1>(sB));                          // BLK_K
+    CUTE_STATIC_ASSERT_V(Int<DispatchPolicy::Stages>{} == size<2>(sA));        // PIPE
+    CUTE_STATIC_ASSERT_V(Int<DispatchPolicy::Stages>{} == size<2>(sB));        // PIPE
+
+    // Partition the copying of A and B tiles across the threads
+    auto gmem_thr_copy_A = gmem_tiled_copy_A.get_slice(thread_idx);
+    auto gmem_thr_copy_B = gmem_tiled_copy_B.get_slice(thread_idx);
+
+    Tensor tAgA = gmem_thr_copy_A.partition_S(gA);                             // (ACPY,ACPY_M,ACPY_K,k)
+    Tensor tAsA = gmem_thr_copy_A.partition_D(sA);                             // (ACPY,ACPY_M,ACPY_K,PIPE)
+    Tensor tBgB = gmem_thr_copy_B.partition_S(gB);                             // (BCPY,BCPY_N,BCPY_K,k)
+    Tensor tBsB = gmem_thr_copy_B.partition_D(sB);                             // (BCPY,BCPY_N,BCPY_K,PIPE)
+
+    Tensor gSFA = get<2>(load_inputs);
+    Tensor gSFB = get<3>(load_inputs);
+
+    Tensor sSFA = make_tensor(make_smem_ptr(storage.smem_sfa.data()), SmemLayoutSFA{});
+    Tensor sSFB = make_tensor(make_smem_ptr(storage.smem_sfb.data()), SmemLayoutSFB{});
+
+    auto gmem_thr_copy_SFA = gmem_tiled_copy_SFA.get_thread_slice(thread_idx);
+    auto gmem_thr_copy_SFB = gmem_tiled_copy_SFB.get_thread_slice(thread_idx);
+
+    Tensor tSFAgSFA = gmem_thr_copy_SFA.partition_S(gSFA);
+    Tensor tSFAsSFA = gmem_thr_copy_SFA.partition_D(sSFA);
+
+    Tensor tSFBgSFB = gmem_thr_copy_SFB.partition_S(gSFB);
+    Tensor tSFBsSFB = gmem_thr_copy_SFB.partition_D(sSFB);
+
+    auto copy_to_tsm = [&](int k_pipe_write, int k_idx, int warp_idx) {
+      copy_aiu<SplitAIU>(
+        gmem_tiled_copy_A, tAgA(_,_,_,k_idx), tAsA(_,_,_,k_pipe_write),
+        gmem_tiled_copy_B, tBgB(_,_,_,k_idx), tBsB(_,_,_,k_pipe_write),
+        warp_idx
+      );
+      if (warp_idx == AIU_SFA_WARP) {
+        copy(gmem_tiled_copy_SFA, tSFAgSFA(_,_,_,k_idx), tSFAsSFA(_,_,_,k_pipe_write));
+      }
+      if (warp_idx == AIU_SFB_WARP) {
+        copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_idx), tSFBsSFB(_,_,_,k_pipe_write));
+      }
+    };
+
+
+    CUTLASS_PRAGMA_UNROLL
+    for (int i=0;i<Depth;++i) {copy_to_tsm(i,i,warp_idx);cp_async_fence();}
+  }
+
   // Compute one scheduled FP4 tile. The caller owns traversal and the epilogue.
-  template <class ProblemShape, class BlockCoord, class Fragment>
+  template <bool TrimFlashTail=false, class ProblemShape, class BlockCoord, class Fragment>
   static CUTLASS_DEVICE auto compute_tile(Params const& params, ProblemShape const& problem,
-      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem) {
+      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem, int warmed=0) {
     CollectiveMmaScaleFp4 mma(params, problem);
     auto inputs = mma.load_init(problem, coord, params);
     auto const& a = get<0>(inputs);
@@ -400,13 +482,26 @@ struct CollectiveMmaScaleFp4
         get<1>(problem) - size<0>(b) * get<1>(coord),
         get<2>(problem) - size<1>(a) * size<2>(a));
     clear(accumulators);
-    mma(accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
-        size<2>(a), residue, thread_idx, smem);
+    if constexpr (TrimFlashTail && decltype(size<1>(accumulators))::value==4 && SharedSync && SfaScaleBlocks==0 && size<1>(TileShape{})==256 && (size<2>(TileShape{})==128 || size<2>(TileShape{})==64) && (size<0>(TileShape{})==128 || size<0>(TileShape{})==256)) {
+      // The M fragments are interleaved across warps. Whole bands outside the
+      // logical expert row count cannot contribute to the scatter output.
+      constexpr int band=size<0>(TileShape{})/4;
+      unsigned left=get<0>(residue);
+      if(left<=band) mma.template operator()<1>(accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
+        size<2>(a), residue, thread_idx, smem, warmed);
+      else if(left<=2*band) mma.template operator()<2>(accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
+        size<2>(a), residue, thread_idx, smem, warmed);
+      else if(left<=3*band) mma.template operator()<3>(accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
+        size<2>(a), residue, thread_idx, smem, warmed);
+      else mma(accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
+        size<2>(a), residue, thread_idx, smem, warmed);
+    } else mma(accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
+        size<2>(a), residue, thread_idx, smem, warmed);
     return residue;
   }
 
   /// Perform a collective-scoped matrix multiply-accumulate
-  template <
+  template <int ActiveM=4,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
@@ -421,7 +516,7 @@ struct CollectiveMmaScaleFp4
       KTileIterator k_tile_iter, int k_tile_count,
       ResidueMNK residue_mnk,
       int thread_idx,
-      char *smem_buf)
+      char *smem_buf, int warmed=0)
   {
     using namespace cute;
 
@@ -567,10 +662,10 @@ struct CollectiveMmaScaleFp4
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (k_tile_count > 0){
         wait_stripe();
-        copy_to_tsm(k_pipe, *k_tile_iter, warp_idx);
+        if (k_pipe>=warmed) copy_to_tsm(k_pipe, *k_tile_iter, warp_idx);
         advance_k_tile();
       }
-      cp_async_fence();
+      if (k_pipe>=warmed) cp_async_fence();
       --k_tile_count;
     }
 
@@ -692,7 +787,23 @@ struct CollectiveMmaScaleFp4
       // Transform before compute
       cute::transform(tCrA(_,_,k_block), TransformA{});
       cute::transform(tCrB(_,_,k_block), TransformB{});
-      cute::gemm(tiled_mma, accum, tCrA(_,_,k_block), tCrSFA(_,_,k_block), tCrB(_,_,k_block), tCrSFB(_,_,k_block), src_accum);
+      if constexpr(ActiveM<4){
+        static_assert(decltype(size<1>(tCrA))::value==4 && decltype(size<1>(tCrSFA))::value==1);
+        auto scale=make_tensor<uint32_t>(Int<4>{});
+        constexpr int sN=decltype(size<1>(tCrB))::value/decltype(size<1>(tCrSFB))::value;
+        CUTLASS_PRAGMA_UNROLL
+        for (int nn=0;nn<size<1>(tCrB);++nn) {
+          CUTLASS_PRAGMA_UNROLL
+          for(int mi=0;mi<ActiveM;++mi) {
+            int mm=(nn&1)?ActiveM-1-mi:mi;
+            auto a=tCrA(_,mm,k_block);auto b=tCrB(_,nn,k_block);
+            auto c=src_accum(_,mm,nn);auto result=accum(_,mm,nn);
+            scale[0]=tCrSFA(0,0,k_block);scale[1]=tCrSFB(0,nn/sN,k_block);
+            scale[2]=mm;scale[3]=nn%sN;
+            cute::mma_unpack(tiled_mma,result,a,b,c,scale);
+          }
+        }
+      } else cute::gemm(tiled_mma, accum, tCrA(_,_,k_block), tCrSFA(_,_,k_block), tCrB(_,_,k_block), tCrSFB(_,_,k_block), src_accum);
       if constexpr (k_block == K_BLOCK_MAX - 2) {
         // Commit the smem for smem_pipe_read
         cp_async_wait<DispatchPolicy::Stages-2>();
