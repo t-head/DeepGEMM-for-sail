@@ -25,10 +25,12 @@ struct Args {
 
 #ifndef DG_MHC_ARGS_ONLY
 #include <cutlass/cutlass.h>
+#include <cutlass/arch/memory.h>
 #include <cute/arch/copy_ppu.hpp>
 #include <cute/arch/copy_ppu0015_aiu.hpp>
 #include <cute/arch/mma_ppu0015.hpp>
 #include <cute/arch/util.hpp>
+#include <deep_gemm/tix/cvt.cuh>
 
 namespace deep_gemm::mhc::primitives {
 
@@ -39,6 +41,52 @@ CUTLASS_DEVICE void cp_async_16(void* dst, const void* src, const bool pred) {
     asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::
                  "r"(dst_addr), "l"(src), "r"(src_size));
 #endif
+}
+
+CUTLASS_DEVICE void st_global_wt_v4(void* dst, uint4 v) {
+    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+
+CUTLASS_DEVICE void st_global_wt_v2(void* dst, uint2 v) {
+    asm volatile("ppu.st.global.wt.v2.u32 [%0], {%1,%2};"
+                 :: "l"(dst), "r"(v.x), "r"(v.y));
+}
+
+CUTLASS_DEVICE void st_global_cs_v4(void* dst, uint4 v) {
+    asm volatile("ppu.st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+
+CUTLASS_DEVICE void st_global_cs_u32(void* dst, uint32_t v) {
+    asm volatile("ppu.st.global.cs.u32 [%0], %1;" :: "l"(dst), "r"(v));
+}
+
+CUTLASS_DEVICE void ldsm_x4(const void* smem_ptr,
+                            uint32_t& d0, uint32_t& d1, uint32_t& d2, uint32_t& d3) {
+    cute::PPU_U32x4_LDSM_N::copy(*reinterpret_cast<const cute::uint128_t*>(smem_ptr), d0, d1, d2, d3);
+}
+
+CUTLASS_DEVICE void ldsm_x2(const void* smem_ptr, uint32_t& d0, uint32_t& d1) {
+    cute::PPU_U32x2_LDSM_N::copy(*reinterpret_cast<const cute::uint128_t*>(smem_ptr), d0, d1);
+}
+
+CUTLASS_DEVICE void mma_bf16_m16n16k16(
+    float* d,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3) {
+    cute::PPU0015_16x16x16_F32BF16BF16F32_TN::fma(
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+        a0, a1, a2, a3, b0, b1, b2, b3,
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+}
+
+CUTLASS_DEVICE void mma_bf16_m16n8k16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    cute::PPU0015_16x8x16_F32BF16BF16F32_TN::fma(
+        d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
 }
 
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
@@ -65,20 +113,19 @@ constexpr int M = 64, P = 26;
 
 // Monotonic 64-bit phase barrier:
 // - Counters advance by S per launch with no exit barrier or counter reset.
-// - PPU fences drain only the calling warp, so every producer warp leader
-//   fences before CTA synchronization and the atomic counter increment.
+// - On PPU1.5, per-warp store queues drain via __ppu_threadfence_uncache()
+//   (s.wait vstcnt/sstcnt) before __syncthreads(), then tid==0 issues a single
+//   CTA-level ppu.fence.acq_rel.gpu (wbinv) to flush shared L1 before atomicAdd.
 // - Volatile polling avoids cache invalidation on every spin iteration and
 //   prevents spin-loop elision; a GPU-scope fence after spin exit acquires
 //   cross-CU visibility before releasing consumer warps.
 template<int S>
 __device__ __forceinline__ uint64_t phase_barrier_arrive_u64(int* counters, int tid, int flag_idx) {
-    __syncwarp();
-    if ((tid & 31) == 0) {
-        asm volatile("ppu.fence.acq_rel.gpu;" ::: "memory");
-    }
+    __ppu_threadfence_uncache();
     __syncthreads();
     uint64_t target = 0;
     if (tid == 0) {
+        asm volatile("ppu.fence.acq_rel.gpu;" ::: "memory");
         auto* ptr = reinterpret_cast<unsigned long long*>(counters) + flag_idx;
         const unsigned long long prev = atomicAdd(ptr, 1ULL);
         const unsigned long long tgt = (prev / static_cast<unsigned long long>(S) + 1ULL) * static_cast<unsigned long long>(S);
@@ -128,14 +175,6 @@ __device__ __forceinline__ uint32_t mxfp4_biased_exp_from_amax(__ppu_bfloat16 lo
     return (static_cast<uint32_t>(scale_inv_bits) + 0x7fu) >> 7;
 }
 
-__device__ __forceinline__ uint32_t cvt_f32x2_to_fp4x2(float hi, float lo) {
-    uint32_t b;
-    asm("ppu.cvt.rtte.satfinite.e2m1x2.f32 %0, %1, %2;\n"
-        : "=r"(b)
-        : "f"(hi), "f"(lo));
-    return b;
-}
-
 __device__ __forceinline__ void quantize_mxfp4_word(uint4 output, uint32_t local_amax,
                                                       uint32_t& fp4_word, uint32_t& sf_word) {
     uint32_t g_amax = max(local_amax, __shfl_xor_sync(0xffffffff, local_amax, 1));
@@ -151,10 +190,10 @@ __device__ __forceinline__ void quantize_mxfp4_word(uint4 output, uint32_t local
     const float2 f1 = __bfloat1622float2(__hmul2(pairs[1], scale_bf16x2));
     const float2 f2 = __bfloat1622float2(__hmul2(pairs[2], scale_bf16x2));
     const float2 f3 = __bfloat1622float2(__hmul2(pairs[3], scale_bf16x2));
-    const uint32_t b0 = cvt_f32x2_to_fp4x2(f0.y, f0.x);
-    const uint32_t b1 = cvt_f32x2_to_fp4x2(f1.y, f1.x);
-    const uint32_t b2 = cvt_f32x2_to_fp4x2(f2.y, f2.x);
-    const uint32_t b3 = cvt_f32x2_to_fp4x2(f3.y, f3.x);
+    const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y, f0.x);
+    const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y, f1.x);
+    const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y, f2.x);
+    const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y, f3.x);
     fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
     const uint32_t pair = __byte_perm(biased_exp, __shfl_xor_sync(0xffffffff, biased_exp, 4), 0x1140);
     sf_word = __byte_perm(pair, __shfl_xor_sync(0xffffffff, pair, 8), 0x5410);
@@ -182,8 +221,7 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
             if constexpr(StreamingOut) {
                 if (a.tokens >= 3200) {
                     const uint4 v = values[part];
-                    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                        :: "l"(bf16_dst + part * 128), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+                    primitives::st_global_wt_v4(bf16_dst + part * 128, v);
                 } else {
                     *reinterpret_cast<uint4*>(bf16_dst+part*128)=values[part];
                 }
@@ -192,27 +230,29 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
             }
         }
     }
-    if constexpr(PerTokenFP8) {
-        uint32_t maximum=0;
-        #pragma unroll
-        for(int part=0;part<Parts;++part) {
-            const uint32_t local_amax = bf16x8_amax_u16(values[part]);
-            if constexpr(StoreFP4) {
-                store_mxfp4_vec<H>(a, values[part], token, hidden + part * 128, valid, local_amax);
-            }
-            maximum = max(maximum, local_amax);
-        }
-        return maximum;
-    } else if constexpr(StoreFP8) {
-        uint32_t amax[Parts],exponent[Parts],converted[Parts][Parts==2 ? 2 : 4];
-        __ppu_bfloat162 inverse[Parts];
+    uint32_t amax[Parts];
+    if constexpr(PerTokenFP8 || StoreFP8 || StoreFP4) {
         #pragma unroll
         for(int part=0;part<Parts;++part) {
             amax[part] = bf16x8_amax_u16(values[part]);
-            if constexpr(StoreFP4) {
-                store_mxfp4_vec<H>(a, values[part], token, hidden + part * 128, valid, amax[part]);
-            }
         }
+    }
+    if constexpr(StoreFP4) {
+        #pragma unroll
+        for(int part=0;part<Parts;++part) {
+            store_mxfp4_vec<H>(a, values[part], token, hidden + part * 128, valid, amax[part]);
+        }
+    }
+    if constexpr(PerTokenFP8) {
+        uint32_t maximum = amax[0];
+        #pragma unroll
+        for(int part=1;part<Parts;++part) {
+            maximum = max(maximum, amax[part]);
+        }
+        return maximum;
+    } else if constexpr(StoreFP8) {
+        uint32_t exponent[Parts],converted[Parts][Parts==2 ? 2 : 4];
+        __ppu_bfloat162 inverse[Parts];
         #pragma unroll
         for(int shift=1;shift<=2;shift*=2) {
             #pragma unroll
@@ -256,8 +296,7 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
             if(valid) {
                 if constexpr(StreamingOut) {
                     if (a.tokens >= 3200) {
-                        asm volatile("ppu.st.global.wt.v2.u32 [%0], {%1,%2};"
-                            :: "l"(a.y_fp8+int64_t(token)*H+hidden+part*128), "r"(packed.x), "r"(packed.y));
+                        primitives::st_global_wt_v2(a.y_fp8+int64_t(token)*H+hidden+part*128, packed);
                     } else {
                         *reinterpret_cast<uint2*>(a.y_fp8+int64_t(token)*H+hidden+part*128)=packed;
                     }
@@ -274,11 +313,6 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
                     }
                 }
             }
-        }
-    } else if constexpr(StoreFP4) {
-        #pragma unroll
-        for(int part=0;part<Parts;++part) {
-            store_mxfp4_vec<H>(a, values[part], token, hidden + part * 128, valid, bf16x8_amax_u16(values[part]));
         }
     }
     return 0;
@@ -316,8 +350,7 @@ __device__ __forceinline__ void store_token_fp8(Args a, Load load,
                         make_float4(lo.x*inverse,lo.y*inverse,hi.x*inverse,hi.y*inverse)).__x;
                 }
                 if constexpr(StreamingOut) {
-                    asm volatile("ppu.st.global.wt.v2.u32 [%0], {%1,%2};"
-                        :: "l"(dst+(group*4+part)*Lanes*8), "r"(packed.x), "r"(packed.y));
+                    primitives::st_global_wt_v2(dst+(group*4+part)*Lanes*8, packed);
                 } else {
                     *reinterpret_cast<uint2*>(dst+(group*4+part)*Lanes*8)=packed;
                 }
@@ -1263,8 +1296,7 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                 }
                 if constexpr (PerTokenFP8) {
                     if constexpr (StoreBF16) {
-                        asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                            :: "l"(y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                        primitives::st_global_wt_v4(y_row + h, output);
                     }
                     const uint32_t local_amax = bf16x8_amax_u16(output);
                     if constexpr (StoreFP4) {
@@ -1273,12 +1305,10 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                     token_amax = max(token_amax, local_amax);
                     norm_out[pack] = output;
                 } else if constexpr (StoreBF16 && !StoreFP8 && !StoreFP4) {
-                    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                        :: "l"(y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                    primitives::st_global_wt_v4(y_row + h, output);
                 } else if constexpr (!StoreFP8 && StoreFP4) {
                     if constexpr (StoreBF16) {
-                        asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                            :: "l"(y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                        primitives::st_global_wt_v4(y_row + h, output);
                     }
                     store_mxfp4_vec<H>(a, output, t, h, true, bf16x8_amax_u16(output));
                 } else {
@@ -1312,8 +1342,7 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                         reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                             make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
                     }
-                    asm volatile("ppu.st.global.wt.v2.u32 [%0], {%1,%2};"
-                        :: "l"(dst + pack * (Threads * 8)), "r"(packed.x), "r"(packed.y));
+                    primitives::st_global_wt_v2(dst + pack * (Threads * 8), packed);
                 }
             }
         } else {
@@ -2075,11 +2104,12 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
     };
     auto ld_smem_v4 = [](uint32_t addr) -> uint4 {
         uint4 v;
-        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr));
+        cutlass::arch::shared_load<16>(&v, addr);
         return v;
     };
     auto st_smem_v4 = [](uint32_t addr, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
-        asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" :: "r"(addr), "r"(x), "r"(y), "r"(z), "r"(w));
+        const uint4 v = make_uint4(x, y, z, w);
+        cutlass::arch::shared_store<16>(addr, &v);
     };
     auto sel4 = [](int idx, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) -> uint32_t {
         return (idx == 0) ? v0 : (idx == 1) ? v1 : (idx == 2) ? v2 : v3;
@@ -2198,15 +2228,10 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
                 const uint32_t a12 = __byte_perm(u1_a.y, u1_b.y, 0x5410);
                 const uint32_t a13 = __byte_perm(u1_a.y, u1_b.y, 0x7632);
                 float d0=0.f,d1=0.f,d2=0.f,d3=0.f,e0=0.f,e1=0.f,e2=0.f,e3=0.f;
-                asm volatile(
-                    "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%8,%9,%10,%11}, {%16,%17}, {%0,%1,%2,%3};\n"
-                    "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%4,%5,%6,%7}, {%12,%13,%14,%15}, {%16,%17}, {%4,%5,%6,%7};\n"
-                    "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%8,%9,%10,%11}, {%18,%19}, {%0,%1,%2,%3};\n"
-                    "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%4,%5,%6,%7}, {%12,%13,%14,%15}, {%18,%19}, {%4,%5,%6,%7};\n"
-                    : "+&f"(d0), "+&f"(d1), "+&f"(d2), "+&f"(d3),
-                      "+&f"(e0), "+&f"(e1), "+&f"(e2), "+&f"(e3)
-                    : "r"(a00), "r"(a01), "r"(a02), "r"(a03), "r"(a10), "r"(a11), "r"(a12), "r"(a13),
-                      "r"(b0), "r"(b1), "r"(l0), "r"(l1));
+                primitives::mma_bf16_m16n8k16(d0, d1, d2, d3, a00, a01, a02, a03, b0, b1);
+                primitives::mma_bf16_m16n8k16(e0, e1, e2, e3, a10, a11, a12, a13, b0, b1);
+                primitives::mma_bf16_m16n8k16(d0, d1, d2, d3, a00, a01, a02, a03, l0, l1);
+                primitives::mma_bf16_m16n8k16(e0, e1, e2, e3, a10, a11, a12, a13, l0, l1);
                 const uint32_t a20 = __byte_perm(u0_a.z, u0_b.z, 0x5410);
                 const uint32_t a21 = __byte_perm(u0_a.z, u0_b.z, 0x7632);
                 const uint32_t a22 = __byte_perm(u1_a.z, u1_b.z, 0x5410);
@@ -2219,15 +2244,10 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
                 const uint32_t oe0 = bf2_u32(d0, d2), oo0 = bf2_u32(d1, d3);
                 const uint32_t oe1 = bf2_u32(e0, e2), oo1 = bf2_u32(e1, e3);
                 d0=0.f;d1=0.f;d2=0.f;d3=0.f;e0=0.f;e1=0.f;e2=0.f;e3=0.f;
-                asm volatile(
-                    "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%8,%9,%10,%11}, {%16,%17}, {%0,%1,%2,%3};\n"
-                    "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%4,%5,%6,%7}, {%12,%13,%14,%15}, {%16,%17}, {%4,%5,%6,%7};\n"
-                    "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%8,%9,%10,%11}, {%18,%19}, {%0,%1,%2,%3};\n"
-                    "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%4,%5,%6,%7}, {%12,%13,%14,%15}, {%18,%19}, {%4,%5,%6,%7};\n"
-                    : "+&f"(d0), "+&f"(d1), "+&f"(d2), "+&f"(d3),
-                      "+&f"(e0), "+&f"(e1), "+&f"(e2), "+&f"(e3)
-                    : "r"(a20), "r"(a21), "r"(a22), "r"(a23), "r"(a30), "r"(a31), "r"(a32), "r"(a33),
-                      "r"(b0), "r"(b1), "r"(l0), "r"(l1));
+                primitives::mma_bf16_m16n8k16(d0, d1, d2, d3, a20, a21, a22, a23, b0, b1);
+                primitives::mma_bf16_m16n8k16(e0, e1, e2, e3, a30, a31, a32, a33, b0, b1);
+                primitives::mma_bf16_m16n8k16(d0, d1, d2, d3, a20, a21, a22, a23, l0, l1);
+                primitives::mma_bf16_m16n8k16(e0, e1, e2, e3, a30, a31, a32, a33, l0, l1);
                 const int dst_row = dst_row0 + p;
                 const uint32_t dst_off = uint32_t(dst_row * K + ((g ^ (dst_row & 7)) * 8)) * 2u;
                 st_smem_v4(tc_dst_even_base + dst_off, oe0, oe1, bf2_u32(d0, d2), bf2_u32(e0, e2));
@@ -2247,16 +2267,12 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
                     const float4 pv = *reinterpret_cast<const float4*>(a.pre + tok * 4);
                     const uint4 r0 = ld_smem_v4(smem_u32(storage.inputs[0]) + smem_off);
                     const uint4 r1 = ld_smem_v4(smem_u32(storage.inputs[1]) + smem_off);
-                    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                        :: "l"(nr_base), "r"(r0.x), "r"(r0.y), "r"(r0.z), "r"(r0.w));
-                    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                        :: "l"(nr_base + H), "r"(r1.x), "r"(r1.y), "r"(r1.z), "r"(r1.w));
+                    primitives::st_global_wt_v4(nr_base, r0);
+                    primitives::st_global_wt_v4(nr_base + H, r1);
                     const uint4 r2 = ld_smem_v4(smem_u32(storage.inputs[2]) + smem_off);
                     const uint4 r3 = ld_smem_v4(smem_u32(storage.inputs[3]) + smem_off);
-                    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                        :: "l"(nr_base + 2 * H), "r"(r2.x), "r"(r2.y), "r"(r2.z), "r"(r2.w));
-                    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                        :: "l"(nr_base + 3 * H), "r"(r3.x), "r"(r3.y), "r"(r3.z), "r"(r3.w));
+                    primitives::st_global_wt_v4(nr_base + 2 * H, r2);
+                    primitives::st_global_wt_v4(nr_base + 3 * H, r3);
                     const auto* p0 = reinterpret_cast<const __ppu_bfloat162*>(&r0);
                     const auto* p1 = reinterpret_cast<const __ppu_bfloat162*>(&r1);
                     const auto* p2 = reinterpret_cast<const __ppu_bfloat162*>(&r2);
@@ -2280,8 +2296,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
                     usq[0] = usq[1];
                     usq[1] = uu;
                     __ppu_bfloat16* y_dst = y_ptr + int64_t(tok) * H + kb * K + cw_g * 8;
-                    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                        :: "l"(y_dst), "r"(yu.x), "r"(yu.y), "r"(yu.z), "r"(yu.w));
+                    primitives::st_global_wt_v4(y_dst, yu);
                 } else {
                     const float tmp = usq[0];
                     usq[0] = usq[1];
@@ -2318,47 +2333,24 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
                     if (route == 3) {
                         a0 = next_a[ki][0]; a1 = next_a[ki][1]; a2 = next_a[ki][2]; a3 = next_a[ki][3];
                     } else {
-                        asm volatile("ppu.tc02.ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                            : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(smem_u32(sA + a_row * K + a_col)));
+                        primitives::ldsm_x4(sA + a_row * K + a_col, a0, a1, a2, a3);
                     }
-                    asm volatile("ppu.tc02.ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                        : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(smem_u32(sB + b16_n * K + b16_col)));
-                    asm volatile("ppu.tc02.ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
-                        : "=r"(b4), "=r"(b5) : "r"(smem_u32(sB + b8_n * K + b8_col)));
-                    asm volatile(
-                        "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%12,%13,%14,%15}, {%16,%17,%18,%19}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                        "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%8,%9,%10,%11}, {%12,%13,%14,%15}, {%20,%21}, {%8,%9,%10,%11};\n"
-                        : "+&f"(acc[0]), "+&f"(acc[1]), "+&f"(acc[2]), "+&f"(acc[3]),
-                          "+&f"(acc[4]), "+&f"(acc[5]), "+&f"(acc[6]), "+&f"(acc[7]),
-                          "+&f"(acc[8]), "+&f"(acc[9]), "+&f"(acc[10]), "+&f"(acc[11])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-                          "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(b4), "r"(b5));
-                    asm volatile(
-                        "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, {%8,%10,%9,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                        : "+&f"(sq_mat[0]), "+&f"(sq_mat[1]), "+&f"(sq_mat[2]), "+&f"(sq_mat[3]),
-                          "+&f"(sq_mat[4]), "+&f"(sq_mat[5]), "+&f"(sq_mat[6]), "+&f"(sq_mat[7])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3));
-                    asm volatile("ppu.tc02.ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                        : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(smem_u32(sB_lo + b16_n * K + b16_col)));
-                    asm volatile("ppu.tc02.ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
-                        : "=r"(b4), "=r"(b5) : "r"(smem_u32(sB_lo + b8_n * K + b8_col)));
-                    asm volatile(
-                        "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%12,%13,%14,%15}, {%16,%17,%18,%19}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                        "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%8,%9,%10,%11}, {%12,%13,%14,%15}, {%20,%21}, {%8,%9,%10,%11};\n"
-                        : "+&f"(acc[0]), "+&f"(acc[1]), "+&f"(acc[2]), "+&f"(acc[3]),
-                          "+&f"(acc[4]), "+&f"(acc[5]), "+&f"(acc[6]), "+&f"(acc[7]),
-                          "+&f"(acc[8]), "+&f"(acc[9]), "+&f"(acc[10]), "+&f"(acc[11])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-                          "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(b4), "r"(b5));
+                    primitives::ldsm_x4(sB + b16_n * K + b16_col, b0, b1, b2, b3);
+                    primitives::ldsm_x2(sB + b8_n * K + b8_col, b4, b5);
+                    primitives::mma_bf16_m16n16k16(acc, a0, a1, a2, a3, b0, b1, b2, b3);
+                    primitives::mma_bf16_m16n8k16(acc[8], acc[9], acc[10], acc[11], a0, a1, a2, a3, b4, b5);
+                    primitives::mma_bf16_m16n16k16(sq_mat, a0, a1, a2, a3, a0, a2, a1, a3);
+                    primitives::ldsm_x4(sB_lo + b16_n * K + b16_col, b0, b1, b2, b3);
+                    primitives::ldsm_x2(sB_lo + b8_n * K + b8_col, b4, b5);
+                    primitives::mma_bf16_m16n16k16(acc, a0, a1, a2, a3, b0, b1, b2, b3);
+                    primitives::mma_bf16_m16n8k16(acc[8], acc[9], acc[10], acc[11], a0, a1, a2, a3, b4, b5);
                 }
                 if (route == 2) {
                     const __ppu_bfloat16* sA3 = storage.inputs[3];
                     #pragma unroll
                     for (int ki = 0; ki < 2; ++ki) {
                         const int a_col = ((kw * 2 + ki) * 16 + (tile_id >> 1) * 8) ^ a_swz;
-                        asm volatile("ppu.tc02.ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                            : "=r"(next_a[ki][0]), "=r"(next_a[ki][1]), "=r"(next_a[ki][2]), "=r"(next_a[ki][3])
-                            : "r"(smem_u32(sA3 + a_row * K + a_col)));
+                        primitives::ldsm_x4(sA3 + a_row * K + a_col, next_a[ki][0], next_a[ki][1], next_a[ki][2], next_a[ki][3]);
                     }
                 }
                 if (route < 3) {
@@ -2492,15 +2484,14 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
             uint2 packed;
             packed.x = __hg_fp8x4_e4m3(make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv)).__x;
             packed.y = __hg_fp8x4_e4m3(make_float4(f2.x * inv, f2.y * inv, f3.x * inv, f3.y * inv)).__x;
-            asm volatile("ppu.st.global.wt.v2.u32 [%0], {%1,%2};"
-                :: "l"(fp8_dst), "r"(packed.x), "r"(packed.y));
+            primitives::st_global_wt_v2(fp8_dst, packed);
             const float scale_f32 = __uint_as_float((254u - biased_exp) << 23);
-            const uint32_t b0 = cvt_f32x2_to_fp4x2(f0.y * scale_f32, f0.x * scale_f32);
-            const uint32_t b1 = cvt_f32x2_to_fp4x2(f1.y * scale_f32, f1.x * scale_f32);
-            const uint32_t b2 = cvt_f32x2_to_fp4x2(f2.y * scale_f32, f2.x * scale_f32);
-            const uint32_t b3 = cvt_f32x2_to_fp4x2(f3.y * scale_f32, f3.x * scale_f32);
+            const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y * scale_f32, f0.x * scale_f32);
+            const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y * scale_f32, f1.x * scale_f32);
+            const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y * scale_f32, f2.x * scale_f32);
+            const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y * scale_f32, f3.x * scale_f32);
             const uint32_t fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
-            asm volatile("ppu.st.global.cs.u32 [%0], %1;" :: "l"(fp4_dst), "r"(fp4_word));
+            primitives::st_global_cs_u32(fp4_dst, fp4_word);
         };
 
         uint4 token_values[RegVectors];
@@ -2585,8 +2576,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 ov[3] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
                 if constexpr (StoreBF16) {
                     if (valid) {
-                        asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                            :: "l"(y_row + iter * 256), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                        primitives::st_global_wt_v4(y_row + iter * 256, output);
                     }
                 }
                 const __ppu_bfloat16 local_amax = bf16x8_amax_bf16(output);
@@ -2628,10 +2618,10 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                     return __byte_perm(e.x, e.y, 0x6420);
                 };
                 const uint32_t sf_w0 = pack_sf4(lane);
-                asm volatile("ppu.st.global.cs.u32 [%0], %1;" :: "l"(sf_dst + lane), "r"(sf_w0));
+                primitives::st_global_cs_u32(sf_dst + lane, sf_w0);
                 if (lane < 8) {
                     const uint32_t sf_w1 = pack_sf4(32 + lane);
-                    asm volatile("ppu.st.global.cs.u32 [%0], %1;" :: "l"(sf_dst + 32 + lane), "r"(sf_w1));
+                    primitives::st_global_cs_u32(sf_dst + 32 + lane, sf_w1);
                 }
                 #pragma unroll
                 for (int shift = 1; shift < 32; shift <<= 1) {
@@ -2710,8 +2700,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                     make_float4(lo.x * inv, lo.y * inv, hi.x * inv, hi.y * inv)).__x;
             }
-            asm volatile("ppu.st.global.wt.v2.u32 [%0], {%1,%2};"
-                :: "l"(dst), "r"(packed.x), "r"(packed.y));
+            primitives::st_global_wt_v2(dst, packed);
         };
 
         uint4 token_values[RegVectors];
@@ -2794,8 +2783,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 ov[3] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
                 if constexpr (StoreBF16) {
                     if (valid) {
-                        asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                            :: "l"(y_row + iter * 256), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                        primitives::st_global_wt_v4(y_row + iter * 256, output);
                     }
                 }
                 const auto* words = reinterpret_cast<const uint32_t*>(&output);
@@ -2965,8 +2953,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 ov[3] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
                 if constexpr (StoreBF16) {
                     if (valid) {
-                        asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                            :: "l"(y_row + iter * 256), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                        primitives::st_global_wt_v4(y_row + iter * 256, output);
                     }
                 }
                 const uint32_t biased_exp = mxfp4_biased_exp_from_amax(bf16x8_amax_bf16(output));
@@ -2979,14 +2966,13 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 const float2 f1 = __bfloat1622float2(__hmul2(ov[1], scale_bf16x2));
                 const float2 f2 = __bfloat1622float2(__hmul2(ov[2], scale_bf16x2));
                 const float2 f3 = __bfloat1622float2(__hmul2(ov[3], scale_bf16x2));
-                const uint32_t b0 = cvt_f32x2_to_fp4x2(f0.y, f0.x);
-                const uint32_t b1 = cvt_f32x2_to_fp4x2(f1.y, f1.x);
-                const uint32_t b2 = cvt_f32x2_to_fp4x2(f2.y, f2.x);
-                const uint32_t b3 = cvt_f32x2_to_fp4x2(f3.y, f3.x);
+                const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y, f0.x);
+                const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y, f1.x);
+                const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y, f2.x);
+                const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y, f3.x);
                 const uint32_t fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
                 if (valid) {
-                    asm volatile("ppu.st.global.cs.u32 [%0], %1;"
-                        :: "l"(fp4_row + iter * 128), "r"(fp4_word));
+                    primitives::st_global_cs_u32(fp4_row + iter * 128, fp4_word);
                 }
 
                 sum = c + __shfl_xor_sync(0xffffffff, c, 4, 16);
@@ -3018,10 +3004,10 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                     return __byte_perm(__byte_perm(e.x, e.y, 0x0040), __byte_perm(e.z, e.w, 0x0040), 0x5410);
                 };
                 const uint32_t sf_w0 = pack_sf4(lane);
-                asm volatile("ppu.st.global.cs.u32 [%0], %1;" :: "l"(sf_dst + lane), "r"(sf_w0));
+                primitives::st_global_cs_u32(sf_dst + lane, sf_w0);
                 if (lane < 8) {
                     const uint32_t sf_w1 = pack_sf4(32 + lane);
-                    asm volatile("ppu.st.global.cs.u32 [%0], %1;" :: "l"(sf_dst + 32 + lane), "r"(sf_w1));
+                    primitives::st_global_cs_u32(sf_dst + 32 + lane, sf_w1);
                 }
                 if (lane < 16) a.new_comb[t * 16 + lane] = c;
             }
@@ -3153,8 +3139,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                     const uint4 output = normalize(part);
                     if constexpr (StoreBF16) {
                         if (valid) {
-                            asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                                :: "l"(y_row + h + part * 128), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                            primitives::st_global_wt_v4(y_row + h + part * 128, output);
                         }
                     }
                     if (part == 0) {
@@ -3281,7 +3266,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
     }
 
     auto kw_sync = [&]() __attribute__((always_inline)) {
-        asm volatile("bar.sync %0, 64;" :: "r"(kw + 1) : "memory");
+        asm volatile("ppu.bar.sync %0, 64;" :: "r"(kw + 1) : "memory");
     };
 
     // Issue coalesced direct loads of a.x before waiting on residual AIU.
@@ -3363,8 +3348,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             cutlass::arch::shared_store<16>(
                 static_cast<uint32_t>(__cvta_generic_to_shared(storage.inputs[kw][route] + off)),
                 &matrix_packed);
-            asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                :: "l"(res_out + route * H), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+            primitives::st_global_wt_v4(res_out + route * H, v);
         }
 
         uint4 packed_u;
@@ -3551,7 +3535,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             usq_local += __shfl_xor_sync(0xffffffff, usq_local, shift);
         if (tid == 0) fst.warp_sum = usq_local;
         cute::cp_async_wait<1>();
-        asm volatile("bar.sync 1, 128;" ::: "memory");
+        asm volatile("ppu.bar.sync 1, 128;" ::: "memory");
 
         float inverse = rsqrtf(fmaf(fst.warp_sum, 1.f / float(H), a.norm_eps));
         asm volatile("" : "+f"(inverse));
@@ -3585,8 +3569,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                     quantize_mxfp4_word(output, local_amax, fp4_word, sf_word);
                     if constexpr (StoreBF16) {
                         if (norm_valid) {
-                            asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                                :: "l"(norm_y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                            primitives::st_global_wt_v4(norm_y_row + h, output);
                         }
                     }
                     if (norm_valid) {
@@ -3597,8 +3580,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                 } else {
                     if constexpr (StoreBF16) {
                         if (norm_valid) {
-                            asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                                :: "l"(norm_y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                            primitives::st_global_wt_v4(norm_y_row + h, output);
                         }
                     }
                 }
@@ -3606,16 +3588,14 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                 norm_out[pack] = output;
             } else if constexpr (StoreBF16 && !StoreFP8 && !StoreFP4) {
                 if (norm_valid) {
-                    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                        :: "l"(norm_y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                    primitives::st_global_wt_v4(norm_y_row + h, output);
                 }
             } else if constexpr (!StoreFP8 && StoreFP4) {
                 uint32_t fp4_word, sf_word;
                 quantize_mxfp4_word(output, bf16x8_amax_u16(output), fp4_word, sf_word);
                 if constexpr (StoreBF16) {
                     if (norm_valid) {
-                        asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                            :: "l"(norm_y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                        primitives::st_global_wt_v4(norm_y_row + h, output);
                     }
                 }
                 if (norm_valid) {
@@ -3630,7 +3610,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
         }
         if constexpr (StoreFP4 && !PerTokenFP8 && !StoreFP8) {
             if (lane < 10) fst.fp4_sf[(lane >> 1) * 8 + warp * 2 + (lane & 1)] = sf_reg;
-            asm volatile("bar.sync 2, 128;" ::: "memory");
+            asm volatile("ppu.bar.sync 2, 128;" ::: "memory");
             if (norm_valid && tid < 40) {
                 a.y_fp4_sf[int64_t(norm_t) * (H / 128) + tid] = fst.fp4_sf[tid];
             }
@@ -3643,7 +3623,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             for (int shift = 1; shift < 32; shift <<= 1)
                 token_amax = max(token_amax, __shfl_xor_sync(0xffffffff, token_amax, shift));
             if (lane == 0) fst.warp_amax[warp] = token_amax;
-            asm volatile("bar.sync 2, 128;" ::: "memory");
+            asm volatile("ppu.bar.sync 2, 128;" ::: "memory");
             if (norm_valid) {
                 if constexpr (StoreFP4) {
                     if (tid < 40) a.y_fp4_sf[int64_t(norm_t) * (H / 128) + tid] = fst.fp4_sf[tid];
@@ -3668,8 +3648,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                         reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                             make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
                     }
-                    asm volatile("ppu.st.global.wt.v2.u32 [%0], {%1,%2};"
-                        :: "l"(dst + pack * 1024), "r"(packed.x), "r"(packed.y));
+                    primitives::st_global_wt_v2(dst + pack * 1024, packed);
                 }
             }
         }
@@ -3689,7 +3668,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
         for (int j = 0; j < SplitsPerWarp; ++j)
             if (lane < 25) mix_v += cur[j];
         if (mix_w > 0 && lane < 25) fst.mix_smem[mix_w][lane] = mix_v;
-        asm volatile("bar.sync 6, 128;" ::: "memory");
+        asm volatile("ppu.bar.sync 6, 128;" ::: "memory");
         if (mix_w == 0 && m_valid) {
             if (lane < 25) {
                 #pragma unroll
@@ -3910,8 +3889,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 cutlass::arch::shared_store<16>(
                     static_cast<uint32_t>(__cvta_generic_to_shared(storage.inputs[route] + off)),
                     &matrix_packed);
-                asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                    :: "l"(res_out + route * H), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+                primitives::st_global_wt_v4(res_out + route * H, v);
             }
 
             uint4 packed_u;
@@ -4111,29 +4089,25 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                         uint32_t fp4_word, sf_word;
                         quantize_mxfp4_word(output, local_amax, fp4_word, sf_word);
                         if constexpr (StoreBF16) {
-                            asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                                :: "l"(y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                            primitives::st_global_wt_v4(y_row + h, output);
                         }
                         *reinterpret_cast<uint32_t*>(a.y_fp4 + int64_t(t) * (H / 2) + (h >> 1)) = fp4_word;
                         const uint32_t sf_src = __shfl_sync(0xffffffff, sf_word, sf_src_lane);
                         sf_reg = (lane_pair == pack) ? sf_src : sf_reg;
                     } else {
                         if constexpr (StoreBF16) {
-                            asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                                :: "l"(y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                            primitives::st_global_wt_v4(y_row + h, output);
                         }
                     }
                     token_amax = max(token_amax, local_amax);
                     norm_out[pack] = output;
                 } else if constexpr (StoreBF16 && !StoreFP8 && !StoreFP4) {
-                    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                        :: "l"(y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                    primitives::st_global_wt_v4(y_row + h, output);
                 } else if constexpr (!StoreFP8 && StoreFP4) {
                     uint32_t fp4_word, sf_word;
                     quantize_mxfp4_word(output, bf16x8_amax_u16(output), fp4_word, sf_word);
                     if constexpr (StoreBF16) {
-                        asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                            :: "l"(y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                        primitives::st_global_wt_v4(y_row + h, output);
                     }
                     *reinterpret_cast<uint32_t*>(a.y_fp4 + int64_t(t) * (H / 2) + (h >> 1)) = fp4_word;
                     const uint32_t sf_src = __shfl_sync(0xffffffff, sf_word, sf_src_lane);
@@ -4180,8 +4154,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                         reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                             make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
                     }
-                    asm volatile("ppu.st.global.wt.v2.u32 [%0], {%1,%2};"
-                        :: "l"(dst + pack * (Threads * 8)), "r"(packed.x), "r"(packed.y));
+                    primitives::st_global_wt_v2(dst + pack * (Threads * 8), packed);
                 }
             }
             return;
@@ -4287,8 +4260,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
             if constexpr (PerTokenFP8) {
                 if constexpr (StoreBF16) {
                     if (valid) {
-                        asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                            :: "l"(y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                        primitives::st_global_wt_v4(y_row + h, output);
                     }
                 }
                 if constexpr (StoreFP4) {
@@ -4305,14 +4277,12 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 norm_out[pack] = output;
             } else if constexpr (StoreBF16 && !StoreFP8 && !StoreFP4) {
                 if (valid) {
-                    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                        :: "l"(y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                    primitives::st_global_wt_v4(y_row + h, output);
                 }
             } else if constexpr (!StoreFP8 && StoreFP4) {
                 if constexpr (StoreBF16) {
                     if (valid) {
-                        asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                            :: "l"(y_row + h), "r"(output.x), "r"(output.y), "r"(output.z), "r"(output.w));
+                        primitives::st_global_wt_v4(y_row + h, output);
                     }
                 }
                 const uint32_t biased_exp = mxfp4_biased_exp_from_amax(bf16x8_amax_bf16(output));
@@ -4325,10 +4295,10 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 const float2 f1 = __bfloat1622float2(__hmul2(ov[1], scale_bf16x2));
                 const float2 f2 = __bfloat1622float2(__hmul2(ov[2], scale_bf16x2));
                 const float2 f3 = __bfloat1622float2(__hmul2(ov[3], scale_bf16x2));
-                const uint32_t b0 = cvt_f32x2_to_fp4x2(f0.y, f0.x);
-                const uint32_t b1 = cvt_f32x2_to_fp4x2(f1.y, f1.x);
-                const uint32_t b2 = cvt_f32x2_to_fp4x2(f2.y, f2.x);
-                const uint32_t b3 = cvt_f32x2_to_fp4x2(f3.y, f3.x);
+                const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y, f0.x);
+                const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y, f1.x);
+                const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y, f2.x);
+                const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y, f3.x);
                 const uint32_t fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
                 if (valid) {
                     *reinterpret_cast<uint32_t*>(a.y_fp4 + int64_t(safe_t) * (H / 2) + (h >> 1)) = fp4_word;
@@ -4388,14 +4358,13 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     uint2 packed;
                     packed.x = __hg_fp8x4_e4m3(make_float4(f0.x * fp8_inv, f0.y * fp8_inv, f1.x * fp8_inv, f1.y * fp8_inv)).__x;
                     packed.y = __hg_fp8x4_e4m3(make_float4(f2.x * fp8_inv, f2.y * fp8_inv, f3.x * fp8_inv, f3.y * fp8_inv)).__x;
-                    asm volatile("ppu.st.global.wt.v2.u32 [%0], {%1,%2};"
-                        :: "l"(dst + pack * (SlotThreads * 8)), "r"(packed.x), "r"(packed.y));
+                    primitives::st_global_wt_v2(dst + pack * (SlotThreads * 8), packed);
                     if constexpr (StoreFP4) {
                         const float scale_f32 = __uint_as_float((254u - biased_exp) << 23);
-                        const uint32_t b0 = cvt_f32x2_to_fp4x2(f0.y * scale_f32, f0.x * scale_f32);
-                        const uint32_t b1 = cvt_f32x2_to_fp4x2(f1.y * scale_f32, f1.x * scale_f32);
-                        const uint32_t b2 = cvt_f32x2_to_fp4x2(f2.y * scale_f32, f2.x * scale_f32);
-                        const uint32_t b3 = cvt_f32x2_to_fp4x2(f3.y * scale_f32, f3.x * scale_f32);
+                        const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y * scale_f32, f0.x * scale_f32);
+                        const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y * scale_f32, f1.x * scale_f32);
+                        const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y * scale_f32, f2.x * scale_f32);
+                        const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y * scale_f32, f3.x * scale_f32);
                         const uint32_t fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
                         *reinterpret_cast<uint32_t*>(fp4_dst + pack * (SlotThreads * 4)) = fp4_word;
                     }
@@ -4904,13 +4873,9 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                                     }
                                 }
                                 if constexpr (QuadWeight) {
-                                    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                                        :: "l"(residual_out+route*H+half*8),
-                                           "r"(v.x),"r"(v.y),"r"(v.z),"r"(v.w));
+                                    primitives::st_global_wt_v4(residual_out+route*H+half*8, v);
                                 } else if constexpr (FnBf16) {
-                                    asm volatile("ppu.st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                                        :: "l"(residual_out+route*H+half*8),
-                                           "r"(v.x),"r"(v.y),"r"(v.z),"r"(v.w));
+                                    primitives::st_global_cs_v4(residual_out+route*H+half*8, v);
                                 } else {
                                     asm volatile("ppu.st.global.v4.u32 [%0], {%1,%2,%3,%4};"
                                         :: "l"(residual_out+route*H+half*8),
@@ -5125,37 +5090,17 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             const int b16_col = (ks * 16 + (tile_id & 1) * 8) ^ b16_swz;
                             const int b8_col = (ks * 16 + (tile_id & 1) * 8) ^ b8_swz;
                             uint32_t b0, b1, b2, b3, b4, b5;
-                            asm volatile("ppu.tc02.ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                                : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(smem_u32(sB + b16_n * K + b16_col)));
-                            asm volatile("ppu.tc02.ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
-                                : "=r"(b4), "=r"(b5) : "r"(smem_u32(sB + b8_n * K + b8_col)));
-                            asm volatile(
-                                "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%12,%13,%14,%15}, {%16,%17,%18,%19}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                                "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%8,%9,%10,%11}, {%12,%13,%14,%15}, {%20,%21}, {%8,%9,%10,%11};\n"
-                                : "+&f"(acc[0]), "+&f"(acc[1]), "+&f"(acc[2]), "+&f"(acc[3]),
-                                  "+&f"(acc[4]), "+&f"(acc[5]), "+&f"(acc[6]), "+&f"(acc[7]),
-                                  "+&f"(acc[8]), "+&f"(acc[9]), "+&f"(acc[10]), "+&f"(acc[11])
-                                : "r"(next_a_bf16[ks][0]), "r"(next_a_bf16[ks][1]), "r"(next_a_bf16[ks][2]), "r"(next_a_bf16[ks][3]),
-                                  "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(b4), "r"(b5));
+                            primitives::ldsm_x4(sB + b16_n * K + b16_col, b0, b1, b2, b3);
+                            primitives::ldsm_x2(sB + b8_n * K + b8_col, b4, b5);
+                            primitives::mma_bf16_m16n16k16(acc, next_a_bf16[ks][0], next_a_bf16[ks][1], next_a_bf16[ks][2], next_a_bf16[ks][3], b0, b1, b2, b3);
+                            primitives::mma_bf16_m16n8k16(acc[8], acc[9], acc[10], acc[11], next_a_bf16[ks][0], next_a_bf16[ks][1], next_a_bf16[ks][2], next_a_bf16[ks][3], b4, b5);
                             if constexpr (UseBf16TcSq) {
-                                asm volatile(
-                                    "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, {%8,%10,%9,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                                    : "+&f"(sq_mat[0]), "+&f"(sq_mat[1]), "+&f"(sq_mat[2]), "+&f"(sq_mat[3]),
-                                      "+&f"(sq_mat[4]), "+&f"(sq_mat[5]), "+&f"(sq_mat[6]), "+&f"(sq_mat[7])
-                                    : "r"(next_a_bf16[ks][0]), "r"(next_a_bf16[ks][1]), "r"(next_a_bf16[ks][2]), "r"(next_a_bf16[ks][3]));
+                                primitives::mma_bf16_m16n16k16(sq_mat, next_a_bf16[ks][0], next_a_bf16[ks][1], next_a_bf16[ks][2], next_a_bf16[ks][3], next_a_bf16[ks][0], next_a_bf16[ks][2], next_a_bf16[ks][1], next_a_bf16[ks][3]);
                             }
-                            asm volatile("ppu.tc02.ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                                : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(smem_u32(sB_lo + b16_n * K + b16_col)));
-                            asm volatile("ppu.tc02.ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
-                                : "=r"(b4), "=r"(b5) : "r"(smem_u32(sB_lo + b8_n * K + b8_col)));
-                            asm volatile(
-                                "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%12,%13,%14,%15}, {%16,%17,%18,%19}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                                "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%8,%9,%10,%11}, {%12,%13,%14,%15}, {%20,%21}, {%8,%9,%10,%11};\n"
-                                : "+&f"(acc[0]), "+&f"(acc[1]), "+&f"(acc[2]), "+&f"(acc[3]),
-                                  "+&f"(acc[4]), "+&f"(acc[5]), "+&f"(acc[6]), "+&f"(acc[7]),
-                                  "+&f"(acc[8]), "+&f"(acc[9]), "+&f"(acc[10]), "+&f"(acc[11])
-                                : "r"(next_a_bf16[ks][0]), "r"(next_a_bf16[ks][1]), "r"(next_a_bf16[ks][2]), "r"(next_a_bf16[ks][3]),
-                                  "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(b4), "r"(b5));
+                            primitives::ldsm_x4(sB_lo + b16_n * K + b16_col, b0, b1, b2, b3);
+                            primitives::ldsm_x2(sB_lo + b8_n * K + b8_col, b4, b5);
+                            primitives::mma_bf16_m16n16k16(acc, next_a_bf16[ks][0], next_a_bf16[ks][1], next_a_bf16[ks][2], next_a_bf16[ks][3], b0, b1, b2, b3);
+                            primitives::mma_bf16_m16n8k16(acc[8], acc[9], acc[10], acc[11], next_a_bf16[ks][0], next_a_bf16[ks][1], next_a_bf16[ks][2], next_a_bf16[ks][3], b4, b5);
                         }
                     } else {
                         const __ppu_bfloat16* sA = inputs[route];
@@ -5165,39 +5110,18 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             const int b16_col = (ks * 16 + (tile_id & 1) * 8) ^ b16_swz;
                             const int b8_col = (ks * 16 + (tile_id & 1) * 8) ^ b8_swz;
                             uint32_t a0, a1, a2, a3, b0, b1, b2, b3, b4, b5;
-                            asm volatile("ppu.tc02.ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                                : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(smem_u32(sA + a_row * K + a_col)));
-                            asm volatile("ppu.tc02.ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                                : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(smem_u32(sB + b16_n * K + b16_col)));
-                            asm volatile("ppu.tc02.ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
-                                : "=r"(b4), "=r"(b5) : "r"(smem_u32(sB + b8_n * K + b8_col)));
-                            asm volatile(
-                                "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%12,%13,%14,%15}, {%16,%17,%18,%19}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                                "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%8,%9,%10,%11}, {%12,%13,%14,%15}, {%20,%21}, {%8,%9,%10,%11};\n"
-                                : "+&f"(acc[0]), "+&f"(acc[1]), "+&f"(acc[2]), "+&f"(acc[3]),
-                                  "+&f"(acc[4]), "+&f"(acc[5]), "+&f"(acc[6]), "+&f"(acc[7]),
-                                  "+&f"(acc[8]), "+&f"(acc[9]), "+&f"(acc[10]), "+&f"(acc[11])
-                                : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-                                  "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(b4), "r"(b5));
+                            primitives::ldsm_x4(sA + a_row * K + a_col, a0, a1, a2, a3);
+                            primitives::ldsm_x4(sB + b16_n * K + b16_col, b0, b1, b2, b3);
+                            primitives::ldsm_x2(sB + b8_n * K + b8_col, b4, b5);
+                            primitives::mma_bf16_m16n16k16(acc, a0, a1, a2, a3, b0, b1, b2, b3);
+                            primitives::mma_bf16_m16n8k16(acc[8], acc[9], acc[10], acc[11], a0, a1, a2, a3, b4, b5);
                             if constexpr (UseBf16TcSq) {
-                                asm volatile(
-                                    "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, {%8,%10,%9,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                                    : "+&f"(sq_mat[0]), "+&f"(sq_mat[1]), "+&f"(sq_mat[2]), "+&f"(sq_mat[3]),
-                                      "+&f"(sq_mat[4]), "+&f"(sq_mat[5]), "+&f"(sq_mat[6]), "+&f"(sq_mat[7])
-                                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3));
+                                primitives::mma_bf16_m16n16k16(sq_mat, a0, a1, a2, a3, a0, a2, a1, a3);
                             }
-                            asm volatile("ppu.tc02.ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                                : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(smem_u32(sB_lo + b16_n * K + b16_col)));
-                            asm volatile("ppu.tc02.ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
-                                : "=r"(b4), "=r"(b5) : "r"(smem_u32(sB_lo + b8_n * K + b8_col)));
-                            asm volatile(
-                                "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%12,%13,%14,%15}, {%16,%17,%18,%19}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
-                                "ppu.tc02.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%8,%9,%10,%11}, {%12,%13,%14,%15}, {%20,%21}, {%8,%9,%10,%11};\n"
-                                : "+&f"(acc[0]), "+&f"(acc[1]), "+&f"(acc[2]), "+&f"(acc[3]),
-                                  "+&f"(acc[4]), "+&f"(acc[5]), "+&f"(acc[6]), "+&f"(acc[7]),
-                                  "+&f"(acc[8]), "+&f"(acc[9]), "+&f"(acc[10]), "+&f"(acc[11])
-                                : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-                                  "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(b4), "r"(b5));
+                            primitives::ldsm_x4(sB_lo + b16_n * K + b16_col, b0, b1, b2, b3);
+                            primitives::ldsm_x2(sB_lo + b8_n * K + b8_col, b4, b5);
+                            primitives::mma_bf16_m16n16k16(acc, a0, a1, a2, a3, b0, b1, b2, b3);
+                            primitives::mma_bf16_m16n8k16(acc[8], acc[9], acc[10], acc[11], a0, a1, a2, a3, b4, b5);
                         }
                         if (route < 2) {
                             if (warp == 0) cute::cp_async_wait<0>();
@@ -5220,9 +5144,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             #pragma unroll
                             for (int ks = 0; ks < Packets; ++ks) {
                                 const int a_col = (ks * 16 + (tile_id >> 1) * 8) ^ a_swz;
-                                asm volatile("ppu.tc02.ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                                    : "=r"(next_a_bf16[ks][0]), "=r"(next_a_bf16[ks][1]), "=r"(next_a_bf16[ks][2]), "=r"(next_a_bf16[ks][3])
-                                    : "r"(smem_u32(sA3 + a_row * K + a_col)));
+                                primitives::ldsm_x4(sA3 + a_row * K + a_col, next_a_bf16[ks][0], next_a_bf16[ks][1], next_a_bf16[ks][2], next_a_bf16[ks][3]);
                             }
                             if (has_next_tile) {
                                 __syncthreads();
