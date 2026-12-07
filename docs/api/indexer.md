@@ -154,12 +154,20 @@ Metadata is opaque; do not construct or modify its internal format.
 
 On M890, metadata generated with MXFP4 DSA indices schedules consecutive
 request runs together. The returned int32 tensor has shape
-`[num_sms * tb_per_cu + 1, 2]` with five CTAs per CU for H32 and three for H64.
+`[num_sms * tb_per_cu + 1, 2]`. H32 uses five CTAs per CU by default;
+on the 39-CU M890P, page64 uses six and page128 uses seven. H64 uses three.
+Thus the 39-CU row counts are 196 for H32/page32, 235 for H32/page64,
+274 for H32/page128, and 118 for H64. Allocate reusable buffers from the
+returned tensor's shape and use metadata and compute from the same library
+configuration and version; these worker counts are not a fixed public ABI.
 Its shape is independent of the number of query rows. The logits kernel
 reconstructs Q blocks from the request indices and context lengths.
 The implementation uses a fixed capacity of 128
 query/head rows (four queries for H32, two for H64), masks incomplete blocks,
-and reuses KV data across query blocks of a run. Use a unique ID per query for
+and may reuse KV data across query blocks of a run. The calibrated H32/page128
+plan uses one Q stage and streams blocks separately. It uses FP32 weighted-head
+accumulation with BF16 output, so it changes rounding relative to the original
+BF16-head sum. Use a unique ID per query for
 independent per-query scheduling in weighted MXFP4.
 
 ### Request indices and MTP / ragged integration

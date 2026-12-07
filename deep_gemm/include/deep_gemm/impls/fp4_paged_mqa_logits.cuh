@@ -134,17 +134,24 @@ public:
     using SmemLayoutB =
         decltype(tile_to_shape(SmemLayoutAtomB{}, Shape<Int<BLOCK_N>, Int<BLOCK_K>, Int<kNumQStages>>{}));
 
-    // A P64 cache page is 4096 packed K bytes followed by 256 scale bytes.
+    // Packed K bytes precede page-local scales. P128 shares one 8704-byte
+    // page between the two 64-row math groups; P64 copies each 4352-byte page.
     // Keep the original public layouts for the native old-path byte oracle.
-    static constexpr bool kCombinedPageCopy = CombineKScalePage && kGrouped && kNumHeads == 32 &&
+    static constexpr bool kCombinedP128PageCopy = kGrouped && kNumHeads == 32 &&
+        PAGE_KV == 128 && BLOCK_KV == 64 && WARP_KV == 64 && SPLIT_KV == 128 &&
+        kNumQStages == 1 && (kNumKVStages == 3 || kNumKVStages == 4) && SPLIT_MBLOCK;
+    static constexpr bool kCombinedPageCopy = kCombinedP128PageCopy || (CombineKScalePage && kGrouped && kNumHeads == 32 &&
         PAGE_KV == 64 && BLOCK_KV == 64 && WARP_KV == 64 && SPLIT_KV == 128 &&
-        kNumQStages == 1 && kNumKVStages == 4 && SPLIT_MBLOCK;
-    static constexpr int kRawPageBytes = BLOCK_M * (BLOCK_K + sizeof(uint32_t));
+        kNumQStages == 1 && kNumKVStages == 4 && SPLIT_MBLOCK);
+    static constexpr int kRawPageBytes = (kCombinedP128PageCopy ? PAGE_KV : BLOCK_M) * (BLOCK_K + sizeof(uint32_t));
+    static constexpr int kRawCopyRows = kCombinedP128PageCopy ? 136 : 68;
+    static_assert(!kCombinedP128PageCopy || (kRawPageBytes == 8704 && kRawPageBytes % 512 == 0));
     using RawPageOperand = cutlass::gemm::config::DefaultGemm_AIU_Operand<
-        cutlass::arch::PPU0015, uint8_t, false, Int<68>, Int<64>, false, 0, true>;
+        cutlass::arch::PPU0015, uint8_t, false, Int<kRawCopyRows>, Int<64>, false, 0, true>;
     using TaskSmemLayoutA = cute::conditional_t<kCombinedPageCopy,
         Layout<Shape<Int<BLOCK_M>, Int<BLOCK_K>, Int<kNumKVStages>, Int<kNumMathWarpGroups>>,
-               Stride<_1, Int<BLOCK_M>, Int<kRawPageBytes>, Int<kRawPageBytes * kNumKVStages>>>,
+               Stride<_1, Int<BLOCK_M>, Int<kRawPageBytes>,
+                      Int<kCombinedP128PageCopy ? BLOCK_M * BLOCK_K : kRawPageBytes * kNumKVStages>>>,
         SmemLayoutA>;
     using TaskSmemCopyAtomA = cute::conditional_t<kCombinedPageCopy,
         Copy_Atom<PPU0015_TSM_LD_SWZL_SmemStageStride<ElementQK, BLOCK_M, BLOCK_K, false, false, kRawPageBytes>, ElementQK>,
@@ -173,7 +180,8 @@ public:
         SmemLayoutAtomSFA{}, make_shape(_1{}, Int<BLOCK_M>{}, Int<kNumKVStages>{}, Int<kNumMathWarpGroups>{})));
     using TaskSmemLayoutSFA = cute::conditional_t<kCombinedPageCopy,
         Layout<Shape<_1, Int<BLOCK_M>, Int<kNumKVStages>, Int<kNumMathWarpGroups>>,
-               Stride<Int<BLOCK_M>, _1, Int<kRawPageBytes / 4>, Int<kRawPageBytes / 4 * kNumKVStages>>>,
+               Stride<Int<BLOCK_M>, _1, Int<kRawPageBytes / 4>,
+                      Int<kCombinedP128PageCopy ? BLOCK_M : kRawPageBytes / 4 * kNumKVStages>>>,
         SmemLayoutSFA>;
 
     // SFB (q_sf): one packed uint32_t scale per Q head
@@ -234,10 +242,12 @@ public:
                                                                 : cute::cosize_v<SmemLayoutWeight>> smem_weight;
     };
     struct RawSharedStorage {
-        cute::array_aligned<ElementQK, kRawPageBytes * kNumKVStages * kNumMathWarpGroups> smem_k;
+        cute::array_aligned<ElementQK, kRawPageBytes * kNumKVStages *
+                                      (kCombinedP128PageCopy ? 1 : kNumMathWarpGroups)> smem_k;
         cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutB>> smem_q;
         cute::array_aligned<uint32_t, BLOCK_N * kSharedQScaleStages> smem_q_sf;
-        cute::array_aligned<ElementWeights, 16 / sizeof(ElementWeights)> smem_weight;
+        cute::array_aligned<ElementWeights, kDirectGroupedWeights ? 16 / sizeof(ElementWeights)
+                                                                : cute::cosize_v<SmemLayoutWeight>> smem_weight;
     };
     using SharedStorage = cute::conditional_t<kCombinedPageCopy, RawSharedStorage, LegacySharedStorage>;
     static_assert(!kDirectGroupedWeights || (MmaIterN == 2 && WarpOnN == 4));
@@ -283,7 +293,7 @@ public:
         gmem_tiled_copy_weight.desc_.template init<ElementWeights, false, get<0>(TilerWeight{}), get<1>(TilerWeight{})>(
             nullptr, 1, BLOCK_N, StrideSFB{});
         if constexpr (kCombinedPageCopy)
-            raw_page_desc.template init<uint8_t, false, 68, 64>(nullptr, 68, 64, Stride<_64, _1>{});
+            raw_page_desc.template init<uint8_t, false, kRawCopyRows, 64>(nullptr, kRawCopyRows, 64, Stride<_64, _1>{});
         if constexpr (kIsAvg) {
             // Pad an incomplete final query group to the MMA tile. AIU fills
             // the remaining Q heads and scale words with zero.
@@ -399,7 +409,8 @@ public:
         // Slice by warp_group_idx to get this warp_group's 3D region
         auto scale_base = [&]() {
             if constexpr (kCombinedPageCopy)
-                return reinterpret_cast<uint32_t*>(shared_storage.smem_k.data() + BLOCK_M * BLOCK_K);
+                return reinterpret_cast<uint32_t*>(shared_storage.smem_k.data() +
+                    (kCombinedP128PageCopy ? PAGE_KV : BLOCK_M) * BLOCK_K);
             else return shared_storage.smem_k_sf.data();
         }();
         Tensor sSFA_full = make_tensor(make_smem_ptr(scale_base), TaskSmemLayoutSFA{}); // 4D
@@ -466,7 +477,19 @@ public:
         using SFATransLayout = cute::conditional_t<kIsAvg,
             AvgSFTransLayout<WarpOnM, MmaIterM, kNumKVStages, BLOCK_M>,
             cute::conditional_t<kCombinedPageCopy, CombinedSwizzledSFTransLayout, sSFATransLayout>>;
-        Tensor sSFATrans = make_tensor(sSFAUint16.data(), SFATransLayout{});
+        // A P128 page has eight scale rows. Its second half contributes
+        // another swizzle bit, so include the group coordinate before slicing.
+        using P128SFTransLayout = decltype(composition(Swizzle<2, 3, 3>{}, Layout<
+            Shape<Shape<Int<WarpOnM>, Int<MmaIterM>>, Shape<_2, _8, _2>,
+                  Int<kNumKVStages>, Int<kNumMathWarpGroups>>,
+            Stride<Stride<Int<MmaIterM * 32>, _32>, Stride<_16, _2, _1>,
+                   Int<kRawPageBytes / 2>, Int<BLOCK_M * 2>>>{}));
+        auto sSFATrans = [&]() {
+            if constexpr (kCombinedP128PageCopy) {
+                auto full = make_tensor(make_smem_ptr(reinterpret_cast<uint16_t*>(scale_base)), P128SFTransLayout{});
+                return full(_, _, _, warp_group_idx);
+            } else return make_tensor(sSFAUint16.data(), SFATransLayout{});
+        }();
 
         SmemTiledCopySFA smem_tiled_copy_SFA;
         auto smem_thr_copy_SFA = smem_tiled_copy_SFA.get_slice(warp_m_idx * 32 + lane_idx);
@@ -629,9 +652,9 @@ public:
             if constexpr (kCombinedPageCopy) {
                 const uint32_t token = kv_idx * BLOCK_KV;
                 const uint32_t physical_page = __ldg(params.block_table + table_row * params.block_table_stride + token / PAGE_KV);
-                if (issue_warp == 0 && lane_idx == 0) {
+                if (issue_warp == 0 && lane_idx == 0 && (!kCombinedP128PageCopy || warp_group_idx == 0)) {
                     auto* dst = shared_storage.smem_k.data() +
-                        (packed_write_stage + kv_slot * kNumKVStages) * kRawPageBytes;
+                        (packed_write_stage + (kCombinedP128PageCopy ? 0 : kv_slot * kNumKVStages)) * kRawPageBytes;
                     const auto* src = params.ptr_k + static_cast<uint64_t>(physical_page) * params.kv_cache_stride_bytes;
                     RawPageOperand::CopyInst::copy(dst, src, raw_page_desc, 0, 0, 0);
                 }
@@ -746,9 +769,19 @@ public:
                     auto global_weights = make_tensor(make_gmem_ptr(params.weights + source_q * kNumHeads),
                                                       sWCopyLayout{});
                     auto w_source = w_copy.partition_S(global_weights);
-                    if (output_valid_cached)
-                        copy(smem_tiled_copy_weights, w_source(_, _, _, 0), tCrW_copy_view);
-                    else clear(tCrW_copy_view);
+                    if (output_valid_cached) {
+                        auto source = w_source(_, _, _, 0);
+                        if ((reinterpret_cast<uintptr_t>(params.weights) & (sizeof(WeightCopyAtomType) - 1)) == 0) {
+                            copy(smem_tiled_copy_weights, source, tCrW_copy_view);
+                        } else {
+                            // Contiguous BF16 views may start at a 2-byte offset.
+                            // Preserve their public contract without a wide load.
+                            CUTE_STATIC_ASSERT_V(size(source) == size(tCrW_copy_view));
+                            for_each(make_int_sequence<size(source)>{}, [&](auto i) {
+                                tCrW_copy_view(i) = source(i);
+                            });
+                        }
+                    } else clear(tCrW_copy_view);
                     deep_gemm::load_weights_from_copy_view<ElementWeights, ElementLogits>(
                         tCrW_copy_view, weights, elem_weights);
                 } else if constexpr (kGrouped) {
@@ -809,9 +842,28 @@ public:
         };
 
         auto load_kv_sfa_s2r_group = [&](int group) {
-            auto sf = recast<uint16_t>(sSFA_full(_, _, _, read_kv_slot_cached));
-            auto source = smem_thr_copy_SFA.partition_S(make_tensor(sf.data(), SFATransLayout{}));
-            deep_gemm::load_fp4_kv_scale_group<InstM / 2>(source, tCrSFA, group, kv_stage());
+            auto trans = [&]() {
+                if constexpr (kCombinedP128PageCopy) {
+                    auto full = make_tensor(make_smem_ptr(reinterpret_cast<uint16_t*>(scale_base)), P128SFTransLayout{});
+                    return full(_, _, _, read_kv_slot_cached);
+                } else {
+                    auto sf = recast<uint16_t>(sSFA_full(_, _, _, read_kv_slot_cached));
+                    return make_tensor(sf.data(), SFATransLayout{});
+                }
+            }();
+            auto source = smem_thr_copy_SFA.partition_S(trans);
+            if constexpr (kCombinedP128PageCopy) {
+                // Logical rows eight tokens apart differ in byte bit 5.
+                // Swizzle2 may already set this bit on the second half-page;
+                // flipping it preserves the page-local SF address in both halves.
+                const auto* row = reinterpret_cast<const uint32_t*>(&source(0, group, 0, kv_stage()));
+                const uint32_t low = row[0];
+                const uint32_t high = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(row) ^ 32u);
+                tCrSFA(0, group, 0) = __byte_perm(low, high, 0x5410);
+                tCrSFA(0, group, 1) = __byte_perm(low, high, 0x7632);
+            } else {
+                deep_gemm::load_fp4_kv_scale_group<InstM / 2>(source, tCrSFA, group, kv_stage());
+            }
         };
 
         // Load all M blocks for one K half. The first half loads scales for both.
@@ -1163,8 +1215,10 @@ public:
                 constexpr int m_group = M_BLOCK / size<1>(tCrSFA);
                 constexpr int n_group = N_BLOCK / size<1>(tCrSFB);
                 constexpr bool ReusePackedSFA = M_BLOCK == 4 && size<1>(tCrSFA) == 1;
+                constexpr bool StaggerMPairs = kCombinedP128PageCopy && !kReuseRequest &&
+                    kFixedQSpan == 4 && !FoldSingleQ && kNumMathWarpGroups == 2 && M_BLOCK == 4;
                 if constexpr (ReusePackedSFA) load_kv_sfa_s2r_group(0);
-                for_each(make_int_sequence<FoldSingleQ ? 1 : M_BLOCK / 2>{}, [&](auto pair) {
+                auto compute_pair = [&](auto pair) {
                     auto compute_reduce_mblock = [&](auto m_block) {
                         clear(accum);
                         for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
@@ -1214,7 +1268,20 @@ public:
                         const auto high = compute_reduce_mblock(Int<2 * pair + 1>{});
                         store_reduced_grouped_pair(actual_kv, pair, low, high);
                     }
-                });
+                };
+                if constexpr (StaggerMPairs) {
+                    // Each group completes its entire KV stage before the
+                    // common mainloop barrier; only independent M rows move.
+                    if (warp_group_idx & 1) {
+                        compute_pair(Int<1>{});
+                        compute_pair(Int<0>{});
+                    } else {
+                        compute_pair(Int<0>{});
+                        compute_pair(Int<1>{});
+                    }
+                } else {
+                    for_each(make_int_sequence<FoldSingleQ ? 1 : M_BLOCK / 2>{}, compute_pair);
+                }
             } else { // Interleaved mma and epilogue
                 constexpr int m_group = M_BLOCK / size<1>(tCrSFA);
                 constexpr int n_group = N_BLOCK / size<1>(tCrSFB);
@@ -1247,7 +1314,9 @@ public:
         };
 
         auto request_kv_sync = [&]() {
-            if constexpr ((kReuseRequest && kNumQStages == 2) || kIndependentFullQGroups) {
+            if constexpr (kCombinedP128PageCopy) {
+                __syncthreads();
+            } else if constexpr ((kReuseRequest && kNumQStages == 2) || kIndependentFullQGroups) {
                 // Barrier IDs 6 and above are assigned per KV warp group.
                 constexpr uint32_t kFirstKvGroupBarrier = 6;
                 // Reuse ready waits explicitly for KV and recycle follows the last MMA.
@@ -1469,7 +1538,7 @@ public:
                 uint32_t begin, uint32_t end) {
                 if constexpr (SK < 4) {
                     static_assert(SK >= 2 && BQ == 4 && H == 32 && SQ == 1 &&
-                                  Page == 64 && (Split == 64 || Split == 128) &&
+                                  (Page == 64 || Page == 128) && (Split == 64 || Split == 128) &&
                                   BK == 64 && WK == 64 && SplitM,
                                   "Short grouped pipelines require a supported H32 tile");
                     // Request reuse keeps four KV slots live. A shorter

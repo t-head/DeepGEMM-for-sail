@@ -141,6 +141,8 @@ struct FP4PagedVarlenConfig {
 
 static PagedTile get_fp4_varlen_tile(int num_heads, int page_kv) {
     using Config = FP4PagedVarlenConfig;
+    if (num_heads == 32 && page_kv == 128 && deep_gemm::get_num_sms() == 39)
+        return {1, 3, static_cast<int>(Config::split_kv(num_heads)), Config::kWarpKV, Config::kSplitMBlock, 7};
     const bool calibrated_h32 = num_heads == 32 && page_kv == 64 && deep_gemm::get_num_sms() == 39;
     const int q_stages = calibrated_h32 ? 1 : Config::kQStages;
     const int workers_per_cu = calibrated_h32 ? 6 : Config::blocks_per_cu(num_heads);
@@ -159,7 +161,8 @@ static int get_paged_smem_config(const PagedTile& tile, int block_n, int head_di
     const int smem_k_scale = block_m * tile.stage_k * 4;
     // Grouped FP4 caches only Q stage 0 scales.
     const int smem_q_scale = is_fp4 ? block_n * (grouped ? 1 : tile.stage_q) * 4 : 0;
-    const bool direct_grouped_weights = is_fp4 && grouped && block_n == 128 && tile.stage_q == 1;
+    const bool direct_grouped_weights = is_fp4 && grouped && block_n == 128 &&
+        tile.split_kv <= 128 && tile.stage_q == 1;
     const int smem_weight = direct_grouped_weights ? 16 : block_n * tile.stage_q * weights_element_size;
     return smem_q + smem_k + smem_k_scale + smem_q_scale + smem_weight;
 }

@@ -1,3 +1,4 @@
+import math
 import random
 import torch
 
@@ -954,7 +955,11 @@ def test_paged_fp4_varlen_metadata_scan(h32_workers_per_cu=None):
     sms = deep_gemm.get_num_sms()
     if h32_workers_per_cu is None:
         h32_workers_per_cu = 6 if sms == 39 else 5
-    for heads, block_q, split_kv, workers_per_cu in ((32, 4, 128, h32_workers_per_cu), (64, 2, 256, 3)):
+    p128_workers = 7 if sms == 39 else 5
+    for heads, block_q, split_kv, workers_per_cu, page in (
+        (32, 4, 128, h32_workers_per_cu, 64), (32, 4, 128, p128_workers, 128),
+        (64, 2, 256, 3, 64), (64, 2, 256, 3, 128),
+    ):
         for nq in (255, 256, 257, 1023, 1024, 1025):
             ids = torch.empty(nq, dtype=torch.int32, device='cuda')
             lengths = torch.empty((nq, 1), dtype=torch.int32, device='cuda')
@@ -975,7 +980,7 @@ def test_paged_fp4_varlen_metadata_scan(h32_workers_per_cu=None):
 
             def schedule():
                 return deep_gemm.get_paged_mqa_logits_metadata(
-                    lengths, 64, sms, indices=ids, metadata_extra=(1, heads, 128, torch.int8))
+                    lengths, page, sms, indices=ids, metadata_extra=(1, heads, 128, torch.int8))
 
             def check_metadata(actual, expected, phase):
                 host = actual.cpu()
@@ -1055,12 +1060,17 @@ class _PagedFP4VarlenCase:
         expected = ref_paged_mqa_logits(self.q_ref, self.cache_ref, self.weights,
                                         self.lengths, self.table, self.context)
         diff = calc_diff(output.masked_fill(~valid, 0), expected.masked_fill(~valid, 0))
-        assert not torch.isnan(diff) and diff < 1.5e-3, diff
+        assert math.isfinite(float(diff)) and diff < 1.5e-3, diff
+        if self.heads == 32 and self.page == 128 and deep_gemm.get_num_sms() == 39:
+            actual = output.masked_fill(~valid, 0).double()
+            reference = expected.masked_fill(~valid, 0).double()
+            relative_l2 = ((actual - reference).square().sum() /
+                           reference.square().sum().clamp_min(1e-30)).sqrt()
+            assert relative_l2 <= 0.004, relative_l2
 
 
 def _check_paged_fp4_varlen_graph_replay(h32_workers_per_cu=None):
-    if h32_workers_per_cu is None:
-        h32_workers_per_cu = 6 if deep_gemm.get_num_sms() == 39 else 5
+    sms = deep_gemm.get_num_sms()
     torch.manual_seed(34)
     for heads in (32, 64):
         for page in (32, 64, 128):
@@ -1069,7 +1079,12 @@ def _check_paged_fp4_varlen_graph_replay(h32_workers_per_cu=None):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 meta, output = case.run()
-            workers_per_cu = h32_workers_per_cu if heads == 32 else 3
+            if heads == 32:
+                workers_per_cu = {64: 6, 128: 7}.get(page, 5) if sms == 39 else 5
+                if h32_workers_per_cu is not None and page == 64:
+                    workers_per_cu = h32_workers_per_cu
+            else:
+                workers_per_cu = 3
             assert meta.shape == (workers_per_cu * deep_gemm.get_num_sms() + 1, 2)
             # Changing run boundaries, lengths and page mappings must affect replay.
             for phase in (0, 1):
@@ -1079,7 +1094,18 @@ def _check_paged_fp4_varlen_graph_replay(h32_workers_per_cu=None):
                 case.check(output)
                 valid = torch.arange(case.context, device='cuda')[None, :] < case.lengths
                 assert torch.isnan(output[~valid]).all(), 'write beyond per-query context'
-            if heads == 32 and page == 64:
+            if heads == 32 and page == 128:
+                # The combined page copy must see both scale halves after replay.
+                raw = case.cache.view(torch.uint8).view(case.cache.size(0), -1)
+                raw[:, page * 64:page * 68].add_(1)
+                case.cache_ref.mul_(2)
+                case.q[0].bitwise_xor_(-120)
+                case.q[1].add_(0x01010101)
+                case.q_ref.neg_().mul_(2)
+                case.weights.mul_(0.75)
+                graph.replay()
+                case.check(output)
+            if heads == 32 and page in (64, 128):
                 # Like a serving runner, copy into a stable buffer before replay.
                 stable_meta = meta.clone()
                 external_graph = torch.cuda.CUDAGraph()
@@ -1107,7 +1133,58 @@ def _check_paged_fp4_varlen_graph_replay(h32_workers_per_cu=None):
                 output.fill_(float('nan'))
                 graph.replay()
                 assert torch.isnan(output).all(), 'zero context must not write logits'
+            if heads == 32 and page in (64, 128):
+                case.update(0)
+                _, aligned = case.run()
+                storage = torch.empty(case.weights.numel() + 1, device='cuda', dtype=torch.bfloat16)
+                offset_weights = storage[1:].view_as(case.weights)
+                offset_weights.copy_(case.weights)
+                assert offset_weights.is_contiguous() and offset_weights.data_ptr() % 4 == 2
+                case.weights = offset_weights
+                _, offset = case.run()
+                valid = torch.arange(case.context, device='cuda')[None, :] < case.lengths
+                assert torch.equal(aligned[valid], offset[valid]), 'offset weight view changed logits'
+                offset_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(offset_graph):
+                    _, offset_output = case.run()
+                for phase in (0, 1):
+                    case.update(phase)
+                    case.weights.mul_(0.5)
+                    offset_output.fill_(float('nan'))
+                    offset_graph.replay()
+                    case.check(offset_output)
+                    valid = torch.arange(case.context, device='cuda')[None, :] < case.lengths
+                    assert torch.isnan(offset_output[~valid]).all()
             print('PASS grouped FP4 Graph replay', heads, page, flush=True)
+
+
+def _check_paged_fp4_wide_context_replay():
+    capacity = 132096
+    for rows in (8, 12, 132, 512):
+        case = _PagedFP4VarlenCase(32, 64, context=16384, runs=[4] * (rows // 4))
+        table = torch.zeros(rows, capacity // 64, device='cuda', dtype=torch.int32)
+        table[:, :case.pages].copy_(case.table)
+        case.table = table
+
+        def run():
+            metadata = case.metadata()
+            return deep_gemm.fp8_fp4_paged_mqa_logits(
+                case.q, case.cache, case.weights, case.lengths, case.table,
+                metadata, capacity, indices=case.ids)
+
+        case.lengths.fill_(8192)
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = run()
+        for live in (8192, 16384, 0):
+            case.lengths.fill_(live)
+            output.fill_(float('nan'))
+            graph.replay()
+            case.check(output[:, :case.context])
+            valid = torch.arange(capacity, device='cuda')[None, :] < case.lengths
+            assert torch.isnan(output[~valid]).all(), 'wide replay wrote beyond live context'
+        print('PASS grouped FP4 wide live-context replay', rows, flush=True)
 
 
 def test_paged_fp4_varlen_replay():
@@ -1121,6 +1198,7 @@ def test_paged_fp4_varlen_replay():
     import utils
 
     _check_paged_fp4_varlen_graph_replay()
+    _check_paged_fp4_wide_context_replay()
     set_acc_check(True)
     utils.set_benchmark(False)
     # One case covers exact nonmonotonic lengths, an empty request, Q>64 and tails.
