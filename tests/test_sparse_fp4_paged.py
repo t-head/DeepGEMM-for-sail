@@ -18,7 +18,9 @@ def test_sparse_fp4_paged(check_accuracy=True):
         values = torch.randint(122, 130, (n, 4), device='cuda', dtype=torch.int32)
         return values[:, 0] | (values[:, 1] << 8) | (values[:, 2] << 16) | (values[:, 3] << 24)
 
-    for rows, group, context in ((32, 4, 2049), (256, 32, 32769)):
+    cases = [(32, 4, 2049), (256, 32, 32769)]
+    cases += [(rows, rows // requests, 1025) for rows in (64, 128, 512, 1024, 2048, 4096)]
+    for rows, group, context in cases:
         pages = (context + page - 1) // page
         q = (torch.randint(-128, 128, (rows, 1, 32, 64), device='cuda', dtype=torch.int8),
              scales(rows * 32).view(rows, 1, 32))
@@ -87,9 +89,12 @@ def test_sparse_fp4_paged(check_accuracy=True):
             kr = cast_back_from_fp4(storage[:, :4096].contiguous().view(-1, 64).view(torch.int8),
                                     storage[:, 4096:4352].contiguous().view(torch.int32).view(-1, 1),
                                     gran_k=32, use_packed_ue8m0=True).view(-1, page, 128).float()
-            token = (indices.long()[:, :, None] * block + torch.arange(block, device='cuda')).flatten(1)
-            valid = written & (token < lengths[:, None])
-            expected = torch.zeros(rows, capacity * block, device='cuda')
+            # All valid positions fit this width; the full-capacity canary
+            # above still checks every unwritten output slot.
+            width = min(capacity * block, (context + block - 1) // block * block)
+            token = (indices.long()[:, :, None] * block + torch.arange(block, device='cuda')).flatten(1)[:, :width]
+            valid = written[:, :width] & (token < lengths[:, None])
+            expected = torch.zeros(rows, width, device='cuda')
             for first in range(0, rows, 4):
                 last = min(rows, first + 4)
                 pos = token[first:last].clamp(0, context - 1)
@@ -97,7 +102,7 @@ def test_sparse_fp4_paged(check_accuracy=True):
                 keys = kr[p, pos % page]
                 dot = torch.matmul(qr[first:last], keys.transpose(-1, -2))
                 expected[first:last] = (dot.relu() * weights[first:last].float()[:, :, None]).sum(1)
-            actual = output.float().masked_fill(~valid, 0)
+            actual = output[:, :width].float().masked_fill(~valid, 0)
             expected.masked_fill_(~valid, 0)
             assert torch.isfinite(actual).all().item()
             error = ((actual.double() - expected.double()).square().sum() /
