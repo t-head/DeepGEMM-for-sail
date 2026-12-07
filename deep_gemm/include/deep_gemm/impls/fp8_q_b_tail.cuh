@@ -28,11 +28,13 @@ struct FullRoundsScheduler : Scheduler {
     }
 };
 
-template<class ProblemShape, class Mainloop, class Output, class Scheduler>
+template<class ProblemShape, class Mainloop, class Output, class Scheduler,
+         int TailFactor = (Output::kNativeQ8 ? 2 : 4)>
 class TailKernel : public cutlass::gemm::kernel::DenseGemmKernel<
     ProblemShape, Mainloop, Output,
-    FullRoundsScheduler<Scheduler, Output::kNativeQ8 ? 2 : 4>, true> {
-    static constexpr int Factor = Output::kNativeQ8 ? 2 : 4;
+    FullRoundsScheduler<Scheduler, TailFactor>, true> {
+    static constexpr int Factor = TailFactor;
+    static_assert(Factor == 2 || Factor == 4, "Q_B tail splitting requires Factor 2 or 4");
     using Base = cutlass::gemm::kernel::DenseGemmKernel<ProblemShape, Mainloop, Output,
         FullRoundsScheduler<Scheduler, Factor>, true>;
     static constexpr int BM = Mainloop::CTA_M;
@@ -52,7 +54,7 @@ class TailKernel : public cutlass::gemm::kernel::DenseGemmKernel<
         typename TailA::SmemCopyAtom, cute::identity,
         typename Mainloop::GmemTiledCopyB, typename Mainloop::SmemLayoutAtomB,
         typename Mainloop::SmemCopyAtomB, cute::identity>;
-    using TailOutput = Epilogue<Output::kNativeQ8, true, TM, BN>;
+    using TailOutput = Epilogue<Output::kNativeQ8, true, TM, BN, Output::kSplitIndex>;
 
 public:
     using Params = typename Base::Params;
@@ -96,7 +98,8 @@ public:
 
         typename TailOutput::Params output{params.epilogue.ptr_C, params.epilogue.dC,
             params.epilogue.ptr_D, params.epilogue.dD,
-            params.epilogue.positions, params.epilogue.angles};
+            params.epilogue.positions, params.epilogue.angles,
+            params.epilogue.ptr_index};
         TailOutput epilogue(output, *reinterpret_cast<typename TailOutput::SharedStorage*>(smem));
         epilogue(problem, TailShape{}, coord, accum, mma, residue, int(threadIdx.x), smem);
     }
