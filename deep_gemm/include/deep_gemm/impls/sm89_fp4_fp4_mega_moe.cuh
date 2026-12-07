@@ -18,6 +18,7 @@
 #include <deep_gemm/epilogue/fp4_epilogue_silu_and_mul_post_quant.cuh>
 #include <deep_gemm/epilogue/mega_moe_l2_epilogue.cuh>
 #include <deep_gemm/impls/fp4_mega_moe_dispatch.cuh>
+#include <deep_gemm/impls/mega_moe_dispatch.cuh>
 #include <deep_gemm/comm/barrier.cuh>
 
 namespace deep_gemm {
@@ -26,11 +27,12 @@ using namespace cute;
 template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           int Groups, int Stages, int Ranks, MegaMoEPhaseKind Stage,
           int CopyBlocks = 0, int KTilesPerFlag = 0,
-          int SourceCapacity = 1, int TopK = 1,
+          int TopK = 1,
           bool ApplyClamp = false, bool WideScatterOffset = false,
           bool WarpPipeline = false,
           GatedActivation Activation = GatedActivation::SwiGLU,
-          bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false>
+          bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
+          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -86,7 +88,7 @@ struct MegaMoEMxfp4Kernel {
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::SM89MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
-        Ranks, CopyBlocks, KTilesPerFlag, SourceCapacity, TopK>;
+        Ranks, CopyBlocks, KTilesPerFlag, TopK>;
     struct Kernel {
         using ProblemShape = Shape<int, int, int, int>;
         using TileShape = typename Mainloop::TileShape;
@@ -107,24 +109,28 @@ struct MegaMoEMxfp4Kernel {
         };
         using SharedStorage = std::conditional_t<WarpPipeline, PipelineStorage, OverlaidStorage>;
         static constexpr int SharedStorageSize = cute::max(static_cast<int>(sizeof(SharedStorage)),
-            kIsLinear1 ? Groups * (Ranks + kExpertMetadataAuxFields) * static_cast<int>(sizeof(uint32_t)) : 0);
+            kIsLinear1 ? expert_metadata_smem_bytes(Groups, Ranks) : 0);
 
         CUTLASS_DEVICE void operator()(MainloopArguments mainloop, const EpilogueParams& epilogue_params,
                                       const SchedulerParams& scheduler_params, layout::MegaMoESignals* signals,
                                       char* smem_buf, const MegaMoEReplicaWeights& replicas, uint32_t generation,
                                       const layout::SymBuffer<Ranks>* scatter_buffer = nullptr) {
             if constexpr (kIsLinear1) {
-                static_assert(Groups * (Ranks + kExpertMetadataAuxFields) * sizeof(uint32_t) <= SharedStorageSize,
+                static_assert(expert_metadata_smem_bytes(Groups, Ranks) <= SharedStorageSize,
                               "dispatch preprocess must fit the GEMM shared allocation");
                 static_assert(sizeof(CopyRankMetadataShared<BM, Ranks>) <= SharedStorageSize,
                               "copy rank metadata must fit the GEMM shared allocation");
+                const uint32_t capacity = scheduler_params.shape_m / Ranks;
+                if constexpr (!DG_MEGAMOE_SPLIT_SYNC)
+                    publish_stage1_routes<Scheduler, MaxThreadsPerBlock, SharedStorageSize, Routes, true>(
+                        scheduler_params, smem_buf, generation, capacity);
                 prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
-                    scheduler_params, signals, smem_buf, generation);
+                    scheduler_params, signals, smem_buf, generation, capacity);
 
                 // Copy CTAs join the GEMM1 queue after finishing their own blocks.
                 if (blockIdx.x < CopyBlocks) {
-                    mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, SourceCapacity, TopK>(
-                        scheduler_params, scheduler_params.copy_grouped_layout[0], smem_buf, generation,
+                    mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK>(
+                        scheduler_params, scheduler_params.copy_grouped_layout[0], smem_buf, generation, capacity,
                         [](uint32_t, bool) {});
                 }
                 __ppu_prefetch_KSD((void*)scheduler_params.copy_grouped_layout);
@@ -261,7 +267,7 @@ struct MegaMoEMxfp4Kernel {
     static_assert(!kIsLinear1 ||
                   (K > 0 && N > 0 && Groups > 0 && N % 64 == 0 &&
                    Kernel::MaxThreadsPerBlock >= 64 &&
-                   CopyBlocks > 0 && KTilesPerFlag > 0 && SourceCapacity > 0 && TopK > 0 &&
+                   CopyBlocks > 0 && KTilesPerFlag > 0 && TopK > 0 &&
                    math::ceil_div(K / BK, KTilesPerFlag) <= 7 &&
                    ActivationEpilogue::get_shared_storage_size(BM, BN) <= Kernel::SharedStorageSize),
                   "invalid fused dispatch resources");
@@ -274,7 +280,7 @@ void sm89_fp4_fp4_mega_moe_l1(typename Kernel::MainloopArguments mainloop, typen
                               MegaMoEReplicaWeights replicas) {
     extern __shared__ char smem[];
     Kernel op;
-    op(mainloop, epilogue, scheduler, signals, smem, replicas, resolve_fused_round_generation(*signals));
+    op(mainloop, epilogue, scheduler, signals, smem, replicas, comm::next_dispatch_generation(scheduler.sym_buffer));
 }
 
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,

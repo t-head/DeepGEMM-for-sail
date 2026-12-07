@@ -290,13 +290,11 @@ static void mega_moe_pre_dispatch(
         const auto b = get_mega_moe_layout<layout::Int8MegaMoEBuffer>(
             ranks, experts, capacity, topk, hidden, intermediate, staging_config);
         check_mega_moe_buffer(buffer, b);
-        mega_moe_pre_dispatch_impl<true>(x, topk_idx, topk_weights, pointers,
-            ranks, experts, capacity, rank, hidden, intermediate, topk, b.staging);
+        mega_moe_pre_dispatch_impl<true>(x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights, experts);
     } else {
         const auto b = get_mega_moe_layout(ranks, experts, capacity, topk, hidden, intermediate, staging_config);
         check_mega_moe_buffer(buffer, b);
-        mega_moe_pre_dispatch_impl<false>(x, topk_idx, topk_weights, pointers,
-            ranks, experts, capacity, rank, hidden, intermediate, topk, b.staging);
+        mega_moe_pre_dispatch_impl<false>(x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights, experts);
     }
 }
 
