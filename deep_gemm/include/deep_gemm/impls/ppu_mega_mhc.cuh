@@ -1384,6 +1384,14 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             for(int j=0;j<4;++j)
                                 packed[j]=old_preload[j][half];
                             packed[4]=x_preload[part][half];
+#ifdef DG_MHC_SHARED_ADD
+                            // Round the sum to BF16 before applying the post coefficients.
+                            auto* routed_pair = reinterpret_cast<__ppu_bfloat162*>(&packed[4]);
+                            const auto* shared_pair = reinterpret_cast<const __ppu_bfloat162*>(&shared_pre[part][half]);
+                            #pragma unroll
+                            for (int pair = 0; pair < 4; ++pair)
+                                routed_pair[pair] = __hadd2(routed_pair[pair], shared_pair[pair]);
+#endif
                             #pragma unroll
                             for(int z=0;z<8;z+=2) {
                             float old[5][2];

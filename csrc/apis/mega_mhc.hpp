@@ -156,9 +156,12 @@ static void mega_mhc(
     const auto& y_primary_sf = y_token_sf.has_value() ? y_token_sf :
                                y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
     if (shared_expert) {
-        DG_HOST_ASSERT(shifted && !tc01 && !plan.config.single &&
-                       (plan.config.splits == 80 || plan.config.splits == 40) &&
-                       "shared_expert requires the shifted M890P wide-tile Mega-mHC path");
+        const bool wide_tile = !plan.config.single &&
+                               (plan.config.splits == 80 || plan.config.splits == 40);
+        const bool single_tile = plan.config.single && t == 256 && h == 5120 &&
+                                 plan.config.tile_m == 32;
+        DG_HOST_ASSERT(shifted && !tc01 && (wide_tile || single_tile) &&
+                       "shared_expert requires a supported shifted M890P Mega-mHC plan");
     }
     mhc::Args args{
         static_cast<const __ppu_bfloat16*>(x.data_ptr()), static_cast<const __ppu_bfloat16*>(residual.data_ptr()),
@@ -178,6 +181,7 @@ static void mega_mhc(
 }
 
 static void register_apis(pybind11::module_& m) {
+    m.attr("mega_mhc_supports_shared_expert_256") = true;
     m.def("mega_mhc", &mega_mhc,
           py::arg("x"), py::arg("residual"), py::arg("shifted_prev_mix"), py::arg("post_mix"),
           py::arg("comb_res_mix"), py::arg("fn"), py::arg("mix_scales"), py::arg("mix_bases"),

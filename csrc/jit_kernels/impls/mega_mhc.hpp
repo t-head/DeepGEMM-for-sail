@@ -30,11 +30,12 @@ public:
         bool cooperative = false;
     };
 
-    static const char* kernel_name(const MegaMhcConfig& c) {
+    static const char* kernel_name(const MegaMhcConfig& c, bool shared_expert) {
         if (c.phase == MegaMhcPhase::Pre) return "ppu_mega_mhc_tc01_pre";
         if (c.phase == MegaMhcPhase::Finish) return "ppu_mega_mhc_tc01_finish";
         if (c.tc01) return "ppu_mega_mhc_tc01";
         if (!c.shifted) return "ppu_mega_mhc_normal";
+        if (shared_expert) return c.single ? "ppu_mega_mhc_single_shared_add" : "ppu_mega_mhc_shared_add";
         return c.single ? "ppu_mega_mhc_single" : "ppu_mega_mhc";
     }
 
@@ -87,7 +88,7 @@ extern "C"
 __global__ __launch_bounds__({}) void {}(deep_gemm::mhc::Args args) {{
     deep_gemm::mhc::{}(args);
 }}
-)", args.launch_args.block_dim.x, kernel_name(c), specialization);
+)", args.launch_args.block_dim.x, kernel_name(c, args.kernel_args.shared_expert != nullptr), specialization);
     }
 
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, Args args) {
@@ -115,7 +116,7 @@ struct PreparedMegaMhc {
 static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
                                        int physical_num_sms, bool cooperative_supported) {
     static auto mhc_compiler = LazyInit<HGCCCompiler>([]() { return std::make_shared<HGCCCompiler>(); });
-    const auto name = MegaMhcRuntime::kernel_name(args.config);
+    const auto name = MegaMhcRuntime::kernel_name(args.config, args.kernel_args.shared_expert != nullptr);
     auto runtime = mhc_compiler->build(name, MegaMhcRuntime::generate(args));
     if (args.config.single && cooperative_supported) {
         int resident_blocks = 0;

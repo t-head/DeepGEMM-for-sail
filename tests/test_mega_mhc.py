@@ -393,7 +393,8 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
 def test_shared_expert_graph():
     if torch.cuda.get_device_capability() != (8, 9):
         return
-    for tokens in (24, 32):
+    assert deep_gemm._C.mega_mhc_supports_shared_expert_256
+    for tokens in (24, 32, 256):
         for layout in ('bf16', 'col', 'token'):
             inputs, fused, _ = make_case(tokens=tokens, sf_layout=layout)
             _, reference, _ = make_case(tokens=tokens, sf_layout=layout)
