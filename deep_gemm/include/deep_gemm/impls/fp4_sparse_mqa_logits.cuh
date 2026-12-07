@@ -3,6 +3,7 @@
 #include <deep_gemm/tix/utils.cuh>
 #include <deep_gemm/impls/sparse_mqa_logits_layout.cuh>
 #include <deep_gemm/impls/mqa_logits_utils.cuh>
+#include <deep_gemm/impls/fp4_tensor_head_reduce.cuh>
 
 namespace cutlass::gemm::kernel {
 
@@ -31,7 +32,8 @@ namespace SML = deep_gemm::sparse_mqa_logits;
 // ============================================================================
 template <typename ElementQK, typename ElementAcc, typename ElementLogits, typename ElementWeights,
           int BLOCK_QH, int BLOCK_KV, int WARP_QH, int WARP_KV, int kNumQStages, int kNumKVStages,
-          uint32_t SPARSE_BLOCK_KV, uint32_t kNumSlots, bool kIsPaged = false, uint32_t PAGE_KV = 0>
+          uint32_t SPARSE_BLOCK_KV, uint32_t kNumSlots, bool kIsPaged = false, uint32_t PAGE_KV = 0,
+          bool kOptimizedPaged = false, bool kBf16TensorHead = false>
 class PPUSparseMqaLogitsFP4 {
 public:
     static_assert(cute::is_same_v<ElementQK, uint8_t>, "FP4 sparse MQA logits requires uint8_t ElementQK");
@@ -71,7 +73,9 @@ public:
     static constexpr int NumThreadsPerCTA = size(TiledMma{});
     static constexpr int MaxThreadsPerBlock = CUTE_STATIC_V(size(TiledMma{}));
     // Three-stage pipeline with dense-style warp interleaving.
-    static_assert(kNumKVStages == 3, "KV pipeline requires exactly three stages");
+    static_assert(kNumKVStages == 3 || (kOptimizedPaged && kNumKVStages == 2), "Invalid KV pipeline depth");
+    static_assert(!kOptimizedPaged || (kIsPaged && SPARSE_BLOCK_KV == 8 && NumThreadsPerCTA == 256),
+                  "Threaded gather requires the paged block8 tile");
     static constexpr bool WarpInterleaving = NumThreadsPerCTA == 512;
     static_assert((NumThreadsPerCTA == 256 || NumThreadsPerCTA == 512) && 32 + BLOCK_M <= 256,
                   "KV/SF pipeline producers must fit in warp group 0");
@@ -358,7 +362,8 @@ public:
                     ContiguousAiuCopy::copy(destination, params.ptr_k + static_cast<uint64_t>(physical) * BLOCK_K,
                                            contiguous_desc, 0, 0, 0);
                 }
-            } else if ((!WarpInterleaving || group_warp < kGatherWarpsPerGroup) && lane_idx == 0) {
+            } else if ((!WarpInterleaving || group_warp < kGatherWarpsPerGroup) &&
+                       (kOptimizedPaged || lane_idx == 0)) {
                 CUTE_UNROLL
                 for (int j = 0; j < kBlocksPerGatherWarp; ++j) {
                     const int b = kv_group * kBlocksPerGroup + group_warp * kBlocksPerGatherWarp + j;
@@ -368,7 +373,16 @@ public:
                     resolve_block(physical, 0, &src_kv, &src_sf);
                     ElementQK* dst_kv = shared_storage.smem_k.data() +
                                         kv_stage_idx * kStageBytes + b * kGatherChunkBytes;
-                    GatherAiuCopy::copy(dst_kv, src_kv, gather_desc, 0, 0, 0);
+                    if constexpr (kOptimizedPaged) {
+                        // Preserve the AIU8x64 shared byte layout with 16B lane copies.
+                        const uint32_t source = lane_idx * 16;
+                        const uint32_t destination = source ^ ((source & 0x180u) >> 3);
+                        PPU_CP_ASYNC_CACHEALWAYS<uint4>::copy(
+                            *reinterpret_cast<const uint4*>(src_kv + source),
+                            *reinterpret_cast<uint4*>(dst_kv + destination));
+                    } else {
+                        GatherAiuCopy::copy(dst_kv, src_kv, gather_desc, 0, 0, 0);
+                    }
                 }
             }
             // Each group issues KV and scale copies for its own shared-memory rows.
@@ -409,26 +423,33 @@ public:
             if (warp_q_idx >= num_q_tokens)
                 return;
 
-            using HeadMma = PPU0015_16x8x16_BF16BF16BF16BF16_TN;
-            static_assert(MmaIterM == 2 && cute::is_same_v<ElementLogits, __ppu_bfloat16>);
-            uint32_t lo = 0, hi = 0;
-            for_each(make_int_sequence<size<2>(accum)>{}, [&](auto n) {
-                // Each FP4 score fragment already matches the BF16 MMA A layout.
-                uint32_t scores[4];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    scores[i] = deep_gemm::tix::cvt_rte_bf16x2_f32_relu(
-                        accum(2 * i + 1, m_block, n), accum(2 * i, m_block, n));
-                __ppu_sched_bound();
-                const uint32_t weight0 = reinterpret_cast<const uint32_t&>(weights[4 * n]);
-                const uint32_t weight1 = reinterpret_cast<const uint32_t&>(weights[4 * n + 2]);
-                HeadMma::fma(lo, hi, scores[0], scores[1], scores[2], scores[3],
-                             weight0, weight1, lo, hi);
-            });
-            // Weight columns are identical. Keep the column owned by this lane
-            // and select its KV row from the two MMA output registers.
-            const uint32_t row_value = high_row ? hi : lo;
-            const auto value = __low2bfloat16(reinterpret_cast<const __ppu_bfloat162&>(row_value));
+            const auto value = [&]() {
+                if constexpr (kOptimizedPaged && PAGE_KV == 64) {
+                    const auto packed = deep_gemm::fp4_tensor_head_reduce(accum, m_block, tCrW);
+                    return high_row ? __high2bfloat16(packed) : __low2bfloat16(packed);
+                } else {
+                    using HeadMma = PPU0015_16x8x16_BF16BF16BF16BF16_TN;
+                    static_assert(MmaIterM == 2 && cute::is_same_v<ElementLogits, __ppu_bfloat16>);
+                    uint32_t lo = 0, hi = 0;
+                    for_each(make_int_sequence<size<2>(accum)>{}, [&](auto n) {
+                        // Each FP4 score fragment already matches the BF16 MMA A layout.
+                        uint32_t scores[4];
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            scores[i] = deep_gemm::tix::cvt_rte_bf16x2_f32_relu(
+                                accum(2 * i + 1, m_block, n), accum(2 * i, m_block, n));
+                        __ppu_sched_bound();
+                        const uint32_t weight0 = reinterpret_cast<const uint32_t&>(weights[4 * n]);
+                        const uint32_t weight1 = reinterpret_cast<const uint32_t&>(weights[4 * n + 2]);
+                        HeadMma::fma(lo, hi, scores[0], scores[1], scores[2], scores[3],
+                                     weight0, weight1, lo, hi);
+                    });
+                    // Weight columns are identical. Keep the column owned by this lane
+                    // and select its KV row from the two MMA output registers.
+                    const uint32_t row_value = high_row ? hi : lo;
+                    return __low2bfloat16(reinterpret_cast<const __ppu_bfloat162&>(row_value));
+                }
+            }();
             if (m_block == 0) {
                 first_m_value = value;
                 first_m_slots = packed_slot_offsets;

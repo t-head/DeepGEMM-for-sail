@@ -236,6 +236,8 @@ public:
         bool is_paged;
         uint32_t page_kv;
         int num_threads, smem_size;
+        int kv_stages = 3;
+        bool optimized_paged = false;
     };
 
     struct Args {
@@ -252,14 +254,14 @@ namespace deep_gemm {{
 
 using AttnKernel = cutlass::gemm::kernel::PPUSparseMqaLogitsFP4<
   uint8_t, float, __ppu_bfloat16, __ppu_bfloat16,
-  64, deep_gemm::sparse_mqa_logits::kSplitKV, 32, {}, 1, 3, {}, {}, {}, {}>;
+  64, deep_gemm::sparse_mqa_logits::kSplitKV, 32, {}, 1, {}, {}, {}, {}, {}, {}>;
 
 // The host computes these instead of reading them off the kernel type, so pin them down here
 static_assert(AttnKernel::SharedStorageSize == {}, "host/device shared memory size mismatch");
 static_assert(AttnKernel::MaxThreadsPerBlock == {}, "host/device thread count mismatch");
 
 extern "C"
-__global__ void {}(
+__global__ {} void {}(
   typename AttnKernel::Params params
 ) {{
   extern __shared__ char smem[];
@@ -269,9 +271,14 @@ __global__ void {}(
 }}
 )",
             kSplitKV * kBlockQ / kNumWarpsPerCTAPPU0015,
+            args.launch_info.kv_stages,
             args.launch_info.sparse_block_kv, args.launch_info.num_slots,
             args.launch_info.is_paged ? "true" : "false", args.launch_info.page_kv,
-            args.launch_info.smem_size, args.launch_info.num_threads, args.launch_info.kernel_name);
+            args.launch_info.optimized_paged ? "true" : "false",
+            args.launch_info.smem_size, args.launch_info.num_threads,
+            args.launch_info.optimized_paged && args.launch_info.kv_stages == 3
+                ? fmt::format("__launch_bounds__({}, 7)", args.launch_info.num_threads) : "",
+            args.launch_info.kernel_name);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -289,21 +296,28 @@ static void launch_fp4_sparse_mqa_logits_impl(
     const uint32_t seq_len_q, const uint32_t seq_len_kv, const uint32_t num_max_sparse_blocks,
     const bool use_unaligned_ks, const bool is_paged) {
     constexpr int kNumThreads = kNumWarpsPerCTAPPU0015 * 32;
-    constexpr uint32_t kQStages = 1, kKVStages = 3;
+    constexpr uint32_t kQStages = 1;
     const uint32_t num_slots = get_num_sparse_slots();
-    // Mirrors `deep_gemm_mqa_common::get_smem_config` for the frozen sparse tile
-    // (block_qh=64, block_kv=128, warp_qh=32); pinned by static_assert
+    const uint32_t page_kv = is_paged ? static_cast<uint32_t>(kv_cache.size(1)) : 0;
+    // Calibrated DSv4.1 VERIFY groups: B8/B64/B256, four Q rows/request.
+    // Keep other shapes, layouts and output rounding on the original path.
+    const bool optimized_paged = is_paged && page_kv == 64 && sparse_block_kv == 8 &&
+        num_max_sparse_blocks == 2048 && get_num_sms() == 39 && kNumThreads == 256 &&
+        (seq_len_q == 32 || seq_len_q == 256 || seq_len_q == 1024);
+    const uint32_t kKVStages = optimized_paged && seq_len_q == 32 ? 2 : 3;
+    // Metadata Q-pairs, split size and slot count are unchanged. Device
+    // static_asserts pin this shared-memory calculation to the selected type.
     const deep_gemm_mqa_common::MqaLogitsConfig config{
         .block_q = 2, .block_qh = 64, .block_kv = 128, .warp_qh = 32,
         .warp_kv = kSplitKV * kBlockQ / kNumWarpsPerCTAPPU0015,
         .num_q_stages = kQStages, .num_kv_stages = kKVStages};
     const int smem_size = deep_gemm_mqa_common::get_smem_config(config, 64, 1, 2, true);
     const auto kernel_name = "attention_sparse_mqa_logits_fp4";
-    const uint32_t page_kv = is_paged ? static_cast<uint32_t>(kv_cache.size(1)) : 0;
     const uint32_t page_stride = is_paged ? static_cast<uint32_t>(kv_cache.stride(0)) : 0;
 
     auto args = typename SparseMqaLogitsFP4Runtime::Args{
-        .launch_info = {kernel_name, num_slots, sparse_block_kv, is_paged, page_kv, kNumThreads, smem_size},
+        .launch_info = {kernel_name, num_slots, sparse_block_kv, is_paged, page_kv, kNumThreads, smem_size,
+                        static_cast<int>(kKVStages), optimized_paged},
         .launch_args = {dim3(static_cast<int>(num_slots), 1, 1), dim3(kNumThreads, 1, 1), smem_size},
         .kernel_params = {reinterpret_cast<const uint8_t*>(q.data_ptr()),
                           reinterpret_cast<const uint32_t*>(q_sf.data_ptr()),
@@ -342,6 +356,7 @@ static void launch_fp4_sparse_mqa_logits_impl(
                get_num_sms(), max_blocks_per_cu, num_slots, kNumThreads);
         printf("smem_size:%d, vreg:%d, stack:%d\n", smem_size, num_regs, local_size);
         printf("weights_bf16:true\n");
+        printf("optimized_paged:%d\n", optimized_paged);
     }
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {

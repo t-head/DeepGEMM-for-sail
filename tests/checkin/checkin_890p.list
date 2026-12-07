@@ -530,3 +530,6 @@ Activation,data_type:bf16,activation:silu_step,quant_mode:MXFP4
 
 # ============ MoE align routing regression ============
 MoeAlign,data_type:bf16,case:invalid_routes
+
+# Calibrated sparse FP4 pipelines, FP32 references, metadata and mutable graph inputs.
+AttentionRegression,data_type:fp4,case:sparse_fp4_paged

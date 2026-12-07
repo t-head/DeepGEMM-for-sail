@@ -593,6 +593,14 @@ def test_sparse_mqa_logits_loop():
     for case in cases:
         print(case)
         test_sparse_mqa_logits(parse_deepgemm_string_re(case))
+    if data_type == 'fp4':
+        for rows in (32, 256):
+            test_sparse_mqa_logits(parse_deepgemm_string_re(
+                f'PagedSparseMqaLogits,data_type:fp4,seq_len_q:{rows},seq_len_kv:1025,'
+                'num_heads:32,head_dim:128,sparse_block_kv:8,'
+                'num_max_sparse_blocks:2048,check_metadata:1'))
+        from test_sparse_fp4_paged import test_sparse_fp4_paged
+        test_sparse_fp4_paged()
     print("Passed\n")
 
 

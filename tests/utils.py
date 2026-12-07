@@ -3841,9 +3841,19 @@ def test_sparse_mqa_logits(args) -> None:
             num_max_sparse_blocks=num_max_sparse_blocks, sparse_block_kv=sparse_block_kv)
         if get_acc_check():
             torch.cuda.synchronize()
-            if not torch.equal(sparse_logits[:, :valid_mask.size(1)][valid_mask], gathered_ref[valid_mask]):
-                print("ERROR: paged sparse MQA logits mismatch against gathered dense paged reference")
-                exit(1)
+            actual = sparse_logits[:, :valid_mask.size(1)][valid_mask]
+            expected = gathered_ref[valid_mask]
+            if is_int8:
+                assert torch.equal(actual, expected), "INT8 paged sparse logits mismatch"
+            else:
+                # FP4 may accumulate weighted heads in FP32. The contiguous
+                # reference retains BF16 head rounding; compare numerically.
+                # The dedicated paged FP4 regression checks an independent
+                # quantized-input FP32 oracle with a stricter 0.004 L2 limit.
+                assert torch.isfinite(actual).all().item()
+                error = ((actual.double() - expected.double()).square().sum() /
+                         expected.double().square().sum().clamp_min(1e-30)).sqrt().item()
+                assert error <= 0.01, f"FP4 paged sparse logits relative L2: {error}"
             print("Accuracy check passed\n")
         return
 
