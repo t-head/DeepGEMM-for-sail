@@ -31,9 +31,10 @@ CUTLASS_DEVICE uint32_t pack_four(float a, float b, float c, float d) {
 #endif
 }
 
-template<bool NativeQ8, bool PacketStore, int BlockM, int BlockN>
+template<bool NativeQ8, bool PacketStore, int BlockM, int BlockN, bool SplitIndex = false>
 class Epilogue {
 public:
+    static_assert(!SplitIndex || (!NativeQ8 && 32768 % BlockN == 0));
     static constexpr bool kNativeQ8 = NativeQ8;
     using ElementC = cutlass::bfloat16_t;
     using ElementD = cute::conditional_t<NativeQ8, cutlass::float_e4m3_t, cutlass::bfloat16_t>;
@@ -48,6 +49,7 @@ public:
         StrideD dD;
         int32_t const* positions;
         float const* angles;
+        ElementD* ptr_index;
     };
     using Params = Arguments;
 
@@ -57,6 +59,12 @@ public:
              class Mma, class Residue>
     CUTLASS_DEVICE void operator()(Problem problem, Block shape, Coord block,
         Tensor<Engine, Layout> const& accum, Mma mma, Residue residue, int tid, char*) {
+        if constexpr (SplitIndex) {
+            if (get<1>(block) * BlockN >= 32768) {
+                store_index(shape, block, accum, mma, residue, tid);
+                return;
+            }
+        }
         if constexpr (PacketStore) {
             static_assert(BlockN == 256, "Q_B packet store requires N256");
             if (NativeQ8 && get<1>(block) * BlockN >= 28672)
@@ -70,6 +78,36 @@ public:
 
 private:
     Params p;
+
+    template<class Block, class Coord, class Engine, class Layout, class Mma, class Residue>
+    CUTLASS_DEVICE void store_index(Block block_shape, Coord block,
+        Tensor<Engine, Layout> const& accum, Mma mma, Residue residue, int tid) {
+        auto coordinates = make_identity_tensor(take<0, 2>(block_shape));
+        auto c = mma.get_thread_slice(tid).partition_C(coordinates);
+        auto [bm, bn, bk, bl] = block;
+        CUTLASS_PRAGMA_UNROLL
+        for (int wm = 0; wm < size<1>(c); ++wm) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int mm = 0; mm < size<1>(shape<0>(c)); ++mm) {
+                const int local_row = get<0>(c(make_coord(Int<0>{}, mm, Int<0>{}), wm, Int<0>{}));
+                if (local_row >= get<0>(residue)) continue;
+                auto* row = p.ptr_index + int64_t(local_row + bm * BlockM) * 4096 + bn * BlockN - 32768;
+                CUTLASS_PRAGMA_UNROLL
+                for (int wn = 0; wn < size<2>(c); ++wn) {
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int nn = 0; nn < size<2>(shape<0>(c)); ++nn) {
+                        const auto pair = make_coord(Int<0>{}, mm, nn);
+                        const int col = get<1>(c(pair, wm, wn));
+                        if (col >= get<1>(residue)) continue;
+                        auto values = *reinterpret_cast<const cutlass::Array<float, 2>*>(
+                            accum(make_coord(_, mm, nn), wm, wn).data());
+                        auto bf16 = cutlass::NumericArrayConverter<cutlass::bfloat16_t, float, 2>{}(values);
+                        *reinterpret_cast<uint32_t*>(row + col) = *reinterpret_cast<uint32_t*>(bf16.data());
+                    }
+                }
+            }
+        }
+    }
 
     template<bool Rope, class Problem, class Block, class Coord, class Engine,
              class Layout, class Mma, class Residue>
