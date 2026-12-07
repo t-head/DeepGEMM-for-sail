@@ -841,6 +841,56 @@ def test_mega_moe_fp4_mma_aliases(mega_moe_smoke, mega_moe_group, mma_type, fact
         buffer.destroy()
 
 
+@pytest.mark.parametrize("mega_moe_smoke", [CASES[0]], indirect=True, ids=["w4a4"])
+def test_mega_moe_routing_in_buffer(mega_moe_smoke):
+    sample = mega_moe_smoke
+    buf = sample.buffer
+    ids = sample.ids[:8].clone()
+    if ids.size(0) > 1:
+        ids[1, 0] = buf.num_experts  # Invalid even though the ID is positive.
+    weights = sample.weights[:8]
+    y = sample.x.new_empty((8, sample.case.hidden))
+
+    def run(rows, *, in_buffer=False):
+        x = sample.x[:rows]
+        input_ids, input_weights = ids[:rows], weights[:rows]
+        if in_buffer:
+            buf.topk_idx[:x.size(0)].copy_(input_ids)
+            buf.topk_weights[:x.size(0)].copy_(input_weights)
+            input_ids = input_weights = None
+        deep_gemm.mega_moe_pre_dispatch(
+            x, input_ids, input_weights, buf.x, buf.x_sf, buf.topk_idx, buf.topk_weights,
+            num_tokens=x.size(0), routing_in_buffer=in_buffer)
+        deep_gemm.fp4_fp4_mega_moe(y, sample.w1, sample.w2, buf, **sample.options)
+        return y
+
+    expected = run(2).clone()
+    expected_ids = buf.topk_idx.clone()
+    expected_weights = buf.topk_weights.clone()
+    rows = sample.x[:2].size(0)
+
+    def check():
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+        torch.testing.assert_close(buf.topk_idx, expected_ids, rtol=0, atol=0)
+        torch.testing.assert_close(buf.topk_weights, expected_weights, rtol=0, atol=0)
+        assert torch.all(y[rows:] == 0)
+        assert torch.all(buf.topk_idx[rows:] == -1)
+        assert torch.all(buf.topk_weights[rows:] == 0)
+
+    run(8)
+    run(2, in_buffer=True)
+    check()
+
+    graph, _ = _capture_pipeline(lambda: run(2, in_buffer=True))
+    try:
+        run(8)
+        graph.replay()
+        check()
+    finally:
+        torch.cuda.synchronize()
+        graph.reset()
+
+
 def test_mega_moe_smoke_stateful(mega_moe_smoke):
     sample = mega_moe_smoke
     if dist.get_world_size() < 2:

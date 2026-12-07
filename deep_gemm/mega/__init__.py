@@ -255,8 +255,8 @@ def transform_weights_for_mega_moe(
 
 def mega_moe_pre_dispatch(
     x: torch.Tensor,
-    topk_idx: torch.Tensor,
-    topk_weights: torch.Tensor,
+    topk_idx: Optional[torch.Tensor],
+    topk_weights: Optional[torch.Tensor],
     buf_x: torch.Tensor,
     buf_x_sf: torch.Tensor,
     buf_topk_idx: torch.Tensor,
@@ -264,6 +264,8 @@ def mega_moe_pre_dispatch(
     num_tokens: int,
     group_size: int = 32,
     mma_type: str = "fp4xfp4",
+    *,
+    routing_in_buffer: bool = False,
 ) -> None:
     """Prepare BF16 inputs and routes for the selected precision workspace.
 
@@ -273,6 +275,11 @@ def mega_moe_pre_dispatch(
     Input expert IDs can be int32 or int64. The workspace stores them as int64.
     Valid physical expert IDs must be distinct within each token.
 
+    For W4A4, routing_in_buffer=True consumes the first num_tokens rows of
+    buf_topk_idx and buf_topk_weights. Populate them on the same stream with
+    physical IDs (-1 for masked routes) and scaled FP32 weights, and pass None
+    for both standalone TopK inputs. Unused workspace rows are cleared.
+
     W4A4 and INT8 can also consume inputs staged directly in the workspace.
     Every rank must call compute once per forward, including ranks with zero tokens.
     In Stage 1, sources push route slots, counts and scales. Destinations pull quantized tokens.
@@ -280,7 +287,7 @@ def mega_moe_pre_dispatch(
     _C.mega_moe_pre_dispatch(
         x, topk_idx, topk_weights,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
-        num_tokens, group_size, _normalize_mma_type(mma_type))
+        num_tokens, group_size, _normalize_mma_type(mma_type), routing_in_buffer=routing_in_buffer)
 
 
 def fp4_fp4_mega_moe(

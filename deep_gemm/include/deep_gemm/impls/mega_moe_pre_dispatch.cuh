@@ -126,7 +126,7 @@ __device__ __forceinline__ void quantize_fp4_token(
 
 // Quantize locally and stage routes for publication during Stage 1.
 template <bool Int8, int Hidden, int TopK, uint32_t NumExperts,
-          typename TopkIdx, bool kInputAligned, uint32_t Threads = 256>
+          typename TopkIdx, bool kInputAligned, uint32_t Threads, bool RoutingInBuffer>
 __global__ void mega_moe_pre_dispatch(
     const __ppu_bfloat16* __restrict__ input,    // [num_tokens, Hidden]
     const TopkIdx* __restrict__ topk_ids,       // [num_tokens, topk]
@@ -137,6 +137,7 @@ __global__ void mega_moe_pre_dispatch(
     static_assert(Hidden >= 1024 && Hidden % 512 == 0);
     static_assert(TopK >= 1 && TopK <= 32 && NumExperts > 0);
     static_assert(Threads >= 256 && Threads <= 512 && Threads % 32 == 0);
+    static_assert(!RoutingInBuffer || !Int8);
     const uint32_t token = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid / 32;
@@ -148,10 +149,15 @@ __global__ void mega_moe_pre_dispatch(
 
     if ((Int8 ? tid < TopK : warp == (Threads - 32) / 32 && lane < TopK)) {
         const uint32_t slot = token * TopK + lane;
-        const int64_t expert = static_cast<int64_t>(topk_ids[slot]);
+        const int64_t expert = RoutingInBuffer ? ids[slot] : static_cast<int64_t>(topk_ids[slot]);
         const bool valid = expert >= 0 && uint64_t(expert) < NumExperts;
-        ids[slot] = valid ? expert : -1;
-        weights[slot] = valid ? topk_weights[slot] : 0.0f;
+        if constexpr (!RoutingInBuffer) {
+            ids[slot] = valid ? expert : -1;
+            weights[slot] = valid ? topk_weights[slot] : 0.0f;
+        } else if (!valid) {
+            ids[slot] = -1;
+            weights[slot] = 0.0f;
+        }
     }
     const auto* row = input + static_cast<int64_t>(token) * Hidden;
     if constexpr (Int8) {

@@ -227,18 +227,27 @@ static void routed_mega_moe_pre_dispatch(
 
 static void mega_moe_pre_dispatch(
     const torch::Tensor& x,
-    const torch::Tensor& topk_idx,
-    const torch::Tensor& topk_weights,
+    const OptTensor& topk_idx,
+    const OptTensor& topk_weights,
     const torch::Tensor& buf_x,
     const torch::Tensor& buf_x_sf,
     const torch::Tensor& buf_topk_idx,
     const torch::Tensor& buf_topk_weights,
     const int& num_tokens,
     const int& group_size,
-    const std::string& mma_type) {
+    const std::string& mma_type,
+    bool routing_in_buffer) {
     TORCH_CHECK(x.dim() == 2, "x must be a 2D tensor");
     TORCH_CHECK(num_tokens >= 0 && num_tokens == x.size(0), "num_tokens must match x.shape[0]");
-    // Fused peer publication needs the workspace metadata behind the output views.
+    if (routing_in_buffer) {
+        TORCH_CHECK(is_fp4_mma_type(mma_type), "routing_in_buffer is only supported for W4A4 MegaMoE");
+        TORCH_CHECK(!topk_idx && !topk_weights, "both standalone TopK inputs must be None with routing_in_buffer");
+    } else {
+        TORCH_CHECK(topk_idx && topk_weights, "both standalone TopK inputs are required");
+    }
+    const auto input_ids = topk_idx.value_or(Tensor{});
+    const auto input_weights = topk_weights.value_or(Tensor{});
+    // Recover the workspace metadata associated with the original output views.
     const auto owner_ref = pybind11::getattr(pybind11::cast(buf_x), "_mega_moe_buffer", pybind11::none());
     if (!pybind11::isinstance<pybind11::weakref>(owner_ref))
         throw pybind11::value_error("a live MegaMoE SymmBuffer is required");
@@ -257,7 +266,7 @@ static void mega_moe_pre_dispatch(
     if (!is_fp4_mma_type(mma_type) && mma_type != "int8xint8") {
         TORCH_CHECK(mma_type == "fp8xfp8" || mma_type == "fp8xfp4" || mma_type == "bf16xfp4",
                     "Unsupported MegaMoE mma_type: ", mma_type);
-        routed_mega_moe_pre_dispatch(x, topk_idx, topk_weights, buf_x, buf_x_sf,
+        routed_mega_moe_pre_dispatch(x, input_ids, input_weights, buf_x, buf_x_sf,
                                     buf_topk_idx, buf_topk_weights, num_tokens);
         return;
     }
@@ -275,10 +284,12 @@ static void mega_moe_pre_dispatch(
     const auto staging_config = owner.attr("staging_config").cast<std::array<int, 3>>();
     TORCH_CHECK(num_tokens <= capacity, "input token count exceeds capacity");
     check_tensor(x, torch::kBFloat16, buffer.device(), {num_tokens, hidden}, "hidden_states");
-    TORCH_CHECK(topk_idx.scalar_type() == torch::kInt32 || topk_idx.scalar_type() == torch::kInt64,
-                "topk_ids must be int32 or int64");
-    check_tensor(topk_idx, topk_idx.scalar_type(), buffer.device(), {num_tokens, topk}, "topk_ids");
-    check_tensor(topk_weights, torch::kFloat32, buffer.device(), {num_tokens, topk}, "topk_weights");
+    if (!routing_in_buffer) {
+        TORCH_CHECK(input_ids.scalar_type() == torch::kInt32 || input_ids.scalar_type() == torch::kInt64,
+                    "topk_ids must be int32 or int64");
+        check_tensor(input_ids, input_ids.scalar_type(), buffer.device(), {num_tokens, topk}, "topk_ids");
+        check_tensor(input_weights, torch::kFloat32, buffer.device(), {num_tokens, topk}, "topk_weights");
+    }
     check_tensor(buf_x, int8 ? torch::kInt8 : torch::kUInt8,
                  buffer.device(), {capacity, int8 ? hidden : hidden / 2}, "dispatch data");
     check_tensor(buf_x_sf, int8 ? torch::kFloat32 : torch::kUInt16, false);
@@ -290,11 +301,13 @@ static void mega_moe_pre_dispatch(
         const auto b = get_mega_moe_layout<layout::Int8MegaMoEBuffer>(
             ranks, experts, capacity, topk, hidden, intermediate, staging_config);
         check_mega_moe_buffer(buffer, b);
-        mega_moe_pre_dispatch_impl<true>(x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights, experts);
+        mega_moe_pre_dispatch_impl<true>(x, input_ids, input_weights, buf_x, buf_x_sf,
+                                        buf_topk_idx, buf_topk_weights, experts);
     } else {
         const auto b = get_mega_moe_layout(ranks, experts, capacity, topk, hidden, intermediate, staging_config);
         check_mega_moe_buffer(buffer, b);
-        mega_moe_pre_dispatch_impl<false>(x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights, experts);
+        mega_moe_pre_dispatch_impl<false>(x, input_ids, input_weights, buf_x, buf_x_sf,
+                                         buf_topk_idx, buf_topk_weights, experts, routing_in_buffer);
     }
 }
 
@@ -808,7 +821,11 @@ static void register_apis(pybind11::module_& m) {
     m.def("fp8_fp8_mega_moe", &fp8_fp8_mega_moe);
     m.def("fp4_fp4_mega_moe", &fp4_fp4_mega_moe);
     m.def("int8_int8_mega_moe", &int8_int8_mega_moe);
-    m.def("mega_moe_pre_dispatch", &mega_moe_pre_dispatch);
+    m.def("mega_moe_pre_dispatch", &mega_moe_pre_dispatch,
+          py::arg("x"), py::arg("topk_idx"), py::arg("topk_weights"),
+          py::arg("buf_x"), py::arg("buf_x_sf"), py::arg("buf_topk_idx"), py::arg("buf_topk_weights"),
+          py::arg("num_tokens"), py::arg("group_size"), py::arg("mma_type"),
+          py::kw_only(), py::arg("routing_in_buffer") = false);
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           pybind11::arg("num_ranks"), pybind11::arg("num_experts"),
