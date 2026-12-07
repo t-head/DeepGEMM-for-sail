@@ -36,6 +36,7 @@ class Epilogue {
 public:
     static_assert(!SplitIndex || (!NativeQ8 && 32768 % BlockN == 0));
     static constexpr bool kNativeQ8 = NativeQ8;
+    static constexpr bool kSplitIndex = SplitIndex;
     using ElementC = cutlass::bfloat16_t;
     using ElementD = cute::conditional_t<NativeQ8, cutlass::float_e4m3_t, cutlass::bfloat16_t>;
     using ElementCompute = float;
