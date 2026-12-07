@@ -264,6 +264,9 @@ def mega_moe_pre_dispatch(
     num_tokens: int,
     group_size: int = 32,
     mma_type: str = "fp4xfp4",
+    *,
+    prequant_x_sf: Optional[torch.Tensor] = None,
+    topk_scale: float = 1.0,
 ) -> None:
     """Prepare BF16 inputs and routes for the selected precision workspace.
 
@@ -280,7 +283,9 @@ def mega_moe_pre_dispatch(
     _C.mega_moe_pre_dispatch(
         x, topk_idx, topk_weights,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
-        num_tokens, group_size, _normalize_mma_type(mma_type))
+        num_tokens, group_size, _normalize_mma_type(mma_type),
+        prequant_x_sf=prequant_x_sf,
+        topk_scale=topk_scale)
 
 
 def fp4_fp4_mega_moe(

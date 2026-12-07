@@ -168,10 +168,10 @@ static void launch_dispatch_prepare(typename MegaMoEDispatchPrepareRuntime<Int8>
     Runtime::launch(runtime, args);
 }
 
-template <bool Int8>
-class MegaMoEPreDispatchRuntime final : public LaunchRuntime<MegaMoEPreDispatchRuntime<Int8>> {
+template <bool Int8, bool PreQuantized = false>
+class MegaMoEPreDispatchRuntime final : public LaunchRuntime<MegaMoEPreDispatchRuntime<Int8, PreQuantized>> {
 public:
-    static constexpr const char* kName = "mega_moe_pre_dispatch";
+    static constexpr const char* kName = PreQuantized ? "mega_moe_pre_dispatch_prequant" : "mega_moe_pre_dispatch";
     struct Args {
         int hidden, num_topk, num_experts;
         LaunchArgs launch_args;
@@ -183,6 +183,7 @@ public:
         int64_t* ids;
         float* weights;
         uint32_t num_tokens, capacity;
+        float topk_scale = 1.0f;
     };
 
     static std::string generate_impl(const Args& args) {
@@ -190,31 +191,33 @@ public:
 #include <deep_gemm/impls/mega_moe_pre_dispatch.cuh>
 using TopkIdx = {};
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_pre_dispatch<{}, {}, {}, {}, TopkIdx, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_pre_dispatch<{}, {}, {}, {}, TopkIdx, {}, {}, {}>);
 }}
 )", args.topk_idx.scalar_type() == torch::kInt32 ? "int32_t" : "int64_t", Int8,
-    args.hidden, args.num_topk, args.num_experts, is_bf16x8_aligned(args.hidden_states), args.launch_args.block_dim.x);
+    args.hidden, args.num_topk, args.num_experts,
+    PreQuantized ? true : is_bf16x8_aligned(args.hidden_states),
+    args.launch_args.block_dim.x, PreQuantized);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.hidden_states, args.topk_idx.data_ptr(),
                                             args.topk_weights, args.data, args.scales, args.ids, args.weights,
-                                            args.num_tokens, args.capacity));
+                                            args.num_tokens, args.capacity, args.topk_scale));
     }
 };
 
-template <bool Int8>
+template <bool Int8, bool PreQuantized = false>
 static void mega_moe_pre_dispatch_impl(
     const torch::Tensor& hidden_states, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
     const torch::Tensor& data, const torch::Tensor& scales, const torch::Tensor& ids, const torch::Tensor& weights,
-    int num_experts) {
-    using Runtime = MegaMoEPreDispatchRuntime<Int8>;
-    const int hidden = hidden_states.size(1), num_topk = topk_idx.size(1);
-    const int threads = Int8 ? 256 : fp4_pre_dispatch_threads(hidden);
+    int hidden, int num_experts, float topk_scale = 1.0f) {
+    using Runtime = MegaMoEPreDispatchRuntime<Int8, PreQuantized>;
+    const int num_topk = topk_idx.size(1);
+    const int threads = (Int8 || PreQuantized) ? 256 : fp4_pre_dispatch_threads(hidden);
     typename Runtime::Args args{hidden, num_topk, num_experts,
         {dim3(1), dim3(threads), 0}, hidden_states.data_ptr(), topk_idx, topk_weights.data_ptr<float>(),
         data.data_ptr(), scales.data_ptr(), ids.data_ptr<int64_t>(), weights.data_ptr<float>(),
-        static_cast<uint32_t>(hidden_states.size(0)), static_cast<uint32_t>(data.size(0))};
+        static_cast<uint32_t>(hidden_states.size(0)), static_cast<uint32_t>(data.size(0)), topk_scale};
     const auto runtime = compiler->build(Runtime::kName, Runtime::generate(args));
     constexpr uint32_t padding_routes_per_cta = 1024;
     args.launch_args.grid_dim.x = args.num_tokens +

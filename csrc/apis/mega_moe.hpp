@@ -235,7 +235,9 @@ static void mega_moe_pre_dispatch(
     const torch::Tensor& buf_topk_weights,
     const int& num_tokens,
     const int& group_size,
-    const std::string& mma_type) {
+    const std::string& mma_type,
+    const std::optional<torch::Tensor>& prequant_x_sf = std::nullopt,
+    const float& topk_scale = 1.0f) {
     TORCH_CHECK(x.dim() == 2, "x must be a 2D tensor");
     TORCH_CHECK(num_tokens >= 0 && num_tokens == x.size(0), "num_tokens must match x.shape[0]");
     // Fused peer publication needs the workspace metadata behind the output views.
@@ -255,6 +257,8 @@ static void mega_moe_pre_dispatch(
     if (owner_mma_type != mma_type && !(is_fp4_mma_type(owner_mma_type) && is_fp4_mma_type(mma_type)))
         throw pybind11::value_error("mma_type must match the output views' MegaMoE SymmBuffer");
     if (!is_fp4_mma_type(mma_type) && mma_type != "int8xint8") {
+        TORCH_CHECK(!prequant_x_sf.has_value(), "prequant_x_sf is only supported for MXFP4 MegaMoE");
+        TORCH_CHECK(topk_scale == 1.0f, "topk_scale != 1.0 is only supported for MXFP4/INT8 MegaMoE");
         TORCH_CHECK(mma_type == "fp8xfp8" || mma_type == "fp8xfp4" || mma_type == "bf16xfp4",
                     "Unsupported MegaMoE mma_type: ", mma_type);
         routed_mega_moe_pre_dispatch(x, topk_idx, topk_weights, buf_x, buf_x_sf,
@@ -287,14 +291,34 @@ static void mega_moe_pre_dispatch(
     check_tensor(buf_topk_weights, torch::kFloat32, buffer.device(), {capacity, topk}, "staged topk_weights");
     make_sym_buffer(buffer, pointers, rank);
     if (int8) {
+        TORCH_CHECK(!prequant_x_sf.has_value(), "prequant_x_sf is only supported for MXFP4 MegaMoE");
         const auto b = get_mega_moe_layout<layout::Int8MegaMoEBuffer>(
             ranks, experts, capacity, topk, hidden, intermediate, staging_config);
         check_mega_moe_buffer(buffer, b);
-        mega_moe_pre_dispatch_impl<true>(x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights, experts);
+        mega_moe_pre_dispatch_impl<true>(
+            x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
+            hidden, experts, topk_scale);
     } else {
         const auto b = get_mega_moe_layout(ranks, experts, capacity, topk, hidden, intermediate, staging_config);
         check_mega_moe_buffer(buffer, b);
-        mega_moe_pre_dispatch_impl<false>(x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights, experts);
+        if (prequant_x_sf.has_value()) {
+            TORCH_CHECK(prequant_x_sf->is_contiguous() && prequant_x_sf->device() == buffer.device(),
+                        "prequant_x_sf must be contiguous on the workspace device");
+            TORCH_CHECK(num_tokens == 0 || reinterpret_cast<uintptr_t>(prequant_x_sf->data_ptr()) % 16 == 0,
+                        "prequant_x_sf must be 16-byte aligned");
+            if (prequant_x_sf->scalar_type() == torch::kUInt8) {
+                check_tensor(*prequant_x_sf, torch::kUInt8, buffer.device(), {num_tokens, hidden / 32}, "prequant_x_sf");
+            } else {
+                check_tensor(*prequant_x_sf, torch::kUInt16, buffer.device(), {num_tokens, hidden / 64}, "prequant_x_sf");
+            }
+            mega_moe_pre_dispatch_impl<false, true>(
+                *prequant_x_sf, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
+                hidden, experts, topk_scale);
+        } else {
+            mega_moe_pre_dispatch_impl<false, false>(
+                x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
+                hidden, experts, topk_scale);
+        }
     }
 }
 
@@ -808,7 +832,15 @@ static void register_apis(pybind11::module_& m) {
     m.def("fp8_fp8_mega_moe", &fp8_fp8_mega_moe);
     m.def("fp4_fp4_mega_moe", &fp4_fp4_mega_moe);
     m.def("int8_int8_mega_moe", &int8_int8_mega_moe);
-    m.def("mega_moe_pre_dispatch", &mega_moe_pre_dispatch);
+    m.attr("mega_moe_supports_prequant_fp4") = true;
+    m.attr("mega_moe_supports_topk_scale") = true;
+    m.def("mega_moe_pre_dispatch", &mega_moe_pre_dispatch,
+          pybind11::arg("x"), pybind11::arg("topk_idx"), pybind11::arg("topk_weights"),
+          pybind11::arg("buf_x"), pybind11::arg("buf_x_sf"),
+          pybind11::arg("buf_topk_idx"), pybind11::arg("buf_topk_weights"),
+          pybind11::arg("num_tokens"), pybind11::arg("group_size"), pybind11::arg("mma_type"),
+          pybind11::arg("prequant_x_sf") = pybind11::none(),
+          pybind11::arg("topk_scale") = 1.0f);
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           pybind11::arg("num_ranks"), pybind11::arg("num_experts"),

@@ -1087,6 +1087,71 @@ def test_mega_moe_smoke_grouped_workspace(mega_moe_group):
     _run_mega_moe(case, mega_moe_group, verbose=False)
 
 
+def test_mega_moe_pre_dispatch_prequant_and_topk_scale(mega_moe_group):
+    """Verify bitwise equivalence of prequant_x_sf and fused topk_scale end-to-end."""
+    from deep_gemm.utils.math import per_token_cast_to_fp4
+
+    case = replace(CASES[0], hidden=5120, capacity=256, tokens=(0, 33, 256))
+    case.require_world()
+    rank_idx, num_ranks = dist.get_rank(), dist.get_world_size()
+    num_experts_per_rank = case.experts // num_ranks
+    rng = torch.Generator(device="cuda").manual_seed(20261208 + rank_idx)
+    l1_raw = _make_weights(num_experts_per_rank, 2 * case.intermediate, case.hidden, 0.5, rng, case.precision)
+    l2_raw = _make_weights(num_experts_per_rank, case.hidden, case.intermediate, 0.125, rng, case.precision)
+    l1_w, l2_w, _ = _transform_weights(l1_raw, l2_raw, case.activation, False)
+    buf_ref = deep_gemm.SymmBuffer(
+        mega_moe_group, case.experts, case.capacity, case.topk,
+        case.hidden, case.intermediate, activation=case.activation, mma_type=case.mma_type)
+    buf_opt = deep_gemm.SymmBuffer(
+        mega_moe_group, case.experts, case.capacity, case.topk,
+        case.hidden, case.intermediate, activation=case.activation, mma_type=case.mma_type)
+    try:
+        scale = 2.5
+        for num_tokens in case.tokens:
+            e2m1_vals = torch.tensor(
+                [-6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+                device="cuda", dtype=torch.float32)
+            n_groups = case.hidden // 32
+            idx = torch.randint(0, len(e2m1_vals), (num_tokens, n_groups, 32), device="cuda", generator=rng)
+            if num_tokens > 0:
+                idx[:, :, 0] = len(e2m1_vals) - 1  # anchor block amax at 6.0 * 2**exp so E8M0 scale is exact
+            exps = torch.randint(-2, 3, (num_tokens, n_groups, 1), device="cuda", generator=rng)
+            x = (e2m1_vals[idx] * torch.ldexp(torch.ones_like(exps, dtype=torch.float32), exps)).reshape(
+                num_tokens, case.hidden).to(torch.bfloat16).contiguous()
+            topk_idx = _make_routes(case, max(1, num_tokens), rng)[:num_tokens]
+            topk_weights = torch.rand(num_tokens, case.topk, device="cuda", generator=rng).softmax(-1)
+            y_ref = torch.empty_like(x)
+            y_opt = torch.empty_like(x)
+
+            deep_gemm.mega_moe_pre_dispatch(
+                x, topk_idx, topk_weights * scale,
+                buf_ref.x, buf_ref.x_sf, buf_ref.topk_idx, buf_ref.topk_weights,
+                num_tokens=num_tokens, group_size=32, mma_type=case.mma_type)
+            _mega_moe_entry(case)(y_ref, l1_w, l2_w, buf_ref, activation=case.activation, activation_clamp=case.clamp)
+
+            if num_tokens > 0:
+                packed, scales = per_token_cast_to_fp4(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=False)
+                buf_opt.x[:num_tokens].copy_(packed.view(torch.uint8))
+                prequant_sf = ((scales.float().view(torch.int32) >> 23) & 255).byte().reshape(
+                    num_tokens, case.hidden // 32).contiguous()
+            else:
+                prequant_sf = torch.empty((0, case.hidden // 32), device="cuda", dtype=torch.uint8)
+
+            deep_gemm.mega_moe_pre_dispatch(
+                x, topk_idx, topk_weights,
+                buf_opt.x, buf_opt.x_sf, buf_opt.topk_idx, buf_opt.topk_weights,
+                num_tokens=num_tokens, group_size=32, mma_type=case.mma_type,
+                prequant_x_sf=prequant_sf, topk_scale=scale)
+            _mega_moe_entry(case)(y_opt, l1_w, l2_w, buf_opt, activation=case.activation, activation_clamp=case.clamp)
+
+            assert torch.equal(buf_ref.x[:num_tokens], buf_opt.x[:num_tokens])
+            assert torch.equal(buf_ref.topk_idx, buf_opt.topk_idx)
+            assert torch.equal(buf_ref.topk_weights, buf_opt.topk_weights)
+            assert torch.equal(y_ref, y_opt)
+    finally:
+        buf_opt.destroy()
+        buf_ref.destroy()
+
 # Standalone torchrun entry; pytest uses the same driver and case table.
 
 

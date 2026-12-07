@@ -126,17 +126,20 @@ __device__ __forceinline__ void quantize_fp4_token(
 
 // Quantize locally and stage routes for publication during Stage 1.
 template <bool Int8, int Hidden, int TopK, uint32_t NumExperts,
-          typename TopkIdx, bool kInputAligned, uint32_t Threads = 256>
+          typename TopkIdx, bool kInputAligned, uint32_t Threads = 256,
+          bool kPreQuantized = false>
 __global__ void mega_moe_pre_dispatch(
-    const __ppu_bfloat16* __restrict__ input,    // [num_tokens, Hidden]
+    const __ppu_bfloat16* __restrict__ input,    // [num_tokens, Hidden] or prequant_x_sf when kPreQuantized
     const TopkIdx* __restrict__ topk_ids,       // [num_tokens, topk]
     const float* __restrict__ topk_weights,
     uint8_t* data, void* scales, int64_t* ids, float* weights,
-    uint32_t num_tokens, uint32_t capacity) {
+    uint32_t num_tokens, uint32_t capacity,
+    float topk_scale = 1.0f) {
 
     static_assert(Hidden >= 1024 && Hidden % 512 == 0);
     static_assert(TopK >= 1 && TopK <= 32 && NumExperts > 0);
     static_assert(Threads >= 256 && Threads <= 512 && Threads % 32 == 0);
+    static_assert(!(Int8 && kPreQuantized), "Pre-quantized input is only supported for MXFP4");
     const uint32_t token = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid / 32;
@@ -151,14 +154,23 @@ __global__ void mega_moe_pre_dispatch(
         const int64_t expert = static_cast<int64_t>(topk_ids[slot]);
         const bool valid = expert >= 0 && uint64_t(expert) < NumExperts;
         ids[slot] = valid ? expert : -1;
-        weights[slot] = valid ? topk_weights[slot] : 0.0f;
+        weights[slot] = valid ? (topk_weights[slot] * topk_scale) : 0.0f;
     }
-    const auto* row = input + static_cast<int64_t>(token) * Hidden;
     if constexpr (Int8) {
         static_assert(Threads == 256);
+        const auto* row = input + static_cast<int64_t>(token) * Hidden;
         quantize_int8_token<Hidden, kInputAligned>(
             row, data + uint64_t(token) * Hidden, static_cast<float*>(scales) + token);
+    } else if constexpr (kPreQuantized) {
+        constexpr int kScaleVectors = Hidden / 512;
+        const auto* scale_src = reinterpret_cast<const int4*>(
+            reinterpret_cast<const uint8_t*>(input) + uint64_t(token) * (Hidden / 32));
+        auto* scale_dst = reinterpret_cast<int4*>(
+            static_cast<uint32_t*>(scales) + uint64_t(token) * (Hidden / 128));
+        for (int v = tid; v < kScaleVectors; v += (Threads - 32))
+            __stbl(scale_dst + v, scale_src[v]);
     } else {
+        const auto* row = input + static_cast<int64_t>(token) * Hidden;
         quantize_fp4_token<Hidden, Threads, kInputAligned>(
             row, reinterpret_cast<int2*>(data) + uint64_t(token) * (Hidden / 16),
             static_cast<uint32_t*>(scales) + uint64_t(token) * (Hidden / 128));
