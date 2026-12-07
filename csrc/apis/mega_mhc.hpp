@@ -26,7 +26,8 @@ static void mega_mhc(
     const std::optional<torch::Tensor>& y_fp8, const std::optional<torch::Tensor>& y_gemm_sf,
     const std::optional<torch::Tensor>& y_routed_sf, const std::optional<torch::Tensor>& y_shared_sf,
     int shared_sf_block_m, const std::optional<torch::Tensor>& y_token_sf,
-    const std::optional<torch::Tensor>& y_fp4, const std::optional<torch::Tensor>& y_fp4_sf) {
+    const std::optional<torch::Tensor>& y_fp4, const std::optional<torch::Tensor>& y_fp4_sf,
+    const std::optional<torch::Tensor>& shared_expert) {
     DG_HOST_ASSERT(y_routed_sf.has_value() == y_shared_sf.has_value());
     DG_HOST_ASSERT(y_fp4.has_value() == y_fp4_sf.has_value());
     DG_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value() or y_fp4.has_value());
@@ -53,6 +54,7 @@ static void mega_mhc(
         DG_HOST_ASSERT(v.device() == x.device());
     };
     check_dense(x, {t, h}, torch::kBFloat16);
+    if (shared_expert) check_dense(*shared_expert, {t, h}, torch::kBFloat16);
     check_dense(residual, {t, 4, h}, torch::kBFloat16);
     check_dense(post_mix, {t, 4, 1}, torch::kFloat);
     check_dense(comb_res_mix, {t, 4, 4}, torch::kFloat);
@@ -152,6 +154,10 @@ static void mega_mhc(
         check_overlap(byte_range(v));
     }
     if (shifted) check_overlap(byte_range(*shifted_prev_mix));
+    if (shared_expert) {
+        DG_HOST_ASSERT(aligned(*shared_expert, 16));
+        check_overlap(byte_range(*shared_expert));
+    }
     const c10::cuda::CUDAGuard guard(x.device());
     const auto arch = get_ppu_arch();
     DG_HOST_ASSERT(arch == AC_PPU0010 or arch == AC_PPU0015);
@@ -166,6 +172,10 @@ static void mega_mhc(
         at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted, y_fp4.has_value());
     const auto& y_primary_sf = y_token_sf.has_value() ? y_token_sf :
                                y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
+    if (shared_expert) {
+        DG_HOST_ASSERT(shifted && !tc01 && h == 5120 && num_sinkhorn_iters == 20 &&
+                       "shared_expert requires shifted M890P H=5120 Iters=20 Mega-mHC");
+    }
     mhc::Args args{
         static_cast<const __ppu_bfloat16*>(x.data_ptr()), static_cast<const __ppu_bfloat16*>(residual.data_ptr()),
         static_cast<const __ppu_bfloat16*>(rmsnorm_weight.data_ptr()), shifted ? shifted_prev_mix->data_ptr<float>() : nullptr, post_mix.data_ptr<float>(),
@@ -179,6 +189,7 @@ static void mega_mhc(
         y_shared_sf ? y_shared_sf->data_ptr<int32_t>() : nullptr,
         y_primary_sf ? y_primary_sf->stride(0) : 0, y_primary_sf ? y_primary_sf->stride(1) : 0,
         y_shared_sf ? y_shared_sf->stride(1) : 0,
+        shared_expert ? static_cast<const __ppu_bfloat16*>(shared_expert->data_ptr()) : nullptr,
         nullptr, nullptr,
         y_fp4 ? static_cast<uint8_t*>(y_fp4->data_ptr()) : nullptr,
         y_fp4_sf ? static_cast<uint32_t*>(y_fp4_sf->data_ptr()) : nullptr};
@@ -186,6 +197,8 @@ static void mega_mhc(
 }
 
 static void register_apis(pybind11::module_& m) {
+    m.attr("mega_mhc_supports_shared_expert") = true;
+    m.attr("mega_mhc_supports_shared_expert_256") = true;
     m.def("mega_mhc", &mega_mhc,
           py::arg("x"), py::arg("residual"), py::arg("shifted_prev_mix"), py::arg("post_mix"),
           py::arg("comb_res_mix"), py::arg("fn"), py::arg("mix_scales"), py::arg("mix_bases"),
@@ -196,7 +209,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("y_fp8") = std::nullopt, py::arg("y_gemm_sf") = std::nullopt,
           py::arg("y_routed_sf") = std::nullopt, py::arg("y_shared_sf") = std::nullopt,
           py::arg("shared_sf_block_m") = 0, py::arg("y_token_sf") = std::nullopt,
-          py::arg("y_fp4") = std::nullopt, py::arg("y_fp4_sf") = std::nullopt);
+          py::arg("y_fp4") = std::nullopt, py::arg("y_fp4_sf") = std::nullopt,
+          py::arg("shared_expert") = std::nullopt);
 }
 
 } // namespace deep_gemm::mega_mhc
