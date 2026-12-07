@@ -201,7 +201,7 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
         }
         if (args.config.compact_k)
             args.config.splits = std::min(args.config.splits, args.config.hidden / 64);
-        args.launch_args.grid_dim.x *= args.launch_args.grid_dim.y;
+        const unsigned int total_blocks = args.launch_args.grid_dim.x * args.launch_args.grid_dim.y;
         args.launch_args.grid_dim.y = 1;
         args.config.local = false;
         args.config.stream_chunk = 0;
@@ -210,6 +210,18 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
         args.config.vector_coefficients = args.kernel_args.tokens != 1248;
         name = MegaMhcRuntime::kernel_name(args.config);
         runtime = mhc_compiler->build(name, MegaMhcRuntime::generate(args));
+        int fallback_resident_blocks = 0;
+#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
+        DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
+            &fallback_resident_blocks, runtime->kernel, args.launch_args.block_dim.x, args.launch_args.smem_size));
+#else
+        DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
+            &fallback_resident_blocks, runtime->kernel, args.launch_args.block_dim.x, args.launch_args.smem_size));
+#endif
+        const unsigned int max_resident = std::min<unsigned int>(
+            static_cast<unsigned int>(num_sms * 8),
+            static_cast<unsigned int>(std::max(1, fallback_resident_blocks) * physical_num_sms));
+        args.launch_args.grid_dim.x = std::min<unsigned int>(total_blocks, max_resident);
     }
     if (get_env<int>("show_log", 0)) {
         const auto& c = args.config;
@@ -267,8 +279,9 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
 static std::mutex mega_mhc_submit_mutex;
 
 // Monotonic 64-bit phase counters advance by S per launch with no exit reset.
-// Each (stream, phase_key) keeps its own counter array so graph replays and
-// different split counts never alias each other's monotonic stride.
+// Each stream preallocates a 2D counter pool indexed by split count S so graph
+// captures for any batch size / split count reuse disjoint zeroed slices without
+// requiring per-split warmup or aliasing different monotonic strides.
 static bool use_phase_barrier(const MegaMhcConfig& c) {
     if (c.tc01 || c.phase != MegaMhcPhase::Main) return false;
     if (c.decode_k_warps > 0) return true;
@@ -279,30 +292,42 @@ static bool use_phase_barrier(const MegaMhcConfig& c) {
 
 // A captured graph retains the allocation used during capture. Calls and graph
 // replays sharing a capture stream must remain serialized on that stream.
-static int* mega_mhc_counters(int64_t count, int64_t phase_key, const torch::TensorOptions& options) {
-    if (!count) return nullptr;
+static int* mega_mhc_counters(int64_t count, int64_t phase_splits, const torch::TensorOptions& options) {
     const auto stream = at::cuda::getCurrentCUDAStream();
-    if (phase_key == 0) {
-        static std::unordered_map<c10::cuda::CUDAStream, std::vector<torch::Tensor>> counters;
-        auto& buffers = counters[stream];
-        if (buffers.empty() || buffers.back().numel() < count) {
-            DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
-                           "Warm up Mega-mHC on the capture stream with sufficient workspace capacity before capture");
-            const int64_t capacity = buffers.empty() ? count : std::max(count, 2 * buffers.back().numel());
-            buffers.push_back(torch::zeros({capacity}, options.dtype(torch::kInt)));
+    constexpr int64_t kMaxPhaseSplits = 256;
+    constexpr int64_t kDefaultCap = 64;
+    static std::unordered_map<c10::cuda::CUDAStream, std::vector<torch::Tensor>> counters;
+    static std::unordered_map<c10::cuda::CUDAStream, std::vector<torch::Tensor>> phase_pools;
+
+    const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None;
+    if (!capturing) {
+        auto& pool = phase_pools[stream];
+        const int64_t need_phase = phase_splits > 0 ? std::max(count, kDefaultCap) : kDefaultCap;
+        if (pool.empty() || pool.back().size(1) < need_phase) {
+            const int64_t cap = pool.empty() ? need_phase : std::max(need_phase, 2 * pool.back().size(1));
+            pool.push_back(torch::zeros({kMaxPhaseSplits, cap}, options.dtype(torch::kInt64)));
         }
+        auto& base_bufs = counters[stream];
+        const int64_t need_base = phase_splits == 0 ? std::max(count, kDefaultCap) : kDefaultCap;
+        if (base_bufs.empty() || base_bufs.back().numel() < need_base) {
+            const int64_t cap = base_bufs.empty() ? need_base : std::max(need_base, 2 * base_bufs.back().numel());
+            base_bufs.push_back(torch::zeros({cap}, options.dtype(torch::kInt)));
+        }
+    }
+
+    if (!count) return nullptr;
+    if (phase_splits == 0) {
+        auto& buffers = counters[stream];
+        DG_HOST_ASSERT(!buffers.empty() && buffers.back().numel() >= count and
+                       "Warm up Mega-mHC on the capture stream with sufficient workspace capacity before capture");
         return buffers.back().data_ptr<int>();
     }
-    static std::unordered_map<c10::cuda::CUDAStream, std::unordered_map<int64_t, std::vector<torch::Tensor>>> phase_counters;
-    auto& buffers = phase_counters[stream][phase_key];
-    if (buffers.empty() || buffers.back().numel() < count) {
-        DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
-                       "Warm up Mega-mHC on the capture stream with sufficient workspace capacity before capture");
-        const int64_t min_cap = std::max<int64_t>(count, 64);
-        const int64_t capacity = buffers.empty() ? min_cap : std::max(min_cap, 2 * buffers.back().numel());
-        buffers.push_back(torch::zeros({capacity}, options.dtype(torch::kInt64)));
-    }
-    return reinterpret_cast<int*>(buffers.back().data_ptr<int64_t>());
+    DG_HOST_ASSERT(phase_splits >= 1 && phase_splits <= kMaxPhaseSplits);
+    auto& pool = phase_pools[stream];
+    DG_HOST_ASSERT(!pool.empty() && pool.back().size(1) >= count and
+                   "Warm up Mega-mHC on the capture stream with sufficient workspace capacity before capture");
+    const auto& buf = pool.back();
+    return reinterpret_cast<int*>(buf.data_ptr<int64_t>() + (phase_splits - 1) * buf.size(1));
 }
 
 static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
@@ -340,11 +365,9 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
     if (!args.config.tc01) {
         auto main_k = prepare_mega_mhc(args, num_sms, prop->multiProcessorCount,
                                        prop->cooperativeLaunch);
-        const int64_t phase_key = use_phase_barrier(main_k.args.config)
-            ? (1000000LL + int64_t(main_k.args.config.tile_m) * 100000LL +
-               int64_t(main_k.args.config.decode_k_warps) * 10000LL + int64_t(main_k.args.config.splits))
-            : 0LL;
-        main_k.args.kernel_args.counters = mega_mhc_counters(plan.num_counters, phase_key, options);
+        const int64_t phase_splits = use_phase_barrier(main_k.args.config)
+            ? int64_t(main_k.args.config.splits) : 0LL;
+        main_k.args.kernel_args.counters = mega_mhc_counters(plan.num_counters, phase_splits, options);
         if (main_k.args.config.fn_bf16) {
             auto fn_args = args;
             fn_args.config.phase = MegaMhcPhase::FnBf16;

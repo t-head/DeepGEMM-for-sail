@@ -65,15 +65,20 @@ constexpr int M = 64, P = 26;
 
 // Monotonic 64-bit phase barrier:
 // - Counters advance by S per launch with no exit barrier or counter reset.
+// - PPU fences drain only the calling warp, so every producer warp leader
+//   fences before CTA synchronization and the atomic counter increment.
 // - Volatile polling avoids cache invalidation on every spin iteration and
-//   prevents spin-loop elision.
-// - A single GPU-scope fence after spin exit acquires cross-CU visibility.
+//   prevents spin-loop elision; a GPU-scope fence after spin exit acquires
+//   cross-CU visibility before releasing consumer warps.
 template<int S>
 __device__ __forceinline__ uint64_t phase_barrier_arrive_u64(int* counters, int tid, int flag_idx) {
+    __syncwarp();
+    if ((tid & 31) == 0) {
+        asm volatile("ppu.fence.acq_rel.gpu;" ::: "memory");
+    }
     __syncthreads();
     uint64_t target = 0;
     if (tid == 0) {
-        asm volatile("ppu.fence.acq_rel.gpu;" ::: "memory");
         auto* ptr = reinterpret_cast<unsigned long long*>(counters) + flag_idx;
         const unsigned long long prev = atomicAdd(ptr, 1ULL);
         const unsigned long long tgt = (prev / static_cast<unsigned long long>(S) + 1ULL) * static_cast<unsigned long long>(S);
@@ -1982,13 +1987,20 @@ __device__ __forceinline__ void ppu_mega_mhc_fn_bf16_device(Args a) {
     const int gid = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
     const int stride = int(gridDim.x) * int(blockDim.x);
     __ppu_bfloat16* fn_lo = a.fn_bf16 + TotalElems;
+    const float max_finite_bf16 = __uint_as_float(0x7f7f0000u);
     for (int idx = gid; idx < TotalVec4; idx += stride) {
         const float4 fv = *reinterpret_cast<const float4*>(a.fn + idx * 4);
+        // Clamp finite FP32 inputs before rounding to BF16 so values near FLT_MAX
+        // do not overflow hi to +/-inf and turn the residual (fv - hi) into -/+inf/NaN.
+        const float cx = fminf(fmaxf(fv.x, -max_finite_bf16), max_finite_bf16);
+        const float cy = fminf(fmaxf(fv.y, -max_finite_bf16), max_finite_bf16);
+        const float cz = fminf(fmaxf(fv.z, -max_finite_bf16), max_finite_bf16);
+        const float cw = fminf(fmaxf(fv.w, -max_finite_bf16), max_finite_bf16);
         uint2 hi2, lo2;
         auto* ph = reinterpret_cast<__ppu_bfloat162*>(&hi2);
         auto* pl = reinterpret_cast<__ppu_bfloat162*>(&lo2);
-        ph[0] = __floats2bfloat162_rn(fv.x, fv.y);
-        ph[1] = __floats2bfloat162_rn(fv.z, fv.w);
+        ph[0] = __floats2bfloat162_rn(cx, cy);
+        ph[1] = __floats2bfloat162_rn(cz, cw);
         const float2 fh0 = __bfloat1622float2(ph[0]);
         const float2 fh1 = __bfloat1622float2(ph[1]);
         pl[0] = __floats2bfloat162_rn(fv.x - fh0.x, fv.y - fh0.y);
