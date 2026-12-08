@@ -8,7 +8,7 @@
 #define DG_MOE_FAST_MATH 1
 #endif
 
-namespace deep_gemm::mega_moe::detail {
+namespace deep_gemm::ppu0015_mega_moe::detail {
 
 template <int TopK>
 __device__ __forceinline__ void invalidate_unused_routes(
@@ -45,4 +45,4 @@ __device__ __forceinline__ void store_bf16x8(__ppu_bfloat16* ptr, const float4& 
     }
 }
 
-} // namespace deep_gemm::mega_moe::detail
+} // namespace deep_gemm::ppu0015_mega_moe::detail

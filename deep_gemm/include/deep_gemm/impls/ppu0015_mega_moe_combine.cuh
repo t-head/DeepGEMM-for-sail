@@ -8,7 +8,7 @@
 #include <deep_gemm/layout/ppu0015_routed_moe.cuh>
 #include <deep_gemm/impls/ppu0015_mega_moe_io.cuh>
 
-namespace deep_gemm::mega_moe::detail {
+namespace deep_gemm::ppu0015_mega_moe::detail {
 
 constexpr uint64_t kBarrierTimeoutCycles = 600000000000ULL;
 
@@ -158,13 +158,13 @@ __device__ __forceinline__ void barrier_reduce_kernel(
     }
 }
 
-} // namespace deep_gemm::mega_moe::detail
+} // namespace deep_gemm::ppu0015_mega_moe::detail
 
-namespace deep_gemm::mega_moe::detail {
+namespace deep_gemm::ppu0015_mega_moe::detail {
 
 template <int TopK, bool Fp8, bool Scaled, int Threads>
 __global__ __launch_bounds__(Threads)
-void sm89_mega_moe_barrier_reduce(
+void ppu0015_mega_moe_barrier_reduce(
         const void* b, const uint64_t* s, const float* w, const int64_t* ids, __ppu_bfloat16* y,
         int t, int h, int c, int e, int st, int sn, int shift, layout::SymBuffer<> sym,
         int r, int ws, layout::RoutedMoESignals* signals) {
@@ -172,4 +172,4 @@ void sm89_mega_moe_barrier_reduce(
         b, s, w, ids, y, t, h, c, e, st, sn, shift, sym, r, ws, signals);
 }
 
-} // namespace deep_gemm::mega_moe::detail
+} // namespace deep_gemm::ppu0015_mega_moe::detail

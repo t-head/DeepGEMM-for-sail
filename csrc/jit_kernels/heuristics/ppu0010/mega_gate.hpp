@@ -136,7 +136,7 @@ template <int Sm>
 inline void print_mega_gate_config(const MegaGateConfig& config, int tokens, int hidden, int experts,
         int num_sms, int topk, bool allow_split_full_scores, bool deterministic);
 
-inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int experts, int num_sms,
+inline MegaGateConfig get_ppu0010_mega_gate_config(int tokens, int hidden, int experts, int num_sms,
         int topk, bool single_producer, const mega_gate_layout::KernelArgs& a,
         mega_gate_layout::ScoreFunc score, bool round_logits_to_bf16) {
     namespace bf16 = deep_gemm_bf16_common;
@@ -765,7 +765,7 @@ inline void print_mega_gate_config(const MegaGateConfig& config, int tokens, int
     print_mega_gate_config_once(message.str());
 }
 
-inline MegaGateConfig get_sm80_mega_gate_config(int tokens, int hidden, int experts, int num_sms,
+inline MegaGateConfig get_ppu0010_mega_gate_config(int tokens, int hidden, int experts, int num_sms,
                                            int topk, bool allow_split_full_scores = true) {
     DG_HOST_ASSERT(tokens > 0 and hidden > 0 and experts > 0 and experts <= mega_gate_layout::kMaxRoutedExperts and num_sms > 0);
     DG_HOST_ASSERT(topk >= 0 and topk <= 32);

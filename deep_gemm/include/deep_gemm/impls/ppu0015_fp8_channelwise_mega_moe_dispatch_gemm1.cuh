@@ -8,7 +8,7 @@
 #include <deep_gemm/scheduler/ppu0015_mega_moe.cuh>
 #include <deep_gemm/impls/ppu0015_fp8_channelwise_mega_moe_gemm1_mma.cuh>
 
-namespace deep_gemm::mega_moe::fp8_channelwise {
+namespace deep_gemm::ppu0015_mega_moe::fp8_channelwise {
 
 // Cache the BF16 pairs loaded for amax and reuse them for FP8 conversion.
 // Complete 512-element warp iterations keep every cached vector in bounds.
@@ -78,7 +78,7 @@ CUTLASS_DEVICE void warp_quantize_bf16_row_common(
     if constexpr (kHidden % 512 == 0)
         warp_quantize_bf16_row_cached<kHidden, bool(DG_MOE_FAST_MATH)>(input, output, scales, row, lane);
     else
-        mega_moe::detail::warp_quantize_bf16_row<kHidden, bool(DG_MOE_FAST_MATH)>(input, output, scales, row, lane);
+        ppu0015_mega_moe::detail::warp_quantize_bf16_row<kHidden, bool(DG_MOE_FAST_MATH)>(input, output, scales, row, lane);
 }
 
 // Flatten valid expert rows for quantization, then map back to pool offsets.
@@ -176,7 +176,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
         const float weight_inv_scale = 1.0f, const float replica_inv_scale = 1.0f,
         const float situ_beta = 4.0f, const float situ_linear_beta = 25.0f,
         uint64_t routing_bytes = 0) {
-    using Cfg = mega_moe::fp8_channelwise::Gemm1MmaConfig<
+    using Cfg = ppu0015_mega_moe::fp8_channelwise::Gemm1MmaConfig<
         kBlockM, kBlockN, kBlockK, kWarpM, kWarpN, kStages>;
     static_assert(kNumExpertsPerRank > 0 && kNumExpertsPerRank <= 128,
                   "register-distributed scheduler supports up to 128 physical "
@@ -213,7 +213,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
          g < workspace.num_max_pool_tokens / kBlockM; g += num_ctas * kNumThreads)
         *workspace.get_l1_arrival_count_ptr(g) = 0;
 
-    mega_moe::detail::dispatch_handshake<
+    ppu0015_mega_moe::detail::dispatch_handshake<
         kNumRanks, kNumCTAs, kNumThreads, kNumExperts, kNumExpertsPerRank,
         kNumTopk, true>(
         workspace, sym_buffer, input_topk_idx, smem_expert_count, num_tokens,
@@ -237,7 +237,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
     // threads consumed its value and passed the epilogue rendezvous.
     static_assert(kBlockM * sizeof(float) + sizeof(uint32_t) <= kBlockM * kBlockK);
     auto& queue_ticket = *reinterpret_cast<uint32_t*>(smem_buf + kBlockM * sizeof(float));
-    const mega_moe::WorkQueue queue{queue_counter, &queue_ticket};
+    const ppu0015_mega_moe::WorkQueue queue{queue_counter, &queue_ticket};
 
     struct BlockInfo {
         uint32_t expert;
@@ -258,7 +258,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
             group_m,
             group_block_begin,
             m_block,
-            mega_moe::detail::umin(
+            ppu0015_mega_moe::detail::umin(
                 kBlockM, group_m - m_block * kBlockM),
             g * kBlockM};
     };
@@ -277,14 +277,14 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
              g += kNumPullTeams) {
             const BlockInfo bi = resolve_m_block(g);
 
-            const mega_moe::detail::WarpSourceRanges<kNumRanks> sources(
+            const ppu0015_mega_moe::detail::WarpSourceRanges<kNumRanks> sources(
                 workspace, bi.expert, lane_idx);
 
             const uint32_t rows_per_cta = bi.valid_m / kPullTeamSize;
             const uint32_t extra_rows = bi.valid_m % kPullTeamSize;
             const uint32_t my_begin =
                 team_cta_idx * rows_per_cta
-                + mega_moe::detail::umin(team_cta_idx, extra_rows);
+                + ppu0015_mega_moe::detail::umin(team_cta_idx, extra_rows);
             const uint32_t my_rows =
                 rows_per_cta + (team_cta_idx < extra_rows ? 1u : 0u);
             const uint32_t num_batches =
@@ -317,7 +317,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
                     float token_scale = 0.0f;
                     const uint32_t pool_row = bi.pool_base + row_in_block;
                     auto* pool_token_row = token_pool + uint64_t(pool_row) * kTokenBytes;
-                    mega_moe::detail::warp_async_copy_global_to_shared(
+                    ppu0015_mega_moe::detail::warp_async_copy_global_to_shared(
                         smem_token, src_token_ptr, kTokenBytes, lane_idx);
                     if (lane_idx == 0) {
                         token_scale = *sym_buffer.map(input_scale + src_token, src_rank);
@@ -325,7 +325,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
                     asm volatile("" ::: "memory");
                     cute::cp_async_wait<0>();
                     __syncwarp();
-                    mega_moe::detail::warp_copy_bytes(
+                    ppu0015_mega_moe::detail::warp_copy_bytes(
                         pool_token_row, smem_token, kTokenBytes, lane_idx);
                     if (lane_idx == 0) {
                         scale_pool[pool_row] = token_scale;
@@ -347,10 +347,10 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
         // Each entry uses the actual arrival count and valid rows of its dispatch tile.
         struct PersistentScheduler {
             const sched::DistributedMegaMoEBlocks<kNumExpertsPerRank, kBlockM>& blocks;
-            mega_moe::WorkQueue queue;
+            ppu0015_mega_moe::WorkQueue queue;
             const uint32_t* arrivals;
             sched::MegaMoEGemm1Scheduler route;
-            mega_moe::ArrivalCache ready;
+            ppu0015_mega_moe::ArrivalCache ready;
             uint32_t curr_group_idx = 0, curr_group_m = 0, pool_base = 0;
 
             CUTLASS_DEVICE int64_t curr_offset_a() const { return int64_t(pool_base) * kTokenBytes; }
@@ -366,7 +366,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
                     return false;
                 const uint32_t block = route.curr_global_block_m_idx;
                 curr_group_idx = route.curr_group_idx;
-                curr_group_m = mega_moe::detail::umin(kBlockM, route.curr_group_m - tile_m * kBlockM);
+                curr_group_m = ppu0015_mega_moe::detail::umin(kBlockM, route.curr_group_m - tile_m * kBlockM);
                 pool_base = block * kBlockM;
                 m = 0;
                 ready.wait(arrivals, block, block, blocks.total_blocks, kPullGroupSize);
@@ -381,7 +381,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
             num_master_experts, swiglu_output, reinterpret_cast<char*>(smem_buf), swiglu_limit,
             activation_alpha, weight_inv_scale, replica_inv_scale, situ_beta, situ_linear_beta);
     } else {
-        mega_moe::ArrivalCache ready;
+        ppu0015_mega_moe::ArrivalCache ready;
         queue.prime(thread_idx, kWorkBatch);
         uint32_t prefetched_work = queue.current();
         __syncthreads(); // first claim only: every warp retires the shared word
@@ -394,7 +394,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
                 prefetched_work, m_block, n_block, blocks)) {
             const uint32_t current_expert = scheduler.curr_group_idx;
             const uint32_t pool_base = scheduler.curr_global_block_m_idx * kBlockM;
-            const uint32_t valid_m = mega_moe::detail::umin(
+            const uint32_t valid_m = ppu0015_mega_moe::detail::umin(
                 kBlockM, scheduler.curr_group_m - m_block * kBlockM);
             const uint32_t global_m_block = scheduler.curr_global_block_m_idx;
 
@@ -433,7 +433,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
                 prefetched_work = prefetched_work % kWorkBatch == kWorkBatch - 1
                     ? queue.current() : prefetched_work + 1;
             } else {
-                mega_moe::fp8_channelwise::gemm1_swiglu_mma_block<Cfg, Activation>(
+                ppu0015_mega_moe::fp8_channelwise::gemm1_swiglu_mma_block<Cfg, Activation>(
                     reinterpret_cast<const typename Cfg::ElementA*>(
                         token_pool +
                             static_cast<uint64_t>(pool_base) * kTokenBytes),
@@ -463,17 +463,17 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
 
 }
 
-}  // namespace deep_gemm::mega_moe::fp8_channelwise
+}  // namespace deep_gemm::ppu0015_mega_moe::fp8_channelwise
 
-namespace deep_gemm::mega_moe::fp8_channelwise {
+namespace deep_gemm::ppu0015_mega_moe::fp8_channelwise {
 
 template <int Experts, int Width, int Threads, uint64_t MetadataOffset>
 __global__
-__launch_bounds__(Threads, 1) void sm89_fp8_mega_moe_quantize_local_pool(int64_t sb_base, const __ppu_bfloat16* input,
+__launch_bounds__(Threads, 1) void ppu0015_fp8_mega_moe_quantize_local_pool(int64_t sb_base, const __ppu_bfloat16* input,
                                                                          cutlass::float_e4m3_t* output, float* scales) {
     const auto* metadata = reinterpret_cast<const int32_t*>(sb_base + MetadataOffset);
-    mega_moe::fp8_channelwise::fp8_mega_moe_quantize_valid_pool_kernel_device<Experts, (Width * 2) / 2>(metadata, input,
+    ppu0015_mega_moe::fp8_channelwise::fp8_mega_moe_quantize_valid_pool_kernel_device<Experts, (Width * 2) / 2>(metadata, input,
                                                                                                         output, scales);
 }
 
-} // namespace deep_gemm::mega_moe::fp8_channelwise
+} // namespace deep_gemm::ppu0015_mega_moe::fp8_channelwise

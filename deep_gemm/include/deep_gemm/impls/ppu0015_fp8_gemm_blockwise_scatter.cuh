@@ -3,13 +3,13 @@
 #include <deep_gemm/scheduler/ppu0015_mega_moe.cuh>
 #include <deep_gemm/impls/ppu0015_moe_gemm_scatter.cuh>
 
-namespace deep_gemm::mega_moe::fp8_blockwise {
+namespace deep_gemm::ppu0015_mega_moe::fp8_blockwise {
 
 // Reuse the common BF16 scatter implementation, including packed routes,
 // shared-memory vector loads and local/remote NCP stores. Only the mapping from
 // a padded pool row to its expert differs from that path.
-struct BlockwiseScatter : mega_moe::detail::Bf16MoeScatter<true, true> {
-    using Base = mega_moe::detail::Bf16MoeScatter<true, true>;
+struct BlockwiseScatter : ppu0015_mega_moe::detail::Bf16MoeScatter<true, true> {
+    using Base = ppu0015_mega_moe::detail::Bf16MoeScatter<true, true>;
     struct Arguments : Base::Arguments {
         const int32_t* row_offsets{nullptr};
     };
@@ -56,7 +56,7 @@ struct CompletedScatterKernel : NativeKernel {
 template <class Native, class MainloopStorage, class Scatter, class Tile,
           int NumThreads, int Rows, int ShapeN>
 class BlockwiseScatterEpilogue {
-    using Base = mega_moe::detail::MoeOverlapScatterEpilogue<
+    using Base = ppu0015_mega_moe::detail::MoeOverlapScatterEpilogue<
         Native, MainloopStorage, Scatter, Tile, NumThreads, ShapeN>;
 public:
     using Arguments = typename Base::Arguments;
@@ -75,7 +75,7 @@ public:
     using StrideD = typename Base::StrideD;
     using GmemTiledCopyC = typename Base::GmemTiledCopyC;
     using GmemTiledCopyD = typename Base::GmemTiledCopyD;
-    using SharedStorage = mega_moe::detail::MoeOverlapBf16ScratchStorage<
+    using SharedStorage = ppu0015_mega_moe::detail::MoeOverlapBf16ScratchStorage<
         MainloopStorage, typename Native::SharedStorage, Rows * 256>;
     using TensorStorage = SharedStorage;
     static constexpr bool kUsesDisjointBf16Scratch = true;
@@ -235,4 +235,4 @@ struct Gemm2Scatter {
 
 };
 
-}  // namespace deep_gemm::mega_moe::fp8_blockwise
+}  // namespace deep_gemm::ppu0015_mega_moe::fp8_blockwise

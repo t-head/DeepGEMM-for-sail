@@ -2,7 +2,7 @@
 #include <deep_gemm/impls/ppu0015_mega_moe_transport.cuh>
 #include <deep_gemm/impls/ppu0010_w4a16_gemm_cutlass3.cuh>
 
-namespace deep_gemm::mega_moe::w4a16 {
+namespace deep_gemm::ppu0015_mega_moe::w4a16 {
 
 // BF16 transport writes the same padded expert pool and route metadata used
 // by SiTU GEMM1. Payloads are opaque bytes;
@@ -21,7 +21,7 @@ CUTLASS_DEVICE void dispatch_tokens(void* workspace_base, const layout::SymBuffe
         *ws.get_gemm1_work_count_ptr() = 0;
     for (uint32_t g = cta * Threads + thread; g < ws.num_max_pool_tokens / BlockM; g += CTAs * Threads)
         *ws.get_l1_arrival_count_ptr(g) = 0;
-    mega_moe::detail::dispatch_handshake<Ranks, CTAs, Threads, Experts, ExpertsPerRank, TopK, true>(
+    ppu0015_mega_moe::detail::dispatch_handshake<Ranks, CTAs, Threads, Experts, ExpertsPerRank, TopK, true>(
         ws, buffer, input_ids, reinterpret_cast<uint32_t*>(smem_buf), tokens, cta, thread);
     const sched::DistributedMegaMoEBlocks<ExpertsPerRank, BlockM> blocks(ws.get_expert_recv_count_sum_ptr(), lane);
     const uint32_t total = blocks.total_blocks;
@@ -38,8 +38,8 @@ CUTLASS_DEVICE void dispatch_tokens(void* workspace_base, const layout::SymBuffe
             blocks.get_block(g, info);
             const uint32_t expert = info.x, valid = info.y, begin = info.z;
             const uint32_t row_start = (g - begin) * BlockM;
-            const uint32_t count = mega_moe::detail::umin(BlockM, valid - row_start);
-            const mega_moe::detail::WarpSourceRanges<Ranks> ranges(ws, expert, lane);
+            const uint32_t count = ppu0015_mega_moe::detail::umin(BlockM, valid - row_start);
+            const ppu0015_mega_moe::detail::WarpSourceRanges<Ranks> ranges(ws, expert, lane);
             if (warp < PullSlots) {
                 auto* staged = smem_buf + uint64_t(warp) * TokenBytes;
                 for (uint32_t row = member * PullSlots + warp; row < count; row += members * PullSlots) {
@@ -50,10 +50,10 @@ CUTLASS_DEVICE void dispatch_tokens(void* workspace_base, const layout::SymBuffe
                     packed = __shfl_sync(0xffffffffu, packed, 0);
                     const uint32_t token = packed / TopK, slot = packed % TopK, pool_row = g * BlockM + row;
                     const auto* src = buffer.map(input_tokens + uint64_t(token) * TokenBytes, source.rank);
-                    mega_moe::detail::warp_async_copy_global_to_shared(staged, src, TokenBytes, lane);
+                    ppu0015_mega_moe::detail::warp_async_copy_global_to_shared(staged, src, TokenBytes, lane);
                     cute::cp_async_wait<0>();
                     __syncwarp();
-                    mega_moe::detail::warp_copy_bytes(dispatched_tokens + uint64_t(pool_row) * TokenBytes, staged,
+                    ppu0015_mega_moe::detail::warp_copy_bytes(dispatched_tokens + uint64_t(pool_row) * TokenBytes, staged,
                                                       TokenBytes, lane);
                     if (lane == 0)
                         meta.store_route(pool_row, source.rank, token, slot);
@@ -133,7 +133,7 @@ CUTLASS_DEVICE void dispatch_gemm1_device(
     W4Kernel{}(params, reinterpret_cast<char*>(smem_buf));
 }
 
-} // namespace deep_gemm::mega_moe::w4a16
+} // namespace deep_gemm::ppu0015_mega_moe::w4a16
 
 namespace deep_gemm {
 
@@ -184,14 +184,14 @@ struct MegaMoEBf16Fp4Gemm1Kernel {
 };
 
 template <typename Builder>
-__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm89_bf16_fp4_mega_moe_l1(
+__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void ppu0015_bf16_fp4_mega_moe_l1(
     layout::SymBuffer<> sb, int rank_idx, int num_tokens, uint8_t* rhs, uint8_t* rhs_scales, uint8_t* rhs_replicas,
     uint8_t* rhs_replica_scales, int num_master_experts, __ppu_bfloat16* activated, float situ_beta,
     float situ_linear_beta) {
     const auto pointer = [&](uint64_t offset) {
         return reinterpret_cast<uint8_t*>(sb.base + static_cast<int64_t>(offset));
     };
-    mega_moe::w4a16::dispatch_gemm1_device<
+    ppu0015_mega_moe::w4a16::dispatch_gemm1_device<
         Builder::Ranks, Builder::CTAs, Builder::Threads, Builder::Ranks * Builder::Groups, Builder::Groups, Builder::TopK,
             Builder::DispatchBlockM, Builder::PullSlots, Builder::Capacity,
         Builder::N, Builder::K, Builder::BlockM, Builder::BlockN, Builder::BlockK, Builder::WarpM, Builder::WarpN,
@@ -216,7 +216,7 @@ struct MegaMoEBf16Fp4Gemm2Kernel {
 template <typename Builder>
 __global__
 __launch_bounds__(Builder::kNumThreads,
-                  Builder::kMinBlocks) void sm89_bf16_fp4_mega_moe_l2(typename Builder::Kernel::Params params) {
+                  Builder::kMinBlocks) void ppu0015_bf16_fp4_mega_moe_l2(typename Builder::Kernel::Params params) {
     using Kernel = typename Builder::Kernel;
     extern __shared__ char smem[];
     Kernel op;

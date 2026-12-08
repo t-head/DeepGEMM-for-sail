@@ -120,7 +120,7 @@ extern "C" __global__ void attention_paged_mqa_logits_metadata_varlen(
 
 // ---------------------------------------------------------------- paged logits
 
-// Host-side mirror of `cutlass::gemm::kernel::PPUPagedMqaLogits<...>::Arguments`.
+// Host-side mirror of `cutlass::gemm::kernel::PPU0010_PagedMqaLogits<...>::Arguments`.
 //
 // NOTES: the paged kernel takes this struct directly as its kernel argument -- unlike the non-paged
 // one we deliberately do NOT wrap it in a `HostParams` block that the kernel unpacks. Constructing
@@ -143,7 +143,7 @@ struct PagedMqaLogitsArguments {
     const uint32_t* indices;
 };
 
-// Host-side mirror of `PPUPagedMqaLogitsFP4<...>::Arguments`: same as above plus the packed e8m0
+// Host-side mirror of `PPU0015_PagedMqaLogitsFP4<...>::Arguments`: same as above plus the packed e8m0
 // scale pointers for Q and K.
 template <typename TableOffset>
 struct PagedMqaLogitsFP4Arguments {
@@ -422,7 +422,7 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
     auto schedule_metadata = torch::empty(
         {config.num_workers + 1, 2}, context_lens.options());
 
-    const std::string kernel_name = "attention_paged_mqa_logits_metadata";
+    const std::string kernel_name = "ppu0010_attention_paged_mqa_logits_metadata";
     // kNumSMs is the total block count, rather than the number of physical CUs.
     const auto& args = PagedMqaLogitsMetadataRuntime::Args{
         .launch_info = {config.split_kv, config.num_workers, config.block_q, kernel_name},
@@ -513,7 +513,7 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
         is_fp4, grouped);
     const int num_threads = deep_gemm_mqa_common::get_paged_num_threads(config.query_tiles, tile.split_kv, tile.warp_kv);
     const LaunchArgs launch{dim3(schedule_meta_size - 1), dim3(num_threads), smem_size};
-    const auto& kernel_name = "attention_paged_mqa_logits_" + dtype_tag + (is_avg ? "_avg" : "");
+    const auto& kernel_name = "ppu0010_attention_paged_mqa_logits_" + dtype_tag + (is_avg ? "_avg" : "");
 
     const auto* context_lens_ptr = reinterpret_cast<const uint32_t*>(context_lens.data_ptr());
     const auto* block_table_ptr = reinterpret_cast<const uint32_t*>(block_table.data_ptr());
@@ -531,7 +531,7 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
                 static_cast<uint64_t>(kv_cache_stride_bytes), table_stride,
                 context_lens_ptr, logits.data_ptr(), block_table_ptr, schedule_meta_ptr, group_ids};
             launch_paged_mqa_logits(
-                "deep_gemm/impls/ppu0015_fp4_paged_mqa_logits.cuh", grouped ? "PPUGroupedPagedMqaLogitsFP4" : "PPUPagedMqaLogitsFP4",
+                "deep_gemm/impls/ppu0015_fp4_paged_mqa_logits.cuh", grouped ? "PPU0015_GroupedPagedMqaLogitsFP4" : "PPU0015_PagedMqaLogitsFP4",
                 scale_mode, config, launch, element_qk, element_acc, element_logits, element_weights, dtype_tag,
                 num_heads, head_dim, page_kv, grouped ? deep_gemm_mqa_common::FP4PagedVarlenConfig::kBlockKV : kPagedMqaBlockKV,
                 max_context_len, grouped ? kernel_name + "_grouped" : kernel_name, is_avg, args, wide_table_offset);
@@ -542,7 +542,7 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
             launch_fp4(static_cast<uint32_t>(block_table_stride));
     } else {
         launch_paged_mqa_logits(
-            "deep_gemm/impls/ppu0010_paged_mqa_logits.cuh", "PPUPagedMqaLogits", scale_mode, config, launch, element_qk, element_acc, element_logits,
+            "deep_gemm/impls/ppu0010_paged_mqa_logits.cuh", "PPU0010_PagedMqaLogits", scale_mode, config, launch, element_qk, element_acc, element_logits,
             element_weights, dtype_tag, num_heads, head_dim, page_kv, kPagedMqaBlockKV, max_context_len,
             grouped ? kernel_name + "_grouped" : kernel_name, is_avg,
             PagedMqaLogitsArguments{q.data_ptr(), k.data_ptr(),

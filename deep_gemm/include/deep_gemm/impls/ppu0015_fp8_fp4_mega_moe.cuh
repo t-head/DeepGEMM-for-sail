@@ -11,7 +11,7 @@
 #include <deep_gemm/impls/ppu0015_fp8_channelwise_mega_moe_dispatch_gemm1.cuh>
 #include <deep_gemm/scheduler/ppu0015_mega_moe.cuh>
 
-namespace deep_gemm::mega_moe::w4a8 {
+namespace deep_gemm::ppu0015_mega_moe::w4a8 {
 
 template <class WaitForInput>
 struct SingleTile {
@@ -244,7 +244,7 @@ struct Scatter {
     }
 };
 
-} // namespace deep_gemm::mega_moe::w4a8
+} // namespace deep_gemm::ppu0015_mega_moe::w4a8
 
 
 namespace deep_gemm {
@@ -276,7 +276,7 @@ struct MegaMoEFp8Fp4Gemm1Kernel {
     static constexpr int WORK_BATCH = WORK_BATCH_;
 
     using Backend =
-        mega_moe::w4a8::Gemm1<BLOCK_M, GEMM1_BLOCK_N, TOKEN_BYTES, GEMM1_WARP_M, GEMM1_WARP_N,
+        ppu0015_mega_moe::w4a8::Gemm1<BLOCK_M, GEMM1_BLOCK_N, TOKEN_BYTES, GEMM1_WARP_M, GEMM1_WARP_N,
                               GEMM1_STAGES, ACTIVATION, FRAGMENT_POLICY, A_LOAD_POLICY, WORK_BATCH, BATCH_DECODE_>;
     static constexpr uint32_t compute_bytes = sizeof(typename Backend::Kernel::SharedStorage);
     static constexpr uint32_t dispatch_bytes =
@@ -289,13 +289,13 @@ struct MegaMoEFp8Fp4Gemm1Kernel {
 };
 
 template <typename Builder>
-__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm89_fp8_fp4_mega_moe_l1(
+__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void ppu0015_fp8_fp4_mega_moe_l1(
     layout::SymBuffer<> sb, int tokens, const uint8_t* w, const uint8_t* s, float inv, const uint8_t* rw,
     const uint8_t* rs, float rinv, int masters, __ppu_bfloat16* out, float limit, float alpha,
     float situ_beta, float situ_linear_beta, uint4* gemm2_block_info) {
     using Backend = typename Builder::Backend;
     auto p = [&](int64_t off) { return reinterpret_cast<uint8_t*>(sb.base + off); };
-    mega_moe::fp8_channelwise::dispatch_gemm1_device<
+    ppu0015_mega_moe::fp8_channelwise::dispatch_gemm1_device<
         Builder::NUM_RANKS, /*kNumCTAs=*/0, Builder::NUM_THREADS, Builder::NUM_EXPERTS, Builder::NUM_EXPERTS_PER_RANK,
             Builder::NUM_TOPK, Builder::BLOCK_M,
         Builder::TOKEN_BYTES, Builder::GEMM1_N, Builder::GEMM1_BLOCK_N, 128, Builder::GEMM1_WARP_M, Builder::GEMM1_WARP_N,
@@ -323,7 +323,7 @@ struct MegaMoEFp8Fp4Gemm2Kernel {
     using Kernel = cutlass::gemm::kernel::W4A8GEMM_MMA<N, K, BLOCK_M, BLOCK_N, 128, WARP_M, WARP_N,
                                                        128, NUM_GROUPS, NUM_STAGES, GemmType::MGroupedNoPad, 1,
                                                        false, FRAGMENT_POLICY, A_LOAD_POLICY>;
-    using Epilogue = mega_moe::w4a8::Scatter<N, K, BLOCK_M, BLOCK_N>;
+    using Epilogue = ppu0015_mega_moe::w4a8::Scatter<N, K, BLOCK_M, BLOCK_N>;
 
     // Keep the thread bound without a minimum-residency hint: HGGC's two-argument
     // launch bound can miscompile this shared-memory scatter epilogue.
@@ -367,13 +367,13 @@ __device__ __forceinline__ void w4a8_reduce_token(
         #pragma unroll
         for (int i = 0; i < 4; ++i)
             pairs[i] = __floats2bfloat162_rn(accumulator[2*i], accumulator[2*i+1]);
-        mega_moe::detail::store_bf16x8(output + int64_t(token) * Hidden + column, packed);
+        ppu0015_mega_moe::detail::store_bf16x8(output + int64_t(token) * Hidden + column, packed);
     }
 }
 
 template <int TopK, int Hidden, int CtaThreads, int GroupThreads, int Splits>
 __device__ __forceinline__ void w4a8_reduce_tasks(
-    const void* buffer, int capacity, const mega_moe::FusedReduceParams& p) {
+    const void* buffer, int capacity, const ppu0015_mega_moe::FusedReduceParams& p) {
     constexpr int Threads = GroupThreads > 0 ? GroupThreads : CtaThreads;
     static_assert(Threads % 32 == 0 && CtaThreads % Threads == 0);
     static_assert(Hidden % Splits == 0 && (Hidden / Splits) % 256 == 0);
@@ -412,8 +412,8 @@ __device__ __forceinline__ void w4a8_reduce_tasks(
 
 template <int TopK, int Hidden, int CtaThreads, int GroupThreads, int Splits>
 __device__ __forceinline__ void w4a8_fused_reduce(const void* buf, int capacity, int self_rank, int world,
-                                                 const mega_moe::FusedReduceParams& p) {
-    using namespace mega_moe::detail;
+                                                 const ppu0015_mega_moe::FusedReduceParams& p) {
+    using namespace ppu0015_mega_moe::detail;
     // Every producer warp drains its local and remote stores before CTA arrival.
     tix::fence_acq_rel_sys();
     __syncthreads();
@@ -435,10 +435,10 @@ __device__ __forceinline__ void w4a8_fused_reduce(const void* buf, int capacity,
 }
 
 template <typename Builder, int FusedTopK = 0, int ReduceSplits = 1, int ReduceGroupThreads = 0>
-__global__ __launch_bounds__(Builder::kNumThreads) void sm89_fp8_fp4_mega_moe_l2(
+__global__ __launch_bounds__(Builder::kNumThreads) void ppu0015_fp8_fp4_mega_moe_l2(
     const cutlass::float_e4m3_t* a, const float* a_scale, const uint8_t* w, const uint8_t* s, float inv,
     const uint8_t* rw, const uint8_t* rs, float rinv, int masters, int32_t* rows, const int32_t* valid,
-    const int64_t* routes, __ppu_bfloat16* output, const int64_t* offsets, int capacity, int pool, int self_rank, mega_moe::FusedReduceParams reduce) {
+    const int64_t* routes, __ppu_bfloat16* output, const int64_t* offsets, int capacity, int pool, int self_rank, ppu0015_mega_moe::FusedReduceParams reduce) {
     using Kernel = typename Builder::Kernel;
     using Epilogue = typename Builder::Epilogue;
     extern __shared__ char smem[];

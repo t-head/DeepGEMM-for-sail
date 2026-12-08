@@ -17,7 +17,7 @@
 #include "../heuristics/ppu0010/common_w4a16.hpp"
 #include <deep_gemm/common/profiling_interface.cuh>
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
-#include "ppu0015_fp8_gemm.hpp" // `ComputeBlockInfoKernelRuntime`
+#include "ppu0015_fp8_gemm.hpp" // `PPU0010_ComputeBlockInfoKernelRuntime`
 
 using namespace deep_gemm_w4a16_common;
 namespace deep_gemm {
@@ -319,14 +319,14 @@ static void m_grouped_gemm_w4a16_common(W4A16Type w4a16_type, GemmType gemm_type
     const bool no_pad_preprocess_layout = gemm_type == GemmType::MGroupedNoPad and num_groups >= 128;
     if (no_pad_preprocess_layout) {
         const uint32_t block_size = std::max(32, next_power_of_two(num_groups));
-        auto compute_block_info_args = ComputeBlockInfoKernelRuntime::Args{
+        auto compute_block_info_args = PPU0010_ComputeBlockInfoKernelRuntime::Args{
             .launch_attr_args = {reinterpret_cast<const uint32_t*>(m_rows_ptr), static_cast<uint32_t>(num_groups),
                                  reinterpret_cast<uint32_t*>(block_m_info.data_ptr<int32_t>())},
             .launch_args = {1, block_size, 0},
         };
-        const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(config.block_m);
+        const auto& code_blockinfo = PPU0010_ComputeBlockInfoKernelRuntime::generate(config.block_m);
         const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        PPU0010_ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
         layout_info = block_m_info.data_ptr<int32_t>();
     }
 

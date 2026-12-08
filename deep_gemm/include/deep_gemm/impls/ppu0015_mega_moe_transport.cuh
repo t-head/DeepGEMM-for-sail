@@ -13,7 +13,7 @@
 #include <deep_gemm/layout/sym_buffer.cuh>
 #include <deep_gemm/comm/ppu0015_routed_moe_barrier.cuh>
 
-namespace deep_gemm::mega_moe::detail {
+namespace deep_gemm::ppu0015_mega_moe::detail {
 
 // Vectorize aligned payloads and retain a byte tail for smaller row widths.
 CUTLASS_DEVICE void warp_copy_bytes(
@@ -269,9 +269,9 @@ CUTLASS_DEVICE void dispatch_handshake(
         false, true);
 }
 
-}  // namespace deep_gemm::mega_moe::detail
+}  // namespace deep_gemm::ppu0015_mega_moe::detail
 
-namespace deep_gemm::mega_moe::detail {
+namespace deep_gemm::ppu0015_mega_moe::detail {
 
 template <typename Count>
 __global__ void mega_moe_update_recv_stats(const Count* valid, Count* cumulative, int groups) {
@@ -279,4 +279,4 @@ __global__ void mega_moe_update_recv_stats(const Count* valid, Count* cumulative
     if (expert < groups) atomicAdd(cumulative + expert, valid[expert]);
 }
 
-} // namespace deep_gemm::mega_moe::detail
+} // namespace deep_gemm::ppu0015_mega_moe::detail

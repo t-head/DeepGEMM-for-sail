@@ -135,14 +135,14 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
     bool kIsNoPadPreprocessLayout = kNumGroups >= 128;
     if (kIsNoPadPreprocessLayout) {
         uint32_t block_size = std::max(32, next_power_of_two(kNumGroups));
-        auto compute_block_info_args = ComputeBlockInfoKernelRuntime::Args{
+        auto compute_block_info_args = PPU0010_ComputeBlockInfoKernelRuntime::Args{
             .launch_attr_args = {reinterpret_cast<const uint32_t*>(m_rows_tensor.data_ptr<int32_t>()), (uint32_t)kNumGroups,
                                  reinterpret_cast<uint32_t*>(block_m_info.data_ptr<int32_t>())},
             .launch_args = {1, block_size, 0},
         };
-        const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
+        const auto& code_blockinfo = PPU0010_ComputeBlockInfoKernelRuntime::generate(block_m);
         const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        PPU0010_ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
         layout_info = reinterpret_cast<int32_t*>(block_m_info.data_ptr<int32_t>());
     }
 
@@ -155,7 +155,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
 
     int32_t* signal_ptr = nullptr;
 
-    FP4GemmRuntime::MainLoopArguments mainloop_params{
+    PPU0015_FP4GemmRuntime::MainLoopArguments mainloop_params{
         cute::make_shape(m, n, k), ptr_A, stride_A, ptr_B, stride_B,
         ptr_scale_A, stride_SFA, ptr_scale_B, stride_SFB};
 
@@ -165,7 +165,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
                              /*enable_sbo_overlap=*/false, enable_act_and_quant_fusing)) {
         kernel_strategy = "OverlapPrologue";
     }
-    FP4GemmRuntime::Args args{};
+    PPU0015_FP4GemmRuntime::Args args{};
     args.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
                         n, k, "MGroupedNoPad", kernel_strategy, "fp4_grouped_deep_gemm_nopad",
                         hasBias, n_expand, false,
@@ -236,7 +236,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
         params.signal = signal_ptr;
     }
 
-    const auto& code = FP4GemmRuntime::generate(args);
+    const auto& code = PPU0015_FP4GemmRuntime::generate(args);
     const auto& runtime = compiler->build("fp4_grouped_deep_gemm_nopad", code);
     const auto& kernel = runtime->kernel;
 
@@ -254,7 +254,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP4GemmRuntime::launch(runtime, args);
+        PPU0015_FP4GemmRuntime::launch(runtime, args);
     }
 
     char* pEnv_params = std::getenv("show_log");
@@ -485,7 +485,7 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
     }
     // ----- End DynamicTile early-out -----
 
-    FP4GemmRuntime::MainLoopArguments mainloop_params_masked{
+    PPU0015_FP4GemmRuntime::MainLoopArguments mainloop_params_masked{
         cute::make_shape(m, n, k), ptr_A, stride_A, ptr_B, stride_B,
         ptr_scale_A, stride_SFA, ptr_scale_B, stride_SFB};
 
@@ -495,7 +495,7 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
                              enable_sbo_overlap, enable_act_and_quant_fusing)) {
         kernel_strategy = "OverlapPrologue";
     }
-    FP4GemmRuntime::Args args{};
+    PPU0015_FP4GemmRuntime::Args args{};
     args.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
                         n, k, "MGroupedMasked", kernel_strategy, "fp4_grouped_deep_gemm_masked",
                         hasBias, n_expand, enable_sbo_overlap,
@@ -566,7 +566,7 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
         params.signal = signal_ptr;
     }
 
-    const auto& code = FP4GemmRuntime::generate(args);
+    const auto& code = PPU0015_FP4GemmRuntime::generate(args);
     const auto& runtime = compiler->build("fp4_grouped_deep_gemm_masked", code);
     const auto& kernel = runtime->kernel;
 
@@ -584,7 +584,7 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP4GemmRuntime::launch(runtime, args);
+        PPU0015_FP4GemmRuntime::launch(runtime, args);
     }
 
     char* pEnv_params = std::getenv("show_log");

@@ -11,7 +11,7 @@
 #include <deep_gemm/impls/ppu0015_mega_moe_transport.cuh>
 #include <deep_gemm/impls/ppu0015_fp8_gemm.cuh>
 
-namespace deep_gemm::mega_moe::fp8_blockwise {
+namespace deep_gemm::ppu0015_mega_moe::fp8_blockwise {
 
 // Gate/up retain native 128-row blockwise weight-scale groups.
 template <int kN, int kK, int kComputeM = 128>
@@ -190,7 +190,7 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
     for (uint32_t g = sm * kThreads + thread;
          g < ws.num_max_pool_tokens / kBlockM; g += kCTAs * kThreads)
         *ws.get_l1_arrival_count_ptr(g) = 0;
-    mega_moe::detail::dispatch_handshake<kRanks, kCTAs, kThreads, kExperts, kEpr, kTopk, true>(
+    ppu0015_mega_moe::detail::dispatch_handshake<kRanks, kCTAs, kThreads, kExperts, kEpr, kTopk, true>(
         ws, sym_buffer, ids, reinterpret_cast<uint32_t*>(smem), num_tokens, sm, thread);
 
     const sched::DistributedMegaMoEBlocks<kEpr, kBlockM> blocks(ws.get_expert_recv_count_sum_ptr(), lane);
@@ -203,7 +203,7 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
     auto* work_counter = ws.get_gemm1_work_count_ptr();
     // Reuse the MMA arena between tiles. The epilogue retires its reads
     // before prime(); ArrivalCache::wait retires ticket reads before MMA.
-    const mega_moe::WorkQueue queue{work_counter, reinterpret_cast<uint32_t*>(smem)};
+    const ppu0015_mega_moe::WorkQueue queue{work_counter, reinterpret_cast<uint32_t*>(smem)};
 
     struct TileInfo { uint32_t expert, begin, valid, local_begin; };
     const auto resolve = [&](uint32_t g) {
@@ -211,7 +211,7 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
         blocks.get_block(g, info);
         const uint32_t expert = info.x, rows = info.y, begin = info.z;
         const uint32_t local_begin = (g - begin) * kBlockM;
-        return TileInfo{expert, g * kBlockM, mega_moe::detail::umin(kBlockM, rows - local_begin), local_begin};
+        return TileInfo{expert, g * kBlockM, ppu0015_mega_moe::detail::umin(kBlockM, rows - local_begin), local_begin};
     };
 
     if (sm < kPullCTAs) {
@@ -220,7 +220,7 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
         // subsequent tiles while consumer CTAs compute already-published ones.
         for (uint32_t g = sm; g < total_blocks; g += kPullCTAs) {
             const auto tile = resolve(g);
-            const mega_moe::detail::WarpSourceRanges<kRanks> sources(ws, tile.expert, lane);
+            const ppu0015_mega_moe::detail::WarpSourceRanges<kRanks> sources(ws, tile.expert, lane);
             for (uint32_t row = warp; row < tile.valid; row += kWarps) {
                 const uint32_t in_expert = tile.local_begin + row;
                 const auto source = sources.resolve(in_expert, lane);
@@ -229,7 +229,7 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
                 route = __shfl_sync(0xffffffffu, route, 0);
                 const uint32_t token = route / kTopk, topk_slot = route % kTopk;
                 const uint32_t dst = tile.begin + row;
-                mega_moe::detail::warp_async_copy_global_to_shared(scratch,
+                ppu0015_mega_moe::detail::warp_async_copy_global_to_shared(scratch,
                     sym_buffer.map(input + uint64_t(token) * kHidden, src), kHidden, lane);
                 for (uint32_t sf = lane; sf < kScales; sf += 32)
                     pool_scales[uint64_t(sf) * ws.num_max_pool_tokens + dst] =
@@ -240,7 +240,7 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
                 }
                 cute::cp_async_wait<0>();
                 __syncwarp();
-                mega_moe::detail::warp_copy_bytes(pool + uint64_t(dst) * kHidden, scratch, kHidden, lane);
+                ppu0015_mega_moe::detail::warp_copy_bytes(pool + uint64_t(dst) * kHidden, scratch, kHidden, lane);
                 __syncwarp();
             }
 #if __HGGC_ARCH__ == 150
@@ -253,7 +253,7 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
         }
     }
     {
-        mega_moe::ArrivalCache ready;
+        ppu0015_mega_moe::ArrivalCache ready;
         uint32_t work = (sm - kPullCTAs) * kWorkBatch;
         if (sm < kPullCTAs) {
             queue.prime(thread, kWorkBatch);
@@ -269,7 +269,7 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
             const uint32_t expert = scheduler.curr_group_idx, rows = scheduler.curr_group_m;
             const uint32_t dispatch_blocks = math::ceil_div(rows, kBlockM);
             const uint32_t local_begin = m * kComputeM;
-            const uint32_t valid = mega_moe::detail::umin(kComputeM, rows - local_begin);
+            const uint32_t valid = ppu0015_mega_moe::detail::umin(kComputeM, rows - local_begin);
             const uint32_t base = scheduler.curr_cumsum_m + local_begin;
             const uint32_t first = base / kBlockM, last = (base + valid - 1) / kBlockM;
             ready.wait(ws.get_l1_arrival_count_ptr(0), first, last, total_blocks);
@@ -303,4 +303,4 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
     }
 }
 
-} // namespace deep_gemm::mega_moe::fp8_blockwise
+} // namespace deep_gemm::ppu0015_mega_moe::fp8_blockwise

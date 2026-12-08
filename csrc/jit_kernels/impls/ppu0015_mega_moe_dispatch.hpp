@@ -34,7 +34,7 @@ public:
         return fmt::format(R"DGMEGA(#include <deep_gemm/impls/ppu0015_fp8_channelwise_mega_moe_pre_dispatch.cuh>
 using TopkIndex = {};
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe::fp8_channelwise::sm89_fp8_channelwise_mega_moe_pre_dispatch<{}, {}, TopkIndex>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_mega_moe::fp8_channelwise::ppu0015_fp8_channelwise_mega_moe_pre_dispatch<{}, {}, TopkIndex>);
 }}
 )DGMEGA",
             c.int32_indices ? "int32_t" : "int64_t", c.hidden, c.num_topk);
@@ -93,7 +93,7 @@ public:
         return fmt::format(R"DGMEGA(#include <deep_gemm/impls/ppu0015_fp8_blockwise_mega_moe_pre_dispatch.cuh>
 using TopkIndex = {};
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe::fp8_blockwise::sm89_fp8_blockwise_mega_moe_pre_dispatch<{}, {}, TopkIndex>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_mega_moe::fp8_blockwise::ppu0015_fp8_blockwise_mega_moe_pre_dispatch<{}, {}, TopkIndex>);
 }}
 )DGMEGA",
             c.int32_indices ? "int32_t" : "int64_t", c.hidden, c.num_topk);
@@ -150,7 +150,7 @@ public:
         return fmt::format(R"DGMEGA(#define DG_MOE_FAST_MATH {}
 #include <deep_gemm/impls/ppu0015_fp8_channelwise_mega_moe_dispatch_gemm1.cuh>
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe::fp8_channelwise::sm89_fp8_mega_moe_quantize_local_pool<{}, {} / 2, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_mega_moe::fp8_channelwise::ppu0015_fp8_mega_moe_quantize_local_pool<{}, {} / 2, {}, {}>);
 }}
 )DGMEGA",
             int(c.fast_math), c.groups, c.n, c.num_threads, c.metadata_offset);
@@ -188,7 +188,7 @@ public:
         return R"(
 #include <deep_gemm/impls/ppu0015_mega_moe_transport.cuh>
 static void __instantiate_kernel() {
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe::detail::mega_moe_update_recv_stats<int32_t>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_mega_moe::detail::mega_moe_update_recv_stats<int32_t>);
 }
 )";
     }

@@ -6,7 +6,7 @@
 #include <deep_gemm/impls/ppu0015_mega_moe_io.cuh>
 #include <cstdint>
 
-namespace deep_gemm::mega_moe::w4a16 {
+namespace deep_gemm::ppu0015_mega_moe::w4a16 {
 
 // Stage BF16 activations and routing metadata in one launch. Input and output
 // views may alias when the upstream producer writes directly to the buffer.
@@ -35,18 +35,18 @@ CUTLASS_DEVICE void pre_dispatch_kernel_device(
     }
 }
 
-}  // namespace deep_gemm::mega_moe::w4a16
+}  // namespace deep_gemm::ppu0015_mega_moe::w4a16
 
-namespace deep_gemm::mega_moe::w4a16 {
+namespace deep_gemm::ppu0015_mega_moe::w4a16 {
 
 template <int Hidden, int TopK, int Threads, typename TopkIndex>
-__global__ __launch_bounds__(Threads) void sm89_bf16_fp4_mega_moe_pre_dispatch(
+__global__ __launch_bounds__(Threads) void ppu0015_bf16_fp4_mega_moe_pre_dispatch(
     const __ppu_bfloat16* hidden_states, const TopkIndex* topk_ids, const float* topk_weights,
     __ppu_bfloat16* staged_tokens, int64_t* staged_topk_idx, float* staged_topk_weights, int num_tokens,
     int capacity, int token_blocks, int vector_size) {
-    deep_gemm::mega_moe::w4a16::pre_dispatch_kernel_device<Hidden, TopK>(
+    deep_gemm::ppu0015_mega_moe::w4a16::pre_dispatch_kernel_device<Hidden, TopK>(
         hidden_states, topk_ids, topk_weights, staged_tokens, staged_topk_idx, staged_topk_weights, num_tokens,
         capacity, token_blocks, vector_size);
 }
 
-} // namespace deep_gemm::mega_moe::w4a16
+} // namespace deep_gemm::ppu0015_mega_moe::w4a16

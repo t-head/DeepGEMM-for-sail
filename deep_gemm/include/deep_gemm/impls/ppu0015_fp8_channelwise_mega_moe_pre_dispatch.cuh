@@ -8,7 +8,7 @@
 #include <math.h>
 #include <deep_gemm/impls/ppu0015_mega_moe_io.cuh>
 
-namespace deep_gemm::mega_moe::fp8_channelwise {
+namespace deep_gemm::ppu0015_mega_moe::fp8_channelwise {
 
 // BF16 -> E4M3 row quantization and local token-quad staging for the FP8
 // MegaMoE path. Quantization uses per-token absmax / 448.f followed by
@@ -122,21 +122,21 @@ fp8_mega_moe_pre_dispatch_kernel(
     fp8_mega_moe_pre_dispatch_kernel_device<HIDDEN, TOP_K, BLOCK_THREADS>(hidden_states, topk_ids, topk_weights, staged_tokens, staged_scales, input_topk_idx, input_topk_weights, num_tokens);
 }
 
-}  // namespace deep_gemm::mega_moe::fp8_channelwise
+}  // namespace deep_gemm::ppu0015_mega_moe::fp8_channelwise
 
-namespace deep_gemm::mega_moe::fp8_channelwise {
+namespace deep_gemm::ppu0015_mega_moe::fp8_channelwise {
 
 template <int Hidden, int TopK, typename TopkIndex>
-__global__ __launch_bounds__(256, 1) void sm89_fp8_channelwise_mega_moe_pre_dispatch(
+__global__ __launch_bounds__(256, 1) void ppu0015_fp8_channelwise_mega_moe_pre_dispatch(
     __ppu_bfloat16* hidden_states, const TopkIndex* topk_ids, float* topk_weights, uint8_t* input_token,
     float* input_scale, int64_t* input_topk_idx, float* input_topk_weights, int num_tokens, int capacity) {
     if (blockIdx.x >= num_tokens) {
         detail::invalidate_unused_routes<TopK>(input_topk_idx, input_topk_weights, num_tokens, capacity, num_tokens);
         return;
     }
-    mega_moe::fp8_channelwise::fp8_mega_moe_pre_dispatch_kernel_device<Hidden, TopK, 256>(
+    ppu0015_mega_moe::fp8_channelwise::fp8_mega_moe_pre_dispatch_kernel_device<Hidden, TopK, 256>(
         hidden_states, topk_ids, topk_weights, input_token, input_scale, input_topk_idx, input_topk_weights,
         (uint32_t)num_tokens);
 }
 
-} // namespace deep_gemm::mega_moe::fp8_channelwise
+} // namespace deep_gemm::ppu0015_mega_moe::fp8_channelwise

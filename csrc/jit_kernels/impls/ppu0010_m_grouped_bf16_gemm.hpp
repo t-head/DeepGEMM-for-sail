@@ -117,7 +117,7 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(const torch::Tensor
                                                              const int& num_groups, std::optional<ConfigTuple> configs,
                                                              const std::optional<torch::Tensor>& c = std::nullopt,
                                                              bool use_psum_layout = false) {
-    using Runtime = BF16GemmCutlass3RuntimeT<cutlass::bfloat16_t, BIsMNMajor, ScalarNoC>;
+    using Runtime = PPU0010_BF16GemmCutlass3RuntimeT<cutlass::bfloat16_t, BIsMNMajor, ScalarNoC>;
     int num_sms = get_num_sms();
     Config cfg;
     if (configs.has_value()) {
@@ -555,7 +555,7 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
     bool kIsNoPadPreprocessLayout = kNumGroups >= 128;
     if (kIsNoPadPreprocessLayout) {
         uint32_t block_size = std::max(32, next_power_of_two(kNumGroups));
-        auto compute_block_info_args = ComputeBlockInfoKernelRuntime::Args{
+        auto compute_block_info_args = PPU0010_ComputeBlockInfoKernelRuntime::Args{
             // reinterpret_cast<const uint32_t*>(m_rows_tensor.data_ptr<int32_t>())
             .launch_attr_args = {reinterpret_cast<const uint32_t*>(m_rows_tensor.data_ptr<int32_t>()), kNumGroups,
                                  reinterpret_cast<uint32_t*>(
@@ -563,9 +563,9 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
                                          int32_t>())}, // reinterpret_cast<uint32_t*>(block_m_info.data_ptr<int32_t>())
             .launch_args = {1, block_size, 0},
         };
-        const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
+        const auto& code_blockinfo = PPU0010_ComputeBlockInfoKernelRuntime::generate(block_m);
         const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        PPU0010_ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
         layout_info = reinterpret_cast<int32_t*>(block_m_info.data_ptr<int32_t>());
     }
     const auto gemm_args = BF16GemmCutlass3Runtime::GemmArguments{

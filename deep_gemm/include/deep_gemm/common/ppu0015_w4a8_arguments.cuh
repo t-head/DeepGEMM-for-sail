@@ -6,7 +6,7 @@ namespace deep_gemm::layout {
 struct RoutedMoESignals;
 }
 
-namespace deep_gemm::mega_moe {
+namespace deep_gemm::ppu0015_mega_moe {
 struct FusedReduceParams {
     layout::SymBuffer<> sym_buffer;
     const float* weights = nullptr;
@@ -15,7 +15,7 @@ struct FusedReduceParams {
     layout::RoutedMoESignals* signals = nullptr;
     int tokens = 0, num_experts = 0;
 };
-} // namespace deep_gemm::mega_moe
+} // namespace deep_gemm::ppu0015_mega_moe
 
 namespace deep_gemm::w4fa8 {
 enum class FragmentPolicy { FullK, RollingK32 };

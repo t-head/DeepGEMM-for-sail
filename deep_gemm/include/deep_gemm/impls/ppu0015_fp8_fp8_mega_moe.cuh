@@ -32,7 +32,7 @@ struct MegaMoEFp8ChannelwiseGemm1Kernel {
     static constexpr uint32_t COUNT_BYTES = NUM_EXPERTS * sizeof(uint32_t);
     static constexpr uint32_t TOKEN_SCRATCH_OFFSET = (COUNT_BYTES + 15u) & ~15u;
     static constexpr uint32_t shared_memory_bytes() {
-        using Cfg = mega_moe::fp8_channelwise::Gemm1MmaConfig<BLOCK_M, GEMM1_BLOCK_N, GEMM1_BLOCK_K, GEMM1_WARP_M,
+        using Cfg = ppu0015_mega_moe::fp8_channelwise::Gemm1MmaConfig<BLOCK_M, GEMM1_BLOCK_N, GEMM1_BLOCK_K, GEMM1_WARP_M,
                                                               GEMM1_WARP_N, GEMM1_STAGES>;
         uint32_t gemm = sizeof(typename Cfg::CollectiveMainloop::SharedStorage);
         uint32_t dispatch = ((NUM_EXPERTS * 4 + 15) & ~15u) + (NUM_THREADS / 32) * TOKEN_BYTES;
@@ -43,7 +43,7 @@ struct MegaMoEFp8ChannelwiseGemm1Kernel {
 };
 
 template <typename Builder>
-__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm89_fp8_channelwise_mega_moe_l1(
+__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void ppu0015_fp8_channelwise_mega_moe_l1(
     layout::SymBuffer<> sb, int rank_idx, int num_tokens, __hg_fp8_e4m3* gemm1_weight, float* gemm1_weight_scale,
     __hg_fp8_e4m3* gemm1_weight_replicas, float* gemm1_weight_scale_replicas, int num_master_experts,
     __ppu_bfloat16* swiglu_output, float activation_clamp, float activation_alpha, float situ_beta, float situ_linear_beta, uint4* gemm2_block_info) {
@@ -56,7 +56,7 @@ __global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm8
     const int64_t local_base = sb.base;
     auto P = [&](uint64_t off) -> void* { return (void*)(local_base + (int64_t)off); };
 
-    deep_gemm::mega_moe::fp8_channelwise::dispatch_gemm1_device<
+    deep_gemm::ppu0015_mega_moe::fp8_channelwise::dispatch_gemm1_device<
         Builder::NUM_RANKS, Builder::NUM_CTAS, Builder::NUM_THREADS, Builder::NUM_EXPERTS, Builder::NUM_EXPERTS_PER_RANK,
             Builder::NUM_TOPK, Builder::BLOCK_M, Builder::TOKEN_BYTES, Builder::GEMM1_N,
         Builder::GEMM1_BLOCK_N, Builder::GEMM1_BLOCK_K, Builder::GEMM1_WARP_M, Builder::GEMM1_WARP_N, Builder::GEMM1_STAGES,
@@ -72,7 +72,7 @@ __global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm8
 template <bool USE_PADDED_VALID_ROWS, bool CHECK_PACKED_ROUTES, int N, int K, int BLOCK_M, int BLOCK_N,
           int BLOCK_K, int WARP_M, int WARP_N, int NUM_GROUPS, int NUM_STAGES, int NUM_RANKS, int SMEM_SIZE>
 struct MegaMoEFp8ChannelwiseGemm2Kernel {
-    using Scatter = mega_moe::detail::Bf16MoeScatter<USE_PADDED_VALID_ROWS, CHECK_PACKED_ROUTES>;
+    using Scatter = ppu0015_mega_moe::detail::Bf16MoeScatter<USE_PADDED_VALID_ROWS, CHECK_PACKED_ROUTES>;
     using Family =
         ChannelwiseFp8GemmWithScatter<cutlass::float_e4m3_t, float, N, K, BLOCK_M, BLOCK_N, BLOCK_K,
                                       WARP_M, WARP_N, NUM_GROUPS, NUM_STAGES, GemmType::MGroupedNoPad,
@@ -88,7 +88,7 @@ struct MegaMoEFp8ChannelwiseGemm2Kernel {
 template <typename Builder>
 __global__
 __launch_bounds__(Builder::kNumThreads,
-                  Builder::kMinBlocks) void sm89_fp8_fp8_mega_moe_l2(typename Builder::Kernel::Params params) {
+                  Builder::kMinBlocks) void ppu0015_fp8_fp8_mega_moe_l2(typename Builder::Kernel::Params params) {
     using Kernel = typename Builder::Kernel;
     extern __shared__ char smem[];
     Kernel op;

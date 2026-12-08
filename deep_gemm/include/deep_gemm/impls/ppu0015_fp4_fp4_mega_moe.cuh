@@ -86,7 +86,7 @@ struct MegaMoEMxfp4Kernel {
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
         Ranks, WideScatterOffset, WarpPipeline>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
-    using Scheduler = sched::SM89MegaMoEScheduler<
+    using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
         Ranks, CopyBlocks, KTilesPerFlag, TopK>;
     struct Kernel {
@@ -275,7 +275,7 @@ struct MegaMoEMxfp4Kernel {
 
 template <typename Kernel>
 __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
-void sm89_fp4_fp4_mega_moe_l1(typename Kernel::MainloopArguments mainloop, typename Kernel::EpilogueParams epilogue,
+void ppu0015_fp4_fp4_mega_moe_l1(typename Kernel::MainloopArguments mainloop, typename Kernel::EpilogueParams epilogue,
                               typename Kernel::SchedulerParams scheduler, layout::MegaMoESignals* signals,
                               MegaMoEReplicaWeights replicas) {
     extern __shared__ char smem[];
@@ -298,7 +298,7 @@ __device__ __forceinline__ void mega_moe_reduce(
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
           int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned>
 __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
-void sm89_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, typename Kernel::EpilogueParams epilogue,
+void ppu0015_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, typename Kernel::EpilogueParams epilogue,
                               typename Kernel::SchedulerParams scheduler, layout::MegaMoESignals* signals,
                               layout::SymBuffer<Ranks> scatter_buffer, MegaMoEReduceParams reduce,
                               MegaMoEReplicaWeights replicas) {
@@ -317,7 +317,7 @@ void sm89_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, typen
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
           int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned>
 __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
-void sm89_fp4_fp4_mega_moe_reduce(layout::SymBuffer<Ranks> scatter_buffer, uint32_t token_capacity,
+void ppu0015_fp4_fp4_mega_moe_reduce(layout::SymBuffer<Ranks> scatter_buffer, uint32_t token_capacity,
                                   const layout::MegaMoESignals* signals, MegaMoEReduceParams reduce) {
     mega_moe_reduce<Kernel, Ranks, TopK, Hidden, Groups, kColumnSplits, kReduceGroupThreads, kOutputAligned>(
         scatter_buffer, token_capacity, reduce, signals->scatter_writer_mask);

@@ -32,7 +32,7 @@ struct StrideKTypeName<uint64_t> {
     static constexpr const char* value = "uint64_t";
 };
 
-// Host-side mirror of `cutlass::gemm::kernel::PPUMqaLogits<...>::Arguments`.
+// Host-side mirror of `cutlass::gemm::kernel::PPU0010_MqaLogits<...>::Arguments`.
 //
 // NOTES: the kernel takes this struct directly as its kernel argument -- we deliberately do NOT
 // wrap it in a `HostParams` block that the kernel unpacks. Constructing `Params` inside the kernel
@@ -54,7 +54,7 @@ struct MqaLogitsArguments {
     StrideKType stride_k;
 };
 
-// Host-side mirror of `cutlass::gemm::kernel::PPUMqaLogitsFP4<...>::Arguments`. Same shape as the
+// Host-side mirror of `cutlass::gemm::kernel::PPU0015_MqaLogitsFP4<...>::Arguments`. Same shape as the
 // non-FP4 one plus the packed e8m0 scale pointers for Q and K.
 template <typename StrideKType>
 struct MqaLogitsFP4Arguments {
@@ -101,7 +101,7 @@ public:
     static std::string generate_impl(const Args& args) {
         const auto& info = args.launch_info;
         std::string schedule_suffix;
-        if (info.kernel_class == "PPUMqaLogitsFP4") {
+        if (info.kernel_class == "PPU0015_MqaLogitsFP4") {
             schedule_suffix = fmt::format(", {}, {}, {}", info.fp4_m_block_group,
                                           info.fp4_q_owner_epilogue, info.fp4_balance_output_tiles);
         }
@@ -320,7 +320,7 @@ static torch::Tensor mqa_logits(const torch::Tensor& q, const torch::Tensor& k, 
     const int smem_size = deep_gemm_mqa_common::get_smem_config(
         config, head_dim, static_cast<int>(q.element_size()), static_cast<int>(weights.element_size()), is_fp4);
     const int num_threads = deep_gemm_mqa_common::get_num_threads(config);
-    const auto& kernel_name = "attention_mqa_logits_" + dtype_tag + (is_avg ? "_avg" : "");
+    const auto& kernel_name = "ppu0010_attention_mqa_logits_" + dtype_tag + (is_avg ? "_avg" : "");
 
     // `k_scales` is an empty tensor for FP4 (`k_sf` is used instead)
     const float* k_scales_ptr = is_fp4 ? nullptr : k_scales.data_ptr<float>();
@@ -332,7 +332,7 @@ static torch::Tensor mqa_logits(const torch::Tensor& q, const torch::Tensor& k, 
         auto* ke_ptr = reinterpret_cast<int*>(cu_seq_len_k_end.data_ptr());
         if (stride_k_type == "uint32_t") {
             launch_mqa_logits<uint32_t>(
-                "deep_gemm/impls/ppu0015_fp4_mqa_logits.cuh", "PPUMqaLogitsFP4", config, element_qk, element_acc, element_logits,
+                "deep_gemm/impls/ppu0015_fp4_mqa_logits.cuh", "PPU0015_MqaLogitsFP4", config, element_qk, element_acc, element_logits,
                 element_weights, dtype_tag, num_heads, head_dim, is_compressed, scale_mode, smem_size, num_threads,
                 kernel_name,
                 MqaLogitsFP4Arguments<uint32_t>{q.data_ptr(), q_sf_ptr, k.data_ptr(), k_sf_ptr, weights_ptr,
@@ -340,7 +340,7 @@ static torch::Tensor mqa_logits(const torch::Tensor& q, const torch::Tensor& k, 
                                                 static_cast<uint32_t>(aligned_seq_len_kv)});
         } else {
             launch_mqa_logits<uint64_t>(
-                "deep_gemm/impls/ppu0015_fp4_mqa_logits.cuh", "PPUMqaLogitsFP4", config, element_qk, element_acc, element_logits,
+                "deep_gemm/impls/ppu0015_fp4_mqa_logits.cuh", "PPU0015_MqaLogitsFP4", config, element_qk, element_acc, element_logits,
                 element_weights, dtype_tag, num_heads, head_dim, is_compressed, scale_mode, smem_size, num_threads,
                 kernel_name,
                 MqaLogitsFP4Arguments<uint64_t>{q.data_ptr(), q_sf_ptr, k.data_ptr(), k_sf_ptr, weights_ptr,
@@ -349,7 +349,7 @@ static torch::Tensor mqa_logits(const torch::Tensor& q, const torch::Tensor& k, 
         }
     } else if (stride_k_type == "uint32_t") {
         launch_mqa_logits<uint32_t>(
-            "deep_gemm/impls/ppu0010_mqa_logits.cuh", "PPUMqaLogits", config, element_qk, element_acc, element_logits, element_weights,
+            "deep_gemm/impls/ppu0010_mqa_logits.cuh", "PPU0010_MqaLogits", config, element_qk, element_acc, element_logits, element_weights,
             dtype_tag, num_heads, head_dim, is_compressed, scale_mode, smem_size, num_threads, kernel_name,
             MqaLogitsArguments<uint32_t>{q.data_ptr(), k.data_ptr(), k_scales_ptr, weights_ptr,
                                          reinterpret_cast<uint32_t*>(cu_seq_len_k_start.data_ptr()),
@@ -358,7 +358,7 @@ static torch::Tensor mqa_logits(const torch::Tensor& q, const torch::Tensor& k, 
                                          static_cast<uint32_t>(aligned_seq_len_kv)});
     } else {
         launch_mqa_logits<uint64_t>(
-            "deep_gemm/impls/ppu0010_mqa_logits.cuh", "PPUMqaLogits", config, element_qk, element_acc, element_logits, element_weights,
+            "deep_gemm/impls/ppu0010_mqa_logits.cuh", "PPU0010_MqaLogits", config, element_qk, element_acc, element_logits, element_weights,
             dtype_tag, num_heads, head_dim, is_compressed, scale_mode, smem_size, num_threads, kernel_name,
             MqaLogitsArguments<uint64_t>{q.data_ptr(), k.data_ptr(), k_scales_ptr, weights_ptr,
                                          reinterpret_cast<uint32_t*>(cu_seq_len_k_start.data_ptr()),

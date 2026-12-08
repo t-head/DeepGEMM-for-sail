@@ -15,7 +15,7 @@
 namespace deep_gemm::mega {
 
 struct ScatterEpilogueParams {
-    decltype(FP4GemmRuntime::EpilogueArgsNoTsm{}.thread) thread{};
+    decltype(PPU0015_FP4GemmRuntime::EpilogueArgsNoTsm{}.thread) thread{};
     const layout::TokenSrcMetadata* src_info = nullptr;
     const int32_t* masked_m = nullptr;
     uint32_t token_capacity = 0;
@@ -25,7 +25,7 @@ struct ScatterEpilogueParams {
 // SwiGLU stays byte-for-byte compatible with the grouped FP4 epilogue.
 template <GatedActivation Activation>
 struct Linear1EpilogueArguments {
-    decltype(FP4GemmRuntime::EpilogueArgsNoTsm{}.thread) thread{};
+    decltype(PPU0015_FP4GemmRuntime::EpilogueArgsNoTsm{}.thread) thread{};
     const float* ptr_C = nullptr;
     cute::Stride<int64_t, cute::Int<1>, int64_t> stride_C;
     uint8_t* ptr_D = nullptr;
@@ -35,11 +35,11 @@ struct Linear1EpilogueArguments {
     typename GatedActivationOp<Activation>::Params activation{};
 };
 static_assert(sizeof(Linear1EpilogueArguments<GatedActivation::SwiGLU>) ==
-              sizeof(FP4GemmRuntime::EpilogueArgsSiluAndMulPostQuant));
+              sizeof(PPU0015_FP4GemmRuntime::EpilogueArgsSiluAndMulPostQuant));
 static_assert(offsetof(Linear1EpilogueArguments<GatedActivation::SwiGLU>, activation) ==
-              offsetof(FP4GemmRuntime::EpilogueArgsSiluAndMulPostQuant, swiglu_limit));
+              offsetof(PPU0015_FP4GemmRuntime::EpilogueArgsSiluAndMulPostQuant, swiglu_limit));
 
-static constexpr char kReduceKernelName[] = "sm89_fp4_fp4_mega_moe_reduce";
+static constexpr char kReduceKernelName[] = "ppu0015_fp4_fp4_mega_moe_reduce";
 
 template <MegaMoEPhaseKind Stage, int Ranks, GatedActivation Activation = GatedActivation::SwiGLU>
 class GemmRuntime final : public LaunchRuntime<GemmRuntime<Stage, Ranks, Activation>> {
@@ -62,7 +62,7 @@ public:
         const char* kernel_name;
         LaunchInfo launch_info;
         LaunchArgs launch_args;
-        FP4GemmRuntime::MainLoopArguments mainloop{};
+        PPU0015_FP4GemmRuntime::MainLoopArguments mainloop{};
         std::conditional_t<kIsLinear1, Linear1EpilogueArguments<Activation>, ScatterEpilogueParams> epilogue{};
         std::conditional_t<kIsLinear1, sched::MegaMoESchedulerArguments, TileSchedulerArguments> scheduler{};
         layout::MegaMoESignals* signals = nullptr;
@@ -127,7 +127,7 @@ static void __instantiate_kernel() {{
     }
 };
 
-static FP4GemmRuntime::MainLoopArguments make_mainloop_arguments(int m, int n, int k, int sfa_m,
+static PPU0015_FP4GemmRuntime::MainLoopArguments make_mainloop_arguments(int m, int n, int k, int sfa_m,
                         uint8_t* lhs, uint16_t* lhs_scales,
                         const torch::Tensor& rhs, const torch::Tensor& rhs_scales) {
     using S = cute::Stride<int64_t, cute::Int<1>, int64_t>;
@@ -187,7 +187,7 @@ static auto make_linear1_args(
     const int m = scheduler.shape_m;
     using S = cute::Stride<int64_t, cute::Int<1>, int64_t>;
     return typename Runtime::Args{
-        .kernel_name = "sm89_fp4_fp4_mega_moe_l1",
+        .kernel_name = "ppu0015_fp4_fp4_mega_moe_l1",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
@@ -260,7 +260,7 @@ static auto make_linear2_args(
             config.warp_n, config.block_k, n, false, false)) + 3 * 32 * 256 * 2;
     }
     return typename Runtime::Args{
-        .kernel_name = "sm89_fp4_fp4_mega_moe_l2",
+        .kernel_name = "ppu0015_fp4_fp4_mega_moe_l2",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
@@ -275,7 +275,7 @@ static auto make_linear2_args(
         .scatter_buffer = scatter_buffer, .replica_weights = replicas};
 }
 
-static void sm89_fp4_fp4_mega_moe(
+static void ppu0015_fp4_fp4_mega_moe(
     const torch::Tensor& y,
     const torch::Tensor& l1_weights, const torch::Tensor& l2_weights,
     const torch::Tensor& l1_weights_sf, const torch::Tensor& l2_weights_sf,

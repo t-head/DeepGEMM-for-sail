@@ -16,7 +16,7 @@ __device__ __forceinline__ float2 tc01_bf16_pair(uint32_t bits) {
 }
 
 template<int H>
-__device__ __forceinline__ void ppu_mega_mhc_tc01_store_norm(Args a, int t, const __ppu_bfloat16* u_buffer,
+__device__ __forceinline__ void ppu0010_mega_mhc_tc01_store_norm(Args a, int t, const __ppu_bfloat16* u_buffer,
                                                             const uint4* norm_weight, float inv) {
     const int tid=threadIdx.x;
     constexpr int E=8;
@@ -39,7 +39,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_store_norm(Args a, int t, cons
 }
 
 template<int H, int S, bool RoundB, int Chunk, bool Shifted>
-__device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
+__device__ __forceinline__ void ppu0010_mega_mhc_tc01_prenorm_device(Args a) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
     static_assert(H%1024==0 && (Chunk==512 || Chunk==1024));
     constexpr int V=Chunk/128;
@@ -139,7 +139,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
     }
     if constexpr(Shifted) {
         __syncthreads();
-        ppu_mega_mhc_tc01_store_norm<H>(a,t,u_buffer,norm_weight,inv);
+        ppu0010_mega_mhc_tc01_store_norm<H>(a,t,u_buffer,norm_weight,inv);
     }
     if constexpr(RoundB) {
         auto* rounded=reinterpret_cast<uint32_t*>(a.partials+(int64_t)((a.tokens+63)/64)*S*64*P);
@@ -156,7 +156,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
 }
 
 template<int H, int Iters, int W, bool Unroll, bool Shifted>
-__device__ __forceinline__ void ppu_mega_mhc_tc01_store_coeff(Args a, int t, float v, float v1, float sq, float* pre_mix) {
+__device__ __forceinline__ void ppu0010_mega_mhc_tc01_store_coeff(Args a, int t, float v, float v1, float sq, float* pre_mix) {
     const int lane=threadIdx.x%W;
     const uint32_t mask=W==32?0xffffffffu:0xffffu<<((threadIdx.x%32)/16*16);
     if(Shifted || threadIdx.x<32) {
@@ -209,7 +209,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_store_coeff(Args a, int t, flo
 }
 
 template<int H,int S,int Iters,bool Shifted>
-__device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
+__device__ __forceinline__ void ppu0010_mega_mhc_tc01_coeff_device(Args a) {
     if constexpr(Shifted) {
         constexpr int W=S<32?16:32;
         const int t=blockIdx.x*(128/W)+threadIdx.x/W,lane=threadIdx.x%W;
@@ -221,7 +221,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
             if(lane<24) v+=p[split*64*P+lane];
             if constexpr(W==16) v1+=p[split*64*P+16+lane%8];
         }
-        ppu_mega_mhc_tc01_store_coeff<H,Iters,W,(S<32),true>(a,t,v,v1,p[24],nullptr);
+        ppu0010_mega_mhc_tc01_store_coeff<H,Iters,W,(S<32),true>(a,t,v,v1,p[24],nullptr);
     } else {
         const int t = blockIdx.x, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
         __shared__ float pre[4], sums[4], inv;
@@ -239,7 +239,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
                     v += p[split * 64 * P + lane];
             residual_sq = p[24];
         }
-        ppu_mega_mhc_tc01_store_coeff<H, Iters, 32, false, false>(a, t, v, 0, residual_sq, pre);
+        ppu0010_mega_mhc_tc01_store_coeff<H, Iters, 32, false, false>(a, t, v, 0, residual_sq, pre);
         float sq = 0;
         #pragma unroll
         for(int i = 0; i < H / (128 * 8); ++i) {
@@ -280,12 +280,12 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
             inv = rsqrtf(sq / H + a.norm_eps);
         }
         __syncthreads();
-        ppu_mega_mhc_tc01_store_norm<H>(a, t, u_buffer, norm_weight, inv);
+        ppu0010_mega_mhc_tc01_store_norm<H>(a, t, u_buffer, norm_weight, inv);
     }
 }
 
 template<int H, int S, bool RoundB, int Stages>
-__device__ __forceinline__ void ppu_mega_mhc_tc01_device(Args a) {
+__device__ __forceinline__ void ppu0010_mega_mhc_tc01_device(Args a) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
     constexpr int BM=64, BK=64;
     static_assert(H%BK==0 && S>0 && S<=H/BK);

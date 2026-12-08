@@ -27,7 +27,7 @@
 using namespace deep_gemm_int8;
 namespace deep_gemm {
 
-class DenseINT8GemmCutlass3Runtime final : public LaunchRuntime<DenseINT8GemmCutlass3Runtime> {
+class PPU0015_DenseINT8GemmCutlass3Runtime final : public LaunchRuntime<PPU0015_DenseINT8GemmCutlass3Runtime> {
 public:
     using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
     using GemmProblemSize = cute::tuple<int32_t, int32_t, int32_t, int32_t>;
@@ -768,7 +768,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     if (is_ppu1v5_device()) {
         // Dense-specific JIT cache key (distinct from MoE grouped kernels) to avoid cache collision.
         std::string dense_kernel_name = (dtype == torch::kInt8) ? "int8_dense_gemm" : "fp8_dense_gemm";
-        const auto gemm_args = DenseINT8GemmCutlass3Runtime::GemmArguments{
+        const auto gemm_args = PPU0015_DenseINT8GemmCutlass3Runtime::GemmArguments{
             .mode = cutlass::gemm::GemmUniversalMode::kGemm,
             .problem_shape = {m, n, k, 1},
             .mainloopargs = {converted_input_a, stride_A, converted_input_b, stride_B, scales_a_ptr, scales_b_ptr},
@@ -784,17 +784,17 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             .scheduler = {(uint32_t)m, (uint32_t)n, (uint32_t)k, nullptr},
         };
 
-        DenseINT8GemmCutlass3Runtime::GemmKernelParams params =
-            DenseINT8GemmCutlass3Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
+        PPU0015_DenseINT8GemmCutlass3Runtime::GemmKernelParams params =
+            PPU0015_DenseINT8GemmCutlass3Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
-        auto args = DenseINT8GemmCutlass3Runtime::Args{
+        auto args = PPU0015_DenseINT8GemmCutlass3Runtime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, dense_s2_opt, num_stages, "Normal", "Default",
                             dense_kernel_name, false},
             .launch_args = {grid, block, SMSIZE},
             .kernel_params = params,
             .type_info = type_info,
         };
-        const auto& runtime = compiler->build_cached<DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
+        const auto& runtime = compiler->build_cached<PPU0015_DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
         const auto& kernel = runtime->kernel;
         int blocks_per_cu = 0;
         HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
@@ -806,7 +806,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         }
         {
             auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-            DenseINT8GemmCutlass3Runtime::launch(runtime, args);
+            PPU0015_DenseINT8GemmCutlass3Runtime::launch(runtime, args);
         }
 
         char* pEnv_params = std::getenv("show_log");

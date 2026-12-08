@@ -36,7 +36,7 @@ public:
         return fmt::format(R"DGMEGA(#include <deep_gemm/impls/ppu0015_w4a16_mega_moe_pre_dispatch.cuh>
 using TopkIndex = {};
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe::w4a16::sm89_bf16_fp4_mega_moe_pre_dispatch<{}, {}, {}, TopkIndex>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_mega_moe::w4a16::ppu0015_bf16_fp4_mega_moe_pre_dispatch<{}, {}, {}, TopkIndex>);
 }}
 )DGMEGA",
             c.int32_indices ? "int32_t" : "int64_t", c.hidden, c.num_topk, c.block_threads);
@@ -133,7 +133,7 @@ public:
 using Builder = deep_gemm::MegaMoEBf16Fp4Gemm1Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation({}), {}>;
 static_assert(Builder::shared_memory_bytes() == {}, "MegaMoE shared storage size differs from host");
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_bf16_fp4_mega_moe_l1<Builder>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_bf16_fp4_mega_moe_l1<Builder>);
 }}
 )", int(info.fast_math), info.n, dispatch.token_bytes / 2,
                 tile.block_m, tile.block_n, tile.block_k, tile.warp_m, tile.warp_n, info.warp_k,
@@ -159,7 +159,7 @@ static_assert(offsetof(Kernel::Params, rank) == {}, "MegaMoE rank offset differs
 static_assert(offsetof(Kernel::Params, max_tokens) == {}, "MegaMoE capacity offset differs from host");
 static_assert(offsetof(Kernel::Params, scheduler) == {}, "MegaMoE scheduler offset differs from host");
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_bf16_fp4_mega_moe_l2<Builder>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_bf16_fp4_mega_moe_l2<Builder>);
 }}
 )", info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n,
                 info.num_groups, info.num_stages, info.num_ranks, args.launch_args.smem_size,

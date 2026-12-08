@@ -5,7 +5,7 @@
 #include <deep_gemm/scheduler/ppu0015_mega_moe.cuh>
 #include <deep_gemm/tix/sys_atomics.cuh>
 
-namespace deep_gemm::mega_moe {
+namespace deep_gemm::ppu0015_mega_moe {
 
 using WorkQueue = sched::MegaMoEWorkQueue;
 
@@ -40,4 +40,4 @@ struct ArrivalCache {
     }
 };
 
-} // namespace deep_gemm::mega_moe
+} // namespace deep_gemm::ppu0015_mega_moe

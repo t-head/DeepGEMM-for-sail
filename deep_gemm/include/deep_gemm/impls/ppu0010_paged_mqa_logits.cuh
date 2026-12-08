@@ -15,7 +15,7 @@ template <typename ElementQK, typename ElementAcc, typename ElementLogits, typen
           bool SPLIT_MBLOCK = false,
           uint32_t kScaleMode = deep_gemm::kScaleModeWeights,
           bool kDirectScale = false, bool kGrouped = false, typename TableOffset = uint32_t>
-class PPUPagedMqaLogits {
+class PPU0010_PagedMqaLogits {
 public:
     static_assert(PAGE_KV == 32 || (PAGE_KV > 0 && PAGE_KV % BLOCK_KV == 0),
                   "KV page must be 32 rows or a positive multiple of the compute tile");

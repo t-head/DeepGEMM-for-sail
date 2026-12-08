@@ -15,7 +15,7 @@
 #include <hggc_runtime.h>
 #include <deep_gemm/impls/ppu0010_int8_gemm_cutlass3.cuh>
 
-namespace deep_gemm::mega_moe::fp8_channelwise {
+namespace deep_gemm::ppu0015_mega_moe::fp8_channelwise {
 
 struct KTileIter {
     int idx;
@@ -198,4 +198,4 @@ __device__ __forceinline__ void gemm1_swiglu_mma_block(
     __syncthreads();
 }
 
-}  // namespace deep_gemm::mega_moe::fp8_channelwise
+}  // namespace deep_gemm::ppu0015_mega_moe::fp8_channelwise

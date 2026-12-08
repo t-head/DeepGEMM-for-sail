@@ -64,7 +64,7 @@ class MajorTypeAB(Enum):
 def get_arch_version() -> int:
     # Compute capability as a single comparable integer (major * 10 + minor):
     # PPU1.0 (ZW810E) reports 8.0 -> 80, PPU1.5 (ZW890) reports 8.9 -> 89.
-    # Usage: `get_arch_version() >= 89` means "PPU1.5 (sm_89) or later".
+    # Usage: `get_arch_version() >= 89` means "PPU1.5 or later".
     major, minor = torch.cuda.get_device_capability()
     return major * 10 + minor
 

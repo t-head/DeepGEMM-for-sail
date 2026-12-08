@@ -386,12 +386,12 @@ public:
     // Reuse operand storage after the mainloop's final CTA barrier.
     // Readiness and skipped-tile barriers retire every ticket read.
     auto& queue_ticket = *reinterpret_cast<uint32_t*>(smem_buf);
-    deep_gemm::mega_moe::ArrivalCache ready;
+    deep_gemm::ppu0015_mega_moe::ArrivalCache ready;
     const auto fetch_work = [&]() {
       if constexpr (!kDynamicWork) return deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
       else {
         static_assert(kFusedActivation && kNumGroups < 128 && N_EXPAND == 1);
-        const deep_gemm::mega_moe::WorkQueue queue{params.queue_counter, &queue_ticket};
+        const deep_gemm::ppu0015_mega_moe::WorkQueue queue{params.queue_counter, &queue_ticket};
         queue.prime(thread_idx);
         const uint32_t work = queue.current();
         if (!deep_scheduler.select_work(work, m_block_idx, n_block_idx)) return false;

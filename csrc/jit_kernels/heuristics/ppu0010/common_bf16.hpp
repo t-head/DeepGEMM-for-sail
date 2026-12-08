@@ -273,7 +273,7 @@ bool dense_gemv_select_configs(int m, int n, int k, const void* w, const void* x
 
 // Returns 8-element tuple: (num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config)
 // NOTE: baseline 8-element contract. Adaptive warp_k/dense_s2_opt injection is done in the dense impl
-// (bf16_gemm.hpp), so MoE grouped callers unpack this tuple directly without narrowing.
+// (ppu0010_bf16_gemm.hpp), so MoE grouped callers unpack this tuple directly without narrowing.
 using ConfigResult = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 
 std::tuple<int, int, int, int, int, int, int, int, std::tuple<int, int, int>>

@@ -24,7 +24,7 @@
 using namespace deep_gemm_fp4_common;
 namespace deep_gemm {
 
-class FP4GemmRuntime final : public LaunchRuntime<FP4GemmRuntime> {
+class PPU0015_FP4GemmRuntime final : public LaunchRuntime<PPU0015_FP4GemmRuntime> {
 public:
     using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
     using GemmProblemSize = cute::tuple<int32_t, int32_t, int32_t, int32_t>;
@@ -458,7 +458,7 @@ __global__ void {}(
 // ============================================================================
 // MoE dynamic-tile kernel
 // ============================================================================
-// Kept as a separate runtime rather than a branch inside FP4GemmRuntime: Fp4DeepGemmDynamicTile
+// Kept as a separate runtime rather than a branch inside PPU0015_FP4GemmRuntime: Fp4DeepGemmDynamicTile
 // shares no template parameters with DeepGemmUniversal and builds its collectives and tile
 // scheduler internally, so the generated code needs none of the CollectiveMainloop /
 // CollectiveEpilogue / TileScheduler aliases. Emitting one combined template would instantiate
@@ -481,7 +481,7 @@ public:
         bool swizzle_b = false;
     };
 
-    using DynamicTileKernelParams = FP4GemmRuntime::DynamicTileKernelParams;
+    using DynamicTileKernelParams = PPU0015_FP4GemmRuntime::DynamicTileKernelParams;
 
     struct Args {
         LaunchInfo launch_info;
@@ -619,13 +619,13 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
     // N_EXPAND is always 1 for Dense GEMM
     int n_expand = 1;
 
-    FP4GemmRuntime::Args args{};
+    PPU0015_FP4GemmRuntime::Args args{};
     args.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
                         n, k, "Normal", "Default", "fp4_deep_gemm", hasBias, n_expand, false,
                         "Default", false};
     args.launch_args = {grid, block, SMSIZE};
 
-    FP4GemmRuntime::MainLoopArguments mainloop_params{
+    PPU0015_FP4GemmRuntime::MainLoopArguments mainloop_params{
         cute::make_shape(m, n, k), ptr_A, stride_A, ptr_B, stride_B,
         ptr_scale_A, stride_SFA, ptr_scale_B, stride_SFB};
 
@@ -670,7 +670,7 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
         params.signal = nullptr;
     }
 
-    const auto& runtime = compiler->build_cached<FP4GemmRuntime>("fp4_deep_gemm", args);
+    const auto& runtime = compiler->build_cached<PPU0015_FP4GemmRuntime>("fp4_deep_gemm", args);
     const auto& kernel = runtime->kernel;
 
     int blocks_per_cu = 0;
@@ -684,7 +684,7 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP4GemmRuntime::launch(runtime, args);
+        PPU0015_FP4GemmRuntime::launch(runtime, args);
     }
 
     char* pEnv_params = std::getenv("show_log");

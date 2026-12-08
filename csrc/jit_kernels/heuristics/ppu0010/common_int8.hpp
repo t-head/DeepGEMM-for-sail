@@ -627,7 +627,7 @@ get_best_configs_ppu1v5(int m, int n, int k, int num_groups, int num_sms,
 
 // Returns 8-element tuple: (num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config)
 // NOTE: baseline 8-element contract. Adaptive warp_k/dense_s2_opt injection is done in the dense impl
-// (int8_gemm.hpp), so MoE grouped callers unpack this tuple directly without narrowing.
+// (ppu0010_int8_gemm.hpp), so MoE grouped callers unpack this tuple directly without narrowing.
 // Adaptive tile selection for DenseGemm (INT8). warp_k/dense_s2_opt are injected in the dense
 // impl; here we only apply the adaptive tile choice (incl. bk *= 2) and return the 8-tuple.
 std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>
@@ -691,7 +691,7 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
     if (is_ppu1v5_device()) {
         return get_best_configs_ppu1v5(m, n, k, num_groups, num_sms, gemm_type, max_block_n, fixed_block_n, allowed_block_ms);
     }
-    // The SM80 MegaMoE caller's min_block_n also constrains the heuristic below.
+    // The PPU0010 MegaMoE caller's min_block_n also constrains the heuristic below.
     // FIXME: block m can add 16, and blockM/N could be 512, and 48, 96 blockM.
     std::vector<int> block_ms;
     if (gemm_type != GemmType::MGroupedContiguous) {
@@ -716,7 +716,7 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
     }
 
     int start = (k > 384) ? (bit_length - 1) : (bit_length - 2);
-    // MegaMoE SM80 Stage2 requires a wider scatter tile; other callers keep the native candidates.
+    // MegaMoE PPU0010 Stage2 requires a wider scatter tile; other callers keep the native candidates.
     for (int x = start; x > 4 && (1 << x) >= min_block_n; --x) {
         block_ns.push_back(1 << x);
     }

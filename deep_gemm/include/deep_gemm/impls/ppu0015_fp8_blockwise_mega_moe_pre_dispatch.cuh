@@ -4,7 +4,7 @@
 #include <deep_gemm/impls/ppu0015_fp8_blockwise_moe_utils.cuh>
 #include <deep_gemm/impls/ppu0015_mega_moe_io.cuh>
 
-namespace deep_gemm::mega_moe::fp8_blockwise {
+namespace deep_gemm::ppu0015_mega_moe::fp8_blockwise {
 
 template <int kHidden, int kTopk, typename Index = int64_t>
 CUTLASS_DEVICE void pre_dispatch_kernel_device(
@@ -42,21 +42,21 @@ __global__ __launch_bounds__(kThreads) void pre_dispatch_kernel(
     pre_dispatch_kernel_device<kHidden, kTopk>(input, ids, weights, output, scales, output_ids, output_weights, num_tokens);
 }
 
-}  // namespace deep_gemm::mega_moe::fp8_blockwise
+}  // namespace deep_gemm::ppu0015_mega_moe::fp8_blockwise
 
-namespace deep_gemm::mega_moe::fp8_blockwise {
+namespace deep_gemm::ppu0015_mega_moe::fp8_blockwise {
 
 template <int Hidden, int TopK, typename TopkIndex>
-__global__ __launch_bounds__(256, 1) void sm89_fp8_blockwise_mega_moe_pre_dispatch(
+__global__ __launch_bounds__(256, 1) void ppu0015_fp8_blockwise_mega_moe_pre_dispatch(
     __ppu_bfloat16* hidden_states, const TopkIndex* topk_ids, float* topk_weights, __hg_fp8_e4m3* input_token,
     float* input_scale, int64_t* input_topk_idx, float* input_topk_weights, int num_tokens, int capacity) {
     if (blockIdx.x >= num_tokens) {
         detail::invalidate_unused_routes<TopK>(input_topk_idx, input_topk_weights, num_tokens, capacity, num_tokens);
         return;
     }
-    mega_moe::fp8_blockwise::pre_dispatch_kernel_device<Hidden, TopK>(hidden_states, topk_ids, topk_weights,
+    ppu0015_mega_moe::fp8_blockwise::pre_dispatch_kernel_device<Hidden, TopK>(hidden_states, topk_ids, topk_weights,
                                                                       input_token, input_scale, input_topk_idx,
                                                                       input_topk_weights, (uint32_t)num_tokens);
 }
 
-} // namespace deep_gemm::mega_moe::fp8_blockwise
+} // namespace deep_gemm::ppu0015_mega_moe::fp8_blockwise

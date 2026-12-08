@@ -23,7 +23,7 @@
 #include <deep_gemm/common/profiling_interface.cuh>
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
 #include "ppu0015_w4a8_streamed_gemm.hpp"
-#include "ppu0015_fp8_gemm.hpp" // `ComputeBlockInfoKernelRuntime`
+#include "ppu0015_fp8_gemm.hpp" // `PPU0010_ComputeBlockInfoKernelRuntime`
 
 namespace deep_gemm::w4fa8 {
 static bool is_w4a8_capturing() {
@@ -188,7 +188,7 @@ static torch::Tensor prepare_nopad_layout(const torch::Tensor& rows, int groups,
         return rows;
     TORCH_CHECK(groups <= 1024, "W4FA8 nopad supports at most 1024 experts");
     auto scratch = at::empty({int64_t(4) * (1 + groups + ceil_div(m, c.block_m))}, rows.options());
-    auto args = ComputeBlockInfoKernelRuntime::Args{
+    auto args = PPU0010_ComputeBlockInfoKernelRuntime::Args{
         .launch_attr_args = {reinterpret_cast<const uint32_t*>(rows.data_ptr<int32_t>()), static_cast<uint32_t>(groups),
                              reinterpret_cast<uint32_t*>(scratch.data_ptr<int32_t>())},
         .launch_args = {1, std::max(32, next_power_of_two(groups)), 0}};
@@ -206,12 +206,12 @@ static torch::Tensor prepare_nopad_layout(const torch::Tensor& rows, int groups,
         else {
             TORCH_CHECK(!is_w4a8_capturing(), "W4FA8 nopad layout must be warmed outside graph capture");
             lock.unlock();
-            runtime = compiler->build("computeBlockInfoKernel", ComputeBlockInfoKernelRuntime::generate(c.block_m));
+            runtime = compiler->build("computeBlockInfoKernel", PPU0010_ComputeBlockInfoKernelRuntime::generate(c.block_m));
             lock.lock();
             runtime = kernels.emplace(key, runtime).first->second;
         }
     }
-    ComputeBlockInfoKernelRuntime::launch(runtime, args);
+    PPU0010_ComputeBlockInfoKernelRuntime::launch(runtime, args);
     return scratch;
 }
 

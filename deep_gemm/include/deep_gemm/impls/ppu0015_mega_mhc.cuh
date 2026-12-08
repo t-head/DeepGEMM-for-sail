@@ -2009,7 +2009,7 @@ __device__ __forceinline__ void manual_tf32_pair_n24(float* d, const uint32_t* a
 // Pre-convert fn [24, 4*H] FP32 weights into two BF16 halves (hi + lo residual)
 // for lossless BF16 MMA projection, and pre-scale bank-swizzled FP32 rmsnorm weights once.
 template<int H>
-__device__ __forceinline__ void ppu_mega_mhc_fn_bf16_device(Args a) {
+__device__ __forceinline__ void ppu0015_mega_mhc_fn_bf16_device(Args a) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     constexpr int TotalElems = 24 * 4 * H;
     constexpr int TotalVec4 = TotalElems / 4;
@@ -2062,9 +2062,9 @@ __device__ __forceinline__ void ppu_mega_mhc_fn_bf16_device(Args a) {
 // write-through (st.wt) readback for new_residual and y. Stage 2 splits K=64 across 2x2 M/K-warps
 // for lossless BF16 hi+lo projection with next-tile bulk 2D AIU prefetch overlapped with route 3.
 template<int H, int S, int Iters, bool TailRows>
-__device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
+__device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
     static_assert(H == 5120 && Iters == 20 && S >= 1 && S <= 8,
-                  "ppu_mega_mhc_prefill_main_device expects H=5120, Iters=20, 1<=S<=8");
+                  "ppu0015_mega_mhc_prefill_main_device expects H=5120, Iters=20, 1<=S<=8");
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     using namespace primitives::tc02;
     constexpr int M = 32;
@@ -2425,8 +2425,8 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
 // - BF16 / block-scaled FP8: 2-warp (64-thread, 32 KB SMEM), 16 lanes/token (4 tokens/CTA).
 template<int H, int S, int Iters, bool TailRows,
          bool StoreBF16, bool StoreFP8, int SFBlockM, bool PerTokenFP8, bool StoreFP4=false>
-__device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
-    static_assert(H == 5120 && Iters == 20, "ppu_mega_mhc_prefill_finish_device expects H=5120, Iters=20");
+__device__ __forceinline__ void ppu0015_mega_mhc_prefill_finish_device(Args a) {
+    static_assert(H == 5120 && Iters == 20, "ppu0015_mega_mhc_prefill_finish_device expects H=5120, Iters=20");
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     if constexpr (StoreFP8 && PerTokenFP8 && StoreFP4) {
         constexpr int Threads = 256;
@@ -3177,9 +3177,9 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
 // then execute fused Norm (warps 0..3) || Mix (warps 4..7) in parallel using named bar.sync.
 template<int H, int S, int TileM, int KWarps, bool TailRows=false,
          bool StoreBF16=true, bool StoreFP8=false, int SFBlockM=0, bool PerTokenFP8=true, bool StoreFP4=false>
-__device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
+__device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
     static_assert(H == 5120 && S == 32 && TileM == 32 && KWarps == 5,
-                  "ppu_mega_mhc_decode_device expects H=5120, S=32, TileM=32, KWarps=5");
+                  "ppu0015_mega_mhc_decode_device expects H=5120, S=32, TileM=32, KWarps=5");
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     constexpr int Iters = 20;
     constexpr int MWarps = TileM / 16;          // 2
@@ -3714,9 +3714,9 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
 // (sharing one SMEM weight load across 2 tokens per CTA) alongside 1-warp or 2-warp Mix+Sinkhorn.
 template<int H, int S, int Iters, bool TailRows,
          bool StoreBF16, bool StoreFP8, int SFBlockM, bool PerTokenFP8, bool StoreFP4=false>
-__device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
+__device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
     static_assert(H == 5120 && Iters == 20 && S >= 48 && S <= 160,
-                  "ppu_mega_mhc_decode_tm64_device expects H=5120, Iters=20, 48<=S<=160");
+                  "ppu0015_mega_mhc_decode_tm64_device expects H=5120, Iters=20, 48<=S<=160");
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     constexpr int TileM = 64;
     constexpr int Warps = 4;
@@ -4507,7 +4507,7 @@ template<int H, int S, int Iters, bool FullRows=false, bool SingleKernel=false, 
          int SingleTileM=32, int TaskSplits=2, bool TailRows=false, bool TailTokens=false, bool VectorCoefficients=true,
          bool StoreBF16=true, bool StoreFP8=false, int SFBlockM=0, bool PerTokenFP8=false, bool Shifted=true, int StreamChunk=0,
          bool CompactK=false, bool PerGroupBarrier=false, bool FnBf16=false, bool StoreFP4=false>
-__device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
+__device__ __forceinline__ void ppu0015_mega_mhc_device(Args a) {
     static_assert(Shifted ? H==5120 : (H==4096 || H==7168), "Unsupported Mega-mHC hidden size");
     static_assert(!SingleKernel || (S>=4 && S<=(CompactK ? 160 : 80) && S%TaskSplits==0 && (!Shifted || Iters==20) && !FullRows),
                   "Unsupported ring specialization");

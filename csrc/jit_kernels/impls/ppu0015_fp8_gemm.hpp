@@ -28,7 +28,7 @@
 using namespace deep_gemm_fp8_common;
 namespace deep_gemm {
 
-class ComputeBlockInfoKernelRuntime final : public LaunchRuntime<ComputeBlockInfoKernelRuntime> {
+class PPU0010_ComputeBlockInfoKernelRuntime final : public LaunchRuntime<PPU0010_ComputeBlockInfoKernelRuntime> {
 public:
     struct ComputeBlockInfoArguments {
         const uint32_t* grouped_layout;
@@ -123,7 +123,7 @@ __global__ void computeBlockInfoKernel(
     }
 };
 
-class FP8GemmRuntime final : public LaunchRuntime<FP8GemmRuntime> {
+class PPU0015_FP8GemmRuntime final : public LaunchRuntime<PPU0015_FP8GemmRuntime> {
 public:
     using ScaleGranularityShape = cute::Shape<cute::_1, cute::_128, cute::_128>;
     using ScaleConfig =
@@ -451,14 +451,14 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     constexpr static bool kIsNoPadPreprocessLayout = kGemmType == GemmType::MGroupedNoPad && kNumGroups >= 128;
     if (kIsNoPadPreprocessLayout) {
         uint32_t block_size = std::max(32, next_power_of_two(kNumGroups));
-        auto compute_block_info_args = ComputeBlockInfoKernelRuntime::Args{
+        auto compute_block_info_args = PPU0010_ComputeBlockInfoKernelRuntime::Args{
             .launch_attr_args = {reinterpret_cast<const uint32_t*>(grouped_layout), 256,
                                  reinterpret_cast<uint32_t*>(block_m_info)},
             .launch_args = {1, block_size, 0},
         };
-        const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
+        const auto& code_blockinfo = PPU0010_ComputeBlockInfoKernelRuntime::generate(block_m);
         const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        PPU0010_ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
     }
 
     cutlass::float_e4m3_t* converted_input_b =
@@ -473,7 +473,7 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     hw_info.cu_count = num_sms_new;
     dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
     dim3 grid = get_grid_shape(hw_info.cu_count);
-    const auto gemm_args = FP8GemmRuntime::GemmArguments{
+    const auto gemm_args = PPU0015_FP8GemmRuntime::GemmArguments{
         .mode = cutlass::gemm::GemmUniversalMode::kGemm,
         .problem_shape = {m, n, k, 1},
         .mainloopargs = {converted_input_a, stride_A, converted_input_b, stride_B, 4,
@@ -490,14 +490,14 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
         .scheduler = {(uint32_t)m, grouped_layout},
         .signal = nullptr};
 
-    FP8GemmRuntime::GemmKernelParams params = FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
+    PPU0015_FP8GemmRuntime::GemmKernelParams params = PPU0015_FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
-    auto args = FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
+    auto args = PPU0015_FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
                                                      "Normal", "Default", "fp8_deep_gemm", false},
                                      .launch_args = {grid, block, SMSIZE},
                                      .kernel_params = params};
 
-    const auto& runtime = compiler->build_cached<FP8GemmRuntime>("fp8_deep_gemm", args);
+    const auto& runtime = compiler->build_cached<PPU0015_FP8GemmRuntime>("fp8_deep_gemm", args);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
     HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
@@ -509,7 +509,7 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP8GemmRuntime::launch(runtime, args);
+        PPU0015_FP8GemmRuntime::launch(runtime, args);
     }
 
     char* pEnv_params = std::getenv("show_log");

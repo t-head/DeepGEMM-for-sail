@@ -6,7 +6,7 @@
 #include <math.h>
 #include <ppu_include.hpp>
 
-namespace deep_gemm::mega_moe::fp8_blockwise {
+namespace deep_gemm::ppu0015_mega_moe::fp8_blockwise {
 
 constexpr int kGroupK = 128;
 constexpr int kThreads = 256;
@@ -37,4 +37,4 @@ __device__ __forceinline__ void quantize_group(
         output[lane * 4 + i] = __hg_fp8_e4m3(values[i] * inv_sf);
 }
 
-}  // namespace deep_gemm::mega_moe::fp8_blockwise
+}  // namespace deep_gemm::ppu0015_mega_moe::fp8_blockwise

@@ -24,7 +24,7 @@ struct MegaMoEFp8BlockwiseGemm1Kernel {
     static constexpr int TOKEN_BYTES = TOKEN_BYTES_;
 
     static_assert(sizeof(layout::SymBuffer<>) == 528, "MegaMoE symmetric buffer ABI changed");
-    using G = mega_moe::fp8_blockwise::Gemm1<GEMM1_N, TOKEN_BYTES, GEMM1_COMPUTE_M>;
+    using G = ppu0015_mega_moe::fp8_blockwise::Gemm1<GEMM1_N, TOKEN_BYTES, GEMM1_COMPUTE_M>;
     static_assert(G::kNumThreads == NUM_THREADS, "blockwise GEMM1 launch must match its MMA tile");
     static constexpr uint32_t shared_memory_bytes() { return G::template shared_memory_bytes<NUM_EXPERTS>(); }
     static constexpr int kNumThreads = NUM_THREADS;
@@ -32,7 +32,7 @@ struct MegaMoEFp8BlockwiseGemm1Kernel {
 };
 
 template <typename Builder>
-__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm89_fp8_blockwise_mega_moe_l1(
+__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void ppu0015_fp8_blockwise_mega_moe_l1(
     layout::SymBuffer<> sb, uint8_t* local_pool, int rank_idx, int num_tokens, __hg_fp8_e4m3* weight,
     float* weight_scales, uint8_t* output, float* output_scales, float activation_clamp, float activation_alpha, float situ_beta, float situ_linear_beta,
     __hg_fp8_e4m3* weight_replicas, float* scale_replicas, uint4* gemm2_block_info) {
@@ -45,7 +45,7 @@ __global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm8
     auto P = [&](uint64_t off) -> void* {
         return off >= off_pt ? local_pool + (off - off_pt) : (void*)(local_base + off);
     };
-    mega_moe::fp8_blockwise::dispatch_gemm1_kernel_device<Builder::NUM_RANKS, Builder::NUM_CTAS, Builder::NUM_EXPERTS,
+    ppu0015_mega_moe::fp8_blockwise::dispatch_gemm1_kernel_device<Builder::NUM_RANKS, Builder::NUM_CTAS, Builder::NUM_EXPERTS,
         Builder::NUM_TOPK, Builder::TOKEN_BYTES,
                                                           Builder::GEMM1_N, Builder::PULL_CTAS, Builder::CLAMP,
                                                               Builder::MASTER_EXPERTS,
@@ -60,7 +60,7 @@ template <int N, int K, int GROUPS, int MASTER_GROUPS, int NUM_STAGES, int BLOCK
           int NUM_RANKS, int NUM_THREADS, int SMEM_SIZE>
 struct MegaMoEFp8BlockwiseGemm2Kernel {
     using Family =
-        deep_gemm::mega_moe::fp8_blockwise::Gemm2Scatter<N, K, GROUPS, MASTER_GROUPS, NUM_STAGES,
+        deep_gemm::ppu0015_mega_moe::fp8_blockwise::Gemm2Scatter<N, K, GROUPS, MASTER_GROUPS, NUM_STAGES,
                                                          BLOCK_M, SCRATCH_ROWS, NUM_RANKS>;
     using Kernel = typename Family::Kernel;
     static_assert(Family::kNumThreads == NUM_THREADS, "blockwise scatter launch must match its MMA tile");
@@ -74,7 +74,7 @@ struct MegaMoEFp8BlockwiseGemm2Kernel {
 template <typename Builder>
 __global__
 __launch_bounds__(Builder::kNumThreads,
-                  Builder::kMinBlocks) void sm89_fp8_blockwise_mega_moe_l2(typename Builder::Kernel::Params params) {
+                  Builder::kMinBlocks) void ppu0015_fp8_blockwise_mega_moe_l2(typename Builder::Kernel::Params params) {
     using Kernel = typename Builder::Kernel;
     extern __shared__ char smem[];
     Kernel op;

@@ -97,7 +97,7 @@ static void m_grouped_gemm_fp8_fp8_bf16_nt_contiguous_impl(const torch::Tensor& 
     hw_info.cu_count = num_sms_new;
     dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
     dim3 grid = get_grid_shape(hw_info.cu_count);
-    const auto gemm_args = FP8GemmRuntime::GemmArguments{
+    const auto gemm_args = PPU0015_FP8GemmRuntime::GemmArguments{
         .mode = cutlass::gemm::GemmUniversalMode::kGemm,
         .problem_shape = {m, n, k, 1},
         .mainloopargs = {converted_input_a, stride_A, converted_input_b, stride_B, 4,
@@ -114,15 +114,15 @@ static void m_grouped_gemm_fp8_fp8_bf16_nt_contiguous_impl(const torch::Tensor& 
         .scheduler = {(uint32_t)m, grouped_layout},
         .signal = nullptr};
 
-    FP8GemmRuntime::GemmKernelParams params = FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
+    PPU0015_FP8GemmRuntime::GemmKernelParams params = PPU0015_FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
     auto args =
-        FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
+        PPU0015_FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
                                              "MGroupedContiguous", "Default", "fp8_grouped_deep_gemm_contiguous", false},
                              .launch_args = {grid, block, SMSIZE},
                              .kernel_params = params};
 
-    const auto& code = FP8GemmRuntime::generate(args);
+    const auto& code = PPU0015_FP8GemmRuntime::generate(args);
     const auto& runtime = compiler->build("fp8_grouped_deep_gemm_contiguous", code);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
@@ -135,7 +135,7 @@ static void m_grouped_gemm_fp8_fp8_bf16_nt_contiguous_impl(const torch::Tensor& 
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP8GemmRuntime::launch(runtime, args);
+        PPU0015_FP8GemmRuntime::launch(runtime, args);
     }
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
@@ -216,7 +216,7 @@ static std::pair<int, int> m_grouped_gemm_fp8_fp8_bf16_nt_masked_impl(
     hw_info.cu_count = num_sms_new;
     dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
     dim3 grid = get_grid_shape(hw_info.cu_count);
-    const auto gemm_args = FP8GemmRuntime::GemmArguments{
+    const auto gemm_args = PPU0015_FP8GemmRuntime::GemmArguments{
         .mode = cutlass::gemm::GemmUniversalMode::kGemm,
         .problem_shape = {m, n, k, 1},
         .mainloopargs = {converted_input_a, stride_A, converted_input_b, stride_B, 4,
@@ -233,15 +233,15 @@ static std::pair<int, int> m_grouped_gemm_fp8_fp8_bf16_nt_masked_impl(
         .scheduler = {(uint32_t)m, grouped_layout},
         .signal = signal_ptr};
 
-    FP8GemmRuntime::GemmKernelParams params = FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
+    PPU0015_FP8GemmRuntime::GemmKernelParams params = PPU0015_FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
-    auto args = FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
+    auto args = PPU0015_FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
                                                      "MGroupedMasked", "Default", "fp8_grouped_deep_gemm_masked",
                                                      enable_sbo_overlap},
                                      .launch_args = {grid, block, SMSIZE},
                                      .kernel_params = params};
 
-    const auto& code = FP8GemmRuntime::generate(args);
+    const auto& code = PPU0015_FP8GemmRuntime::generate(args);
     const auto& runtime = compiler->build("fp8_grouped_deep_gemm_masked", code);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
@@ -255,7 +255,7 @@ static std::pair<int, int> m_grouped_gemm_fp8_fp8_bf16_nt_masked_impl(
 
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP8GemmRuntime::launch(runtime, args);
+        PPU0015_FP8GemmRuntime::launch(runtime, args);
     }
 
     char* pEnv_params = std::getenv("show_log");
@@ -355,18 +355,18 @@ static void m_grouped_gemm_fp8_fp8_bf16_nt_nopad_impl(const torch::Tensor& lhs, 
     bool kIsNoPadPreprocessLayout = kNumGroups >= 128;
     if (kIsNoPadPreprocessLayout) {
         uint32_t block_size = std::max(32, next_power_of_two(kNumGroups));
-        auto compute_block_info_args = ComputeBlockInfoKernelRuntime::Args{
+        auto compute_block_info_args = PPU0010_ComputeBlockInfoKernelRuntime::Args{
             .launch_attr_args = {reinterpret_cast<const uint32_t*>(m_rows_tensor.data_ptr<int32_t>()), kNumGroups,
                                  reinterpret_cast<uint32_t*>(block_m_info.data_ptr<int32_t>())},
             .launch_args = {1, block_size, 0},
         };
-        const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
+        const auto& code_blockinfo = PPU0010_ComputeBlockInfoKernelRuntime::generate(block_m);
         const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        PPU0010_ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
         layout_info = reinterpret_cast<int32_t*>(block_m_info.data_ptr<int32_t>());
     }
 
-    const auto gemm_args = FP8GemmRuntime::GemmArguments{
+    const auto gemm_args = PPU0015_FP8GemmRuntime::GemmArguments{
         .mode = cutlass::gemm::GemmUniversalMode::kGemm,
         .problem_shape = {m, n, k, 1},
         .mainloopargs = {input_a, stride_A, input_b, stride_B, 4, scales_a_ptr, layout_SFA, scales_b_ptr, layout_SFB},
@@ -382,14 +382,14 @@ static void m_grouped_gemm_fp8_fp8_bf16_nt_nopad_impl(const torch::Tensor& lhs, 
         .scheduler = {(uint32_t)m, layout_info},
         .signal = nullptr};
 
-    FP8GemmRuntime::GemmKernelParams params = FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
+    PPU0015_FP8GemmRuntime::GemmKernelParams params = PPU0015_FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
-    auto args = FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
+    auto args = PPU0015_FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
                                                      "MGroupedNoPad", "Default", "fp8_grouped_deep_gemm_NoPad", false},
                                      .launch_args = {grid, block, SMSIZE},
                                      .kernel_params = params};
 
-    const auto& code = FP8GemmRuntime::generate(args);
+    const auto& code = PPU0015_FP8GemmRuntime::generate(args);
     const auto& runtime = compiler->build("fp8_grouped_deep_gemm_NoPad", code);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
@@ -404,7 +404,7 @@ static void m_grouped_gemm_fp8_fp8_bf16_nt_nopad_impl(const torch::Tensor& lhs, 
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP8GemmRuntime::launch(runtime, args);
+        PPU0015_FP8GemmRuntime::launch(runtime, args);
     }
 
     char* pEnv_params = std::getenv("show_log");

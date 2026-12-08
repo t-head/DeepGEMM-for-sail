@@ -21,7 +21,7 @@
 
 namespace deep_gemm {
 
-class MegaMhcRuntime final : public LaunchRuntime<MegaMhcRuntime> {
+class PPU0015_MegaMhcRuntime final : public LaunchRuntime<PPU0015_MegaMhcRuntime> {
 public:
     struct Args {
         MegaMhcConfig config;
@@ -32,17 +32,17 @@ public:
 
     static const char* kernel_name(const MegaMhcConfig& c) {
         if (c.tc01) {
-            if (c.phase == MegaMhcPhase::Pre) return "ppu_mega_mhc_tc01_pre";
-            if (c.phase == MegaMhcPhase::Finish) return "ppu_mega_mhc_tc01_finish";
-            return "ppu_mega_mhc_tc01";
+            if (c.phase == MegaMhcPhase::Pre) return "ppu0010_mega_mhc_tc01_pre";
+            if (c.phase == MegaMhcPhase::Finish) return "ppu0010_mega_mhc_tc01_finish";
+            return "ppu0010_mega_mhc_tc01";
         }
-        if (c.phase == MegaMhcPhase::FnBf16) return "ppu_mega_mhc_fn_bf16";
-        if (c.decode_k_warps > 0) return "ppu_mega_mhc_decode";
+        if (c.phase == MegaMhcPhase::FnBf16) return "ppu0015_mega_mhc_fn_bf16";
+        if (c.decode_k_warps > 0) return "ppu0015_mega_mhc_decode";
         if (c.fn_bf16 && c.single && c.shifted && !c.local && c.stream_chunk == 0) {
-            return c.phase == MegaMhcPhase::Finish ? "ppu_mega_mhc_prefill_finish" : "ppu_mega_mhc_prefill_main";
+            return c.phase == MegaMhcPhase::Finish ? "ppu0015_mega_mhc_prefill_finish" : "ppu0015_mega_mhc_prefill_main";
         }
-        if (!c.shifted) return "ppu_mega_mhc_normal";
-        return c.single ? "ppu_mega_mhc_single" : "ppu_mega_mhc";
+        if (!c.shifted) return "ppu0015_mega_mhc_normal";
+        return c.single ? "ppu0015_mega_mhc_single" : "ppu0015_mega_mhc";
     }
 
     static std::string generate_impl(const Args& args) {
@@ -50,34 +50,34 @@ public:
         if (c.tc01 && c.phase == MegaMhcPhase::Pre) return fmt::format(R"(
 #include <deep_gemm/impls/ppu0010_mega_mhc_tc01.cuh>
 extern "C"
-__global__ __launch_bounds__(128) void ppu_mega_mhc_tc01_pre(deep_gemm::mhc::Args args) {{
-    deep_gemm::mhc::ppu_mega_mhc_tc01_prenorm_device<{},{},{},{},{}>(args);
+__global__ __launch_bounds__(128) void ppu0010_mega_mhc_tc01_pre(deep_gemm::mhc::Args args) {{
+    deep_gemm::mhc::ppu0010_mega_mhc_tc01_prenorm_device<{},{},{},{},{}>(args);
 }}
 )", c.hidden, c.splits, c.tc01_round_b, c.tc01_pre_chunk, c.shifted);
         if (c.tc01 && c.phase == MegaMhcPhase::Finish) return fmt::format(R"(
 #include <deep_gemm/impls/ppu0010_mega_mhc_tc01.cuh>
 extern "C"
-__global__ __launch_bounds__(128) void ppu_mega_mhc_tc01_finish(deep_gemm::mhc::Args args) {{
-    deep_gemm::mhc::ppu_mega_mhc_tc01_coeff_device<{},{},{},{}>(args);
+__global__ __launch_bounds__(128) void ppu0010_mega_mhc_tc01_finish(deep_gemm::mhc::Args args) {{
+    deep_gemm::mhc::ppu0010_mega_mhc_tc01_coeff_device<{},{},{},{}>(args);
 }}
 )", c.hidden, c.splits, c.iterations, c.shifted);
         if (c.tc01) return fmt::format(R"(
 #include <deep_gemm/impls/ppu0010_mega_mhc_tc01.cuh>
 extern "C"
-__global__ __launch_bounds__(128) void ppu_mega_mhc_tc01(deep_gemm::mhc::Args args) {{
-    deep_gemm::mhc::ppu_mega_mhc_tc01_device<{},{},{},{}>(args);
+__global__ __launch_bounds__(128) void ppu0010_mega_mhc_tc01(deep_gemm::mhc::Args args) {{
+    deep_gemm::mhc::ppu0010_mega_mhc_tc01_device<{},{},{},{}>(args);
 }}
 )", c.hidden, c.splits, c.tc01_round_b, c.tc01_stages);
         if (c.phase == MegaMhcPhase::FnBf16) return fmt::format(R"(
 #include <deep_gemm/impls/ppu0010_mega_mhc_tc01.cuh>
 extern "C"
-__global__ __launch_bounds__(256) void ppu_mega_mhc_fn_bf16(deep_gemm::mhc::Args args) {{
-    deep_gemm::mhc::ppu_mega_mhc_fn_bf16_device<{}>(args);
+__global__ __launch_bounds__(256) void ppu0015_mega_mhc_fn_bf16(deep_gemm::mhc::Args args) {{
+    deep_gemm::mhc::ppu0015_mega_mhc_fn_bf16_device<{}>(args);
 }}
 )", c.hidden);
         if (c.decode_k_warps > 0) {
             const auto spec = fmt::format(
-                "ppu_mega_mhc_decode_device<{},{},{},{},{},{},{},{},{},{}>",
+                "ppu0015_mega_mhc_decode_device<{},{},{},{},{},{},{},{},{},{}>",
                 c.hidden, c.splits, c.tile_m, c.decode_k_warps,
                 c.tail_rows, c.store_bf16, c.store_fp8,
                 c.shared_sf_block_m, c.per_token_fp8, c.store_fp4);
@@ -96,7 +96,7 @@ __global__ __launch_bounds__({}) void {}(deep_gemm::mhc::Args args) {{
                     (((c.store_fp8 && c.per_token_fp8) || (c.store_fp4 && !c.store_fp8)) ? 128 : 64);
                 const int finish_min_blocks = use_256_triple ? 4 : 8;
                 const auto spec = fmt::format(
-                    "ppu_mega_mhc_prefill_finish_device<{},{},{},{},{},{},{},{},{}>",
+                    "ppu0015_mega_mhc_prefill_finish_device<{},{},{},{},{},{},{},{},{}>",
                     c.hidden, c.splits, c.iterations, c.tail_rows,
                     c.store_bf16, c.store_fp8, c.shared_sf_block_m, c.per_token_fp8, c.store_fp4);
                 return fmt::format(R"(
@@ -108,7 +108,7 @@ __global__ __launch_bounds__({}, {}) void {}(deep_gemm::mhc::Args args) {{
 )", finish_threads, finish_min_blocks, kernel_name(c), spec);
             }
             const auto spec = fmt::format(
-                "ppu_mega_mhc_prefill_main_device<{},{},{},{}>",
+                "ppu0015_mega_mhc_prefill_main_device<{},{},{},{}>",
                 c.hidden, c.splits, c.iterations, c.tail_rows);
             return fmt::format(R"(
 #include <deep_gemm/impls/ppu0010_mega_mhc_tc01.cuh>
@@ -120,7 +120,7 @@ __global__ __launch_bounds__(128, 8) void {}(deep_gemm::mhc::Args args) {{
         }
         if (c.single && c.local && c.compact_k && c.shifted && c.tile_m == 64 && c.task_splits == 1 && !c.fn_bf16) {
             const auto spec = fmt::format(
-                "ppu_mega_mhc_decode_tm64_device<{},{},{},{},{},{},{},{},{}>",
+                "ppu0015_mega_mhc_decode_tm64_device<{},{},{},{},{},{},{},{},{}>",
                 c.hidden, c.splits, c.iterations, c.tail_rows,
                 c.store_bf16, c.store_fp8, c.shared_sf_block_m, c.per_token_fp8, c.store_fp4);
             return fmt::format(R"(
@@ -134,12 +134,12 @@ __global__ __launch_bounds__(128, 6) void {}(deep_gemm::mhc::Args args) {{
         std::string specialization;
         if (c.single) {
             specialization = fmt::format(
-                "ppu_mega_mhc_device<{},{},{},false,true,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}>",
+                "ppu0015_mega_mhc_device<{},{},{},false,true,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}>",
                 c.hidden, c.splits, c.iterations, c.local, c.tile_m, c.task_splits,
                 c.tail_rows, c.tail_tokens, c.vector_coefficients,
                 c.store_bf16, c.store_fp8, c.shared_sf_block_m, c.per_token_fp8, c.shifted, c.stream_chunk, c.compact_k, c.per_group_barrier, c.fn_bf16, c.store_fp4);
         } else {
-            specialization = fmt::format("ppu_mega_mhc_device<{},{},{},{},false,false,32,2,false,false,true,{},{},{},{},{},0,false,false,false,{}>",
+            specialization = fmt::format("ppu0015_mega_mhc_device<{},{},{},{},false,false,32,2,false,false,true,{},{},{},{},{},0,false,false,false,{}>",
                                          c.hidden, c.splits, c.iterations, c.full_rows,
                                          c.store_bf16, c.store_fp8, c.shared_sf_block_m, c.per_token_fp8, c.shifted, c.store_fp4);
         }
@@ -172,14 +172,14 @@ __global__ __launch_bounds__({}{}) void {}(deep_gemm::mhc::Args args) {{
 
 struct PreparedMegaMhc {
     std::shared_ptr<KernelRuntime> runtime;
-    MegaMhcRuntime::Args args;
+    PPU0015_MegaMhcRuntime::Args args;
 };
 
-static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
+static PreparedMegaMhc prepare_mega_mhc(PPU0015_MegaMhcRuntime::Args args, int num_sms,
                                        int physical_num_sms, bool cooperative_supported) {
     static auto mhc_compiler = LazyInit<HGCCCompiler>([]() { return std::make_shared<HGCCCompiler>(); });
-    auto name = MegaMhcRuntime::kernel_name(args.config);
-    auto runtime = mhc_compiler->build(name, MegaMhcRuntime::generate(args));
+    auto name = PPU0015_MegaMhcRuntime::kernel_name(args.config);
+    auto runtime = mhc_compiler->build(name, PPU0015_MegaMhcRuntime::generate(args));
     if (args.config.single && args.config.phase == MegaMhcPhase::Main && cooperative_supported &&
         !(args.config.fn_bf16 && !args.config.local)) {
         int resident_blocks = 0;
@@ -208,8 +208,8 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
         args.config.compact_k = false;
         args.config.per_group_barrier = false;
         args.config.vector_coefficients = args.kernel_args.tokens != 1248;
-        name = MegaMhcRuntime::kernel_name(args.config);
-        runtime = mhc_compiler->build(name, MegaMhcRuntime::generate(args));
+        name = PPU0015_MegaMhcRuntime::kernel_name(args.config);
+        runtime = mhc_compiler->build(name, PPU0015_MegaMhcRuntime::generate(args));
         int fallback_resident_blocks = 0;
 #if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
         DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -358,7 +358,7 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
     kernel_args.fn_bf16 = plan.config.fn_bf16
         ? reinterpret_cast<__ppu_bfloat16*>(static_cast<uint8_t*>(scratch.data_ptr()) + fn_bf16_offset)
         : nullptr;
-    MegaMhcRuntime::Args args{plan.config, plan.launch_args, kernel_args};
+    PPU0015_MegaMhcRuntime::Args args{plan.config, plan.launch_args, kernel_args};
     const int num_sms = plan.num_sms;
     const auto* prop = at::cuda::getCurrentDeviceProperties();
     std::array<PreparedMegaMhc, 3> kernels;
@@ -412,7 +412,7 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
     }
     auto profiling_guard = show_gemm_ut(dg_prof_params);
     for (int i = 0; i < num_kernels; ++i)
-        MegaMhcRuntime::launch(kernels[i].runtime, kernels[i].args);
+        PPU0015_MegaMhcRuntime::launch(kernels[i].runtime, kernels[i].args);
 }
 
 } // namespace deep_gemm

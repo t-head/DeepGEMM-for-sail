@@ -31,7 +31,7 @@ public:
 #include <deep_gemm/impls/ppu0010_bf16_mega_gate.cuh>
 static_assert(sizeof(deep_gemm::mega_gate_layout::KernelArgs) == {}, "Mega Gate argument layout mismatch");
 extern "C" __global__ __launch_bounds__({})
-void ppu_bf16_mega_gate(deep_gemm::mega_gate_layout::KernelArgs args) {{
+void ppu0010_bf16_mega_gate(deep_gemm::mega_gate_layout::KernelArgs args) {{
     deep_gemm::ppu_bf16_mega_gate_impl<
         {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {},
@@ -106,7 +106,7 @@ inline HgtxRangeGuard profile_mega_gate(
     return show_gemm_ut(params);
 }
 
-inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weight,
+inline void ppu0010_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weight,
         const std::optional<torch::Tensor>& bias, const std::optional<torch::Tensor>& image_bias,
         const std::optional<torch::Tensor>& image_token_mask, const std::optional<torch::Tensor>& mask,
         const std::optional<torch::Tensor>& fix_routing_mask, const std::optional<torch::Tensor>& force_random,
@@ -129,8 +129,8 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
         routing, nullptr, nullptr, uint32_t(tokens)};
     const int sms = device_runtime->get_num_sms();
     const auto config = get_ppu_arch() == AC_PPU0010 && !single_producer
-        ? mega_gate::get_sm80_mega_gate_config(tokens, hidden, experts, sms, topk, bias && !image_token_mask)
-        : mega_gate::get_sm89_mega_gate_config(tokens, hidden, experts, sms, topk, single_producer,
+        ? mega_gate::get_ppu0010_mega_gate_config(tokens, hidden, experts, sms, topk, bias && !image_token_mask)
+        : mega_gate::get_ppu0010_mega_gate_config(tokens, hidden, experts, sms, topk, single_producer,
                                                kernel_args, score, round_logits_to_bf16);
     const auto& [num_sms, m, n, k, wm, wn, stages, smem] = config.gemm;
     const int blocks = (tokens + m - 1) / m;
@@ -150,11 +150,11 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
     args.round_logits_to_bf16 = round_logits_to_bf16;
     // Devices or CU budgets that cannot hold a producer group use one CTA per token tile.
     if (producers > 1 and !cooperative) {
-        ppu_bf16_mega_gate(x, weight, bias, image_bias, image_token_mask, mask, fix_routing_mask, force_random,
+        ppu0010_bf16_mega_gate(x, weight, bias, image_bias, image_token_mask, mask, fix_routing_mask, force_random,
                           routing, tokens, hidden, experts, topk, use_shared_as_routed, num_shared_experts, scoring_func, true, round_logits_to_bf16);
         return;
     }
-    auto kernel = compiler->build("ppu_bf16_mega_gate", PPUMegaGateRuntime::generate(args));
+    auto kernel = compiler->build("ppu0010_bf16_mega_gate", PPUMegaGateRuntime::generate(args));
     if (producers > 1) {
         const auto capacity_for_kernel = [&] {
             return PPUMegaGateRuntime::resident_blocks_per_cu(kernel->kernel, args.launch_args) * sms;
@@ -164,13 +164,13 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
         int capacity = capacity_for_kernel();
         if (!args.persistent and launch_blocks > capacity) {
             args.persistent = true;
-            kernel = compiler->build("ppu_bf16_mega_gate", PPUMegaGateRuntime::generate(args));
+            kernel = compiler->build("ppu0010_bf16_mega_gate", PPUMegaGateRuntime::generate(args));
             capacity = capacity_for_kernel();
         }
         if (args.persistent) {
             const int resident_groups = std::min(blocks, capacity / producers);
             if (resident_groups == 0) {
-                ppu_bf16_mega_gate(x, weight, bias, image_bias, image_token_mask, mask, fix_routing_mask, force_random,
+                ppu0010_bf16_mega_gate(x, weight, bias, image_bias, image_token_mask, mask, fix_routing_mask, force_random,
                                   routing, tokens, hidden, experts, topk, use_shared_as_routed, num_shared_experts, scoring_func, true, round_logits_to_bf16);
                 return;
             }

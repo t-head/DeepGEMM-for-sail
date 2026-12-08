@@ -13,7 +13,7 @@ namespace cutlass::gemm::kernel {
 // ============================================================================
 // FP4 Paged MQA Logits Kernel
 // ============================================================================
-// Key differences from FP8 PPUPagedMqaLogits:
+// Key differences from FP8 PPU0010_PagedMqaLogits:
 //   - ElementQK is uint8_t (packed FP4, 2 elements per byte)
 //   - kHeadDim is the *packed* dimension (original_head_dim / 2 = 64)
 //   - Additional q_sf (Q scale factor, uint8 e8m0) parameter
@@ -45,7 +45,7 @@ template <typename ElementQK, typename ElementAcc, typename ElementLogits, typen
           uint32_t kHeadDim, uint32_t PAGE_KV, uint32_t SPLIT_KV, uint32_t BLOCK_KV, uint32_t WARP_KV,
           uint32_t kNumQStages, uint32_t kNumKVStages,
           bool SPLIT_MBLOCK, uint32_t kScaleMode = deep_gemm::kScaleModeWeights, bool kGrouped = false, typename TableOffset = uint32_t>
-class PPUPagedMqaLogitsFP4 {
+class PPU0015_PagedMqaLogitsFP4 {
 public:
     static_assert(cute::is_same_v<ElementLogits, __ppu_bfloat16>, "FP4 paged MQA requires BF16 output");
     static_assert(PAGE_KV == 32 || (PAGE_KV > 0 && PAGE_KV % BLOCK_KV == 0),
@@ -1204,8 +1204,8 @@ template <typename Q, typename Acc, typename Out, typename W, uint32_t BQ, uint3
           uint32_t D, uint32_t Page, uint32_t Split, uint32_t BK, uint32_t WK,
           uint32_t SQ, uint32_t SK, bool SplitM, uint32_t Scale,
           uint32_t WorkersPerCU, typename TableOffset = uint32_t>
-class PPUGroupedPagedMqaLogitsFP4 {
-    using Kernel = PPUPagedMqaLogitsFP4<Q, Acc, Out, W, BQ, H, D,
+class PPU0015_GroupedPagedMqaLogitsFP4 {
+    using Kernel = PPU0015_PagedMqaLogitsFP4<Q, Acc, Out, W, BQ, H, D,
         Page, Split, BK, WK, SQ, SK, SplitM, Scale, true, TableOffset>;
 public:
     using Params = typename Kernel::Params;

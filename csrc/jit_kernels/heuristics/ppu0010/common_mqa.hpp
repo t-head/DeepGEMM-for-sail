@@ -48,8 +48,8 @@ static std::string select_stride_k_type(int aligned_seq_len, int aligned_seq_len
     return product < (1LL << 32) ? "uint32_t" : "uint64_t";
 }
 
-// Dynamic shared memory of the non-paged kernel, mirroring `PPUMqaLogits::SharedStorage` (and
-// `PPUMqaLogitsFP4::SharedStorage` when `is_fp4`):
+// Dynamic shared memory of the non-paged kernel, mirroring `PPU0010_MqaLogits::SharedStorage` (and
+// `PPU0015_MqaLogitsFP4::SharedStorage` when `is_fp4`):
 //   smem_k / smem_q (values) + smem_k_scales + [smem_q_sf, FP4 only] + smem_weight
 // Both flavours store 4 bytes per KV row scale (`float` vs packed `uint32_t` e8m0); FP4 adds a
 // per-Q-row scale on top.
@@ -145,7 +145,7 @@ static PagedTile get_fp4_varlen_tile(int num_heads) {
             Config::kSplitMBlock, static_cast<int>(Config::blocks_per_cu(num_heads))};
 }
 
-// Dynamic shared memory of the paged kernel, mirroring `PPUPagedMqaLogits::SharedStorage`.
+// Dynamic shared memory of the paged kernel, mirroring `PPU0010_PagedMqaLogits::SharedStorage`.
 // NOTES: the M extent is `split_kv` (all math warp groups), not `block_kv` -- verified against
 // `SharedStorageSize`, and the generated code carries a `static_assert` to keep it honest.
 static int get_paged_smem_config(const PagedTile& tile, int block_n, int head_dim,
@@ -347,7 +347,7 @@ static MqaLogitsConfig select_fp4_avg_tile(int seq_len_q, int seq_len_k,
         ? tile_q32_kv128_s3 : tile_q32_kv128_s4;
 }
 
-// Group a full or half warp's M blocks; 16 mirrors PPUMqaLogitsFP4::InstM.
+// Group a full or half warp's M blocks; 16 mirrors PPU0015_MqaLogitsFP4::InstM.
 static int get_fp4_avg_m_block_group(int seq_len_q, int num_sms,
                                      bool is_compressed, const MqaLogitsConfig& config) {
     const int m_blocks = config.warp_kv / 16;

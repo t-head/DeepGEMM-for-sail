@@ -19,7 +19,7 @@ template <uint32_t SHAPE_N_, uint32_t SHAPE_K_,
           uint32_t kKTilesPerFlag_ = 0,
           uint32_t kNumTopK_ = 1,
           class Dispatch_ = void>
-struct SM80MegaMoEScheduler {
+struct PPU0010_MegaMoEScheduler {
     using Dispatch = Dispatch_;
     static constexpr uint32_t SHAPE_N = SHAPE_N_;
     static constexpr uint32_t SHAPE_K = SHAPE_K_;
@@ -73,7 +73,7 @@ struct SM80MegaMoEScheduler {
     }
 
 #if defined(__HGGC__)
-    CUTLASS_DEVICE explicit SM80MegaMoEScheduler(Params const& params_, const int warp_group_id = 0)
+    CUTLASS_DEVICE explicit PPU0010_MegaMoEScheduler(Params const& params_, const int warp_group_id = 0)
         : params(params_), current_iter(warp_group_id) {
         if constexpr (kIsFusedDispatch)
             round_generation = comm::next_dispatch_generation(params_.sym_buffer);

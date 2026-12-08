@@ -15,7 +15,7 @@ template <typename ElementQK, typename ElementAcc, typename ElementLogits, typen
           typename StrideKType = uint32_t,
           bool kIsCompressedLogits = false,
           uint32_t kScaleMode = deep_gemm::kScaleModeWeights>
-class PPUMqaLogits {
+class PPU0010_MqaLogits {
   static_assert(cute::is_same_v<StrideKType, uint32_t> || cute::is_same_v<StrideKType, uint64_t>,
                 "StrideKType must be uint32_t or uint64_t");
 public:

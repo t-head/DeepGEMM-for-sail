@@ -9,7 +9,7 @@ namespace cutlass::gemm::kernel {
 // ============================================================================
 // FP4 (Non-Paged) MQA Logits Kernel
 // ============================================================================
-// Key differences from PPUMqaLogits (FP8):
+// Key differences from PPU0010_MqaLogits (FP8):
 //   - ElementQK is uint8_t (packed FP4, 2 elements per byte)
 //   - kHeadDim is the *packed* dimension (original_head_dim / 2 = 64)
 //   - Additional q_sf (Q scale factor, uint32_t packed from uint8 e8m0) parameter
@@ -28,7 +28,7 @@ template <typename ElementQK, typename ElementAcc, typename ElementLogits, typen
           uint32_t kScaleMode = deep_gemm::kScaleModeWeights,
           int kMBlockGroup = 1,
           bool kQOwnerEpilogue = false, bool kBalanceOutputTiles = false>
-class PPUMqaLogitsFP4 {
+class PPU0015_MqaLogitsFP4 {
 public:
     static_assert(cute::is_same_v<ElementQK, uint8_t>, "FP4 MQA logits requires uint8_t ElementQK");
     static_assert(kHeadDim == 64, "FP4 packed head_dim must be 64 (original 128 / 2)");

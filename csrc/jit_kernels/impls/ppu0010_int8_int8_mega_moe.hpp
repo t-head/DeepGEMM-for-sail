@@ -227,7 +227,7 @@ public:
         return fmt::format(R"(
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #include <deep_gemm/impls/ppu0010_int8_mega_moe_dispatch.cuh>
-using Kernel = deep_gemm::sm80::MegaMoECopyKernel<{},{},{},{},{},{},{},{},{}>;
+using Kernel = deep_gemm::ppu0010::MegaMoECopyKernel<{},{},{},{},{},{},{},{},{}>;
 static_assert(Kernel::SharedStorageSize == {});
 static_assert(sizeof(Kernel::Arguments) == {});
 extern "C" __global__ __launch_bounds__({}) void megamoe_int8_dispatch_copy(

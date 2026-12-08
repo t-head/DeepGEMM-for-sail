@@ -9,7 +9,7 @@
 #include <deep_gemm/scheduler/mega_moe_common.cuh>
 #include <deep_gemm/comm/barrier.cuh>
 
-namespace deep_gemm::sm80 {
+namespace deep_gemm::ppu0010 {
 
 using mega_moe_common::CopyRankMetadataShared;
 
@@ -137,4 +137,4 @@ struct MegaMoECopyKernel {
     }
 };
 
-}  // namespace deep_gemm::sm80
+}  // namespace deep_gemm::ppu0010

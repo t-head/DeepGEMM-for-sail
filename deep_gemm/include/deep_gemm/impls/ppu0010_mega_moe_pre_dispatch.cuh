@@ -142,7 +142,7 @@ __global__ void mega_moe_pre_dispatch(
     const uint32_t warp = tid / 32;
     const uint32_t lane = tid % 32;
     if (token >= num_tokens) {
-        mega_moe::detail::invalidate_unused_routes<TopK>(ids, weights, num_tokens, capacity, num_tokens);
+        ppu0015_mega_moe::detail::invalidate_unused_routes<TopK>(ids, weights, num_tokens, capacity, num_tokens);
         return;
     }
 

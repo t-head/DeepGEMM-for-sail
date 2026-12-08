@@ -304,18 +304,18 @@ public:
                 per_kernel_flags += " -Xllvm -ppu-pref-fma-reuse=true"
                                     " -Xllvm -ppu-pref-mma-reuse=true";
             }
-            if (name == "attention_mqa_logits_fp4" ||
-                name == "attention_paged_mqa_logits_fp4_grouped") {
+            if (name == "ppu0010_attention_mqa_logits_fp4" ||
+                name == "ppu0010_attention_paged_mqa_logits_fp4_grouped") {
                 per_kernel_flags += " -Xllvm -ppu-force-vregrr=true";
             }
             if (name.find("w4a16") != std::string::npos || name.find("w4a8_nvfp4") != std::string::npos) {
                 per_kernel_flags += " -Xllvm -sort-copy-before-coalesce";
             }
         } else if (get_ppu_arch() == AC_PPU0010) {
-            if (name.rfind("megamoe_int8_", 0) == 0 or name == "ppu_bf16_mega_gate")
+            if (name.rfind("megamoe_int8_", 0) == 0 or name == "ppu0010_bf16_mega_gate")
                 per_kernel_flags += " -Xllvm -ppu-simt-branch=false";
         }
-        if (name == "ppu_mega_mhc_single")
+        if (name == "ppu0015_mega_mhc_single")
             per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true"
                                 " -Xllvm -ppu-pref-fma-reuse=true"
                                 " -Xllvm -ppu-pref-mma-reuse=true";
@@ -389,7 +389,7 @@ public:
                 opts_insert({
                     "--ppu-arch=ppu001",
                 });
-                if (name.find("megamoe_int8_") == 0 or name == "ppu_bf16_mega_gate")
+                if (name.find("megamoe_int8_") == 0 or name == "ppu0010_bf16_mega_gate")
                     opts_insert({"--ppu-tuning-options=-ppu-simt-branch=false"});
             } else if (arch == AC_PPU0015) {
                 opts_insert({

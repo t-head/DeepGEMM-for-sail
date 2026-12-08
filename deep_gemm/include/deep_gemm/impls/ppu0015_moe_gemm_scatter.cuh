@@ -5,7 +5,7 @@
 #include <ppu_include.hpp>
 
 // BF16 routing and overlap epilogue shared by both FP8 weight layouts.
-namespace deep_gemm::mega_moe::detail {
+namespace deep_gemm::ppu0015_mega_moe::detail {
 
 __device__ __forceinline__ uint4 scatter_load_bf16x8(
     const float4* ptr) {
@@ -25,9 +25,9 @@ __device__ __forceinline__ uint4 scatter_load_bf16x8_shared(
 #endif
 }
 
-} // namespace deep_gemm::mega_moe::detail
+} // namespace deep_gemm::ppu0015_mega_moe::detail
 
-namespace deep_gemm::mega_moe::detail {
+namespace deep_gemm::ppu0015_mega_moe::detail {
 template <
     bool kUsePaddedValidRows = false,
     bool kCheckPackedRoutes = true>
@@ -196,7 +196,7 @@ struct Bf16MoeScatter {
       for (uint32_t vector = lane;
            vector < kNVecs; vector += 32) {
         const uint4 payload =
-            mega_moe::detail::scatter_load_bf16x8(
+            ppu0015_mega_moe::detail::scatter_load_bf16x8(
                 src_base + vector);
 #if __HGGC_ARCH__ == 150
         if (rank != params.rank_idx) {
@@ -258,7 +258,7 @@ struct Bf16MoeScatter {
       for (uint32_t vector = lane;
            vector < kNVecs; vector += 32) {
         const uint4 payload =
-            mega_moe::detail::scatter_load_bf16x8_shared(
+            ppu0015_mega_moe::detail::scatter_load_bf16x8_shared(
                 src_base + vector);
 #if __HGGC_ARCH__ == 150
         if (rank != params.rank_idx) {
@@ -588,4 +588,4 @@ private:
   SharedStorage& shared_storage_;
 };
 
-} // namespace deep_gemm::mega_moe::detail
+} // namespace deep_gemm::ppu0015_mega_moe::detail

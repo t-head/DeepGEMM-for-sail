@@ -38,7 +38,7 @@ public:
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu0015_mega_moe_combine.cuh>
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe::detail::sm89_mega_moe_barrier_reduce<{}, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_mega_moe::detail::ppu0015_mega_moe_barrier_reduce<{}, {}, {}, {}>);
 }}
 )", info.num_topk, info.fp8, info.scaled, args.launch_args.block_dim.x);
     }

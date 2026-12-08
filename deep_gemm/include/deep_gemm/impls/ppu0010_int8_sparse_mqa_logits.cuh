@@ -12,7 +12,7 @@ namespace SML = deep_gemm::sparse_mqa_logits;
 // PPU0010-only INT8 sparse MQA. Non-paged physical indices are token offsets (including
 // unaligned ks); paged physical indices are sparse-block offsets in the page pool.
 // Q scales have already been folded into the BF16 per-head weights. The MMA and
-// BF16 epilogue match PPUMqaLogits; only the KV gather and output slots differ.
+// BF16 epilogue match PPU0010_MqaLogits; only the KV gather and output slots differ.
 template <typename ElementQK, typename ElementAcc, typename ElementLogits, typename ElementWeights,
           int BLOCK_QH, int BLOCK_KV, int WARP_QH, int WARP_KV, int kNumQStages, int kNumKVStages,
           uint32_t SPARSE_BLOCK_KV, uint32_t kNumSlots, bool kIsPaged = false, uint32_t PAGE_KV = 0>
