@@ -11,6 +11,7 @@
 #include <deep_gemm/layout/routed_moe.cuh>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
+#include <deep_gemm/comm/rank_barrier.cuh>
 #include <deep_gemm/comm/routed_moe_barrier.cuh>
 
 namespace deep_gemm::mega_moe::detail {
@@ -235,6 +236,9 @@ CUTLASS_DEVICE void dispatch_handshake(
         // metadata/count stores before count exchange and release signals.
         __syncthreads();
     } else {
+        // Release each writer's remote stores before CTA 0 signals peers.
+        // CTA 0 releases its own stores below, after publishing counts.
+        if (cta_idx != 0) comm::fence_route_writes();
         comm::grid_sync<kNumCTAs, /*kGridSyncIndex=*/0,
                     /*kPollBackoffCycles=*/0>(
             workspace, cta_idx, thread_idx, block_sync);
@@ -258,15 +262,19 @@ CUTLASS_DEVICE void dispatch_handshake(
                     dst_rank_idx),
                 recv_status);
         }
-    }
-    __syncthreads();
 
-    // Routing stores already rendezvoused above; only CTA0 subsequently
-    // publishes counts, ordered by its block barrier before rank signaling.
-    comm::cross_rank_barrier<
-        kNumRanks, kNumCTAs, kNumThreads, /*idx=*/0, /*tag=*/0>(
-        workspace, sym_buffer, cta_idx, thread_idx, block_sync,
-        false, true);
+        static_assert(kNumRanks <= kNumThreads);
+        auto* arrivals = static_cast<layout::RoutedMoESignals*>(workspace.base)->dispatch_arrivals;
+        // Only this rank writes its own slot. The intervening combine barrier
+        // prevents the next dispatch from overtaking this one. Zero means unused.
+        const uint32_t next = static_cast<const volatile uint32_t*>(arrivals)[sym_buffer.rank_idx] + 1u;
+        const uint32_t generation = next ? next : 1u;
+        comm::fence_route_writes();
+        comm::rank_arrive<kNumRanks>(sym_buffer, arrivals, generation);
+        comm::rank_barrier<kNumRanks>(arrivals, generation);
+        tix::fence_acq_rel_sys();
+    }
+    comm::grid_sync<kNumCTAs>(workspace, cta_idx, thread_idx, block_sync);
 }
 
 }  // namespace deep_gemm::mega_moe::detail
