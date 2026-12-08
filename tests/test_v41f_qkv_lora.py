@@ -75,6 +75,78 @@ def test_v41f_qkv_lora_uniform_fp8(m, skip_slot_zero):
              skip_slot_zero=skip_slot_zero, check_replay=True)
 
 
+@pytest.mark.parametrize("with_indexer", [False, True])
+@torch.inference_mode()
+def test_packet_qkv_rotated_q8_replay(with_indexer):
+    require_m890()
+    from test_q_b import rope_reference
+
+    m, main = 256, 32768
+    g = torch.Generator().manual_seed(1917)
+
+    def operand(rows, cols):
+        return tuple(t.cuda() for t in fp8_operand((rows, cols), g))
+
+    x, weight_a = operand(m, 5120), operand(1792, 5120)
+    weight_b = operand(main + (4096 if with_indexer else 0), 1280)
+    packet = deep_gemm.prepare_q_b_packet_weights(weight_b[0][:main], weight_b[1][:main])
+    if with_indexer:
+        packet = (
+            torch.cat((packet[0].view(torch.uint8), weight_b[0][main:].view(torch.uint8)))
+            .view(torch.float8_e4m3fn),
+            torch.cat((packet[1], weight_b[1][main:])),
+        )
+
+    q_norm = torch.ones(1280, dtype=torch.bfloat16, device="cuda")
+    kv_norm = torch.ones(512, dtype=torch.bfloat16, device="cuda")
+    positions = torch.arange(m, dtype=torch.int32, device="cuda")
+    angles = positions.float()[:, None] * torch.linspace(0.001, 0.03, 32, device="cuda")
+    rope = torch.cat((angles.cos(), angles.sin()), dim=1)
+    slots = positions.clone()
+    slots[-2], slots[-1] = -1, m
+    q = torch.empty((m, main), dtype=torch.bfloat16, device="cuda")
+    q8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
+    kv = torch.empty((16, 16, 1, 512), dtype=q8.dtype, device="cuda")
+    kv_q8 = torch.empty_like(kv)
+    idx = torch.empty((m, 4096), dtype=q.dtype, device="cuda") if with_indexer else None
+    idx_q8 = torch.empty_like(idx) if with_indexer else None
+
+    def project(out, cache, index):
+        deep_gemm.experimental.v41f_qkv_lora_uniform_fp8_packet_q_b(
+            x, weight_a, packet, q_norm, kv_norm, positions, rope, slots, out, cache,
+            1e-6, skip_slot_zero=True, index_q=index,
+        )
+
+    def reset():
+        kv.view(torch.uint8).fill_(0xA5)
+        kv_q8.view(torch.uint8).fill_(0xA5)
+
+    def check():
+        ref = rope_reference(q, positions, rope)
+        assert torch.equal(q8.view(torch.uint8).cpu(), ref.view(torch.uint8))
+        assert torch.equal(kv.view(torch.uint8), kv_q8.view(torch.uint8))
+        cache_bytes = kv_q8.view(torch.uint8).view(m, 512)
+        assert (cache_bytes[[0, m - 2, m - 1]] == 0xA5).all()
+        assert (cache_bytes[1 : m - 2] != 0xA5).any()
+        if with_indexer:
+            assert torch.equal(idx, idx_q8)
+
+    reset()
+    project(q, kv, idx)
+    project(q8, kv_q8, idx_q8)
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        project(q8, kv_q8, idx_q8)
+    x[0].view(torch.uint8).copy_(x[0].view(torch.uint8).flip(0))
+    positions.add_(17).remainder_(m)
+    slots.copy_(slots.roll(7))
+    reset()
+    project(q, kv, idx)
+    graph.replay()
+    check()
+
+
 def test_v41f_qkv_lora_mega_mhc():
     require_m890()
     run_case(129, 36864, cos_rows=73, cache_pages=10, slots_per_page=17,

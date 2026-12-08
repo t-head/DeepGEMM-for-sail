@@ -84,8 +84,7 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
     const bool split_index = index_out != nullptr;
     const int n = split_index ? 36864 : 32768;
     constexpr int k = 1280;
-    TORCH_CHECK(!split_index || (!native_q8 && !configs),
-                "Combined packet Q-B currently supports BF16 output and automatic tiling");
+    TORCH_CHECK(!split_index || !configs, "Combined packet Q-B requires automatic tiling");
     int num_sms = get_num_sms();
     bool from_lut = false;
     auto [ns, bm, bn, bk, wm, wn, stages, smem] = deep_gemm_int8::get_best_configs(

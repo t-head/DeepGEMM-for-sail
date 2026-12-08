@@ -262,7 +262,7 @@ inline void run_v41f_qkv_lora(
         log_v41f_projection("B", plan.q_b);
     }
 
-    const auto projected = torch::empty({m, kProjectionWidth}, q.options());
+    const auto projected = torch::empty({m, kProjectionWidth}, q.options().dtype(torch::kBFloat16));
     const auto q_a = torch::empty({m, kV41QRank}, x.first.options());
     const auto q_a_scale = torch::empty({m, 1}, x.second.options());
     const auto rows = make_v41f_qkv_rows_args(projected, q_norm_weight, kv_norm_weight,
@@ -276,8 +276,11 @@ inline void run_v41f_qkv_lora(
         launch_v41f_qkv_rows(rows, use_fp32_rows, uniform_fp8);
     }
     if (packet_q_b) {
+        const bool native_q8 = q.scalar_type() == torch::kFloat8_e4m3fn;
         launch_fp8_q_b(q_a, q_a_scale, q_b_weight.first, q_b_weight.second, q,
-                      nullptr, nullptr, /*native_q8=*/false, std::nullopt, index_q);
+                      native_q8 ? positions.data_ptr<int32_t>() : nullptr,
+                      native_q8 ? cos_sin.data_ptr<float>() : nullptr,
+                      native_q8, std::nullopt, index_q);
     } else {
         launch_v41f_projection({q_a, q_a_scale}, q_b_weight, q, plan.q_b);
     }

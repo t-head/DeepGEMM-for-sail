@@ -162,6 +162,14 @@ must not overlap. The QKV-A projection, row processing, and 512-byte SWA store a
 identical to `v41f_qkv_lora_uniform_fp8`. Pass ordinary projected-order
 weights to the original uniform-FP8 entry point.
 
+For a native FP8 attention reader, supply a contiguous E4M3FN `q[M,32768]`
+buffer to the packet variant. Q-B then applies interleaved RoPE and writes
+unit-scale E4M3FN directly in the same packet order. This mode preserves
+BF16 rounding before and after RoPE. Every Q row reads the supplied position,
+so all `positions` must index `cos_sin`, including rows whose cache writes
+are skipped. The optional `index_q` stays BF16 and unrotated; the uniform
+512-byte KV writes and slot masking are unchanged.
+
 Set `DG_V41F_QKV_LORA_GENERAL=1` to disable tuned tile overrides and dense
 shape-to-tile lookup tables. For Q-B above 128 tokens, the general heuristic
 uses a single M tile where weight loads dominate. At larger M it ranks tiles

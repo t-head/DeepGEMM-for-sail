@@ -34,7 +34,7 @@ CUTLASS_DEVICE uint32_t pack_four(float a, float b, float c, float d) {
 template<bool NativeQ8, bool PacketStore, int BlockM, int BlockN, bool SplitIndex = false>
 class Epilogue {
 public:
-    static_assert(!SplitIndex || (!NativeQ8 && 32768 % BlockN == 0));
+    static_assert(!SplitIndex || 32768 % BlockN == 0);
     static constexpr bool kNativeQ8 = NativeQ8;
     static constexpr bool kSplitIndex = SplitIndex;
     using ElementC = cutlass::bfloat16_t;
@@ -50,7 +50,7 @@ public:
         StrideD dD;
         int32_t const* positions;
         float const* angles;
-        ElementD* ptr_index;
+        cutlass::bfloat16_t* ptr_index;
     };
     using Params = Arguments;
 

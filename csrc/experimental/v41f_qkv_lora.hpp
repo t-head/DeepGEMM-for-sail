@@ -57,7 +57,9 @@ static void v41f_qkv_lora_impl(const ScaledTensor& x, const ScaledTensor& qkv_we
     check_dense(slots, {m}, torch::kInt32, 4, "slots");
     TORCH_CHECK(cos_sin.dim() == 2 && cos_sin.size(0) > 0, "cos_sin must be a nonempty table");
     check_dense(cos_sin, {cos_sin.size(0), 64}, torch::kFloat, 4, "cos_sin");
-    check_dense(q, {m, PacketQB ? 32768 : n}, torch::kBFloat16, 16, "q");
+    const bool native_q8 = PacketQB && q.scalar_type() == torch::kFloat8_e4m3fn;
+    check_dense(q, {m, PacketQB ? 32768 : n},
+                native_q8 ? torch::kFloat8_e4m3fn : torch::kBFloat16, 16, "q");
     if (index_q) {
         check_dense(*index_q, {m, 4096}, torch::kBFloat16, 16, "index_q");
         // Do not allow two individually contiguous views to overlap.
