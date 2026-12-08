@@ -14,6 +14,10 @@
 #include <hggc.h>
 #include <hggc_bf16.h>
 
+#ifndef DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR
+#define DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR 0
+#endif
+
 // Linear2 output: scatter expert results, then reduce TopK contributions after rank synchronization.
 namespace deep_gemm::epilogue {
 
@@ -339,20 +343,43 @@ private:
         auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + (kAddress ? (uint64_t(n_base/256)*256*route_slots+n_base%256) : n_base);
         using Route=std::conditional_t<kAddress,uint64_t,layout::TokenSrcMetadata>;
         Route metadata[kRowsPerSubtile];
-        CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < kRowsPerSubtile; ++i) {
-            const uint32_t row = row_lane + i * kRowsPerIteration;
-            // Compact metadata has no padding after the last expert.
-            // Mask the load itself, not only the later scatter store.
-            metadata[i] = {};
-            if (Full || subtile_m_begin + row < valid_rows) {
-                if constexpr(kAddress && kPacked && (kSmemM==32 || kSmemM==64) && kSmemN==256){
-                    if(cached){
-                        unsigned lane=((subtile_m_begin % (4*kSmemM))/kRowsPerIteration)+i;
-                        metadata[i]=uint64_t(__shfl_sync(0xffffffffu,uint32_t(warp_routes),lane)) |
-                            (uint64_t(__shfl_sync(0xffffffffu,uint32_t(warp_routes>>32),lane))<<32);
+        constexpr bool kPrecompute = DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR && kAddress && kRowsPerSubtile <= 32;
+        if constexpr (kPrecompute) {
+            // Each lane owns one row address. The low bit tags remote writes.
+            const unsigned lane = thread_idx % 32;
+            const unsigned row = row_lane + lane * kRowsPerIteration;
+            uint64_t address = 0;
+            unsigned first_lane = 0;
+            if (cached && kPacked && (kSmemM == 32 || kSmemM == 64) && kSmemN == 256) {
+                address = warp_routes;
+                first_lane = (subtile_m_begin % (4 * kSmemM)) / kRowsPerIteration;
+            } else if (lane < kRowsPerSubtile && (Full || subtile_m_begin + row < valid_rows)) {
+                address = reinterpret_cast<const uint64_t*>(params_.src_info)[global_row + row];
+            }
+            if (!absolute_routes)
+                address += reinterpret_cast<uint64_t>(local_tile_base);
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < kRowsPerSubtile; ++i) {
+                const auto lo = __shfl_sync(0xffffffffu, uint32_t(address), first_lane + i);
+                const auto hi = __shfl_sync(0xffffffffu, uint32_t(address >> 32), first_lane + i);
+                metadata[i] = (uint64_t(hi) << 32) | lo;
+            }
+        } else {
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < kRowsPerSubtile; ++i) {
+                const uint32_t row = row_lane + i * kRowsPerIteration;
+                // Compact metadata has no padding after the last expert.
+                // Mask the load itself, not only the later scatter store.
+                metadata[i] = {};
+                if (Full || subtile_m_begin + row < valid_rows) {
+                    if constexpr(kAddress && kPacked && (kSmemM==32 || kSmemM==64) && kSmemN==256){
+                        if(cached){
+                            unsigned lane=((subtile_m_begin % (4*kSmemM))/kRowsPerIteration)+i;
+                            metadata[i]=uint64_t(__shfl_sync(0xffffffffu,uint32_t(warp_routes),lane)) |
+                                (uint64_t(__shfl_sync(0xffffffffu,uint32_t(warp_routes>>32),lane))<<32);
+                        }else metadata[i] = reinterpret_cast<const Route*>(params_.src_info)[global_row+row];
                     }else metadata[i] = reinterpret_cast<const Route*>(params_.src_info)[global_row+row];
-                }else metadata[i] = reinterpret_cast<const Route*>(params_.src_info)[global_row+row];
+                }
             }
         }
 
@@ -377,7 +404,7 @@ private:
                 if (Full || (row < kSmemM && expert_row < valid_rows)) {
                     __ppu_bfloat16* destination;
                     if constexpr(kAddress) {
-                      if(absolute_routes) destination=reinterpret_cast<__ppu_bfloat16*>(token_info & ~uint64_t(1))+column;
+                      if(kPrecompute || absolute_routes) destination=reinterpret_cast<__ppu_bfloat16*>(token_info & ~uint64_t(1))+column;
                       else destination=reinterpret_cast<__ppu_bfloat16*>(uint64_t(local_tile_base)+(token_info & ~uint64_t(1)))+column;
                     } else {
                     destination=scatter_buffer.map(local_tile_base,token_info.rank_idx);
