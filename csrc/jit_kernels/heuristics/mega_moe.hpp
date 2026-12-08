@@ -29,7 +29,12 @@ namespace deep_gemm::mega {
 inline int expected_expert_rows(int tokens, int topk, int groups, int ranks, int capacity) {
     DG_HOST_ASSERT(tokens >= 0 && topk > 0 && groups > 0 && ranks > 0 && capacity >= 0);
     const int64_t owner_capacity = int64_t(ranks) * capacity;
-    return std::max<int64_t>(1, std::min(owner_capacity, int64_t(tokens) * topk / groups + 1));
+    const auto prop = device_runtime->get_prop();
+    const bool sm80 = prop->major == 8 && prop->minor == 0;
+    const int64_t rows = sm80
+        ? ceil_div<int64_t>(int64_t(tokens) * topk, groups)
+        : int64_t(tokens) * topk / groups + 1;
+    return std::max<int64_t>(1, std::min(owner_capacity, rows));
 }
 
 enum class MmaKind { BF16, MXFP8FP4, MXFP4 };
@@ -285,13 +290,23 @@ static int get_int8_mega_moe_copy_threads(int requested = 0) {
 
 static MegaMoEConfig select_int8_mega_moe(
     int expected_m, int hidden, int intermediate_hidden, int groups, int num_sms, int copy_threads = 0) {
-    const auto select = [&](int n, int k, int min_bn = 0) {
+    const auto select = [&](int n, int k, int min_bn = 0, int min_bm = 0, int max_bm = 0) {
         return make_phase_config(deep_gemm_int8::get_best_configs(
             expected_m, n, k, groups, num_sms, GemmType::MegaMoE, 256,
-            std::nullopt, nullptr, std::nullopt, nullptr, min_bn));
+            std::nullopt, nullptr, std::nullopt, nullptr, min_bn, min_bm, max_bm));
     };
-    const auto up = select(intermediate_hidden * 2, hidden);
-    auto down = select(hidden, intermediate_hidden, 128);
+    const bool sm80 = !is_ppu1v5_device();
+    // Medium/large per-expert batches benefit from 64x256 (3-stage) tiles for L2 weight reuse;
+    // small decode batches keep narrower tiles for CU occupancy.
+    const bool wide_tile = sm80 && expected_m >= 32;
+    const int min_bm = wide_tile ? 64 : 0;
+    const int max_bm = wide_tile ? 64 : 0;
+    const int l1_min_bn = (wide_tile && hidden > 384 && intermediate_hidden * 2 >= 256 &&
+                           (intermediate_hidden * 2) % 256 == 0) ? 256 : 0;
+    const int l2_min_bn = (wide_tile && intermediate_hidden > 384 && hidden >= 256 &&
+                           hidden % 256 == 0) ? 256 : 128;
+    const auto up = select(intermediate_hidden * 2, hidden, l1_min_bn, min_bm, max_bm);
+    auto down = select(hidden, intermediate_hidden, l2_min_bn, min_bm, max_bm);
     const int threads = (up.block_m / up.warp_m) * (up.block_n / up.warp_n) * 32;
     DG_HOST_ASSERT(up.num_stages >= 2 && threads >= 64 && hidden % up.block_k == 0);
     copy_threads = get_int8_mega_moe_copy_threads(copy_threads);
@@ -303,11 +318,14 @@ static MegaMoEConfig select_int8_mega_moe(
     down.smem_size = std::max(down.num_stages * (down.block_m + down.block_n) * down.block_k,
         2 * scatter_rows * down.block_n * int(sizeof(float)));
     DG_HOST_ASSERT(down.smem_size <= 256 * 1024);
-    const int ktpf = aligned_copy_ktpf(hidden, up.block_k, 0);
+    const bool use_opt_ktpf = wide_tile && hidden >= 16 * up.block_k &&
+        int64_t(16) * up.block_k % 512 == 0 && ceil_div(hidden / up.block_k, 16) <= 7;
+    const int ktpf = use_opt_ktpf ? 16 : aligned_copy_ktpf(hidden, up.block_k, 0);
     DG_HOST_ASSERT(ktpf > 0 && int64_t(ktpf) * up.block_k % 512 == 0 &&
                    ceil_div(hidden / up.block_k, ktpf) <= 7);
-    return {{up, select_l1_copy_blocks(expected_m, intermediate_hidden * 2,
-                hidden, groups, up, ktpf, copy_threads / 32), ktpf}, {down}};
+    const int copy_blocks = select_l1_copy_blocks(
+        expected_m, intermediate_hidden * 2, hidden, groups, up, ktpf, copy_threads / 32);
+    return {{up, copy_blocks, ktpf}, {down}};
 }
 
 inline int combine_num_threads(int tokens, int hidden) {

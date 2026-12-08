@@ -38,7 +38,8 @@ struct SM80MegaMoEScheduler {
     static constexpr uint32_t kNumNBlocks = math::ceil_div(SHAPE_N, BLOCK_N);
     // GEMM1 stores gated BF16 with half the MMA output columns.
     static constexpr uint32_t SHAPE_N_OUT = kIsFusedDispatch ? SHAPE_N / 2 : SHAPE_N;
-    static constexpr uint32_t kGroupSpan = 2;
+    static constexpr uint32_t kL1GroupSpan = 8;
+    static constexpr uint32_t kGroupSpan = 8;
 
     using Arguments = std::conditional_t<kIsFusedDispatch,
                                          Int8MegaMoESchedulerArguments, TileSchedulerArguments>;
@@ -93,14 +94,20 @@ struct SM80MegaMoEScheduler {
                 n_block_idx = kNumNBlocks;
                 return false;
             }
-            const uint32_t global_m = next_block_idx / kNumNBlocks;
+            constexpr uint32_t kSpan = kL1GroupSpan;
+            const uint32_t blocks_per_group = kNumNBlocks * kSpan;
+            const uint32_t first_m = (next_block_idx / blocks_per_group) * kSpan;
+            const uint32_t in_group = next_block_idx % blocks_per_group;
+            const uint32_t rows = min(kSpan, num_aligned_m_blocks - first_m);
+            const uint32_t global_m = first_m + (in_group % rows);
+            const uint32_t n_blk = in_group / rows;
             const uint4 entry = (reinterpret_cast<const uint4*>(params.copy_grouped_layout) + 1)[global_m];
             curr_group_idx = entry.x;
             curr_group_m = entry.y;
             curr_cumsum_m = entry.w;
             curr_global_block_m_idx = global_m;
             m_block_idx = global_m - entry.z;
-            n_block_idx = next_block_idx - global_m * kNumNBlocks;
+            n_block_idx = n_blk;
             return true;
         } else {
             return fetch_scatter_work<kGroupSpan>(*this, next_block_idx, m_block_idx, n_block_idx);
