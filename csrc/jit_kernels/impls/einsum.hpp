@@ -80,6 +80,39 @@ static ConfigTuple get_sm89_einsum_config(int m, int n, int k, int groups, int n
     return {num_sms, block_m, block_n, block_k, warp_m, warp_n, stages, smem};
 }
 
+static ConfigTuple get_ppu1v5_fp8_einsum_bf16_config(int m, int n, int k, int groups, int num_sms) {
+    auto baseline = get_sm89_einsum_config(m, n, k, groups, num_sms);
+    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = baseline;
+    if (k < 16 * bk || k % bk != 0 || n % bn != 0)
+        return baseline;
+
+    const auto config = [=](int tile_m, int tile_n, int warp_m, int warp_n, int depth) -> ConfigTuple {
+        return {sms, tile_m, tile_n, bk, warp_m, warp_n, depth,
+                deep_gemm_int8::get_smem_config(depth, k, tile_m, tile_n, bk, 1)};
+    };
+    const int64_t tiles = int64_t(groups) * (n / bn);
+    // A full, wide tile can use more N warps without another wave of CTAs.
+    if (m == bm && wm == bm && wn >= 2 * wm && wn % 32 == 0 &&
+        tiles <= sms && 4 * tiles >= 3 * sms)
+        return config(bm, bn, wm, wn / 2, stages);
+
+    if (bm == wm && wm == wn && bn % (2 * wn) == 0) {
+        const auto narrow = config(bm, bn / 2, wm, wn, stages);
+        const auto shared_per_cu = device_runtime->get_prop()->sharedMemPerMultiprocessor;
+        const auto resident_tiles = int64_t(sms) * int64_t(shared_per_cu / std::get<0>(std::get<7>(narrow)));
+        // Use narrower weight tiles when the device can still run them all in one wave.
+        if (int64_t(groups) * (n / (bn / 2)) <= resident_tiles)
+            return narrow;
+    }
+    if (bm == 128 && bn == 256 && m <= bm && tiles <= sms) {
+        const int short_m = 3 * bm / 4;
+        if (m <= short_m)
+            return config(short_m, bn, short_m / 2, wn, stages - 1);
+        return config(bm, bn, wm, wn, stages - 1);
+    }
+    return baseline;
+}
+
 static std::optional<ConfigTuple> get_ppu1v5_int8_einsum_bf16_config(
     int m, int n, int k, int groups, int num_sms) {
     if (m < 1 || n != 1024 || k != 4096 || (groups != 8 && groups != 16))
@@ -358,6 +391,8 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     const auto& [_, n, __] = get_shape<3>(b);
 
     int num_sms = get_num_sms();
+    const bool tune_bf16_einsum = !kPerTokenOutput && !configs && expr == "bhr,hdr->bhd" &&
+        a.scalar_type() == torch::kFloat8_e4m3fn && d.scalar_type() == torch::kBFloat16 && is_ppu1v5_device();
     ConfigTuple selected_config;
     if (configs.has_value()) {
         auto [ns, bm, bn, bk, wm, wn, nst, _sc] = *configs;
@@ -374,9 +409,13 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
                 d.scalar_type() == torch::kBFloat16
                 ? get_ppu1v5_int8_einsum_bf16_config(m, n, k, groups, num_sms)
                 : std::nullopt;
-            selected_config = tuned ? *tuned : a.scalar_type() == torch::kFloat8_e4m3fn
-                ? get_sm89_einsum_config(m, n, k, groups, num_sms)
-                : deep_gemm_int8::get_best_configs_dense_ppu1v5(m, n, k, groups, num_sms);
+            if (tune_bf16_einsum) {
+                selected_config = get_ppu1v5_fp8_einsum_bf16_config(m, n, k, groups, num_sms);
+            } else {
+                selected_config = tuned ? *tuned : a.scalar_type() == torch::kFloat8_e4m3fn
+                    ? get_sm89_einsum_config(m, n, k, groups, num_sms)
+                    : deep_gemm_int8::get_best_configs_dense_ppu1v5(m, n, k, groups, num_sms);
+            }
         }
     } else {
         selected_config = deep_gemm_int8::get_best_configs(
@@ -476,6 +515,19 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     typename Runtime::GemmKernelParams params =
         Runtime::to_underlying_arguments_rtc(gemm_args, row_values.defined() ? row_values.data_ptr() : nullptr);
 
+    const auto m_tiles = ceil_div<int64_t>(m, block_m);
+    const auto n_tiles = ceil_div<int64_t>(n, block_n);
+    const bool fp8 = dtype == torch::kFloat8_e4m3fn;
+    // One warp can issue both loads when B dominates and M spans one warp.
+    const bool wide_b = fp8 && !register_rows && block_m == warp_m && block_n >= 8 * block_m;
+    const BatchGemmPolicy policy{
+        .single_loader = prefer_single_aiu_loader(block_m, block_n) || wide_b,
+        .single_m_tile = tune_bf16_einsum && m_tiles == 1 && groups * n_tiles <= grid.x,
+        // Traverse M first when several M tiles can reuse each B tile.
+        .m_first = fp8 && !kPerTokenOutput && is_ppu1v5_device() && n_tiles > 1 &&
+                   m_tiles >= 2 * n_tiles && m_tiles <= 2LL * grid.x,
+    };
+
     auto args = typename Runtime::Args{
         .launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
                         "Batched", "Default", kernel_name, false},
@@ -483,7 +535,8 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         .kernel_params = params,
         .type_info = type_info,
         .epilogue_class = epilogue_class,
-        .register_rows = register_rows};
+        .register_rows = register_rows,
+        .policy = policy};
 
     const auto& code = Runtime::generate(args);
     auto runtime = compiler->build(kernel_name, code);
@@ -495,6 +548,12 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     if constexpr (kPerTokenOutput)
         args.launch_args.grid_dim.x = std::min<unsigned>(args.launch_args.grid_dim.x, device_runtime->get_prop()->multiProcessorCount);
     args.launch_args.grid_dim.x *= blocks_per_cu;
+    if (args.policy.single_m_tile) {
+        const unsigned tiles = groups * n_tiles;
+        // Leave a free CTA slot between heads only when all tiles still fit in one wave.
+        const unsigned spaced = tiles + groups - 1;
+        args.launch_args.grid_dim.x = spaced <= grid.x ? spaced : tiles;
+    }
     if (register_rows) {
         const int row_tiles = groups * (n / block_n);
         if (args.launch_args.grid_dim.x < row_tiles) {

@@ -58,7 +58,8 @@ template <GemmType kGemmType,
           uint32_t kNumNBlocks = math::ceil_div(SHAPE_N_, BLOCK_N_),
           uint32_t kNum1DBlocksPerGroup = 2,
           EpilogueType kEpilogueType = EpilogueType::Default,
-          bool kInterleaveM = false>
+          bool kInterleaveM = false,
+          bool kBatchedMFirst = false>
 struct DeepGemmScheduler {
     constexpr static uint32_t SHAPE_N = SHAPE_N_;
     constexpr static uint32_t SHAPE_K = SHAPE_K_;
@@ -199,8 +200,13 @@ struct DeepGemmScheduler {
 
             curr_group_idx = next_block_idx / num_blocks;
             const auto& block_idx = next_block_idx - curr_group_idx * num_blocks;
-            m_block_idx = block_idx / kNumNBlocks;
-            n_block_idx = block_idx % kNumNBlocks;
+            if constexpr (kBatchedMFirst) {
+                m_block_idx = block_idx % num_aligned_m_blocks;
+                n_block_idx = block_idx / num_aligned_m_blocks;
+            } else {
+                m_block_idx = block_idx / kNumNBlocks;
+                n_block_idx = block_idx % kNumNBlocks;
+            }
         } else {
             if (next_block_idx >= num_blocks) {
                 m_block_idx = num_aligned_m_blocks;

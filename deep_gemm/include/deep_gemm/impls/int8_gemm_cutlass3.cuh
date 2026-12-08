@@ -817,8 +817,7 @@ struct CollectiveMma<
       SmemLayoutAtomB{},
       make_shape(shape<1>(TileShape{}), shape<2>(TileShape{}), Int<DispatchPolicy::Stages>{})));
 
-  // tile256x256 && !NT trans, use sigle warp to issue AIU LOAD
-  static constexpr bool SplitAIU = size<0>(TileShape{}) != 256 || size<1>(TileShape{}) != 256
+  static constexpr bool SplitAIU = !deep_gemm::prefer_single_aiu_loader(size<0>(TileShape{}), size<1>(TileShape{}))
               || (is_same_v<StrideA, cutlass::detail::TagToStrideA_t<layout::ColumnMajor>>
                   && is_same_v<StrideB, cutlass::detail::TagToStrideB_t<layout::RowMajor>>);
 
@@ -997,6 +996,7 @@ struct CollectiveMma<
   }
   /// Perform a collective-scoped matrix multiply-accumulate
   template <
+    bool SplitLoads = SplitAIU,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
@@ -1101,7 +1101,7 @@ struct CollectiveMma<
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (k_tile_count > 0) {
         wait_for_copy();
-        copy_aiu<SplitAIU>(
+        copy_aiu<SplitLoads>(
           gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
           gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
           warp_idx
@@ -1229,7 +1229,7 @@ CUTLASS_PRAGMA_UNROLL
 
         if (k_tile_count > 0) {
           wait_for_copy();
-          copy_aiu<SplitAIU>(
+          copy_aiu<SplitLoads>(
             gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,smem_pipe_write),
             gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,smem_pipe_write),
             warp_idx
@@ -1516,6 +1516,7 @@ public:
     return dim3(MaxThreadsPerBlock, 1, 1);
   }
 
+  template <bool SingleMTile = false, bool SingleLoader = false>
   CUTLASS_DEVICE
   void
   operator()(Params const& params, char* smem_buf) {
@@ -1557,7 +1558,20 @@ public:
 
     uint32_t m_block_idx, n_block_idx;
     constexpr uint32_t L = 1;
-    while (deep_scheduler.fetch_next_work(m_block_idx, n_block_idx)) {
+    auto next_tile = [&] {
+      if constexpr (SingleMTile) {
+        static_assert(TileScheduler::GEMM_TYPE == GemmType::Batched);
+        constexpr int tiles_n = (N + TileScheduler::BLOCK_N - 1) / TileScheduler::BLOCK_N;
+        const bool spaced = gridDim.x > TileScheduler::kNumGroups * tiles_n;
+        deep_scheduler.curr_group_idx = spaced ? blockIdx.x / (tiles_n + 1) : blockIdx.x / tiles_n;
+        m_block_idx = 0;
+        n_block_idx = spaced ? blockIdx.x % (tiles_n + 1) : blockIdx.x % tiles_n;
+        return n_block_idx < tiles_n;
+      } else {
+        return deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
+      }
+    };
+    while (next_tile()) {
       auto m_coord = m_block_idx;
       auto n_coord = n_block_idx;
       auto l_coord = 0;
@@ -1627,8 +1641,13 @@ public:
       auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gA));
       int  k_tile_count = size<2>(gA);
 
-      collective_mma(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
-                     residue_mnk, thread_idx, warp_idx, smem_buf);
+      if constexpr (TileScheduler::GEMM_TYPE == GemmType::Batched) {
+        collective_mma.template operator()<!SingleLoader>(
+            accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count, residue_mnk, thread_idx, warp_idx, smem_buf);
+      } else {
+        collective_mma(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
+                       residue_mnk, thread_idx, warp_idx, smem_buf);
+      }
 
       // update params.epilogue for ptrC and ptrD
       auto params_epilogue_local = params.epilogue;
@@ -1659,6 +1678,7 @@ public:
                   * ceil_div(deep_scheduler.params.shape_m, TileScheduler::BLOCK_M) + m_block_idx, 1);
         }
       }
+      if constexpr (SingleMTile) break;
     } // Scheduler work fetch loop
     if constexpr (kEnableScatter) {
       const uint32_t generation = __ldbl(params.signals->preprocess_ready) & ~deep_gemm::kPreprocessMetadataReadyBit;

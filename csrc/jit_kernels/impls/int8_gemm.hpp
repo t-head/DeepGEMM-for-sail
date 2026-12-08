@@ -280,6 +280,12 @@ __global__ void {10}(
     }
 };
 
+struct BatchGemmPolicy {
+    bool single_loader = false;
+    bool single_m_tile = false;
+    bool m_first = false;
+};
+
 // MoE grouped-path runtime restored to baseline 753f28f form (no warp_k / dense_s2_opt).
 // Used by m_grouped_int8_gemm.hpp; generates DeepGemmUniversal + DeepGemmScheduler kernels.
 template <bool kIsBatchGemm, class QuantizedOutput = void>
@@ -385,6 +391,7 @@ public:
         std::string type_info;
         std::shared_ptr<EpilogueClass> epilogue_class = nullptr;
         bool register_rows = false;
+        BatchGemmPolicy policy{};
     };
 
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace) {
@@ -647,7 +654,7 @@ using BF16Epilogue = typename cutlass::platform::conditional<
 static constexpr GemmType kGemmType = GemmType::{12};
 using TileScheduler = DeepGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N * N_EXPAND, NUM_GROUPS,
                                         ceil_div((uint32_t)SHAPE_N, (uint32_t)(BLOCK_N * N_EXPAND)), 2,
-                                        EpilogueType::Default>;
+                                        EpilogueType::Default, false, {29}>;
 using GemmKernel = cutlass::gemm::kernel::DeepGemmUniversal<
     Shape<int,int,int,int>, CollectiveMainloop, BF16Epilogue, TileScheduler, kEnableSboOverlap>;
 #if {21}
@@ -703,19 +710,19 @@ __global__ void {13}(
   typename RegisterGemm::Params register_params{{params.mode, params.problem_shape, params.mainloop,
       {{params.epilogue, static_cast<uint16_t*>(params.workspace)}}, params.hw_info, params.scheduler}};
   RegisterGemm register_op;
-  register_op(register_params, smem);
+  register_op{30}(register_params, smem);
 #else
   auto* row_values = static_cast<cutlass::bfloat16_t*>(params.workspace);
   const auto& ep = params.epilogue;
   typename GemmKernel::Params bf16_params{{params.mode, params.problem_shape, params.mainloop,
       {{ep.callback, ep.ptr_C, ep.dC, row_values, ep.dD}}, params.hw_info, params.scheduler}};
-  op(bf16_params, smem);
+  op{30}(bf16_params, smem);
   cooperative_groups::this_grid().sync();
   finish_buffered_einsum_rows<NUM_GROUPS, SHAPE_N, {22}, {23}, {24}, Quantize, {27}>(
       row_values, ep.ptr_D, ep.epilogue_args.row_scales, cute::get<0>(params.problem_shape), reinterpret_cast<float*>(smem));
 #endif
 #else
-  op(params, smem);
+  op{30}(params, smem);
 #endif
 }}
 }}
@@ -731,7 +738,9 @@ __global__ void {13}(
                            kPerTokenOutput && reinterpret_cast<uintptr_t>(args.kernel_params.no_tsm.collective_epilogue_params.ptr_D) % 8 == 0,
                            share_rows, stripe_rows,
                            kPerTokenOutput ? args.epilogue_class->get_epilogue_operator_type() : "", register_rows, compact_row_groups ? 64 : 128,
-                           small_row_subgroups);
+                           small_row_subgroups, args.policy.m_first,
+                           kIsBatchGemm ? fmt::format(".template operator()<{}, {}>",
+                                                      args.policy.single_m_tile, args.policy.single_loader) : "");
     }
 
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle configs, Args args) {

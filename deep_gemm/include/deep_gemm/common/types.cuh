@@ -5,6 +5,11 @@
 
 namespace deep_gemm {
 
+// Shared default for non-transposed AIU tiles.
+CUTLASS_HOST_DEVICE constexpr bool prefer_single_aiu_loader(int block_m, int block_n) {
+    return block_m == 256 && block_n == 256;
+}
+
 // Runtime state shared by the host epilogue class and device operator.
 struct EpilogueOperatorArgs {
     uint32_t* sfd = nullptr;
