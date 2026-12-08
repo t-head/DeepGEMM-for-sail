@@ -314,6 +314,9 @@ int int8_checks() {
     }, "INT8/FP8 channel element type");
     count += check_change<Runtime>(args, [](auto& a) { a.launch_info.warp_k = 32; }, "warp_k");
     count += check_change<Runtime>(args, [](auto& a) { a.launch_info.dense_s2_opt = true; }, "dense_s2_opt");
+    count += check_change<Runtime>(args, [](auto& a) { a.launch_info.promotion_interval_k = 128; }, "promotion_interval_k=128");
+    count += check_change<Runtime>(args, [](auto& a) { a.launch_info.promotion_interval_k = 512; }, "promotion_interval_k=512");
+    count += check_change<Runtime>(args, [](auto& a) { a.launch_info.promotion_interval_k = 1024; }, "promotion_interval_k=1024");
     count += check_change<Runtime>(args, [](auto& a) {
         cute::get<1>(a.kernel_params.problem_shape) = 514;
     }, "N alignment");

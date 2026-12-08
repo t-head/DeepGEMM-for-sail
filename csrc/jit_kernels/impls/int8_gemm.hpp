@@ -39,6 +39,7 @@ public:
         cute::Stride<int64_t, cute::Int<1>, int64_t> stride_B;
         float const* ptr_scale_A;
         float const* ptr_scale_B;
+        uint32_t promotion_interval_k = 0;
     };
 
     struct LinearCombinationArgs {
@@ -74,6 +75,7 @@ public:
         int num_stages;
         std::string gemm_type, kernel_strategy, kernel_name;
         bool enable_sbo_overlap;
+        int promotion_interval_k = 0;
     };
 
     struct GemmArguments {
@@ -136,7 +138,8 @@ public:
         const bool is_aligned_n = cute::get<1>(args.kernel_params.problem_shape) % info.block_n == 0;
         return std::make_tuple(args.type_info, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
-                               info.dense_s2_opt, is_aligned_n, info.kernel_name);
+                               info.dense_s2_opt, is_aligned_n, info.kernel_name,
+                               info.promotion_interval_k);
     }
 
     static std::string generate_impl(const Args& args) {
@@ -175,6 +178,7 @@ constexpr int WARP_N = {5};
 constexpr int WARP_K = {6};
 constexpr int STAGES = {7};
 constexpr bool kDenseS2Opt = {8};
+constexpr int kPromotionIntervalK = {15};
 
 using ArchTag = cutlass::arch::PPU0015;
 using ElementA = ElementAB;
@@ -193,14 +197,15 @@ static constexpr int WarpOnM = BLOCK_M / WARP_M;
 static constexpr int WarpOnN = BLOCK_N / WARP_N;
 static constexpr int WarpOnK = BLOCK_K / WARP_K;
 
-using MmaInst = typename cutlass::gemm::config::GetAiuMmaInst<ArchTag, ElementA, ElementB, ElementAccumulator>::type;
+using NativeAccumulator = ElementAccumulator;
+using MmaInst = typename cutlass::gemm::config::GetAiuMmaInst<ArchTag, ElementA, ElementB, NativeAccumulator>::type;
 using TiledMma = TiledMMA<
     MMA_Atom<MmaInst>,
     Layout<Shape<Int<WarpOnM>, Int<WarpOnN>, Int<WarpOnK>>>,
     Tile<Int<WarpOnM * 16>, Int<WarpOnN * 16>, Int<WarpOnK * 32>>>;
 
 using KernelSchedule = cutlass::gemm::KernelAiuMultistage;
-using DispatchPolicy = cutlass::gemm::MainloopPPUAiuA8W8<STAGES, KernelSchedule, kDenseS2Opt>;
+using DispatchPolicy = cutlass::gemm::MainloopPPUAiuA8W8<STAGES, KernelSchedule, kDenseS2Opt, kPromotionIntervalK>;
 
 static constexpr bool TransA = false;
 static constexpr bool TransB = false;
@@ -246,7 +251,7 @@ using GemmOcc = GemmOccModel<BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, 
                             cute::sizeof_bits_v<ElementA>, cute::sizeof_bits_v<ElementB>,
                             cute::sizeof_bits_v<ElementCompute>,
                             kHwTsmPerCu, kHwMaxThreadsPerCta, kHwMaxWarpsPerCu, kHwTotalVregPerCu,
-                            false, kVregOverhead>;
+                            (kPromotionIntervalK > 0), kVregOverhead>;
 
 extern "C"
 __launch_bounds__(GemmKernel::MaxThreadsPerBlock, GemmOcc::kMinBlocksPerMultiprocessor)
@@ -270,7 +275,8 @@ __global__ void {10}(
                        args.launch_info.dense_s2_opt,
                        is_aligned_n ? "true" : "false",
                        args.launch_info.kernel_name,
-                       hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu);
+                       hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
+                       args.launch_info.promotion_interval_k);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -684,7 +690,8 @@ using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool,
 static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
                                      const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                      const torch::Tensor& out, const int& m, const int& n, const int& k,
-                                     std::optional<ConfigTuple> configs = std::nullopt) {
+                                     std::optional<ConfigTuple> configs = std::nullopt,
+                                     int promotion_interval_k = 0) {
     TORCH_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous");
     if (m == 0) {
         return;
@@ -717,6 +724,25 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
 
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
     auto SMSIZE = std::get<0>(smem_config);
+    if (promotion_interval_k > 0 && promotion_interval_k % block_k != 0) {
+        block_k = 128;
+        warp_k = block_k;
+        smem_config = deep_gemm_int8::get_smem_config(num_stages, k, block_m, block_n, block_k, 1);
+        SMSIZE = std::get<0>(smem_config);
+    }
+    if (promotion_interval_k > 0 && block_m == 256 && block_n == 256 && block_k == 128) {
+        block_n = (n == 6144 && k == 12288) ? 192 : 128;
+        warp_n = 32;
+        num_stages = 3;
+        dense_s2_opt = false;
+        smem_config = deep_gemm_int8::get_smem_config(num_stages, k, block_m, block_n, block_k, 1);
+        SMSIZE = std::get<0>(smem_config);
+    }
+    DG_HOST_ASSERT(promotion_interval_k == 0 || promotion_interval_k == 128 || promotion_interval_k == 512 || promotion_interval_k == 1024);
+    DG_HOST_ASSERT(promotion_interval_k == 0 || promotion_interval_k % block_k == 0);
+    if (lhs.scalar_type() == torch::kInt8) {
+        DG_HOST_ASSERT(promotion_interval_k == 0);
+    }
     // std::cout << "num_sms_new is " << num_sms_new << " block_m is " << block_m << " block_n is " << block_n << "
     // block_k is " << block_k << std::endl; std::cout << " warp_m is " << warp_m << " warp_n is " << warp_n << "
     // num_stages is " << num_stages << " SMSIZE is " << SMSIZE << std::endl;
@@ -768,10 +794,13 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     if (is_ppu1v5_device()) {
         // Dense-specific JIT cache key (distinct from MoE grouped kernels) to avoid cache collision.
         std::string dense_kernel_name = (dtype == torch::kInt8) ? "int8_dense_gemm" : "fp8_dense_gemm";
+        if (promotion_interval_k > 0) {
+            dense_kernel_name += "_promote" + std::to_string(promotion_interval_k);
+        }
         const auto gemm_args = DenseINT8GemmCutlass3Runtime::GemmArguments{
             .mode = cutlass::gemm::GemmUniversalMode::kGemm,
             .problem_shape = {m, n, k, 1},
-            .mainloopargs = {converted_input_a, stride_A, converted_input_b, stride_B, scales_a_ptr, scales_b_ptr},
+            .mainloopargs = {converted_input_a, stride_A, converted_input_b, stride_B, scales_a_ptr, scales_b_ptr, static_cast<uint32_t>(promotion_interval_k)},
             .epilogueargs =
                 {
                     {1, 0},
@@ -789,7 +818,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
 
         auto args = DenseINT8GemmCutlass3Runtime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, dense_s2_opt, num_stages, "Normal", "Default",
-                            dense_kernel_name, false},
+                            dense_kernel_name, false, promotion_interval_k},
             .launch_args = {grid, block, SMSIZE},
             .kernel_params = params,
             .type_info = type_info,
@@ -825,6 +854,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         }
 
     } else {
+        DG_HOST_ASSERT(promotion_interval_k == 0);
         const auto gemm_args = INT8GemmCutlass3Runtime::GemmArguments{
             .mode = cutlass::gemm::GemmUniversalMode::kGemm,
             .problem_shape = {m, n, k, 1},
@@ -834,7 +864,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
                     {1, 0},
                     nullptr,
                     stride_D,
-                    converted_output,
+                    reinterpret_cast<cutlass::bfloat16_t*>(out.data_ptr<at::BFloat16>()),
                     stride_D,
                 },
             .hw_info = hw_info,
@@ -887,7 +917,8 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
                       const torch::Tensor& rhs_scales, const torch::Tensor& out, const int& m, const int& n,
-                      const int& k, std::optional<ConfigTuple> configs = std::nullopt) {
-    gemm_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, configs);
+                      const int& k, std::optional<ConfigTuple> configs = std::nullopt,
+                      int promotion_interval_k = 0) {
+    gemm_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, configs, promotion_interval_k);
 }
 } // namespace deep_gemm

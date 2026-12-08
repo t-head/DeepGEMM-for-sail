@@ -44,18 +44,105 @@ using namespace cute;
 
 namespace cutlass::gemm {
 
-template<int Stages_, typename Schedule_ = KernelAiuMultistage, bool DenseS2Opt_ = false>
+template<int Stages_, typename Schedule_ = KernelAiuMultistage, bool DenseS2Opt_ = false, int PromotionIntervalK_ = 0>
 struct MainloopPPUAiuA8W8 {
   constexpr static int Stages = Stages_;
   using ArchTag = arch::PPU0015;
   using Schedule = Schedule_;
   using ClusterShape = Shape<_1,_1,_1>;
   static constexpr bool DenseS2Opt = DenseS2Opt_;
+  static constexpr int PromotionIntervalK = PromotionIntervalK_;
 };
 
 } // namespace cutlass::gemm
 
 namespace cutlass::gemm::collective {
+
+template <class EngineAccum, class LayoutAccum, class ElementMmaAcc>
+struct ChannelwiseBaselineState {
+  using TensorAccum = cute::Tensor<EngineAccum, LayoutAccum>;
+  TensorAccum temp;
+
+  CUTLASS_DEVICE
+  ChannelwiseBaselineState(TensorAccum& accum, uint32_t) {
+    temp = cute::make_fragment_like<ElementMmaAcc>(accum);
+    clear(temp);
+  }
+
+  CUTLASS_DEVICE
+  TensorAccum& operator()() { return temp; }
+  CUTLASS_DEVICE
+  void prepare_if_needed() {}
+  CUTLASS_DEVICE
+  void promote_if_needed() {}
+  CUTLASS_DEVICE
+  void promote_residue_if_needed() {}
+};
+
+template <class EngineAccum, class LayoutAccum, class ElementMmaAcc, int PromotionIntervalK>
+struct ChannelwiseRegisterPromotionState {
+  using TensorAccum = cute::Tensor<EngineAccum, LayoutAccum>;
+  TensorAccum& accum_;
+  TensorAccum temp_;
+  uint32_t interval_;
+  uint32_t per_iteration_;
+  uint32_t count_;
+
+  CUTLASS_DEVICE
+  ChannelwiseRegisterPromotionState(TensorAccum& accum, uint32_t per_iteration)
+      : accum_(accum),
+        temp_(cute::make_fragment_like<ElementMmaAcc>(accum)),
+        interval_(PromotionIntervalK / 32),
+        per_iteration_(per_iteration),
+        count_(0) {
+    clear(temp_);
+  }
+
+  CUTLASS_DEVICE
+  TensorAccum& operator()() { return temp_; }
+
+  CUTLASS_DEVICE
+  void prepare_if_needed() {}
+
+  CUTLASS_DEVICE
+  void promote_core() {
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < size(accum_); ++i) accum_(i) += temp_(i);
+    clear(temp_);
+  }
+
+  CUTLASS_DEVICE
+  void promote_if_needed() {
+    count_ += per_iteration_;
+    if (count_ == interval_) {
+      promote_core();
+      count_ = 0;
+    }
+  }
+
+  CUTLASS_DEVICE
+  void promote_residue_if_needed() {
+    if (count_ > 0) {
+      promote_core();
+    }
+  }
+};
+
+template <class EngineAccum, class LayoutAccum, class ElementMmaAcc, int PromotionIntervalK>
+struct ChannelwisePromotionState
+    : cute::conditional_t<
+          (PromotionIntervalK == 0),
+          ChannelwiseBaselineState<EngineAccum, LayoutAccum, ElementMmaAcc>,
+          ChannelwiseRegisterPromotionState<EngineAccum, LayoutAccum, ElementMmaAcc, PromotionIntervalK>> {
+  using Base = cute::conditional_t<
+      (PromotionIntervalK == 0),
+      ChannelwiseBaselineState<EngineAccum, LayoutAccum, ElementMmaAcc>,
+      ChannelwiseRegisterPromotionState<EngineAccum, LayoutAccum, ElementMmaAcc, PromotionIntervalK>>;
+
+  CUTLASS_DEVICE
+  ChannelwisePromotionState(cute::Tensor<EngineAccum, LayoutAccum>& accum, uint32_t per_iteration)
+      : Base(accum, per_iteration) {}
+};
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -64,6 +151,7 @@ template <
   int Stages,
   class KernelSchedule,
   bool DenseS2Opt,
+  int PromotionIntervalK,
   class TileShape_,
   class ElementA_,
   class StrideA_,
@@ -80,7 +168,7 @@ template <
   class TransformB_>
 struct CollectiveMma<
     Arch_,
-    MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt>,
+    MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt, PromotionIntervalK>,
     TileShape_,
     ElementA_,
     StrideA_,
@@ -98,7 +186,7 @@ struct CollectiveMma<
   //
   // Type Aliases
   //
-  using DispatchPolicy = MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt>;
+  using DispatchPolicy = MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt, PromotionIntervalK>;
   using TileShape = TileShape_;
   using ElementA = ElementA_;
   using StrideA = StrideA_;
@@ -196,6 +284,7 @@ struct CollectiveMma<
     StrideB dB;
     ElementScale const* ptr_scale_A;
     ElementScale const* ptr_scale_B;
+    uint32_t promotion_interval_k = 0;
   };
 
   // Device side kernel params
@@ -205,9 +294,7 @@ struct CollectiveMma<
   // put gmem_tiled_copy here and copy desc in kernel to simplify rtc usage
   GmemTiledCopyA gmem_tiled_copy_A;
   GmemTiledCopyB gmem_tiled_copy_B;
-
-  GmemTiledCopyScaleA gmem_tiled_copy_scaleA;
-  GmemTiledCopyScaleB gmem_tiled_copy_scaleB;
+  uint32_t promotion_interval_k = 0;
   //
   // Methods
   //
@@ -228,13 +315,7 @@ struct CollectiveMma<
     gmem_tiled_copy_A.desc_.template init<ElementA, TransA, get<0>(TilerA{}), get<1>(TilerA{})>(nullptr, M, K, params.dA);
     gmem_tiled_copy_B.desc_.template init<ElementB, TransB, get<0>(TilerB{}), get<1>(TilerB{})>(nullptr, N, K, params.dB);
 
-    gmem_tiled_copy_scaleA = make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
-                    Layout<Shape <Int<CTA_M / ScaleMsPerThread>, _1>>{},
-                    Layout<Shape < Int<ScaleMsPerThread>,_1>>{});
-
-    gmem_tiled_copy_scaleB = make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
-                    Layout<Shape <Int<CTA_N / ScaleNsPerThread>, _1>>{},
-                    Layout<Shape < Int<ScaleNsPerThread>,_1>>{});
+    promotion_interval_k = params.promotion_interval_k;
   };
 
   template <class ProblemShape_MNKL, class BlockCoord_MNKL>
@@ -362,27 +443,6 @@ struct CollectiveMma<
     Tensor sSA = make_tensor(make_smem_ptr(scale_a_smem_ptr), SmemLayoutScaleA{});
     Tensor sSB = make_tensor(make_smem_ptr(scale_b_smem_ptr), SmemLayoutScaleB{});
 
-    auto gmem_thr_copy_scaleA = gmem_tiled_copy_scaleA.get_slice(thread_idx);
-    auto gmem_thr_copy_scaleB = gmem_tiled_copy_scaleB.get_slice(thread_idx);
-
-    Tensor tSgSA = gmem_thr_copy_scaleA.partition_S(gSFA);
-    Tensor tSsSA = gmem_thr_copy_scaleA.partition_D(sSA);
-    Tensor tSFAcSFA = gmem_thr_copy_scaleA.partition_S(cSFA);
-
-    Tensor tSgSB = gmem_thr_copy_scaleB.partition_S(gSFB);
-    Tensor tSsSB = gmem_thr_copy_scaleB.partition_D(sSB);
-    Tensor tSFBcSFB = gmem_thr_copy_scaleB.partition_S(cSFB);
-
-    Tensor tSpSA = make_tensor<bool>(shape(tSsSA));
-    Tensor tSpSB = make_tensor<bool>(shape(tSsSB));
-    for (int i = 0; i < size(tSpSA); ++i) {
-      tSpSA(i) = get<0>(tSFAcSFA(i)) < get<0>(residue_mnk);
-    }
-    for (int i = 0; i < size(tSpSB); ++i) {
-      tSpSB(i) = get<0>(tSFBcSFB(i)) < get<1>(residue_mnk);
-    }
-    bool scaleCopySendDone = false;
-
     // Start async loads for all pipes but the last
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
@@ -433,15 +493,16 @@ struct CollectiveMma<
     CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<1>(tCrB_copy_view));            // CPY_N
     CUTE_STATIC_ASSERT_V(size<2>(tCsB) == size<2>(tCrB_copy_view));            // CPY_K
 
-    Tensor mma_acc = make_fragment_like<ElementAccumulator>(accum);
-    clear(mma_acc);
+    using NativeAccumulator = typename TiledMma::ValTypeC;
+    ChannelwisePromotionState<
+        typename FrgTensorD::engine_type, typename FrgTensorD::layout_type,
+        NativeAccumulator, DispatchPolicy::PromotionIntervalK>
+        accumulation(accum, size<2>(tCrA));
 
     // scale A/B
     using SmemCopyLayoutScaleB = decltype(tile_to_shape(Layout<Shape<_1, Int<ScaleNsPerThread>>>{},
             make_shape(Int<1>{}, Int<CTA_N>{}, Int<DispatchPolicy::Stages>{})));
     Tensor sSB_copy = make_tensor(sSB.data(), SmemCopyLayoutScaleB{});
-    Tensor tCrSA = make_fragment_like<ElementScale>(thr_mma.partition_fragment_C(sSA(_,_,Int<0>{})));
-    Tensor tCrSB = make_fragment_like<ElementScale>(thr_mma.partition_fragment_C(sSB_copy(_,_,Int<0>{})));
 
     using SmemCopyAtomScale = Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<cutlass::sizeof_bits<ElementScale>::value>, ElementScale>;
     auto smem_tiled_copy_ScaleA   = make_tiled_copy_C(SmemCopyAtomScale{}, tiled_mma);
@@ -453,12 +514,10 @@ struct CollectiveMma<
     int thread_idx_for_scale = thread_idx % kThreadsPerMN_scale;
     auto smem_thr_copy_ScaleA     = smem_tiled_copy_ScaleA.get_thread_slice(thread_idx_for_scale);
     Tensor tCsSA                  = smem_thr_copy_ScaleA.partition_S(sSA);
-    Tensor tCrSA_copy_view        = smem_thr_copy_ScaleA.retile_D(tCrSA);
 
     auto smem_tiled_copy_ScaleB   = make_tiled_copy_C(SmemCopyAtomScale{}, tiled_mma);
     auto smem_thr_copy_ScaleB     = smem_tiled_copy_ScaleB.get_thread_slice(thread_idx_for_scale);
     Tensor tCsSB                  = smem_thr_copy_ScaleB.partition_S(sSB_copy);
-    Tensor tCrSB_copy_view        = smem_thr_copy_ScaleB.retile_D(tCrSB);
 
     //
     // PIPELINED MAIN LOOP
@@ -512,7 +571,7 @@ CUTLASS_PRAGMA_UNROLL
         cute::transform(tCrA(_,_,atom_idx), TransformA{});
         cute::transform(tCrB(_,_,atom_idx), TransformB{});
         // gemm for one tiled_mma atom on K
-        cute::gemm(tiled_mma, mma_acc, tCrA(_,_,atom_idx), tCrB(_,_,atom_idx), mma_acc);
+        cute::gemm(tiled_mma, accumulation(), tCrA(_,_,atom_idx), tCrB(_,_,atom_idx), accumulation());
       }
 
       // Copy gmem to smem after computing gemm on each k-pipe
@@ -537,10 +596,6 @@ CUTLASS_PRAGMA_UNROLL
             gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,smem_pipe_write),
             warp_idx
           );
-        } else if (scaleCopySendDone == false) {
-          copy_if(gmem_tiled_copy_scaleA, tSpSA, tSgSA(_,_,_,0), tSsSA(_,_,_,0));
-          copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_,_,_,0), tSsSB(_,_,_,0));
-          scaleCopySendDone = true;
         }
         cp_async_fence();
 
@@ -556,20 +611,61 @@ CUTLASS_PRAGMA_UNROLL
     for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
       process_kblock_iterations(k_block);
     }); // for_each
+    if constexpr (DispatchPolicy::PromotionIntervalK > 0) {
+      accumulation.promote_if_needed();
+    }
 
     CUTLASS_PRAGMA_NO_UNROLL
     while (k_tile_count > -(DispatchPolicy::Stages)) {
+      if constexpr (DispatchPolicy::PromotionIntervalK > 0) {
+        accumulation.prepare_if_needed();
+      }
       // Pipeline the outer products with a static for loop.
       //
       // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
       for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
         process_kblock_iterations(k_block);
       }); // for_each
+      if constexpr (DispatchPolicy::PromotionIntervalK > 0) {
+        accumulation.promote_if_needed();
+      }
     }
 
     // TODO: original cutlass3 miss this sync
     cp_async_wait<0>();
     __syncthreads();
+
+    auto gmem_tiled_copy_scaleA = make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
+                    Layout<Shape <Int<CTA_M / ScaleMsPerThread>, _1>>{},
+                    Layout<Shape < Int<ScaleMsPerThread>,_1>>{});
+    auto gmem_tiled_copy_scaleB = make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
+                    Layout<Shape <Int<CTA_N / ScaleNsPerThread>, _1>>{},
+                    Layout<Shape < Int<ScaleNsPerThread>,_1>>{});
+    auto gmem_thr_copy_scaleA = gmem_tiled_copy_scaleA.get_slice(thread_idx);
+    auto gmem_thr_copy_scaleB = gmem_tiled_copy_scaleB.get_slice(thread_idx);
+    Tensor tSgSA = gmem_thr_copy_scaleA.partition_S(gSFA);
+    Tensor tSsSA = gmem_thr_copy_scaleA.partition_D(sSA);
+    Tensor tSFAcSFA = gmem_thr_copy_scaleA.partition_S(cSFA);
+    Tensor tSgSB = gmem_thr_copy_scaleB.partition_S(gSFB);
+    Tensor tSsSB = gmem_thr_copy_scaleB.partition_D(sSB);
+    Tensor tSFBcSFB = gmem_thr_copy_scaleB.partition_S(cSFB);
+    Tensor tSpSA = make_tensor<bool>(shape(tSsSA));
+    Tensor tSpSB = make_tensor<bool>(shape(tSsSB));
+    for (int i = 0; i < size(tSpSA); ++i) {
+      tSpSA(i) = get<0>(tSFAcSFA(i)) < get<0>(residue_mnk);
+    }
+    for (int i = 0; i < size(tSpSB); ++i) {
+      tSpSB(i) = get<0>(tSFBcSFB(i)) < get<1>(residue_mnk);
+    }
+    copy_if(gmem_tiled_copy_scaleA, tSpSA, tSgSA(_,_,_,0), tSsSA(_,_,_,0));
+    copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_,_,_,0), tSsSB(_,_,_,0));
+    cp_async_fence();
+    cp_async_wait<0>();
+    __syncthreads();
+
+    if constexpr (DispatchPolicy::PromotionIntervalK > 0) {
+      accumulation.promote_residue_if_needed();
+    }
 
     // if (thread0()) {
     //   print("    gSFA="); print(gSFA); print('\n');
@@ -578,6 +674,10 @@ CUTLASS_PRAGMA_UNROLL
     //   print("    tSsSA="); print(tSsSA); print('\n');
     //   print_tensor(tSsSA);
     // }
+    Tensor tCrSA = make_fragment_like<ElementScale>(thr_mma.partition_fragment_C(sSA(_,_,Int<0>{})));
+    Tensor tCrSB = make_fragment_like<ElementScale>(thr_mma.partition_fragment_C(sSB_copy(_,_,Int<0>{})));
+    Tensor tCrSA_copy_view = smem_thr_copy_ScaleA.retile_D(tCrSA);
+    Tensor tCrSB_copy_view = smem_thr_copy_ScaleB.retile_D(tCrSB);
     copy(smem_tiled_copy_ScaleA, tCsSA_p(_,_,Int<0>{}), tCrSA_copy_view(_,_,Int<0>{}));
     copy(smem_tiled_copy_ScaleB, tCsSB_p(_,Int<0>{},_), tCrSB_copy_view(_,Int<0>{},_));
 
@@ -588,7 +688,11 @@ CUTLASS_PRAGMA_UNROLL
       for (int m = 0; m < cute::size<1>(accum); ++m) {
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < cute::size<0>(accum); ++i) {
-          accum(i,m,n) = mma_acc(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
+          if constexpr (DispatchPolicy::PromotionIntervalK > 0) {
+            accum(i,m,n) = accum(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
+          } else {
+            accum(i,m,n) = accumulation()(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
+          }
         }
       }
     }

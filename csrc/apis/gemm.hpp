@@ -251,12 +251,13 @@ torch::Tensor bf16xfp32_gemm_nt(const torch::Tensor& x,
     return out;
 }
 
-void int8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
-                  const std::pair<torch::Tensor, torch::Tensor>& b,
-                  const torch::Tensor& d,
-                  const std::optional<torch::Tensor>& c,
-                  const std::string& compiled_dims,
-                  std::optional<ConfigTuple> configs = std::nullopt) {
+static void int8_gemm_nt_impl(const std::pair<torch::Tensor, torch::Tensor>& a,
+                              const std::pair<torch::Tensor, torch::Tensor>& b,
+                              const torch::Tensor& d,
+                              const std::optional<torch::Tensor>& c,
+                              const std::string& compiled_dims,
+                              std::optional<ConfigTuple> configs,
+                              int promotion_interval_k) {
     const auto major_a = get_major_type_ab(a.first);
     const auto major_b = get_major_type_ab(b.first);
     check_major_type_cd(d);
@@ -274,15 +275,25 @@ void int8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     DG_HOST_ASSERT((a.second.size(0) == m) && (a.second.scalar_type() == torch::kFloat32));
     DG_HOST_ASSERT((b.second.size(0) == n) && (b.second.scalar_type() == torch::kFloat32));
     TORCH_CHECK(a.first.is_contiguous(), "lhs must be contiguous");
+    TORCH_CHECK(a.second.is_contiguous(), "lhs_scales must be contiguous");
     TORCH_CHECK(b.first.is_contiguous(), "rhs must be contiguous");
     TORCH_CHECK(d.is_contiguous(), "out must be contiguous");
     if (early_return(m, n, k, d, c)) return;
     const auto arch_major = device_runtime->get_arch_major();
     if (arch_major == 8) {
-        int8_gemm(a.first, a.second, b.first, b.second, d, m, n, k, configs);
+        int8_gemm(a.first, a.second, b.first, b.second, d, m, n, k, configs, promotion_interval_k);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
+}
+
+void int8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
+                  const std::pair<torch::Tensor, torch::Tensor>& b,
+                  const torch::Tensor& d,
+                  const std::optional<torch::Tensor>& c,
+                  const std::string& compiled_dims,
+                  std::optional<ConfigTuple> configs = std::nullopt) {
+    int8_gemm_nt_impl(a, b, d, c, compiled_dims, configs, 0);
 }
 
 void fp8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
@@ -338,6 +349,21 @@ void fp8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
+}
+
+void fp8_gemm_nt_promote(const std::pair<torch::Tensor, torch::Tensor>& a,
+                         const std::pair<torch::Tensor, torch::Tensor>& b,
+                         const torch::Tensor& d,
+                         const std::optional<torch::Tensor>& c,
+                         const std::string& compiled_dims,
+                         int promotion_interval_k,
+                         std::optional<ConfigTuple> configs = std::nullopt) {
+    const auto& [m, k] = get_shape<2>(a.first);
+    const auto& [n, k_] = get_shape<2>(b.first);
+    DG_HOST_ASSERT((a.second.sizes() == std::vector<int64_t>{m, 1}));
+    DG_HOST_ASSERT((b.second.sizes() == std::vector<int64_t>{n, 1}));
+    DG_HOST_ASSERT(promotion_interval_k == 128 || promotion_interval_k == 512 || promotion_interval_k == 1024);
+    int8_gemm_nt_impl(a, b, d, c, compiled_dims, configs, promotion_interval_k);
 }
 
 void fp8_gemm_nn(const std::pair<torch::Tensor, torch::Tensor>& a,
@@ -2230,6 +2256,10 @@ static void register_apis(pybind11::module_& m) {
           py::arg("c") = std::nullopt,
           py::arg("recipe") = std::nullopt, py::arg("recipe_a") = std::nullopt, py::arg("recipe_b") = std::nullopt,
           py::arg("compiled_dims") = "nk", py::arg("disable_ue8m0_cast") = false, py::arg("configs") = std::nullopt);
+    m.def("fp8_gemm_nt_promote", &fp8_gemm_nt_promote,
+          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c") = std::nullopt,
+          py::arg("compiled_dims") = "nk", py::arg("promotion_interval_k") = 1024,
+          py::arg("configs") = std::nullopt);
     m.def("fp8_gemm_nn", &fp8_gemm_nn, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt,
           py::arg("recipe") = std::nullopt, py::arg("recipe_a") = std::nullopt, py::arg("recipe_b") = std::nullopt,

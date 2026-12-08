@@ -66,6 +66,7 @@ from ._C import (
     m_grouped_int8_gemm_nt_fused,
     # FP8 GEMMs
     fp8_gemm_nt,
+    fp8_gemm_nt_promote,
     fp8_gemm_nn,
     fp8_gemm_tn,
     fp8_gemm_tt,
