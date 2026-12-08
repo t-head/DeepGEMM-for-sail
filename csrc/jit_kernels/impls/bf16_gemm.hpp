@@ -195,26 +195,30 @@ public:
         }
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(const Args& args,
+                                     const char* header = "deep_gemm/impls/bf16_gemm_cutlass3.cuh",
+                                     const char* kernel = "cutlass::gemm::kernel::DeepGemmUniversal") {
         if (args.launch_info.with_c || is_ppu1v5_device()) {
             const auto& params = args.kernel_params.no_tsm;
             const char* epilogue = args.launch_info.with_c
                 ? "GroupedBf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm, GroupedCStage, SHAPE_N>"
                 : ScalarNoC ? "Bf16ScalarEpilogueNoTsm<CollectiveEpilogue_noTsm>" : "CollectiveEpilogue_noTsm";
             return generate_source(args.launch_info, cute::get<1>(params.problem_shape), cute::get<2>(params.problem_shape),
-                                   sizeof(params), epilogue);
+                                   sizeof(params), epilogue, header, kernel);
         }
         const auto& params = args.kernel_params.with_tsm;
         const int n = cute::get<1>(params.problem_shape), k = cute::get<2>(params.problem_shape);
-        return generate_source(args.launch_info, n, k, sizeof(params), get_evt_epilogue_type(args, k));
+        return generate_source(args.launch_info, n, k, sizeof(params), get_evt_epilogue_type(args, k), header, kernel);
     }
 
     static std::string generate_source(const LaunchInfo& info, int scheduler_n, int scheduler_k,
-                                       size_t host_params_size, const std::string& epilogue_type) {
+                                       size_t host_params_size, const std::string& epilogue_type,
+                                       const char* header = "deep_gemm/impls/bf16_gemm_cutlass3.cuh",
+                                       const char* kernel = "cutlass::gemm::kernel::DeepGemmUniversal") {
         const PpuHwParams& hw = PpuHwParams::instance();
         return fmt::format(
             R"(
-#include <deep_gemm/impls/bf16_gemm_cutlass3.cuh>
+#include <{23}>
 #include <deep_gemm/epilogue/bf16_gemm_notsm_810e.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/epilogue/m_grouped_bf16_with_c.cuh>
@@ -266,7 +270,7 @@ static constexpr int WarpOnM = BLOCK_M / WARP_M;
 static constexpr int WarpOnN = BLOCK_N / WARP_N;
 
 using MmaInst = typename cutlass::gemm::config::GetAiuMmaInst<ArchTag, cutlass::bfloat16_t, cutlass::bfloat16_t, float>::type;
-using GroupedCStage = {23};
+using GroupedCStage = {25};
 using TiledMma = TiledMMA<
     MMA_Atom<MmaInst>,
     Layout<Shape<Int<WarpOnM>, Int<WarpOnN>, _1>>,
@@ -336,7 +340,7 @@ using CollectiveEpilogue_withTsm = typename cutlass::epilogue::collective::Colle
 using CollectiveEpilogue = {17};
 
 using TileScheduler = DeepGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N * N_EXPAND, NUM_GROUPS>;
-using GemmKernel = cutlass::gemm::kernel::DeepGemmUniversal<
+using GemmKernel = {24}<
     Shape<int,int,int,int>,
     {21},
     CollectiveEpilogue,
@@ -372,7 +376,7 @@ __global__ void {12}(
             epilogue_type, host_params_size, std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             BIsMNMajor ? "cutlass::layout::RowMajor" : "cutlass::layout::ColumnMajor",
             info.denseS2Opt ? "BF16GemmMainloop810E<CollectiveMainloop>" : "CollectiveMainloop",
-            ScalarNoC ? "#include <deep_gemm/epilogue/bf16_scalar.cuh>\n" : "",
+            ScalarNoC ? "#include <deep_gemm/epilogue/bf16_scalar.cuh>\n" : "", header, kernel,
             info.stage_c ? "GroupedBf16CStage<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SHAPE_K>" : "void");
     }
 
@@ -500,7 +504,9 @@ public:
                                info.b_cache_policy, info.nonpersistent);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(const Args& args,
+                                     const char* header = "deep_gemm/impls/bf16_gemm_cute_free.cuh",
+                                     const char* kernel = "BF16GemmCuteFreeKernel") {
         const auto& info = args.launch_info;
         const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
         const bool is_aligned_n = (shape_n % info.block_n == 0);
@@ -509,13 +515,13 @@ public:
 
         return fmt::format(
             R"(
-#include <deep_gemm/impls/bf16_gemm_cute_free.cuh>
+#include <{16}>
 
 namespace deep_gemm {{
 
 using GemmTypeTag = std::integral_constant<GemmType, GemmType::{0}>;
 
-using Kernel = BF16GemmCuteFreeKernel<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}>;
+using Kernel = {17}<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}>;
 
 }} // namespace deep_gemm
 
@@ -537,7 +543,7 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
             info.overlap_prologue ? "true" : "false",
             std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             use_packed_store ? "true" : "false",
-            info.b_cache_policy, info.nonpersistent ? "true" : "false");
+            info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel);
     }
 
 };

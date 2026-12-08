@@ -100,6 +100,11 @@ def run_v41f_wv_o_proj(args):
     return run_checkin(args, check_accuracy=get_acc_check(), benchmark=get_benchmark())
 
 
+def run_gemm_reduce_scatter(args):
+    from test_gemm_comm import replay_case
+    return replay_case(args, check_accuracy=get_acc_check())
+
+
 def call_test_func(gemm_type, func_args):
     supported_call_funcs = {
         "KGroupedContiguous": test_k_grouped_gemm_contiguous,
@@ -128,6 +133,7 @@ def call_test_func(gemm_type, func_args):
         "MegaGate": test_mega_gate,
         "V41fQkvLora": run_v41f_qkv_lora,
         "V41fWvOProj": run_v41f_wv_o_proj,
+        "GemmReduceScatter": run_gemm_reduce_scatter,
     }
 
     if gemm_type in supported_call_funcs.keys():
@@ -138,6 +144,8 @@ def call_test_func(gemm_type, func_args):
         raise ValueError(f"Unsupported test function: {gemm_type}")
 
 if __name__ == '__main__':
+    if 'LOCAL_RANK' in os.environ:
+        torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.manual_seed(0)

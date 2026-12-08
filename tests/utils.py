@@ -1194,7 +1194,7 @@ def parse_deepgemm_string_re(s):
     supported_indexer_epilogue_type = ["fp32", "bf16"]
     supported_quant_type = ["non_quantized", "block", "channel", "group"]
     import re
-    supported_gemm_type.extend(("KGroupedContiguous", "KGroupedNopad"))
+    supported_gemm_type.extend(("KGroupedContiguous", "KGroupedNopad", "GemmReduceScatter"))
     dg_params = r"(" + "|".join(supported_gemm_type) + r"),(.+)"
     pattern = re.compile(dg_params)
     m = pattern.search(s.strip("."))
