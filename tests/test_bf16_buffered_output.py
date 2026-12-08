@@ -123,16 +123,31 @@ def test_buffered_alignment_boundaries(m,n,k,monkeypatch):
     check(a,b,d,storage)
 
 
-@pytest.mark.parametrize('m,n,k', [(129,128,256),(64,7168,8192),(4096,7168,16384)])
-def test_buffered_automatic_performance_boundaries(m,n,k,monkeypatch):
+@pytest.mark.parametrize('m,n,k,buffered', [
+    (129, 128, 256, False),
+    (64, 7168, 8192, False),
+    (4096, 7168, 16384, False),
+    (1025, 256, 1024, False),
+    (4096, 256, 1024, False),
+    (1025, 512, 1024, False),
+    (1025, 520, 1024, False),
+    (2048, 640, 1024, False),
+    (4096, 576, 2048, False),
+    (1025, 3072, 1024, False),
+    (3328, 1528, 1024, False),
+    (3328, 1536, 1024, True),
+    (12288, 576, 2048, False),
+    (12288, 760, 1024, False),
+    (12288, 768, 1024, True),
+])
+def test_buffered_automatic_performance_boundaries(m,n,k,buffered,monkeypatch):
     a,b = inputs(n,k,m=m)
     storage,d = output(n,m=m)
     monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
     dg.bf16_gemm_nt(a,b,d)
     baseline = d.clone()
     monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','1')
-    d.fill_(float('nan'))
-    dg.bf16_gemm_nt(a,b,d)
+    route(a,b,d,buffered)
     assert torch.equal(d,baseline)
     check(a,b,d,storage)
 
