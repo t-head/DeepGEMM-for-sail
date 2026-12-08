@@ -3708,15 +3708,45 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
 #endif
 }
 
+template<bool SGLangCompat>
+__device__ __forceinline__ float decode_tm64_token_fp8_scale(float amax, float& inverse) {
+    if constexpr (SGLangCompat) {
+        // Match SGLang's PPU fast-math amax / 448 and its reciprocal of the stored scale.
+        const float scale = __fmul_rn(amax, 1.f / 448.f);
+        inverse = scale == 0.f ? 0.f : __fdividef(1.f, scale);
+        return scale;
+    } else {
+        const float clamped = fmaxf(amax, 1e-4f);
+        inverse = (1.f / clamped) * 448.f;
+        return clamped * (1.f / 448.f);
+    }
+}
+
+template<bool SGLangCompat>
+__device__ __forceinline__ uint32_t decode_tm64_pack_fp8(float2 lo, float2 hi, float inverse) {
+    const float lo0 = lo.x * inverse, lo1 = lo.y * inverse;
+    const float hi0 = hi.x * inverse, hi1 = hi.y * inverse;
+    if constexpr (SGLangCompat) {
+        uint16_t low, high;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(low) : "f"(lo1), "f"(lo0));
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(high) : "f"(hi1), "f"(hi0));
+        return uint32_t(low) | (uint32_t(high) << 16);
+    } else {
+        return __hg_fp8x4_e4m3(make_float4(lo0, lo1, hi0, hi1)).__x;
+    }
+}
+
 // Cooperative TileM=64 shifted compact-K kernel (H=5120, Iters=20, 4 warps = 128 threads, 28 KB SMEM).
 // Halves fn weight reads vs TileM=32, uses write-through global stores for new_residual and final Norm outputs,
 // overlaps 4-route fn bulk loads with route-3 MMA and next-tile Mix, and runs 1-shot parallel 2-warp/token Norm
 // (sharing one SMEM weight load across 2 tokens per CTA) alongside 1-warp or 2-warp Mix+Sinkhorn.
 template<int H, int S, int Iters, bool TailRows,
-         bool StoreBF16, bool StoreFP8, int SFBlockM, bool PerTokenFP8, bool StoreFP4=false>
+         bool StoreBF16, bool StoreFP8, int SFBlockM, bool PerTokenFP8, bool StoreFP4=false,
+         bool SGLangCompat=false>
 __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
     static_assert(H == 5120 && Iters == 20 && S >= 48 && S <= 160,
                   "ppu_mega_mhc_decode_tm64_device expects H=5120, Iters=20, 48<=S<=160");
+    static_assert(!SGLangCompat || (StoreBF16 && StoreFP8 && PerTokenFP8 && StoreFP4));
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     constexpr int TileM = 64;
     constexpr int Warps = 4;
@@ -4136,9 +4166,9 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     if (tid < 40) a.y_fp4_sf[int64_t(t) * (H / 128) + tid] = st.fp4_sf[tid];
                 }
                 token_amax = max(max(st.warp_amax[0], st.warp_amax[1]), max(st.warp_amax[2], st.warp_amax[3]));
-                const float clamped = fmaxf(__bfloat162float(__ushort_as_bfloat16(token_amax)), 1e-4f);
-                const float scale = clamped * (1.f / 448.f);
-                const float fp8_inv = (1.f / clamped) * 448.f;
+                float fp8_inv;
+                const float scale = decode_tm64_token_fp8_scale<SGLangCompat>(
+                    __bfloat162float(__ushort_as_bfloat16(token_amax)), fp8_inv);
                 if (tid == 0)
                     reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
                 uint8_t* dst = a.y_fp8 + int64_t(t) * H + tid * 8;
@@ -4151,8 +4181,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     for (int i = 0; i < 2; ++i) {
                         const float2 lo = __bfloat1622float2(pairs[i * 2]);
                         const float2 hi = __bfloat1622float2(pairs[i * 2 + 1]);
-                        reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
-                            make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
+                        reinterpret_cast<uint32_t*>(&packed)[i] =
+                            decode_tm64_pack_fp8<SGLangCompat>(lo, hi, fp8_inv);
                     }
                     primitives::st_global_wt_v2(dst + pack * (Threads * 8), packed);
                 }
@@ -4339,9 +4369,9 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     }
                 }
                 token_amax = max(st.warp_amax[slot][0], st.warp_amax[slot][1]);
-                const float clamped = fmaxf(__bfloat162float(__ushort_as_bfloat16(token_amax)), 1e-4f);
-                const float scale = clamped * (1.f / 448.f);
-                const float fp8_inv = (1.f / clamped) * 448.f;
+                float fp8_inv;
+                const float scale = decode_tm64_token_fp8_scale<SGLangCompat>(
+                    __bfloat162float(__ushort_as_bfloat16(token_amax)), fp8_inv);
                 if (ltid == 0)
                     reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
                 uint8_t* dst = a.y_fp8 + int64_t(t) * H + ltid * 8;
@@ -4356,8 +4386,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     const float2 f2 = __bfloat1622float2(pairs[2]);
                     const float2 f3 = __bfloat1622float2(pairs[3]);
                     uint2 packed;
-                    packed.x = __hg_fp8x4_e4m3(make_float4(f0.x * fp8_inv, f0.y * fp8_inv, f1.x * fp8_inv, f1.y * fp8_inv)).__x;
-                    packed.y = __hg_fp8x4_e4m3(make_float4(f2.x * fp8_inv, f2.y * fp8_inv, f3.x * fp8_inv, f3.y * fp8_inv)).__x;
+                    packed.x = decode_tm64_pack_fp8<SGLangCompat>(f0, f1, fp8_inv);
+                    packed.y = decode_tm64_pack_fp8<SGLangCompat>(f2, f3, fp8_inv);
                     primitives::st_global_wt_v2(dst + pack * (SlotThreads * 8), packed);
                     if constexpr (StoreFP4) {
                         const float scale_f32 = __uint_as_float((254u - biased_exp) << 23);

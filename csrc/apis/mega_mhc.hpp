@@ -26,7 +26,8 @@ static void mega_mhc(
     const std::optional<torch::Tensor>& y_fp8, const std::optional<torch::Tensor>& y_gemm_sf,
     const std::optional<torch::Tensor>& y_routed_sf, const std::optional<torch::Tensor>& y_shared_sf,
     int shared_sf_block_m, const std::optional<torch::Tensor>& y_token_sf,
-    const std::optional<torch::Tensor>& y_fp4, const std::optional<torch::Tensor>& y_fp4_sf) {
+    const std::optional<torch::Tensor>& y_fp4, const std::optional<torch::Tensor>& y_fp4_sf,
+    bool shared_fp8_sglang_compat) {
     DG_HOST_ASSERT(y_routed_sf.has_value() == y_shared_sf.has_value());
     DG_HOST_ASSERT(y_fp4.has_value() == y_fp4_sf.has_value());
     DG_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value() or y_fp4.has_value());
@@ -35,6 +36,9 @@ static void mega_mhc(
     DG_HOST_ASSERT(y_shared_sf.has_value() ? shared_sf_block_m > 0 : shared_sf_block_m == 0);
     DG_HOST_ASSERT(hc_mult == 4);
     const bool shifted = shifted_prev_mix.has_value();
+    DG_HOST_ASSERT((!shared_fp8_sglang_compat ||
+                   (shifted && y_bf16.has_value() && y_token_sf.has_value() && y_fp4.has_value())) &&
+                   "shared_fp8_sglang_compat requires shifted BF16, row-scaled FP8 and MXFP4 outputs");
     DG_HOST_ASSERT(shifted == new_prev_mix.has_value());
     DG_HOST_ASSERT(x.dim() == 2 and x.is_cuda());
     const int64_t t64 = x.size(0), h64 = x.size(1);
@@ -161,9 +165,12 @@ static void mega_mhc(
                    "810E Mega-mHC supports BF16 output only");
     const int num_sms = get_num_sms();
     const int tensor_cu_count = tc01 && !shifted ? device_runtime->get_tensor_cu_count() : 0;
-    const auto plan = select_mega_mhc_plan(t, h, num_sinkhorn_iters, num_sms, tensor_cu_count, tc01,
+    auto plan = select_mega_mhc_plan(t, h, num_sinkhorn_iters, num_sms, tensor_cu_count, tc01,
         y_bf16.has_value(), y_fp8.has_value(), shared_sf_block_m, y_token_sf.has_value(),
         at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted, y_fp4.has_value());
+    DG_HOST_ASSERT((!shared_fp8_sglang_compat || uses_mega_mhc_decode_tm64(plan.config)) &&
+                   "shared_fp8_sglang_compat requires the M890P shifted TileM=64 kernel");
+    plan.config.shared_fp8_sglang_compat = shared_fp8_sglang_compat;
     const auto& y_primary_sf = y_token_sf.has_value() ? y_token_sf :
                                y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
     mhc::Args args{
@@ -196,7 +203,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("y_fp8") = std::nullopt, py::arg("y_gemm_sf") = std::nullopt,
           py::arg("y_routed_sf") = std::nullopt, py::arg("y_shared_sf") = std::nullopt,
           py::arg("shared_sf_block_m") = 0, py::arg("y_token_sf") = std::nullopt,
-          py::arg("y_fp4") = std::nullopt, py::arg("y_fp4_sf") = std::nullopt);
+          py::arg("y_fp4") = std::nullopt, py::arg("y_fp4_sf") = std::nullopt,
+          py::arg("shared_fp8_sglang_compat") = false);
 }
 
 } // namespace deep_gemm::mega_mhc

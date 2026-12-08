@@ -27,7 +27,14 @@ struct MegaMhcConfig {
     int tc01_pre_chunk = 1024;
     int tc01_stages = 2;
     bool store_fp4 = false;
+    bool shared_fp8_sglang_compat = false;
 };
+
+static inline bool uses_mega_mhc_decode_tm64(const MegaMhcConfig& c) {
+    return c.phase == MegaMhcPhase::Main && !c.tc01 && c.decode_k_warps == 0 &&
+           c.single && c.local && c.compact_k && c.shifted && c.tile_m == 64 &&
+           c.task_splits == 1 && !c.fn_bf16;
+}
 
 struct MegaMhcPlan {
     MegaMhcConfig config;

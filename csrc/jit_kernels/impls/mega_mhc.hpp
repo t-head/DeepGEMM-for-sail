@@ -118,11 +118,12 @@ __global__ __launch_bounds__(128, 8) void {}(deep_gemm::mhc::Args args) {{
 }}
 )", kernel_name(c), spec);
         }
-        if (c.single && c.local && c.compact_k && c.shifted && c.tile_m == 64 && c.task_splits == 1 && !c.fn_bf16) {
+        if (uses_mega_mhc_decode_tm64(c)) {
             const auto spec = fmt::format(
-                "ppu_mega_mhc_decode_tm64_device<{},{},{},{},{},{},{},{},{}>",
+                "ppu_mega_mhc_decode_tm64_device<{},{},{},{},{},{},{},{},{},{}>",
                 c.hidden, c.splits, c.iterations, c.tail_rows,
-                c.store_bf16, c.store_fp8, c.shared_sf_block_m, c.per_token_fp8, c.store_fp4);
+                c.store_bf16, c.store_fp8, c.shared_sf_block_m, c.per_token_fp8, c.store_fp4,
+                c.shared_fp8_sglang_compat);
             return fmt::format(R"(
 #include <deep_gemm/impls/ppu_mega_mhc_tc01.cuh>
 extern "C"
@@ -194,6 +195,8 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
             args.launch_args.grid_dim.x * args.launch_args.grid_dim.y;
     }
     if (args.config.local && !args.cooperative && args.config.phase == MegaMhcPhase::Main) {
+        DG_HOST_ASSERT(!args.config.shared_fp8_sglang_compat &&
+                       "shared_fp8_sglang_compat requires a resident cooperative TileM=64 launch");
         if (args.config.decode_k_warps > 0 || (args.config.compact_k && args.config.tile_m == 64)) {
             args.config.decode_k_warps = 0;
             args.config.tile_m = 32;
