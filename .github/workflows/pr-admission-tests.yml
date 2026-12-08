@@ -1,0 +1,19 @@
+name: PR admission controller tests
+on:
+  pull_request:
+    paths:
+      - .github/scripts/pr_admission.py
+      - .github/scripts/test_pr_admission.py
+      - .github/workflows/pr-admission*
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/scripts -p 'test_pr_admission.py' -v

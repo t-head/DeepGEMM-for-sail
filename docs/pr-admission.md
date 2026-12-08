@@ -226,11 +226,12 @@ provide an entry point. After merging and enabling repository custom instruction
 verify that actual reviews load these rules. Callers of other agents must load
 this file explicitly.
 
-A trusted executor must implement label writes, rechecks on PR updates, per-PR
-serialization, stale-task protection, notifications and deduplication. Adding
-Markdown does not give the existing organization-level AI Review Gate these
-capabilities. This change does not alter CI ordering or integrate internal group
-notifications.
+The independent [PR admission automation workflow](pr-admission-automation.md)
+implements label writes, update-triggered rechecks and revision validation.
+Deployment requires the prerequisites documented there. A green organization-level
+AI Review Gate still does not establish admission. Existing CI ordering is
+unchanged; external notifications and deduplication belong to a future trusted
+consumer.
 
 Executors must read policies from the trusted base branch and run any PR code in
 an isolated, unprivileged environment. Do not expose comment/label credentials to

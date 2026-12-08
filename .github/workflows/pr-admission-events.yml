@@ -1,0 +1,39 @@
+name: PR admission events
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, closed]
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to recheck
+        required: true
+        type: string
+  schedule:
+    - cron: '17,47 * * * *'
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  actions: write
+concurrency:
+  group: admission-events-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number || 'reconcile' }}
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    if: github.repository == 't-head/DeepGEMM-for-sail'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Only trusted default-branch scripts; never checkout/execute the PR head.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Invalidate stale admission and request a fresh check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/pr_admission.py route
