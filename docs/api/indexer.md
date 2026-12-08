@@ -154,18 +154,27 @@ Metadata is opaque; do not construct or modify its internal format.
 
 On M890, metadata generated with MXFP4 DSA indices schedules consecutive
 request runs together. The returned int32 tensor has shape
-`[num_sms * tb_per_cu + 1, 2]`. H32 uses five CTAs per CU by default;
-on the 39-CU M890P, page64 uses six and page128 uses seven. H64 uses three.
-Thus the 39-CU row counts are 196 for H32/page32, 235 for H32/page64,
-274 for H32/page128, and 118 for H64. Allocate reusable buffers from the
+two columns. H32 uses five CTAs per CU by default; on the 39-CU M890P,
+page64 uses six. H64 uses three. H32/page128 at power-of-two query counts
+256–4096 includes both the calibrated schedule and an independent five-worker
+fallback schedule: 470 rows at Q256–1024 and 431 at Q2048/4096. Other
+H32/page128 counts use 196 rows; H32/page32 uses 196, H32/page64 235,
+and H64 118. Allocate reusable buffers from the
 returned tensor's shape and use metadata and compute from the same library
 configuration and version; these worker counts are not a fixed public ABI.
-Its shape is independent of the number of query rows. The logits kernel
+Its shape may depend on the query count as well as the page size and CU budget.
+Regenerate metadata and resize reusable buffers when the query count changes.
+The logits kernel
 reconstructs Q blocks from the request indices and context lengths.
 The implementation uses a fixed capacity of 128
 query/head rows (four queries for H32, two for H64), masks incomplete blocks,
-and may reuse KV data across query blocks of a run. The calibrated H32/page128
-plan uses one Q stage and streams blocks separately. It uses FP32 weighted-head
+and may reuse KV data across query blocks of a run. H32/page128 tables with
+capacity below 65536 tokens use the five-worker fallback and retain two Q
+stages. Calibrated long tables use one Q stage and three KV stages; Q4096
+and Q2048 with table capacity at least 131072 use four KV stages. Calibrated
+head reduction accumulates in FP32 before BF16 output; the generic fallback
+retains the upstream BF16 tensor-head arithmetic.
+It uses FP32 weighted-head
 accumulation with BF16 output, so it changes rounding relative to the original
 BF16-head sum. Use a unique ID per query for
 independent per-query scheduling in weighted MXFP4.

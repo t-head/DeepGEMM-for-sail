@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/impls/mqa_logits_types.cuh>
 
@@ -286,12 +287,13 @@ static constexpr uint32_t kFP4VarlenContextHintMask = 0x7fffffffu;
 // Only CTA boundaries are returned. Scan request cost from the end so a
 // single CTA can find the next request head across tiles with bounded storage.
 template <uint32_t BlockQ, uint32_t SplitKV, uint32_t NumWorkers, uint32_t SingletonCostMultiplier,
-          uint32_t SharedRows, uint32_t NumCUs = 0, bool ContextHint = false>
+          uint32_t SharedRows, uint32_t NumCUs = 0, bool ContextHint = false, uint32_t FallbackWorkers = 0>
 __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t *lengths, const uint32_t *indices,
                                                     FP4VarlenCTAStart *metadata, uint32_t *units,
                                                     uint64_t *suffix) {
     static_assert(BlockQ == 2 || BlockQ == 4);
-    constexpr uint32_t Threads = 256, Warps = Threads / 32;
+    constexpr uint32_t Threads = FallbackWorkers > 0 ? 512 : 256;
+    constexpr uint32_t Warps = Threads / 32;
     // Charge H32 request setup before dividing the remaining work into KV tiles.
     constexpr uint64_t Startup = BlockQ == 4 ? 192 : 0;
     const uint32_t tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
@@ -403,22 +405,23 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
         }
         return lo;
     };
-    for (uint32_t worker = tid; worker <= NumWorkers; worker += Threads) {
+    auto emit_boundary = [&](auto worker_count, uint32_t worker, FP4VarlenCTAStart* output) {
+        constexpr uint32_t Workers = decltype(worker_count)::value;
         // Quotient and remainder avoid overflow in total * worker.
         uint64_t target;
-        if constexpr (BlockQ == 4 && NumCUs > 0 && NumCUs < NumWorkers) {
+        if constexpr (BlockQ == 4 && NumCUs > 0 && NumCUs < Workers) {
             // The final resident group tends to finish later. Give it fewer
             // KV tiles while keeping the request and split order.
-            static_assert(NumWorkers % NumCUs == 0);
-            constexpr uint32_t FirstLastGroup = NumWorkers - NumCUs;
+            static_assert(Workers % NumCUs == 0);
+            constexpr uint32_t FirstLastGroup = Workers - NumCUs;
             constexpr uint32_t Weight = 64;
             constexpr uint32_t Rebate = 3;
-            constexpr uint32_t TotalWeight = Weight * NumWorkers - Rebate * NumCUs;
+            constexpr uint32_t TotalWeight = Weight * Workers - Rebate * NumCUs;
             const uint32_t last = worker > FirstLastGroup ? worker - FirstLastGroup : 0;
             const uint32_t assigned = Weight * worker - Rebate * last;
             target = (total / TotalWeight) * assigned + ((total % TotalWeight) * assigned) / TotalWeight;
         } else {
-            target = (total / NumWorkers) * worker + ((total % NumWorkers) * worker) / NumWorkers;
+            target = (total / Workers) * worker + ((total % Workers) * worker) / Workers;
         }
         const uint64_t remaining = total - target;
         uint32_t q = first_below(0, remaining), split = 0;
@@ -428,14 +431,14 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
             const uint64_t before = q ? suffix[q - 1] : total;
             const uint64_t after = suffix[q];
             const uint64_t from_start = before - remaining, to_end = remaining - after;
-            const uint64_t margin = min(uint64_t(unit), total / NumWorkers / 2);
+            const uint64_t margin = min(uint64_t(unit), total / Workers / 2);
             const uint64_t tile_work_from_start = from_start > Startup ? from_start - Startup : 0;
             if (min(tile_work_from_start, to_end) <= margin) {
                 if (to_end < tile_work_from_start)
                     q = first_below(q + 1, after);
             } else {
                 uint64_t split_cost = tile_work_from_start;
-                if constexpr (BlockQ == 4 && NumCUs > 0 && NumCUs < NumWorkers) {
+                if constexpr (BlockQ == 4 && NumCUs > 0 && NumCUs < Workers) {
                     // Round to the nearest tile without rounding past the request.
                     const uint64_t rounded = split_cost + unit / 2;
                     if (rounded < before - after - Startup) split_cost = rounded;
@@ -443,7 +446,22 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
                 split = uint32_t(split_cost / unit);
             }
         }
-        metadata[worker] = FP4VarlenCTAStart{q, split};
+        output[worker] = FP4VarlenCTAStart{q, split};
+    };
+    if constexpr (FallbackWorkers > 0) {
+        constexpr uint32_t PrimaryRows = NumWorkers + 1;
+        constexpr uint32_t TotalRows = PrimaryRows + FallbackWorkers + 1;
+        static_assert(TotalRows <= Threads, "dual schedules require one lane per boundary");
+        // Emit both exact partitions concurrently after the shared cost scan.
+        // Each lane owns one boundary, including each table's end sentinel.
+        if (tid < PrimaryRows)
+            emit_boundary(std::integral_constant<uint32_t, NumWorkers>{}, tid, metadata);
+        else if (tid < TotalRows)
+            emit_boundary(std::integral_constant<uint32_t, FallbackWorkers>{},
+                          tid - PrimaryRows, metadata + PrimaryRows);
+    } else {
+        for (uint32_t worker = tid; worker <= NumWorkers; worker += Threads)
+            emit_boundary(std::integral_constant<uint32_t, NumWorkers>{}, worker, metadata);
     }
     if constexpr (ContextHint) {
 #pragma unroll

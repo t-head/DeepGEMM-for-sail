@@ -534,3 +534,7 @@ MoeAlign,data_type:bf16,case:invalid_routes
 
 # Calibrated sparse FP4 pipelines, FP32 references, metadata and mutable graph inputs.
 AttentionRegression,data_type:fp4,case:sparse_fp4_paged
+# Small P128 sparse tensor heads and large grouped metadata/compute plans.
+AttentionRegression,data_type:fp4,case:fp4_tuned_decode_rows
+PagedSparseMqaLogits,data_type:fp4,seq_len_q:9,seq_len_kv:639,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,page_kv:128,check_metadata:1
+PagedSparseMqaLogits,data_type:fp4,seq_len_q:129,seq_len_kv:65535,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:4096,page_kv:128,check_metadata:1

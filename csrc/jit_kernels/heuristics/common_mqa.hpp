@@ -141,13 +141,16 @@ struct FP4PagedVarlenConfig {
 
 static PagedTile get_fp4_varlen_tile(int num_heads, int page_kv) {
     using Config = FP4PagedVarlenConfig;
-    if (num_heads == 32 && page_kv == 128 && deep_gemm::get_num_sms() == 39)
-        return {1, 3, static_cast<int>(Config::split_kv(num_heads)), Config::kWarpKV, Config::kSplitMBlock, 7};
     const bool calibrated_h32 = num_heads == 32 && page_kv == 64 && deep_gemm::get_num_sms() == 39;
     const int q_stages = calibrated_h32 ? 1 : Config::kQStages;
     const int workers_per_cu = calibrated_h32 ? 6 : Config::blocks_per_cu(num_heads);
     return {q_stages, Config::kKVSlots, static_cast<int>(Config::split_kv(num_heads)), Config::kWarpKV,
             Config::kSplitMBlock, workers_per_cu};
+}
+
+static int get_fp4_varlen_fallback_workers(int num_heads, int page_kv, int num_sms, int workers) {
+    return num_heads == 32 && page_kv == 128 && num_sms == 39 && workers > num_sms * 5
+        ? num_sms * 5 : 0;
 }
 
 // Dynamic shared memory of the paged kernel, mirroring `PPUPagedMqaLogits::SharedStorage`.
@@ -265,7 +268,8 @@ static PagedTile get_paged_mqa_logits_tile(int query_tiles, int mma_heads, int h
 }
 
 static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_heads, int head_dim, torch::ScalarType qk_dtype,
-                                          bool is_fp4, bool has_indices, int query_rows = 0) {
+                                          bool is_fp4, bool has_indices, int query_rows = 0,
+                                          int64_t table_kv_capacity = 0) {
     DG_HOST_ASSERT(page_kv == 32 or (page_kv > 0 and page_kv % 64 == 0));
     const bool is_fp8_h8 = qk_dtype == torch::kFloat8_e4m3fn and num_heads == 8;
     // H32/H64 FP8 and INT8 already have one block-table row per query.
@@ -281,6 +285,16 @@ static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_head
     PagedTile tile;
     if (grouped and is_fp4) {
         tile = get_fp4_varlen_tile(num_heads, page_kv);
+        if (num_heads == 32 && page_kv == 128 && deep_gemm::get_num_sms() == 39 &&
+            query_rows >= 256 && query_rows <= 4096 &&
+            (query_rows & (query_rows - 1)) == 0) {
+            tile.tb_per_cu = query_rows >= 2048 ? 6 : 7;
+            if (table_kv_capacity >= 65536) {
+                tile.stage_q = 1;
+                tile.stage_k = query_rows == 4096 ||
+                    (query_rows == 2048 && table_kv_capacity >= 131072) ? 4 : 3;
+            }
+        }
         // Four query rows benefit from finer KV work partitions.
         // Keep six workers and the opaque metadata shape unchanged.
         if (num_heads == 32 && page_kv == 64 && deep_gemm::get_num_sms() == 39 && query_rows == 4)

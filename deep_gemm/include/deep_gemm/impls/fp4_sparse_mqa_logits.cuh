@@ -34,7 +34,7 @@ namespace SML = deep_gemm::sparse_mqa_logits;
 template <typename ElementQK, typename ElementAcc, typename ElementLogits, typename ElementWeights,
           int BLOCK_QH, int BLOCK_KV, int WARP_QH, int WARP_KV, int kNumQStages, int kNumKVStages,
           uint32_t SPARSE_BLOCK_KV, uint32_t kNumSlots, bool kIsPaged = false, uint32_t PAGE_KV = 0,
-          bool kOptimizedPaged = false, bool kBf16TensorHead = false>
+          bool kOptimizedPaged = false>
 class PPUSparseMqaLogitsFP4 {
 public:
     static_assert(cute::is_same_v<ElementQK, uint8_t>, "FP4 sparse MQA logits requires uint8_t ElementQK");
@@ -273,7 +273,9 @@ public:
         auto smem_thr_copy_weights = smem_tiled_copy_weights.get_slice(warp_n_idx * 4 + lane_idx % 4);
         Tensor tCsW = smem_thr_copy_weights.partition_S(sW_copy);
         Tensor tCrW_copy_view = make_tensor_like(tCsW(_, _, _, 0));
+        using WeightRegLayout = Layout<Shape<Shape<_2, _2, _2>, Int<MmaIterN>>, Stride<Stride<_1, _0, _2>, _4>>;
         alignas(4) ElementLogits weights[elem_weights];
+        Tensor tCrW = make_tensor(static_cast<ElementLogits*>(weights), WeightRegLayout{});
 
         // Metadata handles
         const auto header = reinterpret_cast<const SML::MetadataHeader*>(params.metadata);

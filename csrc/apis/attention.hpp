@@ -240,7 +240,7 @@ static torch::Tensor mqa_logits_common(const torch::Tensor& q, const torch::Tens
 //   context_lens:   int32 [batch_size, next_n]
 //   block_table:    int32 [batch_size, max_block_len]
 //   schedule_meta:  opaque int32 metadata from `get_paged_mqa_logits_metadata`;
-//                   two columns, one row per CTA plus an end sentinel.
+//                   two columns containing one or more private scheduler tables.
 //   max_context_len: output capacity; caller guarantees every context_lens entry
 //                    is in [0, max_context_len]
 //   clean_logits:   whether to mask out-of-range logits with -inf (unsupported here, see below)
@@ -272,7 +272,17 @@ static torch::Tensor paged_mqa_logits_common(const torch::Tensor& q, const torch
     DG_HOST_ASSERT(context_lens.size(1) == next_n);
     DG_HOST_ASSERT(batch_size == context_lens.size(0) and batch_size == block_table.size(0));
     DG_HOST_ASSERT(num_heads_kv == 1);
-    DG_HOST_ASSERT((schedule_meta_size - 1) % get_num_sms() == 0 and meta_info_size == 2);
+    DG_HOST_ASSERT(meta_info_size == 2);
+    if ((schedule_meta_size - 1) % get_num_sms() != 0) {
+        TORCH_CHECK(is_fp4 and indices.has_value(), "invalid paged scheduler metadata shape");
+        const auto metadata_config = deep_gemm_mqa_common::get_paged_mqa_logits_metadata_config(
+            next_n, page_kv, num_heads, head_dim, qk_dtype, batch_size, get_num_sms(), is_fp4, true);
+        const int fallback_workers = deep_gemm_mqa_common::get_fp4_varlen_fallback_workers(
+            num_heads, page_kv, get_num_sms(), metadata_config.num_workers);
+        TORCH_CHECK(fallback_workers > 0 and
+                    schedule_meta_size == metadata_config.num_workers + fallback_workers + 2,
+                    "regenerate MXFP4 metadata with matching query, page and CU parameters");
+    }
     if (is_avg) {
         TORCH_CHECK(1 <= next_n and next_n <= 6, "paged AVG requires next_n in [1, 6]");
     } else {

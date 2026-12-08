@@ -139,7 +139,8 @@ public:
     // Keep the original public layouts for the native old-path byte oracle.
     static constexpr bool kCombinedP128PageCopy = kGrouped && kNumHeads == 32 &&
         PAGE_KV == 128 && BLOCK_KV == 64 && WARP_KV == 64 && SPLIT_KV == 128 &&
-        kNumQStages == 1 && (kNumKVStages == 3 || kNumKVStages == 4) && SPLIT_MBLOCK;
+        (kNumQStages == 1 || (CombineKScalePage && kNumQStages == 2)) &&
+        (kNumKVStages == 3 || kNumKVStages == 4) && SPLIT_MBLOCK;
     static constexpr bool kCombinedPageCopy = kCombinedP128PageCopy || (CombineKScalePage && kGrouped && kNumHeads == 32 &&
         PAGE_KV == 64 && BLOCK_KV == 64 && WARP_KV == 64 && SPLIT_KV == 128 &&
         kNumQStages == 1 && kNumKVStages == 4 && SPLIT_MBLOCK);
@@ -651,7 +652,7 @@ public:
             auto target_sf = gmem_thr_copy_SFA.partition_D(sSFA_full(_, _, _, kv_slot));
             if constexpr (kCombinedPageCopy) {
                 const uint32_t token = kv_idx * BLOCK_KV;
-                const uint32_t physical_page = __ldg(params.block_table + table_row * params.block_table_stride + token / PAGE_KV);
+                const uint32_t physical_page = __ldg(block_table + token / PAGE_KV);
                 if (issue_warp == 0 && lane_idx == 0 && (!kCombinedP128PageCopy || warp_group_idx == 0)) {
                     auto* dst = shared_storage.smem_k.data() +
                         (packed_write_stage + (kCombinedP128PageCopy ? 0 : kv_slot * kNumKVStages)) * kRawPageBytes;
@@ -1054,7 +1055,19 @@ public:
                 const auto value = r_mine ? __high2bfloat16(packed) : __low2bfloat16(packed);
                 const uint32_t column = kv * BLOCK_KV + warp_offset + (2 * pair) * InstM +
                     ((lane_idx & 2) ? InstM : 0) + v_offset_mine;
-                if (column < output_context_cached) output_base_cached[column] = value;
+                if constexpr (PAGE_KV == 128) {
+                    uint16_t value_bits;
+                    __builtin_memcpy(&value_bits, &value, sizeof(value_bits));
+                    const uintptr_t destination = reinterpret_cast<uintptr_t>(output_base_cached) +
+                        sizeof(ElementLogits) * uint64_t(column);
+                    const uint32_t limit = output_context_cached;
+                    asm volatile("{ .reg .pred p;\n"
+                                 "ppu.setp.lt.u32 p, %2, %3;\n"
+                                 "@p ppu.st.global.cg.b16 [%0], %1; }\n"
+                                 :: "l"(destination), "r"(uint32_t(value_bits)), "r"(column), "r"(limit) : "memory");
+                } else {
+                    if (column < output_context_cached) output_base_cached[column] = value;
+                }
                 return;
             }
             if constexpr (!kTensorHeadReduction) {
@@ -1315,7 +1328,9 @@ public:
 
         auto request_kv_sync = [&]() {
             if constexpr (kCombinedP128PageCopy) {
-                __syncthreads();
+                // Both math groups share this page. AIU waits precede the
+                // ready barrier; recycling follows the final operand read.
+                __ppu_barrier_sync(6, MaxThreadsPerBlock, 0);
             } else if constexpr ((kReuseRequest && kNumQStages == 2) || kIndependentFullQGroups) {
                 // Barrier IDs 6 and above are assigned per KV warp group.
                 constexpr uint32_t kFirstKvGroupBarrier = 6;
@@ -1505,7 +1520,7 @@ template <typename Q, typename Acc, typename Out, typename W, uint32_t BQ, uint3
           uint32_t SQ, uint32_t SK, bool SplitM, uint32_t Scale,
           uint32_t WorkersPerCU, typename TableOffset = uint32_t,
           bool CombineKScalePage = false, uint32_t RegisterCTAsPerCU = WorkersPerCU,
-          bool IndependentFullQGroups = false>
+          bool IndependentFullQGroups = false, uint32_t ComputeWorkersPerCU = WorkersPerCU>
 class PPUGroupedPagedMqaLogitsFP4 {
     using Kernel = PPUPagedMqaLogitsFP4<Q, Acc, Out, W, BQ, H, D,
         Page, Split, BK, WK, SQ, SK, SplitM, Scale, true, TableOffset, CombineKScalePage, IndependentFullQGroups>;
@@ -1517,8 +1532,11 @@ public:
     static_assert(RegisterCTAsPerCU > 0);
     static constexpr int MinBlocksPerMultiprocessor = RegisterCTAsPerCU;
     CUTLASS_DEVICE void operator()(Params const& p, char* smem) {
-        deep_gemm::FP4GroupedPagedScheduler<BQ, Split, BK, WorkersPerCU, SQ> scheduler{
-            reinterpret_cast<const deep_gemm::FP4VarlenCTAStart*>(p.schedule_meta),
+        const auto* starts = reinterpret_cast<const deep_gemm::FP4VarlenCTAStart*>(p.schedule_meta);
+        if constexpr (ComputeWorkersPerCU != WorkersPerCU)
+            starts += WorkersPerCU * (gridDim.x / ComputeWorkersPerCU) + 1;
+        deep_gemm::FP4GroupedPagedScheduler<BQ, Split, BK, ComputeWorkersPerCU, SQ> scheduler{
+            starts,
             p.indices, p.context_lens, p.batch_size};
         Kernel op;
         auto run_single = [&](deep_gemm::FP4VarlenQBlock first, uint32_t begin, uint32_t end) {

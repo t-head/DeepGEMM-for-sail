@@ -299,13 +299,14 @@ static void launch_fp4_sparse_mqa_logits_impl(
     constexpr uint32_t kQStages = 1;
     const uint32_t num_slots = get_num_sparse_slots();
     const uint32_t page_kv = is_paged ? static_cast<uint32_t>(kv_cache.size(1)) : 0;
-    // Calibrated DSv4.1 VERIFY groups: B8..B1024 powers of two, four Q rows/request.
-    // Keep other shapes, layouts and output rounding on the original path.
+    // Threaded block8 gathers preserve the AIU byte layout for any query count
+    // and candidate capacity. Contiguous and block16 paths keep the generic plan.
     const bool optimized_paged = is_paged && (page_kv == 64 || page_kv == 128) && sparse_block_kv == 8 &&
-        num_max_sparse_blocks == 2048 && get_num_sms() == 39 && kNumThreads == 256 &&
-        seq_len_q >= 32 && seq_len_q <= 4096 && (seq_len_q & (seq_len_q - 1)) == 0;
+        get_num_sms() == 39 && kNumThreads == 256 &&
+        !(page_kv == 128 && seq_len_q > 32 && seq_len_q < 128);
     const uint32_t kKVStages = optimized_paged &&
-        (seq_len_q == 32 || (page_kv == 64 && seq_len_q == 2048)) ? 2 : 3;
+        ((page_kv == 128 && seq_len_q <= 32) ||
+         (page_kv == 64 && (seq_len_q == 32 || seq_len_q == 2048))) ? 2 : 3;
     // Metadata Q-pairs, split size and slot count are unchanged. Device
     // static_asserts pin this shared-memory calculation to the selected type.
     const deep_gemm_mqa_common::MqaLogitsConfig config{
