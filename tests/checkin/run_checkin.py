@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -44,8 +45,118 @@ SCRIPT_SUITES = {
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_partial_scores '
         'tests/test_mega_gate.py::test_mega_gate_api_contract',
     ],
+    'ZW-M890P-GemmRS': [
+        f'-m torch.distributed.run --standalone --nproc-per-node={tp} tests/test_gemm_comm.py --smoke'
+        for tp in (1, 2, 4, 8)
+    ],
 }
 _worker_context = threading.local()
+
+
+def gemm_rs_smoke_cases(world, num_sms=None):
+    if num_sms is None:
+        from deep_gemm import get_num_sms
+        num_sms = get_num_sms()
+    cases = []
+    for dtype, quant, m, n, k, tile in (
+        ('fp8', 'block', world, 48, 640, None),
+        ('fp8', 'channel', 2 * world, 80, 96, None),
+        ('bf16', 'non_quantized', 3 * world, 144, 128, None),
+        ('fp8', 'block', 13 * world, 272, 768,
+         (32, 128, 128, 16, 32, 2) if world == 1 else (32, 192, 128, 16, 48, 2)),
+        ('fp8', 'channel', 1024, 4096, 768, (64, 64, 128, 32, 32, 3)),
+        ('bf16', 'non_quantized', 1024, 4096, 768, (64, 64, 128, 32, 32, 3)),
+    ):
+        spec = (f'GemmReduceScatter,data_type:{dtype},quant_type:{quant},m:{m},n:{n},k:{k},'
+                f'tp:{world},rank:0')
+        if tile:
+            spec += ',configs:[' + ','.join(map(str, (num_sms, *tile))) + ']'
+        cases.append(spec)
+    return cases
+
+
+def gemm_rs_world(spec):
+    if not spec.startswith('GemmReduceScatter,'):
+        return None
+    match = re.search(r'(?:^|,)\s*tp:\s*(1|2|4|8)\s*(?:,|$)', spec)
+    if match is None:
+        raise ValueError('GEMM/RS cases require tp:1, 2, 4 or 8')
+    return int(match[1])
+
+
+def compile_cases(cases):
+    expanded = []
+    for spec in cases:
+        world = gemm_rs_world(spec)
+        if world is None:
+            expanded.append(spec)
+            continue
+        spec = re.sub(r',\s*rank:\s*\d+\s*(?=,|$)', '', spec)
+        expanded.extend(f'{spec},rank:{rank}' for rank in range(world))
+    # Repeated model aliases and rank dumps use the same compiler/cache entry.
+    return list(dict.fromkeys(expanded))
+
+
+_PROCESS_TOKEN = '_DEEPGEMM_CHECKIN_PROCESS_TOKEN'
+
+
+def _start_process(command, *, env, **kwargs):
+    # Session IDs and parent IDs can change when elastic workers restart.
+    # A distinct inherited token keeps each concurrent launch independently owned.
+    token = uuid.uuid4().hex
+    process = subprocess.Popen(command, env={**env, _PROCESS_TOKEN: token},
+                               start_new_session=True, **kwargs)
+    process._checkin_token = token
+    return process
+
+
+def _process_tree(pid, token, known=()):
+    rows = subprocess.check_output(['ps', '-e', '-o', 'pid=,ppid=,pgid=,stat='], text=True)
+    processes = {int(p): (int(parent), int(group), state) for p, parent, group, state in
+                 (line.split() for line in rows.splitlines())}
+    descendants = {pid, *known}
+    marker = f'{_PROCESS_TOKEN}={token}'.encode()
+    for child in processes:
+        try:
+            if marker in Path(f'/proc/{child}/environ').read_bytes().split(b'\0'):
+                descendants.add(child)
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            pass
+    while True:
+        children = {p for p, (parent, _, _) in processes.items() if parent in descendants}
+        if children <= descendants:
+            return {p: processes[p] for p in descendants if p in processes}
+        descendants.update(children)
+
+
+def _stop_process(process):
+    # Rescan token ownership after the launcher is reaped as well: late ranks
+    # retain it even if they start a new session and are adopted elsewhere.
+    token = process._checkin_token
+    descendants = {}
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        deadline = time.monotonic() + (2 if sig == signal.SIGTERM else 5)
+        signalled = set()
+        while True:
+            descendants = _process_tree(process.pid, token, descendants)
+            alive = {pid: info for pid, info in descendants.items() if not info[2].startswith('Z')}
+            if not alive:
+                process.wait()
+                return
+            groups = {group for _, group, _ in alive.values()} - {os.getpgrp()}
+            for group in groups:
+                if sig == signal.SIGTERM and group in signalled:
+                    continue
+                try:
+                    os.killpg(group, sig)
+                except ProcessLookupError:
+                    pass
+                signalled.add(group)
+            process.poll()
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+    raise RuntimeError(f'worker processes did not exit: {sorted(alive)}')
 
 
 @dataclass
@@ -78,11 +189,11 @@ class Worker:
         response_fd, child_fd = os.pipe()
         try:
             with (self.log_dir / f'worker-{self.phase}-{threading.get_ident()}.log').open('a') as log:
-                self.process = subprocess.Popen(
+                self.process = _start_process(
                     [sys.executable, str(REPO_ROOT / 'tests/checkin/checkin_worker.py'),
                      '--result-fd', str(child_fd)], cwd=REPO_ROOT, env=env,
                     stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
-                    pass_fds=(child_fd,), start_new_session=True)
+                    pass_fds=(child_fd,))
             self.response_fd = response_fd
         except BaseException:
             os.close(response_fd)
@@ -100,15 +211,7 @@ class Worker:
                 except (OSError, subprocess.TimeoutExpired):
                     kill = True
             if kill:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    # macOS may reject signalling an already-exited group.
-                    if process.poll() is None:
-                        raise
-                process.wait()
+                _stop_process(process)
                 try:
                     process.stdin.close()
                 except OSError:
@@ -193,18 +296,12 @@ def run_case(index, spec, phase, log_dir, timeout, base_env=None):
     error = ''
     with log.open('w') as output:
         try:
-            process = subprocess.Popen(command, cwd=REPO_ROOT, env=env,
-                                       stdout=output, stderr=subprocess.STDOUT,
-                                       start_new_session=True)
+            process = _start_process(command, cwd=REPO_ROOT, env=env,
+                                     stdout=output, stderr=subprocess.STDOUT)
             try:
                 code = process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                # Kill the complete tree, including hgcc children.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
+                _stop_process(process)
                 error = f'Timeout after {timeout}s'
             else:
                 if code:
@@ -217,6 +314,7 @@ def run_case(index, spec, phase, log_dir, timeout, base_env=None):
 def execute(cases, workers, log_dir, timeout, phase='all', runner=run_case):
     results = []
     if phase in ('all', 'compile'):
+        phase_start = time.monotonic()
         compiler_workers = []
 
         def install_worker():
@@ -226,30 +324,51 @@ def execute(cases, workers, log_dir, timeout, phase='all', runner=run_case):
 
         try:
             with ThreadPoolExecutor(max_workers=workers, initializer=install_worker) as pool:
+                planned = compile_cases(cases)
                 pending = [pool.submit(runner, i, spec, 'compile', log_dir, timeout)
-                           for i, spec in enumerate(cases, 1)]
+                           for i, spec in enumerate(planned, 1)]
                 for future in as_completed(pending):
                     result = future.result()
                     results.append(result)
-                    print(f'Compile [{result.index}/{len(cases)}]: {result.error or "OK"}', flush=True)
+                    print(f'Compile [{result.index}/{len(planned)}]: {result.error or "OK"}', flush=True)
         finally:
             for worker in compiler_workers:
                 worker.close()
+        print(f'Compile wall time: {time.monotonic() - phase_start:.3f}s', flush=True)
         if any(result.error for result in results):
             print('Compilation incomplete; accuracy phase was not started.', flush=True)
             return results
     if phase in ('all', 'run'):
+        phase_start = time.monotonic()
+        collectives = {}
         previous = getattr(_worker_context, 'worker', None)
         worker = Worker('run', log_dir)
         _worker_context.worker = worker
         try:
             for i, spec in enumerate(cases, 1):
+                world = gemm_rs_world(spec)
+                if world is not None:
+                    collectives.setdefault(world, []).append(spec)
+                    continue
                 result = runner(i, spec, 'run', log_dir, timeout)
                 results.append(result)
                 print(f'Accuracy [{i}/{len(cases)}]: {result.error or "OK"}', flush=True)
         finally:
             worker.close()
             _worker_context.worker = previous
+        # One process group per TP, sharing the warmed cache across all cases.
+        for world, specs in collectives.items():
+            path = Path(log_dir) / f'gemm-rs-tp{world}.list'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('\n'.join(specs) + '\n')
+            command = (f'-m torch.distributed.run --standalone --nproc-per-node={world} '
+                       f'tests/test_gemm_comm.py --caselist {shlex.quote(str(path.resolve()))}')
+            result = runner(world, command, 'script', log_dir, timeout)
+            results.append(result)
+            print(f'GEMM/RS TP{world}: {result.error or "OK"}', flush=True)
+            if result.error:
+                break
+        print(f'Run wall time: {time.monotonic() - phase_start:.3f}s', flush=True)
     return results
 
 
@@ -310,13 +429,19 @@ def main(argv=None):
     parser.add_argument('--list', action='store_true', help='Print the selected cases without importing Torch')
     args = parser.parse_args(argv)
     if args.suite in SCRIPT_SUITES and args.suite not in SUITES:
-        if args.phase == 'compile':
+        gemm_rs = args.suite == 'ZW-M890P-GemmRS'
+        if args.phase == 'compile' and not gemm_rs:
             parser.error('Script suites run compilation and correctness together; use --phase all or run')
         cases = SCRIPT_SUITES[args.suite]
         if args.list:
             print('\n'.join(f'{i}: {sys.executable} {spec}' for i, spec in enumerate(cases, 1)))
             return 0
-        results = execute_scripts(cases, args.log_dir.resolve(), args.timeout)
+        results = []
+        if gemm_rs and args.phase in ('all', 'compile'):
+            warmup = [spec for tp in (2, 4, 8) for spec in gemm_rs_smoke_cases(tp)]
+            results = execute(warmup, args.compile_workers, args.log_dir.resolve(), args.timeout, 'compile')
+        if args.phase != 'compile' and not any(result.error for result in results):
+            results.extend(execute_scripts(cases, args.log_dir.resolve(), args.timeout))
         write_report(results, args.output_xml)
         return int(any(result.error for result in results))
     path = REPO_ROOT / 'tests/checkin' / SUITES[args.suite] if args.suite else args.caselist

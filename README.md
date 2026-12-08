@@ -156,6 +156,57 @@ The wrapper accepts only these five arguments and returns BF16 by default
 or FP32 when requested. No external workspace is accepted. The native
 `deep_gemm.bf16xfp32_gemm_nt` additionally accepts optional `configs`.
 
+#### BF16 and FP8 GEMM + ReduceScatter
+
+`deep_gemm.fp8_gemm_nt_reduce_scatter(lhs, rhs, out, workspace=workspace)` fuses FP8 GEMM and ReduceScatter on M890 with single-host TP1/TP2/TP4/TP8. It infers M/N/K from the inputs and writes the BF16 `[M/TP,N]` shard into the caller's output tensor. FP32 scale shapes select blockwise (A1×128/W128×128) or per-row/per-channel quantization; both share the workspace returned by `deep_gemm.get_workspace_for_gemm_reduce_scatter`.
+
+`deep_gemm.bf16_gemm_nt_reduce_scatter(a, b, out, workspace=workspace)` accepts contiguous BF16 `a[M,Klocal]` and `b[N,Klocal]` with the same output and workspace contract. It follows native dense BF16 accumulation, rounds each source partial to BF16, reduces source partials in FP32, then rounds the output to BF16. Klocal must be a positive multiple of 32. The BF16 fused path is validated on M890 with offline JIT compilation.
+
+The workspace owns the symmetric allocation, communication handle, peer pointer tables and synchronization state. `num_max_rows` and `num_max_cols` specify capacity; each call can use different M/N/K within that capacity. Fixed phase offsets allow different shapes and captured graphs to reuse the workspace sequentially. TP1 runs the native dense GEMM without communication or a symmetric-memory dependency.
+
+C++ selects and caches tiles for each workspace. General shapes require positive M/N/K, M divisible by TP, N divisible by 16, and any positive integer local M (`M/TP`). Output shards have equal row counts; the caller handles framework token padding. Packet indices, including padded rows, must fit in int32. Blockwise K must exceed 512 and be divisible by 128; channelwise K can be any positive multiple of 32. Communication overlap is selected from tile alignment, successor work and shared-memory capacity, without a per-shape dispatch table. For TP>1, two BF16 packet phases reserve `4 * ceil(TP * packet_rows * num_max_cols / 128) * 128` bytes per rank, where `local_capacity = ceil(num_max_rows / TP)`, `R` is 4/8/16 for capacities below 8/below 16/otherwise, and `packet_rows = R * ceil((local_capacity + R - 1) / R)` includes boundary-packet padding, plus control state and the caller output.
+
+Set the current device and initialize the default process group before obtaining workspaces collectively with the selected process group. All ranks must use matching capacities, shapes, SM budgets and call order. Serialize calls across streams. Each call and captured graph uses its explicit output, so writing another output does not overwrite earlier results. For TP>1, the BF16 output base address must be 16-byte aligned, including contiguous views with a storage offset. Outputs must not alias inputs or workspace storage. Warm up outside Graph capture and retain workspaces, inputs and outputs until pending work and captured graphs are released. Call `workspace.reset_state()` collectively outside capture before 2**31 calls.
+
+```python
+import torch
+import deep_gemm
+
+workspace = deep_gemm.get_workspace_for_gemm_reduce_scatter(torch.distributed.group.WORLD, max_m, max_n)
+out = torch.empty((m // tp, n), dtype=torch.bfloat16, device="cuda")
+# FP8 E4M3 data: A[M,Klocal], W[N,Klocal]; FP32 scales:
+# A[M,Klocal/128], W[ceil(N/128),Klocal/128] for blockwise,
+# or A[M,1], W[N,1] for channelwise.
+deep_gemm.fp8_gemm_nt_reduce_scatter((a_fp8, a_scales), (w_fp8, w_scales), out, workspace=workspace)
+# The same workspace can be reused sequentially with dense BF16 inputs.
+deep_gemm.bf16_gemm_nt_reduce_scatter(a_bf16, w_bf16, out, workspace=workspace)
+```
+
+The [GEMM/RS test runner](tests/test_gemm_comm.py) covers all three formats,
+short shards, owner and N tails, changing-input Graph replay, and workspace reuse.
+Run the manual TP1/2/4/8 suite on a host with eight free M890 cards.
+
+```bash
+python tests/checkin/run_checkin.py --suite ZW-M890P-GemmRS
+torchrun --standalone --nproc-per-node=2 tests/test_gemm_comm.py --benchmark --quantization all --ms 32,256,4096
+```
+
+The suite reuses persistent compile workers and the existing JIT cache.
+Use `--phase compile` to prewarm or `--phase run` to run correctness directly.
+The benchmark reports fused, native GEMM, PCCL RS, and combined unfused Graph
+latency. Pass `--caselist` to replay recorded configurations with shared workspace
+capacity. The multi-rank suite runs manually.
+
+Set `show_log=1` to print the final transport path, tile, grid and resource use.
+With `PPU_LIB_SHOW_PARAMS=1`, fused TP2/4/8 calls emit `GemmReduceScatter` cases;
+`PPU_LIB_PERF_INSTRUMENT=1` adds the corresponding HGTX launch ranges.
+Replay an emitted format with `torchrun --standalone --nproc-per-node=<tp> tests/run_deep_gemm.py --format='<emitted format>'`.
+Here K is local and M is global. Replay restores tile/SM and BF16 warp-K settings
+and rebuilds symmetric storage collectively; rank is informational. It checks
+fresh random, structured and zero inputs, including Graph replay. Original input
+contents, peer addresses, epoch history, process-group topology and surrounding
+stream/Graph dependencies are not serialized. TP1 retains native GEMM dump/replay.
+
 #### Grouped GEMMs (contiguous layout)
 
 Unlike traditional grouped GEMMs in ACTLIZE, DeepGEMM groups only the M-axis, while N and K must remain fixed. This design is tailored for scenarios where experts in an MoE model share the same shape.

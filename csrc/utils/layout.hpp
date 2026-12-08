@@ -40,12 +40,12 @@ static bool fp8_requires_k_major() {
 }
 
 // Tensor utils
-// D must be contiguous; input must be rank-2 and either contiguous or have
-// unit column stride (padded/broadcast rows are allowed).
+// D must be contiguous. Input can be contiguous or rank-2 with unit column
+// stride (padded/broadcast rows are allowed).
 // Compare absolute addresses so separately imported DLPack storage is covered.
 static bool is_contiguous_output_disjoint(const torch::Tensor& d, const torch::Tensor& input) {
     if (!d.numel() || !input.numel() || d.device() != input.device()) return true;
-    DG_HOST_ASSERT(d.is_contiguous() && input.dim() == 2);
+    DG_HOST_ASSERT(d.is_contiguous());
     const uintptr_t db = reinterpret_cast<uintptr_t>(d.data_ptr());
     const uintptr_t ib = reinterpret_cast<uintptr_t>(input.data_ptr());
     const uint64_t limit = std::numeric_limits<uintptr_t>::max();
@@ -53,7 +53,7 @@ static bool is_contiguous_output_disjoint(const torch::Tensor& d, const torch::T
         if (d.nbytes() > limit - db || input.nbytes() > limit - ib) return false;
         return db + d.nbytes() <= ib || ib + input.nbytes() <= db;
     }
-    DG_HOST_ASSERT(input.stride(1) == 1);
+    DG_HOST_ASSERT(input.dim() == 2 && input.stride(1) == 1);
     const uint64_t bytes = d.nbytes(), rowBytes = uint64_t(input.size(1)) * input.element_size();
     if (input.stride(0) < 0 || uint64_t(input.stride(0)) > limit / input.element_size() ||
         bytes > limit - db || rowBytes > limit - ib) return false;
