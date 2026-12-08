@@ -7,6 +7,8 @@ torchrun --standalone --nproc-per-node=2 -m pytest -q -s tests/test_mega_moe_pre
 from dataclasses import replace
 from pathlib import Path
 import argparse
+import os
+import time
 import sys
 from types import SimpleNamespace
 import pytest
@@ -278,7 +280,7 @@ def make_pipeline(c, group, rng, *, replicas=False, fast_math=True):
                            l1_weights=w1, l2_weights=w2, options=options, entry=entry, forward=forward)
 
 
-def run_case(c, group, *, replicas=False, fast_math=True, reference_tokens=None):
+def run_case(c, group, *, replicas=False, fast_math=True, reference_tokens=None, late_rank_seconds=0):
     rank, world = group.rank(), group.size()
     max_diff = 0.0015 if c.precision == "w4a8" else 0.001
     rng = torch.Generator(device="cuda").manual_seed(20261030 + rank)
@@ -313,6 +315,13 @@ def run_case(c, group, *, replicas=False, fast_math=True, reference_tokens=None)
                 return pipeline.forward(source[:tokens], ids[:tokens], weights[:tokens], y, stats)
 
             before = stats.clone()
+            if late_rank_seconds and iteration == 2:
+                # Delay only after warmup and an empty-rank round. Later iterations
+                # verify that the same workspace can be reused after the skew.
+                torch.cuda.synchronize()
+                dist.barrier(group=group)
+                if rank == 0:
+                    time.sleep(late_rank_seconds)
             forward()
             torch.cuda.synchronize()
             all_ids = _all_gather(ids)
@@ -462,6 +471,20 @@ def test_mega_moe_channelwise_tiny_values(intermediate, mega_moe_group):
         check_replay()
     finally:
         pipeline.buffer.destroy()
+
+
+@pytest.mark.parametrize("precision", ("fp8_channelwise", "fp8_blockwise", "w4a8", "w4a16"))
+def test_mega_moe_late_rank(precision, mega_moe_group):
+    # Set MEGAMOE_TEST_SKEW_SECONDS=400 to exceed the old device timeout.
+    if mega_moe_group.size() < 2:
+        pytest.skip("requires multiple ranks")
+    delay = float(os.getenv("MEGAMOE_TEST_SKEW_SECONDS", "0.1"))
+    assert delay > 0
+    # Warm up the multi-CTA path, include an empty rank, then delay prefill.
+    base = next(c for c in SMOKE_CASES if c.precision == precision)
+    case = replace(base, experts=8 * mega_moe_group.size(), tokens=(129, 4, 129, 8),
+                   worlds=DISTRIBUTED_WORLDS)
+    run_case(case, mega_moe_group, late_rank_seconds=delay)
 
 
 def test_mega_moe_channelwise_worklist_reuse(mega_moe_group):
