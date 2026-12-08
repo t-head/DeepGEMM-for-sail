@@ -247,9 +247,14 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     INT8BatchGemmCutlass3Runtime::GemmKernelParams params =
         INT8BatchGemmCutlass3Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
+    const int total_batch_tiles = ceil_div(m, block_m) * ceil_div(n, block_n) * groups;
+    const char* batch_strategy =
+        (is_ppu1v5_device() && (n % block_n == 0) && k > block_k * num_stages &&
+         num_sms_new > 0 && total_batch_tiles > num_sms_new)
+        ? "OverlapPrologue" : "Default";
     auto args = INT8BatchGemmCutlass3Runtime::Args{
         .launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
-                        "Batched", "Default", kernel_name, false},
+                        "Batched", batch_strategy, kernel_name, false},
         .launch_args = {grid, block, SMSIZE},
         .kernel_params = params,
         .type_info = type_info};
