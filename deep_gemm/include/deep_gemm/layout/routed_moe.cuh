@@ -103,15 +103,16 @@ struct RoutedMoESignals {
     static constexpr uint32_t kNumMaxExpertsPerRank = 128;
     static constexpr uint32_t kNumMaxExperts = kNumMaxRanks * kNumMaxExpertsPerRank;
 
-    uint32_t grid[4], rank_counter;
-    int rank_signals[2];
-    alignas(16) int64_t peer_offsets[kNumMaxRanks];
+    uint32_t grid[4];
+    // Preserve the host-visible offset after removing the old dispatch counters.
+    alignas(32) int64_t peer_offsets[kNumMaxRanks];
     alignas(128) int32_t combine_flag;
     alignas(128) int32_t combine_done;
     int32_t combine_cta_count;  // Reset together with combine_done for fused scatter/reduce.
     alignas(128) uint64_t expert_send_count[kNumMaxExperts];
     alignas(128) uint64_t expert_recv_count[kNumMaxExperts];
     alignas(128) uint64_t expert_recv_count_sum[kNumMaxExpertsPerRank];
+    alignas(128) uint32_t dispatch_arrivals[kNumMaxRanks];
 };
 
 static_assert(offsetof(RoutedMoESignals, combine_cta_count) ==
@@ -184,17 +185,6 @@ struct Workspace {
     uint32_t* get_grid_sync_count_ptr() const {
         DG_STATIC_ASSERT(kIndex < kNumMaxGridSyncCounters, "Grid sync index out of bounds");
         return static_cast<RoutedMoESignals*>(base)->grid + kIndex;
-    }
-
-    CUTLASS_HOST_DEVICE
-    uint32_t* get_nvl_barrier_counter_ptr() const {
-        return &static_cast<RoutedMoESignals*>(base)->rank_counter;
-    }
-
-    CUTLASS_HOST_DEVICE
-    int* get_nvl_barrier_signal_ptr(const uint32_t& phase) const {
-        // NOTES: the signal is signed, as we may minus
-        return static_cast<RoutedMoESignals*>(base)->rank_signals + phase;
     }
 
     CUTLASS_HOST_DEVICE
