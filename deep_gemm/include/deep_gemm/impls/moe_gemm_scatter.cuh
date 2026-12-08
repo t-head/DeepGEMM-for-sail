@@ -30,7 +30,7 @@ __device__ __forceinline__ uint4 scatter_load_bf16x8_shared(
 namespace deep_gemm::mega_moe::detail {
 template <
     bool kUsePaddedValidRows = false,
-    bool kCheckPackedRoutes = true>
+    bool kCheckPackedRoutes = true, bool kPrefetchPairs = false>
 struct Bf16MoeScatter {
   static constexpr bool kEnabled = true;
   static constexpr bool kUsesPaddedValidRows =
@@ -213,6 +213,37 @@ struct Bf16MoeScatter {
     }
   }
 
+  template <int kBlockN>
+  CUTLASS_DEVICE
+  static void scatter_shared_row(const __ppu_bfloat16* src, uint4* dst,
+                                 uint32_t lane, bool local) {
+    if constexpr (kBlockN == 128) {
+      // All 32 lanes write four adjacent BF16 values, as in the W4A4 narrow scatter.
+      const uint2 pair = reinterpret_cast<const uint2*>(src)[lane];
+      auto* out = reinterpret_cast<uint2*>(dst) + lane;
+#if __HGGC_ARCH__ == 150
+      asm volatile("ppu.st.global.bl.v2.b32 [%0], {%1, %2};"
+                   :: "l"(out), "r"(pair.x), "r"(pair.y) : "memory");
+#else
+      *out = pair;
+#endif
+    } else {
+      const auto* source = reinterpret_cast<const uint4*>(src);
+      CUTLASS_PRAGMA_UNROLL
+      for (uint32_t vector = lane; vector < kBlockN / 8; vector += 32) {
+        const uint4 payload = scatter_load_bf16x8_shared(source + vector);
+#if __HGGC_ARCH__ == 150
+        if (local)
+          __ppu_global_store_bulk_b32x4(dst + vector, payload);
+        else
+          __ppu_remote_store_bulk_ncp_b32x4(dst + vector, payload);
+#else
+        dst[vector] = payload;
+#endif
+      }
+    }
+  }
+
   template <int kBlockM, int kBlockN, uint32_t kThreadNum>
   CUTLASS_DEVICE
   static void scatter_staged_bf16(
@@ -226,11 +257,48 @@ struct Bf16MoeScatter {
                   "BF16 scatter requires eight-element vectors");
     if (params.packed_src_info == nullptr) return;
 
-    constexpr uint32_t kVec = 8;
-    constexpr uint32_t kNVecs = kBlockN / kVec;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t lane = tid % 32;
     pool_row_base = warp_uniform(pool_row_base);
+    if constexpr (kPrefetchPairs) {
+      constexpr int kWarps = kThreadNum / 32;
+      constexpr int kRows = (32 + kWarps - 1) / kWarps;
+      for (uint32_t first = 0; first < valid_m; first += kRows * kWarps) {
+        int64_t routes[kRows];
+        #pragma unroll
+        for (int i = 0; i < kRows; ++i) {
+          const uint32_t row = first + tid / 32 + i * kWarps;
+          routes[i] = row < valid_m ? __ldg(params.packed_src_info + pool_row_base + row) : 0;
+        }
+        #pragma unroll
+        for (int pair = 0; pair < (kRows + 1) / 2; ++pair) {
+          #pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const int i = pair * 2 + j;
+            const uint32_t row = warp_uniform(first + tid / 32 + i * kWarps);
+            if (i >= kRows || row >= valid_m) continue;
+            const int64_t packed = routes[i];
+      const uint32_t packed_low = warp_uniform(static_cast<uint32_t>(packed));
+      const uint32_t rank = warp_uniform(static_cast<uint32_t>(packed >> 32));
+      const uint32_t token_idx = packed_low & 0x00FFFFFF;
+      const uint32_t topk_idx = packed_low >> 24;
+      if constexpr (kCheckPackedRoutes) {
+        if (rank >= params.num_ranks ||
+            topk_idx >= params.num_topk ||
+            token_idx >= params.max_tokens_per_rank) {
+          continue;
+        }
+      }
+      auto* destination = destination_row(
+          params, topk_idx, token_idx);
+      auto* dst_base = reinterpret_cast<uint4*>(
+          peer_offset(params, rank) +
+          reinterpret_cast<int64_t>(destination + n_start));
+      scatter_shared_row<kBlockN>(shared_tile + row * kBlockN, dst_base, lane, rank == params.rank_idx);
+          }
+        }
+      }
+    } else {
     for (uint32_t row = warp_uniform(tid / 32); row < valid_m;
          row += kThreadNum / 32) {
       const int64_t packed =
@@ -251,27 +319,8 @@ struct Bf16MoeScatter {
       auto* dst_base = reinterpret_cast<uint4*>(
           peer_offset(params, rank) +
           reinterpret_cast<int64_t>(destination + n_start));
-      const auto* src_base = reinterpret_cast<const uint4*>(
-          shared_tile + row * kBlockN);
-
-      CUTLASS_PRAGMA_UNROLL
-      for (uint32_t vector = lane;
-           vector < kNVecs; vector += 32) {
-        const uint4 payload =
-            mega_moe::detail::scatter_load_bf16x8_shared(
-                src_base + vector);
-#if __HGGC_ARCH__ == 150
-        if (rank != params.rank_idx) {
-          __ppu_remote_store_bulk_ncp_b32x4(
-              static_cast<void*>(dst_base + vector), payload);
-        } else {
-          __ppu_global_store_bulk_b32x4(
-              static_cast<void*>(dst_base + vector), payload);
-        }
-#else
-        dst_base[vector] = payload;
-#endif
-      }
+      scatter_shared_row<kBlockN>(shared_tile + row * kBlockN, dst_base, lane, rank == params.rank_idx);
+    }
     }
   }
 

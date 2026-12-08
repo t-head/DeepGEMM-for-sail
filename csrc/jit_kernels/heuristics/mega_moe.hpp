@@ -666,11 +666,21 @@ channel_scatter_policy(int expected_m, int n, int k, int groups, int masters, in
         requested = Config{sms,  t[0], t[1], t[2],
                            t[3], t[4], t[5], deep_gemm_int8::get_smem_config(t[5], k, t[0], t[1], t[2], 1)};
     }
-    if (!requested)
-        requested = deep_gemm_int8::get_best_configs(em, n, k, groups, sms, GemmType::MGroupedNoPad, 256,
-                                                     std::nullopt, nullptr, /*fixed_block_n=*/256);
+    const auto supports_scatter = [n](int bn) {
+        return (bn == 128 || bn == 256) && n % bn == 0;
+    };
+    if (!requested) {
+        constexpr auto kind = deep_gemm_lut::RuntimeLutKind::FP8Channelwise;
+        requested = deep_gemm_int8::get_best_configs(em, n, k, groups, sms, GemmType::MGroupedNoPad, 256, kind);
+        if (!supports_scatter(std::get<2>(*requested))) {
+            const int bn = n % 256 == 0 ? 256 : 128;
+            TORCH_CHECK(n % bn == 0, "channelwise scatter requires complete 128- or 256-column tiles");
+            requested = deep_gemm_int8::get_best_configs(em, n, k, groups, sms, GemmType::MGroupedNoPad,
+                                                         256, kind, nullptr, bn);
+        }
+    }
     const auto [ns, bm, bn, bk, wm, wn, stages, smem] = *requested;
-    TORCH_CHECK(bn == 256 && n % bn == 0, "channelwise scatter requires complete 256-column tiles");
+    TORCH_CHECK(supports_scatter(bn), "channelwise scatter requires complete 128- or 256-column tiles");
     ScatterConfig c;
     c.n = n;
     c.k = k;
@@ -682,8 +692,9 @@ channel_scatter_policy(int expected_m, int n, int k, int groups, int masters, in
     c.num_groups = groups;
     c.num_master_groups = masters;
     c.num_stages = stages;
-    // Default scatter reuses a union of the mainloop and BF16 output tile.
-    c.smem_size = std::get<0>(smem);
+    // BN256 stages BF16 for row-major bulk scatter.
+    const int scatter_bytes = 2 * (bm / wm) * 16 * bn * (bn == 256 ? sizeof(uint16_t) : sizeof(float));
+    c.smem_size = std::max(stages * (bm + bn) * bk, scatter_bytes);
     c.use_padded_valid_rows = padded;
     return {*requested, c};
 }

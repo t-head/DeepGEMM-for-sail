@@ -2,6 +2,8 @@
 
 #include <deep_gemm/impls/fp8_channelwise_mega_moe_dispatch_gemm1.cuh>
 #include <deep_gemm/impls/fp8_gemm_channelwise_scatter.cuh>
+#include <deep_gemm/impls/mega_moe_combine.cuh>
+#include <deep_gemm/comm/routed_moe_barrier.cuh>
 
 namespace deep_gemm {
 
@@ -61,7 +63,7 @@ __global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm8
             Builder::NUM_TOPK, Builder::BLOCK_M, Builder::TOKEN_BYTES, Builder::GEMM1_N,
         Builder::GEMM1_BLOCK_N, Builder::GEMM1_BLOCK_K, Builder::GEMM1_WARP_M, Builder::GEMM1_WARP_N, Builder::GEMM1_STAGES,
             Builder::PULL_CTAS, Builder::ACTIVATION, void,
-        Builder::PULL_GROUP_SIZE, Builder::GEMM2_BLOCK_M, Builder::GEMM2_VALID_ROWS>(
+        Builder::PULL_GROUP_SIZE, Builder::GEMM2_BLOCK_M, Builder::GEMM2_VALID_ROWS, 1, true>(
         P(off_ws), sb, (int64_t*)P(off_iti), (const uint8_t*)P(off_it), (const float*)P(off_isf),
         (uint8_t*)P(off_pt), (float*)P(off_psf), (int32_t*)P(off_meta), gemm2_block_info,
         (const cutlass::float_e4m3_t*)gemm1_weight, gemm1_weight_scale,
@@ -69,14 +71,15 @@ __global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm8
         swiglu_output, activation_clamp, activation_alpha, (uint32_t)num_tokens, Builder::NMTPR, 1.0f, 1.0f, situ_beta, situ_linear_beta, Builder::routing_bytes);
 }
 
-template <bool USE_PADDED_VALID_ROWS, bool CHECK_PACKED_ROUTES, int N, int K, int BLOCK_M, int BLOCK_N,
+template <bool USE_PADDED_VALID_ROWS, int N, int K, int BLOCK_M, int BLOCK_N,
           int BLOCK_K, int WARP_M, int WARP_N, int NUM_GROUPS, int NUM_STAGES, int NUM_RANKS, int SMEM_SIZE>
 struct MegaMoEFp8ChannelwiseGemm2Kernel {
-    using Scatter = mega_moe::detail::Bf16MoeScatter<USE_PADDED_VALID_ROWS, CHECK_PACKED_ROUTES>;
+    static constexpr int kHidden = N;
+    static constexpr int kNumRanks = NUM_RANKS;
     using Family =
         ChannelwiseFp8GemmWithScatter<cutlass::float_e4m3_t, float, N, K, BLOCK_M, BLOCK_N, BLOCK_K,
                                       WARP_M, WARP_N, NUM_GROUPS, NUM_STAGES, GemmType::MGroupedNoPad,
-                                      false, KernelStrategy::Default, Scatter, NUM_RANKS>;
+                                      false, KernelStrategy::Default, USE_PADDED_VALID_ROWS, NUM_RANKS>;
     using Kernel = typename Family::GemmKernel;
     static_assert(Kernel::SharedStorageSize == SMEM_SIZE,
                   "channelwise scatter shared-memory estimate must match its arena");
@@ -85,14 +88,40 @@ struct MegaMoEFp8ChannelwiseGemm2Kernel {
     static constexpr int kMinBlocks = Kernel::MinBlocksPerMultiprocessor;
 };
 
-template <typename Builder>
+template <typename Builder, int TopK, int GroupThreads, int ColumnSplits>
 __global__
 __launch_bounds__(Builder::kNumThreads,
-                  Builder::kMinBlocks) void sm89_fp8_fp8_mega_moe_l2(typename Builder::Kernel::Params params) {
+                  Builder::kMinBlocks) void sm89_fp8_fp8_mega_moe_l2(
+    typename Builder::Kernel::Params params, layout::SymBuffer<> sym_buffer,
+    const float* weights, const int64_t* ids, __ppu_bfloat16* output,
+    int tokens, int experts, uint64_t routing_bytes, layout::RoutedMoESignals* signals) {
     using Kernel = typename Builder::Kernel;
     extern __shared__ char smem[];
     Kernel op;
-    op(params, smem);
+    op(params, smem, sym_buffer);
+
+    // Every producer warp must release scatter writes before any CTA can
+    // publish this rank's completion. Host launch bounds the grid by occupancy.
+    __syncwarp();
+    if ((threadIdx.x & 31u) == 0)
+        __ppu_threadfence_system_uncache();
+#if defined(MM_RETIRE_ONLY) && MM_RETIRE_ONLY
+    return;
+#endif
+    const layout::Workspace workspace(signals,
+        Builder::kNumRanks, experts, params.scatter.token_capacity, TopK, routing_bytes);
+    comm::grid_sync<0, 3>(workspace, blockIdx.x, threadIdx.x, [] { __syncthreads(); });
+
+    // Keep the reduce row stride runtime (problem_shape N). On PPU1.5 this
+    // lets HGCC fold the lane offset into bulk loads and can avoid per-slot
+    // load waits. The compile-time hidden size still selects the bulk layout.
+    // Preserve the existing cross-rank protocol, masking and sum order.
+    mega_moe::detail::barrier_reduce_kernel<TopK, false, false, Builder::kNumThreads, true,
+                                           GroupThreads, ColumnSplits, Builder::kHidden % 256 == 0, true, /*kLocalInbox=*/true>(
+        sym_buffer.get_base_ptr(), nullptr, weights, ids, output, tokens,
+        cute::get<1>(params.problem_shape), params.scatter.token_capacity,
+        experts, 0, 0, 0, sym_buffer, sym_buffer.rank_idx, Builder::kNumRanks,
+        signals);
 }
 
 } // namespace deep_gemm

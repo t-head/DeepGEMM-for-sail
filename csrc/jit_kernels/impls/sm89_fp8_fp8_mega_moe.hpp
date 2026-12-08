@@ -77,7 +77,7 @@ struct FP8ChannelwiseLinear2Params {
     ScatterScheduler scheduler;
     void* workspace = nullptr;
     int32_t* signal = nullptr;
-    ChannelScatter scatter;
+    layout::ChannelwiseScatterParams scatter;
     const void* rhs_replicas = nullptr;
     const float* rhs_replica_scales = nullptr;
     uint32_t num_master_groups = 0;
@@ -125,6 +125,8 @@ public:
         LaunchArgs launch_args;
         Params kernel_params{};
         uint64_t routing_bytes = 0;
+        int producer_waves=0;
+        MegaMoECombineRuntime::Args combine_args{};
     };
 
     static std::string generate_impl(const Args& args) {
@@ -196,9 +198,18 @@ static void __instantiate_kernel() {{
                     offsetof(Params, epilogue), offsetof(Params, hw_info), offsetof(Params, scheduler),
                     offsetof(Params, workspace), offsetof(Params, signal));
             } else {
-                return fmt::format(R"(
+                const int threads = args.launch_args.block_dim.x;
+                const auto reduce = c.n % 256 == 0
+                    ? select_reduce_config(args.combine_args.kernel_params.num_tokens, c.n,
+                                           threads, device_runtime->get_num_sms())
+                    : ReduceConfig{};
+                const auto& combine=args.combine_args.kernel_params;
+                const bool queue=combine.num_tokens>=1024 && args.combine_args.launch_info.num_topk==4 &&
+                    c.num_ranks==8 && c.num_groups==16 && c.n==6144 && c.k==3072 && c.block_m==256 && c.block_n==256 &&
+                    c.use_padded_valid_rows;
+                return fmt::format("#define MM_LOCAL_TAIL_QUEUE {}\n#define MM_RETIRE_ONLY {}\n",int(queue),int(args.producer_waves>0))+fmt::format(R"(
 #include <deep_gemm/impls/sm89_fp8_fp8_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEFp8ChannelwiseGemm2Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
+using Builder = deep_gemm::MegaMoEFp8ChannelwiseGemm2Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
 using Kernel = typename Builder::Kernel;
 static_assert(Builder::shared_memory_bytes() == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::Params) == {}, "scatter Params ABI mismatch");
@@ -212,14 +223,16 @@ static_assert(offsetof(Kernel::Params,scheduler) == {}, "scatter scheduler offse
 static_assert(offsetof(Kernel::Params,workspace) == {}, "scatter workspace offset mismatch");
 static_assert(offsetof(Kernel::Params,signal) == {}, "scatter signal offset mismatch");
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_fp8_fp8_mega_moe_l2<Builder>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_fp8_fp8_mega_moe_l2<Builder, {}, {}, {}>);
 }}
 )",
-                    c.use_padded_valid_rows, c.check_packed_routes, c.n, c.k, c.block_m, c.block_n, c.block_k,
+                    c.use_padded_valid_rows, c.n, c.k, c.block_m, c.block_n, c.block_k,
                     c.warp_m, c.warp_n, c.num_groups, c.num_stages, c.num_ranks, c.smem_size, c.smem_size,
                     sizeof(Params), alignof(Params), sizeof(Params{}.mainloop), sizeof(Params{}.epilogue),
                     offsetof(Params, mainloop), offsetof(Params, epilogue), offsetof(Params, hw_info),
-                    offsetof(Params, scheduler), offsetof(Params, workspace), offsetof(Params, signal));
+                    offsetof(Params, scheduler), offsetof(Params, workspace), offsetof(Params, signal),
+                    args.combine_args.launch_info.num_topk,
+                    reduce.group_threads ? reduce.group_threads : threads, reduce.column_splits);
             }
         }
     }
@@ -239,7 +252,13 @@ static void __instantiate_kernel() {{
         } else {
             auto params = args.kernel_params;
             params.hw_info = {0, static_cast<int>(args.launch_args.grid_dim.x)};
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, params));
+            if constexpr (kIsBlockwise) {
+                DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, params));
+            } else {
+                const auto& c = args.combine_args.kernel_params;
+                DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, params, c.sym_buffer,
+                    c.topk_weights, c.topk_idx, c.y, c.num_tokens, c.num_experts, args.routing_bytes, c.signals));
+            }
         }
     }
 };
@@ -309,12 +328,12 @@ static auto make_fp8_fp8_linear2_args(
     p.rhs_replica_scales = device_pointer<float>(replica_scale);
     p.num_master_groups = config.num_master_groups;
     auto* output = math::advance_ptr<cutlass::bfloat16_t>(base, buffer.combine);
-    ChannelScatter scatter{
-        output, uint32_t(n * 2), uint32_t(dispatch.nmtpr), uint32_t(dispatch.num_topk),
-        math::advance_ptr<int64_t>(base, buffer.packed_routes), meta.valid_rows,
-        math::advance_ptr<int64_t>(base, buffer.peer_offsets), uint32_t(rank_idx), uint32_t(dispatch.num_ranks),
-        Runtime::kIsBlockwise ? nullptr : meta.valid_rows, uint32_t(groups)};
     if constexpr (Runtime::kIsBlockwise) {
+        ChannelScatter scatter{
+            output, uint32_t(n * 2), uint32_t(dispatch.nmtpr), uint32_t(dispatch.num_topk),
+            math::advance_ptr<int64_t>(base, buffer.packed_routes), meta.valid_rows,
+            math::advance_ptr<int64_t>(base, buffer.peer_offsets), uint32_t(rank_idx), uint32_t(dispatch.num_ranks),
+            Runtime::kIsBlockwise ? nullptr : meta.valid_rows, uint32_t(groups)};
         p.mainloop = {math::advance_ptr<cutlass::float_e4m3_t>(base, buffer.l2_acts), sa,
                       device_pointer<cutlass::float_e4m3_t>(weight), sb, 4,
                       math::advance_ptr<float>(base, buffer.l2_scales), FP8GemmRuntime::ScaleConfig::tile_atom_to_shape_SFA(problem),
@@ -328,7 +347,10 @@ static auto make_fp8_fp8_linear2_args(
                       math::advance_ptr<float>(base, buffer.l2_scales), device_pointer<float>(scale)};
         p.epilogue = {{1, 0}, output, sd, output, sd};
         p.scheduler = {uint32_t(m), grouped_layout};
-        p.scatter = scatter;
+        auto workspace = buffer.dispatch;
+        workspace.base = base;
+        p.scatter = {workspace.get_token_src_metadata_ptr(), meta.valid_rows,
+                     static_cast<uint32_t>(dispatch.nmtpr)};
         p.src_m_offsets = meta.offsets;
     }
     return args;
@@ -353,7 +375,7 @@ inline void fp8_fp8_mega_moe_impl(
         const auto l1_args = make_fp8_fp8_linear1_args<kind>(
             l1_weights, l1_weights_replicas, base, buffer, sym_buffer, rank_idx, num_tokens,
             activation_clamp, activation_alpha, situ_beta, situ_linear_beta, config);
-        const auto l2_args = make_fp8_fp8_linear2_args<kind>(
+        auto l2_args = make_fp8_fp8_linear2_args<kind>(
             l2_weights, l2_weights_replicas, base, buffer, rank_idx, config.dispatch, configs.l2);
         const int rows = buffer.dispatch.num_max_pool_tokens;
         launch_mega_moe_kernel<Linear1Runtime, true>(
@@ -361,15 +383,62 @@ inline void fp8_fp8_mega_moe_impl(
         if constexpr (kind == Precision::FP8Channelwise)
             fp8_channelwise_mega_moe_quantize_local_pool_kernel(config, sym_buffer, base, buffer);
         update_recv_stats(base, buffer, config.dispatch.num_experts_per_rank, cumulative_local_expert_recv_stats);
-        if (rows > 0)
+        if constexpr (kind == Precision::FP8Channelwise) {
+            l2_args.combine_args = make_mega_moe_combine_args(
+                base, buffer, config.dispatch, sym_buffer, y, rank_idx, num_tokens);
+            auto& combine = l2_args.combine_args.kernel_params;
+            combine.sym_buffer.base = reinterpret_cast<int64_t>(combine.combine_buffer);
+            l2_args.routing_bytes = buffer.dispatch.routing_bytes;
+            // The fused grid barrier requires every CTA to be resident. The
+            // launch helper multiplies this physical SM count by measured occupancy.
+            l2_args.launch_args.grid_dim.x = std::min(l2_args.launch_args.grid_dim.x,
+                static_cast<unsigned>(device_runtime->get_prop()->multiProcessorCount));
+            if(num_tokens>=64 && num_tokens<=512 && configs.l2.n==6144 && configs.l2.k==3072 && config.dispatch.num_topk==4 && config.dispatch.num_ranks==8) {
+                const int waves=1;
+                TORCH_CHECK(waves==0 || waves==1 || waves==2 || waves==4 || waves==8);
+                l2_args.producer_waves=waves;
+                if(waves) {
+                    l2_args.launch_args.grid_dim.x*=waves;
+                    const unsigned size=get_env<int>("MM_PRODUCER_CUS",0);
+                    if(size) {
+                        TORCH_CHECK(size>=20 && size<=80);
+                        l2_args.launch_args.grid_dim.x=size;
+                    }
+                }
+            }
+            reset_done(&l2_args.combine_args.kernel_params.signals->combine_done);
+        }
+        // Even an empty rank must publish arrival and participate in combine.
+        if (rows > 0 || kind == Precision::FP8Channelwise)
             launch_mega_moe_kernel<Linear2Runtime, false, -1>(
                 l2_args, gemm_profile("fp8", rows, configs.expected_m, configs.l2));
+        if constexpr (kind==Precision::FP8Channelwise) {
+            if(l2_args.producer_waves) {
+                auto red=l2_args.combine_args;
+                const int threads=get_env<int>("MM_REDUCE_THREADS",256);
+                TORCH_CHECK(threads==64 || threads==128 || threads==256 || threads==512);
+                auto rc=select_reduce_config(num_tokens,configs.l2.n,threads,device_runtime->get_num_sms());
+                int gt=num_tokens==256?64:0;
+                if(!gt) gt=rc.group_threads?rc.group_threads:threads;
+                const int splits=num_tokens==256?3:0;
+                if(splits) rc.column_splits=splits;
+                TORCH_CHECK(gt>=32 && gt%32==0 && threads%gt==0 && rc.column_splits>0 &&
+                            configs.l2.n%(rc.column_splits*256)==0);
+                red.launch_info.group_threads=gt;
+                red.launch_info.splits=rc.column_splits;
+                red.launch_args.block_dim.x=threads;
+                red.launch_args.grid_dim.x=ceil_div(num_tokens*rc.column_splits,threads/gt);
+                const auto rt=compiler->build("ppu_mega_moe_barrier_reduce",MegaMoECombineRuntime::generate(red));
+                MegaMoECombineRuntime::launch(rt,red);
+            }
+        }
     };
     if (precision == Precision::FP8Blockwise)
         launch(std::integral_constant<Precision, Precision::FP8Blockwise>{});
     else
         launch(std::integral_constant<Precision, Precision::FP8Channelwise>{});
-    combine_mega_moe(base, buffer, config.dispatch, sym_buffer, y, rank_idx, num_tokens);
+    if (precision == Precision::FP8Blockwise)
+        combine_mega_moe(base, buffer, config.dispatch, sym_buffer, y, rank_idx, num_tokens);
 }
 
 } // namespace deep_gemm::mega
