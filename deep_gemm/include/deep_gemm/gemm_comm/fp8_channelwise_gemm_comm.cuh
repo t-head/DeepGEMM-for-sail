@@ -2,7 +2,7 @@
 
 #include <deep_gemm/gemm_comm/reduce_scatter.cuh>
 #define __syncthreads() deep_gemm::gemm_comm::mainloop_sync()
-#include <deep_gemm/impls/int8_densegemm_cutlass3.cuh>
+#include <deep_gemm/impls/ppu0015_int8_densegemm_cutlass3.cuh>
 #undef __syncthreads
 
 namespace deep_gemm::gemm_comm {

@@ -18,11 +18,11 @@ from torch.utils.cpp_extension import load_inline
 # Keep the native checks with their Python runner; no production test bindings.
 CPP_SOURCE = r'''
 // Exercise the actual host code generators, without compiling or launching GEMMs.
-#include "jit_kernels/impls/bf16_gemm.hpp"
-#include "jit_kernels/impls/bf16xfp32_gemm.hpp"
-#include "jit_kernels/impls/fp4_gemm.hpp"
-#include "jit_kernels/impls/fp8_gemm.hpp"
-#include "jit_kernels/impls/fp8_dense_cute_free_runtime.hpp"
+#include "jit_kernels/impls/ppu0010/bf16_gemm.hpp"
+#include "jit_kernels/impls/ppu0010/bf16xfp32_gemm.hpp"
+#include "jit_kernels/impls/ppu0015/fp4_gemm.hpp"
+#include "jit_kernels/impls/ppu0015/fp8_gemm.hpp"
+#include "jit_kernels/impls/ppu0015/fp8_dense_cute_free_runtime.hpp"
 
 #include <stdexcept>
 #include <vector>

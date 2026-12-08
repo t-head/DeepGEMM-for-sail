@@ -424,7 +424,7 @@ with BF16 scales, use `PreprocessMode.W4A16_INT4`. These modes require
 `fuse_activation=False`. Existing MXFP4-with-BF16-scale data must be
 converted to a supported quantization format and layout before use;
 removing the keyword alone is insufficient. See the
-[preprocessing implementation](csrc/jit_kernels/heuristics/common_preprocess.hpp)
+[preprocessing implementation](csrc/jit_kernels/heuristics/ppu0010/common_preprocess.hpp)
 for the required weight and scale layouts.
 
 #### NVFP4 W4A8 GEMMs (M890)
@@ -1042,7 +1042,7 @@ run an automatic tuning search. On 810E dense BF16, explicit `configs` override
 matching LUT entries; matching entries override automatic dispatch. A parsed
 entry that violates the device's tile, alignment or resource requirements is
 rejected before JIT/launch, just like an invalid explicit configuration. See the
-[LUT loader](csrc/jit_kernels/heuristics/runtime_lut.hpp) for validation rules.
+[LUT loader](csrc/jit_kernels/heuristics/ppu0010/runtime_lut.hpp) for validation rules.
 
 ## Optimizations
 

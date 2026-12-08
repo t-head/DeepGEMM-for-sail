@@ -1,6 +1,6 @@
 #pragma once
 
-#include <deep_gemm/impls/bf16_gemm_cute_free.cuh>
+#include <deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh>
 
 namespace deep_gemm {
 

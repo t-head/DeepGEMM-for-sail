@@ -8,7 +8,7 @@
 #include <optional>
 #include <utility>
 #include <vector>
-#include "../jit_kernels/impls/mega_mhc.hpp"
+#include "../jit_kernels/impls/ppu0010/mega_mhc.hpp"
 #include "../utils/math.hpp"
 
 namespace deep_gemm::mega_mhc {
