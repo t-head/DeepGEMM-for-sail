@@ -5,12 +5,12 @@
 #include <pybind11/stl.h>
 #include <deep_gemm/layout/mega_moe.cuh>
 
-#include "../jit_kernels/impls/sm80_int8_int8_mega_moe.hpp"
-#include "../jit_kernels/impls/sm89_fp4_fp4_mega_moe.hpp"
-#include "../jit_kernels/impls/sm89_fp8_fp8_mega_moe.hpp"
-#include "../jit_kernels/impls/sm89_bf16_fp4_mega_moe.hpp"
-#include "../jit_kernels/impls/sm89_fp8_fp4_mega_moe.hpp"
-#include "../jit_kernels/heuristics/mega_moe.hpp"
+#include "../jit_kernels/impls/ppu0010_int8_int8_mega_moe.hpp"
+#include "../jit_kernels/impls/ppu0015_fp4_fp4_mega_moe.hpp"
+#include "../jit_kernels/impls/ppu0015_fp8_fp8_mega_moe.hpp"
+#include "../jit_kernels/impls/ppu0015_bf16_fp4_mega_moe.hpp"
+#include "../jit_kernels/impls/ppu0015_fp8_fp4_mega_moe.hpp"
+#include "../jit_kernels/heuristics/ppu0015/mega_moe.hpp"
 
 namespace deep_gemm::mega {
 

@@ -53,7 +53,7 @@ def device_version_supported(one_case):
             return False, 'Mega-mHC FP8 output requires PPU1.5'
         return True, ''
     # fp4 (mxfp4, ue8m0 scale) GEMM/attention kernels require PPU1.5 (sm_89) or later,
-    # see the PPU0015 ArchTag in csrc/jit_kernels/impls/fp4_gemm.hpp
+    # see the PPU0015 ArchTag in csrc/jit_kernels/impls/ppu0015_fp4_gemm.hpp
     if data_type == torch.uint8 and get_arch_version() < 89:
         return False, "fp4(mxfp4) requires PPU1.5 (ZW890, sm_89) or later"
     # fp8 GEMM kernels hang on PPU1.0 (ZW810E), require PPU1.5 (sm_89) or later

@@ -10,7 +10,7 @@
 
 #include "../../jit/compiler.hpp"
 #include "../../jit/kernel_runtime.hpp"
-#include "../heuristics/v41f_qkv_lora.hpp"
+#include "../heuristics/ppu0015/v41f_qkv_lora.hpp"
 
 namespace deep_gemm::experimental {
 

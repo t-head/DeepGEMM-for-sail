@@ -3,7 +3,7 @@
 #include "../utils/compatibility.hpp"
 #include "../utils/layout.hpp"
 #include <torch/extension.h>
-#include "../jit_kernels/impls/einsum.hpp"
+#include "../jit_kernels/impls/ppu0010_einsum.hpp"
 #include "gemm.hpp"
 
 namespace deep_gemm::einsum {

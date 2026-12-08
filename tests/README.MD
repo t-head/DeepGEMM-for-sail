@@ -323,7 +323,7 @@ skips correctness and replay checks.
 The old `test_mega_moe.py ... --benchmark` command forwards to the benchmark
 entry and preserves the existing token/capacity aliases and timing arguments.
 
-Tile and copy-CTA selection lives in `csrc/jit_kernels/heuristics/mega_moe.hpp`.
+Tile and copy-CTA selection lives in `csrc/jit_kernels/heuristics/ppu0015/mega_moe.hpp`.
 Tile selection is internal; workspace constructors do not expose GEMM1/GEMM2
 tile overrides. Normal benchmark commands require no tuning overrides.
 The public calling example and workspace reuse contract are in the main README.

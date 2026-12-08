@@ -1,4 +1,4 @@
-#include <deep_gemm/impls/fp8_gemm.cuh>
+#include <deep_gemm/impls/ppu0015_fp8_gemm.cuh>
 namespace deep_gemm {
 using namespace cute;
 using cutlass::KernelHardwareInfo;

@@ -13,7 +13,7 @@
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/utils.hpp"
-#include "../heuristics/common_bf16.hpp"
+#include "../heuristics/ppu0010/common_bf16.hpp"
 #include <deep_gemm/common/fused_gemm_common.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
 #include <deep_gemm/common/k_grouped_bf16_nopad_args.cuh>

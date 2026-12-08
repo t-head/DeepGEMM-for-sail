@@ -5,7 +5,7 @@
 #include <climits>
 #include <c10/cuda/CUDAGuard.h>
 
-#include "../jit_kernels/impls/ppu_bf16_mega_gate.hpp"
+#include "../jit_kernels/impls/ppu0010_bf16_mega_gate.hpp"
 #include "../utils/layout.hpp"
 
 namespace deep_gemm::mega_gate {

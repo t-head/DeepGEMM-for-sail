@@ -5,7 +5,7 @@
 
 #include "../../jit/compiler.hpp"
 #include "../../jit/kernel_runtime.hpp"
-#include "../heuristics/v41f_wv_o_proj.hpp"
+#include "../heuristics/ppu0015/v41f_wv_o_proj.hpp"
 
 namespace deep_gemm::v41f_projection {
 
