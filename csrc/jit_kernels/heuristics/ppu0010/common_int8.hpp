@@ -646,7 +646,8 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
                  GemmType gemm_type = GemmType::Normal, int max_block_n = 256,
                  std::optional<deep_gemm_lut::RuntimeLutKind> runtime_lut_kind = std::nullopt,
                  bool* from_runtime_lut = nullptr, std::optional<int> fixed_block_n = std::nullopt,
-                 const std::vector<int>* allowed_block_ms = nullptr, int min_block_n = 0) {
+                 const std::vector<int>* allowed_block_ms = nullptr, int min_block_n = 0,
+                 int min_block_m = 0, int max_block_m = 0) {
     TORCH_CHECK(!fixed_block_n ||
         (is_ppu1v5_device() && gemm_type == GemmType::MGroupedNoPad &&
          *fixed_block_n >= 32 && *fixed_block_n <= max_block_n &&
@@ -662,14 +663,20 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
     if (runtime_lut_kind.has_value()) {
         lut_result = deep_gemm_lut::get_runtime_config(m, n, k, num_groups, gemm_type, *runtime_lut_kind);
         if (lut_result && (!allowed(std::get<0>(*lut_result)) ||
-                           (fixed_block_n && std::get<1>(*lut_result) != *fixed_block_n)))
+                           (fixed_block_n && std::get<1>(*lut_result) != *fixed_block_n) ||
+                           std::get<0>(*lut_result) < min_block_m ||
+                           (max_block_m > 0 && std::get<0>(*lut_result) > max_block_m) ||
+                           std::get<1>(*lut_result) < min_block_n))
             lut_result.reset();
         if (from_runtime_lut) *from_runtime_lut = lut_result.has_value();
     }
     if (!lut_result.has_value()) {
         lut_result = deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, gemm_type);
         if (lut_result && (!allowed(std::get<0>(*lut_result)) ||
-                           (fixed_block_n && std::get<1>(*lut_result) != *fixed_block_n)))
+                           (fixed_block_n && std::get<1>(*lut_result) != *fixed_block_n) ||
+                           std::get<0>(*lut_result) < min_block_m ||
+                           (max_block_m > 0 && std::get<0>(*lut_result) > max_block_m) ||
+                           std::get<1>(*lut_result) < min_block_n))
             lut_result.reset();
     }
     if (lut_result.has_value()) {
@@ -702,6 +709,22 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
         }
     } else {
         block_ms = {heuristics_runtime->get_mk_alignment_for_contiguous_layout()};
+    }
+    if (min_block_m > 0) {
+        std::vector<int> filtered;
+        for (int bm : block_ms) {
+            if (bm >= min_block_m && !(!is_ppu1v5_device() && gemm_type == GemmType::MegaMoE && m < 256 && bm > 128))
+                filtered.push_back(bm);
+        }
+        if (!filtered.empty()) block_ms = std::move(filtered);
+    }
+    if (max_block_m > 0) {
+        std::vector<int> filtered;
+        for (int bm : block_ms) {
+            if (bm <= max_block_m)
+                filtered.push_back(bm);
+        }
+        if (!filtered.empty()) block_ms = std::move(filtered);
     }
 
     // block_ns = (256, 128, 64, 32)
@@ -859,6 +882,12 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
 
     if (!is_ppu1v5_device() && 64 < m && m < 128) {
         best_block_m = 64;
+    }
+    if (min_block_m > 0 && best_block_m < min_block_m) {
+        best_block_m = min_block_m;
+    }
+    if (max_block_m > 0 && best_block_m > max_block_m) {
+        best_block_m = max_block_m;
     }
 
     int block_k = 128;
