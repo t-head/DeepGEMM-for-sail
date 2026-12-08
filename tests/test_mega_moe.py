@@ -1087,6 +1087,15 @@ def test_mega_moe_smoke_grouped_workspace(mega_moe_group):
     _run_mega_moe(case, mega_moe_group, verbose=False)
 
 
+def test_mega_moe_int8_wide_tile_and_edge_cases(mega_moe_group):
+    """Cover SM80 INT8 wide-tile (expected_m >= 32), small-batch, skewed, replica, and Graph replay paths."""
+    case = replace(INT8_CASES[0], intermediate=512, experts=16, topk=2, capacity=512,
+                   tokens=(1, 33, 512), routing="skewed")
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, replicas=True, edge_cases=True,
+                  reference_tokens=64, verbose=False)
+
+
 # Standalone torchrun entry; pytest uses the same driver and case table.
 
 
