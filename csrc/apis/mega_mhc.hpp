@@ -25,9 +25,11 @@ static void mega_mhc(
     const torch::Tensor& new_comb_res_mix, const std::optional<torch::Tensor>& y_bf16,
     const std::optional<torch::Tensor>& y_fp8, const std::optional<torch::Tensor>& y_gemm_sf,
     const std::optional<torch::Tensor>& y_routed_sf, const std::optional<torch::Tensor>& y_shared_sf,
-    int shared_sf_block_m, const std::optional<torch::Tensor>& y_token_sf) {
+    int shared_sf_block_m, const std::optional<torch::Tensor>& y_token_sf,
+    const std::optional<torch::Tensor>& y_fp4, const std::optional<torch::Tensor>& y_fp4_sf) {
     DG_HOST_ASSERT(y_routed_sf.has_value() == y_shared_sf.has_value());
-    DG_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value());
+    DG_HOST_ASSERT(y_fp4.has_value() == y_fp4_sf.has_value());
+    DG_HOST_ASSERT(y_bf16.has_value() or y_fp8.has_value() or y_fp4.has_value());
     const int num_sf = y_gemm_sf.has_value() + y_routed_sf.has_value() + y_token_sf.has_value();
     DG_HOST_ASSERT(num_sf == static_cast<int>(y_fp8.has_value()));
     DG_HOST_ASSERT(y_shared_sf.has_value() ? shared_sf_block_m > 0 : shared_sf_block_m == 0);
@@ -68,6 +70,17 @@ static void mega_mhc(
     if (y_bf16.has_value()) check_dense(*y_bf16, {t, h}, torch::kBFloat16);
     if (y_fp8.has_value()) check_dense(*y_fp8, {t, h}, torch::kFloat8_e4m3fn);
     if (y_token_sf.has_value()) check_dense(*y_token_sf, {t, 1}, torch::kFloat);
+    if (y_fp4.has_value()) {
+        check_dense(*y_fp4, {t, h / 2}, torch::kUInt8);
+        DG_HOST_ASSERT(y_fp4_sf->is_contiguous() and y_fp4_sf->device() == x.device());
+        if (y_fp4_sf->scalar_type() == torch::kUInt8) {
+            DG_HOST_ASSERT(y_fp4_sf->sizes() == at::IntArrayRef({t, h / 32}));
+        } else if (y_fp4_sf->scalar_type() == torch::kUInt16) {
+            DG_HOST_ASSERT(y_fp4_sf->sizes() == at::IntArrayRef({t, h / 64}));
+        } else {
+            DG_HOST_ASSERT(false and "y_fp4_sf must be uint8 [t, h/32] or uint16 [t, h/64]");
+        }
+    }
     const int64_t shared_rows = y_shared_sf.has_value() ?
         ceil_div<int64_t>(t64, shared_sf_block_m) * align<int64_t>(shared_sf_block_m, 128) : 0;
     for (const auto& sf : {y_gemm_sf, y_routed_sf, y_shared_sf}) {
@@ -103,6 +116,10 @@ static void mega_mhc(
     if (shifted) DG_HOST_ASSERT(aligned(*shifted_prev_mix, 16));
     if (y_bf16.has_value()) DG_HOST_ASSERT(aligned(*y_bf16, 16));
     if (y_fp8.has_value()) DG_HOST_ASSERT(aligned(*y_fp8, 8));
+    if (y_fp4.has_value()) {
+        DG_HOST_ASSERT(aligned(*y_fp4, 4));
+        DG_HOST_ASSERT(aligned(*y_fp4_sf, 4));
+    }
 
     using ByteRange = std::pair<uintptr_t, uintptr_t>;
     const auto byte_range = [](const torch::Tensor& v) -> ByteRange {
@@ -122,7 +139,7 @@ static void mega_mhc(
         check_overlap(range);
         output_ranges.push_back(range);
     }
-    for (const auto& v : {new_prev_mix, y_bf16, y_fp8, y_gemm_sf, y_routed_sf, y_shared_sf, y_token_sf}) {
+    for (const auto& v : {new_prev_mix, y_bf16, y_fp8, y_gemm_sf, y_routed_sf, y_shared_sf, y_token_sf, y_fp4, y_fp4_sf}) {
         if (!v) continue;
         auto range = byte_range(*v);
         if (y_shared_sf && v->data_ptr() == y_shared_sf->data_ptr())
@@ -140,13 +157,13 @@ static void mega_mhc(
     DG_HOST_ASSERT(arch == AC_PPU0010 or arch == AC_PPU0015);
     const bool tc01 = arch == AC_PPU0010;
     if (tc01) DG_HOST_ASSERT(t64 <= INT_MAX / 26);
-    DG_HOST_ASSERT((not tc01 or not y_fp8.has_value()) and
+    DG_HOST_ASSERT((not tc01 or (not y_fp8.has_value() and not y_fp4.has_value())) and
                    "810E Mega-mHC supports BF16 output only");
     const int num_sms = get_num_sms();
     const int tensor_cu_count = tc01 && !shifted ? device_runtime->get_tensor_cu_count() : 0;
     const auto plan = select_mega_mhc_plan(t, h, num_sinkhorn_iters, num_sms, tensor_cu_count, tc01,
         y_bf16.has_value(), y_fp8.has_value(), shared_sf_block_m, y_token_sf.has_value(),
-        at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted);
+        at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted, y_fp4.has_value());
     const auto& y_primary_sf = y_token_sf.has_value() ? y_token_sf :
                                y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
     mhc::Args args{
@@ -161,7 +178,10 @@ static void mega_mhc(
         y_primary_sf ? static_cast<int32_t*>(y_primary_sf->data_ptr()) : nullptr,
         y_shared_sf ? y_shared_sf->data_ptr<int32_t>() : nullptr,
         y_primary_sf ? y_primary_sf->stride(0) : 0, y_primary_sf ? y_primary_sf->stride(1) : 0,
-        y_shared_sf ? y_shared_sf->stride(1) : 0};
+        y_shared_sf ? y_shared_sf->stride(1) : 0,
+        nullptr, nullptr,
+        y_fp4 ? static_cast<uint8_t*>(y_fp4->data_ptr()) : nullptr,
+        y_fp4_sf ? static_cast<uint32_t*>(y_fp4_sf->data_ptr()) : nullptr};
     run_mega_mhc(plan, args, x.options());
 }
 
@@ -175,7 +195,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("new_post_mix"), py::arg("new_comb_res_mix"), py::arg("y_bf16") = std::nullopt,
           py::arg("y_fp8") = std::nullopt, py::arg("y_gemm_sf") = std::nullopt,
           py::arg("y_routed_sf") = std::nullopt, py::arg("y_shared_sf") = std::nullopt,
-          py::arg("shared_sf_block_m") = 0, py::arg("y_token_sf") = std::nullopt);
+          py::arg("shared_sf_block_m") = 0, py::arg("y_token_sf") = std::nullopt,
+          py::arg("y_fp4") = std::nullopt, py::arg("y_fp4_sf") = std::nullopt);
 }
 
 } // namespace deep_gemm::mega_mhc
