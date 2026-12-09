@@ -138,12 +138,18 @@ N=1 GEMV requires `K%8=0` and 16-byte-aligned inputs.
 
 All four functions accept an optional `c`. For example, `deep_gemm.bf16_gemm_tn(a, b, d, c=d)`
 accumulates `a.T @ b` into D. Omit C to overwrite D.
-C must match D's shape, dtype and device. C and D must be disjoint or exactly
+A full-matrix C must match D's shape, dtype and device. C and D must be disjoint or exactly
 aliased with identical strides. The product and C are added in FP32 before output
 conversion. All tensors must be on the current accelerator. D must not overlap
 A or B. Lazy negative views of A, B and C are resolved before use. D cannot
 be a lazy negative view. Empty outputs are no-ops. K=0 writes C or zero.
 Compile-only mode preserves C and D, including their PyTorch version counters.
+
+On Zhenwu M890P, `deep_gemm.bf16_gemm_nt(a, b, d, c=bias)` also accepts a
+contiguous `[1, N]` row with contiguous inputs, including when M is 1. The bias
+must match D's dtype and device and use disjoint storage. Each output row
+receives the bias in FP32 before conversion. See the [upstream row bias API](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/README.md#normal-dense-gemms-non-grouped)
+and [dense GEMM API contracts](docs/api/dense_fused.md).
 
 Use `configs=(num_sms, BM, BN, BK, WM, WN, stages, (0, 0, 0))` to force a tile.
 On M890 the physical NN, TN and TT layouts use a heuristic and skip the NT tuning table.

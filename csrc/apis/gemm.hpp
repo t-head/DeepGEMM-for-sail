@@ -136,7 +136,13 @@ void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::T
     TORCH_CHECK(is_contiguous_output_disjoint(d, a) && is_contiguous_output_disjoint(d, b),
                 "GEMM output must not overlap an input");
     if (c.has_value()) {
-        TORCH_CHECK(c->sizes() == d.sizes(), "C and D must have the same shape");
+        const bool row_bias = c->dim() == 2 && c->size(0) == 1 && c->size(1) == n &&
+                              (!d.numel() || c->data_ptr() != d.data_ptr());
+        TORCH_CHECK(row_bias || c->sizes() == d.sizes(), "C must have shape [1, N] or the shape of D");
+        if (row_bias && m != 1) {
+            TORCH_CHECK(layout.nt(), "BF16 row bias requires contiguous NT inputs");
+            TORCH_CHECK(c->is_contiguous(), "Row bias must be contiguous");
+        }
         TORCH_CHECK(c->scalar_type() == d.scalar_type(), "C and D must have the same dtype");
         TORCH_CHECK(c->device() == d.device(), "C and D must be on the same device");
     }
@@ -191,6 +197,7 @@ void bf16_gemm_nn(const torch::Tensor& a,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     require_bf16_transpose_support(get_ppu_arch());
+    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
     bf16_gemm_nt(a, b.transpose(0, 1), d, c, compiled_dims, configs);
 }
 
@@ -201,6 +208,7 @@ void bf16_gemm_tn(const torch::Tensor& a,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     require_bf16_transpose_support(get_ppu_arch());
+    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
     bf16_gemm_nt(a.transpose(0, 1), b.transpose(0, 1), d, c, compiled_dims, configs);
 }
 
@@ -211,6 +219,7 @@ void bf16_gemm_tt(const torch::Tensor& a,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     require_bf16_transpose_support(get_ppu_arch());
+    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
     bf16_gemm_nt(a.transpose(0, 1), b, d, c, compiled_dims, configs);
 }
 

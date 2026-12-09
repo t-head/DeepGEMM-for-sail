@@ -120,7 +120,7 @@ struct BufferedBf16Mainloop {
 // Warp-local 8x72 BF16 scratch coalesces fragmented MMA output into uint4
 // stores. The two-buffer plan alternates spare A/B stages; the single-buffer
 // plan synchronizes readers before reusing the same scratch row batch.
-template <int WarpM, bool DoubleBuffered>
+template <int WarpM, bool DoubleBuffered, bool RowBias = false>
 struct BufferedBf16Epilogue {
   using Element = cutlass::bfloat16_t;
   using Traits = epilogue::EpilogueElementTraits<Element>;
@@ -130,7 +130,21 @@ struct BufferedBf16Epilogue {
   template <bool CheckRows, bool CheckCols>
   static __device__ __forceinline__ void store(
       char* scratch, int m, int n, int wr, int wc, int lane, Element* d, int ldd, int rows, int cols,
-      float const (&acc)[WarpM / 16][4][8]) {
+      float const (&acc)[WarpM / 16][4][8], const Element* bias = nullptr) {
+    uint32_t bias_pairs[4][2];
+    if constexpr (RowBias) {
+      // Each lane owns the same column pairs in every eight-row batch.
+      const int first_col = n + wc * 64 + (lane % 4) * 2;
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int lo = first_col + j * 16;
+        const int hi = lo + 8;
+        bias_pairs[j][0] = (!CheckCols || lo < cols)
+            ? *reinterpret_cast<const uint32_t*>(bias + lo) : 0;
+        bias_pairs[j][1] = (!CheckCols || hi < cols)
+            ? *reinterpret_cast<const uint32_t*>(bias + hi) : 0;
+      }
+    }
     #pragma unroll
     for (int base = 0; base < WarpM; base += 8) {
       const int slot = DoubleBuffered ? (base / 8) & 1 : 0;
@@ -139,10 +153,19 @@ struct BufferedBf16Epilogue {
       #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int offset = (lane / 4) * 72 + j * 16 + (lane % 4) * 2;
-        *reinterpret_cast<uint32_t*>(buf + offset) =
-            Traits::cvt_pack(acc[mi][j][2 * half + 1], acc[mi][j][2 * half]);
-        *reinterpret_cast<uint32_t*>(buf + offset + 8) =
-            Traits::cvt_pack(acc[mi][j][2 * half + 5], acc[mi][j][2 * half + 4]);
+        const int first = 2 * half;
+        const auto convert = [&](int i, int pair) {
+          float low = acc[mi][j][i];
+          float high = acc[mi][j][i + 1];
+          if constexpr (RowBias) {
+            const uint32_t bits = bias_pairs[j][pair];
+            low += __uint_as_float(bits << 16);
+            high += __uint_as_float(bits & 0xffff0000u);
+          }
+          return Traits::cvt_pack(high, low);
+        };
+        *reinterpret_cast<uint32_t*>(buf + offset) = convert(first, 0);
+        *reinterpret_cast<uint32_t*>(buf + offset + 8) = convert(first + 4, 1);
       }
       __syncwarp();
       #pragma unroll
@@ -164,7 +187,7 @@ struct BufferedBf16Epilogue {
 // Reuse the existing atoms, Params ABI and scheduler for arbitrary M tails
 // and vector-aligned N. Incomplete K rings restart instead of carrying a
 // prefetched prefix across the epilogue.
-template <int N, int K, int Stages>
+template <int N, int K, int Stages, bool RowBias = false>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
     cutlass::platform::integral_constant<GemmType, GemmType::Normal>> {
@@ -194,14 +217,14 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
   template <int WarpM, bool CheckRows>
   static __device__ __forceinline__ void write(
       Params const& p, char* smem, int warp, int lane, int m, int n,
-      float const (&acc)[WarpM / 16][4][8]) {
-    using Epi = BufferedBf16Epilogue<WarpM, kDouble>;
+      float const (&acc)[WarpM / 16][4][8], const Element* bias) {
+    using Epi = BufferedBf16Epilogue<WarpM, kDouble, RowBias>;
     Epi::template store<CheckRows, (N % 256 != 0)>(smem + kScratch + warp * Epi::kWarpBytes,
-        m, n, warp / 4, warp % 4, lane, p.ptr_D, p.ldd, p.M, p.N, acc);
+        m, n, warp / 4, warp % 4, lane, p.ptr_D, p.ldd, p.M, p.N, acc, bias);
     release_output(warp);
   }
 
-  __device__ void operator()(Params const& p, char* smem) {
+  __device__ void operator()(Params const& p, char* smem, const Element* bias = nullptr) {
     using Scheduler = DenseGemmScheduler<256, 256>;
     Scheduler scheduler(p.scheduler);
     const int warp = __shfl_sync(0xffffffffU, threadIdx.x / 32, 0), lane = threadIdx.x % 32;
@@ -227,7 +250,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
             ar, br, ready, ready, next, next_m, next_n);
         // The loop proves every root row valid. Keep W11d's qualified checked
         // epilogue; only the three-stage plan removes those predicates.
-        write<64, !kDouble>(p, smem, warp, lane, m, n, acc);
+        write<64, !kDouble>(p, smem, warp, lane, m, n, acc, bias);
         valid = next; ready = next; m = next_m; n = next_n;
       }
       if (valid) {
@@ -242,7 +265,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
           float acc[3][4][8] = {};
           Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,
               ta, tb, ready, ready && registers_ready, next, m, next_n);
-          write<48, true>(p, smem, warp, lane, m, n, acc);
+          write<48, true>(p, smem, warp, lane, m, n, acc, bias);
           ready = next; registers_ready = true; n = next_n;
         }
       }
@@ -260,14 +283,14 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
           Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,
               ta, tb, ready, ready && previous_compact, kCarry && next, next_m, next_n);
           if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
-          write<48, true>(p, smem, warp, lane, m, n, acc);
+          write<48, true>(p, smem, warp, lane, m, n, acc, bias);
         } else {
           float acc[4][4][8] = {};
           Loop<64>::run_buffered(q, smem, warp, warp / 4, warp % 4, m, n, acc,
               ar, br, ready, ready && !previous_compact, kCarry && next, next_m, next_n);
           if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
-          if (m + 256 <= p.M) write<64, !kDouble>(p, smem, warp, lane, m, n, acc);
-          else write<64, true>(p, smem, warp, lane, m, n, acc);
+          if (m + 256 <= p.M) write<64, !kDouble>(p, smem, warp, lane, m, n, acc, bias);
+          else write<64, true>(p, smem, warp, lane, m, n, acc, bias);
         }
         valid = next;
         ready = kCarry && next;
