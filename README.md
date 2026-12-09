@@ -167,6 +167,11 @@ addend. FP32 scale factors apply directly. Packed UE8M0 scales store four K grou
 per int32 word. Scale groups span 32 or 128 elements along K. The raw entry
 requires the default `alpha=None` and `epilogue=None`.
 
+Raw FP4 operands use signed int8 storage with two E2M1 values per byte along K.
+Either operand can be FP4. Each packed operand must have unit byte stride along
+K when it reaches the NT entry, including through the transpose wrappers.
+Unsigned-byte preprocessed weights use the existing W4FA8 interface.
+
 #### Experimental dense projections (M890P)
 
 These `deep_gemm.experimental` functions write to caller-provided output buffers
