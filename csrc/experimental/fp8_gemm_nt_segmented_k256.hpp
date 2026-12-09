@@ -39,13 +39,6 @@ static void fp8_gemm_nt_segmented_k256(const Pair& a, const Pair& b, const Tenso
                 "Expected contiguous channel-wise scales or contiguous block-wise B scales");
     if (m == 0 || n == 0) return;
 
-    DgProfParam profile;
-    if (profiling_enabled()) {
-        const char* kind = channel_wise ? "segmented_k256_channelwise" : "segmented_k256_blockwise";
-        profile.set_dense_fused_params(kind, m, n, k, current_stream());
-    }
-    auto guard = show_gemm_ut(profile);
-
     // Compact the logical FP8 bytes before dispatching the standard FP8 GEMM.
     const auto lhs = a.first.contiguous().view({m, k});
     gemm::fp8_gemm_nt({lhs, a.second}, b, d, std::nullopt, std::nullopt,

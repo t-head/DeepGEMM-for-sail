@@ -1,6 +1,6 @@
 import torch
 import deep_gemm as dg
-from deep_gemm.testing import calc_diff, count_bytes
+from deep_gemm.testing import calc_diff
 
 
 def segmented_fp8_inputs(m, n, k, quantization):
@@ -31,19 +31,13 @@ def segmented_fp8_reference(a, b, quantization):
     return ((x * scale_a) @ (w * scale_b).T).to(torch.bfloat16)
 
 
-def make_segmented_case(m, n, k, quantization):
+def check_segmented_case(m, n, k, quantization):
     a, dense_a, b = segmented_fp8_inputs(m, n, k, quantization)
     out = torch.empty(m, n, dtype=torch.bfloat16, device='cuda')
 
-    def run():
-        dg.experimental.fp8_gemm_nt_segmented_k256(a, b, out)
-
-    def check():
-        expected = segmented_fp8_reference(dense_a, b, quantization)
-        dense_out = torch.empty_like(out)
-        dg.fp8_gemm_nt(dense_a, b, dense_out)
-        run()
-        assert calc_diff(out.cpu(), expected) < 1e-3
-        assert calc_diff(out.cpu(), dense_out.cpu()) < 1e-5
-
-    return run, lambda: None, check, count_bytes(a, b, out)
+    expected = segmented_fp8_reference(dense_a, b, quantization)
+    dense_out = torch.empty_like(out)
+    dg.fp8_gemm_nt(dense_a, b, dense_out)
+    dg.experimental.fp8_gemm_nt_segmented_k256(a, b, out)
+    assert calc_diff(out.cpu(), expected) < 1e-3
+    assert calc_diff(out.cpu(), dense_out.cpu()) < 1e-5
