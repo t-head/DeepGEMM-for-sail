@@ -174,8 +174,8 @@ __device__ void block_gemm(BlockArgs p, int row0 = -1, int col_base = -1) {
             b[r] = operand<B4>(p.b, p.pitch_b, col0 + lo + 8 * (r / 2), p.n, k + kk + 16 * (r % 2));
         }
         float v[8];
-        cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
-            a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3],0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+        cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const int row = row0 + lo + ((r / 2) % 2) * 8;
@@ -208,8 +208,8 @@ __device__ __forceinline__ float exponent_scale(uint32_t word, int byte) {
 __device__ __forceinline__ uint32_t unpack_e2m1(uint16_t packed) {
     // Magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6 as exact E4M3 bytes.
     // One permute looks up four magnitudes; the other extracts four signs.
-    const uint32_t magnitude = __byte_perm(0x3c383000u,0x4c484440u,packed & 0x7777u);
-    const uint32_t sign = __byte_perm(0,0x80808080u,(packed >> 1) & 0x4444u);
+    const uint32_t magnitude = __byte_perm(0x3c383000u, 0x4c484440u, packed & 0x7777u);
+    const uint32_t sign = __byte_perm(0, 0x80808080u, (packed >> 1) & 0x4444u);
     return magnitude | sign;
 }
 
@@ -250,7 +250,7 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
     const int lane = threadIdx.x % 32;
     const int row = block*(blockDim.x/32) + threadIdx.x/32;
     if (row >= p.rows) return;
-    using BVec = cutlass::AlignedArray<uint32_t,4,16>;
+    using BVec = cutlass::AlignedArray<uint32_t, 4, 16>;
     auto dst = static_cast<BVec*>(p.output) + int64_t(row)*(p.k/8);
     const auto src = p.data + row*p.pitch;
     bool unsafe = false;
@@ -258,12 +258,12 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
         const int64_t physical_k = Segmented ? int64_t(k/256)*384 + k%256 : k;
         float factor;
         if constexpr (General) {
-            factor = scale_at<true>(p.sf,row,k);
+            factor = scale_at<true>(p.sf, row, k);
             const uint32_t bits = __float_as_uint(factor);
             // Positive powers of two in the proven interval preserve every input bit.
             unsafe |= (bits & 0x807fffffu) != 0 || !range.contains(bits >> 23);
         } else {
-            const uint32_t word = scale_word(p.sf,row,k/128);
+            const uint32_t word = scale_word(p.sf, row, k/128);
             const uint32_t exponent = (word >> ((k/32%4)*8)) & 255u;
             unsafe |= !range.contains(exponent);
             factor = __uint_as_float(exponent << 23);
@@ -282,13 +282,13 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
         #pragma unroll
         for (int i=0; i<4; ++i) {
             const auto pair = uint16_t(words[i/2] >> (16*(i%2)));
-            const __half2 h = static_cast<__half2>(__hg_cvt_fp8x2_to_halfraw2(pair,__HG_E4M3));
+            const __half2 h = static_cast<__half2>(__hg_cvt_fp8x2_to_halfraw2(pair, __HG_E4M3));
             const float2 f = __half22float2(h);
             result[i] = uint32_t(BF16(f.x*factor).raw()) | (uint32_t(BF16(f.y*factor).raw()) << 16);
         }
         dst[k/8] = result;
     }
-    const bool any = __any_sync(0xffffffff,unsafe);
+    const bool any = __any_sync(0xffffffff, unsafe);
     if (!lane) p.unsafe_rows[row] = any;
 }
 
@@ -296,8 +296,8 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
 template <bool A4, bool B4, bool Segmented, bool General=false>
 __device__ void prepare_operands(PrepareArgs p) {
     const int block = int(blockIdx.x);
-    if (block < p.blocks_a) expand_scaled_operand<A4,Segmented,General>(p.a,block);
-    else expand_scaled_operand<B4,false,General>(p.b,block-p.blocks_a);
+    if (block < p.blocks_a) expand_scaled_operand<A4, Segmented, General>(p.a, block);
+    else expand_scaled_operand<B4, false, General>(p.b, block-p.blocks_a);
 }
 
 template <bool Segmented, bool A4, bool B4, typename Out, bool SplitK=false, bool RowBias=false>
@@ -308,14 +308,14 @@ __device__ void packed_gemm(BlockArgs p) {
     const int k_lane = (lane % 4) * 4;
     const int row = blockIdx.y * 16 + lane / 4;
     const int col = tile_n + (lane % 4) * 2;
-    const int ar[] = {min(row,p.m-1),min(row+8,p.m-1)};
+    const int ar[] = {min(row, p.m-1), min(row+8, p.m-1)};
     const auto a0 = p.a + p.pitch_a * ar[0], a1 = p.a + p.pitch_a * ar[1];
     const auto b0 = p.b + p.pitch_b * (tile_n+lane/4), b1 = b0 + 8*p.pitch_b;
     float accum[8] = {};
     for (int kb = SplitK ? warp : 0; kb < p.k/128; kb += SplitK ? 4 : 1) {
-        const uint32_t sa[] = {scale_word(p.sa,ar[0],kb),scale_word(p.sa,ar[1],kb)};
-        const uint32_t sb[] = {scale_word(p.sb,col,kb),scale_word(p.sb,col+1,kb),
-                               scale_word(p.sb,col+8,kb),scale_word(p.sb,col+9,kb)};
+        const uint32_t sa[] = {scale_word(p.sa, ar[0], kb), scale_word(p.sa, ar[1], kb)};
+        const uint32_t sb[] = {scale_word(p.sb, col, kb), scale_word(p.sb, col+1, kb),
+                               scale_word(p.sb, col+8, kb), scale_word(p.sb, col+9, kb)};
         const int64_t ak = Segmented ? int64_t(kb/2)*384 + (kb%2)*128 : kb*128;
         const auto ax = a0 + ak/(A4 ? 2 : 1), ay = a1 + ak/(A4 ? 2 : 1);
         const auto bx = b0 + kb*(B4 ? 64 : 128), by = b1 + kb*(B4 ? 64 : 128);
@@ -324,16 +324,16 @@ __device__ void packed_gemm(BlockArgs p) {
             const int k = j*32 + k_lane;
             float frag[8];
             cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
-                frag[0],frag[1],frag[2],frag[3],frag[4],frag[5],frag[6],frag[7],
-                aligned_fragment<A4>(ax,k),aligned_fragment<A4>(ay,k),
-                aligned_fragment<A4>(ax,k+16),aligned_fragment<A4>(ay,k+16),
-                aligned_fragment<B4>(bx,k),aligned_fragment<B4>(bx,k+16),
-                aligned_fragment<B4>(by,k),aligned_fragment<B4>(by,k+16),
-                0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+                frag[0], frag[1], frag[2], frag[3], frag[4], frag[5], frag[6], frag[7],
+                aligned_fragment<A4>(ax, k), aligned_fragment<A4>(ay, k),
+                aligned_fragment<A4>(ax, k+16), aligned_fragment<A4>(ay, k+16),
+                aligned_fragment<B4>(bx, k), aligned_fragment<B4>(bx, k+16),
+                aligned_fragment<B4>(by, k), aligned_fragment<B4>(by, k+16),
+                0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
             #pragma unroll
             for (int r = 0; r < 8; ++r)
-                accum[r] += (frag[r] * exponent_scale(sa[(r/2)%2],j)) *
-                            exponent_scale(sb[(r/4)*2 + r%2],j);
+                accum[r] += (frag[r] * exponent_scale(sa[(r/2)%2], j)) *
+                            exponent_scale(sb[(r/4)*2 + r%2], j);
         }
     }
     if constexpr (SplitK) {
@@ -378,22 +378,22 @@ __device__ __forceinline__ void panel_to_tsm(uint8_t* dst, const uint8_t* base, 
     const uint32_t addr=deep_gemm::arch::smem_ptr_to_uint(dst);
     asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b8 "
                  "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;"
-                 :: "r"(addr),"l"(base),"r"(ld),"r"(rows),"r"(1),
-                    "r"(Width),"r"(Rows),"r"(1),"l"(uint64_t(ld)),"l"(uint64_t(ld)*rows),
-                    "r"(col),"r"(row),"r"(0),"r"(Width==128?0:1) : "memory");
+                 :: "r"(addr), "l"(base), "r"(ld), "r"(rows), "r"(1),
+                    "r"(Width), "r"(Rows), "r"(1), "l"(uint64_t(ld)), "l"(uint64_t(ld)*rows),
+                    "r"(col), "r"(row), "r"(0), "r"(Width==128?0:1) : "memory");
 }
 
 template<bool Segmented, bool A4, bool B4, typename Out, int Reuse, bool PostMmaCopy>
 __device__ void aiu_narrow_gemm(BlockArgs p) {
     static_assert(!PostMmaCopy || Reuse == 1);
-    constexpr int ak=A4?64:128,bk=B4?64:128;
-    __shared__ __align__(128) uint8_t a[2][16 * Reuse][ak],b[2][64][bk];
-    const int warp=threadIdx.x/32,lane=threadIdx.x%32,m0=blockIdx.y*16*Reuse,n0=blockIdx.x*64;
-    const int i=lane/4,j=warp*16+2*(lane%4);
+    constexpr int ak=A4?64:128, bk=B4?64:128;
+    __shared__ __align__(128) uint8_t a[2][16 * Reuse][ak], b[2][64][bk];
+    const int warp=threadIdx.x/32, lane=threadIdx.x%32, m0=blockIdx.y*16*Reuse, n0=blockIdx.x*64;
+    const int i=lane/4, j=warp*16+2*(lane%4);
     auto issue=[&](int g) {
         const int off=Segmented ? (g/2)*384+(g%2)*128 : g*ak;
-        if (warp==0) panel_to_tsm<16 * Reuse,ak>(&a[g%2][0][0],p.a,p.m,p.pitch_a,m0,off);
-        if (warp==1) panel_to_tsm<64,bk>(&b[g%2][0][0],p.b,p.n,p.pitch_b,n0,g*bk);
+        if (warp==0) panel_to_tsm<16 * Reuse, ak>(&a[g%2][0][0], p.a, p.m, p.pitch_a, m0, off);
+        if (warp==1) panel_to_tsm<64, bk>(&b[g%2][0][0], p.b, p.n, p.pitch_b, n0, g*bk);
         asm volatile("ppu.cp.async.commit_group;" ::: "memory");
     };
     float acc[Reuse][8]={};
@@ -406,27 +406,27 @@ __device__ void aiu_narrow_gemm(BlockArgs p) {
         if constexpr (!PostMmaCopy) {
             if(g+1<p.k/128) issue(g+1);
         }
-        const uint32_t bs[4]={scale_word(p.sb,n0+j,g),scale_word(p.sb,n0+j+1,g),
-                              scale_word(p.sb,n0+j+8,g),scale_word(p.sb,n0+j+9,g)};
+        const uint32_t bs[4]={scale_word(p.sb, n0+j, g), scale_word(p.sb, n0+j+1, g),
+                              scale_word(p.sb, n0+j+8, g), scale_word(p.sb, n0+j+9, g)};
         const auto& ar=a[g%2]; const auto& br=b[g%2];
         #pragma unroll
         for(int part=0;part<4;++part) {
             const int k=part*32+4*(lane%4), rB=16*warp+i;
             #pragma unroll
             for(int t=0;t<Reuse;++t) {
-                const uint32_t as0 = scale_word(p.sa,min(m0+16*t+i,p.m-1),g);
-                const uint32_t as1 = scale_word(p.sa,min(m0+16*t+i+8,p.m-1),g);
+                const uint32_t as0 = scale_word(p.sa, min(m0+16*t+i, p.m-1), g);
+                const uint32_t as1 = scale_word(p.sa, min(m0+16*t+i+8, p.m-1), g);
                 float v[8];
                 cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
-                    v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
-                    aligned_fragment<A4>(ar[16 * t + i],k),aligned_fragment<A4>(ar[16 * t + i+8],k),
-                    aligned_fragment<A4>(ar[16 * t + i],k+16),aligned_fragment<A4>(ar[16 * t + i+8],k+16),
-                    aligned_fragment<B4>(br[rB],k),aligned_fragment<B4>(br[rB],k+16),
-                    aligned_fragment<B4>(br[rB+8],k),aligned_fragment<B4>(br[rB+8],k+16),
-                    0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+                    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                    aligned_fragment<A4>(ar[16 * t + i], k), aligned_fragment<A4>(ar[16 * t + i+8], k),
+                    aligned_fragment<A4>(ar[16 * t + i], k+16), aligned_fragment<A4>(ar[16 * t + i+8], k+16),
+                    aligned_fragment<B4>(br[rB], k), aligned_fragment<B4>(br[rB], k+16),
+                    aligned_fragment<B4>(br[rB+8], k), aligned_fragment<B4>(br[rB+8], k+16),
+                    0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
                 #pragma unroll
                 for(int r=0;r<8;++r)
-                    acc[t][r]+=(v[r]*exponent_scale((r / 2) % 2 ? as1 : as0,part))*exponent_scale(bs[(r/4)*2+r%2],part);
+                    acc[t][r]+=(v[r]*exponent_scale((r / 2) % 2 ? as1 : as0, part))*exponent_scale(bs[(r/4)*2+r%2], part);
             }
             if constexpr (PostMmaCopy) {
                 if(part == 0 && g+1<p.k/128) issue(g+1);
@@ -437,7 +437,7 @@ __device__ void aiu_narrow_gemm(BlockArgs p) {
     for(int t=0;t<Reuse;++t) {
         #pragma unroll
         for(int r=0;r<8;++r) {
-            const int m=m0+16*t+i+(r/2%2)*8,n=n0+j+(r/4)*8+r%2;
+            const int m=m0+16*t+i+(r/2%2)*8, n=n0+j+(r/4)*8+r%2;
             if(m<p.m) {
                 float sum=acc[t][r];
                 if(p.addend) sum+=float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
@@ -452,14 +452,14 @@ __device__ void aiu_narrow_gemm(BlockArgs p) {
 // contiguous A advances 256 bytes. Both halve mainloop commits and waits.
 template<typename Out, int Reuse, bool Segmented>
 __device__ void aiu_k256_segmented_gemm(BlockArgs p) {
-    __shared__ __align__(128) uint8_t a[2][16*Reuse][256],b[2][64][256];
-    const int warp=threadIdx.x/32,lane=threadIdx.x%32;
-    const int m0=blockIdx.y*16*Reuse,n0=blockIdx.x*64;
-    const int i=lane/4,j=warp*16+2*(lane%4);
+    __shared__ __align__(128) uint8_t a[2][16*Reuse][256], b[2][64][256];
+    const int warp=threadIdx.x/32, lane=threadIdx.x%32;
+    const int m0=blockIdx.y*16*Reuse, n0=blockIdx.x*64;
+    const int i=lane/4, j=warp*16+2*(lane%4);
     auto issue=[&](int g) {
-        if(warp==0) panel_to_tsm<16*Reuse,256>(&a[g%2][0][0],p.a,p.m,p.pitch_a,m0,
+        if(warp==0) panel_to_tsm<16*Reuse, 256>(&a[g%2][0][0], p.a, p.m, p.pitch_a, m0,
                                                  Segmented ? g*384 : g*256);
-        if(warp==1) panel_to_tsm<64,256>(&b[g%2][0][0],p.b,p.n,p.pitch_b,n0,g*256);
+        if(warp==1) panel_to_tsm<64, 256>(&b[g%2][0][0], p.b, p.n, p.pitch_b, n0, g*256);
         asm volatile("ppu.cp.async.commit_group;" ::: "memory");
     };
     float acc[Reuse][8]={};
@@ -474,27 +474,27 @@ __device__ void aiu_k256_segmented_gemm(BlockArgs p) {
         #pragma unroll
         for(int half=0;half<2;++half) {
             const int group=2*g+half;
-            const uint32_t bs[4]={scale_word(p.sb,n0+j,group),scale_word(p.sb,n0+j+1,group),
-                                  scale_word(p.sb,n0+j+8,group),scale_word(p.sb,n0+j+9,group)};
+            const uint32_t bs[4]={scale_word(p.sb, n0+j, group), scale_word(p.sb, n0+j+1, group),
+                                  scale_word(p.sb, n0+j+8, group), scale_word(p.sb, n0+j+9, group)};
             #pragma unroll
             for(int part=0;part<4;++part) {
-                const int k=half*128+part*32+4*(lane%4),rB=16*warp+i;
+                const int k=half*128+part*32+4*(lane%4), rB=16*warp+i;
                 #pragma unroll
                 for(int t=0;t<Reuse;++t) {
-                    const uint32_t as0=scale_word(p.sa,min(m0+16*t+i,p.m-1),group);
-                    const uint32_t as1=scale_word(p.sa,min(m0+16*t+i+8,p.m-1),group);
+                    const uint32_t as0=scale_word(p.sa, min(m0+16*t+i, p.m-1), group);
+                    const uint32_t as1=scale_word(p.sa, min(m0+16*t+i+8, p.m-1), group);
                     float v[8];
                     cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
-                        v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
-                        aligned_fragment<false>(ar[16*t+i],k),aligned_fragment<false>(ar[16*t+i+8],k),
-                        aligned_fragment<false>(ar[16*t+i],k+16),aligned_fragment<false>(ar[16*t+i+8],k+16),
-                        aligned_fragment<false>(br[rB],k),aligned_fragment<false>(br[rB],k+16),
-                        aligned_fragment<false>(br[rB+8],k),aligned_fragment<false>(br[rB+8],k+16),
-                        0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+                        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                        aligned_fragment<false>(ar[16*t+i], k), aligned_fragment<false>(ar[16*t+i+8], k),
+                        aligned_fragment<false>(ar[16*t+i], k+16), aligned_fragment<false>(ar[16*t+i+8], k+16),
+                        aligned_fragment<false>(br[rB], k), aligned_fragment<false>(br[rB], k+16),
+                        aligned_fragment<false>(br[rB+8], k), aligned_fragment<false>(br[rB+8], k+16),
+                        0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
                     #pragma unroll
                     for(int r=0;r<8;++r)
-                        acc[t][r]+=(v[r]*exponent_scale((r/2)%2?as1:as0,part))*
-                                   exponent_scale(bs[(r/4)*2+r%2],part);
+                        acc[t][r]+=(v[r]*exponent_scale((r/2)%2?as1:as0, part))*
+                                   exponent_scale(bs[(r/4)*2+r%2], part);
                 }
                 // The seven remaining K32 groups hide the next 2D copy while
                 // the first group reaches the tensor pipe without copy issue.
@@ -508,7 +508,7 @@ __device__ void aiu_k256_segmented_gemm(BlockArgs p) {
     for(int t=0;t<Reuse;++t) {
         #pragma unroll
         for(int r=0;r<8;++r) {
-            const int m=m0+16*t+i+(r/2%2)*8,n=n0+j+(r/4)*8+r%2;
+            const int m=m0+16*t+i+(r/2%2)*8, n=n0+j+(r/4)*8+r%2;
             if(m<p.m) {
                 float sum=acc[t][r];
                 if(p.addend) sum+=float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
@@ -521,15 +521,15 @@ __device__ void aiu_k256_segmented_gemm(BlockArgs p) {
 // Packed FP4 K32 products use native TC02 with one AIU-staged K128 panel.
 // Each K32 gets a separate FP32 fragment before the final addend, preserving
 // cancellation; exceptional scale codes take the established FP8 decode path.
-template<typename Out,int Reuse,bool RowBias=false>
+template<typename Out, int Reuse, bool RowBias=false>
 __device__ void aiu_native_fp4_gemm(BlockArgs p) {
-    __shared__ __align__(128) uint8_t a[2][16*Reuse][64],b[2][64][64];
-    const int warp=threadIdx.x/32,lane=threadIdx.x%32;
-    const int m0=blockIdx.y*16*Reuse,n0=blockIdx.x*64;
-    const int i=lane/4,j=warp*16+2*(lane%4),rB=16*warp+i;
+    __shared__ __align__(128) uint8_t a[2][16*Reuse][64], b[2][64][64];
+    const int warp=threadIdx.x/32, lane=threadIdx.x%32;
+    const int m0=blockIdx.y*16*Reuse, n0=blockIdx.x*64;
+    const int i=lane/4, j=warp*16+2*(lane%4), rB=16*warp+i;
     auto issue=[&](int g) {
-        if(warp==0) panel_to_tsm<16*Reuse,64>(&a[g%2][0][0],p.a,p.m,p.pitch_a,m0,g*64);
-        if(warp==1) panel_to_tsm<64,64>(&b[g%2][0][0],p.b,p.n,p.pitch_b,n0,g*64);
+        if(warp==0) panel_to_tsm<16*Reuse, 64>(&a[g%2][0][0], p.a, p.m, p.pitch_a, m0, g*64);
+        if(warp==1) panel_to_tsm<64, 64>(&b[g%2][0][0], p.b, p.n, p.pitch_b, n0, g*64);
         asm volatile("ppu.cp.async.commit_group;" ::: "memory");
     };
     const SafeScaleRange<true> safe_range(p.k);
@@ -540,15 +540,15 @@ __device__ void aiu_native_fp4_gemm(BlockArgs p) {
         __syncthreads();
         if(g+1<p.k/128) issue(g+1);
         const auto& ar=a[g%2];const auto& br=b[g%2];
-        const uint32_t sb0=scale_word(p.sb,n0+rB,g),sb1=scale_word(p.sb,n0+rB+8,g);
+        const uint32_t sb0=scale_word(p.sb, n0+rB, g), sb1=scale_word(p.sb, n0+rB+8, g);
         // Match the established FP4 safe range. Outside it, compute the
         // K32 fragments with FP8 decode so overflow, underflow and UE8M0
         // exceptional codes have the same behavior as the original kernel.
-        uint32_t a_scales0[Reuse],a_scales1[Reuse];
+        uint32_t a_scales0[Reuse], a_scales1[Reuse];
         #pragma unroll
         for(int t=0;t<Reuse;++t) {
-            a_scales0[t]=scale_word(p.sa,min(m0+16*t+i,p.m-1),g);
-            a_scales1[t]=scale_word(p.sa,min(m0+16*t+i+8,p.m-1),g);
+            a_scales0[t]=scale_word(p.sa, min(m0+16*t+i, p.m-1), g);
+            a_scales1[t]=scale_word(p.sa, min(m0+16*t+i+8, p.m-1), g);
         }
         bool unsafe=false;
         #pragma unroll
@@ -566,9 +566,9 @@ __device__ void aiu_native_fp4_gemm(BlockArgs p) {
                           !safe_range.contains((sa1>>(8*code))&255u);
             }
         }
-        if(__any_sync(0xffffffffu,unsafe)) {
-            const uint32_t bs[4]={scale_word(p.sb,n0+j,g),scale_word(p.sb,n0+j+1,g),
-                                  scale_word(p.sb,n0+j+8,g),scale_word(p.sb,n0+j+9,g)};
+        if(__any_sync(0xffffffffu, unsafe)) {
+            const uint32_t bs[4]={scale_word(p.sb, n0+j, g), scale_word(p.sb, n0+j+1, g),
+                                  scale_word(p.sb, n0+j+8, g), scale_word(p.sb, n0+j+9, g)};
             #pragma unroll
             for(int part=0;part<4;++part) {
                 const int k=part*32+4*(lane%4);
@@ -578,16 +578,16 @@ __device__ void aiu_native_fp4_gemm(BlockArgs p) {
                     const uint32_t as1=a_scales1[t];
                     float v[8];
                     cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
-                        v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
-                        aligned_fragment<true>(ar[16*t+i],k),aligned_fragment<true>(ar[16*t+i+8],k),
-                        aligned_fragment<true>(ar[16*t+i],k+16),aligned_fragment<true>(ar[16*t+i+8],k+16),
-                        aligned_fragment<true>(br[rB],k),aligned_fragment<true>(br[rB],k+16),
-                        aligned_fragment<true>(br[rB+8],k),aligned_fragment<true>(br[rB+8],k+16),
-                        0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+                        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                        aligned_fragment<true>(ar[16*t+i], k), aligned_fragment<true>(ar[16*t+i+8], k),
+                        aligned_fragment<true>(ar[16*t+i], k+16), aligned_fragment<true>(ar[16*t+i+8], k+16),
+                        aligned_fragment<true>(br[rB], k), aligned_fragment<true>(br[rB], k+16),
+                        aligned_fragment<true>(br[rB+8], k), aligned_fragment<true>(br[rB+8], k+16),
+                        0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
                     #pragma unroll
                     for(int r=0;r<8;++r)
-                        acc[t][r]+=(v[r]*exponent_scale((r/2%2)?as1:as0,part))*
-                                   exponent_scale(bs[(r/4)*2+r%2],part);
+                        acc[t][r]+=(v[r]*exponent_scale((r/2%2)?as1:as0, part))*
+                                   exponent_scale(bs[(r/4)*2+r%2], part);
                 }
             }
             continue;
@@ -613,20 +613,20 @@ __device__ void aiu_native_fp4_gemm(BlockArgs p) {
                 // contribution. Keep one native instruction per K32 and
                 // combine the two FP32 fragments before bias is applied.
                 const auto broadcast_half=[](uint32_t x) {return (x&0x00ff00ffu)*0x101u;};
-                float lo[8],hi[8];
+                float lo[8], hi[8];
                 cute::PPU0015_16x16x64_F32F4F4F32_TN::fma(
-                    lo[0],lo[1],lo[2],lo[3],lo[4],lo[5],lo[6],lo[7],
-                    a0,a1,0,0,b0,0,b2,0,
-                    0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,
-                    broadcast_half(as),broadcast_half(bs),0u,0u);
+                    lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+                    a0, a1, 0, 0, b0, 0, b2, 0,
+                    0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
+                    broadcast_half(as), broadcast_half(bs), 0u, 0u);
                 cute::PPU0015_16x16x64_F32F4F4F32_TN::fma(
-                    hi[0],hi[1],hi[2],hi[3],hi[4],hi[5],hi[6],hi[7],
-                    0,0,a2,a3,0,b1,0,b3,
-                    0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,
-                    broadcast_half(as>>8),broadcast_half(bs>>8),0u,0u);
+                    hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7],
+                    0, 0, a2, a3, 0, b1, 0, b3,
+                    0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
+                    broadcast_half(as>>8), broadcast_half(bs>>8), 0u, 0u);
                 #pragma unroll
                 for(int r=0;r<8;++r)
-                    acc[t][r]=__fadd_rn(__fadd_rn(acc[t][r],lo[r]),hi[r]);
+                    acc[t][r]=__fadd_rn(__fadd_rn(acc[t][r], lo[r]), hi[r]);
             }
         }
     }
@@ -642,7 +642,7 @@ __device__ void aiu_native_fp4_gemm(BlockArgs p) {
     for(int t=0;t<Reuse;++t) {
         #pragma unroll
         for(int r=0;r<8;++r) {
-            const int m=m0+16*t+i+(r/2%2)*8,n=n0+j+(r/4)*8+r%2;
+            const int m=m0+16*t+i+(r/2%2)*8, n=n0+j+(r/4)*8+r%2;
             if(m<p.m) {
                 float sum=acc[t][r];
                 if constexpr (RowBias) sum+=row_bias[(r/4)*2+r%2];
@@ -676,8 +676,8 @@ __device__ void striped_gemv(BlockArgs p) {
         const float sb = exponent_scale(scale_word(p.sb, output_row, group), slice);
         float v[8];
         cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
-            v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
-            a.x,a.x,a.y,a.y,x.x,x.y,y.x,y.y,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+            a.x, a.x, a.y, a.y, x.x, x.y, y.x, y.y, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
         const float near = (slice % 2) ? v[1] : v[0];
         const float far = (slice % 2) ? v[5] : v[4];
         sum += ((lane < 16 ? near : far) * sa) * sb;
@@ -702,7 +702,7 @@ template <bool Segmented, bool A4, bool B4, typename Out, bool General=false>
 __device__ void single_row_gemm(BlockArgs p) {
     if constexpr (!A4 && !B4 && !General) {
         if (((reinterpret_cast<uintptr_t>(p.a) | reinterpret_cast<uintptr_t>(p.b) | p.pitch_b) & 7) == 0) {
-            striped_gemv<Segmented,Out>(p);
+            striped_gemv<Segmented, Out>(p);
             return;
         }
     }
@@ -718,15 +718,15 @@ __device__ void single_row_gemm(BlockArgs p) {
         const int64_t ka = Segmented ? int64_t(kb/2)*384+kb%2*128 : kb*128;
         const auto a = p.a + ka/(A4 ? 2 : 1);
         const auto x = b0 + kb*(B4 ? 64 : 128), y = b1 + kb*(B4 ? 64 : 128);
-        const uint32_t sa = General ? 0 : scale_word(p.sa,0,kb);
+        const uint32_t sa = General ? 0 : scale_word(p.sa, 0, kb);
         if constexpr (A4 && B4 && !General) {
-            const uint32_t sb0 = scale_word(p.sb,row_b,kb), sb1 = scale_word(p.sb,row_b+8,kb);
+            const uint32_t sb0 = scale_word(p.sb, row_b, kb), sb1 = scale_word(p.sb, row_b+8, kb);
             bool unsafe = false;
             #pragma unroll
             for (int j=0;j<4;++j)
                 unsafe |= !fp4_range.contains((sa>>(8*j))&255) || !fp4_range.contains((sb0>>(8*j))&255) ||
                           !fp4_range.contains((sb1>>(8*j))&255);
-            if (!__any_sync(0xffffffff,unsafe)) {
+            if (!__any_sync(0xffffffff, unsafe)) {
                 #pragma unroll
                 for (int h=0; h<2; ++h) {
                     const int k=h*32+(lane%4)*4;
@@ -734,10 +734,10 @@ __device__ void single_row_gemm(BlockArgs p) {
                     const uint32_t ab=*reinterpret_cast<const uint32_t*>(a+k+16);
                     const uint32_t ae=(sa>>(16*h))&0xffff;
                     const uint32_t be=((sb0>>(16*h))&0xffff)|((sb1>>(16*h))<<16);
-                    accumulate_k32_fp4(accum,aa,ab,
-                        *reinterpret_cast<const uint32_t*>(x+k),*reinterpret_cast<const uint32_t*>(x+k+16),
-                        *reinterpret_cast<const uint32_t*>(y+k),*reinterpret_cast<const uint32_t*>(y+k+16),
-                        ae,be);
+                    accumulate_k32_fp4(accum, aa, ab,
+                        *reinterpret_cast<const uint32_t*>(x+k), *reinterpret_cast<const uint32_t*>(x+k+16),
+                        *reinterpret_cast<const uint32_t*>(y+k), *reinterpret_cast<const uint32_t*>(y+k+16),
+                        ae, be);
                 }
                 continue;
             }
@@ -745,22 +745,22 @@ __device__ void single_row_gemm(BlockArgs p) {
         uint32_t sb[4];
         if constexpr (!General) {
             #pragma unroll
-            for (int i=0;i<4;++i) sb[i]=scale_word(p.sb,col+i/2*8+i%2,kb);
+            for (int i=0;i<4;++i) sb[i]=scale_word(p.sb, col+i/2*8+i%2, kb);
         }
         #pragma unroll
         for (int j=0;j<4;++j) {
             const int k=j*32+(lane%4)*4;
-            const auto aa=aligned_fragment<A4>(a,k), ab=aligned_fragment<A4>(a,k+16);
+            const auto aa=aligned_fragment<A4>(a, k), ab=aligned_fragment<A4>(a, k+16);
             float v[8];
             cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
-                v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],aa,aa,ab,ab,
-                aligned_fragment<B4>(x,k),aligned_fragment<B4>(x,k+16),
-                aligned_fragment<B4>(y,k),aligned_fragment<B4>(y,k+16),0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+                v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], aa, aa, ab, ab,
+                aligned_fragment<B4>(x, k), aligned_fragment<B4>(x, k+16),
+                aligned_fragment<B4>(y, k), aligned_fragment<B4>(y, k+16), 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
             #pragma unroll
             for (int i=0;i<4;++i) {
                 const int index=(i/2)*4+i%2;
-                const float fa=General ? scale_at(p.sa,0,kb*128+j*32) : exponent_scale(sa,j);
-                const float fb=General ? scale_at(p.sb,col+i/2*8+i%2,kb*128+j*32) : exponent_scale(sb[i],j);
+                const float fa=General ? scale_at(p.sa, 0, kb*128+j*32) : exponent_scale(sa, j);
+                const float fb=General ? scale_at(p.sb, col+i/2*8+i%2, kb*128+j*32) : exponent_scale(sb[i], j);
                 accum[index]+=(v[index]*fa)*fb;
             }
         }
@@ -780,8 +780,8 @@ __device__ void single_row_gemm(BlockArgs p) {
 }
 // Stage a 64x128 logical tile using 16 E4M3 or 8 E2M1 bytes per load.
 // Four padding words disperse the row accesses of an MMA over shared banks.
-using Words4 = cutlass::AlignedArray<uint32_t,4,16>;
-using Words2 = cutlass::AlignedArray<uint32_t,2,8>;
+using Words4 = cutlass::AlignedArray<uint32_t, 4, 16>;
+using Words2 = cutlass::AlignedArray<uint32_t, 2, 8>;
 template <bool FP4>
 __device__ void stage_tile(const uint8_t* data, int64_t pitch, int first, int rows,
                            int64_t k0, uint32_t (&tile)[64][36]) {
@@ -813,10 +813,10 @@ __device__ void compute_tile(BlockArgs p, int m0, int n0) {
     float acc[2][2][8] = {};
     for (int kb=0; kb<p.k/128; ++kb) {
         const int64_t ak = Segmented ? int64_t(kb/2)*384 + kb%2*128 : kb*128;
-        stage_tile<A4>(p.a,p.pitch_a,m0,p.m,ak,atile);
-        stage_tile<B4>(p.b,p.pitch_b,n0,p.n,kb*128,btile);
-        if (tid<64) ascale[tid] = m0+tid<p.m ? scale_word(p.sa,m0+tid,kb) : 0x7f7f7f7fu;
-        else bscale[tid-64] = scale_word(p.sb,n0+tid-64,kb);
+        stage_tile<A4>(p.a, p.pitch_a, m0, p.m, ak, atile);
+        stage_tile<B4>(p.b, p.pitch_b, n0, p.n, kb*128, btile);
+        if (tid<64) ascale[tid] = m0+tid<p.m ? scale_word(p.sa, m0+tid, kb) : 0x7f7f7f7fu;
+        else bscale[tid-64] = scale_word(p.sb, n0+tid-64, kb);
         __syncthreads();
         uint32_t aw[2][2], bw[2][4];
         #pragma unroll
@@ -844,13 +844,13 @@ __device__ void compute_tile(BlockArgs p, int m0, int n0) {
                 for (int ni=0; ni<2; ++ni) {
                     float v[8];
                     cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
-                        v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
-                        a[mi][0],a[mi][1],a[mi][2],a[mi][3],b[ni][0],b[ni][1],b[ni][2],b[ni][3],
-                        0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+                        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                        a[mi][0], a[mi][1], a[mi][2], a[mi][3], b[ni][0], b[ni][1], b[ni][2], b[ni][3],
+                        0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
                     #pragma unroll
                     for (int r=0; r<8; ++r)
-                        acc[mi][ni][r] += (v[r]*exponent_scale(aw[mi][r/2%2],j)) *
-                                         exponent_scale(bw[ni][r/4*2+r%2],j);
+                        acc[mi][ni][r] += (v[r]*exponent_scale(aw[mi][r/2%2], j)) *
+                                         exponent_scale(bw[ni][r/4*2+r%2], j);
                 }
             }
         }
@@ -875,7 +875,7 @@ __device__ void compute_tile(BlockArgs p, int m0, int n0) {
 
 template <bool Segmented, bool A4, bool B4, typename Out>
 __device__ void tiled_gemm(BlockArgs p) {
-    compute_tile<Segmented,A4,B4,Out>(p,blockIdx.y*64,blockIdx.x*64);
+    compute_tile<Segmented, A4, B4, Out>(p, blockIdx.y*64, blockIdx.x*64);
 }
 
 // Balance whole 64-row tiles across CTA rows. Ordinary strips exit after
@@ -886,7 +886,7 @@ __device__ void repair_scaled_tiles(BlockArgs p) {
     const int strips = int(gridDim.y);
     const int rows_per_strip = ((m_tiles + strips - 1) / strips) * 64;
     const int first = blockIdx.y*rows_per_strip, n0 = blockIdx.x*64;
-    const int end = min(first+rows_per_strip,p.m), tid = threadIdx.x;
+    const int end = min(first+rows_per_strip, p.m), tid = threadIdx.x;
     const bool unsafe_b = tid<64 && p.unsafe_b[n0+tid];
     bool unsafe = unsafe_b;
     for (int m=first+tid; m<end; m+=128) unsafe |= p.unsafe_a[m] != 0;
@@ -894,10 +894,10 @@ __device__ void repair_scaled_tiles(BlockArgs p) {
     for (int m0=first; m0<end; m0+=64) {
         if (__syncthreads_or(unsafe_b || (tid<64 && m0+tid<end && p.unsafe_a[m0+tid]))) {
             if constexpr (General) {
-                for (int row=m0;row<min(m0+64,end);row+=16)
-                    block_gemm<Segmented,A4,B4,Out>(p,row,n0);
+                for (int row=m0;row<min(m0+64, end);row+=16)
+                    block_gemm<Segmented, A4, B4, Out>(p, row, n0);
             } else {
-                compute_tile<Segmented,A4,B4,Out>(p,m0,n0);
+                compute_tile<Segmented, A4, B4, Out>(p, m0, n0);
             }
         }
     }

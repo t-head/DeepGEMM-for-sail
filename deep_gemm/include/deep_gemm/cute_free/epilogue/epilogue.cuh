@@ -90,7 +90,7 @@ struct Epilogue {
             const Element* ptr = residual + int64_t(m)*ldd + n;
             if constexpr (UsePackedStore) {
               // The packed-store contract guarantees pair alignment and even N.
-              using Pair = cutlass::AlignedArray<Element,2,2*sizeof(Element)>;
+              using Pair = cutlass::AlignedArray<Element, 2, 2*sizeof(Element)>;
               const auto pair = *reinterpret_cast<const Pair*>(ptr);
               accum[mi][ni][r] += float(pair[0]);
               accum[mi][ni][r+1] += float(pair[1]);

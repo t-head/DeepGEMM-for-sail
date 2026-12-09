@@ -174,7 +174,7 @@ struct GemmKernel {
                     m_offset, n_offset, accum);
       WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
       if (warp_k == 0) {
-        store_result<RowBias,AddResidual>(params, m_offset, n_offset, warp_row, warp_col, lane, bias, accum);
+        store_result<RowBias, AddResidual>(params, m_offset, n_offset, warp_row, warp_col, lane, bias, accum);
       }
     } else if constexpr (OverlapPrologue) {
       // --- Overlap path: hoist first tile's stage-0 G2S, then interleave
@@ -205,7 +205,7 @@ struct GemmKernel {
 
         // Epilogue (NoTsm: no SMEM usage, safe to run with G2S in flight)
         if (warp_k == 0) {
-          store_result<RowBias,AddResidual>(params, m_offset, n_offset, warp_row, warp_col, lane, bias, accum);
+          store_result<RowBias, AddResidual>(params, m_offset, n_offset, warp_row, warp_col, lane, bias, accum);
         }
         m_offset = m_next;
         n_offset = n_next;
@@ -221,7 +221,7 @@ struct GemmKernel {
                       m_offset, n_offset, accum);
         WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
         if (warp_k == 0) {
-          store_result<RowBias,AddResidual>(params, m_offset, n_offset, warp_row, warp_col, lane, bias, accum);
+          store_result<RowBias, AddResidual>(params, m_offset, n_offset, warp_row, warp_col, lane, bias, accum);
         }
       }
     }

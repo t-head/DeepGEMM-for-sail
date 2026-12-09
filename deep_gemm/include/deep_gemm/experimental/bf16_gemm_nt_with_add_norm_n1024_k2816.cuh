@@ -39,8 +39,8 @@ __device__ void add_norm(RowArgs p) {
 }
 
 // Four adjacent channels per vector for the fixed-width epilogues.
-using BF16x4 = cutlass::AlignedArray<BF16,4,8>;
-using F32x4 = cutlass::AlignedArray<float,4,16>;
+using BF16x4 = cutlass::AlignedArray<BF16, 4, 8>;
+using F32x4 = cutlass::AlignedArray<float, 4, 16>;
 
 // One CTA owns all 1024 channels. Both paths reduce the same rounded residual.
 template <bool Aligned>
@@ -73,24 +73,24 @@ __device__ void normalize_row(RowArgs p) {
     #pragma unroll
     for (int j=0; j<vectors; ++j) {
         const int col = tid+j*threads;
-        x[j] = load_row_vec<Aligned>(p.residual,base+col);
+        x[j] = load_row_vec<Aligned>(p.residual, base+col);
         if constexpr (AddProjection) {
             auto z = reinterpret_cast<const F32x4*>(p.product)[base+col];
             if constexpr (Bias) {
-                const auto b = load_row_vec<Aligned>(p.bias,col);
+                const auto b = load_row_vec<Aligned>(p.bias, col);
                 #pragma unroll
                 for (int v=0; v<4; ++v) z[v] += float(b[v]);
             }
             #pragma unroll
             for (int v=0; v<4; ++v) x[j][v] = BF16(z[v]+float(x[j][v]));
-            store_row_vec<Aligned>(p.residual,base+col,x[j]);
+            store_row_vec<Aligned>(p.residual, base+col, x[j]);
         }
         #pragma unroll
-        for (int v=0; v<4; ++v) sum = fmaf(float(x[j][v]),float(x[j][v]),sum);
+        for (int v=0; v<4; ++v) sum = fmaf(float(x[j][v]), float(x[j][v]), sum);
     }
     __shared__ float warp_sum[threads/32];
     #pragma unroll
-    for (int delta=16; delta; delta/=2) sum += __shfl_down_sync(0xffffffff,sum,delta);
+    for (int delta=16; delta; delta/=2) sum += __shfl_down_sync(0xffffffff, sum, delta);
     if (tid%32 == 0) warp_sum[tid/32] = sum;
     __syncthreads();
     float total = (warp_sum[0]+warp_sum[1])+(warp_sum[2]+warp_sum[3]);
@@ -98,11 +98,11 @@ __device__ void normalize_row(RowArgs p) {
     const float inv = rsqrtf(total/1024.f+1e-6f);
     #pragma unroll
     for (int j=0; j<vectors; ++j) {
-        const auto g = load_row_vec<Aligned>(p.gamma,tid+j*threads);
+        const auto g = load_row_vec<Aligned>(p.gamma, tid+j*threads);
         BF16x4 out;
         #pragma unroll
         for (int v=0; v<4; ++v) out[v] = BF16((float(x[j][v])*float(g[v]))*inv);
-        store_row_vec<Aligned>(p.out,base+tid+j*threads,out);
+        store_row_vec<Aligned>(p.out, base+tid+j*threads, out);
     }
 }
 
