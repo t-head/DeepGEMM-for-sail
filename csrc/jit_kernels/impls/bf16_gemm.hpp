@@ -594,7 +594,7 @@ public:
         const char* entry = is_m2 ? "gemv_dense_m2_kernel_impl" : "gemv_dense_kernel_impl";
         // M2 selects the number of weight rows, M1 selects its fused epilogue.
         const std::string npt_arg = is_m2 ? fmt::format(", {}", args.launch_info.npt) :
-            fmt::format(", {}, {}",args.kernel_params.bias != nullptr,args.launch_info.add_residual);
+            fmt::format(", {}, {}", args.kernel_params.bias != nullptr, args.launch_info.add_residual);
         return fmt::format(
             R"(
 #include <deep_gemm/impls/gemv_dense.cuh>
@@ -1556,13 +1556,13 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         const bool broadcast = c->data_ptr() != d.data_ptr() && (c->stride(0) == 0 || m == 1);
         if (broadcast && !configs && is_ppu1v5_device()) {
             if (m == 1 && device_runtime->get_num_simt_sms() == device_runtime->get_prop()->multiProcessorCount &&
-                gemv_dense_bf16(a,b,d,m,n,k,false,c->data_ptr()))
+                gemv_dense_bf16(a, b, d, m, n, k, false, c->data_ptr()))
                 return;
             if (m > 2 && n > 1) {
                 if (d.scalar_type() == torch::kFloat)
-                    bf16_gemm_impl<float>(a,b,d,m,n,k,configs,c->data_ptr());
+                    bf16_gemm_impl<float>(a, b, d, m, n, k, configs, c->data_ptr());
                 else
-                    bf16_gemm_impl<cutlass::bfloat16_t>(a,b,d,m,n,k,configs,c->data_ptr());
+                    bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, c->data_ptr());
                 return;
             }
         }
