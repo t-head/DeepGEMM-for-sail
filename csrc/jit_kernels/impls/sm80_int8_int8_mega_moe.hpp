@@ -1,10 +1,13 @@
 #pragma once
 
 #include <array>
-#include "../../utils/layout.hpp"
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
+#include "../../utils/layout.hpp"
 #include <deep_gemm/common/profiling_interface.cuh>
 #include <deep_gemm/scheduler/sm80_mega_moe.cuh>
 #include <deep_gemm/epilogue/gated_activation.cuh>
@@ -509,6 +512,20 @@ static void launch_linear2(typename GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks
     }
 }
 
+static int parse_wide_tile_threshold() {
+    const char* raw = std::getenv("DG_MEGAMOE_WIDE_TILE_THRESHOLD");
+    if (raw == nullptr) return 32;
+    char* end = nullptr;
+    errno = 0;
+    const bool starts_with_digit = raw[0] >= '0' && raw[0] <= '9';
+    const long parsed = starts_with_digit ? std::strtol(raw, &end, 10) : -1;
+    TORCH_CHECK(starts_with_digit && end != nullptr && *end == '\0' && errno == 0 &&
+                parsed >= 0 && parsed <= std::numeric_limits<int>::max(),
+                "Invalid DG_MEGAMOE_WIDE_TILE_THRESHOLD='", raw,
+                "': expected a non-negative integer");
+    return static_cast<int>(parsed);
+}
+
 template <int Ranks>
 static void int8_mega_moe_impl(
         const torch::Tensor& y,
@@ -522,8 +539,9 @@ static void int8_mega_moe_impl(
         bool fast_math = true) {
     const int hidden = std::get<0>(w1).size(2), intermediate = std::get<0>(w2).size(2);
     const int groups = std::get<0>(w1).size(0), num_sms = device_runtime->get_num_sms();
+    const int wide_tile_threshold = parse_wide_tile_threshold();
     const auto config = mega::select_int8_mega_moe(expected_m, hidden, intermediate, groups, num_sms,
-        get_env<int>("DG_MEGAMOE_COPY_THREADS", 0));
+        get_env<int>("DG_MEGAMOE_COPY_THREADS", 0), wide_tile_threshold);
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
 
     auto l1_args = make_linear1_args<Ranks>(w1, intermediate, buffers, base, layout::SymBuffer<>(pointers, rank),

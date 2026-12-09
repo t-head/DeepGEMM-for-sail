@@ -289,7 +289,9 @@ static int get_int8_mega_moe_copy_threads(int requested = 0) {
 }
 
 static MegaMoEConfig select_int8_mega_moe(
-    int expected_m, int hidden, int intermediate_hidden, int groups, int num_sms, int copy_threads = 0) {
+    int expected_m, int hidden, int intermediate_hidden, int groups, int num_sms,
+    int copy_threads = 0, int wide_tile_threshold = 32) {
+    DG_HOST_ASSERT(wide_tile_threshold >= 0);
     const auto select = [&](int n, int k, int min_bn = 0, int min_bm = 0, int max_bm = 0) {
         return make_phase_config(deep_gemm_int8::get_best_configs(
             expected_m, n, k, groups, num_sms, GemmType::MegaMoE, 256,
@@ -297,8 +299,9 @@ static MegaMoEConfig select_int8_mega_moe(
     };
     const bool sm80 = !is_ppu1v5_device();
     // Medium/large per-expert batches benefit from 64x256 (3-stage) tiles for L2 weight reuse;
-    // small decode batches keep narrower tiles for CU occupancy.
-    const bool wide_tile = sm80 && expected_m >= 32;
+    // small uniform decode batches keep narrower tiles for CU occupancy unless overridden
+    // via DG_MEGAMOE_WIDE_TILE_THRESHOLD for skewed decode traffic.
+    const bool wide_tile = sm80 && expected_m >= wide_tile_threshold;
     const int min_bm = wide_tile ? 64 : 0;
     const int max_bm = wide_tile ? 64 : 0;
     const int l1_min_bn = (wide_tile && hidden > 384 && intermediate_hidden * 2 >= 256 &&
