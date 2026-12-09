@@ -22,7 +22,9 @@ struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
         }();
         constexpr const char* bounds = "";
         const char* header = "deep_gemm/impls/dense_fused.cuh";
-        if constexpr (std::is_same_v<Params, RowArgs>) header = "deep_gemm/experimental/bf16_gemm_nt_with_add_norm_n1024_k2816.cuh";
+        if constexpr (std::is_same_v<Params, RowArgs>)
+            header = args.function == "swiglu" || args.function == "vector_swiglu"
+                         ? "deep_gemm/experimental/bf16_gemm_nt_with_swiglu_n5632_k1024.cuh" : "deep_gemm/experimental/bf16_gemm_nt_with_add_norm_n1024_k2816.cuh";
         return fmt::format(R"(
 #include <{}>
 using namespace deep_gemm::dense_fused;

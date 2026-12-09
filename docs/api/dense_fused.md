@@ -13,3 +13,7 @@ Consumes contiguous BF16 `A[M,2816]`, `B[1024,2816]` and `gamma[1024]`. Updates 
 ## `experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024`
 
 Uses K=1024 and contiguous BF16 `bias[1024]`. Adds bias and residual before the single BF16 rounding. The rounded residual is the RMSNorm input.
+
+## `experimental.bf16_gemm_nt_with_swiglu_n5632_k1024`
+
+Consumes BF16 `A[M,1024]` and `B[5632,1024]`. Writes BF16 `D[M,2816]` in gate/up order using `SiLU(gate) * up`. Gate weights occupy the first half of B.

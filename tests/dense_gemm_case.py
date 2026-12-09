@@ -19,6 +19,10 @@ def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True,
         arrays.append(bias)
         run = lambda: dg.bf16_gemm_nt(a,b,out,c=bias)
         ref = z + bias.float()
+    elif kind == "swiglu":
+        run = lambda: dg.experimental.bf16_gemm_nt_with_swiglu_n5632_k1024(a,b,out)
+        g,u = z.chunk(2,dim=1)
+        ref = torch.nn.functional.silu(g)*u
     else:
         assert kind in ("add_norm","bias_add_norm")
         residual = torch.randn_like(out)
