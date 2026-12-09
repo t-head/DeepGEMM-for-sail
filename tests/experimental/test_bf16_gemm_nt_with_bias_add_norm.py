@@ -33,11 +33,11 @@ def test_normalize_rounded_residual(m, offset, with_bias):
     if with_bias:
         residual.fill_(.5)
         bias = torch.full((n,), -256, **opts)
-        dg.experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024(a, b, bias, gamma, residual, out)
+        dg.experimental.bf16_gemm_nt_with_bias_add_norm(a, b, bias, gamma, residual, out)
         expected = b[:, 1].float()+.5
     else:
         residual.fill_(-256)
-        dg.experimental.bf16_gemm_nt_with_add_norm_n1024_k2816(a, b, gamma, residual, out)
+        dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
         expected = b[:, 1].float()
     assert torch.equal(residual, expected.bfloat16().expand_as(residual))
     reference = expected*torch.rsqrt(expected.square().mean()+1e-6)

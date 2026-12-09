@@ -81,8 +81,8 @@ static void norm_project(const Tensor& a, const Tensor& b, const Tensor& d,
         bias ? "add_norm<true>" : "add_norm<false>", args});
 }
 
-static void bf16_gemm_nt_with_add_norm_n1024_k2816(const Tensor& a, const Tensor& b,
-                                                     const Tensor& gamma, const Tensor& residual, const Tensor& d) {
+static void bf16_gemm_nt_with_add_norm(const Tensor& a, const Tensor& b,
+                                       const Tensor& gamma, const Tensor& residual, const Tensor& d) {
     norm_project(a, b, d, residual, gamma, std::nullopt);
 }
 }  // namespace deep_gemm::dense_fused

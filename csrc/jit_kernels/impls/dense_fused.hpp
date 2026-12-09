@@ -18,7 +18,7 @@ struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
         static_assert(std::is_same_v<Params, RowArgs>);
         constexpr const char* type = "RowArgs";
         constexpr const char* bounds = "";
-        const char* header = "deep_gemm/experimental/bf16_gemm_nt_with_add_norm_n1024_k2816.cuh";
+        const char* header = "deep_gemm/experimental/bf16_gemm_nt_with_add_norm.cuh";
         return fmt::format(R"(
 #include <{}>
 using namespace deep_gemm::dense_fused;
