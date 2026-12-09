@@ -460,6 +460,11 @@ static MqaLogitsConfig get_best_configs(torch::ScalarType qk_dtype, int seq_len_
         config.warp_kv = 64;
         config.num_q_stages = 1;
         config.num_kv_stages = 3;
+        if (seq_len_k >= 1024) {
+            config.balance_output_tiles = true;
+            config.kv_partitions = ceil_div(seq_len_k, config.block_kv);
+            config.schedule = MqaLogitsSchedule::OutputTiles;
+        }
     } else {
         config.num_q_stages = 1;
         config.num_kv_stages = 3;
