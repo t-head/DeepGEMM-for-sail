@@ -19,11 +19,11 @@ def test_partial_tile_after_full_tiles():
 
 @pytest.mark.parametrize("m,offset", [(1, 0), (2, 0), (65, 0), (17, 1), (3364, 8)])
 def test_normalize_rounded_residual(m, offset):
-    check_rounded_residual(m, offset)
+    check_rounded_residual(m, offset, with_bias=False)
 
 
 def test_graph_replay_updates_inputs():
-    check_norm_graph_replay()
+    check_norm_graph_replay(with_bias=False)
 
 
 @pytest.mark.parametrize("index", range(5))

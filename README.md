@@ -177,6 +177,7 @@ or FP32 when requested. No external workspace is accepted. The native
 The following `deep_gemm.experimental` operators are supported on Zhenwu M890P.
 
 - `bf16_gemm_nt_with_add_norm` adds a BF16 projection (`N = 1024`, `K = 2816`) to the residual in place, then applies RMSNorm to the rounded BF16 residual with epsilon `1e-6`.
+- `bf16_gemm_nt_with_bias_add_norm` uses `N = K = 1024` and adds a BF16 bias of length 1024 before rounding the updated residual and applying RMSNorm.
 
 #### BF16 and FP8 GEMM + ReduceScatter
 

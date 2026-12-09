@@ -33,6 +33,7 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   See [standalone gated activation](README.md#standalone-gated-activation-810e-and-m890).
 
 - On M890P, `experimental.bf16_gemm_nt_with_add_norm` fuses BF16 GEMM, residual addition and RMSNorm.
+- On M890P, `experimental.bf16_gemm_nt_with_bias_add_norm` adds a bias before the residual update and RMSNorm.
 
 ### Changed
 
