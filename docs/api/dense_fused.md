@@ -37,3 +37,18 @@ or FP32 scales. A shared recipe specifies (A rows, B rows, K elements), and
 per-operand recipes specify (rows, K elements).
 
 A `DenseFused` record includes the two scale encodings and group sizes, the logical shape, output dtype, and the presence of row bias. Replay generates synthetic operands for dense K-major inputs. Full C, exact aliasing, strided operands and outputs, and MN-major repacking require separate tests. FP32 scale tensors must describe the logical quantized values. Any upstream-compatible caller must select the PPU-supported recipe and dtype combination.
+
+## Segmented FP8 GEMM
+
+`experimental.fp8_gemm_nt_segmented_k256((a, sa), (b, sb), d)` and `experimental.fp8_gemm_nt_segmented_k` compute one NT product over all S segments, with S > 0 and K = 256 × S. E4M3FN A has shape `[M, S, 256]` and strides `(S * 384, 384, 1)`. Each segment contributes 256 values. The 128-byte gaps do not contribute to K or the scale indices.
+
+E4M3FN B has shape `[N, K]`. The caller supplies a BF16 output D of shape `[M, N]` disjoint from all inputs. B and D have unit inner stride and may have row padding. Empty M or N performs no work.
+
+Both operands use the same scale scheme.
+
+| Scheme | A scale shape | B scale shape | Layout |
+| --- | --- | --- | --- |
+| Block-wise | `[M, K/128]` | `[ceil(N/128), K/128]` | FP32. B shares a scale across 128 rows and 128 K elements. B scales are contiguous. |
+| Channel-wise | `[M, 1]` | `[N, 1]` | Contiguous FP32. Each row shares one scale across all K elements. |
+
+Aligned inputs with compatible FP32 scales use the native strided-input FP8 pipeline. Other layouts use a single GEMM kernel that skips the gaps while loading A. The `DenseFused` variant records the scale scheme for replay. Replay regenerates the input values and scales.

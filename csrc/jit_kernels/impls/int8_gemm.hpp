@@ -74,6 +74,7 @@ public:
         int num_stages;
         std::string gemm_type, kernel_strategy, kernel_name;
         bool enable_sbo_overlap;
+        bool segmented_a = false;
     };
 
     struct GemmArguments {
@@ -144,7 +145,7 @@ public:
         const bool is_aligned_n = cute::get<1>(args.kernel_params.problem_shape) % info.block_n == 0;
         return std::make_tuple(args.type_info, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
-                               info.dense_s2_opt, is_aligned_n, info.kernel_name);
+                               info.dense_s2_opt, is_aligned_n, info.kernel_name, info.segmented_a);
     }
 
     static std::string generate_impl(const Args& args,
@@ -162,7 +163,10 @@ public:
         const bool row_bias = args.kernel_params.collective_epilogue_params.ptr_C != nullptr;
         return fmt::format(R"(
 #include <{15}>
-{18}#include <deep_gemm/common/gemm_occ_model.cuh>
+{18}#define DG_SEGMENTED_LAYOUT_ONLY
+#include <deep_gemm/experimental/fp8_gemm_nt_segmented_k.cuh>
+#undef DG_SEGMENTED_LAYOUT_ONLY
+#include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
@@ -228,13 +232,14 @@ using SmemLayoutAtomB = typename DefaultOperandB::SmemLayoutAtom;
 using SmemCopyAtomB = typename DefaultOperandB::SmemCopyAtom;
 using GmemTiledCopyB = typename DefaultOperandB::GmemTiledCopy;
 
-using CollectiveMainloop = cutlass::gemm::collective::CollectiveMma<
+using DenseMainloop = cutlass::gemm::collective::CollectiveMma<
     ArchTag, DispatchPolicy, TileShape,
     ElementA, cutlass::detail::TagToStrideA_t<LayoutA>,
     ElementB, cutlass::detail::TagToStrideB_t<LayoutB>,
     TiledMma,
     GmemTiledCopyA, SmemLayoutAtomA, SmemCopyAtomA, cute::identity,
     GmemTiledCopyB, SmemLayoutAtomB, SmemCopyAtomB, cute::identity>;
+using CollectiveMainloop = cute::conditional_t<{21}, dense_fused::SegmentedFp8Mainloop<DenseMainloop>, DenseMainloop>;
 
 static constexpr bool IsAlignedN = {9};
 using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
@@ -243,6 +248,7 @@ using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     cutlass::epilogue::thread::LinearCombination<ElementC, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing>,
     cutlass::gemm::EpilogueDefault,
     IsAlignedN>;
+static_assert(sizeof(typename CollectiveEpilogue::Params) == {20}, "Dense A8W8 epilogue ABI differs from host");
 
 using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
 using GemmKernel = {16}<
@@ -285,7 +291,8 @@ __global__ void {10}(
                        hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
                        header, kernel, min_blocks,
                        row_bias ? "#include <deep_gemm/impls/fp8_gemm.cuh>\n" : "",
-                       row_bias ? "Fp8RowBiasEpilogue<CollectiveEpilogue, true>" : "CollectiveEpilogue");
+                       row_bias ? "Fp8RowBiasEpilogue<CollectiveEpilogue, true>" : "CollectiveEpilogue",
+                       sizeof(EpilogueArgs), args.launch_info.segmented_a);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -696,15 +703,14 @@ using INT8BatchGemmCutlass3Runtime = INT8GemmCutlass3RuntimeT<true>;
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 // 10-element internal working config: adds warp_k and dense_s2_opt (never exposed via pybind).
 using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool, std::tuple<int, int, int>>;
-static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
+static bool gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
                                      const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                      const torch::Tensor& out, const int& m, const int& n, const int& k,
                                      std::optional<ConfigTuple> configs = std::nullopt,
+                                     std::optional<int64_t> lhs_row_stride = std::nullopt,
                                      const torch::Tensor* row_bias = nullptr) {
     TORCH_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous");
-    if (m == 0) {
-        return;
-    }
+    if (m == 0) return true;
     int num_sms = get_num_sms();
 
     WorkConfigTuple selected_config;
@@ -729,9 +735,42 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             // warp_k remains = block_k (WarpOnK=1 for INT8; adaptive warp_k TODO)
         }
         selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, dense_s2_opt, sc);
+        if (lhs_row_stride && is_ppu1v5_device() && lhs.scalar_type() == torch::kFloat8_e4m3fn) {
+            constexpr int kMmaRows = 16, kMmaColumns = 16;
+            constexpr int kResultRegistersPerAtom = 8;
+            constexpr int kFp8RegistersPerFragment = 4;
+            constexpr int kFragmentBuffers = 2;
+            constexpr int kMaxRegistersPerLane = 256;
+            constexpr int kRequiredAddressRegisters = 16;
+            const int warp_rows = ceil_div(wm, kMmaRows);
+            const int warp_columns = ceil_div(wn, kMmaColumns);
+            const int registers = warp_rows * warp_columns * kResultRegistersPerAtom +
+                kFragmentBuffers * kFp8RegistersPerFragment * (warp_rows + warp_columns);
+            constexpr int kRows = 128, kK = 256;
+            constexpr int kWarpRows = 64, kWarpColumns = 32, kStages = 2;
+            constexpr int kColumnWarpTiles = 11;
+            constexpr int kColumns = kColumnWarpTiles * kWarpColumns;
+            constexpr int kMinColumnPanelsPerCu = 1;
+            const auto prop = device_runtime->get_prop();
+            // Leave space for addresses and loop state. A smaller warp tile
+            // still covers M in one CTA and copies all of a K256 segment.
+            if (registers + kRequiredAddressRegisters > kMaxRegistersPerLane &&
+                m <= kRows && bm >= m && n % kMmaColumns == 0 &&
+                n / kColumns >= kMinColumnPanelsPerCu * num_sms &&
+                k % kK == 0 && k / kK >= 2 * kStages &&
+                num_sms == prop->multiProcessorCount && rhs.nbytes() > prop->l2CacheSize) {
+                const auto smem = deep_gemm_int8::get_smem_config(kStages, k, kRows, kColumns, kK, 1);
+                if (std::get<0>(smem) <= prop->sharedMemPerMultiprocessor)
+                    selected_config = WorkConfigTuple{num_sms, kRows, kColumns, kK,
+                        kWarpRows, kWarpColumns, kK, kStages, dense_s2_opt, smem};
+            }
+        }
     }
 
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
+    constexpr int kSegmentK = 256;
+    const bool segmented_a = lhs_row_stride && k > kSegmentK;
+    if (segmented_a && (block_k <= 0 || kSegmentK % block_k != 0 || !is_ppu1v5_device())) return false;
     auto SMSIZE = std::get<0>(smem_config);
     // std::cout << "num_sms_new is " << num_sms_new << " block_m is " << block_m << " block_n is " << block_n << "
     // block_k is " << block_k << std::endl; std::cout << " warp_m is " << warp_m << " warp_n is " << warp_n << "
@@ -742,6 +781,11 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
 
     static constexpr bool kEnableMultistageOnN = false;
     auto stride_A = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, k, 1));
+    if (lhs_row_stride) {
+        const auto row_stride = lhs_row_stride.value();
+        cute::get<0>(stride_A) = row_stride;
+        cute::get<2>(stride_A) = m * row_stride;
+    }
     auto stride_B = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(n, k, 1));
     auto stride_D = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, n, 1));
 
@@ -785,6 +829,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         // Dense-specific JIT cache key (distinct from MoE grouped kernels) to avoid cache collision.
         std::string dense_kernel_name = (dtype == torch::kInt8) ? "int8_dense_gemm" : "fp8_dense_gemm";
         if (row_bias) dense_kernel_name = "fp8_dense_row_bias";
+        if (segmented_a) dense_kernel_name += "_segmented_a";
         const auto gemm_args = DenseINT8GemmCutlass3Runtime::GemmArguments{
             .mode = cutlass::gemm::GemmUniversalMode::kGemm,
             .problem_shape = {m, n, k, 1},
@@ -806,7 +851,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
 
         auto args = DenseINT8GemmCutlass3Runtime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, dense_s2_opt, num_stages, "Normal", "Default",
-                            dense_kernel_name, false},
+                            dense_kernel_name, false, segmented_a},
             .launch_args = {grid, block, SMSIZE},
             .kernel_params = params,
             .type_info = type_info,
@@ -815,6 +860,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         const auto& kernel = runtime->kernel;
         int blocks_per_cu = 0;
         HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
+        if (segmented_a && blocks_per_cu <= 0) return false;
         args.launch_args.grid_dim.x *= blocks_per_cu;
 
         DgProfParam dg_prof_params;
@@ -900,6 +946,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         }
 
     }
+    return true;
 }
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,

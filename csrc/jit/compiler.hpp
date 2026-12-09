@@ -319,7 +319,7 @@ public:
                     per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true";
                 per_kernel_flags += " -Xllvm -ppu-pref-fma-reuse=true";
                 // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                if (name != "attention_mqa_logits_fp4" && !is_wide_dsa)
+                if (name != "attention_mqa_logits_fp4" && !is_wide_dsa && name != "fp8_deep_gemm_segmented_panel_stream")
                     per_kernel_flags += " -Xllvm -ppu-pref-mma-reuse=true";
             }
             if (name == "attention_mqa_logits_fp4" || name == "attention_sparse_mqa_logits_fp4" ||
@@ -451,7 +451,7 @@ public:
                         opts_insert({"--ppu-tuning-options=-ppu-reassign-subregs=true"});
                     opts_insert({"--ppu-tuning-options=-ppu-pref-fma-reuse=true"});
                     // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                    if (name != "attention_mqa_logits_fp4" && !is_wide_dsa)
+                    if (name != "attention_mqa_logits_fp4" && !is_wide_dsa && name != "fp8_deep_gemm_segmented_panel_stream")
                         opts_insert({"--ppu-tuning-options=-ppu-pref-mma-reuse=true"});
                 }
                 if (name == "attention_mqa_logits_fp4") {

@@ -58,7 +58,8 @@ template <GemmType kLayout,
           uint32_t kNumNBlocks = math::ceil_div(SHAPE_N_, BLOCK_N_),
           uint32_t kNum1DBlocksPerGroup = 2,
           EpilogueType kEpilogueType = EpilogueType::Default,
-          bool kInterleaveM = false>
+          bool kInterleaveM = false,
+          bool kGroupColumns = false>
 struct DeepGemmScheduler {
     // Compact prefix ends use the NoPad scheduler's group-local coordinates.
     static constexpr bool kUsesGroupEnds = kLayout == GemmType::MGroupedContiguousWithPsumLayout;
@@ -73,6 +74,7 @@ struct DeepGemmScheduler {
     uint32_t num_aligned_m_blocks;
     constexpr static GemmType GEMM_TYPE = kGemmType;
     constexpr static bool kIsTMAMulticastOnA = false;
+    static_assert(!kGroupColumns || (kGemmType == GemmType::Normal && !kInterleaveM));
 #ifdef EnableGroupNoPadOpt
     constexpr static bool kIsNoPadPreprocessLayout = !kUsesGroupEnds &&
         (kGemmType == GemmType::MGroupedNoPad || kGemmType == GemmType::MGroupedFused) && kNumGroups >= 128;
@@ -117,9 +119,10 @@ struct DeepGemmScheduler {
 
     CUTLASS_DEVICE void get_swizzled_block_idx(const uint32_t num_m_blocks, int block_idx,
                                                uint32_t& m_block_idx, uint32_t& n_block_idx, int n_expand=1) {
-        // Swizzle for better L2 usages
-        auto primary_num_blocks = kIsTMAMulticastOnA ? kNumNBlocks : num_m_blocks;
-        auto secondary_num_blocks = kIsTMAMulticastOnA ? num_m_blocks : (kNumNBlocks / n_expand);
+        // Keep adjacent tiles on the chosen axis in the same L2 group.
+        constexpr bool group_columns = kIsTMAMulticastOnA || kGroupColumns;
+        auto primary_num_blocks = group_columns ? kNumNBlocks : num_m_blocks;
+        auto secondary_num_blocks = group_columns ? num_m_blocks : (kNumNBlocks / n_expand);
         auto num_blocks_per_group = secondary_num_blocks * kNum1DBlocksPerGroup;
         auto group_idx = block_idx / num_blocks_per_group;
         auto first_block_idx = group_idx * kNum1DBlocksPerGroup;
@@ -127,7 +130,7 @@ struct DeepGemmScheduler {
         uint32_t num_blocks_in_group = min(kNum1DBlocksPerGroup, primary_num_blocks - first_block_idx);
 
         // Convert to final M/N block indices
-        if constexpr (kIsTMAMulticastOnA) {
+        if constexpr (group_columns) {
             m_block_idx = in_group_idx / num_blocks_in_group;
             n_block_idx = first_block_idx + in_group_idx % num_blocks_in_group;
         } else {
