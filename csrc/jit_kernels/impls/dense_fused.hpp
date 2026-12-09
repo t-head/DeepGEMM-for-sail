@@ -109,8 +109,7 @@ static void prepared_product(const Tensor& x, const Tensor& w, const Tensor& d,
     DenseRuntime<PrepareArgs>::run({{dim3(blocks_a+ceil_div(args.n, rows_per_block)), dim3(128), 0},
                                     "prepare_scaled_operands", prepare, prep});
     // BF16 preparation preserves the input within the checked scale range.
-    const auto bias = c ? Addend{c->expand_as(d)} : std::nullopt;
-    bf16_gemm(lhs, rhs, d, args.m, args.n, args.k, std::nullopt, bias);
+    bf16_gemm(lhs, rhs, d, args.m, args.n, args.k, std::nullopt, c);
     const auto output = d.scalar_type() == torch::kFloat ? "float" : "BF16";
     const auto fn = fmt::format("repair_scaled_tiles<{}, {}, {}, {}, {}>", segmented, a4, b4, output, general_scales);
     // Divide the available M tiles among the device's 128-thread CTA slots.

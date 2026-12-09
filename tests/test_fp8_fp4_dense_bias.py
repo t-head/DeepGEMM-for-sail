@@ -22,6 +22,19 @@ def test_partial_tile_after_full_tiles(kind, n, k, a4, b4):
     check_case(kind, 65, n, k, a4, b4)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_prepared_fp8_product_with_row_bias(dtype):
+    m, n, k = 65, 128, 128
+    a = torch.ones(m, k, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.ones(n, k, device="cuda").to(torch.float8_e4m3fn)
+    sa = torch.ones(m, 1, device="cuda")
+    sb = torch.ones(n, 1, device="cuda")
+    bias = torch.arange(n, device="cuda", dtype=dtype).view(1, n)
+    d = torch.empty(m, n, device="cuda", dtype=dtype)
+    dg.fp8_gemm_nt((a, sa), (b, sb), d, c=bias)
+    torch.testing.assert_close(d, torch.full_like(d, k) + bias, rtol=0, atol=0)
+
+
 def test_raw_default_recipe_and_inplace_fp32():
     # The default FP32 scale recipe is per A row and per 128 B rows/columns.
     m, n, k = 3, 19, 256
