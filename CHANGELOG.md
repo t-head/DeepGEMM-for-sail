@@ -35,6 +35,7 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 - On M890P, `experimental.bf16_gemm_nt_with_add_norm` fuses BF16 GEMM, residual addition and RMSNorm.
 - On M890P, `experimental.bf16_gemm_nt_with_bias_add_norm` adds a bias before the residual update and RMSNorm.
 - On M890P, `experimental.bf16_gemm_nt_with_swiglu` fuses the BF16 gate and up projections with SwiGLU.
+- On M890P, `fp8_gemm_nt` supports row bias with FP32 blockwise or channelwise scales.
 
 ### Changed
 

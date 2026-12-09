@@ -23,6 +23,7 @@ CPP_SOURCE = r'''
 #include "jit_kernels/impls/ppu0015/bf16_gemm_swiglu.hpp"
 #include "jit_kernels/impls/ppu0015/fp4_gemm.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_gemm.hpp"
+#include "jit_kernels/impls/ppu0015/fp8_gemm_bias.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_dense_cute_free_runtime.hpp"
 
 #include <stdexcept>
@@ -362,6 +363,22 @@ int int8_checks() {
         cute::get<1>(a.kernel_params.problem_shape) = 768;
         cute::get<2>(a.kernel_params.problem_shape) = 1024;
     }, "aligned N and runtime K", false);
+    using Bias = Fp8ChannelwiseRuntime<Fp8ChannelwiseBias>;
+    args.type_info = "cutlass::float_e4m3_t";
+    const auto plain = Runtime::generate_impl(args);
+    auto biased = args;
+    biased.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x1000));
+    const auto bias = Bias::generate_impl(biased);
+    if (plain.find("ppu0015_fp8_gemm.cuh") != std::string::npos ||
+        plain.find("fp8_bias_epilogue.cuh") != std::string::npos ||
+        plain.find("Fp8RowBiasEpilogue") != std::string::npos ||
+        bias.find("fp8_bias_epilogue.cuh") == std::string::npos ||
+        bias.find("Fp8RowBiasEpilogue<CollectiveEpilogue, true>") == std::string::npos)
+        throw std::runtime_error("FP8 channelwise row bias leaked into the dense generator or lost its epilogue");
+    ++count;
+    count += check_change<Bias>(biased, [](auto& a) {
+        a.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x2000));
+    }, "runtime FP8 row bias address", false);
     return count;
 }
 
@@ -450,6 +467,12 @@ int fp8_checks() {
     CHECK_FP8(kernel_strategy, "OtherStrategy");
     CHECK_FP8(enable_sbo_overlap, true);
 #undef CHECK_FP8
+    const auto dense = Runtime::generate_impl(args);
+    const auto bias = Fp8BiasRuntime<Runtime, false>::generate_impl(args);
+    if (dense.find("BiasPipeline") != std::string::npos || dense.find("Fp8RowBiasEpilogue") != std::string::npos ||
+        bias.find("BiasPipeline") == std::string::npos || bias.find("Fp8RowBiasEpilogue") == std::string::npos ||
+        bias == Fp8BiasRuntime<Runtime, true>::generate_impl(args))
+        throw std::runtime_error("FP8 dense and row-bias code generation are not isolated");
     count += check_change<Runtime>(args, [](auto& a) {
         cute::get<1>(a.kernel_params.problem_shape) = 768;
     }, "literal N");
