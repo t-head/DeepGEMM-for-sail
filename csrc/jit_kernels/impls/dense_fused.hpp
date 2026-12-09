@@ -45,8 +45,8 @@ extern "C" __global__ {} void {}({} p) {{ deep_gemm::dense_fused::{}(p); }}
 using Tensor = torch::Tensor;
 using Pair = std::pair<Tensor, Tensor>;
 using Addend = std::optional<Tensor>;
-using Recipe = std::tuple<int,int,int>;
-using OperandRecipe = std::pair<int,int>;
+using Recipe = std::tuple<int, int, int>;
+using OperandRecipe = std::pair<int, int>;
 
 static void check_board(const Tensor& a) {
     int device;
