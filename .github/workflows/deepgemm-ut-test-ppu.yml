@@ -247,6 +247,9 @@ jobs:
           nproc_per_node: 1
           node_selector: "board-type=${{ matrix.runner }}"
           namespace: ppu-sched
+          # NAS roots are read-only by cluster-run policy; the per-run result
+          # base is outside the run working directory -> explicit rw declaration.
+          host_volumes: /wl_nas/devops/deepgemm-ci/${{ github.run_id }}/${{ github.run_attempt }}:/mnt/wl_nas/devops/deepgemm-ci/${{ github.run_id }}/${{ github.run_attempt }}:rw
           # Ceiling for environment setup, wheel build and both check-in phases.
           # Each case also has a separate timeout in run_checkin.py.
           timeout_minutes: 420
