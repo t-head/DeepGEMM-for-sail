@@ -51,8 +51,8 @@ extern "C" __global__ {} void {}({} p) {{ deep_gemm::dense_fused::{}(p); }}
 using Tensor = torch::Tensor;
 using Pair = std::pair<Tensor, Tensor>;
 using Addend = std::optional<Tensor>;
-using Recipe = std::tuple<int,int,int>;
-using OperandRecipe = std::pair<int,int>;
+using Recipe = std::tuple<int, int, int>;
+using OperandRecipe = std::pair<int, int>;
 
 static void check_board(const Tensor& a) {
     int device;
@@ -75,13 +75,13 @@ static bool overlaps(const Tensor& a, const Tensor& b) {
 }
 
 static Scales check_scales(const Tensor& sf, int rows, int k, OperandRecipe recipe, bool segmented) {
-    const auto [gr,gk] = recipe;
+    const auto [gr, gk] = recipe;
     const bool packed = sf.scalar_type() == torch::kInt;
     TORCH_CHECK(gr > 0 && (gk == 32 || gk == 128), "Expected positive row granularity and K granularity 32 or 128");
     TORCH_CHECK(packed || (!segmented && sf.scalar_type() == torch::kFloat), "Invalid scale dtype");
     const int width = (packed ? 4 : 1)*gk;
-    TORCH_CHECK(sf.dim() == 2 && sf.size(0) == ceil_div(int64_t(rows),int64_t(gr)) &&
-                sf.size(1) == ceil_div(int64_t(k),int64_t(width)), "Invalid scale shape");
+    TORCH_CHECK(sf.dim() == 2 && sf.size(0) == ceil_div(int64_t(rows), int64_t(gr)) &&
+                sf.size(1) == ceil_div(int64_t(k), int64_t(width)), "Invalid scale shape");
     if (packed && sf.numel()) {
         TORCH_CHECK((sf.size(0) == 1 || sf.stride(0) == 1) &&
                     sf.stride(1) >= sf.size(0) && sf.stride(1)%4 == 0, "Expected MN-major aligned packed UE8M0");
@@ -99,34 +99,34 @@ static void prepared_product(const Tensor& x, const Tensor& w, const Tensor& d,
     args.unsafe_a = row_flags.data_ptr<uint8_t>();
     args.unsafe_b = args.unsafe_a + args.m;
     const auto bf16_options = x.options().dtype(torch::kBFloat16);
-    auto lhs = torch::empty({args.m,args.k},bf16_options);
-    auto rhs = torch::empty({args.n,args.k},bf16_options);
+    auto lhs = torch::empty({args.m, args.k}, bf16_options);
+    auto rhs = torch::empty({args.n, args.k}, bf16_options);
     constexpr int rows_per_block = 4;
-    const int blocks_a = ceil_div(args.m,rows_per_block);
+    const int blocks_a = ceil_div(args.m, rows_per_block);
     auto flags = row_flags.data_ptr<uint8_t>();
     PrepareArgs prep{
-        {args.a,args.sa,lhs.data_ptr(),flags,args.pitch_a,args.m,args.k},
-        {args.b,args.sb,rhs.data_ptr(),flags+args.m,
-         args.pitch_b,args.n,args.k},blocks_a};
-    const auto prepare = fmt::format("prepare_operands<{}, {}, {}, {}>",a4,b4,segmented,general_scales);
-    DenseRuntime<PrepareArgs>::run({{dim3(blocks_a+ceil_div(args.n,rows_per_block)),dim3(128),0},
-                                    "prepare_scaled_operands",prepare,prep});
+        {args.a, args.sa, lhs.data_ptr(), flags, args.pitch_a, args.m, args.k},
+        {args.b, args.sb, rhs.data_ptr(), flags+args.m,
+         args.pitch_b, args.n, args.k}, blocks_a};
+    const auto prepare = fmt::format("prepare_operands<{}, {}, {}, {}>", a4, b4, segmented, general_scales);
+    DenseRuntime<PrepareArgs>::run({{dim3(blocks_a+ceil_div(args.n, rows_per_block)), dim3(128), 0},
+                                    "prepare_scaled_operands", prepare, prep});
     // BF16 preparation preserves the input within the checked scale range.
     const auto bias = c ? Addend{c->expand_as(d)} : std::nullopt;
-    bf16_gemm(lhs,rhs,d,args.m,args.n,args.k,std::nullopt,bias);
+    bf16_gemm(lhs, rhs, d, args.m, args.n, args.k, std::nullopt, bias);
     const auto output = d.scalar_type() == torch::kFloat ? "float" : "BF16";
-    const auto fn = fmt::format("repair_scaled_tiles<{}, {}, {}, {}, {}>",segmented,a4,b4,output,general_scales);
+    const auto fn = fmt::format("repair_scaled_tiles<{}, {}, {}, {}, {}>", segmented, a4, b4, output, general_scales);
     // Divide the available M tiles among the device's 128-thread CTA slots.
     // Capping each strip at eight tiles bounds the serial work on flagged rows.
     constexpr int threads = 128;
-    const int m_tiles = ceil_div(args.m,64), n_tiles = args.n / 64;
+    const int m_tiles = ceil_div(args.m, 64), n_tiles = args.n / 64;
     const auto prop = device_runtime->get_prop();
     const int64_t slots = int64_t(device_runtime->get_num_simt_sms()) *
                           (prop->maxThreadsPerMultiProcessor / threads);
     const int tiles_per_strip = int(std::clamp<int64_t>(
-        ceil_div(int64_t(m_tiles)*n_tiles,std::max<int64_t>(1,slots)),1,8));
-    DenseRuntime<BlockArgs>::run({{dim3(n_tiles,ceil_div(m_tiles,tiles_per_strip)),dim3(threads),0},
-                                   "repair_scaled_tiles",fn,args});
+        ceil_div(int64_t(m_tiles)*n_tiles, std::max<int64_t>(1, slots)), 1, 8));
+    DenseRuntime<BlockArgs>::run({{dim3(n_tiles, ceil_div(m_tiles, tiles_per_strip)), dim3(threads), 0},
+                                   "repair_scaled_tiles", fn, args});
 }
 
 static Tensor k_major_operand(const Tensor& t) {
@@ -135,10 +135,10 @@ static Tensor k_major_operand(const Tensor& t) {
     TORCH_CHECK(t.size(0) <= INT_MAX - 64 && t.size(1) <= INT_MAX - 64, "MN-major dimensions too large");
     const int rows = int(t.size(0)), k = int(t.size(1));
     if (rows % 4 || k % 4 || reinterpret_cast<uintptr_t>(t.data_ptr()) % 4) return t.contiguous();
-    auto packed = torch::empty({rows,k}, t.options());
+    auto packed = torch::empty({rows, k}, t.options());
     if (packed.numel()) {
         RepackArgs args{static_cast<const uint8_t*>(t.data_ptr()), static_cast<uint8_t*>(packed.data_ptr()), rows, k};
-        DenseRuntime<RepackArgs>::run({{dim3(ceil_div(k,64), std::min(65535,ceil_div(rows,64))),dim3(256),0},
+        DenseRuntime<RepackArgs>::run({{dim3(ceil_div(k, 64), std::min(65535, ceil_div(rows, 64))), dim3(256), 0},
                                       "transpose_mn_e4m3", "transpose_mn_words<false>", args});
     }
     return packed;
@@ -156,13 +156,13 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         TORCH_CHECK(t.device() == a.first.device(), "GEMM operands must share a device");
     TORCH_CHECK(a.first.scalar_type() == torch::kFloat8_e4m3fn &&
                 b.first.scalar_type() == torch::kFloat8_e4m3fn, "Expected E4M3FN operands");
-    TORCH_CHECK(!overlaps(d,a.first) && !overlaps(d,b.first), "Output overlaps an input");
+    TORCH_CHECK(!overlaps(d, a.first) && !overlaps(d, b.first), "Output overlaps an input");
     const auto x = segmented ? a.first : k_major_operand(a.first);
     const auto w = segmented ? b.first : k_major_operand(b.first);
     const auto m = x.size(0), n = w.size(0), k = w.size(1) * (b4 ? 2 : 1);
     TORCH_CHECK(m <= int64_t(65535) * 16 && n <= INT_MAX-64 && k <= INT_MAX-32 && k % 32 == 0,
                 "Unsupported GEMM dimensions for the 2D launch grid");
-    TORCH_CHECK(d.sizes() == at::IntArrayRef({m,n}) && d.stride(1) == 1 &&
+    TORCH_CHECK(d.sizes() == at::IntArrayRef({m, n}) && d.stride(1) == 1 &&
                 (m <= 1 || d.stride(0) >= n) &&
                 (d.scalar_type() == torch::kBFloat16 || d.scalar_type() == torch::kFloat), "Invalid GEMM output");
     TORCH_CHECK(x.stride(-1) == 1 && w.stride(1) == 1, "Raw quantized data must be K-major");
@@ -173,10 +173,10 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         TORCH_CHECK(x.size(1)*(a4 ? 2 : 1) == k, "Logical K mismatch");
     }
     TORCH_CHECK(ra.has_value() == rb.has_value() && !(recipe && ra), "Use a shared recipe or both operand recipes");
-    const auto shared = recipe.value_or(Recipe{1,b.second.scalar_type() == torch::kFloat ? 128 : 1,128});
-    const auto sa = check_scales(a.second,m,k,ra.value_or(OperandRecipe{std::get<0>(shared),std::get<2>(shared)}),segmented);
-    const auto sb = check_scales(b.second,n,k,rb.value_or(OperandRecipe{std::get<1>(shared),std::get<2>(shared)}),segmented);
-    for (const auto& t : {a.second, b.second}) TORCH_CHECK(!overlaps(d,t), "Output overlaps an input");
+    const auto shared = recipe.value_or(Recipe{1, b.second.scalar_type() == torch::kFloat ? 128 : 1, 128});
+    const auto sa = check_scales(a.second, m, k, ra.value_or(OperandRecipe{std::get<0>(shared), std::get<2>(shared)}), segmented);
+    const auto sb = check_scales(b.second, n, k, rb.value_or(OperandRecipe{std::get<1>(shared), std::get<2>(shared)}), segmented);
+    for (const auto& t : {a.second, b.second}) TORCH_CHECK(!overlaps(d, t), "Output overlaps an input");
     int64_t c_stride = 0;
     if (c) {
         TORCH_CHECK(c->device() == d.device() && c->scalar_type() == d.scalar_type() && c->dim() == 2 &&
@@ -184,7 +184,7 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         const bool alias = c->data_ptr() == d.data_ptr() && c->sizes() == d.sizes() && c->strides() == d.strides();
         const bool row = c->size(0) == 1 && !alias;
         TORCH_CHECK((row && c->is_contiguous()) || (!row && c->sizes() == d.sizes()), "Invalid GEMM addend shape");
-        TORCH_CHECK(alias || !overlaps(*c,d), "C and D overlap");
+        TORCH_CHECK(alias || !overlaps(*c, d), "C and D overlap");
         c_stride = row ? 0 : c->stride(0);
     }
     if (!m || !n) return;
@@ -192,36 +192,36 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     const char* kind = segmented ? "segmented_k256" : "raw_scaled_gemm";
     DgProfParam prof;
     if (profiling_enabled()) {
-        prof.set_dense_fused_params(kind,m,n,k,current_stream());
+        prof.set_dense_fused_params(kind, m, n, k, current_stream());
         if (!segmented) {
-            prof.add_params("a4",int(a4)).add_params("b4",int(b4)).add_params("with_c",int(c.has_value()))
-                .add_params("fp32_out",int(d.scalar_type() == torch::kFloat));
+            prof.add_params("a4", int(a4)).add_params("b4", int(b4)).add_params("with_c", int(c.has_value()))
+                .add_params("fp32_out", int(d.scalar_type() == torch::kFloat));
             if (!sa.packed || !sb.packed || sa.gran_rows != 1 || sb.gran_rows != 1 ||
                 sa.gran_k != 32 || sb.gran_k != 32 || (c && !row_bias) ||
                 !a.first.is_contiguous() || !b.first.is_contiguous() || !d.is_contiguous())
-                prof.add_params("replayable",0);
+                prof.add_params("replayable", 0);
         }
     }
     auto guard = show_gemm_ut(prof);
-    BlockArgs args{static_cast<const uint8_t*>(x.data_ptr()),static_cast<const uint8_t*>(w.data_ptr()),sa,sb,
-                   c ? c->data_ptr() : nullptr,d.data_ptr(),x.stride(0),w.stride(0),c_stride,d.stride(0),
-                   int(m),int(n),int(k)};
+    BlockArgs args{static_cast<const uint8_t*>(x.data_ptr()), static_cast<const uint8_t*>(w.data_ptr()), sa, sb,
+                   c ? c->data_ptr() : nullptr, d.data_ptr(), x.stride(0), w.stride(0), c_stride, d.stride(0),
+                   int(m), int(n), int(k)};
     const auto output = d.scalar_type() == torch::kFloat ? "float" : "BF16";
     auto aligned = [](const Tensor& t, int alignment) {
         return reinterpret_cast<uintptr_t>(t.data_ptr()) % alignment == 0 && t.stride(0) % alignment == 0;
     };
     const bool packed = k > 0 && k%128 == 0 && n%16 == 0 && sa.packed && sb.packed &&
                         sa.gran_rows == 1 && sb.gran_rows == 1 && sa.gran_k == 32 && sb.gran_k == 32 &&
-                        aligned(x,a4 ? 2 : 4) && aligned(w,b4 ? 2 : 4);
+                        aligned(x, a4 ? 2 : 4) && aligned(w, b4 ? 2 : 4);
     const bool small_grid_split = packed && m > 1 && m < 64 && k >= 4 * 128 &&
         ((m + 15) / 16) * ((n + 63) / 64) < get_num_sms();
-    const bool split = packed && m == 1 && k >= 512 && (!(a4 && b4) || (aligned(x,4) && aligned(w,4)));
+    const bool split = packed && m == 1 && k >= 512 && (!(a4 && b4) || (aligned(x, 4) && aligned(w, 4)));
     // One CTA normally covers 16 rows and 64 columns. Split its four warps
     // across K only when the ordinary grid would leave entire CUs idle.
     // Four independent K128 slices are needed to use all four warps.
     if (small_grid_split) {
-        const auto fn = fmt::format("packed_gemm<{}, {}, {}, {}, true, {}>",segmented,a4,b4,output,row_bias);
-        DenseRuntime<BlockArgs>::run({{dim3(n/16,(m+15)/16),dim3(128),0},kind,fn,args});
+        const auto fn = fmt::format("packed_gemm<{}, {}, {}, {}, true, {}>", segmented, a4, b4, output, row_bias);
+        DenseRuntime<BlockArgs>::run({{dim3(n/16, (m+15)/16), dim3(128), 0}, kind, fn, args});
         return;
     }
     const bool mid_m_preparation = m>32 && m<=48 && k>=5120 &&
@@ -233,10 +233,10 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     const bool three_tile_fp8_reuse = packed && !segmented && !a4 && !b4 &&
         m>32 && m<=48 && k>=3584 && n%64==0 &&
         2*(n/64)>=3*get_num_sms() && x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
-        aligned(x,16) && aligned(w,16);
+        aligned(x, 16) && aligned(w, 16);
     if (three_tile_fp8_reuse) {
-        const auto fn=fmt::format("aiu_narrow_gemm<false, false, false, {}, 3, false>",output);
-        DenseRuntime<BlockArgs>::run({{dim3(n/64,1),dim3(128),0},kind,fn,args});
+        const auto fn=fmt::format("aiu_narrow_gemm<false, false, false, {}, 3, false>", output);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64, 1), dim3(128), 0}, kind, fn, args});
         return;
     }
     // One dense FP8 M16 tile can load a contiguous K256 panel in one AIU
@@ -246,22 +246,22 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     const bool dense_k256_panel = packed && !segmented && !a4 && !b4 &&
         m>1 && m<=16 && n%64==0 && n/64>=get_num_sms() && k%256==0 &&
         x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
-        aligned(x,16) && aligned(w,16);
+        aligned(x, 16) && aligned(w, 16);
     if (dense_k256_panel) {
-        const auto fn=fmt::format("aiu_k256_segmented_gemm<{}, 1, false>",output);
-        DenseRuntime<BlockArgs>::run({{dim3(n/64,1),dim3(128),0},kind,fn,args});
+        const auto fn=fmt::format("aiu_k256_segmented_gemm<{}, 1, false>", output);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64, 1), dim3(128), 0}, kind, fn, args});
         return;
     }
     if (packed && ((m>48 && m<64 && n>=5120 && k>=4096) || mid_m_preparation) && n%64==0 &&
-        aligned(x,a4 ? 8 : 16) && aligned(w,b4 ? 8 : 16) && d.is_contiguous() &&
+        aligned(x, a4 ? 8 : 16) && aligned(w, b4 ? 8 : 16) && d.is_contiguous() &&
         reinterpret_cast<uintptr_t>(d.data_ptr())%16==0 &&
         (!c || (reinterpret_cast<uintptr_t>(c->data_ptr())%16==0 && c->size(0)==1 &&
                 c->data_ptr()!=d.data_ptr()))) {
-        prepared_product(x,w,d,c,args,segmented,a4,b4,false);
+        prepared_product(x, w, d, c, args, segmented, a4, b4, false);
         return;
     }
     if (packed && m>1 && m<64 && n%64==0 && x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
-        aligned(x,16) && aligned(w,16)) {
+        aligned(x, 16) && aligned(w, 16)) {
         const int row_tiles = (m + 15) / 16;
         // Segmented A leaves a 128-byte hole between K256 chunks. Sharing
         // each B panel across output-row tiles avoids loading it again.
@@ -271,31 +271,31 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         const bool post_mma_copy = m <= 16 && !segmented && !a4 &&
                                    n / 64 >= get_num_sms();
         const auto fn = fmt::format("aiu_narrow_gemm<{}, {}, {}, {}, {}, {}>",
-                                    segmented,a4,b4,output,reuse,post_mma_copy);
-        DenseRuntime<BlockArgs>::run({{dim3(n/64,ceil_div(row_tiles,reuse)),dim3(128),0},kind,fn,args});
+                                    segmented, a4, b4, output, reuse, post_mma_copy);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64, ceil_div(row_tiles, reuse)), dim3(128), 0}, kind, fn, args});
         return;
     }
-    if (m>=64 && k>0 && n%64==0 && aligned(x,a4 ? 8 : 16) && aligned(w,b4 ? 8 : 16)) {
+    if (m>=64 && k>0 && n%64==0 && aligned(x, a4 ? 8 : 16) && aligned(w, b4 ? 8 : 16)) {
         // A separate output is necessary for replay of exceptional scale tiles.
         if (d.is_contiguous() &&
             reinterpret_cast<uintptr_t>(d.data_ptr())%16==0 && (!c || reinterpret_cast<uintptr_t>(c->data_ptr())%16==0) && (!c || (c->size(0)==1 && c->data_ptr()!=d.data_ptr()))) {
-            prepared_product(x,w,d,c,args,segmented,a4,b4,!packed);
+            prepared_product(x, w, d, c, args, segmented, a4, b4, !packed);
             return;
         }
     }
-    if (packed && m>=64 && n%64==0 && aligned(x,a4 ? 8 : 16) && aligned(w,b4 ? 8 : 16)) {
-        const auto fn = fmt::format("tiled_gemm<{}, {}, {}, {}>",segmented,a4,b4,output);
-        DenseRuntime<BlockArgs>::run({{dim3(n/64,(m+63)/64),dim3(128),0},kind,fn,args});
+    if (packed && m>=64 && n%64==0 && aligned(x, a4 ? 8 : 16) && aligned(w, b4 ? 8 : 16)) {
+        const auto fn = fmt::format("tiled_gemm<{}, {}, {}, {}>", segmented, a4, b4, output);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64, (m+63)/64), dim3(128), 0}, kind, fn, args});
         return;
     }
     const bool general_split = !packed && m==1 && k>=512 && k%128==0 && n%16==0 &&
-                               aligned(x,a4 ? 2 : 4) && aligned(w,b4 ? 2 : 4);
+                               aligned(x, a4 ? 2 : 4) && aligned(w, b4 ? 2 : 4);
     const int cols = (split || general_split) ? 16 : 64;
-    auto function = general_split ? fmt::format("single_row_gemm<{}, {}, {}, {}, true>",segmented,a4,b4,output)
-                  : packed ? (split ? fmt::format("single_row_gemm<{}, {}, {}, {}>",segmented,a4,b4,output)
-                                    : fmt::format("packed_gemm<{}, {}, {}, {}, false, {}>",segmented,a4,b4,output,row_bias))
-                           : fmt::format("block_gemm<{}, {}, {}, {}>",segmented,a4,b4,output);
-    DenseRuntime<BlockArgs>::run({{dim3((n+cols-1)/cols,(m+15)/16),dim3(128),0},kind,function,args});
+    auto function = general_split ? fmt::format("single_row_gemm<{}, {}, {}, {}, true>", segmented, a4, b4, output)
+                  : packed ? (split ? fmt::format("single_row_gemm<{}, {}, {}, {}>", segmented, a4, b4, output)
+                                    : fmt::format("packed_gemm<{}, {}, {}, {}, false, {}>", segmented, a4, b4, output, row_bias))
+                           : fmt::format("block_gemm<{}, {}, {}, {}>", segmented, a4, b4, output);
+    DenseRuntime<BlockArgs>::run({{dim3((n+cols-1)/cols, (m+15)/16), dim3(128), 0}, kind, function, args});
 }
 
 }  // namespace deep_gemm::dense_fused

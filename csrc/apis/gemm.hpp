@@ -148,12 +148,12 @@ void bf16_gemm_nt(const torch::Tensor& a,
         const auto flat_a = a.is_contiguous() ? a : a.t();
         const auto flat_b = b.is_contiguous() ? b : b.t();
         TORCH_CHECK(flat_a.is_contiguous() && flat_b.is_contiguous(), "expected a dense K-major or MN-major operand");
-        TORCH_CHECK(is_contiguous_output_disjoint(d,flat_a) && is_contiguous_output_disjoint(d,flat_b),
+        TORCH_CHECK(is_contiguous_output_disjoint(d, flat_a) && is_contiguous_output_disjoint(d, flat_b),
                     "GEMM output must not overlap an input");
         bf16_gemm_nt(bf16_k_major(a), bf16_k_major(b), d, c, compiled_dims, configs);
         return;
     }
-    TORCH_CHECK(is_contiguous_output_disjoint(d,a) && is_contiguous_output_disjoint(d,b),
+    TORCH_CHECK(is_contiguous_output_disjoint(d, a) && is_contiguous_output_disjoint(d, b),
                 "GEMM output must not overlap an input");
     auto addend = c;
     if (c.has_value()) {
@@ -216,7 +216,7 @@ void bf16_gemm_nn(const torch::Tensor& a,
                   const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
-    bf16_gemm_nt(a,b.t(),d,c,compiled_dims,configs);
+    bf16_gemm_nt(a, b.t(), d, c, compiled_dims, configs);
 }
 
 void bf16_gemm_tn(const torch::Tensor& a,
@@ -225,7 +225,7 @@ void bf16_gemm_tn(const torch::Tensor& a,
                   const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
-    bf16_gemm_nt(a.t(),b.t(),d,c,compiled_dims,configs);
+    bf16_gemm_nt(a.t(), b.t(), d, c, compiled_dims, configs);
 }
 
 void bf16_gemm_tt(const torch::Tensor& a,
@@ -234,7 +234,7 @@ void bf16_gemm_tt(const torch::Tensor& a,
                   const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
-    bf16_gemm_nt(a.t(),b,d,c,compiled_dims,configs);
+    bf16_gemm_nt(a.t(), b, d, c, compiled_dims, configs);
 }
 
 // -----------------------------------------------------------------------------
@@ -2208,20 +2208,20 @@ static void register_apis(pybind11::module_& m) {
     m.def("gemm_fp32_fp32_fp32_nt", &gemm_fp32_fp32_fp32_nt,
           py::arg("a"), py::arg("b"), py::arg("d"));
     auto bind_bf16 = [&](const char* name, decltype(&bf16_gemm_nt) fn) {
-        m.def(name,[fn](const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
+        m.def(name, [fn](const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
                        const std::optional<torch::Tensor>& c, const std::string& dims,
                        const std::optional<ConfigTuple>& cfg, const std::optional<double>& alpha,
                        const py::object& epilogue) {
-            check_dense_epilogue(alpha,epilogue);
-            fn(a,b,d,c,dims,cfg);
-        },py::arg("a"),py::arg("b"),py::arg("d"),py::arg("c")=std::nullopt,
-          py::arg("compiled_dims")="nk",py::arg("configs")=std::nullopt,py::kw_only(),
-          py::arg("alpha")=std::nullopt,py::arg("epilogue")=py::none());
+            check_dense_epilogue(alpha, epilogue);
+            fn(a, b, d, c, dims, cfg);
+        }, py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c")=std::nullopt,
+          py::arg("compiled_dims")="nk", py::arg("configs")=std::nullopt, py::kw_only(),
+          py::arg("alpha")=std::nullopt, py::arg("epilogue")=py::none());
     };
-    bind_bf16("bf16_gemm_nt",&bf16_gemm_nt);
-    bind_bf16("bf16_gemm_nn",&bf16_gemm_nn);
-    bind_bf16("bf16_gemm_tn",&bf16_gemm_tn);
-    bind_bf16("bf16_gemm_tt",&bf16_gemm_tt);
+    bind_bf16("bf16_gemm_nt", &bf16_gemm_nt);
+    bind_bf16("bf16_gemm_nn", &bf16_gemm_nn);
+    bind_bf16("bf16_gemm_tn", &bf16_gemm_tn);
+    bind_bf16("bf16_gemm_tt", &bf16_gemm_tt);
     // BF16 x FP32 dense GEMM
     m.def("bf16xfp32_gemm_nt", &bf16xfp32_gemm_nt, py::arg("x"), py::arg("w_high"),
           py::arg("w_low"), py::arg("scale"), py::arg("use_fp32_output") = false,
@@ -2485,24 +2485,24 @@ independent of execution. See docs/api/nvfp4_w4a8.md for examples.
           const std::optional<gemm::ConfigTuple>& configs) {
               if (!c || c->dim() != 2 || c->size(0) != 1 || !is_ppu1v5_device() ||
                   a.first.scalar_type() != torch::kFloat8_e4m3fn || b.first.scalar_type() != torch::kFloat8_e4m3fn) {
-                  gemm::fp8_gemm_nt(a,b,d,c,recipe,ra,rb,dims,disable_ue8m0_cast,configs);
+                  gemm::fp8_gemm_nt(a, b, d, c, recipe, ra, rb, dims, disable_ue8m0_cast, configs);
                   return;
               }
               TORCH_CHECK(!configs, "The FP8 row-bias kernel selects its own tile");
               // The existing per-token API stores one FP32 scale per row for the entire K.
               if (!recipe && !ra && !rb && a.first.dim() == 2 && b.first.dim() == 2 &&
                   a.second.scalar_type() == torch::kFloat && b.second.scalar_type() == torch::kFloat &&
-                  a.second.sizes() == at::IntArrayRef({a.first.size(0),1}) &&
-                  b.second.sizes() == at::IntArrayRef({b.first.size(0),1})) {
+                  a.second.sizes() == at::IntArrayRef({a.first.size(0), 1}) &&
+                  b.second.sizes() == at::IntArrayRef({b.first.size(0), 1})) {
                   const auto groups = ceil_div(a.first.size(1), int64_t(128));
-                  raw_gemm({a.first,a.second.expand({-1,groups})},{b.first,b.second.expand({-1,groups})},
-                           d,c,Recipe{1,1,128},ra,rb,false);
+                  raw_gemm({a.first, a.second.expand({-1, groups})}, {b.first, b.second.expand({-1, groups})},
+                           d, c, Recipe{1, 1, 128}, ra, rb, false);
                   return;
               }
-              raw_gemm(a,b,d,c,recipe,ra,rb,false);
-          }, py::arg("a"),py::arg("b"),py::arg("d"),py::arg("c")=std::nullopt,
-          py::arg("recipe")=std::nullopt,py::arg("recipe_a")=std::nullopt,py::arg("recipe_b")=std::nullopt,
-          py::arg("compiled_dims")="nk",py::arg("disable_ue8m0_cast")=false,py::arg("configs")=std::nullopt);
+              raw_gemm(a, b, d, c, recipe, ra, rb, false);
+          }, py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c")=std::nullopt,
+          py::arg("recipe")=std::nullopt, py::arg("recipe_a")=std::nullopt, py::arg("recipe_b")=std::nullopt,
+          py::arg("compiled_dims")="nk", py::arg("disable_ue8m0_cast")=false, py::arg("configs")=std::nullopt);
     // The two APIs share the three-argument form. Only prepared W4FA8 uses
     // unsigned-byte weights; its configs and inv_scale keywords stay on the original overload.
     // Raw FP32 factors are consumed directly, without rounding them to UE8M0.
@@ -2510,16 +2510,16 @@ independent of execution. See docs/api/nvfp4_w4a8.md for examples.
           const std::optional<Recipe>& recipe, const std::optional<OperandRecipe>& ra,
           const std::optional<OperandRecipe>& rb, bool /*disable_ue8m0_cast*/,
           const std::optional<double>& alpha, const py::object& epilogue) {
-              gemm::check_dense_epilogue(alpha,epilogue);
+              gemm::check_dense_epilogue(alpha, epilogue);
               if (b.first.scalar_type() == torch::kUInt8 && !c && !recipe && !ra && !rb) {
-                  gemm::fp8_fp4_gemm_nt(a,b,d);
+                  gemm::fp8_fp4_gemm_nt(a, b, d);
                   return;
               }
-              raw_gemm(a,b,d,c,recipe,ra,rb,false);
+              raw_gemm(a, b, d, c, recipe, ra, rb, false);
           }, py::prepend(),
-          py::arg("a"),py::arg("b"),py::arg("d"),py::arg("c")=std::nullopt,py::arg("recipe")=std::nullopt,
-          py::arg("recipe_a")=std::nullopt,py::arg("recipe_b")=std::nullopt,py::kw_only(),
-          py::arg("disable_ue8m0_cast")=false,py::arg("alpha")=std::nullopt,py::arg("epilogue")=py::none());
+          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c")=std::nullopt, py::arg("recipe")=std::nullopt,
+          py::arg("recipe_a")=std::nullopt, py::arg("recipe_b")=std::nullopt, py::kw_only(),
+          py::arg("disable_ue8m0_cast")=false, py::arg("alpha")=std::nullopt, py::arg("epilogue")=py::none());
     // acBLASLt GEMMs
     m.def("acblaslt_gemm_nt", &acblaslt_gemm_nt,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c") = std::nullopt);
