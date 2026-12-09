@@ -111,8 +111,7 @@ static void prepared_product(const Tensor& x, const Tensor& w, const Tensor& d,
     // Long dependent native FP4 accumulations can drift when later K32
     // slices are tiny. BF16 input preparation is exact in the checked
     // range and keeps the full dot and bias on the FP32 accumulation path.
-    const auto bias = c ? Addend{c->expand_as(d)} : std::nullopt;
-    bf16_gemm(lhs, rhs, d, args.m, args.n, args.k, std::nullopt, bias);
+    bf16_gemm(lhs, rhs, d, args.m, args.n, args.k, std::nullopt, c);
     const auto output = d.scalar_type() == torch::kFloat ? "float" : "BF16";
     const auto fn = fmt::format("repair_scaled_tiles<{}, {}, {}, {}, {}>", segmented, a4, b4, output, general_scales);
     // Divide the available M tiles among the device's 128-thread CTA slots.
