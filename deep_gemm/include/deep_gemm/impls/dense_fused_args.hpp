@@ -10,6 +10,38 @@ struct RowArgs {
     void* out;
 };
 
+struct Scales {
+    const void* data;
+    int64_t row_stride, k_stride;
+    int gran_rows, gran_k;
+    bool packed;
+};
+
+struct BlockArgs {
+    const uint8_t* a;
+    const uint8_t* b;
+    Scales sa, sb;
+    const void* addend;
+    void* out;
+    int64_t pitch_a, pitch_b, pitch_c, pitch_d;
+    int m, n, k;
+    const uint8_t* unsafe_a = nullptr;
+    const uint8_t* unsafe_b = nullptr;
+};
+
+struct OperandArgs {
+    const uint8_t* data;
+    Scales sf;
+    void* output;
+    uint8_t* unsafe_rows;
+    int64_t pitch;
+    int rows, k;
+};
+struct PrepareArgs {
+    OperandArgs a, b;
+    int blocks_a;
+};
+
 struct RepackArgs {
     const uint8_t* input;
     uint8_t* output;
