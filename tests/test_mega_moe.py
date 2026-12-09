@@ -288,7 +288,7 @@ def _process_group(request=None):
         raise RuntimeError("requires a PPU runtime")
     torch.cuda.set_device(int(os.getenv("LOCAL_RANK", "0")))
     if torch.cuda.get_device_capability() not in ((8, 0), (8, 9)):
-        message = "MegaMoE requires PPU SM80 or SM89"
+        message = "MegaMoE requires PPU 1.0 or PPU 1.5"
         if request is not None:
             pytest.skip(message)
         raise RuntimeError(message)

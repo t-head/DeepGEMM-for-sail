@@ -238,11 +238,11 @@ def benchmark_case(inputs, outputs):
     if int(os.environ.get('DG_USE_PPU_TOOLS', 0)):
         print(' > Benchmark skipped (DG_USE_PPU_TOOLS=1)', flush=True)
         return
-    kernel_names = 'ppu_mega_mhc'
+    kernel_names = 'ppu0015_mega_mhc'
     if torch.cuda.get_device_capability() == (8, 0):
         # Match the column separator so the main phase excludes pre/finish.
-        kernel_names = ('ppu_mega_mhc_tc01_pre ', 'ppu_mega_mhc_tc01 ',
-                        'ppu_mega_mhc_tc01_finish ')
+        kernel_names = ('ppu0010_mega_mhc_tc01_pre ', 'ppu0010_mega_mhc_tc01 ',
+                        'ppu0010_mega_mhc_tc01_finish ')
     t = bench_kineto(lambda: deep_gemm.mega_mhc(**inputs, **outputs),
                      kernel_names, suppress_kineto_output=True)
     if isinstance(t, tuple):

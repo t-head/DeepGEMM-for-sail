@@ -5,7 +5,7 @@
 #include <torch/extension.h>
 
 #if DG_TENSORMAP_COMPATIBLE
-#include "../jit_kernels/impls/tf32_hc_prenorm_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010_tf32_hc_prenorm_gemm.hpp"
 #endif
 
 namespace deep_gemm::hyperconnection {

@@ -109,7 +109,7 @@ struct GemmBf16xFp32Kernel {
   static_assert(STAGES >= 2, "STAGES must be >= 2 for the async pipeline");
 
   // Must stay byte-identical to the host-side Bf16xFp32Params in
-  // csrc/jit_kernels/impls/bf16xfp32_gemm.hpp (the kernel receives it by
+  // csrc/jit_kernels/impls/ppu0015_bf16xfp32_gemm.hpp (the kernel receives it by
   // value; the driver copies sizeof(device Params) bytes).
   struct Params {
     Element const* ptr_A;

@@ -5,12 +5,12 @@
 #include <pybind11/stl.h>
 #include <deep_gemm/layout/mega_moe.cuh>
 
-#include "../jit_kernels/impls/sm80_int8_int8_mega_moe.hpp"
-#include "../jit_kernels/impls/sm89_fp4_fp4_mega_moe.hpp"
-#include "../jit_kernels/impls/sm89_fp8_fp8_mega_moe.hpp"
-#include "../jit_kernels/impls/sm89_bf16_fp4_mega_moe.hpp"
-#include "../jit_kernels/impls/sm89_fp8_fp4_mega_moe.hpp"
-#include "../jit_kernels/heuristics/mega_moe.hpp"
+#include "../jit_kernels/impls/ppu0010_int8_int8_mega_moe.hpp"
+#include "../jit_kernels/impls/ppu0015_fp4_fp4_mega_moe.hpp"
+#include "../jit_kernels/impls/ppu0015_fp8_fp8_mega_moe.hpp"
+#include "../jit_kernels/impls/ppu0015_bf16_fp4_mega_moe.hpp"
+#include "../jit_kernels/impls/ppu0015_fp8_fp4_mega_moe.hpp"
+#include "../jit_kernels/heuristics/ppu0015/mega_moe.hpp"
 
 namespace deep_gemm::mega {
 
@@ -114,7 +114,7 @@ static BufferLayout get_mega_moe_layout(
                 int64_t(num_ranks) * capacity * topk <= INT32_MAX,
                 "MegaMoE dimensions exceed the protocol's indexing limits");
     if constexpr (int8) {
-        TORCH_CHECK(device_runtime->get_arch_pair() == std::make_pair(8, 0), "INT8 MegaMoE requires SM80");
+        TORCH_CHECK(device_runtime->get_arch_pair() == std::make_pair(8, 0), "INT8 MegaMoE requires PPU0010");
     }
     if (staging_config == std::array<int, 3>{} ||
         staging_config == std::array<int, 3>{num_experts, capacity, hidden})
@@ -417,9 +417,9 @@ static void fp4_fp4_mega_moe(
 
     const auto [arch_major, arch_minor] = device_runtime->get_arch_pair();
     if (arch_major != 8 || arch_minor != 9)
-        DG_HOST_UNREACHABLE("FP4 MegaMoE requires SM89 (M890)");
+        DG_HOST_UNREACHABLE("FP4 MegaMoE requires PPU 1.5 (M890)");
 
-    sm89_fp4_fp4_mega_moe(
+    ppu0015_fp4_fp4_mega_moe(
         y, l1_weights, l2_weights, l1_weights_sf_t, l2_weights_sf_t,
         l1_replicas, l2_replicas,
         cumulative_local_expert_recv_stats, sym_buffer.data_ptr<uint8_t>(), mega_buffer,

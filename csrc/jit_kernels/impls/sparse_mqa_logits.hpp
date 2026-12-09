@@ -15,7 +15,7 @@
 #include "../../jit/compiler.hpp"
 #include "../../jit/device_runtime.hpp"
 #include "../../jit/kernel_runtime.hpp"
-#include "../heuristics/common_mqa.hpp"
+#include "../heuristics/ppu0010/common_mqa.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -247,7 +247,7 @@ public:
     static std::string generate_impl(const Args& args) {
         return fmt::format(
             R"(
-#include <deep_gemm/impls/fp4_sparse_mqa_logits.cuh>
+#include <deep_gemm/impls/ppu0015_fp4_sparse_mqa_logits.cuh>
 namespace deep_gemm {{
 
 using AttnKernel = cutlass::gemm::kernel::PPUSparseMqaLogitsFP4<
@@ -415,7 +415,7 @@ public:
     static std::string generate_impl(const Args& args) {
         return fmt::format(
             R"(
-#include <deep_gemm/impls/int8_sparse_mqa_logits.cuh>
+#include <deep_gemm/impls/ppu0010_int8_sparse_mqa_logits.cuh>
 namespace deep_gemm {{
 
 using AttnKernel = cutlass::gemm::kernel::PPUSparseMqaLogitsINT8<

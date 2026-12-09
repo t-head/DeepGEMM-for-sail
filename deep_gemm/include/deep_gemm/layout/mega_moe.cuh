@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #include <deep_gemm/common/math.cuh>
-#include <deep_gemm/layout/dispatch_layout.cuh>
+#include <deep_gemm/layout/ppu0015_dispatch_layout.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 
 namespace deep_gemm::layout {

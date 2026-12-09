@@ -98,7 +98,7 @@ test_core.py options:
   --func {DenseGemm,GroupedContiguous,GroupedMasked,DenseGemm}  target test func
 # Routed MoE correctness and performance tests
 
-MegaMoE supports INT8 on SM80 (ZW810E) and W4A4 on SM89 (ZW-M890P).
+MegaMoE supports INT8 on PPU 1.0 (ZW810E) and W4A4 on PPU 1.5 (ZW-M890P).
 `test_mega_moe.py` contains public-entry correctness and regression tests;
 `bench_mega_moe.py` contains full-pipeline timing and optional W4A4 DeepEP comparisons.
 The benchmark reuses the correctness runner's case table and input/reference
@@ -323,7 +323,7 @@ skips correctness and replay checks.
 The old `test_mega_moe.py ... --benchmark` command forwards to the benchmark
 entry and preserves the existing token/capacity aliases and timing arguments.
 
-Tile and copy-CTA selection lives in `csrc/jit_kernels/heuristics/mega_moe.hpp`.
+Tile and copy-CTA selection lives in `csrc/jit_kernels/heuristics/ppu0015/mega_moe.hpp`.
 Tile selection is internal; workspace constructors do not expose GEMM1/GEMM2
 tile overrides. Normal benchmark commands require no tuning overrides.
 The public calling example and workspace reuse contract are in the main README.
