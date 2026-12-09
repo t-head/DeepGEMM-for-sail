@@ -61,3 +61,21 @@ Use FP32 scales for both operands.
 | --- | --- | --- | --- |
 | Blockwise | `[M, ceil(K/128)]` | `[ceil(N/128), ceil(K/128)]` | Omit or pass `recipe=(1, 128, 128)` |
 | Channelwise | `[M, 1]` | `[N, 1]` | Omit all recipe arguments |
+
+## Segmented FP8 GEMM
+
+`experimental.fp8_gemm_nt_segmented_k((a, sa), (b, sb), d)` and its alias
+`experimental.fp8_gemm_nt_segmented_k256` compute one NT product across
+`S > 0` segments. Use E4M3FN `a[M, S, 256]` with strides `(S * 384, 384, 1)`
+and E4M3FN `b[N, K]`. The 128-byte gaps in `a` are excluded from both
+`K = 256 * S` and the scale indices.
+
+Use BF16 `d[M, N]` disjoint from all inputs. Both `b` and `d` require unit
+inner stride and allow row padding. The call does no work if `M = 0` or `N = 0`.
+
+Use the same FP32 scale scheme for both operands.
+
+| Scheme | A scales | B scales | Contiguous scales required |
+| --- | --- | --- | --- |
+| Blockwise | `[M, K/128]` | `[ceil(N/128), K/128]` | B |
+| Channelwise | `[M, 1]` | `[N, 1]` | A and B |

@@ -24,6 +24,7 @@ CPP_SOURCE = r'''
 #include "jit_kernels/impls/ppu0015/fp4_gemm.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_gemm.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_gemm_bias.hpp"
+#include "jit_kernels/impls/ppu0015/fp8_gemm_segmented.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_dense_cute_free_runtime.hpp"
 
 #include <stdexcept>
@@ -379,6 +380,25 @@ int int8_checks() {
     count += check_change<Bias>(biased, [](auto& a) {
         a.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x2000));
     }, "runtime FP8 row bias address", false);
+    using Segmented = Fp8ChannelwiseRuntime<dense_fused::Fp8ChannelwiseSegmented>;
+    count += check_change<Segmented>(args, [](auto& a) {
+        using namespace dense_fused::segmented_fp8_config;
+        const auto& shape = a.kernel_params.problem_shape;
+        const auto pitch = cute::get<2>(shape) / kSegmentK * kSegmentStrideBytes;
+        auto& stride = a.kernel_params.collective_mainloop_params.stride_A;
+        cute::get<0>(stride) = pitch;
+        cute::get<2>(stride) = cute::get<0>(shape) * pitch;
+    }, "runtime FP8 segmented A stride", false);
+    const auto segmented = Segmented::generate_impl(args);
+    for (const auto* source : {&plain, &bias}) {
+        if (source->find("fp8_gemm_nt_segmented_k.cuh") != std::string::npos ||
+            source->find("SegmentedFp8Mainloop") != std::string::npos)
+            throw std::runtime_error("FP8 segmented mainloop leaked into a contiguous kernel");
+    }
+    if (segmented.find("SegmentedFp8Mainloop<CollectiveMainloop>") == std::string::npos ||
+        segmented.find("Fp8RowBiasEpilogue") != std::string::npos)
+        throw std::runtime_error("FP8 segmented kernel selected the wrong mainloop or epilogue");
+    ++count;
     return count;
 }
 
@@ -473,6 +493,14 @@ int fp8_checks() {
         bias.find("BiasPipeline") == std::string::npos || bias.find("Fp8RowBiasEpilogue") == std::string::npos ||
         bias == Fp8BiasRuntime<Runtime, true>::generate_impl(args))
         throw std::runtime_error("FP8 dense and row-bias code generation are not isolated");
+    using namespace dense_fused::segmented_blockwise;
+    using Segmented = SegmentedRuntime<Runtime>;
+    Segmented::Args segmented{args, InputLayout::kSegmented, false};
+    if (dense.find("Segmented") != std::string::npos || bias.find("Segmented") != std::string::npos)
+        throw std::runtime_error("Unexpected segmented path in dense FP8 code");
+    count += check_change<Segmented>(segmented, [](auto& a) { a.layout = InputLayout::kLinear; }, "linear input");
+    count += check_change<Segmented>(segmented, [](auto& a) { a.layout = InputLayout::kColumnPipeline; }, "N pipeline");
+    count += check_change<Segmented>(segmented, [](auto& a) { a.group_columns = true; }, "column grouping");
     count += check_change<Runtime>(args, [](auto& a) {
         cute::get<1>(a.kernel_params.problem_shape) = 768;
     }, "literal N");
