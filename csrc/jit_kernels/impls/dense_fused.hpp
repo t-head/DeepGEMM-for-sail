@@ -108,9 +108,7 @@ static void prepared_product(const Tensor& x, const Tensor& w, const Tensor& d,
     const auto prepare = fmt::format("prepare_operands<{}, {}, {}, {}>", a4, b4, segmented, general_scales);
     DenseRuntime<PrepareArgs>::run({{dim3(blocks_a+ceil_div(args.n, rows_per_block)), dim3(128), 0},
                                     "prepare_scaled_operands", prepare, prep});
-    // Long dependent native FP4 accumulations can drift when later K32
-    // slices are tiny. BF16 input preparation is exact in the checked
-    // range and keeps the full dot and bias on the FP32 accumulation path.
+    // BF16 preparation preserves the input within the checked scale range.
     bf16_gemm(lhs, rhs, d, args.m, args.n, args.k, std::nullopt, c);
     const auto output = d.scalar_type() == torch::kFloat ? "float" : "BF16";
     const auto fn = fmt::format("repair_scaled_tiles<{}, {}, {}, {}, {}>", segmented, a4, b4, output, general_scales);
