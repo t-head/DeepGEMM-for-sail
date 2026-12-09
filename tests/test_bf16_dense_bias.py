@@ -28,29 +28,31 @@ def test_bf16_empty_columns():
     dg.bf16_gemm_nt(a, a.new_empty((0, 32)), a.new_empty((3, 0)), c=a.new_empty((1, 0)))
 
 
-@pytest.mark.parametrize("m", [1, 2, 65])
+@pytest.mark.parametrize("m,n,k", [(1, 97, 128), (2, 97, 128), (2, 513, 2048),
+                                   (97, 1, 128), (65, 97, 128)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_bias_cancels_before_rounding(m, dtype):
-    # Odd N exercises the predicated fragment store. 256.25 would round to
-    # 256 if the GEMM converted its result before applying the column bias.
-    a = torch.zeros(m, 128, device="cuda", dtype=torch.bfloat16)
-    b = torch.zeros(97, 128, device="cuda", dtype=torch.bfloat16)
+def test_bias_cancels_before_rounding(m, n, k, dtype):
+    # The fractional product would be lost if converted before adding bias.
+    a = torch.zeros(m, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.zeros(n, k, device="cuda", dtype=torch.bfloat16)
     a[:, 0] = 1
     a[:, 1] = (1+torch.arange(m, device="cuda")%2).bfloat16()
-    b[:, 0] = 256
-    b[:, 1] = (1+torch.arange(97, device="cuda")%3).float()*.25
-    bias = torch.full((1, 97), -256, device="cuda", dtype=dtype)
-    d = torch.empty(m, 97, device="cuda", dtype=dtype)
+    b[:, 0] = 256 + 2 * (torch.arange(n, device="cuda") % 7)
+    b[:, 1] = (1 + torch.arange(n, device="cuda") % 3).float() * .25
+    # For N=1 a swapped GEMV must use bias[0] for every output row.
+    storage = torch.full((n + m,), float("nan"), device="cuda", dtype=dtype)
+    bias = storage[:n].view(1, n)
+    bias.copy_(-b[:, 0])
+    d = torch.empty(m, n, device="cuda", dtype=dtype)
     dg.bf16_gemm_nt(a, b, d, c=bias)
     assert torch.equal(d, (a[:, 1:2].float()*b[:, 1].float()).to(dtype))
-    assert torch.all(bias == -256)
+    assert torch.equal(bias[0], -b[:, 0])
 
 
 @pytest.mark.parametrize("k", [0, 128])
 @pytest.mark.parametrize("n", [1, 97])
 def test_bias_and_matrix_c_addressing(k, n):
-    # M=2 takes the separate bias epilogue. Give the source nonzero offsets and
-    # distinct values so row/column addressing and accidental writes are visible.
+    # Nonzero offsets and distinct values expose incorrect row/column addressing.
     m = 2
     a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
     b = torch.ones(n, k, device="cuda", dtype=torch.bfloat16)
