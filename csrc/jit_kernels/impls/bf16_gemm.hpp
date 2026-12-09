@@ -1515,6 +1515,11 @@ extern "C" __global__ void bf16_gemm_epilogue(deep_gemm::BF16GemmEpilogueParams 
     }
 };
 
+// Callers have validated C as either [1, N] or [M, N]. C == D stays on the accumulation path.
+static bool is_bf16_row_bias(const torch::Tensor& c, const torch::Tensor& d) {
+    return (c.size(0) == 1 || c.stride(0) == 0) && c.data_ptr() != d.data_ptr();
+}
+
 static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional<torch::Tensor>& c,
                                        const torch::Tensor& d) {
     const int sms = device_runtime->get_num_simt_sms();
@@ -1524,14 +1529,15 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
     // Large unrestricted outputs retain ATen's vectorized memory path.
     const int64_t fusionLimit = d.scalar_type() == torch::kBFloat16 ? 1 << 20 : 1 << 16;
     const bool fuseSmallOutput = product && is_810e_device() && d.numel() <= fusionLimit;
-    if (!limited && !fuseSmallOutput) return false;
+    const bool row_bias = c && is_bf16_row_bias(*c, d);
+    if (!row_bias && !limited && !fuseSmallOutput) return false;
     const int threads = std::min(256, prop->maxThreadsPerBlock);
     const int blocks = int(std::min<int64_t>(limited ? sms : prop->maxGridSize[0],
                                             ceil_div(d.numel(), int64_t(threads))));
     TORCH_CHECK(blocks > 0 && blocks <= prop->maxGridSize[0], "Invalid BF16 epilogue grid");
     BF16GemmEpilogueRuntime::Args args{
         {dim3(blocks), dim3(threads), 0},
-        {product, c ? c->data_ptr() : nullptr, d.data_ptr(), d.numel(), d.size(1), c ? c->stride(0) : 0},
+        {product, c ? c->data_ptr() : nullptr, d.data_ptr(), d.numel(), d.size(1), c && !row_bias ? c->stride(0) : 0},
         d.scalar_type() == torch::kFloat};
     const auto code = BF16GemmEpilogueRuntime::generate(args);
     const auto runtime = compiler->build("bf16_gemm_epilogue", code);
@@ -1560,8 +1566,7 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
                         "BF16 dense explicit/LUT configs require vector-aligned output");
     }
     if (c) {
-        const bool broadcast = c->data_ptr() != d.data_ptr() && (c->stride(0) == 0 || m == 1);
-        if (broadcast && !configs && is_ppu1v5_device()) {
+        if (is_bf16_row_bias(*c, d) && !configs && is_ppu1v5_device()) {
             if (m == 1 && device_runtime->get_num_simt_sms() == device_runtime->get_prop()->multiProcessorCount &&
                 gemv_dense_bf16(a, b, d, m, n, k, false, c->data_ptr()))
                 return;

@@ -126,7 +126,6 @@ void bf16_gemm_nt(const torch::Tensor& a,
     TORCH_CHECK(a.get_device() == device, "GEMM tensors must be on the current accelerator");
     TORCH_CHECK(is_contiguous_output_disjoint(d, a) && is_contiguous_output_disjoint(d, b),
                 "GEMM output must not overlap an input");
-    std::optional<torch::Tensor> broadcast_bias;
     if (c.has_value()) {
         const bool row_bias = c->dim() == 2 && c->size(0) == 1 && c->size(1) == n &&
                               (!d.numel() || c->data_ptr() != d.data_ptr());
@@ -139,18 +138,15 @@ void bf16_gemm_nt(const torch::Tensor& a,
                     "C and D sharing the same address must have the same strides");
         TORCH_CHECK(c->data_ptr() == d.data_ptr() || is_contiguous_output_disjoint(d, *c),
                     "BF16 GEMM C/D must be disjoint or exactly aliased");
-        // A zero row stride broadcasts in both the native and TensorIterator epilogues.
-        if (row_bias && m > 1 && n > 0)
-            broadcast_bias = c->expand_as(d);
     }
     if (m == 0 || n == 0) return;
     if (k == 0) {
-        bf16_gemm_empty(d, broadcast_bias ? broadcast_bias : c);
+        bf16_gemm_empty(d, c);
         return;
     }
     const auto arch_major = device_runtime->get_arch_major();
     if (arch_major == 8) {
-        bf16_gemm(a, b, d, m, n, k, configs, broadcast_bias ? broadcast_bias : c);
+        bf16_gemm(a, b, d, m, n, k, configs, c);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
