@@ -22,6 +22,8 @@
 #include "cutlass/detail/blockwise_scale_layout.hpp"
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/batch_gemm_args.cuh>
+#include <deep_gemm/common/epilogue_args.cuh>
+#include "epilogue_class.hpp"
 #include <deep_gemm/common/profiling_interface.cuh>
 
 using namespace deep_gemm_int8;
@@ -278,10 +280,16 @@ __global__ void {10}(
     }
 };
 
+struct BatchGemmPolicy {
+    bool single_loader = false;
+    bool single_m_tile = false;
+    bool m_first = false;
+};
+
 // MoE grouped-path runtime restored to baseline 753f28f form (no warp_k / dense_s2_opt).
 // Used by m_grouped_int8_gemm.hpp; generates DeepGemmUniversal + DeepGemmScheduler kernels.
-template <bool kIsBatchGemm>
-class INT8GemmCutlass3RuntimeT final : public LaunchRuntime<INT8GemmCutlass3RuntimeT<kIsBatchGemm>> {
+template <bool kIsBatchGemm, class QuantizedOutput = void>
+class INT8GemmCutlass3RuntimeT final : public LaunchRuntime<INT8GemmCutlass3RuntimeT<kIsBatchGemm, QuantizedOutput>> {
 public:
     using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
     using GemmProblemSize = cute::tuple<int32_t, int32_t, int32_t, int32_t>;
@@ -315,7 +323,7 @@ public:
         float const* scale_d_ptr = nullptr;
     };
 
-    struct EpilogueArgs {
+    struct BF16EpilogueArgs {
         LinearCombinationArgs callback;
         cutlass::bfloat16_t* ptr_C;
         cute::Stride<int64_t, cute::Int<1>, int64_t> stride_C;
@@ -323,6 +331,10 @@ public:
         cutlass::bfloat16_t* ptr_D;
         cute::Stride<int64_t, cute::Int<1>, int64_t> stride_D;
     };
+
+    static constexpr bool kPerTokenOutput = !std::is_void_v<QuantizedOutput>;
+    using EpilogueArgs = std::conditional_t<kPerTokenOutput,
+        PPUStoreCDArguments<LinearCombinationArgs, QuantizedOutput>, BF16EpilogueArgs>;
 
     struct LaunchInfo {
         int block_m, block_n, block_k, warp_m, warp_n, num_groups, num_stages;
@@ -377,6 +389,9 @@ public:
         LaunchArgs launch_args;
         GemmKernelParams kernel_params;
         std::string type_info;
+        std::shared_ptr<EpilogueClass> epilogue_class = nullptr;
+        bool register_rows = false;
+        BatchGemmPolicy policy{};
     };
 
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace) {
@@ -401,7 +416,13 @@ public:
 
         // Same decision source as the injected kWithTsmEpilogue; must match the device compile.
         // Initialize the selected union member directly to start its lifetime.
-        if (is_ppu1v5_device()) {
+        if constexpr (kPerTokenOutput) {
+            static_assert(kIsBatchGemm);
+            DG_HOST_ASSERT(is_ppu1v5_device());
+            return KernelParams{.no_tsm = GemmKernelParamsT<EpilogueParamNoTsm>{
+                args.mode, problem_shape, args.mainloopargs, args.epilogueargs,
+                hw_info, args.scheduler, workspace, args.signal}};
+        } else if (is_ppu1v5_device()) {
             return KernelParams{.no_tsm = GemmKernelParamsT<EpilogueParamNoTsm>{
                 args.mode, problem_shape, args.mainloopargs, args.epilogueargs,
                 hw_info, args.scheduler, workspace, args.signal}};
@@ -431,10 +452,30 @@ public:
         // sizeof of what the driver copies; the device asserts it equals its own Params size.
         const auto host_params_size = with_tsm_epilogue ? sizeof(args.kernel_params.with_tsm)
                                                         : sizeof(args.kernel_params.no_tsm);
+        const auto tokens = cute::get<0>(problem_shape);
+        const auto columns = cute::get<1>(problem_shape);
+        const auto ctas = args.launch_args.grid_dim.x;
+        const auto threads = args.launch_args.block_dim.x;
+        constexpr bool int8_output = std::is_same_v<QuantizedOutput, int8_t>;
+        const auto& info = args.launch_info;
+        const bool register_rows = args.register_rows;
+        const bool can_share_rows = kPerTokenOutput && threads % 128 == 0;
+        const int64_t row_width = int64_t(info.num_groups) * columns;
+        const int64_t row_tiles = int64_t(info.num_groups) * ceil_div<int64_t>(columns, info.block_n);
+        // Two M tiles with two grid passes per M tile favor more rows per CTA.
+        const bool compact_row_groups = int8_output && !register_rows && can_share_rows && row_width == 8192 &&
+            args.launch_args.smem_size > hw.tsm_per_cu / 2 && ceil_div<int64_t>(tokens, info.block_m) == 2 &&
+            ctas < row_tiles && row_tiles <= 2 * int64_t(ctas);
+        const bool share_rows = can_share_rows && (tokens < int64_t(ctas) * (threads / 32) || compact_row_groups);
+        const bool stripe_rows = can_share_rows && tokens > ctas && (share_rows || row_width == 8192);
+        const bool small_row_subgroups = register_rows && row_tiles == 32 && info.block_m < 32 &&
+            tokens <= threads / 32;
+
         return fmt::format(R"(
 #include <deep_gemm/impls/int8_gemm_cutlass3.cuh>
 #include <deep_gemm/impls/a8w4_int8_gemm_cutlass3.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
+#include <deep_gemm/epilogue/ppu_store_cd.cuh>
 namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
@@ -604,26 +645,31 @@ using CollectiveEpilogue_withTsm = typename cutlass::epilogue::collective::Colle
 
 // Injected epilogue choice (is_ppu1v5_device()); matches to_underlying_arguments_rtc.
 static constexpr bool kWithTsmEpilogue = {18};
-using CollectiveEpilogue = typename cutlass::platform::conditional<
+using BF16Epilogue = typename cutlass::platform::conditional<
     kWithTsmEpilogue,
     CollectiveEpilogue_withTsm,
     CollectiveEpilogue_noTsm
 >::type;
 
 static constexpr GemmType kGemmType = GemmType::{12};
-
 using TileScheduler = DeepGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N * N_EXPAND, NUM_GROUPS,
                                         ceil_div((uint32_t)SHAPE_N, (uint32_t)(BLOCK_N * N_EXPAND)), 2,
-                                        EpilogueType::Default>;
+                                        EpilogueType::Default, false, {29}>;
 using GemmKernel = cutlass::gemm::kernel::DeepGemmUniversal<
-    Shape<int,int,int,int>,
-    CollectiveMainloop,
-    CollectiveEpilogue,
-    TileScheduler,
-    kEnableSboOverlap>;
+    Shape<int,int,int,int>, CollectiveMainloop, BF16Epilogue, TileScheduler, kEnableSboOverlap>;
+#if {21}
+// The quantized launch also carries the final output and its per-token scales.
+using Quantize = {25};
+using LaunchParams = typename cutlass::gemm::kernel::DeepGemmUniversal<
+    Shape<int,int,int,int>, CollectiveMainloop, PPUStoreCD<CollectiveEpilogue_noTsm, BLOCK_M, BLOCK_N,
+        epilogue::operators::CastToFP8WithClamp<>, typename Quantize::ElementD>,
+    TileScheduler, kEnableSboOverlap>::Params;
+#else
+using LaunchParams = typename GemmKernel::Params;
+#endif
 
 // Host/device Params ABI check (the driver copies sizeof(device Params) bytes from the host struct).
-static_assert(sizeof(GemmKernel::Params) == {19}, "host/device kernel Params size mismatch");
+static_assert(sizeof(LaunchParams) == {19}, "host/device kernel Params size mismatch");
 
 // scale-A/B cp.async addresses: each stream keeps a 64-bit global address and a
 // 32-bit shared address, for 2 * 3 = 6 VREGs; A/B use the AIU load path.
@@ -651,11 +697,33 @@ using GemmOcc = GemmOccModel<BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, BLOCK_K,
 extern "C"
 __launch_bounds__(GemmKernel::MaxThreadsPerBlock, GemmOcc::kMinBlocksPerMultiprocessor)
 __global__ void {13}(
-  typename GemmKernel::Params params
+  LaunchParams params
 ) {{
   extern __shared__ char smem[];
   GemmKernel op;
-  op(params, smem);
+#if {21}
+#if {26}
+  using RegisterEpilogue = EinsumRegisterRow<CollectiveEpilogue_noTsm, BLOCK_M, BLOCK_N,
+      NUM_GROUPS * (SHAPE_N / BLOCK_N), Quantize, {28}>;
+  using RegisterGemm = cutlass::gemm::kernel::DeepGemmUniversal<
+      Shape<int,int,int,int>, CollectiveMainloop, RegisterEpilogue, TileScheduler, kEnableSboOverlap>;
+  typename RegisterGemm::Params register_params{{params.mode, params.problem_shape, params.mainloop,
+      {{params.epilogue, static_cast<uint16_t*>(params.workspace)}}, params.hw_info, params.scheduler}};
+  RegisterGemm register_op;
+  register_op{30}(register_params, smem);
+#else
+  auto* row_values = static_cast<cutlass::bfloat16_t*>(params.workspace);
+  const auto& ep = params.epilogue;
+  typename GemmKernel::Params bf16_params{{params.mode, params.problem_shape, params.mainloop,
+      {{ep.callback, ep.ptr_C, ep.dC, row_values, ep.dD}}, params.hw_info, params.scheduler}};
+  op{30}(bf16_params, smem);
+  cooperative_groups::this_grid().sync();
+  finish_buffered_einsum_rows<NUM_GROUPS, SHAPE_N, {22}, {23}, {24}, Quantize, {27}>(
+      row_values, ep.ptr_D, ep.epilogue_args.row_scales, cute::get<0>(params.problem_shape), reinterpret_cast<float*>(smem));
+#endif
+#else
+  op{30}(params, smem);
+#endif
 }}
 }}
 )",
@@ -666,10 +734,28 @@ __global__ void {13}(
                            args.type_info, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_strategy,
                            args.launch_info.gemm_type, args.launch_info.kernel_name,
                            hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-                           with_tsm_epilogue, host_params_size, static_cast<int>(args.launch_info.a8w4_int8));
+                           with_tsm_epilogue, host_params_size, static_cast<int>(args.launch_info.a8w4_int8), kPerTokenOutput,
+                           kPerTokenOutput && reinterpret_cast<uintptr_t>(args.kernel_params.no_tsm.collective_epilogue_params.ptr_D) % 8 == 0,
+                           share_rows, stripe_rows,
+                           kPerTokenOutput ? args.epilogue_class->get_epilogue_operator_type() : "", register_rows, compact_row_groups ? 64 : 128,
+                           small_row_subgroups, args.policy.m_first,
+                           kIsBatchGemm ? fmt::format(".template operator()<{}, {}>",
+                                                      args.policy.single_m_tile, args.policy.single_loader) : "");
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
+    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle configs, Args args) {
+        LaunchAttrHandle attr{};
+        if constexpr (kPerTokenOutput) {
+#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
+            attr.id = hggcLaunchAttributeCooperative;
+            attr.val.cooperative = 1;
+#else
+            attr.id = HG_LAUNCH_ATTRIBUTE_COOPERATIVE;
+            attr.value.cooperative = 1;
+#endif
+            configs.attrs = &attr;
+            configs.numAttrs = 1;
+        }
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, args.kernel_params));
     }
 };

@@ -58,7 +58,8 @@ template <GemmType kLayout,
           uint32_t kNumNBlocks = math::ceil_div(SHAPE_N_, BLOCK_N_),
           uint32_t kNum1DBlocksPerGroup = 2,
           EpilogueType kEpilogueType = EpilogueType::Default,
-          bool kInterleaveM = false>
+          bool kInterleaveM = false,
+          bool kBatchedMFirst = false>
 struct DeepGemmScheduler {
     // Compact prefix ends use the NoPad scheduler's group-local coordinates.
     static constexpr bool kUsesGroupEnds = kLayout == GemmType::MGroupedContiguousWithPsumLayout;
@@ -209,8 +210,13 @@ struct DeepGemmScheduler {
 
             curr_group_idx = next_block_idx / num_blocks;
             const auto& block_idx = next_block_idx - curr_group_idx * num_blocks;
-            m_block_idx = block_idx / kNumNBlocks;
-            n_block_idx = block_idx % kNumNBlocks;
+            if constexpr (kBatchedMFirst) {
+                m_block_idx = block_idx % num_aligned_m_blocks;
+                n_block_idx = block_idx / num_aligned_m_blocks;
+            } else {
+                m_block_idx = block_idx / kNumNBlocks;
+                n_block_idx = block_idx % kNumNBlocks;
+            }
         } else {
             if (next_block_idx >= num_blocks) {
                 m_block_idx = num_aligned_m_blocks;
