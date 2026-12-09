@@ -147,13 +147,15 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         plan.finish_launch = {dim3(shifted ? ceil_div(t, splits < 32 ? 8 : 4) : t), dim3(128), 0};
         return plan;
     }
-    // Low-latency decode kernel (TileM=32, KWarps=5, S=32, 320 threads):
+    // Low-latency decode kernel (TileM=32 or 64, KWarps=5, S=32):
     // fits 1-2 groups in 32-64 CTAs with in-CTA K-reduction and fused Norm || Mix.
+    // For t=33..64 per-token FP8, TileM=64 shares fn weights across both 32-row groups in 32 CTAs.
     if (shifted && iterations == 20 && h == 5120 && t >= 1 && t <= 64 && ceil_div(t, 32) * 32 <= sms * 3) {
-        constexpr int kDecodeTileM = 32;
-        constexpr int kDecodeKWarps = 5;
-        constexpr int kDecodeThreads = (kDecodeTileM / 16) * kDecodeKWarps * 32;
         constexpr int kDecodeSplits = 32;
+        constexpr int kDecodeKWarps = 5;
+        const bool share_weights = t > 32 && store_fp8 && per_token_fp8 && sms >= kDecodeSplits;
+        const int kDecodeTileM = share_weights ? 64 : 32;
+        const int kDecodeThreads = (kDecodeTileM / 16) * kDecodeKWarps * 32;
         const int d_groups = ceil_div(t, kDecodeTileM);
         MegaMhcPlan plan{};
         auto& c = plan.config;

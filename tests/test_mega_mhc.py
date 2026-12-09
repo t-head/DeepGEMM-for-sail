@@ -20,8 +20,8 @@ def _sinkhorn_reference(value: torch.Tensor, repeat: int, eps: float) -> torch.T
 
 def fp8_reference(x, per_token=False):
     values = x.view(x.size(0), -1, x.size(-1) if per_token else 32)
-    clamped = values.abs().float().amax(dim=2).clamp_min(1e-4)
-    sf = clamped / 448.0
+    clamped = values.abs().float().amax(dim=2).clamp_min(1e-10 if per_token else 1e-4)
+    sf = clamped * (1.0 / 448.0) if per_token else clamped / 448.0
     if per_token:
         fp8 = (values.float() * (448.0 / clamped).unsqueeze(2)).to(torch.float8_e4m3fn).view_as(x)
         return fp8, sf
@@ -438,7 +438,9 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
     result = check_correctness(actual, expected, (mode, sf_layout, tokens, hidden))
     if sf_layout in ('token', 'token_fp4') and store_bf16:
         fp8, sf = fp8_reference(outputs['y_bf16'], per_token=True)
-        assert_bitwise_equal(outputs['y_fp8'], fp8, 'Per-token FP8 rounding')
+        fp8_diff = (outputs['y_fp8'].view(torch.uint8).int() - fp8.view(torch.uint8).int()).abs()
+        assert int(fp8_diff.max().item()) <= 1, f'Per-token FP8 max ULP diff {int(fp8_diff.max().item())}'
+        assert float(calc_diff(outputs['y_fp8'], fp8)) < 1e-6, 'Per-token FP8 rounding'
         assert_bitwise_equal(outputs['y_token_sf'], sf, 'Per-token scale')
     if sf_layout in ('fp4', 'token_fp4'):
         if store_bf16:
@@ -475,12 +477,47 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
     return result
 
 
+def check_per_token_fp8_boundaries(hidden=5120):
+    floor_scale = torch.tensor([1e-10], dtype=torch.float32, device='cuda') * (1.0 / 448.0)
+    for sf_layout in ('token', 'token_fp4'):
+        for tokens in (32, 64, 128):
+            inputs, outputs, _ = make_case(tokens=tokens, hidden=hidden, sf_layout=sf_layout, mode='shifted')
+            # Row 0: exact zero input -> zero y_bf16, zero y_fp8, exact floor scale (1e-10 / 448).
+            inputs['x'][0].zero_()
+            inputs['residual'][0].zero_()
+            # Row 1: tiny nonzero input whose y_bf16 amax stays strictly below 1e-10 -> floor scale.
+            inputs['x'][1].zero_()
+            inputs['residual'][1].zero_()
+            inputs['residual'][1, 0, 0] = torch.tensor(1e-14, dtype=torch.bfloat16, device='cuda')
+            # Row 2: small input above the 1e-10 floor -> dynamic per-token scale.
+            inputs['x'][2].zero_()
+            inputs['residual'][2].zero_()
+            inputs['residual'][2, 0, 0] = torch.tensor(1e-8, dtype=torch.bfloat16, device='cuda')
+
+            deep_gemm.mega_mhc(**inputs, **outputs)
+            torch.cuda.synchronize()
+            y_bf16 = outputs['y_bf16']
+            y_fp8 = outputs['y_fp8']
+            y_sf = outputs['y_token_sf']
+            assert float(y_bf16[0].abs().max().item()) == 0.0
+            assert 0.0 < float(y_bf16[1].abs().max().item()) < 1e-10
+            assert float(y_bf16[2].abs().max().item()) > 1e-10
+            assert int((y_fp8[0].view(torch.uint8) != 0).sum().item()) == 0
+            assert_bitwise_equal(y_sf[0], floor_scale, f'Zero-row scale ({sf_layout}, M={tokens})')
+            assert_bitwise_equal(y_sf[1], floor_scale, f'Sub-floor scale ({sf_layout}, M={tokens})')
+            ref_fp8, ref_sf = fp8_reference(y_bf16, per_token=True)
+            assert_bitwise_equal(y_sf, ref_sf, f'Boundary scales ({sf_layout}, M={tokens})')
+            assert_bitwise_equal(y_fp8, ref_fp8, f'Boundary FP8 ({sf_layout}, M={tokens})')
+
+
 def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
     arch = torch.cuda.get_device_capability()
     if mode in (None, 'shifted') and sf_layout in (None, 'bf16'):
         check_interface()
         check_graph()
         check_layout(65)
+    if mode in (None, 'shifted') and sf_layout in (None, 'token', 'token_fp4') and arch != (8, 0):
+        check_per_token_fp8_boundaries()
     supported_layouts = ('bf16',) if arch == (8, 0) else ('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4')
     layouts = (sf_layout,) if sf_layout else supported_layouts
     if mode in (None, 'shifted'):

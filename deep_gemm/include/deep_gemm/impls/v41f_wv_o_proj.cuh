@@ -95,10 +95,10 @@ CUTLASS_DEVICE void quantize_rows(int first_row, int m, const cutlass::bfloat16_
     if constexpr (RowThreads == 32) {
         float local_inverse = 0.0f;
         if (lane == 0) {
-            const float sf = max_abs * (1.0f / 448.0f);
+            const float amax = fmaxf(max_abs, 1e-10f);
             if (row < m)
-                scales[row] = sf;
-            local_inverse = sf == 0 ? 0.0f : __fdiv_rn(1.0f, sf);
+                scales[row] = amax * (1.0f / 448.0f);
+            local_inverse = __fdividef(448.0f, amax);
         }
         inverse = __shfl_sync(0xffffffffu, local_inverse, 0);
     } else {
@@ -106,12 +106,11 @@ CUTLASS_DEVICE void quantize_rows(int first_row, int m, const cutlass::bfloat16_
             row_max[row_tid / 32] = max_abs;
         __syncthreads();
         if (row_tid < 32) {
-            const float amax = epilogue::quant::warp_amax(lane < kWarpsPerRow ? row_max[lane] : 0.0f);
+            const float amax = fmaxf(epilogue::quant::warp_amax(lane < kWarpsPerRow ? row_max[lane] : 0.0f), 1e-10f);
             if (lane == 0) {
-                const float sf = amax * (1.0f / 448.0f);
                 if (row < m)
-                    scales[row] = sf;
-                row_max[0] = sf == 0 ? 0.0f : __fdiv_rn(1.0f, sf);
+                    scales[row] = amax * (1.0f / 448.0f);
+                row_max[0] = __fdividef(448.0f, amax);
             }
         }
         __syncthreads();
