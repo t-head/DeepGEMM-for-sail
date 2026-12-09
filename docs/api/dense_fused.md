@@ -30,3 +30,11 @@ All tensors must be contiguous BF16. Resolve lazy negative views before calling.
 Keep `residual` and `d` disjoint from each other and all inputs.
 Restore the initial residual before repeating the same calculation.
 `M = 0` performs no work.
+
+## BF16 GEMM with bias, residual add and RMSNorm
+
+`experimental.bf16_gemm_nt_with_bias_add_norm(a, b, bias, gamma, residual, d)`
+takes `a[M, 1024]`, `b[1024, 1024]`, and a read-only BF16 `bias` with 1024 elements.
+The operator adds the bias and residual to the FP32 projection in that order,
+then rounds once to BF16. For buffer requirements and normalization, see
+[`bf16_gemm_nt_with_add_norm`](#bf16-gemm-with-residual-add-and-rmsnorm).

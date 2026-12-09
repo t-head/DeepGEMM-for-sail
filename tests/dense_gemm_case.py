@@ -27,7 +27,7 @@ def check_row_bias(m, n, k, fp32=False, *, check_accuracy=True):
     assert error.item() < 1e-5, (m, n, k, error.item())
 
 
-def check_add_norm(m, n, k, *, check_accuracy=True):
+def check_add_norm(m, n, k, *, with_bias=False, check_accuracy=True):
     """Check the in-place residual and the normalized output of a BF16 projection."""
     opts = dict(device="cuda", dtype=torch.bfloat16)
     a = torch.randn(m, k, **opts)
@@ -35,29 +35,36 @@ def check_add_norm(m, n, k, *, check_accuracy=True):
     gamma = torch.randn(n, **opts)
     residual = torch.randn(m, n, **opts)
     out = torch.empty_like(residual)
+    bias = torch.randn(n, **opts) if with_bias else None
 
     # The kernel updates residual in place. Compute the reference before the call.
     if check_accuracy:
         torch.backends.cuda.matmul.allow_tf32 = False
         projection = a.float() @ b.float().T
+        if with_bias:
+            projection += bias.float()
         updated = (projection + residual.float()).bfloat16()
         x = updated.float()
         expected = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6) * gamma.float()
 
-    dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
+    if with_bias:
+        dg.experimental.bf16_gemm_nt_with_bias_add_norm(a, b, bias, gamma, residual, out)
+    else:
+        dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
     if check_accuracy:
         assert calc_diff(residual, updated) < 1e-5
         assert calc_diff(out, expected.bfloat16()) < 1e-5
 
 
-def check_rounded_residual(m, offset):
+def check_rounded_residual(m, offset, *, with_bias):
     """Checks both the updated BF16 residual and RMSNorm of that rounded value.
 
     Args:
         m: Number of output rows.
         offset: Storage offset in elements used to exercise alignment.
+        with_bias: Whether to supply a bias tensor.
     """
-    n, k = 1024, 2816
+    n, k = 1024, 1024 if with_bias else 2816
     opts = dict(device="cuda", dtype=torch.bfloat16)
     a = torch.zeros(m, k, **opts)
     b = torch.zeros(n, k, **opts)
@@ -68,29 +75,38 @@ def check_rounded_residual(m, offset):
     # An offset of one element keeps the view contiguous but misaligns BF16x4 loads.
     residual = torch.empty(m * n + offset, **opts)[offset:].view(m, n)
     out = torch.empty_like(residual)
-    residual.fill_(-256)
+    residual.fill_(.5 if with_bias else -256)
     versions = residual._version, out._version
-    dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
-    expected = b[:, 1].float()
+    if with_bias:
+        bias = torch.full((n,), -256, **opts)
+        dg.experimental.bf16_gemm_nt_with_bias_add_norm(a, b, bias, gamma, residual, out)
+        expected = b[:, 1].float() + .5
+    else:
+        dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
+        expected = b[:, 1].float()
     assert (residual._version, out._version) == (versions[0] + 1, versions[1] + 1)
     assert torch.equal(residual, expected.bfloat16().expand_as(residual))
     reference = expected * torch.rsqrt(expected.square().mean() + 1e-6)
     torch.testing.assert_close(out, reference.bfloat16().expand_as(out), rtol=.008, atol=0)
 
 
-def check_norm_graph_replay():
+def check_norm_graph_replay(with_bias):
     """Checks that captured AddNorm reads new values from the same buffers."""
-    n, k, m = 1024, 2816, 65
+    n, k, m = 1024, 1024 if with_bias else 2816, 65
     options = dict(device="cuda", dtype=torch.bfloat16)
     a = torch.zeros(m, k, **options)
     b = torch.zeros(n, k, **options)
+    bias = torch.zeros(n, **options) if with_bias else None
     gamma = torch.empty(n, **options)
     residual = torch.zeros(m, n, **options)
     out = torch.empty_like(residual)
     column = torch.arange(n, device=a.device) % 7
 
     def call():
-        dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
+        if with_bias:
+            dg.experimental.bf16_gemm_nt_with_bias_add_norm(a, b, bias, gamma, residual, out)
+        else:
+            dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
 
     gamma.fill_(1)
     call()
@@ -104,12 +120,17 @@ def check_norm_graph_replay():
         residual.copy_(column - 2 * value)
         gamma.copy_((column + value) / 8)
         expected = a[:, :1].float() * b[:, 0].float()
+        if with_bias:
+            bias.copy_(column * value)
+            expected += bias.float()
         expected = (expected + residual.float()).bfloat16()
         x = expected.float()
         reference = (x * gamma.float() * torch.rsqrt(x.square().mean(1, keepdim=True) + 1e-6)).bfloat16()
         graph.replay()
         assert torch.equal(residual, expected)
         torch.testing.assert_close(out, reference, rtol=.008, atol=0)
+        if with_bias:
+            assert torch.equal(bias, (column * value).bfloat16())
         assert torch.equal(gamma, ((column + value) / 8).bfloat16())
 
 
@@ -125,6 +146,6 @@ def run_checkin(fields, *, check_accuracy=True):
     m, n, k = (int(fields[dim]) for dim in ("m", "n", "k"))
     if variant == "dense_bf16_bias":
         return check_row_bias(m, n, k, bool(int(fields.get("fp32_out", 0))), check_accuracy=check_accuracy)
-    if variant == "add_norm":
-        return check_add_norm(m, n, k, check_accuracy=check_accuracy)
+    if variant in ("add_norm", "bias_add_norm"):
+        return check_add_norm(m, n, k, with_bias=variant == "bias_add_norm", check_accuracy=check_accuracy)
     raise ValueError(f"Unknown DenseFused variant {variant!r}")
