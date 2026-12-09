@@ -246,20 +246,19 @@ static MegaMoEConfig get_mega_moe_config(
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms)
     };
-    // Random Flash prefill uses a smaller K tile once expert rows fill the large M tile.
-    // Leave an explicit request for the scatter warp pipeline on its supported geometry.
     if (num_ranks == 8 && num_experts_per_rank == 48 && hidden == 5120 &&
-        intermediate_hidden == 2304 && expected_m >= 256 &&
-        !get_env<int>("DG_MEGAMOE_SCATTER_WARP_PIPELINE", 0)) {
+        intermediate_hidden == 2304 && expected_m > 128) {
         auto& tile = config.l2;
-        tile.block_m = 128;
+        tile.block_m = 256;
         tile.block_n = 256;
-        tile.block_k = 64;
+        tile.block_k = 128;
         tile.warp_m = tile.warp_n = 64;
-        tile.num_stages = 4;
-        tile.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
-            tile.num_stages, tile.block_m, tile.block_n, tile.warp_m, tile.warp_n,
-            tile.block_k, hidden, false, false));
+        tile.num_stages = 3;
+        tile.smem_size = std::max(
+            std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+                tile.num_stages, tile.block_m, tile.block_n, tile.warp_m, tile.warp_n,
+                tile.block_k, hidden, false, false)),
+            2 * (tile.block_m / tile.warp_m) * 16 * tile.block_n * static_cast<int>(sizeof(float)));
     }
     // Flash decode keeps the grouped GEMM M tile. The wider warp grid at BM32
     // and fourth K stage at BM128 were measured with ordinary scatter.
