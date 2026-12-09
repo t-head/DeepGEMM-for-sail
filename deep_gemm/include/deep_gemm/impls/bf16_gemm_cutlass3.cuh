@@ -1452,7 +1452,7 @@ __device__ void bf16_gemm_split_k_reduce_impl_810e(const BF16GemmSplitKReducePar
 }
 
 
-template <class Mainloop, typename Output, int Splits, bool Persistent = false>
+template <class Mainloop, typename Output, int Splits, bool Persistent = false, typename OutputStore = void>
 struct BF16GemmDirectKernel810E {
     template <class Params>
     CUTLASS_DEVICE void operator()(Params const& p, char* smem) {
@@ -1490,16 +1490,21 @@ struct BF16GemmDirectKernel810E {
                  int(threadIdx.x), cutlass::canonical_warp_idx_sync(), smem);
             auto coords = mma.get_slice(int(threadIdx.x)).partition_C(
                 make_identity_tensor(make_shape(Int<BM>{}, Int<BN>{})));
-            CUTE_UNROLL
-            for (int i = 0; i < size(accum); ++i) {
-                const int row = mi * BM + get<0>(coords(i));
-                const int col = ni * BN + get<1>(coords(i));
-                if (row < m && col < n) {
-                    const int64_t offset = int64_t(row) * n + col;
-                    if constexpr (Splits == 1)
-                        p.epilogue.ptr_D[offset] = Output(accum(i));
-                    else
-                        static_cast<float*>(p.workspace)[int64_t(split) * m * n + offset] = accum(i);
+            if constexpr (!std::is_void_v<OutputStore>) {
+                static_assert(Splits == 1, "Custom output stores write the final product");
+                OutputStore::store_tc01(p.epilogue.ptr_D, m, n, mi * BM, ni * BN, accum, coords);
+            } else {
+                CUTE_UNROLL
+                for (int i = 0; i < size(accum); ++i) {
+                    const int row = mi * BM + get<0>(coords(i));
+                    const int col = ni * BN + get<1>(coords(i));
+                    if (row < m && col < n) {
+                        const int64_t offset = int64_t(row) * n + col;
+                        if constexpr (Splits == 1)
+                            p.epilogue.ptr_D[offset] = Output(accum(i));
+                        else
+                            static_cast<float*>(p.workspace)[int64_t(split) * m * n + offset] = accum(i);
+                    }
                 }
             }
             if constexpr (Persistent) __syncthreads();
