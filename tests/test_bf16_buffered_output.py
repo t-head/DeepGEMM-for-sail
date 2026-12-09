@@ -21,11 +21,12 @@ def full_m890(monkeypatch):
         pytest.skip('qualified full 39-CU M890 required')
     old = dg.get_num_sms()
     dg.set_num_sms(39)
-    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT', '2')
     monkeypatch.setenv('DG_BF16_ADAPTIVE', '1')
-    torch.backends.cuda.matmul.allow_tf32 = False
-    yield
-    dg.set_num_sms(old)
+    monkeypatch.setattr(torch.backends.cuda.matmul, 'allow_tf32', False)
+    try:
+        yield
+    finally:
+        dg.set_num_sms(old)
 
 
 def inputs(n, k, offset=64, m=27280):
@@ -81,45 +82,45 @@ def route(a,b,d,buffered,configs=None):
     assert ('[DenseGemm_BF16_Buffered:]' in launched) == buffered, launched
 
 
-# Cover every M remainder, both swizzle-group parities, partial N tiles,
-# full and incomplete rings, and repeated persistent waves. M is runtime data:
-# identical N/K must work in the same process with different M values.
+def existing_output(a, b, d):
+    # A restricted CU budget selects the existing kernel for the same inputs.
+    old = dg.get_num_sms()
+    dg.set_num_sms(38)
+    try:
+        dg.bf16_gemm_nt(a, b, d)
+        return d.clone()
+    finally:
+        dg.set_num_sms(old)
+
+
+# Exercise both scheduler parities, M-tail boundaries, partial N tiles and
+# incomplete K rings at sizes eligible for automatic buffered dispatch.
 GENERAL_SHAPES = (
-    [(m,264,192) for m in range(1,257)] +
-    [(m,n,k) for m in (257,449,511,512,513,768,1025,4097)
-     for n,k in ((8,256),(256,320),(520,384),(1032,1024))] +
-    [(1025,1032,k) for k in (448,512,576,640,704,768,832,896,960,1088)] +
-    [(27279,3072,1024),(27280,3072,1024),(27281,3072,1024),
-     (4096,7168,1024),(27280,14344,3072),(27280,3080,14336),
-     (449,16392,192),(511,16392,256),(769,16392,384),
-     (1023,16392,320),(1281,16392,1024)]
+    [(m, 1544, k)
+     for m in (3328, 3329, 3391, 3392, 3393, 3455, 3456, 3457,
+               3519, 3520, 3521, 3583, 3584, 3585, 3776, 3777)
+     for k in (192, 320, 1024)] +
+    [(4096, 1288, k) for k in (448, 512, 576, 640, 704, 768, 832, 896, 960, 1088)] +
+    [(27279, 3072, 1024), (27280, 3072, 1024), (27281, 3072, 1024),
+     (4096, 7168, 1024), (27280, 14344, 3072), (27280, 3080, 14336)]
 )
 
 
 @pytest.mark.parametrize('m,n,k', GENERAL_SHAPES)
-def test_buffered_general_shapes(m,n,k,monkeypatch):
+def test_buffered_general_shapes(m, n, k):
     a,b = inputs(n,k,m=m)
     storage,d = output(n,m=m)
-    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
-    dg.bf16_gemm_nt(a,b,d)
-    baseline = d.clone()
-    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','2')
+    baseline = existing_output(a, b, d)
     route(a,b,d,True)
     assert torch.equal(d,baseline), f'changed accumulation/rounding: {(m,n,k)}'
     check(a,b,d,storage)
 
 
-@pytest.mark.parametrize('m,n,k', [(257,257,192),(257,264,128),(257,264,200)])
-def test_buffered_alignment_boundaries(m,n,k,monkeypatch):
+@pytest.mark.parametrize('m,n,k', [(4096,1281,192),(4096,1288,128),(4096,1288,200)])
+def test_buffered_alignment_boundaries(m, n, k):
     a,b = inputs(n,k,m=m)
     storage,d = output(n,m=m)
-    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
-    dg.bf16_gemm_nt(a,b,d)
-    baseline = d.clone()
-    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','1')
-    d.fill_(float('nan'))
-    dg.bf16_gemm_nt(a,b,d)
-    assert torch.equal(d,baseline)
+    route(a,b,d,False)
     check(a,b,d,storage)
 
 
@@ -133,6 +134,7 @@ def test_buffered_alignment_boundaries(m,n,k,monkeypatch):
     (1025, 520, 1024, False),
     (2048, 640, 1024, False),
     (4096, 576, 2048, False),
+    (4096, 384, 4096, False),
     (1025, 3072, 1024, False),
     (3328, 1528, 1024, False),
     (3328, 1536, 1024, True),
@@ -140,26 +142,21 @@ def test_buffered_alignment_boundaries(m,n,k,monkeypatch):
     (12288, 760, 1024, False),
     (12288, 768, 1024, True),
 ])
-def test_buffered_automatic_performance_boundaries(m,n,k,buffered,monkeypatch):
+def test_buffered_automatic_performance_boundaries(m,n,k,buffered):
     a,b = inputs(n,k,m=m)
     storage,d = output(n,m=m)
-    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
-    dg.bf16_gemm_nt(a,b,d)
-    baseline = d.clone()
-    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','1')
+    baseline = existing_output(a, b, d) if buffered else None
     route(a,b,d,buffered)
-    assert torch.equal(d,baseline)
+    if baseline is not None:
+        assert torch.equal(d,baseline)
     check(a,b,d,storage)
 
 
 @pytest.mark.parametrize('n,k', [(14336,3072),(3072,14336)])
-def test_buffered_overwrite_and_graph(n,k,monkeypatch):
+def test_buffered_overwrite_and_graph(n,k):
     a,b = inputs(n,k)
     storage,d = output(n)
-    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
-    dg.bf16_gemm_nt(a,b,d)
-    baseline = d.clone()
-    monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','1')
+    baseline = existing_output(a, b, d)
     route(a,b,d,True)
     assert torch.equal(d,baseline), 'changed BF16 accumulation/rounding'
     check(a,b,d,storage)
@@ -178,7 +175,7 @@ def test_buffered_overwrite_and_graph(n,k,monkeypatch):
         check(a,b,d,storage)
 
 
-@pytest.mark.parametrize('kind', ['fp32','unaligned_d','explicit','cu_limit','disabled','adaptive_off'])
+@pytest.mark.parametrize('kind', ['fp32','unaligned_d','explicit','cu_limit','adaptive_off'])
 def test_buffered_bypasses(kind,monkeypatch):
     a,b = inputs(3072,14336)
     offset = 1 if kind == 'unaligned_d' else 64
@@ -186,7 +183,6 @@ def test_buffered_bypasses(kind,monkeypatch):
     storage,d = output(3072,dtype,offset)
     configs = (39,256,256,64,64,64,4,(0,0,0)) if kind == 'explicit' else None
     if kind == 'cu_limit': dg.set_num_sms(38)
-    if kind == 'disabled': monkeypatch.setenv('DG_BF16_BUFFERED_OUTPUT','0')
     if kind == 'adaptive_off': monkeypatch.setenv('DG_BF16_ADAPTIVE','0')
     route(a,b,d,False,configs)
     check(a,b,d,storage,offset)
@@ -198,7 +194,7 @@ def test_buffered_lut_precedence(tmp_path):
     # The LUT is initialized once per process, so use a fresh worker with the
     # override present before its first call. Its smaller tile must take priority.
     (tmp_path/'ZW-M890P_bf16_densegemm.lut').write_text('27280 3072 14336 128 256 64 32 64 3\n')
-    env = dict(os.environ,SAIL_DEEPGEMM_LUT_PATH=str(tmp_path),DG_BF16_BUFFERED_OUTPUT='1')
+    env = dict(os.environ,SAIL_DEEPGEMM_LUT_PATH=str(tmp_path))
     subprocess.run([sys.executable,str(Path(__file__).resolve()),'--lut-worker'],env=env,check=True)
 
 
@@ -207,6 +203,7 @@ def test_buffered_cache_order_independent(tmp_path):
     for order in ('normal_first','buffered_first'):
         cache=tmp_path/order
         env=dict(os.environ,DG_JIT_CACHE_DIR=str(cache))
+        env.pop('SAIL_DEEPGEMM_LUT_PATH', None)
         subprocess.run([sys.executable,str(Path(__file__).resolve()),'--cache-worker',order],
                        env=env,check=True)
         sources={x.parent.name:dict(sha256=hashlib.sha256(x.read_bytes()).hexdigest(),
@@ -230,7 +227,8 @@ if __name__ == '__main__':
         check(a,b,d,storage)
     else:
         assert sys.argv[1] == '--cache-worker'
-        for flag in (('0','1') if sys.argv[2]=='normal_first' else ('1','0')):
-            os.environ['DG_BF16_BUFFERED_OUTPUT']=flag
+        budgets = (38, 39) if sys.argv[2] == 'normal_first' else (39, 38)
+        for budget in budgets:
+            dg.set_num_sms(budget)
             dg.bf16_gemm_nt(a,b,d)
         torch.cuda.synchronize()

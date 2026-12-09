@@ -1577,9 +1577,7 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
 // shortcut cache. The caller checks output dtype and handles C accumulation.
 [[gnu::noinline]] static bool bf16_gemm_buffered(const torch::Tensor& a, const torch::Tensor& b,
         const torch::Tensor& d, int m, int n, int k, const std::optional<ConfigTuple>& configs) {
-    const int mode = get_env<int>("DG_BF16_BUFFERED_OUTPUT", 1);
-    if (!mode || (mode < 2 && !buffered_output_automatic(m, n, k)) ||
-        !buffered_output_shape_stages(m, n, k) || configs.has_value() ||
+    if (configs.has_value() ||
         (reinterpret_cast<uintptr_t>(a.data_ptr()) | reinterpret_cast<uintptr_t>(b.data_ptr()) |
          reinterpret_cast<uintptr_t>(d.data_ptr())) % 16 != 0 ||
         !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
@@ -1656,7 +1654,7 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs);
     else {
         if (buffered_output_shape_stages(m, n, k) &&
-            (buffered_output_automatic(m, n, k) || get_env<int>("DG_BF16_BUFFERED_OUTPUT", 1) > 1) &&
+            buffered_output_automatic(m, n, k) &&
             bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
         bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs);
     }

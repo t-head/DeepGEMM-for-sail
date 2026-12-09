@@ -14,7 +14,6 @@ constexpr int buffered_output_shape_stages(int m, int n, int k) {
 // The 256x256 buffered kernel uses 39 persistent CTAs on M890P. Keep
 // the existing tile selector unless there are at least three full tile
 // columns and two full waves of complete tiles to amortize startup and tails.
-// Mode 2 can still force the buffered kernel on supported shapes.
 constexpr bool buffered_output_automatic(int m, int n, int k) {
     constexpr int tile_size = 256;
     constexpr int buffered_ctas = 39;
