@@ -138,8 +138,12 @@ and partial outputs; tiled paths require `K>=64`, `K%32=0` and aligned inputs.
 N=1 GEMV requires `K%8=0` and 16-byte-aligned inputs.
 
 Use `deep_gemm.bf16_gemm_nt(a, b, d, c=c)` for optional accumulation.
-C must match D's shape, dtype and device; C/D must be disjoint or exactly aliased
-with identical strides. The product and C are added in FP32 before output conversion.
+A full-matrix C has D's shape, dtype and device. It can use separate storage or
+alias D exactly with identical strides. On Zhenwu M890P, passing a contiguous
+`c=bias` of shape `[1, N]` adds the same row to every row of `a @ b.T`, including
+when `M = 1`. The bias must match D's dtype and device and use disjoint storage.
+Both forms add C in FP32 before output conversion. This follows the [upstream row bias API](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/README.md#normal-dense-gemms-non-grouped).
+See the [dense GEMM API contracts](docs/api/dense_fused.md) for bias, aliasing and replay details.
 All tensors must be on the current accelerator; D must not overlap A or B.
 Empty outputs are no-ops; K=0 writes C or zero. Compile-only mode preserves C/D.
 
