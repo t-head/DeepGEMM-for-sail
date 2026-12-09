@@ -244,6 +244,7 @@ using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     cutlass::epilogue::thread::LinearCombination<ElementC, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing>,
     cutlass::gemm::EpilogueDefault,
     IsAlignedN>;
+static_assert(sizeof(typename CollectiveEpilogue::Params) == {21}, "Dense A8W8 epilogue ABI differs from host");
 
 using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
 using GemmKernel = {16}<
@@ -284,7 +285,8 @@ __global__ void {10}(
                        is_aligned_n ? "true" : "false",
                        args.launch_info.kernel_name,
                        hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-                       header, kernel, min_blocks, Kernel::extra_header, Kernel::mainloop, Kernel::epilogue);
+                       header, kernel, min_blocks, Kernel::extra_header, Kernel::mainloop, Kernel::epilogue,
+                       sizeof(EpilogueArgs));
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {

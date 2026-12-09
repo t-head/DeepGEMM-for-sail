@@ -195,4 +195,8 @@ def run_checkin(fields, *, check_accuracy=True):
     if variant == "dense_fp8_bias":
         return check_fp8_bias(m, n, k, channelwise=bool(int(fields["channelwise"])),
                               fp32=bool(int(fields.get("fp32_out", 0))), check_accuracy=check_accuracy)
+    if variant in ("segmented_k256_blockwise", "segmented_k256_channelwise"):
+        from segmented_inputs import check_segmented_case
+        return check_segmented_case(m, n, k, variant.removeprefix("segmented_k256_"),
+                                    check_accuracy=check_accuracy)
     raise ValueError(f"Unknown DenseFused variant {variant!r}")
