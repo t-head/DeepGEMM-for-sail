@@ -164,8 +164,25 @@ public:
         return name == "ppu0015_attention_mqa_logits_fp4_dsa";
     }
 
+    static bool skip_mma_reuse(const std::string& name) {
+        // Work around the SDK crash in FP4 MQA prefill.
+        if (name == "ppu0015_attention_mqa_logits_fp4")
+            return true;
+
+        if (name == "ppu0015_attention_mqa_logits_fp4_dsa")
+            return true;
+
+        // Avoid extending operand lifetimes in the streaming panel kernel.
+        if (name == "ppu0015_fp8_deep_gemm_segmented_panel_stream")
+            return true;
+
+        return false;
+    }
+
     std::shared_ptr<KernelRuntime> build(const std::string& name, const std::string& code) const {
         auto kernel_signature = fmt::format("{}$${}$${}$${}", name, signature, flags, code);
+        if (skip_mma_reuse(name))
+            kernel_signature += "$$omit-mma-reuse";
         // Include the applied fused BF16 policy so older cubins cannot bypass it.
         if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty())
             kernel_signature += "$$" + option;
@@ -318,8 +335,7 @@ public:
                 if (!is_blockwise_scatter)
                     per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true";
                 per_kernel_flags += " -Xllvm -ppu-pref-fma-reuse=true";
-                // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                if (name != "ppu0015_attention_mqa_logits_fp4" && !is_wide_dsa)
+                if (!skip_mma_reuse(name))
                     per_kernel_flags += " -Xllvm -ppu-pref-mma-reuse=true";
             }
             if (name == "ppu0015_attention_mqa_logits_fp4" || name == "ppu0015_attention_sparse_mqa_logits_fp4" ||
@@ -459,8 +475,7 @@ public:
                     if (!is_blockwise_scatter)
                         opts_insert({"--ppu-tuning-options=-ppu-reassign-subregs=true"});
                     opts_insert({"--ppu-tuning-options=-ppu-pref-fma-reuse=true"});
-                    // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                    if (name != "ppu0015_attention_mqa_logits_fp4" && !is_wide_dsa)
+                    if (!skip_mma_reuse(name))
                         opts_insert({"--ppu-tuning-options=-ppu-pref-mma-reuse=true"});
                 }
                 if (name == "ppu0015_attention_mqa_logits_fp4") {

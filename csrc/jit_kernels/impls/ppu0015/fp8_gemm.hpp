@@ -29,6 +29,10 @@ using namespace deep_gemm_fp8_common;
 namespace deep_gemm {
 
 struct Fp8KernelComponents {
+    const char* extra_header = "";
+    const char* scheduler = "DenseScheduler";
+    const char* op = "GemmKernel";
+    bool allow_n_stage = true;
     const char* mainloop = "CollectiveMainloop";
     const char* epilogue = "DefaultEpilogueNoTsm";
 };
@@ -164,7 +168,7 @@ public:
         return fmt::format(
             R"(
 #include <{18}>
-#include <deep_gemm/common/gemm_occ_model.cuh>
+{25}#include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
@@ -193,11 +197,11 @@ using ScaleGranularityShape = cute::Shape<cute::_1,{20},cute::_128>;
 using ScaleConfig         = decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, {22}, true>(ScaleGranularityShape{{}}));
 using LayoutSFA           = decltype(ScaleConfig::deduce_layoutSFA());                     // Layout type for SFA matrix operand
 using LayoutSFB           = decltype(ScaleConfig::deduce_layoutSFB());
-static constexpr bool kUseNStageKernel = SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * KernelAiuMultistageOnN::N_EXPAND) == 0)
+static constexpr bool kUseNStageKernel = {26} && SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * KernelAiuMultistageOnN::N_EXPAND) == 0)
                                           && (BLOCK_K == 128) && (SHAPE_K % BLOCK_K == 0) && STAGES == 2;
 constexpr int N_EXPAND = kUseNStageKernel ? KernelAiuMultistageOnN::N_EXPAND : 1;
 
-using TileScheduler = DeepGemmScheduler<
+using DenseScheduler = DeepGemmScheduler<
   kGemmType,
   SHAPE_N,
   SHAPE_K,
@@ -208,6 +212,7 @@ using TileScheduler = DeepGemmScheduler<
   2,
   EpilogueType::Default
 >;
+using TileScheduler = {27};
 
 static constexpr bool UseAIU = true;
 // A matrix configuration
@@ -303,7 +308,7 @@ __global__ void {12}(
   typename GemmKernel::Params params
 ) {{
   extern __shared__ char smem[];
-  GemmKernel op;
+  {28} op;
   op(params, smem);
 }}
 }}
@@ -314,7 +319,8 @@ __global__ void {12}(
             args.launch_info.kernel_strategy, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_name,
             hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
             args.launch_args.smem_size, header, kernel, scale_n, sizeof(EpilogueArgs), ScaleAKMajor,
-            components.mainloop, components.epilogue);
+            components.mainloop, components.epilogue, components.extra_header, components.allow_n_stage,
+            components.scheduler, components.op);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
