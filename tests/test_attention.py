@@ -886,8 +886,9 @@ def test_paged_fp4_varlen_metadata_scan():
     from bisect import bisect_right
     from itertools import groupby
 
-    def reference(ids, lengths, block_q, split_kv, workers):
+    def reference(ids, lengths, block_q, split_kv, workers, num_cus):
         starts, units, prefix = [], [], [0]
+        startup = 192 if block_q == 4 else 0
         start = 0
         for _, run in groupby(ids):
             count = sum(1 for _ in run)
@@ -897,28 +898,48 @@ def test_paged_fp4_varlen_metadata_scan():
             span = 1 << (max_valid - 1).bit_length()
             pack = block_q // span
             unit = count * pack * (2 if pack == 4 else 1)
+            if block_q == 4:
+                base, remainder = divmod(count, blocks)
+                remapped = (blocks - remainder if base == 3 else remainder if base == 2 else 0)
+                if count < 3:
+                    unit = (2 * (unit // pack + (blocks + 1) // 2) + remapped) * 5 * pack
+                else:
+                    unit = (12 * count + (9 if count == 3 else 0)) * pack
+            else:
+                unit += ((count + 2 * block_q - 1) // (2 * block_q)) * pack
             width = split_kv * pack
             cost = ((lengths[end - 1] + width - 1) // width) * unit
             if cost:
                 starts.append(start)
                 units.append(unit)
-                prefix.append(prefix[-1] + cost)
+                prefix.append(prefix[-1] + cost + startup)
             start = end
 
         total = prefix[-1]
         starts.append(len(ids))
         boundaries = []
         for worker in range(workers + 1):
-            target = total * worker // workers
+            if block_q == 4:
+                earlier_workers = workers - num_cus
+                assigned = 64 * worker - 3 * max(0, worker - earlier_workers)
+                target = total * assigned // (64 * workers - 3 * num_cus)
+            else:
+                target = total * worker // workers
             request = bisect_right(prefix, target) - 1
             split = 0
             if request < len(units):
-                left = target - prefix[request]
+                left = max(0, target - prefix[request] - startup)
                 right = prefix[request + 1] - target
                 if min(left, right) <= min(units[request], total // workers // 2):
                     request += int(right < left)
                 else:
-                    split = left // units[request]
+                    unit = units[request]
+                    if block_q == 4:
+                        rounded = left + unit // 2
+                        tile_work = prefix[request + 1] - prefix[request] - startup
+                        if rounded < tile_work:
+                            left = rounded
+                    split = left // unit
             boundaries.append((starts[request], split))
         return torch.tensor(boundaries, dtype=torch.int32)
 
@@ -940,7 +961,7 @@ def test_paged_fp4_varlen_metadata_scan():
                     host_lengths.extend(max(0, last - offset) for offset in range(count - 1, -1, -1))
                 ids.copy_(torch.tensor(host_ids, dtype=torch.int32))
                 lengths.copy_(torch.tensor(host_lengths, dtype=torch.int32)[:, None])
-                return reference(host_ids, host_lengths, block_q, split_kv, sms * workers_per_cu)
+                return reference(host_ids, host_lengths, block_q, split_kv, sms * workers_per_cu, sms)
 
             def schedule():
                 return deep_gemm.get_paged_mqa_logits_metadata(
@@ -962,7 +983,8 @@ def test_paged_fp4_varlen_metadata_scan():
 class _PagedFP4VarlenCase:
     def __init__(self, heads, page, context=4097):
         self.heads, self.page, self.context = heads, page, context
-        self.runs = [1, 2, 3, 4, 5, 6, 9]
+        # H32 splits the 12-query request into (4, 4) and (4, 0) reuse windows.
+        self.runs = [1, 2, 3, 4, 5, 6, 9, 12]
         self.nq = sum(self.runs)
         self.pages = (context + page - 1) // page
         self.ids = torch.empty(self.nq, device='cuda', dtype=torch.int32)
