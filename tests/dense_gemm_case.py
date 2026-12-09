@@ -15,10 +15,21 @@ def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True,
     b = torch.randn(n,k,**opts)
     arrays.extend((a,b))
     z = a.float() @ b.float().T
-    assert kind == "dense_bf16_bias"
-    arrays.append(bias)
-    run = lambda: dg.bf16_gemm_nt(a,b,out,c=bias)
-    ref = z + bias.float()
+    if kind == "dense_bf16_bias":
+        arrays.append(bias)
+        run = lambda: dg.bf16_gemm_nt(a,b,out,c=bias)
+        ref = z + bias.float()
+    else:
+        assert kind in ("add_norm","bias_add_norm")
+        residual = torch.randn_like(out)
+        initial = residual.clone()
+        gamma = torch.randn(n,**opts)
+        arrays.extend((gamma,residual,residual))
+        assert kind == "add_norm"
+        run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm_n1024_k2816(a,b,gamma,residual,out)
+        r = (z + initial.float()).bfloat16()
+        reset = lambda: residual.copy_(initial)
+        ref = r.float()*torch.rsqrt(r.float().square().mean(-1,keepdim=True)+1e-6)*gamma.float()
 
     def check():
         def compare(actual, target):
@@ -29,6 +40,8 @@ def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True,
         reset()
         run()
         compare(out,ref)
+        if kind in ("add_norm","bias_add_norm"):
+            compare(residual,r)
     return run, reset, check, sum(t.numel()*t.element_size() for t in arrays)
 
 

@@ -22,6 +22,7 @@ V41fWvOProj,data_type:fp8,m:2049
 # ============ DenseGemm ============
 DenseFused,data_type:bf16,variant:dense_bf16_bias,m:1,n:1024,k:1024
 DenseFused,data_type:bf16,variant:dense_bf16_bias,m:17,n:97,k:128,fp32_out:1
+DenseFused,data_type:bf16,variant:add_norm,m:17,n:1024,k:2816
 
 # --- DenseGemm / BF16xFP32 representative cases ---
 # Decode, prefill, a small aligned GEMM, and explicit config with both output types.

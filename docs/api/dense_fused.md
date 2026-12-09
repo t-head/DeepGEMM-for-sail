@@ -5,3 +5,7 @@ Reference: [DeepGEMM 09e7d8e](https://github.com/deepseek-ai/DeepGEMM/commit/09e
 ## `bf16_gemm_nt` and transpose variants
 
 Accept independent contiguous row bias `[1,N]` with the output dtype on Zhenwu M890P. Exact `C=D` retains accumulation. Row bias is added in FP32 before output conversion. The PPU entry retains its existing explicit tile configuration argument.
+
+## `experimental.bf16_gemm_nt_with_add_norm_n1024_k2816`
+
+Consumes contiguous BF16 `A[M,2816]`, `B[1024,2816]` and `gamma[1024]`. Updates BF16 `residual[M,1024]` in place, then normalizes the rounded residual with epsilon `1e-6` into disjoint `D[M,1024]`.

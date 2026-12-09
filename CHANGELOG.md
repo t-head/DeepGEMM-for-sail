@@ -417,3 +417,4 @@ This is the first formal public release of DeepGEMM for PPU. The version identif
 ## Dense projection APIs on Zhenwu M890P
 
 - `bf16_gemm_nt` and transpose variants on Zhenwu M890P.
+- `experimental.bf16_gemm_nt_with_add_norm_n1024_k2816` on Zhenwu M890P.
