@@ -32,6 +32,7 @@ struct V41fQkvRowsArgs {
     int m;
     float eps;
     uint32_t page_divisor_reciprocal;
+    bool skip_slot_zero;
 };
 
 } // namespace deep_gemm::experimental
