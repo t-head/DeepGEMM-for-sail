@@ -1,6 +1,6 @@
 #pragma once
 
-#include <deep_gemm/experimental/bf16_gemm_nt_with_add_norm_n1024_k2816.cuh>
+#include <deep_gemm/experimental/bf16_gemm_nt_with_add_norm.cuh>
 
 namespace deep_gemm::dense_fused {
 

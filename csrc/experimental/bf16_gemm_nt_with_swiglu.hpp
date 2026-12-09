@@ -7,7 +7,7 @@
 
 namespace deep_gemm::dense_fused {
 
-static void bf16_gemm_nt_with_swiglu_n5632_k1024(const Tensor& a, const Tensor& b, const Tensor& d) {
+static void bf16_gemm_nt_with_swiglu(const Tensor& a, const Tensor& b, const Tensor& d) {
     constexpr int n = 5632, k = 1024;
     check_board(a);
     TORCH_CHECK(a.dim() == 2 && a.size(1) == k && b.sizes() == at::IntArrayRef({n, k}),
