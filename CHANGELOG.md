@@ -418,3 +418,4 @@ This is the first formal public release of DeepGEMM for PPU. The version identif
 
 - `bf16_gemm_nt` and transpose variants on Zhenwu M890P.
 - `experimental.bf16_gemm_nt_with_add_norm_n1024_k2816` on Zhenwu M890P.
+- `experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024` on Zhenwu M890P.

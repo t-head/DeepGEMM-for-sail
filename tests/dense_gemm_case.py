@@ -25,8 +25,12 @@ def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True,
         initial = residual.clone()
         gamma = torch.randn(n,**opts)
         arrays.extend((gamma,residual,residual))
-        assert kind == "add_norm"
-        run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm_n1024_k2816(a,b,gamma,residual,out)
+        if kind == "add_norm":
+            run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm_n1024_k2816(a,b,gamma,residual,out)
+        else:
+            arrays.append(bias)
+            run = lambda: dg.experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024(a,b,bias[0],gamma,residual,out)
+            z += bias.float()
         r = (z + initial.float()).bfloat16()
         reset = lambda: residual.copy_(initial)
         ref = r.float()*torch.rsqrt(r.float().square().mean(-1,keepdim=True)+1e-6)*gamma.float()

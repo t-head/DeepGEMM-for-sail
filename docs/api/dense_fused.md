@@ -9,3 +9,7 @@ Accept independent contiguous row bias `[1,N]` with the output dtype on Zhenwu M
 ## `experimental.bf16_gemm_nt_with_add_norm_n1024_k2816`
 
 Consumes contiguous BF16 `A[M,2816]`, `B[1024,2816]` and `gamma[1024]`. Updates BF16 `residual[M,1024]` in place, then normalizes the rounded residual with epsilon `1e-6` into disjoint `D[M,1024]`.
+
+## `experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024`
+
+Uses K=1024 and contiguous BF16 `bias[1024]`. Adds bias and residual before the single BF16 rounding. The rounded residual is the RMSNorm input.
