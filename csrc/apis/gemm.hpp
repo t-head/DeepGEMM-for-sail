@@ -7,6 +7,7 @@
 #include <c10/core/DeviceGuard.h>
 #include "../jit_kernels/impls/epilogue_class.hpp"
 #include "../jit_kernels/impls/ppu0015/fp8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/fp8_gemm_bias.hpp"
 #include "../jit_kernels/impls/ppuxx_layout.hpp"
 
 #include "../jit_kernels/impls/ppu0010/bf16_gemm.hpp"
@@ -328,6 +329,12 @@ void fp8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
                  const std::string& compiled_dims,
                  const bool disable_ue8m0_cast,
                  std::optional<ConfigTuple> configs = std::nullopt) {
+    if (c && c->dim() == 2 && c->size(0) == 1 && is_ppu1v5_device() &&
+        a.first.scalar_type() == torch::kFloat8_e4m3fn && b.first.scalar_type() == torch::kFloat8_e4m3fn &&
+        !c->is_set_to(d)) {
+        TORCH_CHECK(!configs, "The FP8 row-bias kernel selects its own tile");
+        return dense_fused::fp8_gemm_nt_with_bias(a, b, d, *c, recipe, recipe_a, recipe_b);
+    }
     const auto major_a = get_major_type_ab(a.first);
     const auto major_b = get_major_type_ab(b.first);
     if (fp8_requires_k_major()) {

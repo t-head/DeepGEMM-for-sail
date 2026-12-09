@@ -172,6 +172,9 @@ The wrapper accepts only these five arguments and returns BF16 by default
 or FP32 when requested. No external workspace is accepted. The native
 `deep_gemm.bf16xfp32_gemm_nt` additionally accepts optional `configs`.
 
+On Zhenwu M890P, `fp8_gemm_nt` accepts a `[1, N]` row bias for E4M3FN inputs
+with FP32 blockwise or channelwise scales. See the [scale shapes](docs/api/dense_fused.md#dense-fp8-gemm-with-row-bias).
+
 #### Experimental dense projections
 
 The following `deep_gemm.experimental` operators are supported on Zhenwu M890P.

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <torch/python.h>
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <hggc_fp8.h>
 #include "cute/tensor.hpp"
 #include "../../../jit/compiler.hpp"
@@ -140,6 +142,13 @@ public:
                                info.dense_s2_opt, is_aligned_n, info.kernel_name);
     }
 
+    struct Components {
+        static constexpr const char* extra_header = "";
+        static constexpr const char* epilogue = "CollectiveEpilogue";
+        static constexpr const char* mainloop = "CollectiveMainloop";
+    };
+
+    template <class Kernel = Components>
     static std::string generate_impl(const Args& args,
                                      const char* header = "deep_gemm/impls/ppu0015_int8_densegemm_cutlass3.cuh",
                                      const char* kernel = "cutlass::gemm::kernel::DenseGemmKernel",
@@ -154,7 +163,7 @@ public:
         const bool is_aligned_n = (shape_n % args.launch_info.block_n == 0);
         return fmt::format(R"(
 #include <{15}>
-#include <deep_gemm/common/gemm_occ_model.cuh>
+{18}#include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
@@ -239,8 +248,8 @@ using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
 using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
 using GemmKernel = {16}<
     Shape<int,int,int,int>,
-    CollectiveMainloop,
-    CollectiveEpilogue,
+    {19},
+    {20},
     TileScheduler>;
 
 // scale-A/B cp.async addresses: each stream keeps a 64-bit global address and a
@@ -275,7 +284,7 @@ __global__ void {10}(
                        is_aligned_n ? "true" : "false",
                        args.launch_info.kernel_name,
                        hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-                       header, kernel, min_blocks);
+                       header, kernel, min_blocks, Kernel::extra_header, Kernel::mainloop, Kernel::epilogue);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -686,25 +695,9 @@ using INT8BatchGemmCutlass3Runtime = INT8GemmCutlass3RuntimeT<true>;
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 // 10-element internal working config: adds warp_k and dense_s2_opt (never exposed via pybind).
 using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool, std::tuple<int, int, int>>;
-static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
-                                     const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
-                                     const torch::Tensor& out, const int& m, const int& n, const int& k,
-                                     std::optional<ConfigTuple> configs = std::nullopt,
-                                     bool has_c = false) {
-    TORCH_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous");
-    if (m == 0) {
-        return;
-    }
-    int num_sms = get_num_sms();
 
-    if (is_ppu1v5_device() && !configs.has_value() && !has_c &&
-        lhs.scalar_type() == torch::kFloat8_e4m3fn &&
-        !deep_gemm_lut::get_runtime_config(
-            m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value() &&
-        try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
-        return;
-    }
-
+static WorkConfigTuple a8w8_config(const torch::Tensor& lhs, int m, int n, int k, int num_sms,
+                                    const std::optional<ConfigTuple>& configs) {
     WorkConfigTuple selected_config;
     if (configs.has_value()) {
         // Explicit config path: unpack the 8-element public tuple; force warp_k = block_k and
@@ -729,12 +722,21 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, dense_s2_opt, sc);
     }
 
+    return selected_config;
+}
+
+// Custom PPU 1.5 launches reuse the dense arguments and own their profiling range.
+template <typename Launch = std::nullptr_t>
+static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
+                                       const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
+                                       const torch::Tensor& out, int m, int n, int k,
+                                       const WorkConfigTuple& selected_config, Launch launch = nullptr) {
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
     auto SMSIZE = std::get<0>(smem_config);
     // std::cout << "num_sms_new is " << num_sms_new << " block_m is " << block_m << " block_n is " << block_n << "
     // block_k is " << block_k << std::endl; std::cout << " warp_m is " << warp_m << " warp_n is " << warp_n << "
     // num_stages is " << num_stages << " SMSIZE is " << SMSIZE << std::endl;
-    uint32_t kNumGroups = 1;
+    constexpr int kNumGroups = 1;
     using StrideA = cute::Stride<int64_t, cute::Int<1>, int64_t>;
     using StrideB = cute::Stride<int64_t, cute::Int<1>, int64_t>;
 
@@ -808,6 +810,9 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             .kernel_params = params,
             .type_info = type_info,
         };
+        if constexpr (!std::is_same_v<Launch, std::nullptr_t>)
+            return launch(args);
+
         const auto& runtime = compiler->build_cached<PPU0015_DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
         const auto& kernel = runtime->kernel;
         int blocks_per_cu = 0;
@@ -897,6 +902,29 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         }
 
     }
+}
+
+static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
+                                     const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
+                                     const torch::Tensor& out, const int& m, const int& n, const int& k,
+                                     std::optional<ConfigTuple> configs = std::nullopt,
+                                     bool has_c = false) {
+    TORCH_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous");
+    if (m == 0) {
+        return;
+    }
+    int num_sms = get_num_sms();
+
+    if (is_ppu1v5_device() && !configs.has_value() && !has_c &&
+        lhs.scalar_type() == torch::kFloat8_e4m3fn &&
+        !deep_gemm_lut::get_runtime_config(
+            m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value() &&
+        try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
+        return;
+    }
+
+    const auto config = a8w8_config(lhs, m, n, k, num_sms, configs);
+    launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config);
 }
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,

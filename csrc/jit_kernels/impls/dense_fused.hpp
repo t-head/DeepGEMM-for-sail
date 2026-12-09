@@ -34,13 +34,24 @@ extern "C" __global__ __launch_bounds__({}, 1) void {}(AddNormArgs p) {{
 }}
 )", sizeof(Params), args.launch_args.block_dim.x, args.name, args.function);
         }
-        static_assert(std::is_same_v<Params, AddNormArgs> || std::is_same_v<Params, SwiGLUArgs>);
+        constexpr const char* type = [] {
+            if constexpr (std::is_same_v<Params, AddNormArgs>) return "AddNormArgs";
+            if constexpr (std::is_same_v<Params, SwiGLUArgs>) return "SwiGLUArgs";
+            if constexpr (std::is_same_v<Params, PrepareArgs>) return "PrepareArgs";
+            if constexpr (std::is_same_v<Params, BlockArgs>) return "BlockArgs";
+            if constexpr (std::is_same_v<Params, RepackArgs>) return "RepackArgs";
+            static_assert(std::is_same_v<Params, AddNormArgs> || std::is_same_v<Params, SwiGLUArgs> ||
+                          std::is_same_v<Params, PrepareArgs> || std::is_same_v<Params, BlockArgs> ||
+                          std::is_same_v<Params, RepackArgs>);
+        }();
+        constexpr const char* header = std::is_same_v<Params, SwiGLUArgs>
+            ? "deep_gemm/experimental/bf16_gemm_nt_with_swiglu.cuh" : "deep_gemm/impls/fp8_gemm_bias.cuh";
         return fmt::format(R"(
-#include <deep_gemm/experimental/bf16_gemm_nt_with_swiglu.cuh>
+#include <{}>
 using namespace deep_gemm::dense_fused;
-static_assert(sizeof(SwiGLUArgs) == {});
-extern "C" __global__ void {}(SwiGLUArgs p) {{ deep_gemm::dense_fused::{}(p); }}
-)", sizeof(Params), args.name, args.function);
+static_assert(sizeof({}) == {});
+extern "C" __global__ void {}({} p) {{ deep_gemm::dense_fused::{}(p); }}
+)", header, type, sizeof(Params), args.name, type, args.function);
     }
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, Args args) {
         if (get_env<int>("show_log")) {
@@ -92,7 +103,7 @@ using Tensor = torch::Tensor;
 using Pair = std::pair<Tensor, Tensor>;
 using Addend = std::optional<Tensor>;
 using Recipe = std::tuple<int, int, int>;
-using OperandRecipe = std::pair<int, int>;
+using OperandRecipe = std::tuple<int, int>;
 
 static void check_current_ppu1v5_device(const Tensor& a) {
     int device;

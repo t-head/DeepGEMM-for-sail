@@ -1,6 +1,7 @@
 import torch
 import deep_gemm as dg
 from deep_gemm.testing import calc_diff
+from deep_gemm.utils.math import ceil_div
 
 
 def check_row_bias(m, n, k, fp32=False, *, check_accuracy=True):
@@ -148,6 +149,33 @@ def check_swiglu(m, n, k, *, check_accuracy=True):
         assert calc_diff(out, expected.bfloat16()) < 1e-5
 
 
+def fp8_operand(rows, k, gran, *, scale_rows=1, check_accuracy=True):
+    """Build E4M3 values, FP32 scales and an optional dequantized reference."""
+    values = torch.randn(rows, k, device="cuda").to(torch.float8_e4m3fn)
+    shape = (ceil_div(rows, scale_rows), ceil_div(k, gran))
+    scales = torch.exp2(torch.randint(-3, 4, shape, device="cuda").float())
+    reference = None
+    if check_accuracy:
+        expanded = scales.repeat_interleave(scale_rows, 0).repeat_interleave(gran, 1)
+        reference = values.float() * expanded[:rows, :k]
+    return (values, scales), reference
+
+
+def check_fp8_bias(m, n, k, *, channelwise=False, fp32=False, check_accuracy=True):
+    """Check FP8 NT GEMM with an independent output-typed row bias."""
+    gran = k if channelwise else 128
+    a, lhs = fp8_operand(m, k, gran, check_accuracy=check_accuracy)
+    b, rhs = fp8_operand(n, k, gran, scale_rows=1 if channelwise else 128, check_accuracy=check_accuracy)
+    out = torch.empty(m, n, device="cuda", dtype=torch.float32 if fp32 else torch.bfloat16)
+    bias = torch.randn(1, n, device="cuda", dtype=out.dtype)
+    recipe = None if channelwise else (1, 128, 128)
+    dg.fp8_gemm_nt(a, b, out, c=bias, recipe=recipe)
+    if check_accuracy:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        expected = lhs @ rhs.T + bias.float()
+        assert calc_diff(out, expected.to(out.dtype)) < 1e-5
+
+
 def run_checkin(fields, *, check_accuracy=True):
     """Runs the dense GEMM case described by a parsed case-list entry.
 
@@ -164,4 +192,7 @@ def run_checkin(fields, *, check_accuracy=True):
         return check_add_norm(m, n, k, with_bias=variant == "bias_add_norm", check_accuracy=check_accuracy)
     if variant == "swiglu":
         return check_swiglu(m, n, k, check_accuracy=check_accuracy)
+    if variant == "dense_fp8_bias":
+        return check_fp8_bias(m, n, k, channelwise=bool(int(fields["channelwise"])),
+                              fp32=bool(int(fields.get("fp32_out", 0))), check_accuracy=check_accuracy)
     raise ValueError(f"Unknown DenseFused variant {variant!r}")
