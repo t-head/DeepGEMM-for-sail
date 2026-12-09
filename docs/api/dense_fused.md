@@ -40,6 +40,10 @@ scales. The operator writes the scaled NT product into contiguous BF16
 | Block-wise | `[M,K/128]` | `[ceil(N/128),K/128]` | A uses 1 × 128 blocks. B uses 128 × 128 blocks. |
 | Channel-wise | `[M,1]` | `[N,1]` | One scale per row over all of K. |
 
-The operator compacts the logical FP8 bytes of A and dispatches the same
-kernel as `fp8_gemm_nt` for the selected quantization. Pass contiguous B scales
-and contiguous A scales for channel-wise quantization.
+The operator can load A directly from its segmented layout when the base
+address is aligned to 128 bytes and the GEMM's K tile fits evenly within a
+segment. A single segment only requires the physical row stride. The direct
+path reuses the FP8 GEMM's scale processing, MMA and output stage. Inputs
+that miss the direct-load conditions are compacted before running
+`fp8_gemm_nt`. Pass contiguous B scales and contiguous A scales for
+channel-wise quantization.

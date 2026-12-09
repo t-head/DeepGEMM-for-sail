@@ -178,6 +178,7 @@ public:
         int block_m, block_n, block_k, warp_m, warp_n, num_groups, num_stages;
         std::string gemm_type, kernel_strategy, kernel_name;
         bool enable_sbo_overlap;
+        bool segmented_a = false;
     };
 
     // Main Arguments
@@ -248,9 +249,12 @@ public:
     static std::string generate_impl(const Args& args) {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
+        // Preserve the epilogue ABI by loading the GEMM header before the
+        // segmented helpers, with the same includes for both variants.
         return fmt::format(
             R"(
 #include <deep_gemm/impls/fp8_gemm.cuh>
+#include <deep_gemm/experimental/fp8_gemm_nt_segmented_k256.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{
 using namespace cute;
@@ -323,7 +327,7 @@ using ArchTag = cutlass::arch::PPU0015;
 using ElementAccumulator  = float;                                          // Element type for internal accumulation
 using ElementCompute      = float;                                          // Element type for epilogue computation
 using ElementScalar    = ElementCompute;
-using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
+using {18} = typename cutlass::gemm::collective::CollectiveBuilder<
   ArchTag, cutlass::arch::OpClassTensorOp,
   ElementA, cute::tuple<LayoutA, LayoutSFA>, AlignmentA,
   ElementB, cute::tuple<LayoutB, LayoutSFB>, AlignmentB,
@@ -333,7 +337,7 @@ using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder
   Int<STAGES>,
   cutlass::gemm::KernelAiuMultistageWithBlockWiseScale
 >::CollectiveOp;
-
+{19}
 using EpilogueDispatchPolicy = cutlass::epilogue::EpilogueSimtVectorized;
 using EpilogueTileType = cutlass::epilogue::collective::EpilogueTileAuto;
 using CollectiveEpilogueWithTsm = typename cutlass::epilogue::collective::CollectiveBuilder<
@@ -372,6 +376,7 @@ using GemmKernel = DeepGemmUniversal<
   kUseNStageKernel
 >;
 static_assert(GemmKernel::SharedStorageSize == {17}, "FP8 shared storage size differs from host");
+static_assert(sizeof(typename CollectiveEpilogue::Params) == {20}, "FP8 epilogue ABI differs from host");
 
 // scale-A cp.async address keeps a 64-bit global address and a 32-bit shared
 // address, for 3 VREGs; A/B use the AIU load path.
@@ -398,7 +403,11 @@ __global__ void {12}(
             args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.num_stages, args.launch_info.gemm_type,
             args.launch_info.kernel_strategy, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_name,
             hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-            args.launch_args.smem_size);
+            args.launch_args.smem_size,
+            args.launch_info.segmented_a ? "DenseMainloop" : "CollectiveMainloop",
+            args.launch_info.segmented_a
+                ? "using CollectiveMainloop = dense_fused::SegmentedFp8Mainloop<DenseMainloop>;\n" : "",
+            sizeof(EpilogueArgs));
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -407,10 +416,9 @@ __global__ void {12}(
 };
 
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
-static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
+static bool fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
                      const torch::Tensor& rhs_scales, const torch::Tensor& out, const int& m, const int& n,
-                     const int& k, std::optional<ConfigTuple> configs = std::nullopt) {
-    auto lhs_scales_aligned = get_mn_major_tma_aligned_tensor(lhs_scales);
+                     const int& k, std::optional<ConfigTuple> configs = std::nullopt, bool segmented_a = false) {
     int num_sms = get_num_sms();
 
     ConfigTuple selected_config;
@@ -423,6 +431,10 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     }
 
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = selected_config;
+    // A single K256 segment needs only the physical row stride.
+    const bool segmented_tiles = segmented_a && k > 256;
+    if (segmented_tiles && (block_k <= 0 || 256 % block_k != 0)) return false;
+    auto lhs_scales_aligned = get_mn_major_tma_aligned_tensor(lhs_scales);
     auto SMSIZE = std::get<0>(smem_config);
     uint32_t kNumGroups = 1;
 
@@ -436,6 +448,10 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     using LayoutSFB = decltype(ScaleConfig::deduce_layoutSFB());
     static constexpr bool kEnableMultistageOnN = false;
     auto stride_A = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, k, 1));
+    if (segmented_a) {
+        cute::get<0>(stride_A) = lhs.stride(0);
+        cute::get<2>(stride_A) = m * lhs.stride(0);
+    }
     auto stride_B = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(n, k, 1));
     auto stride_D = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, n, 1));
 
@@ -492,12 +508,13 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
 
     FP8GemmRuntime::GemmKernelParams params = FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
+    const char* kernel_name = segmented_tiles ? "fp8_deep_gemm_segmented_a" : "fp8_deep_gemm";
     auto args = FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
-                                                     "Normal", "Default", "fp8_deep_gemm", false},
+                                                     "Normal", "Default", kernel_name, false, segmented_tiles},
                                      .launch_args = {grid, block, SMSIZE},
                                      .kernel_params = params};
 
-    const auto& runtime = compiler->build_cached<FP8GemmRuntime>("fp8_deep_gemm", args);
+    const auto& runtime = compiler->build_cached<FP8GemmRuntime>(kernel_name, args);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
     HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
@@ -526,5 +543,6 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
                warp_m, warp_n, block_k, num_stages);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n", int(SMSIZE), int(numRegs), int(localSize));
     }
+    return true;
 }
 } // namespace deep_gemm

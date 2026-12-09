@@ -4,6 +4,23 @@
 
 namespace deep_gemm::dense_fused {
 
+static Tensor compact_segmented_fp8_a(const Tensor& input, int64_t m, int64_t k) {
+    if (input.is_contiguous() || reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 != 0 ||
+        m > INT_MAX || k > INT_MAX)
+        return input.contiguous().view({m, k});
+
+    auto output = torch::empty({m, k}, input.options());
+    constexpr int threads = 128, bytes_per_thread = 16;
+    const auto blocks = ceil_div(input.numel(), int64_t(threads * bytes_per_thread));
+    const auto resident_blocks = device_runtime->get_prop()->maxThreadsPerMultiProcessor / threads;
+    const auto grid = std::min(blocks, int64_t(2) * resident_blocks * get_num_sms());
+    DenseRuntime<RepackArgs, true>::run({{dim3(grid), dim3(threads), 0},
+        "compact_segmented_fp8", "compact_segmented_fp8",
+        {static_cast<const uint8_t*>(input.data_ptr()), static_cast<uint8_t*>(output.data_ptr()),
+         static_cast<int>(m), static_cast<int>(k)}});
+    return output;
+}
+
 // a and b are (FP8 E4M3FN data, FP32 scales) pairs. A is [M, S, 256] with
 // a 384-byte segment stride, B is contiguous [N, K], and K = 256 * S.
 // d is the preallocated contiguous BF16 [M, N] output for scaled A * B^T.
@@ -39,8 +56,17 @@ static void fp8_gemm_nt_segmented_k256(const Pair& a, const Pair& b, const Tenso
                 "Expected contiguous channel-wise scales or contiguous block-wise B scales");
     if (m == 0 || n == 0) return;
 
+    // AIU loads use complete 128-byte lines of the physical segment.
+    if (!a.first.is_contiguous() && reinterpret_cast<uintptr_t>(a.first.data_ptr()) % 128 == 0 &&
+        a.first.stride(0) <= INT_MAX && m <= INT_MAX && n <= INT_MAX) {
+        const bool launched = channel_wise
+            ? gemm_a8w8_per_channel_nt(a.first, a.second, b.first, b.second, d, m, n, k, std::nullopt, true)
+            : fp8_gemm(a.first, a.second, b.first, b.second, d, m, n, k, std::nullopt, true);
+        if (launched) return;
+    }
+
     // Compact the logical FP8 bytes before dispatching the standard FP8 GEMM.
-    const auto lhs = a.first.contiguous().view({m, k});
+    const auto lhs = compact_segmented_fp8_a(a.first, m, k);
     gemm::fp8_gemm_nt({lhs, a.second}, b, d, std::nullopt, std::nullopt,
                       std::nullopt, std::nullopt, "nk", false);
 }

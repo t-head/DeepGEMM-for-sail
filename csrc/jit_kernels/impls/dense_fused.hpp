@@ -8,8 +8,8 @@
 #include <deep_gemm/impls/dense_fused_args.hpp>
 
 namespace deep_gemm::dense_fused {
-template <class Params>
-struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
+template <class Params, bool IsSegmentedRepack = false>
+struct DenseRuntime : LaunchRuntime<DenseRuntime<Params, IsSegmentedRepack>> {
     struct Args {
         LaunchArgs launch_args;
         const char* name;
@@ -29,6 +29,10 @@ struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
         if constexpr (std::is_same_v<Params, RowArgs>)
             header = args.function == "swiglu" || args.function == "vector_swiglu"
                          ? "deep_gemm/experimental/bf16_gemm_nt_with_swiglu.cuh" : "deep_gemm/experimental/bf16_gemm_nt_with_add_norm.cuh";
+        if constexpr (IsSegmentedRepack) {
+            static_assert(std::is_same_v<Params, RepackArgs>);
+            header = "deep_gemm/experimental/fp8_gemm_nt_segmented_k256.cuh";
+        }
         return fmt::format(R"(
 #include <{}>
 using namespace deep_gemm::dense_fused;

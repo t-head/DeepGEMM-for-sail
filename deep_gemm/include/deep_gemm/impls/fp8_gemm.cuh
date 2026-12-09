@@ -367,7 +367,7 @@ public:
       Tensor accumulators = partition_fragment_C(tiled_mma, take<0,2>(blk_shape)); // (MMA,MMA_M,MMA_N)
       clear(accumulators);
 
-      auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gA));
+      auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gB));
       int  k_tile_count = size<2>(gA);
 
       // Perform the collective scoped MMA
