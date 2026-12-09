@@ -16,6 +16,28 @@
 
 namespace deep_gemm {
 
+// Dense GEMV kernels for decode shapes: y[M,N] = x[M,K] @ W[N,K]^T, M in {1,2},
+// all contiguous. m == 2 ops load W once for both rows (dual accumulators).
+//
+// Two properties below are load-bearing (measured; do not "simplify" without
+// re-benchmarking):
+//   - The main-loop guard keeps the trip count independent of tid_x: every
+//     thread runs the same number of unrolled iterations and the residual
+//     loop only mops up the shared `k % (ksize_ept * k_per_thread)` tail.
+//     A flat `id_k + stride <= K` guard pushes high-tid_x tails into the
+//     non-unrolled residual loop as divergent serial iterations.
+//   - The compiler's register allocator is sensitive to this source form
+//     (scalar params, results[] epilogue, NUM_X import stride, tid_x
+//     addressing): structurally equivalent rewrites land at 48 VRegs vs
+//     32-40 here (~9 occupancy points).
+//
+// Correctness notes:
+//   - dot_op converts operands to acc_type before the multiply (fp32
+//     accumulation, matching the tile path).
+//   - Out-of-range rows: BlockX >= WARP_SIZE early-returns whole warps
+//     (exited threads are discounted from the block barrier); BlockX <
+//     WARP_SIZE clamps the row instead so every lane stays alive for the
+//     0xffffffff shuffle below. The store is guarded either way.
 
 template <typename src_type, typename acc_type, int ept>
 HGGC_DEVICE_ONLY void gemv_dense_dot_op(const src_type* src_a, const src_type* src_x, acc_type& val) {
