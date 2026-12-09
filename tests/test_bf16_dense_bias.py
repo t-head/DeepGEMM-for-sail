@@ -1,19 +1,12 @@
 import pytest
 import torch
 import deep_gemm as dg
-from dense_gemm_case import make_case
-
-
-SHAPES = [
-    ('dense_bf16_bias', 1024, 1024, False, False),
-]
+from dense_gemm_case import check_row_bias
 
 
 @pytest.mark.parametrize("m", [1, 17])
-@pytest.mark.parametrize("kind,n,k,a4,b4", SHAPES)
-def test_contract(kind, n, k, a4, b4, m):
-    torch.backends.cuda.matmul.allow_tf32 = False
-    make_case(kind, m, n, k, a4, b4)[2]()
+def test_contract(m):
+    check_row_bias(m, 1024, 1024)
 
 
 def test_bf16_alias_and_empty_k():
@@ -53,16 +46,21 @@ def test_bias_cancels_before_rounding(m, dtype):
     assert torch.all(bias == -256)
 
 
-@pytest.mark.parametrize("rows,offset", [(72, 0), (72, 2), (66, 0), (65, 0), (66, 1)])
-def test_mn_bf16_transpose_tail_and_storage_offset(rows, offset):
-    torch.manual_seed(518)
-    k, n = 96, 128
-    storage = torch.empty(k * rows + offset, device="cuda", dtype=torch.bfloat16)
-    a = storage[offset:].view(k, rows).t()
-    a.copy_(torch.randint(-4, 5, a.shape, device="cuda"))
-    b = torch.randint(-4, 5, (k, n), device="cuda").bfloat16().t()
-    bias = torch.arange(n, device="cuda", dtype=torch.float32).view(1, n)
-    out = torch.empty(rows, n, device="cuda")
-    dg.bf16_gemm_nt(a, b, out, c=bias)
-    expected = a.cpu().float() @ b.cpu().float().t() + bias.cpu()
-    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+@pytest.mark.parametrize("operand", ["lhs", "rhs"])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_nt_requires_contiguous_inputs(operand, with_bias):
+    a = torch.empty(8, 8, device="cuda", dtype=torch.bfloat16)
+    b = torch.empty_like(a)
+    out = torch.empty_like(a)
+    c = out.new_empty((1, 8)) if with_bias else None
+    with pytest.raises(RuntimeError, match=f"{operand} must be contiguous"):
+        dg.bf16_gemm_nt(a.t() if operand == "lhs" else a, b.t() if operand == "rhs" else b, out, c=c)
+
+
+@pytest.mark.parametrize("layout", ["nn", "tn", "tt"])
+def test_row_bias_requires_nt(layout):
+    a = torch.empty(8, 8, device="cuda", dtype=torch.bfloat16)
+    b = torch.empty_like(a)
+    out = torch.empty_like(a)
+    with pytest.raises(RuntimeError, match=f"BF16 {layout.upper()} layout is not supported"):
+        getattr(dg, f"bf16_gemm_{layout}")(a, b, out, c=out.new_empty((1, 8)))

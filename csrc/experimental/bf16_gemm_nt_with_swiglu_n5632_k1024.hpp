@@ -23,9 +23,6 @@ static void bf16_gemm_nt_with_swiglu_n5632_k1024(const Tensor& a, const Tensor& 
     TORCH_CHECK(!overlaps(d, a) && !overlaps(d, b), "Output overlaps a projection operand");
     if (!m) return;
     const char* kind = "swiglu";
-    DgProfParam prof;
-    if (profiling_enabled()) prof.set_dense_fused_params(kind, m, n, k, current_stream());
-    auto guard = show_gemm_ut(prof);
     const auto aligned = [](const Tensor& t, unsigned bytes) {
         return reinterpret_cast<uintptr_t>(t.data_ptr()) % bytes == 0;
     };
