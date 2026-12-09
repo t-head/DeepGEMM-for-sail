@@ -1,39 +1,21 @@
 import pytest
 import torch
+
 import deep_gemm as dg
-from dense_gemm_case import make_case, packed_operand
+from experimental.segmented_inputs import make_segmented_case, segmented_fp8_inputs
 
 
-SHAPES = [
-    ('segmented_k256', 5120, 3072, False, False),
-]
+@pytest.mark.parametrize('quantization', ['blockwise', 'channelwise'])
+@pytest.mark.parametrize('m,n,k', [(1, 128, 256), (17, 144, 512), (65, 640, 1024)])
+def test_fp8_gemm_nt_segmented_k256(m, n, k, quantization):
+    make_segmented_case(m, n, k, quantization)[2]()
 
 
-@pytest.mark.parametrize("m",[1,17])
-@pytest.mark.parametrize("kind,n,k,a4,b4",SHAPES)
-def test_contract(kind,n,k,a4,b4,m):
-    torch.backends.cuda.matmul.allow_tf32 = False
-    make_case(kind,m,n,k,a4,b4)[2]()
-
-
-@pytest.mark.parametrize("kind,n,k,a4,b4", SHAPES)
-def test_partial_tile_after_full_tiles(kind,n,k,a4,b4):
-    torch.backends.cuda.matmul.allow_tf32 = False
-    make_case(kind,65,n,k,a4,b4)[2]()
-
-
-@pytest.mark.parametrize("m,n,k", [
-    (2,5120,3072), (16,14080,6144),
-    (33,25600,6144), (40,25600,6144), (48,25600,6144),
-])
-def test_segmented_k256_full_panel(m,n,k):
-    torch.backends.cuda.matmul.allow_tf32 = False
-    make_case("segmented_k256",m,n,k,exact_segmented=m<=16)[2]()
-
-
-def test_segmented_rejects_tight_pitch():
-    a, _ = packed_operand(3,256,False)
-    b, _ = packed_operand(19,256,False)
-    d = torch.empty((3,19),device="cuda",dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError,match="segmented layout"):
-        dg.experimental.fp8_gemm_nt_segmented_k256((a[0].view(3,1,256),a[1]),b,d)
+def test_segmented_rejects_packed_mxfp8_and_mixed_scale_shapes():
+    a, _, b = segmented_fp8_inputs(1, 128, 256, 'blockwise')
+    out = torch.empty(1, 128, dtype=torch.bfloat16, device='cuda')
+    packed = torch.zeros_like(a[1], dtype=torch.int32)
+    with pytest.raises(RuntimeError, match='FP32 block-wise or channel-wise scales'):
+        dg.experimental.fp8_gemm_nt_segmented_k256((a[0], packed), b, out)
+    with pytest.raises(RuntimeError, match='Invalid block-wise or channel-wise'):
+        dg.experimental.fp8_gemm_nt_segmented_k256((a[0], a[1][:, :1]), b, out)

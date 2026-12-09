@@ -285,7 +285,6 @@ public:
             const bool use_warp_interleaving =
                 (name.find("fp8_grouped_deep_gemm") != std::string::npos) ||
                 (name.find("fp8_deep_gemm") != std::string::npos) ||
-                (name == "fp8_segmented_k32") ||
                 (name.find("fp8_blockwise_mega_moe_dispatch_gemm1") != std::string::npos) ||
                 is_blockwise_scatter ||
                 (name.find("mqa_logits") != std::string::npos &&
@@ -411,7 +410,6 @@ public:
                 const bool use_warp_interleaving =
                     (name.find("fp8_grouped_deep_gemm") != std::string::npos) ||
                     (name.find("fp8_deep_gemm") != std::string::npos) ||
-                (name == "fp8_segmented_k32") ||
                     (name.find("fp8_blockwise_mega_moe_dispatch_gemm1") != std::string::npos) ||
                     is_blockwise_scatter ||
                     (name.find("mqa_logits") != std::string::npos &&

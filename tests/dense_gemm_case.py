@@ -1,7 +1,6 @@
 
 import torch
 import deep_gemm as dg
-from experimental.segmented_accuracy import assert_fp8_close
 
 
 def packed_operand(rows, k, fp4, gran=32):
@@ -29,26 +28,23 @@ def packed_operand(rows, k, fp4, gran=32):
 
 def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True,
               exact_segmented=True):
+    if kind in ("segmented_k256_blockwise", "segmented_k256_channelwise"):
+        from experimental.segmented_inputs import make_segmented_case
+
+        return make_segmented_case(m, n, k, kind.removeprefix("segmented_k256_"))
     opts = dict(device="cuda", dtype=torch.bfloat16)
     size_n = n // 2 if kind == "swiglu" else n
     out = torch.empty(m,size_n,device="cuda",dtype=torch.float32 if fp32 else torch.bfloat16)
     bias = torch.randn(1,n,device="cuda",dtype=out.dtype)
     arrays = [out]
     reset = lambda: None
-    if kind in ("raw_scaled_gemm","segmented_k256"):
+    if kind == "raw_scaled_gemm":
         a, x = packed_operand(m,k,a4)
         b, w = packed_operand(n,k,b4)
         arrays.extend((*a,*b))
-        if kind == "segmented_k256":
-            s = k // 256
-            storage = torch.full((m,s,384),float("nan"),device="cuda",dtype=a[0].dtype)
-            segmented = storage[:,:,:256]
-            segmented.copy_(a[0].view(m,s,256))
-            run = lambda: dg.experimental.fp8_gemm_nt_segmented_k256((segmented,a[1]),b,out)
-        else:
-            if with_c:
-                arrays.append(bias)
-            run = lambda: dg.fp8_fp4_gemm_nt(a,b,out,c=bias if with_c else None,recipe=(1,1,32))
+        if with_c:
+            arrays.append(bias)
+        run = lambda: dg.fp8_fp4_gemm_nt(a,b,out,c=bias if with_c else None,recipe=(1,1,32))
         ref = x @ w.T
         if kind == "raw_scaled_gemm" and with_c:
             ref += bias.float()
@@ -86,21 +82,12 @@ def make_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True,
             target = target.to(actual.dtype).float()
             actual = actual.float()
             error = (actual-target).square().sum()/(actual.square()+target.square()).sum().clamp_min(1e-20)
-            if kind == "segmented_k256":
-                assert_fp8_close(actual, target)
-            else:
-                assert error.item() < 1e-5, (kind,m,n,k,error.item())
+            assert error.item() < 1e-5, (kind,m,n,k,error.item())
         reset()
         run()
         compare(out,ref)
         if kind in ("add_norm","bias_add_norm"):
             compare(residual,r)
-        if kind == "segmented_k256" and exact_segmented:
-            expected = torch.empty_like(out)
-            dg.fp8_fp4_gemm_nt(a,b,expected,c=None,recipe=(1,1,32))
-            # Layout equivalence uses the same Sail FP8 value criterion.
-            # It does not require identical floating-point accumulation order.
-            compare(out,expected)
     return run, reset, check, sum(t.numel()*t.element_size() for t in arrays)
 
 

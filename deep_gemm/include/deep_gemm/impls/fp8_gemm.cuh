@@ -99,7 +99,6 @@ public:
   using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
 
   using LayoutSFA  =  typename CollectiveMainloop::LayoutSFA;
-  using LayoutSFB  =  typename CollectiveMainloop::LayoutSFB;
   static constexpr uint32_t MaxThreadsPerBlock = CUTE_STATIC_V(size(TiledMma{}));
 
   static constexpr uint32_t MinBlocksPerMultiprocessor = 1;
@@ -333,21 +332,17 @@ public:
       }
       const ElementB* ptr_B = weight_base + offset_b;
       const ElementScale* ptr_scale_A = reinterpret_cast<const ElementScale*>(params.mainloop.ptr_scale_A) + offset_scalea;
-      constexpr int scale_n = size<0,0>(LayoutSFB{});
-      constexpr int scale_k = size<1,0>(LayoutSFA{});
+      // Each expert owns ceil(N/128) * ceil(K/128) scale blocks.
       const auto expert_idx = scale_offset_b / (int64_t(N) * int64_t(K));
-      const auto scale_stride_b = int64_t(cute::ceil_div(N, scale_n)) * cute::ceil_div(K, scale_k);
+      const auto scale_stride_b = int64_t(cute::ceil_div(N, 128)) * cute::ceil_div(K, 128);
       const ElementScale* ptr_scale_B = scale_base + expert_idx * scale_stride_b;
       auto mk_layout = make_layout(
         make_shape(make_shape(Int<1>{}, M),
-                  make_shape(Int<scale_k>{}, cute::ceil_div(K, scale_k))),
+                  make_shape(Int<128>{}, cute::ceil_div(K, 128))),
         strides
       );
       LayoutSFA layout_SFA = make_layout(append(shape(mk_layout), L), append(stride(mk_layout), size(filter_zeros(mk_layout))));
 
-#if defined(CUTLASS_PPU_SEGMENTED_K32) && CUTLASS_PPU_SEGMENTED_K32
-      layout_SFA = params.mainloop.layout_SFA;
-#endif
       auto blk_coord_mnkl = make_coord(m_coord, n_coord, _, l_coord);
       CollectiveMainloop collective_mainloop;
       // update actual global ptr offset
@@ -372,13 +367,8 @@ public:
       Tensor accumulators = partition_fragment_C(tiled_mma, take<0,2>(blk_shape)); // (MMA,MMA_M,MMA_N)
       clear(accumulators);
 
-#if defined(CUTLASS_PPU_SEGMENTED_K32) && CUTLASS_PPU_SEGMENTED_K32
-      auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gB));
-      int  k_tile_count = size<2>(gB);
-#else
       auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gA));
       int  k_tile_count = size<2>(gA);
-#endif
 
       // Perform the collective scoped MMA
       collective_mainloop(

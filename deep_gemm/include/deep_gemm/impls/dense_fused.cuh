@@ -244,61 +244,6 @@ struct SafeScaleRange {
 // One shuffle transposes the packed words before four-way exponent expansion;
 // each output lane writes sixteen contiguous bytes. CheckReuse=false needs
 // no TSM or CTA barrier. CheckReuse=true adds one CTA vote after the scan.
-template<bool CheckReuse>
-__device__ void prepare_segmented_k32_scales(K32ScalesArgs p) {
-    const int lane=threadIdx.x%32,warp=threadIdx.x/32,ba=(p.m+31)/32;
-    const bool left=int(blockIdx.x)<ba;
-    const int row0=(left?int(blockIdx.x):int(blockIdx.x)-ba)*32;
-    const int rows=left?p.m:p.n,groups=p.k/32;
-    const Scales sf=left?p.sa:p.sb;
-    using V=cutlass::AlignedArray<float,4,16>;
-    bool safe=true;
-    #pragma unroll
-    for(int tile=0;tile<4;++tile) {
-        if(left) {
-            const int row=row0+lane,word=int(blockIdx.y)*16+tile*4+warp;
-            if(row<rows && word<p.k/128) {
-                const uint32_t q=scale_word(sf,row,word);
-                #pragma unroll
-                for(int j=0;j<4;++j) {
-                    if constexpr(CheckReuse) safe &= (((q>>(8*j))&255u)-73u)<=104u;
-                    p.scale_a[int64_t(word*4+j)*p.aligned_m+row]=exponent_scale(q,j);
-                }
-            }
-        } else {
-            const int inrow=row0+warp*8+lane%8,inword=int(blockIdx.y)*16+tile*4+lane/8;
-            uint32_t q=0;
-            if(inrow<rows && inword<p.k/128) {
-                q=scale_word(sf,inrow,inword);
-                // Validate equality on current tensor values, not shape or
-                // quantizer provenance. Any unequal row retains original math.
-                if constexpr(CheckReuse) safe &= q==scale_word(sf,row0,inword);
-            }
-            // All lanes participate, including zero-filled tail words.
-            q=__shfl_sync(0xffffffffu,q,(lane%4)*8+lane/4);
-            const int row=row0+warp*8+lane/4,word=int(blockIdx.y)*16+tile*4+lane%4;
-            if(row<rows && word<p.k/128) {
-                V v;
-                #pragma unroll
-                for(int j=0;j<4;++j) {
-                    if constexpr(CheckReuse) safe &= (((q>>(8*j))&255u)-73u)<=104u;
-                    v[j]=exponent_scale(q,j);
-                }
-                *reinterpret_cast<V*>(p.scale_b+int64_t(row)*groups+word*4)=v;
-            }
-        }
-    }
-    if constexpr(CheckReuse) {
-        const int unsafe=__syncthreads_or(!safe);
-        if (threadIdx.x==0) {
-            auto flags=reinterpret_cast<uint32_t*>(p.scale_a+int64_t(groups)*p.aligned_m);
-            flags[int64_t(blockIdx.x)*gridDim.y+blockIdx.y]=uint32_t(unsafe);
-        }
-    }
-}
-
-// Each warp writes a contiguous BF16 row. Eight values per lane match a
-// 16-byte output vector and the segmented operand's 256-element payload.
 template <bool FP4, bool Segmented, bool General>
 __device__ void expand_scaled_operand(OperandArgs p, int block) {
     const SafeScaleRange<FP4> range(p.k);

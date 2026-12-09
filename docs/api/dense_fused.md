@@ -28,4 +28,16 @@ The raw `fp8_fp4_gemm_nt` entry and its transpose variants also accept signed-in
 
 ## `experimental.fp8_gemm_nt_segmented_k256`
 
-Consumes E4M3FN `A[M,S,256]` with strides `(384S,384,1)`, `B[N,256S]` and packed MN-major per-row K32 UE8M0 scales on both sides. Requires `S>0`, writes BF16 `D[M,N]`, and preserves the K32 input contract during internal reblocking and repair.
+On Zhenwu M890P, pass `a=(A, scale_a)` and `b=(B, scale_b)` with E4M3FN
+`A[M,S,256]` at strides `(384*S,384,1)`, contiguous `B[N,256*S]`, and FP32
+scales. The operator writes the scaled NT product into contiguous BF16
+`D[M,N]`. Quantization is selected by the two scale shapes.
+
+| Quantization | `scale_a` | `scale_b` | Scale coverage |
+| --- | --- | --- | --- |
+| Block-wise | `[M,K/128]` | `[ceil(N/128),K/128]` | A uses 1 × 128 blocks. B uses 128 × 128 blocks. |
+| Channel-wise | `[M,1]` | `[N,1]` | One scale per row over all of K. |
+
+The operator compacts the logical FP8 bytes of A and dispatches the same
+kernel as `fp8_gemm_nt` for the selected quantization. Pass contiguous B scales
+and contiguous A scales for channel-wise quantization.
