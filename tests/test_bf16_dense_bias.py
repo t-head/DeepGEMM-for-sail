@@ -28,7 +28,7 @@ def test_bf16_empty_columns():
     dg.bf16_gemm_nt(a, a.new_empty((0, 32)), a.new_empty((3, 0)), c=a.new_empty((1, 0)))
 
 
-@pytest.mark.parametrize("m", [1, 65])
+@pytest.mark.parametrize("m", [1, 2, 65])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_bias_cancels_before_rounding(m, dtype):
     # Odd N exercises the predicated fragment store. 256.25 would round to
@@ -44,6 +44,25 @@ def test_bias_cancels_before_rounding(m, dtype):
     dg.bf16_gemm_nt(a, b, d, c=bias)
     assert torch.equal(d, (a[:, 1:2].float()*b[:, 1].float()).to(dtype))
     assert torch.all(bias == -256)
+
+
+@pytest.mark.parametrize("k", [0, 128])
+@pytest.mark.parametrize("n", [1, 97])
+def test_bias_and_matrix_c_addressing(k, n):
+    # M=2 takes the separate bias epilogue. Give the source nonzero offsets and
+    # distinct values so row/column addressing and accidental writes are visible.
+    m = 2
+    a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.ones(n, k, device="cuda", dtype=torch.bfloat16)
+    d = torch.empty(m, n, device="cuda", dtype=torch.float32)
+    storage = torch.arange(m * (n + 2), device="cuda", dtype=d.dtype).view(m, n + 2)
+    matrix = storage[:, 1:n + 1]
+    for c in (matrix[:1], matrix):
+        dg.bf16_gemm_nt(a, b, d, c=c)
+        torch.testing.assert_close(d, torch.zeros_like(d) + k + c, rtol=0, atol=0)
+    d.copy_(matrix)
+    dg.bf16_gemm_nt(a, b, d, c=d)
+    torch.testing.assert_close(d, matrix + k, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("operand", ["lhs", "rhs"])

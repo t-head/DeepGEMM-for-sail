@@ -99,7 +99,7 @@ static int check_k_grouped_args(const std::optional<std::vector<int>>& ks_cpu,
 void bf16_gemm_nt(const torch::Tensor& a,
                   const torch::Tensor& b,
                   const torch::Tensor& d,
-                  std::optional<torch::Tensor> c,
+                  const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     TORCH_CHECK(a.dim() == 2 && b.dim() == 2 && d.dim() == 2, "BF16 dense GEMM requires rank-2 tensors");
@@ -139,9 +139,6 @@ void bf16_gemm_nt(const torch::Tensor& a,
                     "C and D sharing the same address must have the same strides");
         TORCH_CHECK(c->data_ptr() == d.data_ptr() || is_contiguous_output_disjoint(d, *c),
                     "BF16 GEMM C/D must be disjoint or exactly aliased");
-        // A zero row stride broadcasts in both the native and TensorIterator epilogues.
-        if (row_bias && m != 1)
-            c = c->expand_as(d);
     }
     if (m == 0 || n == 0) return;
     if (k == 0) {
