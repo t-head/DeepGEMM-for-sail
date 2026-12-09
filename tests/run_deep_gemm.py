@@ -25,7 +25,7 @@ def device_version_supported(one_case):
     if (gemm_type in ('DenseGemm', 'Normal') and one_case.get('layout') in ('nn', 'tn', 'tt')
             and get_arch_version() != 89):
         return False, 'Transposed BF16 dense layouts require M890'
-    if gemm_type in ('V41fQkvLora', 'V41fWvOProj', 'MegaHC') and get_arch_version() != 89:
+    if gemm_type in ('V41fQkvLora', 'V41fWvOProj', 'MegaHC', 'DenseFused') and get_arch_version() != 89:
         return False, f'{gemm_type} requires M890'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):
         return False, 'BF16xFP32 requires a supported PPU architecture'
@@ -120,6 +120,9 @@ def run_gemm_reduce_scatter(args):
 
 
 def call_test_func(gemm_type, func_args):
+    if gemm_type == "DenseFused":
+        from dense_gemm_case import run_checkin
+        return run_checkin(func_args, check_accuracy=get_acc_check())
     supported_call_funcs = {
         "KGroupedContiguous": test_k_grouped_gemm_contiguous,
         "KGroupedNopad": test_k_grouped_gemm_nopad,
