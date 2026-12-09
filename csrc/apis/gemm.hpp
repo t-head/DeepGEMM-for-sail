@@ -10,6 +10,7 @@
 #include "../jit_kernels/impls/ppuxx_layout.hpp"
 
 #include "../jit_kernels/impls/bf16_gemm.hpp"
+#include "../jit_kernels/impls/dense_fused.hpp"
 #include "../jit_kernels/impls/bf16xfp32_gemm.hpp"
 #include "../jit_kernels/impls/fp32_gemm.hpp"
 #include "../jit_kernels/impls/int8_gemm.hpp"
@@ -2258,10 +2259,6 @@ static void register_apis(pybind11::module_& m) {
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("m_indices"),
           py::arg("m_rows") = std::nullopt, py::arg("configs") = std::nullopt);
     // FP8 GEMMs
-    m.def("fp8_gemm_nt", &fp8_gemm_nt, py::arg("a"), py::arg("b"), py::arg("d"),
-          py::arg("c") = std::nullopt,
-          py::arg("recipe") = std::nullopt, py::arg("recipe_a") = std::nullopt, py::arg("recipe_b") = std::nullopt,
-          py::arg("compiled_dims") = "nk", py::arg("disable_ue8m0_cast") = false, py::arg("configs") = std::nullopt);
     m.def("fp8_gemm_nn", &fp8_gemm_nn, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt,
           py::arg("recipe") = std::nullopt, py::arg("recipe_a") = std::nullopt, py::arg("recipe_b") = std::nullopt,
@@ -2452,6 +2449,53 @@ independent of execution. See docs/api/nvfp4_w4a8.md for examples.
           py::arg("perchannel_quant") = false, py::arg("config") = std::nullopt,
           py::arg("enable_act_and_quant_fusing") = false, py::kw_only(),
           py::arg("lhs_scale_group_size") = 0, py::arg("rhs_scale_block_size") = 0);
+    using dense_fused::Addend;
+    using dense_fused::OperandRecipe;
+    using dense_fused::Pair;
+    using dense_fused::Recipe;
+    using dense_fused::Tensor;
+    using dense_fused::raw_gemm;
+    // Dispatches (values, scales) pairs `a` and `b` to NT GEMM, writing `d`
+    // with optional addend `c`. The row-bias path selects its own tile and
+    // uses FP32 Blockwise or Channelwise scales. `recipe` describes shared scale
+    // groups; `ra` and `rb` specify separate groups. Other inputs forward
+    // `dims`, `disable_ue8m0_cast`, and `configs` to standard FP8 GEMM.
+    m.def("fp8_gemm_nt", [](const Pair& a, const Pair& b, const Tensor& d, const Addend& c,
+          const std::optional<Recipe>& recipe, const std::optional<OperandRecipe>& ra,
+          const std::optional<OperandRecipe>& rb, const std::string& dims, bool disable_ue8m0_cast,
+          const std::optional<gemm::ConfigTuple>& configs) {
+              if (!c || c->dim() != 2 || c->size(0) != 1 || !is_ppu1v5_device() ||
+                  a.first.scalar_type() != torch::kFloat8_e4m3fn || b.first.scalar_type() != torch::kFloat8_e4m3fn) {
+                  gemm::fp8_gemm_nt(a, b, d, c, recipe, ra, rb, dims, disable_ue8m0_cast, configs);
+                  return;
+              }
+              TORCH_CHECK(!configs, "The FP8 row-bias kernel selects its own tile");
+              raw_gemm(a, b, d, c, recipe, ra, rb, false);
+          }, py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c") = std::nullopt,
+          py::arg("recipe") = std::nullopt, py::arg("recipe_a") = std::nullopt, py::arg("recipe_b") = std::nullopt,
+          py::arg("compiled_dims") = "nk", py::arg("disable_ue8m0_cast") = false, py::arg("configs") = std::nullopt);
+    // The two APIs share the three-argument form. Only prepared W4FA8 uses
+    // unsigned-byte weights; its configs and inv_scale keywords stay on the original overload.
+    // Raw FP32 factors are consumed directly, without rounding them to UE8M0.
+    // Writes the raw NT product of (values, scales) pairs `a` and `b` into `d`,
+    // adding optional `c`. Scale groups come from `recipe` or per-operand `ra`
+    // and `rb`. The raw overload reads the supplied scale encoding regardless
+    // of disable_ue8m0_cast and requires both `alpha` and `epilogue` to be
+    // None.
+    m.def("fp8_fp4_gemm_nt", [](const Pair& a, const Pair& b, const Tensor& d, const Addend& c,
+          const std::optional<Recipe>& recipe, const std::optional<OperandRecipe>& ra,
+          const std::optional<OperandRecipe>& rb, bool /*disable_ue8m0_cast*/,
+          const std::optional<double>& alpha, const py::object& epilogue) {
+              TORCH_CHECK(!alpha && epilogue.is_none(), "This dense entry supports the default epilogue");
+              if (b.first.scalar_type() == torch::kUInt8 && !c && !recipe && !ra && !rb) {
+                  gemm::fp8_fp4_gemm_nt(a, b, d);
+                  return;
+              }
+              raw_gemm(a, b, d, c, recipe, ra, rb, false);
+          }, py::prepend(),
+          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c") = std::nullopt, py::arg("recipe") = std::nullopt,
+          py::arg("recipe_a") = std::nullopt, py::arg("recipe_b") = std::nullopt, py::kw_only(),
+          py::arg("disable_ue8m0_cast") = false, py::arg("alpha") = std::nullopt, py::arg("epilogue") = py::none());
     // acBLASLt GEMMs
     m.def("acblaslt_gemm_nt", &acblaslt_gemm_nt,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c") = std::nullopt);

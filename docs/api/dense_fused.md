@@ -21,3 +21,19 @@ The upstream entry encodes `N1024_K2816` in its name. Callers migrating an upstr
 ## BF16 GEMM with SwiGLU
 
 `experimental.bf16_gemm_nt_with_swiglu(a, b, d)` consumes contiguous BF16 `a[M,1024]` and `b[5632,1024]`. The first 2816 weight rows are the gate and the second 2816 are the up projection. The output `d[M,2816]` is contiguous BF16, preallocated and disjoint from both inputs. Both accumulations and the SwiGLU operation are FP32 before writing BF16. The same call handles misaligned contiguous storage using the scalar-load kernel. Empty M performs no work. The upstream fixed-shape entry names the 5632 weight rows and K1024 explicitly.
+
+## Dense FP8 GEMM with row bias
+
+On Zhenwu M890P, `fp8_gemm_nt` accepts a contiguous independent `c[1,N]` for E4M3FN inputs. The raw `fp8_fp4_gemm_nt` entry in this layer accepts E4M3FN `(values, scales)` pairs and supports row bias, full C, or no C. The output and C share BF16 or FP32 dtype. The only supported raw alpha and epilogue are their defaults. The Python NN/TN/TT wrappers convert the logical layouts to NT before executing.
+
+For FP8 × FP8 row bias, both scales must be FP32. Blockwise uses A scales
+`[M, ceil(K/128)]` and B scales `[ceil(N/128), ceil(K/128)]` with the
+default recipe or `recipe=(1, 128, 128)`. Channelwise uses `[M, 1]` and
+`[N, 1]` with the recipe arguments omitted. These same restrictions apply
+to FP8 pairs passed through the raw entry and its layout wrappers.
+
+Raw calls with no C or a full C retain K32 and K128 groups with packed UE8M0
+or FP32 scales. A shared recipe specifies (A rows, B rows, K elements), and
+per-operand recipes specify (rows, K elements).
+
+A `DenseFused` record includes the two scale encodings and group sizes, the logical shape, output dtype, and the presence of row bias. Replay generates synthetic operands for dense K-major inputs. Full C, exact aliasing, strided operands and outputs, and MN-major repacking require separate tests. FP32 scale tensors must describe the logical quantized values. Any upstream-compatible caller must select the PPU-supported recipe and dtype combination.
