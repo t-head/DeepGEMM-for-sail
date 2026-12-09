@@ -148,12 +148,12 @@ void bf16_gemm_nt(const torch::Tensor& a,
         const auto flat_a = a.is_contiguous() ? a : a.t();
         const auto flat_b = b.is_contiguous() ? b : b.t();
         TORCH_CHECK(flat_a.is_contiguous() && flat_b.is_contiguous(), "expected a dense K-major or MN-major operand");
-        TORCH_CHECK(is_contiguous_output_disjoint(d,flat_a) && is_contiguous_output_disjoint(d,flat_b),
+        TORCH_CHECK(is_contiguous_output_disjoint(d, flat_a) && is_contiguous_output_disjoint(d, flat_b),
                     "GEMM output must not overlap an input");
         bf16_gemm_nt(bf16_k_major(a), bf16_k_major(b), d, c, compiled_dims, configs);
         return;
     }
-    TORCH_CHECK(is_contiguous_output_disjoint(d,a) && is_contiguous_output_disjoint(d,b),
+    TORCH_CHECK(is_contiguous_output_disjoint(d, a) && is_contiguous_output_disjoint(d, b),
                 "GEMM output must not overlap an input");
     auto addend = c;
     if (c.has_value()) {
@@ -216,7 +216,7 @@ void bf16_gemm_nn(const torch::Tensor& a,
                   const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
-    bf16_gemm_nt(a,b.t(),d,c,compiled_dims,configs);
+    bf16_gemm_nt(a, b.t(), d, c, compiled_dims, configs);
 }
 
 void bf16_gemm_tn(const torch::Tensor& a,
@@ -225,7 +225,7 @@ void bf16_gemm_tn(const torch::Tensor& a,
                   const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
-    bf16_gemm_nt(a.t(),b.t(),d,c,compiled_dims,configs);
+    bf16_gemm_nt(a.t(), b.t(), d, c, compiled_dims, configs);
 }
 
 void bf16_gemm_tt(const torch::Tensor& a,
@@ -234,7 +234,7 @@ void bf16_gemm_tt(const torch::Tensor& a,
                   const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
-    bf16_gemm_nt(a.t(),b,d,c,compiled_dims,configs);
+    bf16_gemm_nt(a.t(), b, d, c, compiled_dims, configs);
 }
 
 // -----------------------------------------------------------------------------
@@ -2208,20 +2208,20 @@ static void register_apis(pybind11::module_& m) {
     m.def("gemm_fp32_fp32_fp32_nt", &gemm_fp32_fp32_fp32_nt,
           py::arg("a"), py::arg("b"), py::arg("d"));
     auto bind_bf16 = [&](const char* name, decltype(&bf16_gemm_nt) fn) {
-        m.def(name,[fn](const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
+        m.def(name, [fn](const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
                        const std::optional<torch::Tensor>& c, const std::string& dims,
                        const std::optional<ConfigTuple>& cfg, const std::optional<double>& alpha,
                        const py::object& epilogue) {
-            check_dense_epilogue(alpha,epilogue);
-            fn(a,b,d,c,dims,cfg);
-        },py::arg("a"),py::arg("b"),py::arg("d"),py::arg("c")=std::nullopt,
-          py::arg("compiled_dims")="nk",py::arg("configs")=std::nullopt,py::kw_only(),
-          py::arg("alpha")=std::nullopt,py::arg("epilogue")=py::none());
+            check_dense_epilogue(alpha, epilogue);
+            fn(a, b, d, c, dims, cfg);
+        }, py::arg("a"), py::arg("b"), py::arg("d"), py::arg("c")=std::nullopt,
+          py::arg("compiled_dims")="nk", py::arg("configs")=std::nullopt, py::kw_only(),
+          py::arg("alpha")=std::nullopt, py::arg("epilogue")=py::none());
     };
-    bind_bf16("bf16_gemm_nt",&bf16_gemm_nt);
-    bind_bf16("bf16_gemm_nn",&bf16_gemm_nn);
-    bind_bf16("bf16_gemm_tn",&bf16_gemm_tn);
-    bind_bf16("bf16_gemm_tt",&bf16_gemm_tt);
+    bind_bf16("bf16_gemm_nt", &bf16_gemm_nt);
+    bind_bf16("bf16_gemm_nn", &bf16_gemm_nn);
+    bind_bf16("bf16_gemm_tn", &bf16_gemm_tn);
+    bind_bf16("bf16_gemm_tt", &bf16_gemm_tt);
     // BF16 x FP32 dense GEMM
     m.def("bf16xfp32_gemm_nt", &bf16xfp32_gemm_nt, py::arg("x"), py::arg("w_high"),
           py::arg("w_low"), py::arg("scale"), py::arg("use_fp32_output") = false,
