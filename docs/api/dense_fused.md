@@ -48,3 +48,16 @@ run in FP32 before conversion to BF16 `d[M, 2816]`.
 
 Use contiguous BF16 tensors and keep `d` disjoint from both inputs.
 Resolve lazy negative views before calling. `M = 0` performs no work.
+
+## Dense FP8 GEMM with row bias
+
+`fp8_gemm_nt((a, sa), (b, sb), d, c=bias)` takes E4M3FN `a[M, K]` and
+`b[N, K]`, with `K` a multiple of 32. The contiguous `bias[1, N]` must match
+the BF16 or FP32 dtype of `d[M, N]` and be disjoint from it. Omit `configs` when using row bias.
+
+Use FP32 scales for both operands.
+
+| Scheme | A scales | B scales | Recipe |
+| --- | --- | --- | --- |
+| Blockwise | `[M, ceil(K/128)]` | `[ceil(N/128), ceil(K/128)]` | Omit or pass `recipe=(1, 128, 128)` |
+| Channelwise | `[M, 1]` | `[N, 1]` | Omit all recipe arguments |
