@@ -1039,5 +1039,6 @@ This code repository is released under [the MIT License](LICENSE).
 - `experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024` on Zhenwu M890P.
 - `experimental.bf16_gemm_nt_with_swiglu_n5632_k1024` on Zhenwu M890P.
 - Dense FP8 GEMM with row bias on Zhenwu M890P.
+- Dense FP4 GEMM with row bias on Zhenwu M890P.
 
 [Input, output, and scale contracts](docs/api/dense_fused.md).

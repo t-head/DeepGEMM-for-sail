@@ -111,7 +111,9 @@ static void prepared_product(const Tensor& x, const Tensor& w, const Tensor& d,
     const auto prepare = fmt::format("prepare_operands<{}, {}, {}, {}>",a4,b4,segmented,general_scales);
     DenseRuntime<PrepareArgs>::run({{dim3(blocks_a+ceil_div(args.n,rows_per_block)),dim3(128),0},
                                     "prepare_scaled_operands",prepare,prep});
-    // BF16 preparation preserves the input within the checked scale range.
+    // Long dependent native FP4 accumulations can drift when later K32
+    // slices are tiny. BF16 input preparation is exact in the checked
+    // range and keeps the full dot and bias on the FP32 accumulation path.
     const auto bias = c ? Addend{c->expand_as(d)} : std::nullopt;
     bf16_gemm(lhs,rhs,d,args.m,args.n,args.k,std::nullopt,bias);
     const auto output = d.scalar_type() == torch::kFloat ? "float" : "BF16";
@@ -129,17 +131,24 @@ static void prepared_product(const Tensor& x, const Tensor& w, const Tensor& d,
                                    "repair_scaled_tiles",fn,args});
 }
 
-static Tensor k_major_operand(const Tensor& t) {
-    if (t.stride(-1) == 1) return t;
-    TORCH_CHECK(t.dim() == 2 && t.t().is_contiguous(), "Expected a K-major or dense MN-major operand");
-    TORCH_CHECK(t.size(0) <= INT_MAX - 64 && t.size(1) <= INT_MAX - 64, "MN-major dimensions too large");
-    const int rows = int(t.size(0)), k = int(t.size(1));
-    if (rows % 4 || k % 4 || reinterpret_cast<uintptr_t>(t.data_ptr()) % 4) return t.contiguous();
-    auto packed = torch::empty({rows,k}, t.options());
+static Tensor k_major_operand(const Tensor& t, bool fp4) {
+    if (t.stride(-1)==1) return t;
+    TORCH_CHECK(t.dim()==2 && t.t().is_contiguous(), "Expected a K-major or dense MN-major operand");
+    TORCH_CHECK(!fp4 || t.size(1)%2==0, "MN-major E2M1 needs even K");
+    const int elements_per_byte = fp4 ? 2 : 1;
+    TORCH_CHECK(t.size(0)<=(INT_MAX-64)/elements_per_byte && t.size(1)<=INT_MAX-64,
+                "MN-major dimensions too large");
+    const int rows=int(elements_per_byte*t.size(0)), k=int(t.size(1));
+    const int elements_per_word = 4*elements_per_byte;
+    const bool words = rows%elements_per_word==0 && k%elements_per_word==0 &&
+                       reinterpret_cast<uintptr_t>(t.data_ptr())%4==0;
+    if (!fp4 && !words) return t.contiguous();
+    auto packed=torch::empty({rows,k/elements_per_byte},t.options());
     if (packed.numel()) {
-        RepackArgs args{static_cast<const uint8_t*>(t.data_ptr()), static_cast<uint8_t*>(packed.data_ptr()), rows, k};
-        DenseRuntime<RepackArgs>::run({{dim3(ceil_div(k,64), std::min(65535,ceil_div(rows,64))),dim3(256),0},
-                                      "transpose_mn_e4m3", "transpose_mn_words<false>", args});
+        RepackArgs args{static_cast<const uint8_t*>(t.data_ptr()),static_cast<uint8_t*>(packed.data_ptr()),rows,k};
+        const auto fn = words ? (fp4 ? "transpose_mn_words<true>" : "transpose_mn_words<false>") : "repack_mn_e2m1";
+        DenseRuntime<RepackArgs>::run({{dim3(ceil_div(k,64),std::min(65535,ceil_div(rows,64))),dim3(256),0},
+                                       fp4 ? "repack_mn_e2m1" : "transpose_mn_e4m3",fn,args});
     }
     return packed;
 }
@@ -151,14 +160,14 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     TORCH_INTERNAL_ASSERT(!segmented);
     check_board(a.first);
     TORCH_CHECK(a.first.dim() == (segmented ? 3 : 2) && b.first.dim() == 2 && d.dim() == 2, "Invalid GEMM tensor ranks");
-    constexpr bool a4 = false, b4 = false;
+    const bool a4 = a.first.scalar_type() == torch::kInt8, b4 = b.first.scalar_type() == torch::kInt8;
     for (const auto& t : {b.first, a.second, b.second, d})
         TORCH_CHECK(t.device() == a.first.device(), "GEMM operands must share a device");
-    TORCH_CHECK(a.first.scalar_type() == torch::kFloat8_e4m3fn &&
-                b.first.scalar_type() == torch::kFloat8_e4m3fn, "Expected E4M3FN operands");
+    TORCH_CHECK((a4 || a.first.scalar_type() == torch::kFloat8_e4m3fn) &&
+                (b4 || b.first.scalar_type() == torch::kFloat8_e4m3fn), "Expected E4M3FN or packed E2M1 int8");
     TORCH_CHECK(!overlaps(d,a.first) && !overlaps(d,b.first), "Output overlaps an input");
-    const auto x = segmented ? a.first : k_major_operand(a.first);
-    const auto w = segmented ? b.first : k_major_operand(b.first);
+    const auto x = segmented ? a.first : k_major_operand(a.first,a4);
+    const auto w = segmented ? b.first : k_major_operand(b.first,b4);
     const auto m = x.size(0), n = w.size(0), k = w.size(1) * (b4 ? 2 : 1);
     TORCH_CHECK(m <= int64_t(65535) * 16 && n <= INT_MAX-64 && k <= INT_MAX-32 && k % 32 == 0,
                 "Unsupported GEMM dimensions for the 2D launch grid");
@@ -222,6 +231,19 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     if (small_grid_split) {
         const auto fn = fmt::format("packed_gemm<{}, {}, {}, {}, true, {}>",segmented,a4,b4,output,row_bias);
         DenseRuntime<BlockArgs>::run({{dim3(n/16,(m+15)/16),dim3(128),0},kind,fn,args});
+        return;
+    }
+    const bool native_fp4_aiu = packed && !segmented && a4 && b4 &&
+        m>=2 && m<=96 && n>=2560 && n%64==0 && k>=2048 && k%128==0 &&
+        x.stride(0)<=INT_MAX && w.stride(0)<=INT_MAX &&
+        aligned(x,16) && aligned(w,16);
+    if (native_fp4_aiu) {
+        const int row_tiles=(int(m)+15)/16;
+        const int reuse=m>64 && n>=7168 ? 3 : 1;
+        // Below one complete M16 tile, most lanes have no output. Loading
+        // bias in those lanes costs more than the duplicate epilogue reads.
+        const auto fn=fmt::format("aiu_native_fp4_gemm<{}, {}, {}>",output,reuse,row_bias && m>=16);
+        DenseRuntime<BlockArgs>::run({{dim3(n/64,ceil_div(row_tiles,reuse)),dim3(128),0},kind,fn,args});
         return;
     }
     const bool mid_m_preparation = m>32 && m<=48 && k>=5120 &&

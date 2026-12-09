@@ -21,3 +21,7 @@ Consumes BF16 `A[M,1024]` and `B[5632,1024]`. Writes BF16 `D[M,2816]` in gate/up
 ## Dense FP8 GEMM with row bias
 
 On Zhenwu M890P, `fp8_gemm_nt` accepts a contiguous row bias `[1,N]` for E4M3FN inputs. For raw E4M3FN pairs, `fp8_fp4_gemm_nt` and its transpose variants also support this bias and BF16 or FP32 output. The bias has the output dtype. C may be absent or a full addend on the raw entry. Packed UE8M0 factors cover four consecutive K groups per word. Raw FP32 factors are multiplicative. K scale granularities are 32 and 128. The raw entry rejects explicit alpha, custom epilogues and FP8 output.
+
+## Dense FP4 GEMM with row bias
+
+The raw `fp8_fp4_gemm_nt` entry and its transpose variants also accept signed-int8 packed E2M1 operands. An E2M1 operand may be paired with E4M3FN or packed E2M1. Bias shape, output dtype and scale layout follow the raw FP8 contract above. Unsigned-byte prepared weights retain the existing W4FA8 entry.

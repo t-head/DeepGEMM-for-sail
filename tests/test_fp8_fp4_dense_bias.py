@@ -6,6 +6,8 @@ from dense_gemm_case import make_case, packed_operand
 
 SHAPES = [
     ('raw_scaled_gemm', 5120, 3072, False, False),
+    ('raw_scaled_gemm', 5120, 3072, False, True),
+    ('raw_scaled_gemm', 5120, 3072, True, True),
 ]
 
 
@@ -58,7 +60,7 @@ def test_raw_default_recipe_and_inplace_fp32():
     check_dot(x*sa[:,:1].cpu().double(), w*sb.cpu().double(), bias)
 
 
-@pytest.mark.parametrize("a4,b4", [(False,False)])
+@pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16,torch.float32])
 @pytest.mark.parametrize("m,k", [(1,512),(31,2048),(40,5120),(61,5120),
                                 (65,256),(65,2048),(96,5120),(513,256)])
@@ -107,7 +109,7 @@ def test_packed_scaled_cancellation_and_extreme_rows(a4,b4,out_dtype,m,k):
     assert torch.all(out[:-1,-1] == torch.tensor(-255.75,device="cuda",dtype=out_dtype))
 
 
-@pytest.mark.parametrize("a4,b4", [(False,False)])
+@pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
 @pytest.mark.parametrize("m,k", [(1,3072),(64,256),(64,3072)])
 def test_format_and_k_dependent_scale_limits(a4,b4,m,k):
     n = 64
@@ -153,3 +155,39 @@ def test_mn_fp8_word_and_byte_layouts(rows, offset):
     dg.fp8_fp4_gemm_nt((a, sa), (b, sb), out, c=bias, recipe=(1, 1, 32))
     expected = a.cpu().float() @ b.cpu().float().T + bias.cpu()
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("m,n,k", [(65,2560,2048),(96,7168,5120)])
+@pytest.mark.parametrize("fp32", [False,True])
+def test_native_fp4_row_reuse_full_product(m,n,k,fp32):
+    torch.backends.cuda.matmul.allow_tf32 = False
+    make_case("raw_scaled_gemm",m,n,k,True,True,fp32)[2]()
+
+
+@pytest.mark.parametrize("k", [32,96,576])
+def test_raw_float_scale_repair_and_mn_fp4(k):
+    m,n=65,130
+    torch.manual_seed(173)
+    # Integer E4M3 times half-integer E2M1 makes each unscaled K32 dot exact.
+    # This isolates nibble addressing and repair from tensor MMA rounding.
+    x=torch.randint(-4,5,(m,k),device="cuda").to(torch.float8_e4m3fn)
+    # MN-major bytes: low and high nibbles encode a pair of output columns.
+    codes=torch.randint(0,16,(n,k),device="cuda",dtype=torch.uint8)
+    w=(codes[::2] | codes[1::2]<<4).T.contiguous().T.view(torch.int8)
+    lut=torch.tensor([0,.5,1,1.5,2,3,4,6],device="cuda")
+    values=lut[(codes&7).long()]*torch.where(codes<8,1.,-1.)
+    sa=torch.ones(m,(k+127)//128,device="cuda")
+    sb=torch.ones(n,k//32,device="cuda")
+    sa[-1,0]=.7
+    sb[1,-1]=-.3
+    bias=torch.randn(1,n,device="cuda")
+    for width in (128,130):
+        # Keep the transpose dense, including a partial 64-row/64-column tile.
+        b=w[:width//2].T.contiguous().T
+        out=torch.empty(m,width,device="cuda")
+        dg.fp8_fp4_gemm_nt((x,sa),(b,sb[:width]),out,c=bias[:,:width].contiguous(),
+                           recipe_a=(1,128),recipe_b=(1,32))
+        a_ref=x.cpu().double()*sa.cpu().double().repeat_interleave(128,1)[:,:k]
+        b_ref=values[:width].cpu().double()*sb[:width].cpu().double().repeat_interleave(32,1)
+        ref=a_ref@b_ref.T+bias[:,:width].cpu().double()
+        torch.testing.assert_close(out.cpu().double(),ref,rtol=2e-4,atol=5e-4)

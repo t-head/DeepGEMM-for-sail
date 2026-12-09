@@ -2,6 +2,7 @@
 #include <cutlass/bfloat16.h>
 #include <cutlass/array.h>
 #include <hggc_fp8.h>
+#include <deep_gemm/mma/k32_scaled_fp4.cuh>
 #include <deep_gemm/cute_free/arch/ppu_common.cuh>
 #include <cute/arch/mma_ppu0015.hpp>
 #include <deep_gemm/impls/dense_fused_args.hpp>
@@ -60,12 +61,11 @@ __device__ void transpose_bf16_pairs(RepackArgs p) {
 }
 
 // Reorder a 64x64 tile by moving full 32-bit words in both directions.
-// Each input word contains four E4M3 rows at one K.
+// Each input word contains eight E2M1 rows or four E4M3 rows at one K.
 // Each output word contains the same number of K values at one row.
 template <bool FP4>
 __device__ void transpose_mn_words(RepackArgs p) {
-    static_assert(!FP4);
-    constexpr int bits = 8, lanes = 4, groups = 64/lanes;
+    constexpr int bits = FP4 ? 4 : 8, lanes = 32/bits, groups = 64/lanes;
     constexpr uint32_t mask = (1u << bits)-1;
     __shared__ uint32_t words[64][groups+1];
     const int k0 = int(blockIdx.x)*64;
@@ -92,6 +92,31 @@ __device__ void transpose_mn_words(RepackArgs p) {
     }
 }
 
+// 64 logical rows by 64 K elements. Adjacent lanes first read adjacent row
+// pairs, then write adjacent K pairs after exchanging nibbles in shared memory.
+__device__ void repack_mn_e2m1(RepackArgs p) {
+    __shared__ uint8_t tile[64][33];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int k0 = int(blockIdx.x)*64;
+    for (int64_t row0=int64_t(blockIdx.y)*64; row0<p.rows; row0+=int64_t(gridDim.y)*64) {
+        for (int i=warp; i<64; i+=8) {
+            const int64_t row_pair=row0/2+lane;
+            tile[i][lane] = k0+i<p.k && row_pair<p.rows/2
+                          ? p.input[int64_t(k0+i)*(p.rows/2)+row_pair] : 0;
+        }
+        __syncthreads();
+        for (int i=warp; i<64 && row0+i<p.rows; i+=8) {
+            if (k0+2*lane<p.k) {
+                const int shift=(i%2)*4;
+                const auto lo=tile[2*lane][i/2] >> shift;
+                const auto hi=tile[2*lane+1][i/2] >> shift;
+                p.output[(row0+i)*(p.k/2)+k0/2+lane] = (lo & 15) | (hi << 4);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 template <bool Preparing=false>
 __device__ float scale_at(Scales s, int row, int k) {
     // The preparation warp visits adjacent K values in public groups of 32 or 128.
@@ -109,13 +134,24 @@ __device__ float scale_at(Scales s, int row, int k) {
     return e == 255 ? __uint_as_float(0x7fc00000u) : __uint_as_float(e << 23);
 }
 
-// One MMA operand register holds four consecutive E4M3 elements.
+// One MMA operand register holds four consecutive E4M3 elements. Every E2M1
+// value has an exact E4M3 encoding, so mixed and packed inputs share the MMA.
 template <bool FP4>
 __device__ uint32_t operand(const uint8_t* data, int64_t pitch, int row, int rows, int k) {
-    static_assert(!FP4);
     if (row >= rows) return 0;
-    const auto ptr = data + row * pitch + k;
-    return uint32_t(ptr[0]) | uint32_t(ptr[1]) << 8 | uint32_t(ptr[2]) << 16 | uint32_t(ptr[3]) << 24;
+    const auto ptr = data + row * pitch + (FP4 ? k / 2 : k);
+    if constexpr (!FP4) {
+        return uint32_t(ptr[0]) | uint32_t(ptr[1]) << 8 | uint32_t(ptr[2]) << 16 | uint32_t(ptr[3]) << 24;
+    } else {
+        constexpr uint8_t e4[8] = {0, 0x30, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x4c};
+        uint32_t packed = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int nibble = (ptr[j / 2] >> (4 * (j % 2))) & 15;
+            packed |= uint32_t(e4[nibble & 7] | ((nibble & 8) << 4)) << (j * 8);
+        }
+        return packed;
+    }
 }
 
 // Lane/register mapping follows ACTLIZE's PPU0015_16x16x32 MMA_Traits.
@@ -169,24 +205,33 @@ __device__ __forceinline__ float exponent_scale(uint32_t word, int byte) {
     return __uint_as_float(e == 0 ? 0x00400000u : e == 255 ? 0x7fc00000u : e << 23);
 }
 
+__device__ __forceinline__ uint32_t unpack_e2m1(uint16_t packed) {
+    // Magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6 as exact E4M3 bytes.
+    // One permute looks up four magnitudes; the other extracts four signs.
+    const uint32_t magnitude = __byte_perm(0x3c383000u,0x4c484440u,packed & 0x7777u);
+    const uint32_t sign = __byte_perm(0,0x80808080u,(packed >> 1) & 0x4444u);
+    return magnitude | sign;
+}
+
 template <bool FP4>
 __device__ __forceinline__ uint32_t aligned_fragment(const uint8_t* ptr, int k) {
-    static_assert(!FP4);
+    if constexpr (FP4) return unpack_e2m1(*reinterpret_cast<const uint16_t*>(ptr + k/2));
     return *reinterpret_cast<const uint32_t*>(ptr + k);
 }
 
 // Guarantee each nonzero scaled operand is at least 2^-63 and below
 // 2^floor((127-ceil(log2(K)))/2). Any K-term dot then has normal FP32
-// products and an absolute sum below 2^127. E4M3 values span 2^-9 through 448.
+// products and an absolute sum below 2^127. E2M1 ranges from 2^-1 to
+// 6 (<2^3), E4M3 from 2^-9 to 448 (<2^9). Both operands can use this
+// per-format bound independently, including in a mixed-precision dot.
 template <bool FP4>
 struct SafeScaleRange {
-    static_assert(!FP4);
-    static constexpr uint32_t min_code = 73;
+    static constexpr uint32_t min_code = FP4 ? 65 : 73;
     uint32_t span;
 
     __device__ explicit SafeScaleRange(int k) {
         const int ceil_log2_k = 32 - __clz(static_cast<uint32_t>(k - 1));
-        const int max_exponent = (127 - ceil_log2_k) / 2 - 9;
+        const int max_exponent = (127 - ceil_log2_k) / 2 - (FP4 ? 3 : 9);
         span = 127 + max_exponent - min_code;
     }
     __device__ __forceinline__ bool contains(uint32_t code) const {
@@ -223,8 +268,16 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
             unsafe |= !range.contains(exponent);
             factor = __uint_as_float(exponent << 23);
         }
-        const auto x = *reinterpret_cast<const uint2*>(src+physical_k);
-        const uint32_t words[2] = {x.x, x.y};
+        uint32_t words[2];
+        if constexpr (FP4) {
+            const auto x = *reinterpret_cast<const uint32_t*>(src+physical_k/2);
+            words[0] = unpack_e2m1(uint16_t(x));
+            words[1] = unpack_e2m1(uint16_t(x >> 16));
+        } else {
+            const auto x = *reinterpret_cast<const uint2*>(src+physical_k);
+            words[0] = x.x;
+            words[1] = x.y;
+        }
         BVec result;
         #pragma unroll
         for (int i=0; i<4; ++i) {
@@ -317,7 +370,8 @@ __device__ void packed_gemm(BlockArgs p) {
     }
 }
 
-// Mirror the PPU0015 byte-copy atom in linear mode with byte pitch.
+// Mirror the PPU0015 byte-copy atom's linear mode. Packed FP4 occupies
+// half the byte width of FP8. Global pitch is expressed in bytes.
 template <int Rows, int Width>
 __device__ __forceinline__ void panel_to_tsm(uint8_t* dst, const uint8_t* base, int rows,
                                               int ld, int row, int col) {
@@ -464,6 +518,141 @@ __device__ void aiu_k256_segmented_gemm(BlockArgs p) {
     }
 }
 
+// Packed FP4 K32 products use native TC02 with one AIU-staged K128 panel.
+// Each K32 gets a separate FP32 fragment before the final addend, preserving
+// cancellation; exceptional scale codes take the established FP8 decode path.
+template<typename Out,int Reuse,bool RowBias=false>
+__device__ void aiu_native_fp4_gemm(BlockArgs p) {
+    __shared__ __align__(128) uint8_t a[2][16*Reuse][64],b[2][64][64];
+    const int warp=threadIdx.x/32,lane=threadIdx.x%32;
+    const int m0=blockIdx.y*16*Reuse,n0=blockIdx.x*64;
+    const int i=lane/4,j=warp*16+2*(lane%4),rB=16*warp+i;
+    auto issue=[&](int g) {
+        if(warp==0) panel_to_tsm<16*Reuse,64>(&a[g%2][0][0],p.a,p.m,p.pitch_a,m0,g*64);
+        if(warp==1) panel_to_tsm<64,64>(&b[g%2][0][0],p.b,p.n,p.pitch_b,n0,g*64);
+        asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+    };
+    const SafeScaleRange<true> safe_range(p.k);
+    float acc[Reuse][8]={};
+    issue(0);
+    for(int g=0;g<p.k/128;++g) {
+        asm volatile("ppu.cp.async.wait_all;" ::: "memory");
+        __syncthreads();
+        if(g+1<p.k/128) issue(g+1);
+        const auto& ar=a[g%2];const auto& br=b[g%2];
+        const uint32_t sb0=scale_word(p.sb,n0+rB,g),sb1=scale_word(p.sb,n0+rB+8,g);
+        // Match the established FP4 safe range. Outside it, compute the
+        // K32 fragments with FP8 decode so overflow, underflow and UE8M0
+        // exceptional codes have the same behavior as the original kernel.
+        uint32_t a_scales0[Reuse],a_scales1[Reuse];
+        #pragma unroll
+        for(int t=0;t<Reuse;++t) {
+            a_scales0[t]=scale_word(p.sa,min(m0+16*t+i,p.m-1),g);
+            a_scales1[t]=scale_word(p.sa,min(m0+16*t+i+8,p.m-1),g);
+        }
+        bool unsafe=false;
+        #pragma unroll
+        for(int code=0;code<4;++code) {
+            unsafe |= !safe_range.contains((sb0>>(8*code))&255u) ||
+                      !safe_range.contains((sb1>>(8*code))&255u);
+        }
+        #pragma unroll
+        for(int t=0;t<Reuse;++t) {
+            const uint32_t sa0=a_scales0[t];
+            const uint32_t sa1=a_scales1[t];
+            #pragma unroll
+            for(int code=0;code<4;++code) {
+                unsafe |= !safe_range.contains((sa0>>(8*code))&255u) ||
+                          !safe_range.contains((sa1>>(8*code))&255u);
+            }
+        }
+        if(__any_sync(0xffffffffu,unsafe)) {
+            const uint32_t bs[4]={scale_word(p.sb,n0+j,g),scale_word(p.sb,n0+j+1,g),
+                                  scale_word(p.sb,n0+j+8,g),scale_word(p.sb,n0+j+9,g)};
+            #pragma unroll
+            for(int part=0;part<4;++part) {
+                const int k=part*32+4*(lane%4);
+                #pragma unroll
+                for(int t=0;t<Reuse;++t) {
+                    const uint32_t as0=a_scales0[t];
+                    const uint32_t as1=a_scales1[t];
+                    float v[8];
+                    cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
+                        v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],
+                        aligned_fragment<true>(ar[16*t+i],k),aligned_fragment<true>(ar[16*t+i+8],k),
+                        aligned_fragment<true>(ar[16*t+i],k+16),aligned_fragment<true>(ar[16*t+i+8],k+16),
+                        aligned_fragment<true>(br[rB],k),aligned_fragment<true>(br[rB],k+16),
+                        aligned_fragment<true>(br[rB+8],k),aligned_fragment<true>(br[rB+8],k+16),
+                        0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f);
+                    #pragma unroll
+                    for(int r=0;r<8;++r)
+                        acc[t][r]+=(v[r]*exponent_scale((r/2%2)?as1:as0,part))*
+                                   exponent_scale(bs[(r/4)*2+r%2],part);
+                }
+            }
+            continue;
+        }
+        #pragma unroll
+        for(int half=0;half<2;++half) {
+            const int byte=half*32+4*(lane%4);
+            const uint32_t bs=((sb0>>(16*half))&0xffffu)|((sb1>>(16*half))<<16);
+            const uint32_t b0=*reinterpret_cast<const uint32_t*>(br[rB]+byte);
+            const uint32_t b1=*reinterpret_cast<const uint32_t*>(br[rB]+byte+16);
+            const uint32_t b2=*reinterpret_cast<const uint32_t*>(br[rB+8]+byte);
+            const uint32_t b3=*reinterpret_cast<const uint32_t*>(br[rB+8]+byte+16);
+            #pragma unroll
+            for(int t=0;t<Reuse;++t) {
+                const uint32_t sa0=a_scales0[t];
+                const uint32_t sa1=a_scales1[t];
+                const uint32_t as=((sa0>>(16*half))&0xffffu)|((sa1>>(16*half))<<16);
+                const uint32_t a0=*reinterpret_cast<const uint32_t*>(ar[16*t+i]+byte);
+                const uint32_t a1=*reinterpret_cast<const uint32_t*>(ar[16*t+i+8]+byte);
+                const uint32_t a2=*reinterpret_cast<const uint32_t*>(ar[16*t+i]+byte+16);
+                const uint32_t a3=*reinterpret_cast<const uint32_t*>(ar[16*t+i+8]+byte+16);
+                // A K64 tensor accumulator can discard a much smaller K32
+                // contribution. Keep one native instruction per K32 and
+                // combine the two FP32 fragments before bias is applied.
+                const auto broadcast_half=[](uint32_t x) {return (x&0x00ff00ffu)*0x101u;};
+                float lo[8],hi[8];
+                cute::PPU0015_16x16x64_F32F4F4F32_TN::fma(
+                    lo[0],lo[1],lo[2],lo[3],lo[4],lo[5],lo[6],lo[7],
+                    a0,a1,0,0,b0,0,b2,0,
+                    0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,
+                    broadcast_half(as),broadcast_half(bs),0u,0u);
+                cute::PPU0015_16x16x64_F32F4F4F32_TN::fma(
+                    hi[0],hi[1],hi[2],hi[3],hi[4],hi[5],hi[6],hi[7],
+                    0,0,a2,a3,0,b1,0,b3,
+                    0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,
+                    broadcast_half(as>>8),broadcast_half(bs>>8),0u,0u);
+                #pragma unroll
+                for(int r=0;r<8;++r)
+                    acc[t][r]=__fadd_rn(__fadd_rn(acc[t][r],lo[r]),hi[r]);
+            }
+        }
+    }
+    // Each lane owns four distinct output columns. A broadcast bias is the
+    // same for both output rows and every reused M tile, so load it once.
+    float row_bias[4];
+    if constexpr (RowBias) {
+        #pragma unroll
+        for(int q=0;q<4;++q)
+            row_bias[q]=float(static_cast<const Out*>(p.addend)[n0+j+(q/2)*8+q%2]);
+    }
+    #pragma unroll
+    for(int t=0;t<Reuse;++t) {
+        #pragma unroll
+        for(int r=0;r<8;++r) {
+            const int m=m0+16*t+i+(r/2%2)*8,n=n0+j+(r/4)*8+r%2;
+            if(m<p.m) {
+                float sum=acc[t][r];
+                if constexpr (RowBias) sum+=row_bias[(r/4)*2+r%2];
+                else if(p.addend) sum+=float(static_cast<const Out*>(p.addend)[m*p.pitch_c+n]);
+                static_cast<Out*>(p.out)[m*p.pitch_d+n]=Out(sum);
+            }
+        }
+    }
+}
+
 // One warp computes four output columns. Each logical column occupies four
 // consecutive MMA columns, one per K32 slice of the same K128 group.
 // Four adjacent groups of four lanes therefore fetch a complete 128-byte
@@ -507,7 +696,7 @@ __device__ void striped_gemv(BlockArgs p) {
 }
 
 // Each warp covers K128 chunks of the same 16 output columns. Only one
-// MMA row is live. A lane carries
+// MMA row is live. FP4 masks each K32 half separately. A lane carries
 // exponent pairs for B rows lane/4 and lane/4+8.
 template <bool Segmented, bool A4, bool B4, typename Out, bool General=false>
 __device__ void single_row_gemm(BlockArgs p) {
@@ -518,6 +707,7 @@ __device__ void single_row_gemm(BlockArgs p) {
         }
     }
     constexpr int warps = 4;
+    const SafeScaleRange<true> fp4_range(p.k);
     const int warp = threadIdx.x/32, lane = threadIdx.x%32;
     const int n0 = blockIdx.x*16, row_b = n0+lane/4;
     const auto b0 = p.b + row_b*p.pitch_b;
@@ -529,6 +719,29 @@ __device__ void single_row_gemm(BlockArgs p) {
         const auto a = p.a + ka/(A4 ? 2 : 1);
         const auto x = b0 + kb*(B4 ? 64 : 128), y = b1 + kb*(B4 ? 64 : 128);
         const uint32_t sa = General ? 0 : scale_word(p.sa,0,kb);
+        if constexpr (A4 && B4 && !General) {
+            const uint32_t sb0 = scale_word(p.sb,row_b,kb), sb1 = scale_word(p.sb,row_b+8,kb);
+            bool unsafe = false;
+            #pragma unroll
+            for (int j=0;j<4;++j)
+                unsafe |= !fp4_range.contains((sa>>(8*j))&255) || !fp4_range.contains((sb0>>(8*j))&255) ||
+                          !fp4_range.contains((sb1>>(8*j))&255);
+            if (!__any_sync(0xffffffff,unsafe)) {
+                #pragma unroll
+                for (int h=0; h<2; ++h) {
+                    const int k=h*32+(lane%4)*4;
+                    const uint32_t aa=*reinterpret_cast<const uint32_t*>(a+k);
+                    const uint32_t ab=*reinterpret_cast<const uint32_t*>(a+k+16);
+                    const uint32_t ae=(sa>>(16*h))&0xffff;
+                    const uint32_t be=((sb0>>(16*h))&0xffff)|((sb1>>(16*h))<<16);
+                    accumulate_k32_fp4(accum,aa,ab,
+                        *reinterpret_cast<const uint32_t*>(x+k),*reinterpret_cast<const uint32_t*>(x+k+16),
+                        *reinterpret_cast<const uint32_t*>(y+k),*reinterpret_cast<const uint32_t*>(y+k+16),
+                        ae,be);
+                }
+                continue;
+            }
+        }
         uint32_t sb[4];
         if constexpr (!General) {
             #pragma unroll
@@ -565,20 +778,26 @@ __device__ void single_row_gemm(BlockArgs p) {
         static_cast<Out*>(p.out)[n0+i]=Out(sum);
     }
 }
-// Stage a 64x128 E4M3 tile using 16 bytes per load.
+// Stage a 64x128 logical tile using 16 E4M3 or 8 E2M1 bytes per load.
 // Four padding words disperse the row accesses of an MMA over shared banks.
 using Words4 = cutlass::AlignedArray<uint32_t,4,16>;
+using Words2 = cutlass::AlignedArray<uint32_t,2,8>;
 template <bool FP4>
 __device__ void stage_tile(const uint8_t* data, int64_t pitch, int first, int rows,
                            int64_t k0, uint32_t (&tile)[64][36]) {
-    static_assert(!FP4);
     #pragma unroll
     for (int s=threadIdx.x; s<64*8; s+=128) {
         const int r=s/8, chunk=s%8;
         Words4 expanded{};
         if (first+r < rows) {
-            const auto ptr = data + (first+r)*pitch + k0 + chunk*16;
-            expanded = *reinterpret_cast<const Words4*>(ptr);
+            const auto ptr = data + (first+r)*pitch + (k0+chunk*16)/(FP4 ? 2 : 1);
+            if constexpr (FP4) {
+                const auto raw = *reinterpret_cast<const Words2*>(ptr);
+                #pragma unroll
+                for (int i=0; i<4; ++i) expanded[i] = unpack_e2m1(raw[i/2] >> (16*(i%2)));
+            } else {
+                expanded = *reinterpret_cast<const Words4*>(ptr);
+            }
         }
         *reinterpret_cast<Words4*>(&tile[r][chunk*4]) = expanded;
     }
