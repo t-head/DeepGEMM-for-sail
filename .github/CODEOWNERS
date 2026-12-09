@@ -70,6 +70,9 @@
 
 # GitHub Actions workflows and checkin/daily execution infrastructure.
 /.github/workflows/ @renyaodanjun @fendrew
+/.github/scripts/pr_admission.py @renyaodanjun @fendrew
+/.github/scripts/test_pr_admission.py @renyaodanjun @fendrew
+/docs/pr-admission*.md @renyaodanjun @fendrew
 /tests/checkin/run_checkin*.py @renyaodanjun @fendrew
 /tests/checkin/checkin_worker*.py @renyaodanjun @fendrew
 /tests/daily/run_daily*.py @renyaodanjun @fendrew
