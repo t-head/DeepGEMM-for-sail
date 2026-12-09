@@ -17,3 +17,16 @@ selected tile configuration.
 
 You can also omit `c`, pass a full `c[M, N]`, or set `c=d` to accumulate in place.
 Partial overlap between `c` and `d` is invalid.
+
+## BF16 GEMM with residual add and RMSNorm
+
+`experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, d)` takes
+`a[M, 2816]`, `b[1024, 2816]`, and 1024 weights in `gamma`.
+It updates `residual[M, 1024]` in place with `a @ b.T + residual`, then applies
+RMSNorm to the rounded BF16 residual with `gamma` and `epsilon = 1e-6`.
+It writes the result to `d[M, 1024]`.
+
+All tensors must be contiguous BF16. Resolve lazy negative views before calling.
+Keep `residual` and `d` disjoint from each other and all inputs.
+Restore the initial residual before repeating the same calculation.
+`M = 0` performs no work.

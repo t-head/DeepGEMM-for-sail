@@ -23,6 +23,8 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   M890 supports all four with all six output modes.
   See [standalone gated activation](README.md#standalone-gated-activation-810e-and-m890).
 
+- On M890P, `experimental.bf16_gemm_nt_with_add_norm` fuses BF16 GEMM, residual addition and RMSNorm.
+
 ### Changed
 
 - **INT8 MegaMoE** now rounds GEMM2 input codes to the nearest integer
