@@ -413,3 +413,7 @@ This is the first formal public release of DeepGEMM for PPU. The version identif
 - Provides `develop.sh` for in-tree development builds and `install.sh` for wheel-based installation.
 - Packages the JIT headers, ACTLIZE dependencies, and shipped tuning configurations with the Python package.
 - Provides format- and caselist-driven correctness and profiling tools for dense, grouped, fused MoE, and attention workloads.
+
+## Dense projection APIs on Zhenwu M890P
+
+- `bf16_gemm_nt` and transpose variants on Zhenwu M890P.

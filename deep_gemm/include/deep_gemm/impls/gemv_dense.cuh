@@ -16,28 +16,6 @@
 
 namespace deep_gemm {
 
-// Dense GEMV kernels for decode shapes: y[M,N] = x[M,K] @ W[N,K]^T, M in {1,2},
-// all contiguous. m == 2 ops load W once for both rows (dual accumulators).
-//
-// Two properties below are load-bearing (measured; do not "simplify" without
-// re-benchmarking):
-//   - The main-loop guard keeps the trip count independent of tid_x: every
-//     thread runs the same number of unrolled iterations and the residual
-//     loop only mops up the shared `k % (ksize_ept * k_per_thread)` tail.
-//     A flat `id_k + stride <= K` guard pushes high-tid_x tails into the
-//     non-unrolled residual loop as divergent serial iterations.
-//   - The compiler's register allocator is sensitive to this source form
-//     (scalar params, results[] epilogue, NUM_X import stride, tid_x
-//     addressing): structurally equivalent rewrites land at 48 VRegs vs
-//     32-40 here (~9 occupancy points).
-//
-// Correctness notes:
-//   - dot_op converts operands to acc_type before the multiply (fp32
-//     accumulation, matching the tile path).
-//   - Out-of-range rows: BlockX >= WARP_SIZE early-returns whole warps
-//     (exited threads are discounted from the block barrier); BlockX <
-//     WARP_SIZE clamps the row instead so every lane stays alive for the
-//     0xffffffff shuffle below. The store is guarded either way.
 
 template <typename src_type, typename acc_type, int ept>
 HGGC_DEVICE_ONLY void gemv_dense_dot_op(const src_type* src_a, const src_type* src_x, acc_type& val) {
@@ -62,12 +40,13 @@ struct GemvDenseArgs {
     const void* w_ptr;   // rhs [N, K] row-major
     void* y_ptr;         // out [1, N]
     int64_t stride_wn;   // W row stride (elements, == K for contiguous rhs)
+    const void* bias;
 };
 
 // Core GEMV loop, specialized to m_per_thread == k_slices == batch_xy == 1.
 template <typename src_type, typename acc_type, typename dst_type, typename load_atype,
           typename load_xtype, int BlockX, int BlockY, int m_per_thread, int k_per_thread,
-          int k_slices, int batch_xy>
+          int k_slices, int batch_xy, bool AddResidual = false>
 __device__ void gemv_dense_op(int m, int k, acc_type alpha, const src_type* A, int lda,
                               const src_type* x, int incx, acc_type beta, const dst_type* c,
                               dst_type* y, int incy, int blockIndex) {
@@ -100,7 +79,6 @@ __device__ void gemv_dense_op(int m, int k, acc_type alpha, const src_type* A, i
     dst_type* yy = y + id_m * incy;
     const src_type* xx = x + id_k * incx;
     const src_type* a1 = a + id_k;
-    const dst_type* cc = c + id_m * incy;  // only read when beta != 0 (never here)
 
     load_atype vreg_a[k_per_thread];
     load_xtype vreg_x[NUM_X * k_per_thread];
@@ -160,21 +138,22 @@ __device__ void gemv_dense_op(int m, int k, acc_type alpha, const src_type* A, i
         if (beta == acc_type(0)) {
             results[0] = acc_type(alpha * accum);
         } else {
-            results[0] = acc_type(alpha * accum + beta * acc_type(*cc));
+            results[0] = acc_type(alpha * accum + beta * acc_type(c[id_m * incy]));
         }
+        if constexpr (AddResidual) results[0] += acc_type(*yy);
         *yy = results[0];
     }
 }
 
-// JIT entry point: folds the decode-path constants (alpha == 1, beta == 0,
-// unit strides, no C operand) into the core above.
+// Fold the optional row bias and residual into the single final store.
 template <typename src_type, typename dst_type, typename acc_type, typename load_atype,
-          typename load_xtype, int BlockX, int BlockY, int k_per_thread>
+          typename load_xtype, int BlockX, int BlockY, int k_per_thread,
+          bool RowBias = false, bool AddResidual = false>
 __device__ void gemv_dense_kernel_impl(const GemvDenseArgs args, int blockIndex) {
     gemv_dense_op<src_type, acc_type, dst_type, load_atype, load_xtype, BlockX, BlockY,
-                  /*m_per_thread=*/1, k_per_thread, /*k_slices=*/1, /*batch_xy=*/1>(
+                  /*m_per_thread=*/1, k_per_thread, /*k_slices=*/1, /*batch_xy=*/1, AddResidual>(
         args.N, args.K, acc_type(1), (const src_type*)args.w_ptr, (int)args.stride_wn,
-        (const src_type*)args.x_ptr, /*incx=*/1, acc_type(0), /*c=*/nullptr,
+        (const src_type*)args.x_ptr, /*incx=*/1, acc_type(RowBias), static_cast<const dst_type*>(args.bias),
         (dst_type*)args.y_ptr, /*incy=*/1, blockIndex);
 }
 

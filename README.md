@@ -1031,3 +1031,9 @@ This code repository is released under [the MIT License](LICENSE).
       howpublished = {\url{https://github.com/deepseek-ai/DeepGEMM}},
 }
 ```
+
+### Dense projection APIs on Zhenwu M890P
+
+- `bf16_gemm_nt` and transpose variants on Zhenwu M890P.
+
+[Input, output, and scale contracts](docs/api/dense_fused.md).
