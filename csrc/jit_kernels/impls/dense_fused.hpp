@@ -126,18 +126,20 @@ static void prepared_product(const Tensor& x, const Tensor& w, const Tensor& d,
 }
 
 static Tensor k_major_operand(const Tensor& t, bool fp4) {
-    if (t.stride(-1)==1) return t;
-    TORCH_CHECK(t.dim()==2 && t.t().is_contiguous(), "Expected a K-major or dense MN-major operand");
-    TORCH_CHECK(!fp4 || t.size(1)%2==0, "MN-major E2M1 needs even K");
+    if (t.stride(-1) == 1) return t;
+    TORCH_CHECK(t.dim() == 2 && t.t().is_contiguous(), "Expected a K-major or dense MN-major operand");
+    TORCH_CHECK(!fp4 || t.size(1) % 2 == 0, "MN-major E2M1 needs even K");
     const int elements_per_byte = fp4 ? 2 : 1;
-    TORCH_CHECK(t.size(0)<=(INT_MAX-64)/elements_per_byte && t.size(1)<=INT_MAX-64,
+    TORCH_CHECK(t.size(0) <= (INT_MAX - 64) / elements_per_byte &&
+                t.size(1) <= INT_MAX - 64,
                 "MN-major dimensions too large");
-    const int rows=int(elements_per_byte*t.size(0)), k=int(t.size(1));
-    const int elements_per_word = 4*elements_per_byte;
-    const bool words = rows%elements_per_word==0 && k%elements_per_word==0 &&
-                       reinterpret_cast<uintptr_t>(t.data_ptr())%4==0;
+    const int rows = int(elements_per_byte * t.size(0)), k = int(t.size(1));
+    const int elements_per_word = 4 * elements_per_byte;
+    const bool words = rows % elements_per_word == 0 &&
+                       k % elements_per_word == 0 &&
+                       reinterpret_cast<uintptr_t>(t.data_ptr()) % 4 == 0;
     if (!fp4 && !words) return t.contiguous();
-    auto packed=torch::empty({rows, k/elements_per_byte}, t.options());
+    auto packed = torch::empty({rows, k / elements_per_byte}, t.options());
     if (packed.numel()) {
         RepackArgs args{static_cast<const uint8_t*>(t.data_ptr()), static_cast<uint8_t*>(packed.data_ptr()), rows, k};
         const auto fn = words ? (fp4 ? "transpose_mn_words<true>" : "transpose_mn_words<false>") : "repack_mn_e2m1";
