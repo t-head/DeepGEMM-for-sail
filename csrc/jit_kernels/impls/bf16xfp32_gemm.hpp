@@ -492,7 +492,7 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
 
     {
         auto profile = swiglu ? DgProfParam{} : bf16xfp32_profile(m, n, k, scale, std::is_same_v<ElementOutput, float>, num_sms, configs);
-        auto profiling_guard = show_gemm_ut(profile);
+        auto profiling_guard = swiglu ? HgtxRangeGuard{} : show_gemm_ut(profile);
         Runtime::launch(runtime, args);
     }
 

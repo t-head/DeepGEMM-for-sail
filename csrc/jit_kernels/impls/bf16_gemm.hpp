@@ -788,6 +788,11 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             return;
         }
 
+        // Step 1: compute blocks_per_cu purely from the SMEM budget so waves and
+        // overlap_on can be decided BEFORE any kernel is compiled -- no probe
+        // compile / occupancy query is needed.
+        // SMEM-based occupancy heuristic (PPU 890P / ppu1.5: 256 KB shared memory per CU)
+        // NOTE: the CuteFree path sets smem_cute_free = SMSIZE, so SMSIZE is equivalent.
         constexpr int kSmemPerCU = 256 * 1024;
         int blocks_per_cu = kSmemPerCU / SMSIZE;
         if (blocks_per_cu < 1) blocks_per_cu = 1;
@@ -798,6 +803,13 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             num_sms_new = std::min(num_sms_new, num_sms);
         }
 
+        // Step 2: compute waves and decide overlap. Overlap-prologue gating
+        // (acblas parity): wave = ceil(tiles / (num_sms * blocks_per_cu)); enable
+        // next-tile prologue overlap only when wave > 3 AND k <= 2048, since the
+        // overlap carries overhead. K-sweep A/B (M=2048, N=4096..40960): benefit
+        // is +3.8% at K=1024 and +2.8% at K=2048, but drops to ~1% at K=4096 and
+        // to noise level (<=0.2%) at K>=8192 -- the larger mainloop amortizes
+        // the hidden prologue. acblas uses the same K<=2048 cutoff.
         const int tiles_m = (m + block_m - 1) / block_m;
         const int tiles_n = (n + block_n - 1) / block_n;
         const int num_tiles = tiles_m * tiles_n;

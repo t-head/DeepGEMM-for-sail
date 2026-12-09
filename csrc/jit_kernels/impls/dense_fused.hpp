@@ -41,9 +41,6 @@ extern "C" __global__ {} void {}({} p) {{ deep_gemm::dense_fused::{}(p); }}
     }
     static auto compile_key(const Args& args) { return args.function; }
     static void run(const Args& args) {
-        if (get_env<int>("show_log"))
-            printf("%s: %s grid=(%u,%u) threads=%u\n", args.name, args.function.c_str(),
-                   args.launch_args.grid_dim.x, args.launch_args.grid_dim.y, args.launch_args.block_dim.x);
         DenseRuntime::launch(compiler->build_cached<DenseRuntime>(args.name, args), args);
     }
 };
@@ -190,19 +187,6 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     if (!m || !n) return;
     const bool row_bias = c && c->size(0) == 1 && c->data_ptr() != d.data_ptr();
     const char* kind = segmented ? "segmented_k256" : "raw_scaled_gemm";
-    DgProfParam prof;
-    if (profiling_enabled()) {
-        prof.set_dense_fused_params(kind, m, n, k, current_stream());
-        if (!segmented) {
-            prof.add_params("a4", int(a4)).add_params("b4", int(b4)).add_params("with_c", int(c.has_value()))
-                .add_params("fp32_out", int(d.scalar_type() == torch::kFloat));
-            if (!sa.packed || !sb.packed || sa.gran_rows != 1 || sb.gran_rows != 1 ||
-                sa.gran_k != 32 || sb.gran_k != 32 || (c && !row_bias) ||
-                !a.first.is_contiguous() || !b.first.is_contiguous() || !d.is_contiguous())
-                prof.add_params("replayable", 0);
-        }
-    }
-    auto guard = show_gemm_ut(prof);
     BlockArgs args{static_cast<const uint8_t*>(x.data_ptr()), static_cast<const uint8_t*>(w.data_ptr()), sa, sb,
                    c ? c->data_ptr() : nullptr, d.data_ptr(), x.stride(0), w.stride(0), c_stride, d.stride(0),
                    int(m), int(n), int(k)};
