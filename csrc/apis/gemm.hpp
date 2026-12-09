@@ -98,7 +98,7 @@ static int check_k_grouped_args(const std::optional<std::vector<int>>& ks_cpu,
 void bf16_gemm_nt(const torch::Tensor& a,
                   const torch::Tensor& b,
                   const torch::Tensor& d,
-                  std::optional<torch::Tensor> c,
+                  const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     TORCH_CHECK(a.dim() == 2 && b.dim() == 2 && d.dim() == 2, "BF16 dense GEMM requires rank-2 tensors");
@@ -126,6 +126,7 @@ void bf16_gemm_nt(const torch::Tensor& a,
     TORCH_CHECK(a.get_device() == device, "GEMM tensors must be on the current accelerator");
     TORCH_CHECK(is_contiguous_output_disjoint(d, a) && is_contiguous_output_disjoint(d, b),
                 "GEMM output must not overlap an input");
+    std::optional<torch::Tensor> broadcast_bias;
     if (c.has_value()) {
         const bool row_bias = c->dim() == 2 && c->size(0) == 1 && c->size(1) == n &&
                               (!d.numel() || c->data_ptr() != d.data_ptr());
@@ -139,17 +140,17 @@ void bf16_gemm_nt(const torch::Tensor& a,
         TORCH_CHECK(c->data_ptr() == d.data_ptr() || is_contiguous_output_disjoint(d, *c),
                     "BF16 GEMM C/D must be disjoint or exactly aliased");
         // A zero row stride broadcasts in both the native and TensorIterator epilogues.
-        if (row_bias && m != 1)
-            c = c->expand_as(d);
+        if (row_bias && m > 1 && n > 0)
+            broadcast_bias = c->expand_as(d);
     }
     if (m == 0 || n == 0) return;
     if (k == 0) {
-        bf16_gemm_empty(d, c);
+        bf16_gemm_empty(d, broadcast_bias ? broadcast_bias : c);
         return;
     }
     const auto arch_major = device_runtime->get_arch_major();
     if (arch_major == 8) {
-        bf16_gemm(a, b, d, m, n, k, configs, c);
+        bf16_gemm(a, b, d, m, n, k, configs, broadcast_bias ? broadcast_bias : c);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
