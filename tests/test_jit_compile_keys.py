@@ -20,6 +20,7 @@ CPP_SOURCE = r'''
 // Exercise the actual host code generators, without compiling or launching GEMMs.
 #include "jit_kernels/impls/ppu0010/bf16_gemm.hpp"
 #include "jit_kernels/impls/ppu0010/bf16xfp32_gemm.hpp"
+#include "jit_kernels/impls/ppu0015/bf16_gemm_swiglu.hpp"
 #include "jit_kernels/impls/ppu0015/fp4_gemm.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_gemm.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_dense_cute_free_runtime.hpp"
@@ -147,6 +148,19 @@ int bf16_checks() {
             throw std::runtime_error("Unexpected BF16 split-K pointer offsets");
         count += 3;
     }
+    return count;
+}
+
+int swiglu_checks() {
+    using Runtime = dense_fused::SwiGLURuntime;
+    using namespace dense_fused::swiglu_config;
+    Runtime::Args args{};
+    args.tile = {128, 128, 64, 64, 32, 2, kAnyN};
+    args.store = Store::kBuffered;
+    args.prefetch = Prefetch::kNone;
+    int count = check_change<Runtime>(args, [](auto& a) { a.store = Store::kWriteThrough; }, "SwiGLU store");
+    count += check_change<Runtime>(args, [](auto& a) { a.prefetch = Prefetch::kNextTile; }, "SwiGLU prefetch");
+    count += check_change<Runtime>(args, [](auto& a) { a.cache_coordinates = true; }, "SwiGLU coordinates");
     return count;
 }
 
@@ -629,6 +643,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         else
             deep_gemm::bf16_gemm_impl<cutlass::bfloat16_t, Bf16GemmVariant::kWithC>(empty, empty, empty, 64, 64, 64);
     });
+    m.def("swiglu", swiglu_checks);
     m.def("dual_b", [] { return dual_b_checks<cutlass::bfloat16_t>() + dual_b_checks<float>() + dual_b_lut_checks(); });
     m.def("dual_b_sources", [] {
         std::vector<std::string> sources;
@@ -710,6 +725,9 @@ class CompileKeyTests(unittest.TestCase):
                             self.assertEqual(d._version, version)
                             self.assertTrue(torch.equal(d, torch.full_like(d, 7.)))
                             self.assertTrue(torch.equal(independent_c, torch.full_like(independent_c, 3.)))
+
+    def test_swiglu_codegen_keys(self):
+        self.assertGreater(self.native.swiglu(), 0)
 
     def test_dual_b_lut_and_codegen_keys(self):
         self.assertGreater(self.native.dual_b(), 0)
