@@ -88,6 +88,9 @@ def check_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True, *, ch
     """
     if kind == "dense_bf16_bias":
         return check_row_bias(m, n, k, fp32, check_accuracy=check_accuracy)
+    if kind in ("segmented_k256_blockwise", "segmented_k256_channelwise"):
+        from experimental.segmented_inputs import check_segmented_case
+        return check_segmented_case(m, n, k, kind.removeprefix("segmented_k256_"), check_accuracy=check_accuracy)
     opts = dict(device="cuda", dtype=torch.bfloat16)
     size_n = n // 2 if kind == "swiglu" else n
     out = torch.empty(m, size_n, device="cuda", dtype=torch.float32 if fp32 else torch.bfloat16)

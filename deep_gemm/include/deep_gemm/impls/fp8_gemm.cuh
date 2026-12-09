@@ -336,12 +336,19 @@ public:
       const auto expert_idx = scale_offset_b / (int64_t(N) * int64_t(K));
       const auto scale_stride_b = int64_t(cute::ceil_div(N, 128)) * cute::ceil_div(K, 128);
       const ElementScale* ptr_scale_B = scale_base + expert_idx * scale_stride_b;
-      auto mk_layout = make_layout(
-        make_shape(make_shape(Int<1>{}, M),
-                  make_shape(Int<128>{}, cute::ceil_div(K, 128))),
-        strides
-      );
-      LayoutSFA layout_SFA = make_layout(append(shape(mk_layout), L), append(stride(mk_layout), size(filter_zeros(mk_layout))));
+      const LayoutSFA layout_SFA = [&] {
+        if constexpr (cute::is_static<decltype(stride<1>(LayoutSFA{}))>::value) {
+          // Dense K-major A scales already carry the contiguous K-group stride.
+          return params.mainloop.layout_SFA;
+        } else {
+          auto mk_layout = make_layout(
+            make_shape(make_shape(Int<1>{}, M),
+                       make_shape(Int<128>{}, cute::ceil_div(K, 128))),
+            strides);
+          return make_layout(append(shape(mk_layout), L),
+                             append(stride(mk_layout), size(filter_zeros(mk_layout))));
+        }
+      }();
 
       auto blk_coord_mnkl = make_coord(m_coord, n_coord, _, l_coord);
       CollectiveMainloop collective_mainloop;
@@ -677,12 +684,19 @@ public:
       const auto scale_stride_b = int64_t(cute::ceil_div(N, 128)) * cute::ceil_div(K, 128);
       const ElementScale* ptr_scale_B = reinterpret_cast<const ElementScale*>(params.mainloop.ptr_scale_B) +
                                         expert_idx * scale_stride_b;
-      auto mk_layout = make_layout(
-        make_shape(make_shape(Int<1>{}, M),
-                  make_shape(Int<128>{}, cute::ceil_div(K, 128))),
-        strides
-      );
-      LayoutSFA layout_SFA = make_layout(append(shape(mk_layout), L), append(stride(mk_layout), size(filter_zeros(mk_layout))));
+      const LayoutSFA layout_SFA = [&] {
+        if constexpr (cute::is_static<decltype(stride<1>(LayoutSFA{}))>::value) {
+          // Dense K-major A scales already carry the contiguous K-group stride.
+          return params.mainloop.layout_SFA;
+        } else {
+          auto mk_layout = make_layout(
+            make_shape(make_shape(Int<1>{}, M),
+                       make_shape(Int<128>{}, cute::ceil_div(K, 128))),
+            strides);
+          return make_layout(append(shape(mk_layout), L),
+                             append(stride(mk_layout), size(filter_zeros(mk_layout))));
+        }
+      }();
 
       auto blk_coord_mnkl = make_coord(m_coord, n_coord, _, l_coord);
       CollectiveMainloop collective_mainloop;

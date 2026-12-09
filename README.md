@@ -181,6 +181,12 @@ for argument descriptions and the [tests](tests/experimental) for usage examples
 - `bf16_gemm_nt_with_add_norm` adds a BF16 projection (`N = 1024`, `K = 2816`) to the residual in place, then applies RMSNorm to the rounded BF16 residual with epsilon `1e-6`.
 - `bf16_gemm_nt_with_bias_add_norm` uses `N = K = 1024` and adds a BF16 bias of length 1024 before rounding the updated residual and applying RMSNorm.
 - `bf16_gemm_nt_with_swiglu` takes BF16 weights of shape `[5632, 1024]`, with gate rows first, and writes `SiLU(gate) * up` to a BF16 output of shape `[M, 2816]`.
+- `fp8_gemm_nt_segmented_k` requires `K = 256` and writes contiguous BF16 output `[M, N]`. Supply E4M3FN data `A[M, 1, 256]` with strides `(384, 384, 1)` and contiguous E4M3FN weights `B[N, 256]`.
+
+The [upstream segmented kernel](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/csrc/experimental/sm100_fp8_gemm_nt_segmented_k256.hpp) supports multiple segments and packed UE8M0 scales.
+M890P accepts a single segment with FP32 scales. For block-wise scaling, pass A
+scales `[M, 2]` and contiguous B scales `[ceil(N / 128), 2]`. For channel-wise
+scaling, pass contiguous scales `[M, 1]` and `[N, 1]`.
 
 #### BF16 and FP8 GEMM + ReduceScatter
 

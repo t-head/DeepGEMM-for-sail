@@ -34,13 +34,19 @@ extern "C" __global__ __launch_bounds__({}, 1) void {}(AddNormArgs p) {{
             if constexpr (std::is_same_v<Params, SwiGLUArgs>) return "SwiGLUArgs";
             if constexpr (std::is_same_v<Params, PrepareArgs>) return "PrepareArgs";
             if constexpr (std::is_same_v<Params, BlockArgs>) return "BlockArgs";
+            if constexpr (std::is_same_v<Params, SegmentedFp8Args>) return "SegmentedFp8Args";
             if constexpr (std::is_same_v<Params, RepackArgs>) return "RepackArgs";
             static_assert(std::is_same_v<Params, AddNormArgs> || std::is_same_v<Params, SwiGLUArgs> ||
                           std::is_same_v<Params, PrepareArgs> || std::is_same_v<Params, BlockArgs> ||
-                          std::is_same_v<Params, RepackArgs>);
+                          std::is_same_v<Params, RepackArgs> || std::is_same_v<Params, SegmentedFp8Args>);
         }();
-        constexpr const char* header = std::is_same_v<Params, SwiGLUArgs>
-            ? "deep_gemm/experimental/bf16_gemm_nt_with_swiglu.cuh" : "deep_gemm/impls/dense_fused.cuh";
+        constexpr const char* header = [] {
+            if constexpr (std::is_same_v<Params, SwiGLUArgs>)
+                return "deep_gemm/experimental/bf16_gemm_nt_with_swiglu.cuh";
+            if constexpr (std::is_same_v<Params, SegmentedFp8Args>)
+                return "deep_gemm/experimental/fp8_gemm_nt_segmented_k.cuh";
+            return "deep_gemm/impls/dense_fused.cuh";
+        }();
         return fmt::format(R"(
 #include <{}>
 using namespace deep_gemm::dense_fused;
