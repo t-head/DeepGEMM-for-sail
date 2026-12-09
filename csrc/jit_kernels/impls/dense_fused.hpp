@@ -19,7 +19,7 @@ struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
         constexpr const char* type = "RowArgs";
         constexpr const char* bounds = "";
         const char* header = args.function == "swiglu" || args.function == "vector_swiglu"
-                         ? "deep_gemm/experimental/bf16_gemm_nt_with_swiglu_n5632_k1024.cuh" : "deep_gemm/experimental/bf16_gemm_nt_with_add_norm_n1024_k2816.cuh";
+                         ? "deep_gemm/experimental/bf16_gemm_nt_with_swiglu.cuh" : "deep_gemm/experimental/bf16_gemm_nt_with_add_norm.cuh";
         return fmt::format(R"(
 #include <{}>
 using namespace deep_gemm::dense_fused;

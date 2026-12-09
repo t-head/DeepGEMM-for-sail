@@ -417,6 +417,6 @@ This is the first formal public release of DeepGEMM for PPU. The version identif
 ## Dense projection APIs on Zhenwu M890P
 
 - `bf16_gemm_nt` accepts a contiguous row bias of shape `[1, N]` and adds it in FP32 before output conversion.
-- `experimental.bf16_gemm_nt_with_add_norm_n1024_k2816` on Zhenwu M890P.
-- `experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024` on Zhenwu M890P.
-- `experimental.bf16_gemm_nt_with_swiglu_n5632_k1024` on Zhenwu M890P.
+- `experimental.bf16_gemm_nt_with_add_norm` on Zhenwu M890P.
+- `experimental.bf16_gemm_nt_with_bias_add_norm` on Zhenwu M890P.
+- `experimental.bf16_gemm_nt_with_swiglu` on Zhenwu M890P.

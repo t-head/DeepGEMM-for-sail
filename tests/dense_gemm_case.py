@@ -26,7 +26,7 @@ def check_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True):
     b = torch.randn(n, k, **opts)
     z = a.float() @ b.float().T
     if kind == "swiglu":
-        run = lambda: dg.experimental.bf16_gemm_nt_with_swiglu_n5632_k1024(a, b, out)
+        run = lambda: dg.experimental.bf16_gemm_nt_with_swiglu(a, b, out)
         g, u = z.chunk(2, dim=1)
         ref = torch.nn.functional.silu(g)*u
     else:
@@ -34,9 +34,9 @@ def check_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True):
         residual = torch.randn_like(out)
         gamma = torch.randn(n, **opts)
         if kind == "add_norm":
-            run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm_n1024_k2816(a, b, gamma, residual, out)
+            run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
         else:
-            run = lambda: dg.experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024(a, b, bias[0], gamma, residual, out)
+            run = lambda: dg.experimental.bf16_gemm_nt_with_bias_add_norm(a, b, bias[0], gamma, residual, out)
             z += bias.float()
         r = (z + residual.float()).bfloat16()
         ref = r.float()*torch.rsqrt(r.float().square().mean(-1, keepdim=True)+1e-6)*gamma.float()

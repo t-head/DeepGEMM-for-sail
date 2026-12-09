@@ -1035,8 +1035,8 @@ This code repository is released under [the MIT License](LICENSE).
 ### Dense projection APIs on Zhenwu M890P
 
 - `bf16_gemm_nt(a, b, d, c=bias)` broadcasts a contiguous `[1, N]` bias across the output rows. It accepts contiguous BF16 inputs `a[M, K]` and `b[N, K]`.
-- `experimental.bf16_gemm_nt_with_add_norm_n1024_k2816` on Zhenwu M890P.
-- `experimental.bf16_gemm_nt_with_bias_add_norm_n1024_k1024` on Zhenwu M890P.
-- `experimental.bf16_gemm_nt_with_swiglu_n5632_k1024` on Zhenwu M890P.
+- `experimental.bf16_gemm_nt_with_add_norm` on Zhenwu M890P.
+- `experimental.bf16_gemm_nt_with_bias_add_norm` on Zhenwu M890P.
+- `experimental.bf16_gemm_nt_with_swiglu` on Zhenwu M890P.
 
 [Input, output, and scale contracts](docs/api/dense_fused.md).
