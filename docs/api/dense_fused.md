@@ -38,3 +38,13 @@ takes `a[M, 1024]`, `b[1024, 1024]`, and a read-only BF16 `bias` with 1024 eleme
 The operator adds the bias and residual to the FP32 projection in that order,
 then rounds once to BF16. For buffer requirements and normalization, see
 [`bf16_gemm_nt_with_add_norm`](#bf16-gemm-with-residual-add-and-rmsnorm).
+
+## BF16 GEMM with SwiGLU
+
+`experimental.bf16_gemm_nt_with_swiglu(a, b, d)` takes `a[M, 1024]` and
+`b[5632, 1024]`. The first 2816 rows of `b` form the gate projection and the
+remaining rows form the up projection. Both projections and `SiLU(gate) * up`
+run in FP32 before conversion to BF16 `d[M, 2816]`.
+
+Use contiguous BF16 tensors and keep `d` disjoint from both inputs.
+Resolve lazy negative views before calling. `M = 0` performs no work.

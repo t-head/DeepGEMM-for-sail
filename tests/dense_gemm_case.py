@@ -134,6 +134,20 @@ def check_norm_graph_replay(with_bias):
         assert torch.equal(gamma, ((column + value) / 8).bfloat16())
 
 
+def check_swiglu(m, n, k, *, check_accuracy=True):
+    """Check the gate and up projections against an FP32 SwiGLU reference."""
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(m, k, **opts)
+    b = torch.randn(n, k, **opts)
+    out = torch.empty(m, n // 2, **opts)
+    dg.experimental.bf16_gemm_nt_with_swiglu(a, b, out)
+    if check_accuracy:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        gate, up = (a.float() @ b.float().T).chunk(2, dim=1)
+        expected = torch.nn.functional.silu(gate) * up
+        assert calc_diff(out, expected.bfloat16()) < 1e-5
+
+
 def run_checkin(fields, *, check_accuracy=True):
     """Runs the dense GEMM case described by a parsed case-list entry.
 
@@ -148,4 +162,6 @@ def run_checkin(fields, *, check_accuracy=True):
         return check_row_bias(m, n, k, bool(int(fields.get("fp32_out", 0))), check_accuracy=check_accuracy)
     if variant in ("add_norm", "bias_add_norm"):
         return check_add_norm(m, n, k, with_bias=variant == "bias_add_norm", check_accuracy=check_accuracy)
+    if variant == "swiglu":
+        return check_swiglu(m, n, k, check_accuracy=check_accuracy)
     raise ValueError(f"Unknown DenseFused variant {variant!r}")
