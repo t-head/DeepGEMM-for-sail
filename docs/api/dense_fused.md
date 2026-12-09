@@ -1,7 +1,5 @@
-# Dense projections on Zhenwu M890P
+# BF16 GEMM row bias on Zhenwu M890P
 
-Reference: [DeepGEMM 09e7d8e](https://github.com/deepseek-ai/DeepGEMM/commit/09e7d8e). Operations write preallocated output on the caller’s current device and stream and return `None`. Inputs and writable buffers must respect the documented aliasing rules.
+`bf16_gemm_nt(a, b, d, c=bias)` computes `d[m, n] = dot(a[m, :], b[n, :]) + bias[0, n]`. Supply contiguous BF16 matrices `a[M, K]` and `b[N, K]`, and a contiguous output `d[M, N]` in BF16 or FP32.
 
-## `bf16_gemm_nt` and transpose variants
-
-Accept independent contiguous row bias `[1,N]` with the output dtype on Zhenwu M890P. Exact `C=D` retains accumulation. Row bias is added in FP32 before output conversion. The PPU entry retains its existing explicit tile configuration argument.
+The row bias must be contiguous, have shape `[1, N]` and the same dtype as `d`, and occupy storage disjoint from `d`. The kernel adds it in FP32 before converting the result to the output dtype. Passing `c=d` retains the existing full-matrix accumulation behavior.
