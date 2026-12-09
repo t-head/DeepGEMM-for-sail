@@ -318,16 +318,20 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
     return 0;
 }
 
+__device__ __forceinline__ void compute_token_fp8_scale(float maximum, float& scale, float& inverse) {
+    const float amax = fmaxf(maximum, 1e-10f);
+    scale = amax * (1.0f / 448.0f);
+    inverse = __fdividef(448.0f, amax);
+}
+
 template<int H, int Lanes, bool StreamingOut=false, class Load>
 __device__ __forceinline__ void store_token_fp8(Args a, Load load,
                                                uint32_t maximum, int token, bool valid) {
     #pragma unroll
     for(int shift=1;shift<Lanes;shift*=2)
         maximum=max(maximum,__shfl_xor_sync(0xffffffff,maximum,shift,Lanes));
-    const float clamped=fmaxf(__bfloat162float(__ushort_as_bfloat16(maximum)),1e-4f);
-    // Keep separate FP32 rounding for scale and inverse.
-    const float scale=clamped*(1.f/448.f);
-    const float inverse=(1.f/clamped)*448.f;
+    float scale, inverse;
+    compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(maximum)), scale, inverse);
     const int lane=threadIdx.x%Lanes;
     if(valid) {
         if(lane==0) reinterpret_cast<float*>(a.primary_sf)[int64_t(token)*a.sf_stride_token]=scale;
@@ -1324,9 +1328,8 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                 if (lane == 0) storage.warp_amax[warp] = token_amax;
                 __syncthreads();
                 token_amax = max(storage.warp_amax[0], storage.warp_amax[1]);
-                const float clamped = fmaxf(__bfloat162float(__ushort_as_bfloat16(token_amax)), 1e-4f);
-                const float scale = clamped * (1.f / 448.f);
-                const float fp8_inv = (1.f / clamped) * 448.f;
+                float scale, fp8_inv;
+                compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(token_amax)), scale, fp8_inv);
                 if (tid == 0)
                     reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
                 uint8_t* dst = a.y_fp8 + int64_t(t) * H + tid * 8;
@@ -2627,10 +2630,9 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 for (int shift = 1; shift < 32; shift <<= 1) {
                     token_amax = __hmax(token_amax, bf16_shfl_xor(token_amax, shift));
                 }
-                const float clamped = fmaxf(__bfloat162float(token_amax), 1e-4f);
-                const float scale = clamped * (1.f / 448.f);
+                float scale;
+                compute_token_fp8_scale(__bfloat162float(token_amax), scale, prev_inv);
                 if (lane == 0) reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
-                prev_inv = (1.f / clamped) * 448.f;
                 prev_fp8_dst = y_fp8_base + int64_t(t) * H + h_lane;
                 prev_fp4_dst = y_fp4_base + int64_t(t) * (H / 2) + (h_lane >> 1);
                 has_prev = true;
@@ -2819,10 +2821,9 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 for (int shift = 1; shift < 32; shift <<= 1) {
                     token_amax = max(token_amax, __shfl_xor_sync(0xffffffff, token_amax, shift));
                 }
-                const float clamped = fmaxf(__bfloat162float(__ushort_as_bfloat16(token_amax)), 1e-4f);
-                const float scale = clamped * (1.f / 448.f);
+                float scale;
+                compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(token_amax)), scale, prev_inv);
                 if (lane == 0) reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
-                prev_inv = (1.f / clamped) * 448.f;
                 prev_fp8_dst = y_fp8_base + int64_t(t) * H + h_lane;
                 has_prev = true;
                 if (lane < 16) a.new_comb[t * 16 + lane] = c;
@@ -3630,9 +3631,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                 }
                 const uint32_t amax = max(max(fst.warp_amax[0], fst.warp_amax[1]),
                                           max(fst.warp_amax[2], fst.warp_amax[3]));
-                const float clamped = fmaxf(__bfloat162float(__ushort_as_bfloat16(amax)), 1e-4f);
-                const float scale = clamped * (1.f / 448.f);
-                const float fp8_inv = (1.f / clamped) * 448.f;
+                float scale, fp8_inv;
+                compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(amax)), scale, fp8_inv);
                 if (tid == 0)
                     reinterpret_cast<float*>(a.primary_sf)[int64_t(norm_t) * a.sf_stride_token] = scale;
                 uint8_t* dst = a.y_fp8 + int64_t(norm_t) * H + tid * 8;
@@ -4136,9 +4136,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     if (tid < 40) a.y_fp4_sf[int64_t(t) * (H / 128) + tid] = st.fp4_sf[tid];
                 }
                 token_amax = max(max(st.warp_amax[0], st.warp_amax[1]), max(st.warp_amax[2], st.warp_amax[3]));
-                const float clamped = fmaxf(__bfloat162float(__ushort_as_bfloat16(token_amax)), 1e-4f);
-                const float scale = clamped * (1.f / 448.f);
-                const float fp8_inv = (1.f / clamped) * 448.f;
+                float scale, fp8_inv;
+                compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(token_amax)), scale, fp8_inv);
                 if (tid == 0)
                     reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
                 uint8_t* dst = a.y_fp8 + int64_t(t) * H + tid * 8;
@@ -4339,9 +4338,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     }
                 }
                 token_amax = max(st.warp_amax[slot][0], st.warp_amax[slot][1]);
-                const float clamped = fmaxf(__bfloat162float(__ushort_as_bfloat16(token_amax)), 1e-4f);
-                const float scale = clamped * (1.f / 448.f);
-                const float fp8_inv = (1.f / clamped) * 448.f;
+                float scale, fp8_inv;
+                compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(token_amax)), scale, fp8_inv);
                 if (ltid == 0)
                     reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
                 uint8_t* dst = a.y_fp8 + int64_t(t) * H + ltid * 8;

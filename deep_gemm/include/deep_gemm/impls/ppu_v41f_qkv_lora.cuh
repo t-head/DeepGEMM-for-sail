@@ -97,7 +97,7 @@ __device__ __forceinline__ void v41_store_qa(const V41fQkvRowsArgs& args, int ro
         #pragma unroll
         for (int delta = 16; delta > 0; delta >>= 1)
             maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, delta));
-        maximum = fmaxf(maximum, 1e-4f);
+        maximum = fmaxf(maximum, 1e-10f);
     } else {
         // Magnitudes of finite BF16 values have the same order as their unsigned encodings.
         uint32_t packed_maximum = 0;
@@ -113,12 +113,11 @@ __device__ __forceinline__ void v41_store_qa(const V41fQkvRowsArgs& args, int ro
         for (int delta = 16; delta > 0; delta >>= 1)
             maximum_bits = max(maximum_bits, __shfl_xor_sync(0xffffffffu, maximum_bits, delta));
 
-        // Match the per-token quantization convention of Mega mHC.
-        maximum = fmaxf(__uint_as_float(maximum_bits << 16), 1e-4f);
+        maximum = fmaxf(__uint_as_float(maximum_bits << 16), 1e-10f);
     }
     if (lane == 0)
         args.q_a_scale[row_idx] = maximum * (1.f / 448.f);
-    const float inverse = (1.f / maximum) * 448.f;
+    const float inverse = __fdividef(448.f, maximum);
     auto* out = reinterpret_cast<uint2*>(args.q_a + int64_t(row_idx) * kV41QRank);
     #pragma unroll
     for (int i = 0; i < kV41QRank / 256; ++i) {
@@ -245,10 +244,10 @@ __device__ __forceinline__ void v41_store_qa_factored(const V41fQkvRowsArgs& arg
         asm("ppu.rsqrt.approx.f32 %0, %1;" : "=f"(inv_rms) : "f"(mean));
         const float gain = 2.f * inv_rms;
         // RMSNorm gain is common to the row, so fold it into FP8 quantization.
-        const float normalized_max = fmaxf(row_max * gain, 1e-4f);
+        const float normalized_max = fmaxf(row_max * gain, 1e-10f);
         if (isfinite(row_max) && isfinite(normalized_max)) {
             args.q_a_scale[row_idx] = normalized_max * (1.f / 448.f);
-            quant_multiplier = gain * ((1.f / normalized_max) * 448.f);
+            quant_multiplier = gain * __fdividef(448.f, normalized_max);
         } else {
             quant_multiplier = -1.f;
         }

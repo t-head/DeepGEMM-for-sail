@@ -24,11 +24,9 @@ def split_projection(x, wv, wo, y, quantize):
 
 def torch_quantize(mid):
     values = mid.float()
-    amax = values.abs().amax(dim=1, keepdim=True).cpu().double()
-    scale = (amax / 448.0).float()
-    inverse = torch.where(scale != 0, scale.double().reciprocal().float(), 0)
-    scale = scale.to(mid.device)
-    inverse = inverse.to(mid.device)
+    amax = values.abs().amax(dim=1, keepdim=True).clamp_min(1e-10)
+    scale = amax * (1.0 / 448.0)
+    inverse = 448.0 / amax
     codes = (values * inverse).clamp(-448, 448).to(torch.float8_e4m3fn)
     return codes, scale
 

@@ -164,8 +164,8 @@ def run_case(m, n, *, cos_rows=None, cache_pages=None, slots_per_page=8,
     assert a_error < 0.006, a_error
     keep_fp32 = m > 128
     qa = normalize(a[:, :1280], w_q_norm, eps, multiplier=2, keep_fp32=keep_fp32).float()
-    maximum = qa.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
-    qa_fp8 = (qa * (maximum.reciprocal() * 448)).to(torch.float8_e4m3fn)
+    maximum = qa.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10)
+    qa_fp8 = (qa * (448.0 / maximum)).to(torch.float8_e4m3fn)
     q_reference = gemm_reference((qa_fp8, maximum * (1 / 448)), w_b).float()
     q_from_reference_qa = torch.empty_like(q)
     deep_gemm.fp8_gemm_nt((qa_fp8.cuda(), (maximum * (1 / 448)).cuda()), operands[2], q_from_reference_qa)
