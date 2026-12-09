@@ -64,13 +64,18 @@ struct GemvDenseArgs {
     int64_t stride_wn;   // W row stride (elements, == K for contiguous rhs)
 };
 
+struct NoGemvTransform {
+    template <typename... Values>
+    __device__ void operator()(int, Values&...) const {}
+};
+
 // Core GEMV loop, specialized to m_per_thread == k_slices == batch_xy == 1.
 template <typename src_type, typename acc_type, typename dst_type, typename load_atype,
           typename load_xtype, int BlockX, int BlockY, int m_per_thread, int k_per_thread,
-          int k_slices, int batch_xy>
+          int k_slices, int batch_xy, typename Transform = NoGemvTransform>
 __device__ void gemv_dense_op(int m, int k, acc_type alpha, const src_type* A, int lda,
                               const src_type* x, int incx, acc_type beta, const dst_type* c,
-                              dst_type* y, int incy, int blockIndex) {
+                              dst_type* y, int incy, int blockIndex, Transform transform = {}) {
     acc_type results[m_per_thread * batch_xy];
 
     int tid = threadIdx.y * BlockX + threadIdx.x;
@@ -162,6 +167,7 @@ __device__ void gemv_dense_op(int m, int k, acc_type alpha, const src_type* A, i
         } else {
             results[0] = acc_type(alpha * accum + beta * acc_type(*cc));
         }
+        transform(id_m, results[0]);
         *yy = results[0];
     }
 }
@@ -183,10 +189,10 @@ __device__ void gemv_dense_kernel_impl(const GemvDenseArgs args, int blockIndex)
 // same x pair (halves x's L1 flow, rows/block double so the grid halves). x handling
 // is NPT-invariant; only the W-row dimension is looped. Mirrors gemv_dense_op's form.
 template <typename src_type, typename acc_type, typename dst_type, typename load_atype,
-          typename load_xtype, int BlockX, int BlockY, int k_per_thread, int NPT>
+          typename load_xtype, int BlockX, int BlockY, int k_per_thread, int NPT, typename Transform = NoGemvTransform>
 __device__ void gemv_dense_op_m2(int n, int k, const src_type* A, int64_t lda,
                                  const src_type* x0, const src_type* x1, dst_type* y,
-                                 int64_t stride_ym, int blockIndex) {
+                                 int64_t stride_ym, int blockIndex, Transform transform = {}) {
     acc_type results[NPT * 2];
 
     int tid = threadIdx.y * BlockX + threadIdx.x;
@@ -328,6 +334,7 @@ __device__ void gemv_dense_op_m2(int n, int k, const src_type* A, int64_t lda,
             results[r * 2 + 0] = acc_type(accum[r][0]);
             results[r * 2 + 1] = acc_type(accum[r][1]);
             if (id_m + r < n) {
+                transform(id_m + r, results[r * 2], results[r * 2 + 1]);
                 y[id_m + r] = results[r * 2 + 0];
                 y[stride_ym + id_m + r] = results[r * 2 + 1];
             }

@@ -186,7 +186,7 @@ struct GemmKernel {
             m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc, c);
       }
     } else if (warp_k == 0) {
-      Epilogue::store(m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc);
+      Epilogue::store(m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc, c);
     }
   }
 
