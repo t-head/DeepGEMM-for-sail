@@ -160,6 +160,14 @@ The wrapper accepts only these five arguments and returns BF16 by default
 or FP32 when requested. No external workspace is accepted. The native
 `deep_gemm.bf16xfp32_gemm_nt` additionally accepts optional `configs`.
 
+#### Experimental dense projections (M890P)
+
+These `deep_gemm.experimental` functions write to caller-provided output buffers
+on the current stream. See the [Python bindings](csrc/apis/experimental.hpp)
+for argument descriptions and the [tests](tests/experimental) for usage examples.
+
+- `bf16_gemm_nt_with_add_norm` adds a BF16 projection (`N = 1024`, `K = 2816`) to the residual in place, then applies RMSNorm to the rounded BF16 residual with epsilon `1e-6`.
+
 #### BF16 and FP8 GEMM + ReduceScatter
 
 `deep_gemm.fp8_gemm_nt_reduce_scatter(lhs, rhs, out, workspace=workspace)` fuses FP8 GEMM and ReduceScatter on M890 with single-host TP1/TP2/TP4/TP8. It infers M/N/K from the inputs and writes the BF16 `[M/TP,N]` shard into the caller's output tensor. FP32 scale shapes select blockwise (A1×128/W128×128) or per-row/per-channel quantization; both share the workspace returned by `deep_gemm.get_workspace_for_gemm_reduce_scatter`.
