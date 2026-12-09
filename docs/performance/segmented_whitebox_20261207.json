@@ -1,0 +1,87 @@
+{
+  "status": "incremental validated candidate; B200 acceptance remains unmet",
+  "hardware": {
+    "model": "ZW-M890P2",
+    "tensor_cus": 39,
+    "cu_clock_mhz": 1300,
+    "memory_clock_mhz": 1600
+  },
+  "precision": {
+    "reference": "prequantization BF16 framework GEMM",
+    "metric": "Sail calc_diff",
+    "limit": 0.001,
+    "additional_cancellation_or_ulp_gate": false
+  },
+  "dispatch": {
+    "reblock_b_rows": "128/64/32/16 by metadata grid and resident CTA capacity",
+    "single_row_split": "K>=2048, logical input+scale bytes>L2, 2*before_waves*parts>=3*after_waves",
+    "split_chunk_k": 1024,
+    "reduction": "fixed split order, warp vote, original-order warp fallback",
+    "small_grid": "existing M16/N64 underfilled-grid split keeps priority",
+    "timing_lut_used": false,
+    "family_proxy_limitation": "The retained native-versus-BF16 proxy is not a full cost model for the new FP8 preparation backend."
+  },
+  "validation": {
+    "targeted_tests": 54,
+    "errors": 0,
+    "failures": 0,
+    "paired_shapes": 1692,
+    "paired_results": 3384,
+    "paired_precision_pass": 3384,
+    "graph_calls_per_sample": 64,
+    "samples": 9,
+    "split_results": {
+      "independent-split": {
+        "count": 224,
+        "selected": 93,
+        "mean_gain": 1.1597027536655784,
+        "min_gain": 0.9761401422355543,
+        "wins": 88,
+        "worst": {
+          "n": 6272,
+          "k": 6144,
+          "gain": 0.9761401422355543,
+          "direct": 30.907344073057175,
+          "split": 31.66281431913376
+        }
+      },
+      "wave-holdout": {
+        "count": 182,
+        "selected": 12,
+        "mean_gain": 1.175096036729432,
+        "min_gain": 0.9798054882536461,
+        "wins": 10,
+        "worst": {
+          "n": 12672,
+          "k": 3072,
+          "gain": 0.9798054882536461,
+          "direct": 32.742343842983246,
+          "split": 33.41718763113022
+        }
+      }
+    }
+  },
+  "previous_full_fixed_suite": {
+    "source_snapshot": "r2",
+    "shapes": 3129,
+    "all_precision_pass": true,
+    "mean_gain_vs_5089bd4": 1.3416711,
+    "mean_normalized_vs_B200": 0.571304743,
+    "minimum_normalized_vs_B200": 0.16922573,
+    "below_30_percent": 356,
+    "note": "Not a claim that r6 was fully remeasured at these shapes; r6 changes single-row dispatch and a small-grid fallback."
+  },
+  "limitations": [
+    "No hardware-limit proof.",
+    "Known regressions remain in resource-boundary families, especially short K.",
+    "BM96 occupancy changes and other mathematical prototypes remain experimental and are not enabled here."
+  ],
+  "evidence_sha256": {
+    "candidate-r2-public-full.jsonl": "a9279dece82b21dfd6831e1d4fbbed6c9bca8c3088662b7685e8b36b3a3da541",
+    "candidate-r6-resource-boundaries.jsonl": "7a637a85007a41a255b6725e676e28acd41efc539fc0d6e28908618fda172dfe",
+    "candidate-r6-independent-split.jsonl": "3ae82bedaf1251ef1f4233916caf4932b65ce256c80af8b74d1ea608c0ae8944",
+    "candidate-r6-wave-holdout.jsonl": "b7ac11af7171b1d634608464cedeee73e26ea5cb91dfa2cb3f0386550f7ecee3",
+    "candidate-r6-single-row.jsonl": "966f1b5a8c7e30ac6b4adcbdb95f74901203f84de14e061ab98be8debe42b837",
+    "single-row-r6-tests-results.xml": "5c9df24aa95f68a8057415b15e37293af6edc43f2330a9f1e7e7d44b444f697b"
+  }
+}

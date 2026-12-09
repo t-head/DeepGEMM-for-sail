@@ -1,0 +1,714 @@
+{
+  "stable_commit": "b5e4ed2",
+  "status": "B200 acceptance gates remain unmet; these candidates were not adopted. No claim of an architecture-wide impossibility proof.",
+  "method": {
+    "cases": 3129,
+    "compute_cases": 2282,
+    "memory_cases": 847,
+    "same_physical_card": true,
+    "ppu_cu": 39,
+    "cu_mhz": 1300,
+    "hbm_mhz": 1600,
+    "bandwidth_gb_s": [
+      3276,
+      8000
+    ],
+    "fp8_dense_tflops": [
+      830.6688,
+      4500
+    ],
+    "classification": "Frozen theoretical roofline classification; unchanged by observed implementation bottlenecks.",
+    "correctness": "Full matrix checks in strict small tests; full manifest checks sample three rows and at most ten columns.",
+    "comparison": "The full-manifest ablations force native K32 geometries; they are not the published analytical two-family selector.",
+    "raw_data": "segmented-k32-fusion-followup-evidence.zip in the requested local report bundle; names and SHA256 make the measurements auditable."
+  },
+  "full_results": [
+    {
+      "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+      "time_ratio": {
+        "count": 3129,
+        "mean": 0.48480649573555334,
+        "min": 0.22126089758216075,
+        "below_30": 307
+      },
+      "tfu_ratio": {
+        "count": 2282,
+        "mean": 0.46142955421114645,
+        "min": 0.2814648623358772,
+        "below_30": 160
+      },
+      "mbu_ratio": {
+        "count": 847,
+        "mean": 0.5477889993467654,
+        "min": 0.2212608975821607,
+        "below_30": 147
+      },
+      "max_error": 4.117735223292725e-06,
+      "old_over_new": {
+        "mean": 1.0010411042250373,
+        "median": 1.0016329473342853,
+        "min": 0.9772631805478044,
+        "faster": 1847,
+        "regress_5pct": 0
+      },
+      "candidate": "segmented-k32-atom-stream",
+      "mechanism": "Consume each K32 MMA output atom immediately; preserve sequential A then B scaling.",
+      "adopted": false,
+      "strict_tests": 61,
+      "regression_tests": 181,
+      "long_k": [
+        4096,
+        8192,
+        16384,
+        32768,
+        65536
+      ],
+      "data_sha256": "6157001a6b9fd310885ba6a3b80026fbf229d6ca3869bd0cbaf5f80cdc294102",
+      "source_sha256": "26818de132117945122324e667446e7a142a6aaa1f168876add1949478521f0b"
+    },
+    {
+      "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+      "time_ratio": {
+        "count": 3129,
+        "mean": 0.485189018648414,
+        "min": 0.22077800065650793,
+        "below_30": 233
+      },
+      "tfu_ratio": {
+        "count": 2282,
+        "mean": 0.46263867351708343,
+        "min": 0.2797564075626728,
+        "below_30": 87
+      },
+      "mbu_ratio": {
+        "count": 847,
+        "mean": 0.5459444939609246,
+        "min": 0.22077800065650793,
+        "below_30": 146
+      },
+      "max_error": 4.117735223292725e-06,
+      "old_over_new": {
+        "mean": 1.002477720804779,
+        "median": 1.0022711484798885,
+        "min": 0.9555714746870793,
+        "faster": 2168,
+        "regress_5pct": 0
+      },
+      "candidate": "segmented-k32-n-major",
+      "mechanism": "Enumerate all M tiles of one N panel consecutively; preserve bijective coverage and arithmetic.",
+      "adopted": false,
+      "strict_tests": 61,
+      "regression_tests": 181,
+      "long_k": [
+        4096,
+        8192,
+        16384,
+        32768,
+        65536
+      ],
+      "data_sha256": "fe3b9eef43469a00d44ddb2d156de0179eda7412276d2c99c70452da5c427045",
+      "source_sha256": "d863d690105a52af225f5af7166b1ea82b46cbe2be329d0f553b40a0b7ded472"
+    },
+    {
+      "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+      "time_ratio": {
+        "count": 3129,
+        "mean": 0.4785842869516616,
+        "min": 0.2154173666667505,
+        "below_30": 352
+      },
+      "tfu_ratio": {
+        "count": 2282,
+        "mean": 0.45197336195444987,
+        "min": 0.2818728772943673,
+        "below_30": 207
+      },
+      "mbu_ratio": {
+        "count": 847,
+        "mean": 0.5502798369441495,
+        "min": 0.21541736666675051,
+        "below_30": 145
+      },
+      "max_error": 4.117735223292725e-06,
+      "old_over_new": {
+        "mean": 0.9889071148248443,
+        "median": 0.9869338344626144,
+        "min": 0.9518221833122624,
+        "faster": 607,
+        "regress_5pct": 1
+      },
+      "candidate": "segmented-k32-atom-ring",
+      "mechanism": "Keep two K32 operand slots and prefetch next operands before the current MMA.",
+      "adopted": false,
+      "strict_tests": 61,
+      "regression_tests": 181,
+      "long_k": [
+        4096,
+        8192,
+        16384,
+        32768,
+        65536
+      ],
+      "data_sha256": "11e242732b25408cd891f6fb1613215e0ce65f25acefcc446070ffdd1506d109",
+      "source_sha256": "7265253c82d73de6f603656bb1e3e9edaa195d5a8eddf1bf68d07a840f82ce2c"
+    },
+    {
+      "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+      "time_ratio": {
+        "count": 3129,
+        "mean": 0.474587139054675,
+        "min": 0.2130048918330345,
+        "below_30": 363
+      },
+      "tfu_ratio": {
+        "count": 2282,
+        "mean": 0.44826707132556864,
+        "min": 0.283742289935124,
+        "below_30": 212
+      },
+      "mbu_ratio": {
+        "count": 847,
+        "mean": 0.5454990570686309,
+        "min": 0.21300489183303445,
+        "below_30": 151
+      },
+      "max_error": 4.117735223292725e-06,
+      "old_over_new": {
+        "mean": 0.9801091407272067,
+        "median": 0.9798559699166679,
+        "min": 0.9462055206889338,
+        "faster": 300,
+        "regress_5pct": 25
+      },
+      "candidate": "segmented-k32-atom-single",
+      "mechanism": "Reuse a single K32 operand slot after the current MMA consumes it; trade prefetch overlap for fewer live operands.",
+      "adopted": false,
+      "strict_tests": 61,
+      "regression_tests": 181,
+      "long_k": [
+        4096,
+        8192,
+        16384,
+        32768,
+        65536
+      ],
+      "busy_clock_samples": 29,
+      "busy_clock_mhz": [
+        1300,
+        1600
+      ],
+      "data_sha256": "a9fb0539a2be02a7a2a28ab89f7e9e27ada43a15b800a7e9ab4ba6a7d6d9415d",
+      "source_sha256": "e2aae152642eec75e3da367439f8b7f9436564fb4f61982351387fe29a5eeee3"
+    },
+    {
+      "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+      "time_ratio": {
+        "count": 3129,
+        "mean": 0.4217245092586605,
+        "min": 0.2018692319852203,
+        "below_30": 1012
+      },
+      "tfu_ratio": {
+        "count": 2282,
+        "mean": 0.401433146500663,
+        "min": 0.25211066661957354,
+        "below_30": 768
+      },
+      "mbu_ratio": {
+        "count": 847,
+        "mean": 0.4763938006562408,
+        "min": 0.20186923198522028,
+        "below_30": 244
+      },
+      "max_error": 4.117735223292725e-06,
+      "old_over_new": {
+        "mean": 0.8745934579114159,
+        "median": 0.875605951193985,
+        "min": 0.7863766502412006,
+        "faster": 3,
+        "regress_5pct": 3058
+      },
+      "candidate": "segmented-k32-tail-atoms",
+      "mechanism": "Warp-uniform skip of wholly out-of-range M16 atoms; all copies and barriers retained. Extra predicate/instruction overhead outweighed arithmetic saved.",
+      "adopted": false,
+      "strict_tests": 91,
+      "regression_tests": 181,
+      "long_k": [
+        4096,
+        8192,
+        16384,
+        32768,
+        65536
+      ],
+      "data_sha256": "3710806154b56a04e37ab34610d9255ae849e1e3390092395025aa38dd32820b",
+      "source_sha256": "f05e7c648d055f2b940375c858635c210b30a5d5cb2ab88553fb31ea58bfc799",
+      "strict_test_batches": "85 initial tests plus six separate WarpInterleaving boundary tests; not one combined 91-test run."
+    },
+    {
+      "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+      "time_ratio": {
+        "count": 3129,
+        "mean": 0.49391997293438294,
+        "min": 0.22761325124499104,
+        "below_30": 299
+      },
+      "tfu_ratio": {
+        "count": 2282,
+        "mean": 0.47304574621800305,
+        "min": 0.2826400395406155,
+        "below_30": 152
+      },
+      "mbu_ratio": {
+        "count": 847,
+        "mean": 0.5501596250793404,
+        "min": 0.22761325124499104,
+        "below_30": 147
+      },
+      "max_error": 4.117735223292725e-06,
+      "old_over_new": {
+        "mean": 1.0179698630488996,
+        "median": 1.02304439852866,
+        "min": 0.9736912505484178,
+        "faster": 2605,
+        "regress_5pct": 0
+      },
+      "candidate": "segmented-k32-atom-pair2",
+      "mechanism": "Issue two independent output MMA atoms before consuming their results; each output retains the original K32 order and sequential A/B scaling.",
+      "adopted": false,
+      "strict_tests": 61,
+      "regression_tests": 181,
+      "long_k": [
+        4096,
+        8192,
+        16384,
+        32768,
+        65536
+      ],
+      "data_sha256": "6baa20ad09465be93da3a12e94c3c5f867dac7061c28658be6de0d12cc4e0a7b",
+      "source_sha256": "125135b42a465e3b23f05ffa9c1a33d2fe3b68f815b3fb678cb4e72ce641ece3",
+      "busy_clock_samples": 28,
+      "busy_clock_pairs": [
+        [
+          1300,
+          1600
+        ]
+      ]
+    },
+    {
+      "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+      "time_ratio": {
+        "count": 3129,
+        "mean": 0.45518529854910345,
+        "min": 0.2112708259253827,
+        "below_30": 336
+      },
+      "tfu_ratio": {
+        "count": 2282,
+        "mean": 0.4433343762585085,
+        "min": 0.2878433931657584,
+        "below_30": 153
+      },
+      "mbu_ratio": {
+        "count": 847,
+        "mean": 0.487114229679136,
+        "min": 0.2112708259253827,
+        "below_30": 183
+      },
+      "max_error": 4.117735223292725e-06,
+      "old_over_new": {
+        "mean": 0.9519071487779212,
+        "median": 0.9734791667971306,
+        "min": 0.7730959297065565,
+        "faster": 476,
+        "regress_5pct": 1234
+      },
+      "candidate": "segmented-k32-tail-hoist",
+      "mechanism": "Select full-tile or tail-tile compute body once outside the K loop; only the tail body predicates wholly out-of-range M16 MMA atoms.",
+      "adopted": false,
+      "strict_tests": 91,
+      "regression_tests": 181,
+      "long_k": [
+        4096,
+        8192,
+        16384,
+        32768,
+        65536
+      ],
+      "data_sha256": "b8c5fc81cf2f6f8050effdc48efc4e2cf7b9c99e6565769dcd915934db01a578"
+    },
+    {
+      "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+      "time_ratio": {
+        "count": 3129,
+        "mean": 0.5009538055798642,
+        "min": 0.23192483394243255,
+        "below_30": 155
+      },
+      "tfu_ratio": {
+        "count": 2282,
+        "mean": 0.4827380733079694,
+        "min": 0.28734633464666515,
+        "below_30": 9
+      },
+      "mbu_ratio": {
+        "count": 847,
+        "mean": 0.5500309024446388,
+        "min": 0.23192483394243255,
+        "below_30": 146
+      },
+      "max_error": 4.117735223292725e-06,
+      "old_over_new": {
+        "mean": 1.0366862116894588,
+        "median": 1.0451329356555663,
+        "min": 0.9421073195629864,
+        "faster": 2842,
+        "regress_5pct": 14
+      },
+      "candidate": "segmented-k32-unified-producer",
+      "mechanism": "Share the unrolled compute loop across producer roles; warp-uniform copy-role branch is evaluated once per K tile, while barrier group IDs remain compile-time constants.",
+      "adopted": false,
+      "strict_tests": 61,
+      "regression_tests": 181,
+      "long_k": [
+        4096,
+        8192,
+        16384,
+        32768,
+        65536
+      ],
+      "data_sha256": "4648d91d93647915b57970c7b1554383dd0337c48343197bcf93c474aa728bef",
+      "busy_clock_samples": 27,
+      "busy_clock_pairs": [
+        [
+          1300,
+          1600
+        ]
+      ]
+    }
+  ],
+  "production_geometry_acu": {
+    "baseline-m91": {
+      "ppu__time_duration.sum": "134787.692308",
+      "dram__bytes_read.sum": "195372928",
+      "l2__requests_hit_rate.pct": "60.541013",
+      "launch__registers_per_thread": "160",
+      "sass__inst_executed_register_spilling_mem_local": "0",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "58.928794",
+      "cu__warps_active.avg.per_cycle_active": "22.368196"
+    },
+    "baseline-m136": {
+      "ppu__time_duration.sum": "410097.692308",
+      "dram__bytes_read.sum": "359365376",
+      "l2__requests_hit_rate.pct": "52.044782",
+      "launch__registers_per_thread": "128",
+      "sass__inst_executed_register_spilling_mem_local": "0",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "71.603084",
+      "cu__warps_active.avg.per_cycle_active": "23.263275"
+    },
+    "baseline-m2048": {
+      "ppu__time_duration.sum": "4031963.076923",
+      "dram__bytes_read.sum": "3006213248",
+      "l2__requests_hit_rate.pct": "34.674889",
+      "launch__registers_per_thread": "128",
+      "sass__inst_executed_register_spilling_mem_local": "0",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "76.904695",
+      "cu__warps_active.avg.per_cycle_active": "23.887841"
+    },
+    "n-major-m91": {
+      "ppu__time_duration.sum": "135120",
+      "dram__bytes_read.sum": "98641408",
+      "l2__requests_hit_rate.pct": "69.734437",
+      "launch__registers_per_thread": "160",
+      "sass__inst_executed_register_spilling_mem_local": "0",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "59.185879",
+      "cu__warps_active.avg.per_cycle_active": "22.041125"
+    },
+    "n-major-m136": {
+      "ppu__time_duration.sum": "405537.692308",
+      "dram__bytes_read.sum": "180717824",
+      "l2__requests_hit_rate.pct": "62.42417",
+      "launch__registers_per_thread": "128",
+      "sass__inst_executed_register_spilling_mem_local": "0",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "71.876704",
+      "cu__warps_active.avg.per_cycle_active": "23.284675"
+    },
+    "n-major-m2048": {
+      "ppu__time_duration.sum": "3955753.076923",
+      "dram__bytes_read.sum": "288532992",
+      "l2__requests_hit_rate.pct": "44.819463",
+      "launch__registers_per_thread": "128",
+      "sass__inst_executed_register_spilling_mem_local": "0",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "78.188801",
+      "cu__warps_active.avg.per_cycle_active": "23.882524"
+    }
+  },
+  "stage_acu": {
+    "m136-2": {
+      "ppu__time_duration.sum": "376594.615385",
+      "launch__registers_per_thread": "128",
+      "launch__stack_size_per_thread": "0",
+      "launch__shared_mem_per_block": "55296",
+      "cu__warps_active.avg.per_cycle_active": "30.760247",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "77.293574",
+      "pu__we_average_warps_issue_stalled_tsm_ldst_dependency_per_issue_active.ratio": "0.044343",
+      "pu__we_average_warps_issue_stalled_memory_dependency_per_issue_active.ratio": "0.083605"
+    },
+    "m136-3": {
+      "ppu__time_duration.sum": "404288.461538",
+      "launch__registers_per_thread": "128",
+      "launch__stack_size_per_thread": "0",
+      "launch__shared_mem_per_block": "82944",
+      "cu__warps_active.avg.per_cycle_active": "23.278735",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "71.572192",
+      "pu__we_average_warps_issue_stalled_tsm_ldst_dependency_per_issue_active.ratio": "0.106781",
+      "pu__we_average_warps_issue_stalled_memory_dependency_per_issue_active.ratio": "0.113384"
+    },
+    "m512-2": {
+      "ppu__time_duration.sum": "121440",
+      "launch__registers_per_thread": "128",
+      "launch__stack_size_per_thread": "0",
+      "launch__shared_mem_per_block": "55296",
+      "cu__warps_active.avg.per_cycle_active": "30.835778",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "63.335446",
+      "pu__we_average_warps_issue_stalled_tsm_ldst_dependency_per_issue_active.ratio": "0.013789",
+      "pu__we_average_warps_issue_stalled_memory_dependency_per_issue_active.ratio": "0.06521"
+    },
+    "m512-3": {
+      "ppu__time_duration.sum": "117004.615385",
+      "launch__registers_per_thread": "128",
+      "launch__stack_size_per_thread": "0",
+      "launch__shared_mem_per_block": "82944",
+      "cu__warps_active.avg.per_cycle_active": "22.20826",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "66.440166",
+      "pu__we_average_warps_issue_stalled_tsm_ldst_dependency_per_issue_active.ratio": "0.105108",
+      "pu__we_average_warps_issue_stalled_memory_dependency_per_issue_active.ratio": "0.120598"
+    }
+  },
+  "interpretation": [
+    "N-major materially reduces DRAM reads but averages only 1.00248x native throughput; no adoption based on isolated samples.",
+    "Atom streaming reduces temporary registers but raises Tensor RAW dependency stalls; batching two independent MMA atoms improves one matched sample and requires full validation.",
+    "Two stages reduce BM64/BN128 shared memory from 82944 to 55296 bytes and raise measured active warps from about 23 to 31; benefits are not universal.",
+    "The M512 stage-two counterexample has fewer average CU-active cycles yet a longer elapsed time; occupancy alone does not explain end-to-end performance."
+  ],
+  "pending": [
+    "warp-uniform tail predicate full results",
+    "hoist full/tail selection outside mainloop",
+    "native K64 stages correctness and performance",
+    "two independent MMA atoms full results"
+  ],
+  "white_box": "No decision trees, learned policies, per-shape timing lookup or hidden operand cache were added.",
+  "additional_full_output_validation": {
+    "candidate": "segmented-k32-pair2-production; host library SHA256 identical to published explicit analytical selector",
+    "cases": 3129,
+    "elements": 32709244160,
+    "failures": 0,
+    "max_error": 2.0409976286828169e-07,
+    "max_reference_fp64_spot_error": 2.68521196386813e-13,
+    "method": "Every output element checked against independent framework FP32 matmul with TF32 disabled, BF16 output rounding, CPU-decoded inputs. CPU float64 dot products cross-check spread reference entries per group. NaN-poisoned outputs expose unwritten tiles. This run contains no performance samples.",
+    "data_sha256": "df70091366942d64785abfc12f61deba428bd52cafb71d8e13391c144df0a38b",
+    "runner": "tests/validate_segmented_full_outputs.py",
+    "host_package": {
+      "segmented-k32-pair2-production": "6c67269a7cacf3b21a0092dbf13b4a26f4121a8701b5064a44f4a61b538bb02c",
+      "segmented-k32-explicit-auto": "6c67269a7cacf3b21a0092dbf13b4a26f4121a8701b5064a44f4a61b538bb02c"
+    }
+  },
+  "tsm_phase_diagnostic": {
+    "mechanism": "Reorder existing A/SFA/B/SFB TSM buffers without increasing shared storage.",
+    "adopted": false,
+    "interpretation": "Load group conflict rates did not decrease: 0.462830 to 0.466410 (M91), 0.272315 to 0.291795 (M136), 0.270749 to 0.290338 (M2048). Bank conflict counts stayed zero; no stable latency benefit. The hypothesized base-phase improvement was not established.",
+    "data": "segmented-k32-tsm-phase-acu-summary.json"
+  },
+  "legacy_full_output_validation": {
+    "candidate": "segmented-k32-atom-pair2, legacy default dispatch library; not the published analytical selector",
+    "cases": 3129,
+    "elements": 32709244160,
+    "failures": 0,
+    "max_error": 2.0409976286828169e-07,
+    "max_reference_fp64_spot_error": 2.68521196386813e-13,
+    "method": "Every output element checked against independent framework FP32 matmul with TF32 disabled, BF16 output rounding, CPU-decoded inputs. CPU float64 dot products cross-check spread reference entries per group. NaN-poisoned outputs expose unwritten tiles. This run contains no performance samples.",
+    "data_sha256": "d93a5e588c1a384900daa70866b903a860adff5fec31380f4b8605f28c00a43f",
+    "runner": "tests/validate_segmented_full_outputs.py",
+    "package_mismatch_note": "Full element validation is valid for the tested legacy default dispatch. A separate production-host-library clone is being validated before any adoption; the legacy default-entry performance is excluded from the formal comparison."
+  },
+  "new_precision_counterexamples": {
+    "status": "Open correctness investigation; do not promote performance candidates as a complete solution.",
+    "construction": "Within one logical K32, first 16 products are large and the next 16 are small; the next K32 cancels the large contribution. Compare against FP32-rounded K32 partials followed by FP32 accumulation. This is additional adversarial coverage, outside the frozen random performance manifest.",
+    "native_baseline": {
+      "passed": 2,
+      "failed": 10,
+      "cases": 12
+    },
+    "inline_fp16_long_accumulator": {
+      "passed": 86,
+      "failed": 1,
+      "cases": 87
+    },
+    "inline_fp16_reset_per_k32": {
+      "passed": 98,
+      "failed": 1,
+      "cases": 99
+    },
+    "failing_fp16_example": {
+      "big": 128.0,
+      "small": 0.0625,
+      "expected": 0.0625,
+      "actual": 0.0
+    },
+    "next": "Compare original ordinary entry, native K32, framework FP32 and BF16, and upstream B200. Test zero-start K16 partials summed in FP32. Do not infer full precision from FP32 output type.",
+    "inline_fp16_zero_start_k16": {
+      "strict_passed": 99,
+      "regression_passed": 181,
+      "long_k_passed": 5,
+      "variable_split_exact": 84
+    },
+    "inline_fp16_postscale": {
+      "strict_passed": 115,
+      "long_k_passed": 5,
+      "mechanism": "Convert unscaled E4M3 to normal finite F16, zero-start each K16 tensor dot, merge two partials in FP32, then apply original sequential A/B scale. No exponent interval dispatch."
+    },
+    "precision_contract_84": {
+      "native_mismatches": 69,
+      "ordinary_mismatches": 69,
+      "framework_fp32_mismatches": 4,
+      "framework_bf16_mismatches": 2,
+      "interpretation": "Exact agreement with the selected K32 grouping is a stronger diagnostic than generic FP32 matmul equivalence. Grouping differences and internal tensor accuracy must be distinguished; upstream B200 check is pending shared SSH access."
+    }
+  },
+  "production_candidates": [
+    {
+      "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+      "time_ratio": {
+        "count": 3129,
+        "mean": 0.6034985815796775,
+        "min": 0.22803663222842424,
+        "below_30": 145
+      },
+      "tfu_ratio": {
+        "count": 2282,
+        "mean": 0.6249550399532702,
+        "min": 0.41074476053702147,
+        "below_30": 0
+      },
+      "mbu_ratio": {
+        "count": 847,
+        "mean": 0.5456902722425602,
+        "min": 0.22803663222842424,
+        "below_30": 145
+      },
+      "max_error": 2.78727521968062e-06,
+      "old_over_new": {
+        "mean": 1.3298903056412068,
+        "median": 1.2288794381912505,
+        "min": 0.8369074951557488,
+        "faster": 2698,
+        "regress_5pct": 92
+      },
+      "candidate": "segmented-k32-pair2-production",
+      "vs_formal": {
+        "mean": 1.003748032375428,
+        "median": 1.0001297555147475,
+        "min": 0.9621808887253207,
+        "regress5": 0,
+        "faster": 1645
+      },
+      "adopted": false,
+      "reason_not_adopted": "New intratile-cancellation investigation remains open; random full-output validation is not a proof for all numerical inputs.",
+      "full_output_check": {
+        "count": 3129,
+        "elements": 32709244160,
+        "max_error": 2.0409976286828169e-07,
+        "sha256": "df70091366942d64785abfc12f61deba428bd52cafb71d8e13391c144df0a38b"
+      }
+    },
+    {
+      "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+      "time_ratio": {
+        "count": 3129,
+        "mean": 0.6040531671247521,
+        "min": 0.2316459562842363,
+        "below_30": 146
+      },
+      "tfu_ratio": {
+        "count": 2282,
+        "mean": 0.6264901888280975,
+        "min": 0.41024341094934463,
+        "below_30": 0
+      },
+      "mbu_ratio": {
+        "count": 847,
+        "mean": 0.5436030094777224,
+        "min": 0.2316459562842363,
+        "below_30": 146
+      },
+      "max_error": 2.78727521968062e-06,
+      "old_over_new": {
+        "mean": 1.3317332497817043,
+        "median": 1.2291388567723531,
+        "min": 0.8381095490648326,
+        "faster": 2699,
+        "regress_5pct": 110
+      },
+      "candidate": "segmented-k32-unified-production",
+      "vs_formal": {
+        "mean": 1.005563386182523,
+        "median": 1.000412479442612,
+        "min": 0.9377531853376828,
+        "regress5": 58,
+        "faster": 1785
+      },
+      "adopted": false,
+      "reason_not_adopted": "New intratile-cancellation investigation remains open; random full-output validation is not a proof for all numerical inputs.",
+      "full_output_check": {
+        "count": 3129,
+        "elements": 32709244160,
+        "max_error": 2.0409976286828169e-07,
+        "sha256": "df70091366942d64785abfc12f61deba428bd52cafb71d8e13391c144df0a38b"
+      }
+    },
+    {
+      "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+      "time_ratio": {
+        "count": 3129,
+        "mean": 0.5998127132706944,
+        "min": 0.2171816606366831,
+        "below_30": 149
+      },
+      "tfu_ratio": {
+        "count": 2282,
+        "mean": 0.6215192712546642,
+        "min": 0.409660061525377,
+        "below_30": 0
+      },
+      "mbu_ratio": {
+        "count": 847,
+        "mean": 0.5413305818428088,
+        "min": 0.21718166063668304,
+        "below_30": 149
+      },
+      "max_error": 2.78727521968062e-06,
+      "old_over_new": {
+        "mean": 1.324910755385865,
+        "median": 1.2270190192824744,
+        "min": 0.8348548700188899,
+        "faster": 2411,
+        "regress_5pct": 111
+      },
+      "candidate": "segmented-k32-pair2-unified-production",
+      "vs_formal": {
+        "mean": 0.9987915096780867,
+        "median": 0.9998349099413432,
+        "min": 0.9387449433510906,
+        "regress5": 58,
+        "faster": 1463
+      },
+      "adopted": false,
+      "reason_not_adopted": "New intratile-cancellation investigation remains open; random full-output validation is not a proof for all numerical inputs.",
+      "full_output_check": {
+        "count": 3129,
+        "elements": 32709244160,
+        "max_error": 2.0409976286828169e-07,
+        "sha256": "df70091366942d64785abfc12f61deba428bd52cafb71d8e13391c144df0a38b"
+      }
+    }
+  ]
+}

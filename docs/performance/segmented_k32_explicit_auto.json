@@ -1,0 +1,66 @@
+{
+  "comparison_baseline": "Frozen B200 paired IDs; ordinary PPU and explicit candidate measured on the same M890P2 card at 1300/1600 MHz.",
+  "time_ratio": {
+    "count": 3129,
+    "mean": 0.6011123165056654,
+    "min": 0.22095887225829597,
+    "below_30": 147
+  },
+  "tfu_ratio": {
+    "count": 2282,
+    "mean": 0.6221575208560887,
+    "min": 0.41075299419840405,
+    "below_30": 0
+  },
+  "mbu_ratio": {
+    "count": 847,
+    "mean": 0.5444120138755999,
+    "min": 0.22095887225829597,
+    "below_30": 147
+  },
+  "max_error": 2.78727521968062e-06,
+  "old_over_new": {
+    "mean": 1.3261636237702727,
+    "median": 1.2294973151909379,
+    "min": 0.8375939483564264,
+    "faster": 2552,
+    "regress_5pct": 92
+  },
+  "vs_ordinary_segmented": {
+    "mean_speedup": 1.1479150548955759,
+    "median_speedup": 1.0008258738129456,
+    "min_speedup": 0.977230180520869,
+    "max_latency_regression_pct": 2.3300364574285526,
+    "regressions_over_5pct": 0
+  },
+  "validation": {
+    "strict_passed": 66,
+    "dense_regression_passed": 181,
+    "full_cases_passed": 3129,
+    "full_check_scope": "sampled three rows and up to ten columns per case, plus full output checks in strict small cases",
+    "gates_passed": false
+  },
+  "denominators": {
+    "ppu_fp8_tflops": 830.6688,
+    "b200_fp8_tflops": 4500,
+    "ppu_hbm_gbs": 3276,
+    "b200_hbm_gbs": 8000
+  },
+  "source_artifact_sha256": {
+    "segmented-k32-explicit-auto-full.jsonl": "a850dd91097e28c4f29bb36d62458d186016a11f0bad33096abcd83f48940208",
+    "segmented-ordinary-spare47-full.jsonl": "0859814d8501f474bead20289d03769da9be4478ec0062b6785d4aa286a891a8",
+    "b200/clean-segmented.jsonl": "72f83f5f26d7f58a9f3c4ead1931b651b7fd6e5bf7119410b2d620b7ae25d035",
+    "b200/clean-extra.jsonl": "d4c29e6f8945b66bd4103df7ade473dc83a15187e14dc78b4855eb6c3fa722f9",
+    "k32explicitauto-clocks.jsonl": "e734ca2356f2945fe57b6fa4a03fb66297a49f6883717d08fadae060c133eecb"
+  },
+  "clock_samples": {
+    "count": 596,
+    "busy": 24,
+    "busy_frequencies": [
+      [
+        1300,
+        1600
+      ]
+    ]
+  }
+}

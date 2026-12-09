@@ -1,0 +1,68 @@
+{
+  "records_each": 1134,
+  "protocol": "three formal API paths,64 graph calls,9 event samples,median",
+  "groups": {
+    "segment/admitted": {
+      "count": 36,
+      "mean": 1.552251815787685,
+      "minimum": 1.5034365194748833,
+      "slow3": 0
+    },
+    "dense32/admitted": {
+      "count": 36,
+      "mean": 0.9986125330274972,
+      "minimum": 0.9684793184241836,
+      "slow3": 2
+    },
+    "dense128/admitted": {
+      "count": 36,
+      "mean": 0.9885788416020054,
+      "minimum": 0.9437357750907929,
+      "slow3": 5
+    },
+    "segment/fallback": {
+      "count": 342,
+      "mean": 1.0087042747169224,
+      "minimum": 0.9532076751282836,
+      "slow3": 8
+    },
+    "dense32/fallback": {
+      "count": 342,
+      "mean": 0.9942022815186353,
+      "minimum": 0.9521299742774011,
+      "slow3": 14
+    },
+    "dense128/fallback": {
+      "count": 342,
+      "mean": 0.9947200939889547,
+      "minimum": 0.9144131204470545,
+      "slow3": 44
+    }
+  },
+  "max_error": 0.000743780106418055,
+  "regression": {
+    "passed": 332,
+    "skipped": 13
+  },
+  "admission": "native layout;39 CUs;16<M;K<3*128;ceil(M/16)*(N/64)<=39;no forced config;not deterministic",
+  "precision": "Sail FP8 calc_diff<0.001 against prequantized BF16 framework",
+  "fixed_3129_hits": 0,
+  "independent_explicit_prototype": {
+    "count": 36,
+    "mean": 1.6930482800598403,
+    "minimum": 1.6099598015385321
+  },
+  "limitations": [
+    "Fixed3129 K only3072and6144,shortK benefits reported separately.",
+    "Unchanged fallback8 and control paths have raw >3% slower observations; retained, not erased.",
+    "Prototype and formal API have different buffer context; formal1.55225 is headline.",
+    "B200 full acceptance still not met;no hardware limit proof."
+  ],
+  "artifacts": {
+    "v82/r12-startup-independent.jsonl": "250bd86bacb40af6a8a6ff22cc461e9f3042503cfccfb3b19e788196d97d562f",
+    "v83/r11-startup-control.jsonl": "f0f056177de348abbc4710ae6a21288160e54d396dd4f94e8a5f723a0bd9887c",
+    "v83/matched-summary.json": "be83d9770d5b21efaf172b7c3e4d6ea4b3adeee6c686603fd9276ccbc008b70f",
+    "v76/summary.json": "67e14777591faaa16066f57f42531427b181f222a4d499c2b0aa693274d00993",
+    "r12-regression-results.xml": "89eeaaed3ce779c8c2e6d3eab19920cad5b5e900e7d8a877fcf6a159fb79c137"
+  }
+}

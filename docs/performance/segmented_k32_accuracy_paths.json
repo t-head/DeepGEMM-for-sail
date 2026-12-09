@@ -1,0 +1,697 @@
+{
+  "status": "Not accepted; accuracy fixes remain isolated while performance optimization continues.",
+  "upstream_diagnostic": {
+    "cases": 84,
+    "segmented_grouped_fp32_mismatches": 0,
+    "segmented_contiguous_bitwise_failures": 0,
+    "source_sha256": "6b78382bd606f95a1de8457330a2d38416a505c3aeaf1d4915f6e3d76295ecaa",
+    "note": "Stronger diagnostic than the random upstream UT, but upstream also passes all 84 cases."
+  },
+  "all_outputs": {
+    "cases": 3129,
+    "elements": 32709244160,
+    "failures": 0,
+    "max_error": 2.4371125562083762e-08,
+    "max_reference_fp64_spot_error": 2.68521196386813e-13
+  },
+  "full_performance": {
+    "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+    "time_ratio": {
+      "count": 3129,
+      "mean": 0.12569763429626193,
+      "min": 0.05746407534277438,
+      "below_30": 3032
+    },
+    "tfu_ratio": {
+      "count": 2282,
+      "mean": 0.12030444782107909,
+      "min": 0.07038580896039003,
+      "below_30": 2236
+    },
+    "mbu_ratio": {
+      "count": 847,
+      "mean": 0.14022803752691987,
+      "min": 0.05746407534277438,
+      "below_30": 796
+    },
+    "max_error": 1.378876674740654e-07,
+    "old_over_new": {
+      "mean": 0.257360534352012,
+      "median": 0.25020233956817817,
+      "min": 0.150001257529223,
+      "faster": 0,
+      "regress_5pct": 3129
+    }
+  },
+  "acu": [
+    {
+      "ppu__time_duration.sum": 821426.923077,
+      "launch__registers_per_thread": 112.0,
+      "launch__shared_mem_per_block": 49152.0,
+      "pu__inst_issued.sum": 96134280.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.375,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.363636,
+      "dram__bytes.sum": 268623296.0,
+      "sass__inst_executed_register_spilling_mem_local": 0.0,
+      "variant": "fp16-postscale",
+      "reuse": 2,
+      "us": 821.4269230769231,
+      "source": "segmented-k32-fp16-postscale-m91-r2.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.345959,
+        "compute_tfu_raw": 0.094424,
+        "compute_valu_raw": 0.209051,
+        "inst_fetch": 0.020136,
+        "sync": 0.074537,
+        "tsm_ldst_dependency": 1.435383
+      }
+    },
+    {
+      "ppu__time_duration.sum": 999409.230769,
+      "launch__registers_per_thread": 152.0,
+      "launch__shared_mem_per_block": 65536.0,
+      "pu__inst_issued.sum": 113660360.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.375,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.365854,
+      "dram__bytes.sum": 180861504.0,
+      "sass__inst_executed_register_spilling_mem_local": 0.0,
+      "variant": "fp16-postscale",
+      "reuse": 4,
+      "us": 999.4092307692308,
+      "source": "segmented-k32-fp16-postscale-m91-r4.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.409914,
+        "compute_tfu_raw": 0.099806,
+        "compute_valu_raw": 0.270091,
+        "inst_fetch": 0.0176,
+        "sync": 0.047794,
+        "tsm_ldst_dependency": 1.343629
+      }
+    },
+    {
+      "ppu__time_duration.sum": 757060.769231,
+      "launch__registers_per_thread": 112.0,
+      "launch__shared_mem_per_block": 49152.0,
+      "pu__inst_issued.sum": 117751920.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 268887488.0,
+      "sass__inst_executed_register_spilling_mem_local": 0.0,
+      "variant": "fp16-ldmatrix-k128",
+      "reuse": 2,
+      "us": 757.0607692307692,
+      "source": "segmented-k32-fp16-ldmatrix-k128-m91-r2.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.519587,
+        "compute_tfu_raw": 0.081826,
+        "compute_valu_raw": 0.264397,
+        "inst_fetch": 0.021731,
+        "sync": 0.021788,
+        "tsm_ldst_dependency": 0.148128
+      }
+    },
+    {
+      "ppu__time_duration.sum": 763759.230769,
+      "launch__registers_per_thread": 160.0,
+      "launch__shared_mem_per_block": 65536.0,
+      "pu__inst_issued.sum": 132330000.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 180863424.0,
+      "sass__inst_executed_register_spilling_mem_local": 0.0,
+      "variant": "fp16-ldmatrix-k128",
+      "reuse": 4,
+      "us": 763.7592307692307,
+      "source": "segmented-k32-fp16-ldmatrix-k128-m91-r4.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.476786,
+        "compute_tfu_raw": 0.059041,
+        "compute_valu_raw": 0.239745,
+        "inst_fetch": 0.016862,
+        "sync": 0.013657,
+        "tsm_ldst_dependency": 0.128515
+      }
+    },
+    {
+      "ppu__time_duration.sum": 551750.769231,
+      "launch__registers_per_thread": 168.0,
+      "launch__shared_mem_per_block": 49152.0,
+      "pu__inst_issued.sum": 100500840.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 269306240.0,
+      "sass__inst_executed_register_spilling_mem_local": 129360.0,
+      "variant": "shared-fp16-inplace",
+      "reuse": 2,
+      "us": 551.7507692307693,
+      "source": "segmented-k32-shared-fp16-inplace-m91-r2.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.247566,
+        "compute_tfu_raw": 0.065342,
+        "compute_valu_raw": 0.134878,
+        "inst_fetch": 0.03143,
+        "sync": 0.058025,
+        "tsm_ldst_dependency": 0.060228
+      }
+    },
+    {
+      "ppu__time_duration.sum": 611478.461538,
+      "launch__registers_per_thread": 248.0,
+      "launch__shared_mem_per_block": 65536.0,
+      "pu__inst_issued.sum": 111493800.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 182074688.0,
+      "sass__inst_executed_register_spilling_mem_local": 689920.0,
+      "variant": "shared-fp16-inplace",
+      "reuse": 4,
+      "us": 611.4784615384615,
+      "source": "segmented-k32-shared-fp16-inplace-m91-r4.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.335424,
+        "compute_tfu_raw": 0.02228,
+        "compute_valu_raw": 0.22663,
+        "inst_fetch": 0.026443,
+        "sync": 0.025388,
+        "tsm_ldst_dependency": 0.032116
+      }
+    },
+    {
+      "ppu__time_duration.sum": 606309.230769,
+      "launch__registers_per_thread": 152.0,
+      "launch__shared_mem_per_block": 49152.0,
+      "pu__inst_issued.sum": 109268280.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 269181632.0,
+      "sass__inst_executed_register_spilling_mem_local": 0.0,
+      "variant": "shared-fp16-2d",
+      "reuse": 2,
+      "us": 606.3092307692308,
+      "source": "segmented-k32-shared-fp16-2d-m91-r2.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.282764,
+        "compute_tfu_raw": 0.056894,
+        "compute_valu_raw": 0.19023,
+        "inst_fetch": 0.029911,
+        "sync": 0.051492,
+        "tsm_ldst_dependency": 0.079689
+      }
+    },
+    {
+      "ppu__time_duration.sum": 560171.538462,
+      "launch__registers_per_thread": 216.0,
+      "launch__shared_mem_per_block": 65536.0,
+      "pu__inst_issued.sum": 110756800.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 180831424.0,
+      "sass__inst_executed_register_spilling_mem_local": 0.0,
+      "variant": "shared-fp16-2d",
+      "reuse": 4,
+      "us": 560.1715384615385,
+      "source": "segmented-k32-shared-fp16-2d-m91-r4.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.252386,
+        "compute_tfu_raw": 0.062316,
+        "compute_valu_raw": 0.149811,
+        "inst_fetch": 0.023837,
+        "sync": 0.034274,
+        "tsm_ldst_dependency": 0.053674
+      }
+    },
+    {
+      "ppu__time_duration.sum": 643623.076923,
+      "launch__registers_per_thread": 144.0,
+      "launch__shared_mem_per_block": 49152.0,
+      "pu__inst_issued.sum": 107325240.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 269212224.0,
+      "sass__inst_executed_register_spilling_mem_local": 0.0,
+      "variant": "shared-fp16-2d-sf",
+      "reuse": 2,
+      "us": 643.623076923077,
+      "source": "segmented-k32-shared-fp16-2d-sf-m91-r2.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.271976,
+        "compute_tfu_raw": 0.072183,
+        "compute_valu_raw": 0.168766,
+        "inst_fetch": 0.029311,
+        "sync": 0.055656,
+        "tsm_ldst_dependency": 0.094076
+      }
+    },
+    {
+      "ppu__time_duration.sum": 699265.384615,
+      "launch__registers_per_thread": 248.0,
+      "launch__shared_mem_per_block": 65536.0,
+      "pu__inst_issued.sum": 109758880.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 183286752.0,
+      "sass__inst_executed_register_spilling_mem_local": 869440.0,
+      "variant": "shared-fp16-2d-sf",
+      "reuse": 4,
+      "us": 699.2653846153846,
+      "source": "segmented-k32-shared-fp16-2d-sf-m91-r4.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.392062,
+        "compute_tfu_raw": 0.019949,
+        "compute_valu_raw": 0.253143,
+        "inst_fetch": 0.024339,
+        "sync": 0.067684,
+        "tsm_ldst_dependency": 0.036378
+      }
+    },
+    {
+      "ppu__time_duration.sum": 555602.307692,
+      "launch__registers_per_thread": 128.0,
+      "launch__shared_mem_per_block": 49152.0,
+      "pu__inst_issued.sum": 93351720.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 268941376.0,
+      "sass__inst_executed_register_spilling_mem_local": 0.0,
+      "variant": "shared-fp16-separate",
+      "reuse": 2,
+      "us": 555.6023076923077,
+      "source": "segmented-k32-shared-fp16-separate-m91-r2.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.431486,
+        "compute_tfu_raw": 0.090303,
+        "compute_valu_raw": 0.270654,
+        "inst_fetch": 0.042671,
+        "sync": 0.048597,
+        "tsm_ldst_dependency": 0.157821
+      }
+    },
+    {
+      "ppu__time_duration.sum": 609653.076923,
+      "launch__registers_per_thread": 168.0,
+      "launch__shared_mem_per_block": 65536.0,
+      "pu__inst_issued.sum": 109263880.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 180872128.0,
+      "sass__inst_executed_register_spilling_mem_local": 0.0,
+      "variant": "shared-fp16-separate",
+      "reuse": 4,
+      "us": 609.6530769230769,
+      "source": "segmented-k32-shared-fp16-separate-m91-r4.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.454391,
+        "compute_tfu_raw": 0.110556,
+        "compute_valu_raw": 0.24153,
+        "inst_fetch": 0.030672,
+        "sync": 0.032474,
+        "tsm_ldst_dependency": 0.237476
+      }
+    },
+    {
+      "ppu__time_duration.sum": 623398.461538,
+      "launch__registers_per_thread": 120.0,
+      "launch__shared_mem_per_block": 49152.0,
+      "pu__inst_issued.sum": 116348760.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 268920000.0,
+      "sass__inst_executed_register_spilling_mem_local": 0.0,
+      "variant": "shared-fp16-separate-loop",
+      "reuse": 2,
+      "us": 623.3984615384616,
+      "source": "segmented-k32-shared-fp16-separate-loop-m91-r2.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.095225,
+        "compute_tfu_raw": 0.048823,
+        "compute_valu_raw": 0.036675,
+        "inst_fetch": 0.063792,
+        "sync": 0.049771,
+        "tsm_ldst_dependency": 0.114978
+      }
+    },
+    {
+      "ppu__time_duration.sum": 569586.923077,
+      "launch__registers_per_thread": 160.0,
+      "launch__shared_mem_per_block": 65536.0,
+      "pu__inst_issued.sum": 117998760.0,
+      "tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio": 0.0,
+      "derived__tsm_bank_conflicts_pipe_lsu_ratio_total": 0.0,
+      "dram__bytes.sum": 180853056.0,
+      "sass__inst_executed_register_spilling_mem_local": 0.0,
+      "variant": "shared-fp16-separate-loop",
+      "reuse": 4,
+      "us": 569.5869230769231,
+      "source": "segmented-k32-shared-fp16-separate-loop-m91-r4.raw.csv",
+      "stall_ratios_not_time_fractions": {
+        "compute_raw": 0.168896,
+        "compute_tfu_raw": 0.045102,
+        "compute_valu_raw": 0.107612,
+        "inst_fetch": 0.044357,
+        "sync": 0.027811,
+        "tsm_ldst_dependency": 0.080277
+      }
+    }
+  ],
+  "collective_all_outputs": {
+    "cases": 3129,
+    "elements": 32709244160,
+    "failures": 0,
+    "max_error": 2.4371125562083762e-08,
+    "max_reference_fp64_spot_error": 2.68521196386813e-13
+  },
+  "collective_performance": {
+    "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+    "time_ratio": {
+      "count": 3129,
+      "mean": 0.15797843028687747,
+      "min": 0.06747966943894314,
+      "below_30": 2849
+    },
+    "tfu_ratio": {
+      "count": 2282,
+      "mean": 0.14671518312148918,
+      "min": 0.08560029558116067,
+      "below_30": 2123
+    },
+    "mbu_ratio": {
+      "count": 847,
+      "mean": 0.18832403835230385,
+      "min": 0.06747966943894314,
+      "below_30": 726
+    },
+    "max_error": 1.378876674740654e-07,
+    "old_over_new": {
+      "mean": 0.31868795643628123,
+      "median": 0.3110616382601458,
+      "min": 0.2910287674221388,
+      "faster": 0,
+      "regress_5pct": 3129
+    }
+  },
+  "pipeline_acu": [
+    {
+      "launch__registers_per_thread": "160",
+      "launch__shared_mem_per_block": "82944",
+      "pu__inst_issued.sum": "257192519",
+      "sass__inst_executed_register_spilling_mem_local": "0",
+      "dram__bytes_read.sum": "359358592",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "32.265039",
+      "cu__inst_executed_pipe_ialu.avg.pct_of_peak_sustained_elapsed": "32.515254",
+      "source": "segmented-k32-accurate-collective-m136.raw.csv",
+      "us": 1355.1376923080002,
+      "stall": {
+        "compute_raw": 0.297118,
+        "inst_fetch": 0.01871,
+        "sync": 0.135857,
+        "tsm_ldst_dependency": 0.011422,
+        "vmem_ld_dependency": 0.0
+      }
+    },
+    {
+      "launch__registers_per_thread": "160",
+      "launch__shared_mem_per_block": "82944",
+      "pu__inst_issued.sum": "2741912719",
+      "sass__inst_executed_register_spilling_mem_local": "0",
+      "dram__bytes_read.sum": "2913469376",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "34.558482",
+      "cu__inst_executed_pipe_ialu.avg.pct_of_peak_sustained_elapsed": "34.80221",
+      "source": "segmented-k32-accurate-collective-m2048.raw.csv",
+      "us": 13460.527692308,
+      "stall": {
+        "compute_raw": 0.299858,
+        "inst_fetch": 0.016277,
+        "sync": 0.137815,
+        "tsm_ldst_dependency": 0.011437,
+        "vmem_ld_dependency": 0.0
+      }
+    },
+    {
+      "launch__registers_per_thread": "104",
+      "launch__shared_mem_per_block": "41472",
+      "pu__inst_issued.sum": "95700186",
+      "sass__inst_executed_register_spilling_mem_local": "0",
+      "dram__bytes_read.sum": "195383040",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "24.939021",
+      "cu__inst_executed_pipe_ialu.avg.pct_of_peak_sustained_elapsed": "37.688136",
+      "source": "segmented-k32-accurate-collective-m91.raw.csv",
+      "us": 482.83923076900004,
+      "stall": {
+        "compute_raw": 0.271358,
+        "inst_fetch": 0.033055,
+        "sync": 0.089665,
+        "tsm_ldst_dependency": 0.016555,
+        "vmem_ld_dependency": 0.0
+      }
+    },
+    {
+      "launch__registers_per_thread": "168",
+      "launch__shared_mem_per_block": "82944",
+      "pu__inst_issued.sum": "437039591",
+      "sass__inst_executed_register_spilling_mem_local": "54672",
+      "dram__bytes_read.sum": "359830976",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "26.974372",
+      "cu__inst_executed_pipe_ialu.avg.pct_of_peak_sustained_elapsed": "38.615697",
+      "source": "segmented-k32-accurate-prescale-v2-m136.raw.csv",
+      "us": 2156.548461538,
+      "stall": {
+        "compute_raw": 0.223416,
+        "inst_fetch": 0.015487,
+        "sync": 0.047885,
+        "tsm_ldst_dependency": 0.001267,
+        "vmem_ld_dependency": 0.002774
+      }
+    },
+    {
+      "launch__registers_per_thread": "168",
+      "launch__shared_mem_per_block": "82944",
+      "pu__inst_issued.sum": "4660263391",
+      "sass__inst_executed_register_spilling_mem_local": "565072",
+      "dram__bytes_read.sum": "2955249664",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "28.475909",
+      "cu__inst_executed_pipe_ialu.avg.pct_of_peak_sustained_elapsed": "40.751889",
+      "source": "segmented-k32-accurate-prescale-v2-m2048.raw.csv",
+      "us": 21787.832307692,
+      "stall": {
+        "compute_raw": 0.224891,
+        "inst_fetch": 0.013327,
+        "sync": 0.048888,
+        "tsm_ldst_dependency": 0.001248,
+        "vmem_ld_dependency": 0.004715
+      }
+    },
+    {
+      "launch__registers_per_thread": "104",
+      "launch__shared_mem_per_block": "41472",
+      "pu__inst_issued.sum": "166411866",
+      "sass__inst_executed_register_spilling_mem_local": "0",
+      "dram__bytes_read.sum": "195458752",
+      "cu__inst_executed_pipe_falu_fp32.avg.pct_of_peak_sustained_elapsed": "19.426238",
+      "cu__inst_executed_pipe_ialu.avg.pct_of_peak_sustained_elapsed": "40.379187",
+      "source": "segmented-k32-accurate-prescale-v2-m91.raw.csv",
+      "us": 822.696923077,
+      "stall": {
+        "compute_raw": 0.32102,
+        "inst_fetch": 0.019527,
+        "sync": 0.041355,
+        "tsm_ldst_dependency": 0.004194,
+        "vmem_ld_dependency": 0.0
+      }
+    }
+  ],
+  "candidates": [
+    {
+      "candidate": "segmented-k32-shared-fp16-inplace",
+      "strict_115_pass": true,
+      "split_position_cases": 84,
+      "split_position_mismatches": 0,
+      "adopted": false
+    },
+    {
+      "candidate": "segmented-k32-shared-fp16-2d",
+      "strict_115_pass": true,
+      "split_position_cases": 84,
+      "split_position_mismatches": 0,
+      "adopted": false
+    },
+    {
+      "candidate": "segmented-k32-shared-fp16-2d-sf",
+      "strict_115_pass": true,
+      "split_position_cases": 84,
+      "split_position_mismatches": 0,
+      "adopted": false
+    },
+    {
+      "candidate": "segmented-k32-shared-fp16-separate",
+      "strict_115_pass": true,
+      "split_position_cases": 84,
+      "split_position_mismatches": 0,
+      "adopted": false
+    },
+    {
+      "candidate": "segmented-k32-shared-fp16-separate-loop",
+      "strict_115_pass": true,
+      "split_position_cases": 84,
+      "split_position_mismatches": 0,
+      "adopted": false
+    },
+    {
+      "candidate": "segmented-k32-fp8-halfzero",
+      "strict_115_pass": true,
+      "split_position_cases": 84,
+      "split_position_mismatches": 58,
+      "adopted": false
+    },
+    {
+      "candidate": "segmented-k32-fp8-k16",
+      "strict_115_pass": true,
+      "split_position_cases": 84,
+      "split_position_mismatches": 58,
+      "adopted": false
+    },
+    {
+      "candidate": "segmented-k32-accurate-collective",
+      "strict_115_pass": true,
+      "split_position_cases": 84,
+      "split_position_mismatches": 0,
+      "adopted": false
+    },
+    {
+      "candidate": "segmented-k32-accurate-prescale-v2",
+      "strict_115_pass": true,
+      "split_position_cases": 84,
+      "split_position_mismatches": 0,
+      "adopted": false
+    }
+  ],
+  "source_hashes": {
+    "k32_shared_fp16_inplace.cuh": "fc419d0d70aeb2ccfa66773183c3326b71f50bfad397e697fc21b9fa7dd62fd7",
+    "k32_shared_fp16_separate.cuh": "8747c7c9268c810b223ba2272cfbd7785c89296d44c3d2e37c299b1f57d26388",
+    "k32_fp8_halfzero.cuh": "2db81a3216003d083257753e051ff07a489f76c88f5cbcf2cea65cd9b24bd807",
+    "k32_fp8_k16.cuh": "e21561236c0fe3eb9c0ede9e72a655893394baeaea51d2b7a571a9a2e72f04f7",
+    "k32_accurate_collective.hpp": "31c616635c7aea5ff5782786e0e6f73be3f9e85e79fff6082e9982b3fe2ac117",
+    "k32_accurate_prescale_v2.hpp": "65b71eb90512b632a16ead51425ac0a23e7be5e377afcbb45fc7247e243b702b"
+  },
+  "global_f16_full": {
+    "onecopy": {
+      "all_outputs": {
+        "cases": 3129,
+        "elements": 32709244160,
+        "failures": 0,
+        "max_error": 2.4371125562083762e-08
+      },
+      "performance": {
+        "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+        "time_ratio": {
+          "count": 3129,
+          "mean": 0.21571563874219807,
+          "min": 0.09384342819939456,
+          "below_30": 2654
+        },
+        "tfu_ratio": {
+          "count": 2282,
+          "mean": 0.22121008631868064,
+          "min": 0.1433444052339009,
+          "below_30": 1939
+        },
+        "mbu_ratio": {
+          "count": 847,
+          "mean": 0.20091241634605497,
+          "min": 0.09384342819939456,
+          "below_30": 715
+        },
+        "max_error": 1.378876674740654e-07,
+        "old_over_new": {
+          "mean": 0.4549885557240476,
+          "median": 0.4807431739060009,
+          "min": 0.22932784028577852,
+          "faster": 0,
+          "regress_5pct": 3129
+        }
+      }
+    },
+    "onecopy-k64": {
+      "all_outputs": {
+        "cases": 3129,
+        "elements": 32709244160,
+        "failures": 0,
+        "max_error": 2.4371125562083762e-08
+      },
+      "performance": {
+        "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+        "time_ratio": {
+          "count": 3129,
+          "mean": 0.2400188002092809,
+          "min": 0.09583657066978163,
+          "below_30": 2452
+        },
+        "tfu_ratio": {
+          "count": 2282,
+          "mean": 0.24817955579249157,
+          "min": 0.1579947285493182,
+          "below_30": 1802
+        },
+        "mbu_ratio": {
+          "count": 847,
+          "mean": 0.21803197111732492,
+          "min": 0.09583657066978161,
+          "below_30": 650
+        },
+        "max_error": 1.378876674740654e-07,
+        "old_over_new": {
+          "mean": 0.509240497780997,
+          "median": 0.5399180010372233,
+          "min": 0.21070611489887767,
+          "faster": 0,
+          "regress_5pct": 3129
+        }
+      }
+    },
+    "onecopy-k64-bm96": {
+      "all_outputs": {
+        "cases": 3129,
+        "elements": 32709244160,
+        "failures": 0,
+        "max_error": 2.4371125562083762e-08
+      },
+      "performance": {
+        "comparison_baseline": "segmented-k32-scale-shuffle-spare47 on same card 2; frozen B200 manifest unchanged",
+        "time_ratio": {
+          "count": 3129,
+          "mean": 0.23989530305889586,
+          "min": 0.09587399203880594,
+          "below_30": 2451
+        },
+        "tfu_ratio": {
+          "count": 2282,
+          "mean": 0.2578283500828134,
+          "min": 0.1745901150181429,
+          "below_30": 1782
+        },
+        "mbu_ratio": {
+          "count": 847,
+          "mean": 0.19157982099445697,
+          "min": 0.09587399203880594,
+          "below_30": 669
+        },
+        "max_error": 1.378876674740654e-07,
+        "old_over_new": {
+          "mean": 0.5195535653725796,
+          "median": 0.5243298377756032,
+          "min": 0.18246618846292081,
+          "faster": 0,
+          "regress_5pct": 3129
+        }
+      }
+    }
+  },
+  "conditional_c64_model": {
+    "status": "diagnostic only; hardware rounding assumptions not established; not an accepted optimization",
+    "samples": 246,
+    "false_accepts_observed": 0,
+    "network_bits24_cases": 36,
+    "network_bits24_conditional_passes": 36,
+    "cancellation_error_max": 1.0,
+    "warning": "Candidate changes summation order and is incorrect on cancellation cases without a guard. Offline model overhead is excluded from candidate timings."
+  }
+}
