@@ -66,6 +66,7 @@ struct DualBMainloop {
   static constexpr int kSwzlW = kSwzlBytes / kElemBytes;
 
   static_assert(STAGES >= 2, "STAGES must be >= 2 for the async pipeline");
+  static_assert(!Pipeline::ReuseBLowFragment || !Pipeline::EarlyG2S);
   static_assert(BLOCK_K % WARP_K == 0, "BLOCK_K must be a multiple of WARP_K");
   static_assert(WARP_K % kMmaK == 0, "WARP_K must be a multiple of kMmaK");
   static_assert(WARP_K % kSwzlW == 0, "WARP_K must be a multiple of the swizzle-tile width");
@@ -118,7 +119,7 @@ struct DualBMainloop {
   /// Issue the S2R loads for one k_step into the given fragment buffers,
   /// grouped by operand: all A fragments, then all B_high, then all B_low.
   /// SrcKStep is the source k_step inside the tile.
-  template <int SrcKStep>
+  template <int SrcKStep, bool High = true, bool Low = true>
   static __device__ __forceinline__ void issue_s2r_triple(
       int const (&tsm_add_base_a)[kMmasPerWarpM],
       int const (&tsm_add_base_bh)[kMmasPerWarpN],
@@ -126,17 +127,18 @@ struct DualBMainloop {
       uint32_t (&a_dst)[kMmasPerWarpM][4],
       uint32_t (&bh_dst)[kMmasPerWarpN][4],
       uint32_t (&bl_dst)[kMmasPerWarpN][4]) {
-    #pragma unroll
-    for (int mma_m = 0; mma_m < kMmasPerWarpM; ++mma_m) {
-      S2RAtomA::load(tsm_add_base_a[mma_m], SrcKStep, a_dst[mma_m]);
+    if constexpr (High) {
+      #pragma unroll
+      for (int mma_m = 0; mma_m < kMmasPerWarpM; ++mma_m)
+        S2RAtomA::load(tsm_add_base_a[mma_m], SrcKStep, a_dst[mma_m]);
+      #pragma unroll
+      for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n)
+        S2RAtomB::load(tsm_add_base_bh[mma_n], SrcKStep, bh_dst[mma_n]);
     }
-    #pragma unroll
-    for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-      S2RAtomB::load(tsm_add_base_bh[mma_n], SrcKStep, bh_dst[mma_n]);
-    }
-    #pragma unroll
-    for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-      S2RAtomB::load(tsm_add_base_bl[mma_n], SrcKStep, bl_dst[mma_n]);
+    if constexpr (Low) {
+      #pragma unroll
+      for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n)
+        S2RAtomB::load(tsm_add_base_bl[mma_n], SrcKStep, bl_dst[mma_n]);
     }
   }
 
@@ -176,7 +178,7 @@ struct DualBMainloop {
     }
   }
 
-  template <int KStep>
+  template <int KStep, bool High = true, bool Low = true>
   static __device__ __forceinline__ void load_next_fragments(
       char* smem,
       int next_stage,
@@ -191,7 +193,7 @@ struct DualBMainloop {
     static constexpr int kCoordScale = kSwzlW * (int)sizeof(Element) / 16;
 
     if constexpr (KStep < kKStepsPerWarp - 1) {
-      issue_s2r_triple<KStep + 1>(tsm_add_base_a, tsm_add_base_bh, tsm_add_base_bl,
+      issue_s2r_triple<KStep + 1, High, Low>(tsm_add_base_a, tsm_add_base_bh, tsm_add_base_bl,
                                   a_next, bh_next, bl_next);
     } else {
       // Cross-tile prefetch: load step 0 from the NEXT stage.
@@ -199,20 +201,21 @@ struct DualBMainloop {
       Element const* next_stage_a  = smem_elems + next_stage * BLOCK_M * BLOCK_K;
       Element const* next_stage_bh = smem_elems + kSmemAElements + next_stage * BLOCK_N * BLOCK_K;
       Element const* next_stage_bl = smem_elems + kSmemBHighElements + next_stage * BLOCK_N * BLOCK_K;
-      const int next_base_a = arch::smem_ptr_to_tsm_base(next_stage_a, warp_coord_a);
-      const int next_base_bh = arch::smem_ptr_to_tsm_base(next_stage_bh, warp_coord_b);
-      const int next_base_bl = arch::smem_ptr_to_tsm_base(next_stage_bl, warp_coord_b);
-      #pragma unroll
-      for (int mma_m = 0; mma_m < kMmasPerWarpM; ++mma_m) {
-        S2RAtomA::load(next_base_a + mma_m * kMmaM * kCoordScale, 0, a_next[mma_m]);
+      if constexpr (High) {
+        const int next_base_a = arch::smem_ptr_to_tsm_base(next_stage_a, warp_coord_a);
+        const int next_base_bh = arch::smem_ptr_to_tsm_base(next_stage_bh, warp_coord_b);
+        #pragma unroll
+        for (int mma_m = 0; mma_m < kMmasPerWarpM; ++mma_m)
+          S2RAtomA::load(next_base_a + mma_m * kMmaM * kCoordScale, 0, a_next[mma_m]);
+        #pragma unroll
+        for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n)
+          S2RAtomB::load(next_base_bh + mma_n * kMmaN * kCoordScale, 0, bh_next[mma_n]);
       }
-      #pragma unroll
-      for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-        S2RAtomB::load(next_base_bh + mma_n * kMmaN * kCoordScale, 0, bh_next[mma_n]);
-      }
-      #pragma unroll
-      for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-        S2RAtomB::load(next_base_bl + mma_n * kMmaN * kCoordScale, 0, bl_next[mma_n]);
+      if constexpr (Low) {
+        const int next_base_bl = arch::smem_ptr_to_tsm_base(next_stage_bl, warp_coord_b);
+        #pragma unroll
+        for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n)
+          S2RAtomB::load(next_base_bl + mma_n * kMmaN * kCoordScale, 0, bl_next[mma_n]);
       }
     }
   }
@@ -256,7 +259,7 @@ struct DualBMainloop {
 
     // --- Step S0: prefetch S1's data into buf1, then two MMAs with buf0 ---
     if constexpr (!Pipeline::MmaS2ROverlap) {
-      load_next_fragments<S0>(smem, next_stage, warp_coord_a, warp_coord_b,
+      load_next_fragments<S0, true, !Pipeline::ReuseBLowFragment>(smem, next_stage, warp_coord_a, warp_coord_b,
                               tsm_add_base_a, tsm_add_base_bh, tsm_add_base_bl,
                               a_buf1, bh_buf1, bl_buf1);
     }
@@ -269,7 +272,7 @@ struct DualBMainloop {
           MmaAtom::mma(accum_high[mma_m][mma_n], a_buf0[mma_m], bh_buf0[mma_n], accum_high[mma_m][mma_n]);
         }
       }
-      load_next_fragments<S0>(smem, next_stage, warp_coord_a, warp_coord_b,
+      load_next_fragments<S0, true, !Pipeline::ReuseBLowFragment>(smem, next_stage, warp_coord_a, warp_coord_b,
                               tsm_add_base_a, tsm_add_base_bh, tsm_add_base_bl,
                               a_buf1, bh_buf1, bl_buf1);
     }
@@ -289,6 +292,11 @@ struct DualBMainloop {
         MmaAtom::mma(accum_low[mma_m][mma_n], a_buf0[mma_m], bl_buf0[mma_n], accum_low[mma_m][mma_n]);
       }
     }
+    if constexpr (Pipeline::ReuseBLowFragment) {
+      // Read the next B_low before the current stage can be recycled.
+      load_next_fragments<S0, false, true>(smem, next_stage, warp_coord_a, warp_coord_b,
+            tsm_add_base_a, tsm_add_base_bh, tsm_add_base_bl, a_buf1, bh_buf1, bl_buf0);
+    }
     if constexpr (!Pipeline::EarlyG2S && KPair == kKPairs - 1) {
       issue_g2s_and_wait(warp_id, issue_g2s, g2s_smem_a, g2s_smem_b_high, g2s_smem_b_low,
                          params, m_offset, n_offset, k_offset_next);
@@ -296,7 +304,7 @@ struct DualBMainloop {
 
     // --- Step S1: prefetch (S1+1)'s data into buf0, then two MMAs with buf1 ---
     if constexpr (!Pipeline::MmaS2ROverlap) {
-      load_next_fragments<S1>(smem, next_stage, warp_coord_a, warp_coord_b,
+      load_next_fragments<S1, true, !Pipeline::ReuseBLowFragment>(smem, next_stage, warp_coord_a, warp_coord_b,
                               tsm_add_base_a, tsm_add_base_bh, tsm_add_base_bl,
                               a_buf0, bh_buf0, bl_buf0);
     }
@@ -308,7 +316,7 @@ struct DualBMainloop {
           MmaAtom::mma(accum_high[mma_m][mma_n], a_buf1[mma_m], bh_buf1[mma_n], accum_high[mma_m][mma_n]);
         }
       }
-      load_next_fragments<S1>(smem, next_stage, warp_coord_a, warp_coord_b,
+      load_next_fragments<S1, true, !Pipeline::ReuseBLowFragment>(smem, next_stage, warp_coord_a, warp_coord_b,
                               tsm_add_base_a, tsm_add_base_bh, tsm_add_base_bl,
                               a_buf0, bh_buf0, bl_buf0);
     }
@@ -319,8 +327,13 @@ struct DualBMainloop {
         if constexpr (!Pipeline::MmaS2ROverlap) {
           MmaAtom::mma(accum_high[mma_m][mma_n], a_buf1[mma_m], bh_buf1[mma_n], accum_high[mma_m][mma_n]);
         }
-        MmaAtom::mma(accum_low[mma_m][mma_n], a_buf1[mma_m], bl_buf1[mma_n], accum_low[mma_m][mma_n]);
+        const auto& low = Pipeline::ReuseBLowFragment ? bl_buf0[mma_n] : bl_buf1[mma_n];
+        MmaAtom::mma(accum_low[mma_m][mma_n], a_buf1[mma_m], low, accum_low[mma_m][mma_n]);
       }
+    }
+    if constexpr (Pipeline::ReuseBLowFragment) {
+      load_next_fragments<S1, false, true>(smem, next_stage, warp_coord_a, warp_coord_b,
+            tsm_add_base_a, tsm_add_base_bh, tsm_add_base_bl, a_buf0, bh_buf0, bl_buf0);
     }
   }
 
@@ -427,6 +440,7 @@ struct DualBMainloop {
 
   /// Run the whole K-pipeline for one output tile: prologue + mainloop, for
   /// both B operands at once.
+  template <bool Stage1WeightsPreissued = false>
   static __device__ __forceinline__ void run(
       Params const& params,
       char* smem,
@@ -450,10 +464,12 @@ struct DualBMainloop {
       if (warp_id == 0) {
         G2SAtomA::load(smem_a + s * BLOCK_M * BLOCK_K, params.ptr_A,
                        params.M, params.lda, m_offset, permute_k_offset(params.K, k_tile_to_load * BLOCK_K));
-        G2SAtomB::load(smem_b_high + s * BLOCK_N * BLOCK_K, params.ptr_B_high,
-                       params.N, params.ldb, n_offset, permute_k_offset(params.K, k_tile_to_load * BLOCK_K));
-        G2SAtomB::load(smem_b_low + s * BLOCK_N * BLOCK_K, params.ptr_B_low,
-                       params.N, params.ldb, n_offset, permute_k_offset(params.K, k_tile_to_load * BLOCK_K));
+        if (!Stage1WeightsPreissued || !stage0_preloaded || s != 1) {
+          G2SAtomB::load(smem_b_high + s * BLOCK_N * BLOCK_K, params.ptr_B_high,
+                         params.N, params.ldb, n_offset, permute_k_offset(params.K, k_tile_to_load * BLOCK_K));
+          G2SAtomB::load(smem_b_low + s * BLOCK_N * BLOCK_K, params.ptr_B_low,
+                         params.N, params.ldb, n_offset, permute_k_offset(params.K, k_tile_to_load * BLOCK_K));
+        }
       }
       cutlass::arch::cp_async_fence();
       ++k_tile_to_load;
@@ -529,6 +545,22 @@ struct DualBMainloop {
     }
     cutlass::arch::cp_async_fence();
   }
+  // Place the stage-1 weight requests in the same group as A. The next
+  // tile's run() issues A and commits that group before waiting for it.
+  static __device__ __forceinline__ void issue_stage1_weights(
+      char* smem, int warp_id, Params const& params, int n_offset) {
+    static_assert(STAGES >= 2);
+    if (warp_id == 0) {
+      Element* elems = reinterpret_cast<Element*>(smem);
+      constexpr int kStageWeightElements = BLOCK_N * BLOCK_K;
+      const int k_offset = permute_k_offset(params.K, BLOCK_K);
+      G2SAtomB::load(elems + kSmemAElements + kStageWeightElements, params.ptr_B_high,
+                     params.N, params.ldb, n_offset, k_offset);
+      G2SAtomB::load(elems + kSmemBHighElements + kStageWeightElements, params.ptr_B_low,
+                     params.N, params.ldb, n_offset, k_offset);
+    }
+  }
+
 };
 
 } // namespace mainloop

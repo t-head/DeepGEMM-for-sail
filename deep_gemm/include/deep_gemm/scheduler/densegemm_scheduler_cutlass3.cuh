@@ -48,7 +48,7 @@ using DenseGemmTileSchedulerParams = DenseGemmTileSchedulerArguments;
 
 /// Simplified DenseGemm scheduler.
 /// Uses params.shape_n when the caller leaves FixedN at zero.
-template <uint32_t BLOCK_M_, uint32_t BLOCK_N_, uint32_t kNum1DBlocksPerGroup = 2, uint32_t FixedN = 0>
+template <uint32_t BLOCK_M_, uint32_t BLOCK_N_, uint32_t kNum1DBlocksPerGroup = 2, uint32_t FixedN = 0, bool FastRowPair = false>
 struct DenseGemmScheduler {
     constexpr static uint32_t BLOCK_M = BLOCK_M_;
     constexpr static uint32_t BLOCK_N = BLOCK_N_;
@@ -90,9 +90,17 @@ struct DenseGemmScheduler {
         auto in_group_idx = block_idx % num_blocks_per_group;
         uint32_t num_blocks_in_group = min(kNum1DBlocksPerGroup, primary_num_blocks - first_block_idx);
 
-        // Convert to final M/N block indices
-        m_block_idx = first_block_idx + in_group_idx % num_blocks_in_group;
-        n_block_idx = in_group_idx / num_blocks_in_group;
+        if constexpr (FastRowPair) {
+            static_assert(kNum1DBlocksPerGroup == 2);
+            // A full group interleaves two rows. Only the final group can
+            // contain one row, so no integer division by a variable is needed.
+            const bool has_two_rows = num_blocks_in_group == kNum1DBlocksPerGroup;
+            m_block_idx = first_block_idx + (has_two_rows ? (in_group_idx & 1u) : 0u);
+            n_block_idx = in_group_idx >> int(has_two_rows);
+        } else {
+            m_block_idx = first_block_idx + in_group_idx % num_blocks_in_group;
+            n_block_idx = in_group_idx / num_blocks_in_group;
+        }
     }
 
     CUTLASS_DEVICE uint32_t get_global_idx(const uint32_t shape_dim, const uint32_t block_size,

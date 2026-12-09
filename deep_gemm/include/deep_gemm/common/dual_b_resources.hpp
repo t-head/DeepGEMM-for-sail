@@ -5,12 +5,13 @@ namespace dual_b {
 
 // Compile-time scheduling choices, local to each kernel specialization.
 template <bool EarlyG2S_ = false, bool MmaS2ROverlap_ = false,
-          bool StaticStages_ = false, int KOrder_ = 0>
+          bool StaticStages_ = false, int KOrder_ = 0, bool ReuseBLowFragment_ = false>
 struct PipelinePolicy {
     static constexpr bool EarlyG2S = EarlyG2S_;
     static constexpr bool MmaS2ROverlap = MmaS2ROverlap_;
     static constexpr bool StaticStages = StaticStages_;
     static constexpr int KOrder = KOrder_;
+    static constexpr bool ReuseBLowFragment = ReuseBLowFragment_;
     static_assert(!(EarlyG2S && MmaS2ROverlap), "incompatible copy schedules");
     static_assert(KOrder >= 0 && KOrder <= 6, "unsupported K tile order");
 };

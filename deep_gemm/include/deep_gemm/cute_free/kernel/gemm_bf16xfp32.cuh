@@ -175,7 +175,98 @@ struct GemmBf16xFp32Kernel {
     }
   }
 
+  template <bool PrefetchNext = false, bool WriteThrough = false, bool PingPong = false, bool StoreCoordinates = false>
+  static __device__ __forceinline__ void store_swiglu_buffered(
+      const Params& p, char* smem, int warp, int lane, int warp_row, int warp_col,
+      int m_offset, int n_offset,
+      const float (&high)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
+      const float (&low)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
+    using Traits = typename Epilogue::ElemTraits;
+    constexpr int kVectorElements = sizeof(uint4) / sizeof(ElementOutput);
+    constexpr int kRowsPerBatch = kMmaM / 2;
+    constexpr int kScratchStride = WARP_N + kVectorElements;
+    constexpr int kScratchPerBatch = kRowsPerBatch * kScratchStride;
+    constexpr int kScratchBuffers = PingPong ? 2 : 1;
+    constexpr int kScratchPerWarp = kScratchPerBatch * kScratchBuffers;
+    constexpr int kVectorsPerRow = WARP_N / kVectorElements;
+    static_assert(kThreads / 32 * kScratchPerWarp * sizeof(ElementOutput) <= SharedStorageSize);
+    static_assert(kRowsPerBatch * kVectorsPerRow % 32 == 0);
+    // The mainloop drains its copies and synchronizes before returning.
+    static_assert(!PrefetchNext || kThreads / 32 * kScratchPerWarp <= BLOCK_M * BLOCK_K);
+    // Keep the last A stage for output packing while the next A/B/B tile fills stage zero.
+    constexpr int kScratchOffset = PrefetchNext ? (STAGES - 1) * BLOCK_M * BLOCK_K : 0;
+    auto* const warp_scratch = reinterpret_cast<uint16_t*>(smem) + kScratchOffset + warp * kScratchPerWarp;
+    const int lane_store_row = lane / kVectorsPerRow;
+    const int lane_store_column = (lane % kVectorsPerRow) * kVectorElements;
+    const int first_row = m_offset + warp_row * WARP_M + lane_store_row;
+    const int first_col = n_offset + warp_col * WARP_N + lane_store_column;
+    const int remaining_rows = p.M - first_row;
+    const int64_t first_offset = int64_t(first_row) * p.ldd + first_col;
+    auto put_vector = [&](const uint16_t* scratch, int r, int c, int64_t offset) {
+      const uint4 value = *reinterpret_cast<const uint4*>(scratch + r * kScratchStride + c);
+      auto* dst = reinterpret_cast<uint4*>(p.ptr_D + offset);
+      if constexpr (WriteThrough) {
+        asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(dst), "r"(value.x), "r"(value.y), "r"(value.z), "r"(value.w) : "memory");
+      } else {
+        __stcg(dst, value);
+      }
+    };
+    #pragma unroll
+    for (int row_batch = 0; row_batch < WARP_M / kRowsPerBatch; ++row_batch) {
+      auto* const scratch = warp_scratch + (row_batch % kScratchBuffers) * kScratchPerBatch;
+      const int mma_m = row_batch / 2;
+      const int row_half = row_batch % 2;
+      const int rr = lane / Epilogue::kThreadsCol;
+      const int cc = (lane % Epilogue::kThreadsCol) * Epilogue::kColsPerThread;
+      #pragma unroll
+      for (int ni = 0; ni < kMmasPerWarpN; ++ni) {
+        #pragma unroll
+        for (int nh = 0; nh < 2; ++nh) {
+          const int i = row_half * 2 + nh * 4;
+          const float g0 = high[mma_m][ni][i];
+          const float g1 = high[mma_m][ni][i + 1];
+          const auto pair = Traits::cvt_pack((g1 * __ppu_sgmdf(g1)) * low[mma_m][ni][i + 1],
+                                             (g0 * __ppu_sgmdf(g0)) * low[mma_m][ni][i]);
+          auto* dst = scratch + rr * kScratchStride + cc + ni * kMmaN + nh * Epilogue::kHalfMmaN;
+          *reinterpret_cast<uint32_t*>(dst) = pair;
+        }
+      }
+      __syncwarp();
+      if constexpr (StoreCoordinates && kRowsPerBatch * kVectorsPerRow == 32) {
+        const int row_delta = row_batch * kRowsPerBatch;
+        if (row_delta < remaining_rows &&
+            (Epilogue::kIsAlignedN || first_col + kVectorElements <= p.N)) {
+          put_vector(scratch, lane_store_row, lane_store_column, first_offset + int64_t(row_delta) * p.ldd);
+        }
+      } else {
+        #pragma unroll
+        for (int out = lane; out < kRowsPerBatch * kVectorsPerRow; out += 32) {
+          const int r = out / kVectorsPerRow;
+          const int c = (out % kVectorsPerRow) * kVectorElements;
+          const int row = m_offset + warp_row * WARP_M + row_batch * kRowsPerBatch + r;
+          const int col = n_offset + warp_col * WARP_N + c;
+          if (row < p.M && (Epilogue::kIsAlignedN || col + kVectorElements <= p.N))
+            put_vector(scratch, r, c, int64_t(row) * p.ldd + col);
+        }
+      }
+      // The next batch's publish barrier also orders all reads
+      // of the previous buffer before the warp can reuse that buffer.
+      if constexpr (!PingPong) __syncwarp();
+    }
+    __syncthreads();
+  }
+
+  template <bool SwiGLU = false, bool BufferedSwiGLU = false, bool SwiGLUPrefetch = false,
+            bool SwiGLUPrefetchWeights = false, bool SwiGLUWriteThrough = false,
+            int SwiGLUFixedK = 0, int SwiGLUFixedN = 0, bool SwiGLUPingPong = false, bool SwiGLUStoreCoordinates = false>
   __device__ void operator()(Params const& runtime_params, char* smem) {
+    static_assert(!SwiGLU || !Policy::ValidEpilogue);
+    static_assert(!BufferedSwiGLU || (SwiGLU && !Policy::OverlapPrologue && !Policy::CtaK &&
+                                      cute::is_same_v<ElementOutput, cutlass::bfloat16_t>));
+    static_assert(!SwiGLUPrefetch || BufferedSwiGLU);
+    static_assert(!SwiGLUPrefetchWeights || SwiGLUPrefetch);
+    constexpr bool kPrefetchNext = Policy::OverlapPrologue || SwiGLUPrefetch;
     Params params = runtime_params;
     if constexpr (Policy::StaticM != 0) {
       params.M = Policy::StaticM;
@@ -186,7 +277,18 @@ struct GemmBf16xFp32Kernel {
       params.scheduler.shape_n = Policy::StaticN;
       params.scheduler.shape_k = Policy::StaticK;
     }
-    using Scheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
+    if constexpr (SwiGLUFixedK > 0) {
+      static_assert(SwiGLU && SwiGLUFixedK % (BLOCK_K * STAGES) == 0);
+      params.K = params.lda = params.ldb = SwiGLUFixedK;
+      params.scheduler.shape_k = SwiGLUFixedK;
+    }
+    if constexpr (SwiGLUFixedN > 0) {
+      static_assert(SwiGLU && SwiGLUFixedN % BLOCK_N == 0);
+      params.N = params.ldd = SwiGLUFixedN;
+      params.scheduler.shape_n = SwiGLUFixedN;
+    }
+    constexpr int kGroupedRows = 2;
+    using Scheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N, kGroupedRows, SwiGLUFixedN, SwiGLUFixedN != 0>;
     Scheduler scheduler(params.scheduler);
 
     int warp_id = __shfl_sync(0xFFFFFFFFU, threadIdx.x / 32, 0);
@@ -200,12 +302,19 @@ struct GemmBf16xFp32Kernel {
         params.ptr_A, params.ptr_B_high, params.ptr_B_low,
         params.M, params.N, params.K, params.lda, params.ldb};
 
+    const auto prefetch_tile = [&](uint32_t m_block, uint32_t n_block) {
+      const int m_offset = static_cast<int>(m_block) * BLOCK_M;
+      const int n_offset = static_cast<int>(n_block) * BLOCK_N;
+      Mainloop::issue_prologue_stage0(smem, warp_id, ml_params, m_offset, n_offset);
+      if constexpr (SwiGLUPrefetchWeights)
+        Mainloop::issue_stage1_weights(smem, warp_id, ml_params, n_offset);
+    };
+
     uint32_t m_block = 0, n_block = 0;
     bool tile_valid = scheduler.fetch_next_work(m_block, n_block);
-    if constexpr (Policy::OverlapPrologue) {
+    if constexpr (kPrefetchNext) {
       if (tile_valid)
-        Mainloop::issue_prologue_stage0(smem, warp_id, ml_params,
-            static_cast<int>(m_block) * BLOCK_M, static_cast<int>(n_block) * BLOCK_N);
+        prefetch_tile(m_block, n_block);
     }
     while (tile_valid) {
       int m_offset = static_cast<int>(m_block) * BLOCK_M;
@@ -213,15 +322,14 @@ struct GemmBf16xFp32Kernel {
 
       float accum_high[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread] = {};
       float accum_low[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread] = {};
-      Mainloop::run(ml_params, smem, warp_id, warp_row, warp_col, warp_k,
-                    m_offset, n_offset, accum_high, accum_low, Policy::OverlapPrologue);
+      Mainloop::template run<SwiGLUPrefetchWeights>(ml_params, smem, warp_id, warp_row, warp_col, warp_k,
+                    m_offset, n_offset, accum_high, accum_low, kPrefetchNext);
 
       // Current K is complete and SMEM is free; overlap the next tile's three-operand stage0 with merging and storing.
-      if constexpr (Policy::OverlapPrologue) {
+      if constexpr (kPrefetchNext) {
         tile_valid = scheduler.fetch_next_work(m_block, n_block);
         if (tile_valid)
-          Mainloop::issue_prologue_stage0(smem, warp_id, ml_params,
-              static_cast<int>(m_block) * BLOCK_M, static_cast<int>(n_block) * BLOCK_N);
+          prefetch_tile(m_block, n_block);
       }
       if constexpr (Policy::CtaK && kWarpsK > 1) {
         cutlass::arch::cp_async_wait<0>();
@@ -250,7 +358,10 @@ struct GemmBf16xFp32Kernel {
         __syncthreads();
       }
       if (!Policy::PackedStore || warp_k == 0) {
-        if constexpr (Policy::ValidEpilogue) {
+        if constexpr (BufferedSwiGLU) {
+          store_swiglu_buffered<SwiGLUPrefetch, SwiGLUWriteThrough, SwiGLUPingPong, SwiGLUStoreCoordinates>(params, smem, warp_id, lane, warp_row, warp_col,
+                                m_offset, n_offset, accum_high, accum_low);
+        } else if constexpr (Policy::ValidEpilogue) {
           store_valid_dual(params, m_offset, n_offset, warp_row, warp_col, lane,
                            accum_high, accum_low);
         } else {
@@ -261,8 +372,11 @@ struct GemmBf16xFp32Kernel {
             for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
               #pragma unroll
               for (int i = 0; i < kAccumPerThread; ++i) {
-                accum_high[mma_m][mma_n][i] +=
-                    params.low_scale * accum_low[mma_m][mma_n][i];
+                auto& high = accum_high[mma_m][mma_n][i];
+                if constexpr (SwiGLU)
+                  high = (high * __ppu_sgmdf(high)) * accum_low[mma_m][mma_n][i];
+                else
+                  high += params.low_scale * accum_low[mma_m][mma_n][i];
               }
             }
           }
@@ -274,7 +388,7 @@ struct GemmBf16xFp32Kernel {
       }
       if constexpr (Policy::CtaK && kWarpsK > 1) __syncthreads();
       if constexpr (Policy::OneTile) tile_valid = false;
-      else if constexpr (!Policy::OverlapPrologue)
+      else if constexpr (!kPrefetchNext)
         tile_valid = scheduler.fetch_next_work(m_block, n_block);
     }
   }
