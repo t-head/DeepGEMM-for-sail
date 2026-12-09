@@ -175,7 +175,9 @@ struct GemmBf16xFp32Kernel {
     }
   }
 
+  template <bool SwiGLU = false>
   __device__ void operator()(Params const& runtime_params, char* smem) {
+    static_assert(!SwiGLU || !Policy::ValidEpilogue);
     Params params = runtime_params;
     if constexpr (Policy::StaticM != 0) {
       params.M = Policy::StaticM;
@@ -261,8 +263,11 @@ struct GemmBf16xFp32Kernel {
             for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
               #pragma unroll
               for (int i = 0; i < kAccumPerThread; ++i) {
-                accum_high[mma_m][mma_n][i] +=
-                    params.low_scale * accum_low[mma_m][mma_n][i];
+                auto& high = accum_high[mma_m][mma_n][i];
+                if constexpr (SwiGLU)
+                  high = (high * __ppu_sgmdf(high)) * accum_low[mma_m][mma_n][i];
+                else
+                  high += params.low_scale * accum_low[mma_m][mma_n][i];
               }
             }
           }

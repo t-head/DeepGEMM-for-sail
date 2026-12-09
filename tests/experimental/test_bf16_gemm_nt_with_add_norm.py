@@ -26,6 +26,21 @@ def test_contract(kind, n, k, a4, b4, m):
     check_case(kind, m, n, k, a4, b4)
 
 
+@pytest.mark.parametrize("kind,n,k,a4,b4", SHAPES)
+def test_partial_tile_after_full_tiles(kind, n, k, a4, b4):
+    """Checks the trailing row after a full 64-row tile against the reference.
+
+    Args:
+        kind: Operator variant selected by the case list.
+        n: Number of columns in the projection (rows of the weight matrix).
+        k: Logical reduction length in elements.
+        a4: Whether A uses packed E2M1 instead of E4M3.
+        b4: Whether B uses packed E2M1 instead of E4M3.
+    """
+    torch.backends.cuda.matmul.allow_tf32 = False
+    check_case(kind, 65, n, k, a4, b4)
+
+
 @pytest.mark.parametrize("m,offset", [(1, 0), (2, 0), (65, 0), (17, 1), (3364, 8)])
 @pytest.mark.parametrize("with_bias", [False])
 def test_normalize_rounded_residual(m, offset, with_bias):

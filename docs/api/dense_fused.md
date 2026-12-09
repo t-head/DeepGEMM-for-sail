@@ -17,3 +17,7 @@ The upstream entry encodes `N1024_K2816` in its name. Callers migrating an upstr
 ## BF16 GEMM with bias, residual add and RMSNorm
 
 `experimental.bf16_gemm_nt_with_bias_add_norm(a, b, bias, gamma, residual, d)` uses `a[M,1024]`, `b[1024,1024]`, and a read-only 1024-element BF16 bias. Bias is added to the FP32 projection before adding the initial residual and rounding once to BF16. The remainder of the output, aliasing, stream and replay contracts matches the no-bias entry. The upstream fixed-shape name includes `N1024_K1024`.
+
+## BF16 GEMM with SwiGLU
+
+`experimental.bf16_gemm_nt_with_swiglu(a, b, d)` consumes contiguous BF16 `a[M,1024]` and `b[5632,1024]`. The first 2816 weight rows are the gate and the second 2816 are the up projection. The output `d[M,2816]` is contiguous BF16, preallocated and disjoint from both inputs. Both accumulations and the SwiGLU operation are FP32 before writing BF16. The same call handles misaligned contiguous storage using the scalar-load kernel. Empty M performs no work. The upstream fixed-shape entry names the 5632 weight rows and K1024 explicitly.

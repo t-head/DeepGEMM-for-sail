@@ -41,4 +41,20 @@ struct AddNormArgs {
     float* row_partials = nullptr;
 };
 
+namespace swiglu_config {
+inline constexpr int kOutputWidth = 2816;
+inline constexpr int kProjectionK = 1024;
+inline constexpr int kWarpsPerBlock = 4;
+inline constexpr int kMmaRows = 16;
+inline constexpr int kMmaColumns = 16;
+inline constexpr int kWarpThreads = 32;
+}  // namespace swiglu_config
+
+struct SwiGLUArgs {
+    const void* a;
+    const void* b;
+    void* out;
+    int rows;
+};
+
 }  // namespace deep_gemm::dense_fused
