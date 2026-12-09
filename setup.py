@@ -45,7 +45,6 @@ build_include_dirs = [path for path in (
     os.path.join(ppu_sdk, 'include'),
     os.path.join(ppu_sdk, 'include', 'cccl'),
 ) if os.path.isdir(path)] + [
-    current_dir + '/deep_gemm/include/deep_gemm/actlize_overrides',
     current_dir + '/deep_gemm/include',
     current_dir + '/third-party/actlize_v1.0.0/',
     current_dir + '/third-party/actlize_v1.0.0/include',

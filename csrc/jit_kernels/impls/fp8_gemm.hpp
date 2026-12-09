@@ -264,8 +264,8 @@ public:
         const PpuHwParams& hw = PpuHwParams::instance();
         return fmt::format(
             R"(
-#define DEEP_GEMM_SEGMENTED_K32 {21}
-#define DEEP_GEMM_SEGMENTED_SCALE_REUSE {22}
+#define CUTLASS_PPU_SEGMENTED_K32 {21}
+#define CUTLASS_PPU_SEGMENTED_SCALE_REUSE {22}
 #include <deep_gemm/impls/fp8_gemm.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{

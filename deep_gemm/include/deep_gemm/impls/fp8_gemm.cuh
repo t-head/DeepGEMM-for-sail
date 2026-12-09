@@ -345,7 +345,7 @@ public:
       );
       LayoutSFA layout_SFA = make_layout(append(shape(mk_layout), L), append(stride(mk_layout), size(filter_zeros(mk_layout))));
 
-#if DEEP_GEMM_SEGMENTED_K32
+#if defined(CUTLASS_PPU_SEGMENTED_K32) && CUTLASS_PPU_SEGMENTED_K32
       layout_SFA = params.mainloop.layout_SFA;
 #endif
       auto blk_coord_mnkl = make_coord(m_coord, n_coord, _, l_coord);
@@ -372,7 +372,7 @@ public:
       Tensor accumulators = partition_fragment_C(tiled_mma, take<0,2>(blk_shape)); // (MMA,MMA_M,MMA_N)
       clear(accumulators);
 
-#if DEEP_GEMM_SEGMENTED_K32
+#if defined(CUTLASS_PPU_SEGMENTED_K32) && CUTLASS_PPU_SEGMENTED_K32
       auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gB));
       int  k_tile_count = size<2>(gB);
 #else
