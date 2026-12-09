@@ -3173,19 +3173,19 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
 #endif
 }
 
-// Low-latency decode kernel for shifted Mega-mHC (H=5120, Iters=20, TileM=32, KWarps=5, S=32).
-// 320 threads (10 warps) reduce 5x32 K-slices in SMEM before a 64-bit monotonic phase barrier,
-// then execute fused Norm (warps 0..3) || Mix (warps 4..7) in parallel using named bar.sync.
+// Low-latency decode kernel for shifted Mega-mHC (H=5120, Iters=20, TileM=32 or 64, KWarps=5, S=32).
+// Reduces 5x32 K-slices in SMEM before a 64-bit monotonic phase barrier,
+// then runs fused Norm || Mix per 32-row group using disjoint named bar.sync.
 template<int H, int S, int TileM, int KWarps, bool TailRows=false,
          bool StoreBF16=true, bool StoreFP8=false, int SFBlockM=0, bool PerTokenFP8=true, bool StoreFP4=false>
 __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
-    static_assert(H == 5120 && S == 32 && TileM == 32 && KWarps == 5,
-                  "ppu_mega_mhc_decode_device expects H=5120, S=32, TileM=32, KWarps=5");
+    static_assert(H == 5120 && S == 32 && (TileM == 32 || TileM == 64) && KWarps == 5,
+                  "ppu_mega_mhc_decode_device expects H=5120, S=32, TileM=32 or 64, KWarps=5");
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     constexpr int Iters = 20;
-    constexpr int MWarps = TileM / 16;          // 2
-    constexpr int Warps = MWarps * KWarps;      // 10
-    constexpr int Threads = Warps * 32;         // 320
+    constexpr int MWarps = TileM / 16;
+    constexpr int Warps = MWarps * KWarps;
+    constexpr int Threads = Warps * 32;
     constexpr int KSub = 32;
     constexpr int K = KSub * KWarps;            // 160 (= H / S, one tile per split)
     constexpr int BCubeStride = 24 * 32;
@@ -3193,9 +3193,13 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
     constexpr int DecPStride = 32;
     constexpr int DecRowStride = S * DecPStride;
 
+    constexpr bool LoadAllRoutes = StoreFP8 && PerTokenFP8;
+    constexpr int WeightStages = LoadAllRoutes ? 4 : 2;
+    constexpr int InputRows = 32;
+    constexpr int ReadWarps = InputRows / 16;
     struct __align__(1024) DecodeStorage {
-        float weights[KWarps][2][BCubeStride];
-        __ppu_bfloat16 inputs[KWarps][4][TileM * KSub];
+        float weights[KWarps][WeightStages][BCubeStride];
+        __ppu_bfloat16 inputs[KWarps][TileM / InputRows][4][InputRows * KSub];
     };
     static_assert(sizeof(float) * KWarps * TileM * 26 <= sizeof(DecodeStorage),
                   "DecodeStorage must cover KWarps partial reduction");
@@ -3213,29 +3217,33 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
     auto* padding = reinterpret_cast<__ppu_bfloat16*>(a.partials + tokens_pad * S * (DecPStride + 1));
 
     auto load_b = [&](float* dest, int k_col) {
+        constexpr int Routes = LoadAllRoutes ? 4 : 1;
         asm volatile(
             "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b32"
             "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
             :: "r"((void*)dest), "l"(a.fn),
-            "r"(4 * H), "r"(24), "r"(1), "r"(32), "r"(24), "r"(1),
-            "l"((uint64_t)(4 * H * 4)), "l"((uint64_t)(32 * 4)),
+            "r"(LoadAllRoutes ? H : 4 * H), "r"(24), "r"(Routes), "r"(32), "r"(24), "r"(Routes),
+            "l"(uint64_t(4 * H * sizeof(float))),
+            "l"(uint64_t((LoadAllRoutes ? H : KSub) * sizeof(float))),
             "r"(k_col), "r"(0), "r"(0), "r"(0));
     };
 
     const int k_base = split * K + kw * KSub;
     // Split fences so Mix starts as soon as inputs arrive while cold a.fn weights stay in flight.
-    if (mw == 0 && lane == 0) {
+    const int row_group = TileM == InputRows ? 0 : mw / ReadWarps;
+    auto& inputs = storage.inputs[kw][row_group];
+    if ((TileM == InputRows ? mw == 0 : mw % ReadWarps == 0) && lane == 0) {
         asm volatile(
             "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b16"
             "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
-            :: "r"((void*)storage.inputs[kw][0]), "l"(a.residual),
-            "r"(H), "r"(tokens), "r"(4), "r"(KSub), "r"(TileM), "r"(4),
+            :: "r"((void*)inputs[0]), "l"(a.residual),
+            "r"(H), "r"(tokens), "r"(4), "r"(KSub), "r"(InputRows), "r"(4),
             "l"((uint64_t)(4 * H * 2)), "l"((uint64_t)(H * 2)),
-            "r"(k_base), "r"(mb * TileM), "r"(0), "r"(ASwizzle));
+            "r"(k_base), "r"(mb * TileM + row_group * InputRows), "r"(0), "r"(ASwizzle));
     }
     cute::cp_async_fence();
     if (mw == 0 && lane == 0) load_b(storage.weights[kw][0], k_base);
-    if (mw == 1 && lane == 0) load_b(storage.weights[kw][1], H + k_base);
+    if (!LoadAllRoutes && mw == 1 && lane == 0) load_b(storage.weights[kw][1], H + k_base);
     cute::cp_async_fence();
 
     float4 res_pre[2], res_post[2], res_comb[2][4];
@@ -3267,7 +3275,10 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
     }
 
     auto kw_sync = [&]() __attribute__((always_inline)) {
-        asm volatile("ppu.bar.sync %0, 64;" :: "r"(kw + 1) : "memory");
+        if constexpr (TileM == InputRows)
+            asm volatile("ppu.bar.sync %0, 64;" :: "r"(kw + 1) : "memory");
+        else
+            asm volatile("ppu.bar.sync %0, 128;" :: "r"(kw + 1) : "memory");
     };
 
     // Issue coalesced direct loads of a.x before waiting on residual AIU.
@@ -3281,8 +3292,14 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_base + k_off)
             : make_uint4(0, 0, 0, 0);
     }
-    if (mw == 0) cute::cp_async_wait<1>();
-    kw_sync();
+    if constexpr (TileM == 64) {
+        if (mw == 0) cute::cp_async_wait<1>();
+        else if (mw % ReadWarps == 0) cute::cp_async_wait<0>();
+        asm volatile("ppu.bar.sync %0, 64;" :: "r"(6 + 2 * kw + row_group) : "memory");
+    } else {
+        if (mw == 0) cute::cp_async_wait<1>();
+        kw_sync();
+    }
 
     float acc[12] = {};
     float sq[2] = {}, usq[2] = {};
@@ -3290,7 +3307,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
     #pragma unroll
     for (int part = 0; part < 2; ++part) {
         const int row = mw * 16 + part * 8 + (lane >> 2);
-        const int off = row * KSub + (k_off ^ (((row >> 1) & 3) * 8));
+        const int off = (TileM == InputRows ? row : row % InputRows) * KSub + (k_off ^ (((row >> 1) & 3) * 8));
         const uint4 x_cur = x_preload[part];
         const float* pre_f = reinterpret_cast<const float*>(&res_pre[part]);
         const float* post_f = reinterpret_cast<const float*>(&res_post[part]);
@@ -3299,7 +3316,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
         uint4 old_v[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j)
-            old_v[j] = *reinterpret_cast<const uint4*>(storage.inputs[kw][j] + off);
+            old_v[j] = *reinterpret_cast<const uint4*>(inputs[j] + off);
         asm volatile("" ::: "memory");
 
         uint4 packed_r[4];
@@ -3347,7 +3364,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                 __byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632),
                 __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632));
             cutlass::arch::shared_store<16>(
-                static_cast<uint32_t>(__cvta_generic_to_shared(storage.inputs[kw][route] + off)),
+                static_cast<uint32_t>(__cvta_generic_to_shared(inputs[route] + off)),
                 &matrix_packed);
             primitives::st_global_wt_v4(res_out + route * H, v);
         }
@@ -3372,19 +3389,19 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
     kw_sync();
 
     uint32_t next_route_a[8];
-    const int row_in_half = mw * 16;
+    const int row_in_half = (TileM == InputRows ? mw : mw % ReadWarps) * 16;
     #pragma unroll
     for (int route = 0; route < 4; ++route) {
-        if (route == 3) {
+        if (!LoadAllRoutes && route == 3) {
             if (mw == 0) cute::cp_async_wait<0>();
             kw_sync();
         }
         uint32_t b_packet[2][12];
         #pragma unroll
         for (int packet = 0; packet < 2; ++packet)
-            manual_lifetime_load_n24<BCubeStride>(b_packet[packet], storage.weights[kw][route & 1], packet * 2);
+            manual_lifetime_load_n24<BCubeStride>(b_packet[packet], storage.weights[kw][route % WeightStages], packet * 2);
 
-        if (route < 2) {
+        if (!LoadAllRoutes && route < 2) {
             kw_sync();
             if (mw == 0 && lane == 0) load_b(storage.weights[kw][route & 1], (route + 2) * H + k_base);
             cute::cp_async_fence();
@@ -3396,7 +3413,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             for (int packet = 0; packet < 2; ++packet) {
                 uint32_t packed[4];
                 cute::PPU0015_TSM_LD_SWZL<float, 32, KSub / 2, false, false, 1>::copy(
-                    packed, storage.inputs[kw][route], packet * 8, row_in_half);
+                    packed, inputs[route], packet * 8, row_in_half);
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int i = packet * 8 + (j >> 1) * 4 + (j & 1);
@@ -3420,14 +3437,14 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             #pragma unroll
             for (int packet = 0; packet < 2; ++packet)
                 cute::PPU0015_TSM_LD_SWZL<float, 32, KSub / 2, false, false, 1>::copy(
-                    next_route_a + packet * 4, storage.inputs[kw][3], packet * 8, row_in_half);
+                    next_route_a + packet * 4, inputs[3], packet * 8, row_in_half);
         }
 
         #pragma unroll
         for (int packet = 0; packet < 2; ++packet)
             manual_lifetime_drain_n24(acc, reinterpret_cast<const uint32_t*>(r + packet * 8), b_packet[packet]);
 
-        if (route < 2) {
+        if (!LoadAllRoutes && route < 2) {
             if (mw == 0 && route == 1) cute::cp_async_wait<1>();
             kw_sync();
         }
@@ -3469,42 +3486,57 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
         }
     }
     __syncthreads();
-    constexpr int TotalCols = TileM * 26;
-    for (int idx = tid; idx < TotalCols; idx += Threads) {
-        const int row = idx / 26;
-        const int col = idx % 26;
-        float sum = kw_red[0][row][col];
+    constexpr int PairsPerRow = 13;
+    for (int idx = tid; idx < TileM * PairsPerRow; idx += Threads) {
+        const int row = idx / PairsPerRow;
+        const int col = 2 * (idx % PairsPerRow);
+        float2 sum = *reinterpret_cast<const float2*>(&kw_red[0][row][col]);
         #pragma unroll
-        for (int k_i = 1; k_i < KWarps; ++k_i) sum += kw_red[k_i][row][col];
-        if (col < 25) p[row * DecRowStride + col] = sum;
-        else {
+        for (int k_i = 1; k_i < KWarps; ++k_i) {
+            const auto value = *reinterpret_cast<const float2*>(&kw_red[k_i][row][col]);
+            sum.x += value.x;
+            sum.y += value.y;
+        }
+        if (col < 24) {
+            *reinterpret_cast<float2*>(p + row * DecRowStride + col) = sum;
+        } else {
+            p[row * DecRowStride + 24] = sum.x;
             const int t = mb * TileM + row;
-            if (!TailRows || t < tokens) p_usq[int64_t(t) * S + split] = sum;
+            if (!TailRows || t < tokens) p_usq[int64_t(t) * S + split] = sum.y;
         }
     }
 
     const uint64_t phase_target = phase_barrier_arrive_u64<S>(a.counters, tid, mb);
 
-    // Fused epilogue: 1 token per CTA (warps 0..3 Norm, warps 4..7 Mix).
-    constexpr int NormWarps = 4;
+    // Each 32-row group finishes one token with disjoint named barriers.
+    constexpr int FinishGroups = TileM / 32;
+    constexpr int FinishWarps = Warps / FinishGroups;
+    const int finish_group = FinishGroups == 1 ? 0 : warp / FinishWarps;
+    const int row_in_tile = finish_group * S + split;
+    constexpr int NormWarps = StoreFP8 && PerTokenFP8 ? 5 : 4;
+    constexpr int NormThreads = NormWarps * 32;
     constexpr int MixWarps = 4;
-    constexpr int Packs = 5; // 5120 / (128 * 8)
+    constexpr int PackStride = NormThreads * 8;
+    static_assert(H % PackStride == 0, "H must be divisible by PackStride");
+    constexpr int Packs = H / PackStride;
     struct __align__(1024) FusedFinishStorage {
         __ppu_bfloat16 weight[H];       // 10,240 B
-        uint4 buf[Packs][128];          // 10,240 B
+        uint4 buf[Packs][NormThreads];  // 10,240 B
         float warp_sum;
         uint32_t warp_amax[NormWarps];
         uint32_t fp4_sf[H / 128];       //    160 B (coalesced MXFP4 scale writeback)
         float mix_smem[MixWarps][32];
     };
-    static_assert(sizeof(FusedFinishStorage) <= sizeof(DecodeStorage),
+    static_assert(FinishGroups * sizeof(FusedFinishStorage) <= sizeof(DecodeStorage),
                   "FusedFinishStorage exceeds DecodeStorage");
-    auto& fst = *reinterpret_cast<FusedFinishStorage*>(&storage);
+    auto& fst = reinterpret_cast<FusedFinishStorage*>(&storage)[finish_group];
 
-    const bool is_norm = (warp < NormWarps);
-    const bool is_mix = (warp >= NormWarps && warp < NormWarps + MixWarps);
+    const int finish_warp = FinishGroups == 1 ? warp : warp % FinishWarps;
+    const int finish_tid = FinishGroups == 1 ? tid : finish_warp * 32 + lane;
+    const bool is_norm = (finish_warp < NormWarps);
+    const bool is_mix = (finish_warp >= NormWarps && finish_warp < NormWarps + MixWarps);
     if (is_norm) {
-        for (int pos = tid * 8; pos < H; pos += 128 * 8)
+        for (int pos = finish_tid * 8; pos < H; pos += PackStride)
             primitives::cp_async_16(fst.weight + pos, a.weight + pos, true);
         cute::cp_async_fence();
     }
@@ -3512,31 +3544,32 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
     phase_barrier_wait_u64(a.counters, tid, mb, phase_target);
 
     if (is_norm) {
-        const int norm_t = mb * TileM + split;
+        const int norm_t = mb * TileM + row_in_tile;
         const bool norm_valid = !TailRows || norm_t < tokens;
         const int safe_t = norm_valid ? norm_t : (tokens - 1);
         auto* norm_y_row = a.y + int64_t(safe_t) * H;
         #pragma unroll
         for (int pack = 0; pack < 2; ++pack)
-            primitives::cp_async_16(&fst.buf[pack][tid], norm_y_row + pack * 1024 + tid * 8, norm_valid);
+            primitives::cp_async_16(&fst.buf[pack][finish_tid], norm_y_row + pack * PackStride + finish_tid * 8, norm_valid);
         cute::cp_async_fence();
         #pragma unroll
         for (int pack = 2; pack < Packs; ++pack)
-            primitives::cp_async_16(&fst.buf[pack][tid], norm_y_row + pack * 1024 + tid * 8, norm_valid);
+            primitives::cp_async_16(&fst.buf[pack][finish_tid], norm_y_row + pack * PackStride + finish_tid * 8, norm_valid);
         cute::cp_async_fence();
 
         float usq_local = 0.f;
-        if (tid < S / 4) {
+        if (finish_tid < S / 4) {
             const float4 v4 = *reinterpret_cast<const float4*>(
-                const_cast<const float*>(p_usq + int64_t(safe_t) * S + tid * 4));
+                const_cast<const float*>(p_usq + int64_t(safe_t) * S + finish_tid * 4));
             usq_local = (v4.x + v4.y) + (v4.z + v4.w);
         }
         #pragma unroll
         for (int shift = (S / 4) / 2; shift >= 1; shift >>= 1)
             usq_local += __shfl_xor_sync(0xffffffff, usq_local, shift);
-        if (tid == 0) fst.warp_sum = usq_local;
+        if (finish_tid == 0) fst.warp_sum = usq_local;
         cute::cp_async_wait<1>();
-        asm volatile("ppu.bar.sync 1, 128;" ::: "memory");
+        if constexpr (FinishGroups == 1) asm volatile("ppu.bar.sync 1, %0;" :: "r"(NormThreads) : "memory");
+        else asm volatile("ppu.bar.sync %0, %1;" :: "r"(1 + 2 * finish_group), "r"(NormThreads) : "memory");
 
         float inverse = rsqrtf(fmaf(fst.warp_sum, 1.f / float(H), a.norm_eps));
         asm volatile("" : "+f"(inverse));
@@ -3549,8 +3582,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
         #pragma unroll
         for (int pack = 0; pack < Packs; ++pack) {
             if (pack == 2) cute::cp_async_wait<0>();
-            const int h = pack * 1024 + tid * 8;
-            const uint4 u_vec = fst.buf[pack][tid];
+            const int h = pack * PackStride + finish_tid * 8;
+            const uint4 u_vec = fst.buf[pack][finish_tid];
             const uint4 w_vec = *reinterpret_cast<const uint4*>(fst.weight + h);
             const auto* uv = reinterpret_cast<const __ppu_bfloat162*>(&u_vec);
             const auto* wv = reinterpret_cast<const __ppu_bfloat162*>(&w_vec);
@@ -3610,32 +3643,35 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             }
         }
         if constexpr (StoreFP4 && !PerTokenFP8 && !StoreFP8) {
-            if (lane < 10) fst.fp4_sf[(lane >> 1) * 8 + warp * 2 + (lane & 1)] = sf_reg;
-            asm volatile("ppu.bar.sync 2, 128;" ::: "memory");
-            if (norm_valid && tid < 40) {
-                a.y_fp4_sf[int64_t(norm_t) * (H / 128) + tid] = fst.fp4_sf[tid];
+            if (lane < 2 * Packs) fst.fp4_sf[(lane >> 1) * (NormWarps * 2) + finish_warp * 2 + (lane & 1)] = sf_reg;
+            if constexpr (FinishGroups == 1) asm volatile("ppu.bar.sync 2, %0;" :: "r"(NormThreads) : "memory");
+            else asm volatile("ppu.bar.sync %0, %1;" :: "r"(2 + 2 * finish_group), "r"(NormThreads) : "memory");
+            if (norm_valid && finish_tid < 40) {
+                a.y_fp4_sf[int64_t(norm_t) * (H / 128) + finish_tid] = fst.fp4_sf[finish_tid];
             }
         }
         if constexpr (PerTokenFP8) {
             if constexpr (StoreFP4) {
-                if (lane < 10) fst.fp4_sf[(lane >> 1) * 8 + warp * 2 + (lane & 1)] = sf_reg;
+                if (lane < 2 * Packs) fst.fp4_sf[(lane >> 1) * (NormWarps * 2) + finish_warp * 2 + (lane & 1)] = sf_reg;
             }
             #pragma unroll
             for (int shift = 1; shift < 32; shift <<= 1)
                 token_amax = max(token_amax, __shfl_xor_sync(0xffffffff, token_amax, shift));
-            if (lane == 0) fst.warp_amax[warp] = token_amax;
-            asm volatile("ppu.bar.sync 2, 128;" ::: "memory");
+            if (lane == 0) fst.warp_amax[finish_warp] = token_amax;
+            if constexpr (FinishGroups == 1) asm volatile("ppu.bar.sync 2, %0;" :: "r"(NormThreads) : "memory");
+            else asm volatile("ppu.bar.sync %0, %1;" :: "r"(2 + 2 * finish_group), "r"(NormThreads) : "memory");
             if (norm_valid) {
                 if constexpr (StoreFP4) {
-                    if (tid < 40) a.y_fp4_sf[int64_t(norm_t) * (H / 128) + tid] = fst.fp4_sf[tid];
+                    if (finish_tid < 40) a.y_fp4_sf[int64_t(norm_t) * (H / 128) + finish_tid] = fst.fp4_sf[finish_tid];
                 }
-                const uint32_t amax = max(max(fst.warp_amax[0], fst.warp_amax[1]),
-                                          max(fst.warp_amax[2], fst.warp_amax[3]));
+                uint32_t amax = max(max(fst.warp_amax[0], fst.warp_amax[1]),
+                                    max(fst.warp_amax[2], fst.warp_amax[3]));
+                if constexpr (NormWarps == 5) amax = max(amax, fst.warp_amax[4]);
                 float scale, fp8_inv;
                 compute_token_fp8_scale(__bfloat162float(__ushort_as_bfloat16(amax)), scale, fp8_inv);
-                if (tid == 0)
+                if (finish_tid == 0)
                     reinterpret_cast<float*>(a.primary_sf)[int64_t(norm_t) * a.sf_stride_token] = scale;
-                uint8_t* dst = a.y_fp8 + int64_t(norm_t) * H + tid * 8;
+                uint8_t* dst = a.y_fp8 + int64_t(norm_t) * H + finish_tid * 8;
                 #pragma unroll
                 for (int pack = 0; pack < Packs; ++pack) {
                     const uint4 in = norm_out[pack];
@@ -3648,15 +3684,15 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                         reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                             make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
                     }
-                    primitives::st_global_wt_v2(dst + pack * 1024, packed);
+                    primitives::st_global_wt_v2(dst + pack * PackStride, packed);
                 }
             }
         }
     } else if (is_mix) {
-        const int mix_w = warp - NormWarps;
-        const int mt = mb * TileM + split;
+        const int mix_w = finish_warp - NormWarps;
+        const int mt = mb * TileM + row_in_tile;
         const bool m_valid = !TailRows || mt < tokens;
-        const int safe_row = m_valid ? split : 0;
+        const int safe_row = m_valid ? row_in_tile : 0;
         constexpr int SplitsPerWarp = S / MixWarps; // 8
         const float* mp_w = a.partials + (int64_t(mb * TileM + safe_row) * S + mix_w * SplitsPerWarp) * DecPStride;
         float cur[SplitsPerWarp];
@@ -3668,7 +3704,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
         for (int j = 0; j < SplitsPerWarp; ++j)
             if (lane < 25) mix_v += cur[j];
         if (mix_w > 0 && lane < 25) fst.mix_smem[mix_w][lane] = mix_v;
-        asm volatile("ppu.bar.sync 6, 128;" ::: "memory");
+        if constexpr (FinishGroups == 1) asm volatile("ppu.bar.sync 6, 128;" ::: "memory");
+        else asm volatile("ppu.bar.sync %0, 128;" :: "r"(6 + finish_group) : "memory");
         if (mix_w == 0 && m_valid) {
             if (lane < 25) {
                 #pragma unroll
@@ -3726,10 +3763,12 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
     constexpr int BCubeStride = 24 * 32;
     constexpr int ASwizzle = 1;
     constexpr int PStride = 25;
+    constexpr bool WarpLocalResidual = StoreFP8 && PerTokenFP8;
+    constexpr int ResidualRows = WarpLocalResidual ? 16 : TileM;
 
     struct __align__(1024) HighMStorage {
         float weights[4][BCubeStride];         // 12,288 B
-        __ppu_bfloat16 inputs[4][TileM * K];   // 16,384 B
+        __ppu_bfloat16 inputs[TileM / ResidualRows][4][ResidualRows * K]; // 16,384 B
     };                                         // 28,672 B
     __shared__ __align__(1024) HighMStorage storage;
 
@@ -3742,7 +3781,11 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
     const int64_t tokens_pad = int64_t((tokens + 63) / 64) * 64;
     auto* padding = reinterpret_cast<__ppu_bfloat16*>(a.partials + tokens_pad * S * (PStride + 1));
     const int k_off = (lane & 3) * 8;
-    const int row_in_half = warp * 16;
+    const int residual_group = WarpLocalResidual ? warp : 0;
+    auto& inputs = storage.inputs[residual_group];
+    const int row_in_half = WarpLocalResidual ? 0 : warp * 16;
+    const bool issue_residual = WarpLocalResidual ? lane == 0 : tid == 0;
+    const bool residual_warp = WarpLocalResidual || warp == 0;
 
     constexpr int q = TotalK / S;
     constexpr int r_rem = TotalK % S;
@@ -3765,19 +3808,22 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                "l"((uint64_t)(4 * H * 4)), "l"((uint64_t)(H * 4)),
                "r"(k_col), "r"(0), "r"(0), "r"(0));
     };
-    auto load_res_quad = [&](__ppu_bfloat16* dest, int k_col) {
+    auto load_res_quad = [&](int k_col) {
         asm volatile(
             "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b16"
             "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
-            :: "r"((void*)dest), "l"(a.residual),
-               "r"(H), "r"(tokens), "r"(4), "r"(K), "r"(TileM), "r"(4),
+            :: "r"((void*)inputs[0]), "l"(a.residual),
+               "r"(H), "r"(tokens), "r"(4), "r"(K), "r"(ResidualRows), "r"(4),
                "l"((uint64_t)(4 * H * 2)), "l"((uint64_t)(H * 2)),
-               "r"(k_col), "r"(mb * TileM), "r"(0), "r"(ASwizzle));
+               "r"(k_col), "r"(mb * TileM + residual_group * ResidualRows), "r"(0), "r"(ASwizzle));
     };
 
-    // Issue tile 0 residual (warp 0) and 4-route fn weights (warp 1) concurrently.
-    if (tid == 0) load_res_quad(storage.inputs[0], begin_k * K);
-    if (warp == 0) cute::cp_async_fence();
+    auto sync_residual = [] {
+        if constexpr (WarpLocalResidual) __syncwarp();
+        else __syncthreads();
+    };
+    if (issue_residual) load_res_quad(begin_k * K);
+    if (residual_warp) cute::cp_async_fence();
     if (tid == 32) load_b_quad(storage.weights[0], begin_k * K);
     if (warp == 1) cute::cp_async_fence();
 
@@ -3811,26 +3857,35 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
 
     float acc[12] = {}, sq[2] = {}, usq[2] = {};
 
-    #pragma unroll 1
-    for (int ki = 0; ki < kt; ++ki) {
-        const int k_base = (begin_k + ki) * K;
-        uint4 x_preload[2];
+    uint4 x_preload[2];
+    auto load_x = [&](int k_col) {
         #pragma unroll
         for (int xp = 0; xp < 2; ++xp) {
             const int row = warp * 16 + xp * 8 + (lane >> 2);
             const int t = mb * TileM + row;
             x_preload[xp] = (!TailRows || t < tokens)
-                ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_base + k_off)
+                ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_col + k_off)
                 : make_uint4(0, 0, 0, 0);
         }
-        if (warp == 0) cute::cp_async_wait<0>();
-        __syncthreads();
+    };
+    if constexpr (WarpLocalResidual) load_x(begin_k * K);
+
+    #pragma unroll 1
+    for (int ki = 0; ki < kt; ++ki) {
+        const int k_base = (begin_k + ki) * K;
+        if constexpr (!WarpLocalResidual) load_x(k_base);
+        if (residual_warp) {
+            // Warp 1 can leave its later weight transfer in flight.
+            if (WarpLocalResidual && warp == 1) cute::cp_async_wait<1>();
+            else cute::cp_async_wait<0>();
+        }
+        sync_residual();
 
         uint4 delayed_u;
         #pragma unroll
         for (int part = 0; part < 2; ++part) {
             const int row = warp * 16 + part * 8 + (lane >> 2);
-            const int off = row * K + (k_off ^ (((row >> 1) & 3) * 8));
+            const int off = (row % ResidualRows) * K + (k_off ^ (((row >> 1) & 3) * 8));
             const uint4 x_cur = x_preload[part];
             const float* pre_f = reinterpret_cast<const float*>(&res_pre[part]);
             const float* post_f = reinterpret_cast<const float*>(&res_post[part]);
@@ -3839,7 +3894,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
             uint4 old_v[4];
             #pragma unroll
             for (int j = 0; j < 4; ++j)
-                old_v[j] = *reinterpret_cast<const uint4*>(storage.inputs[j] + off);
+                old_v[j] = *reinterpret_cast<const uint4*>(inputs[j] + off);
             asm volatile("" ::: "memory");
 
             uint4 packed_r[4];
@@ -3887,7 +3942,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     __byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632),
                     __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632));
                 cutlass::arch::shared_store<16>(
-                    static_cast<uint32_t>(__cvta_generic_to_shared(storage.inputs[route] + off)),
+                    static_cast<uint32_t>(__cvta_generic_to_shared(inputs[route] + off)),
                     &matrix_packed);
                 primitives::st_global_wt_v4(res_out + route * H, v);
             }
@@ -3920,6 +3975,10 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
             for (int packet = 0; packet < 2; ++packet)
                 manual_lifetime_load_n24<BCubeStride>(b_packet[packet], storage.weights[route], packet * 2);
 
+            if constexpr (WarpLocalResidual) {
+                if (route == 0 && ki + 1 < kt) load_x((begin_k + ki + 1) * K);
+            }
+
             if (route == 3 && ki + 1 < kt) {
                 __syncthreads();
                 if (tid == 32) load_b_quad(storage.weights[0], (begin_k + ki + 1) * K);
@@ -3932,7 +3991,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 for (int packet = 0; packet < 2; ++packet) {
                     uint32_t packed[4];
                     cute::PPU0015_TSM_LD_SWZL<float, TileM, K / 2, false, false, 1>::copy(
-                        packed, storage.inputs[route], packet * 8, row_in_half);
+                        packed, inputs[route], packet * 8, row_in_half);
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         const int i = packet * 8 + (j >> 1) * 4 + (j & 1);
@@ -3956,11 +4015,11 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 #pragma unroll
                 for (int packet = 0; packet < 2; ++packet)
                     cute::PPU0015_TSM_LD_SWZL<float, TileM, K / 2, false, false, 1>::copy(
-                        next_route_a + packet * 4, storage.inputs[3], packet * 8, row_in_half);
+                        next_route_a + packet * 4, inputs[3], packet * 8, row_in_half);
                 if (ki + 1 < kt) {
-                    __syncthreads();
-                    if (tid == 0) load_res_quad(storage.inputs[0], (begin_k + ki + 1) * K);
-                    if (warp == 0) cute::cp_async_fence();
+                    sync_residual();
+                    if (issue_residual) load_res_quad((begin_k + ki + 1) * K);
+                    if (residual_warp) cute::cp_async_fence();
                 }
             }
 
