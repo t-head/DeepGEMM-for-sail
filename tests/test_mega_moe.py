@@ -221,7 +221,8 @@ def _reference_activation(projection, case):
 
 
 def _reference_mega_moe(case, source, ids, weights, l1_weights_raw, l2_weights_raw,
-                        num_tokens, checked, *, quantization_aware=True, projection_dtype=torch.float32):
+                        num_tokens, checked, *, quantization_aware=True, projection_dtype=torch.float32,
+                        round_combined_output=True):
     """Independent distributed MoE reference with format-specific quantization.
 
     INT8 retains FP32 projection/activation arithmetic, stores BF16 results and truncates the
@@ -270,7 +271,7 @@ def _reference_mega_moe(case, source, ids, weights, l1_weights_raw, l2_weights_r
         expected.view(-1, c.hidden).index_add_(0, src * checked + tok, y)
     dist.all_reduce(expected)
     result = expected[rank_idx, :min(num_tokens, checked)]
-    return result.bfloat16() if quantization_aware else result
+    return result.bfloat16() if quantization_aware and round_combined_output else result
 
 
 def _relative_l2(actual, expected):
@@ -341,11 +342,11 @@ def _compile_kernels(*calls):
         deep_gemm.set_compile_mode(previous)
 
 
-def _pre_dispatch(source, ids, weights, buffer):
+def _pre_dispatch(source, ids, weights, buffer, *, shared_x_sf=None):
     deep_gemm.mega_moe_pre_dispatch(
         source, ids, weights, buffer.x, buffer.x_sf, buffer.topk_idx, buffer.topk_weights,
         num_tokens=source.shape[0], group_size=0 if buffer.mma_type == "int8xint8" else 32,
-        mma_type=buffer.mma_type)
+        mma_type=buffer.mma_type, shared_x_sf=shared_x_sf)
 
 
 def _check_workspace_options(case, group):
@@ -594,7 +595,7 @@ def _capture_pipeline(pipeline, *, warmup=None):
 
 
 def _check_graph_replay(pipeline, expected, *, input_tensor=None, routing_weights=None, routing_ids=None,
-                       check_reference=None, num_experts=None):
+                       check_reference=None, num_experts=None, inactive_routes_zero=True):
     """Recycle state through public calls with changing inputs and routes."""
     graph, result = _capture_pipeline(pipeline)
 
@@ -625,7 +626,7 @@ def _check_graph_replay(pipeline, expected, *, input_tensor=None, routing_weight
         torch.cuda.synchronize()
         assert replayed.isfinite().all(), "recycled routes read an unproduced slot"
         torch.testing.assert_close(replayed, eager, rtol=0, atol=0)
-        if expect_zero:
+        if expect_zero and inactive_routes_zero:
             assert torch.count_nonzero(replayed) == 0, "inactive routes must produce exact zeros"
         if check_reference is not None:
             check_reference(replayed)
@@ -680,7 +681,7 @@ def _check_mega_moe(case, source, requested, pipeline, reference, *, check=True,
                 reference_tokens=0, max_diff=MAX_DIFF, max_relative_l2=None,
                 replicas=False, edge_cases=False, verbose=True,
                 routing_weights=None, routing_ids=None, workspace=None,
-                high_precision_reference=None):
+                high_precision_reference=None, inactive_routes_zero=True):
     """Check a complete forward, then reuse its workspace with graph replay."""
     rank, world, count = dist.get_rank(), dist.get_world_size(), source.shape[0]
     _compile_kernels(pipeline)
@@ -729,7 +730,7 @@ def _check_mega_moe(case, source, requested, pipeline, reference, *, check=True,
         if edge_cases:
             _check_graph_replay(pipeline, actual, input_tensor=source, routing_weights=routing_weights,
                                routing_ids=routing_ids, check_reference=check_reference,
-                               num_experts=case.experts)
+                               num_experts=case.experts, inactive_routes_zero=inactive_routes_zero)
             report["correctness"]["changed_routes_reference_checked"] = True
             if world > 1:
                 report["correctness"]["cross_rank_visibility_checked"] = True

@@ -10,6 +10,11 @@ Decode, including a DeepEP low-latency comparison (graph timing):
         --case deepseek_v4_pro --num-tokens 32 64 128 --routing random \
         --reference-tokens 8 --baseline low_latency
 
+Shared FP8 against serial shared GEMMs and routed-only MegaMoE:
+    torchrun --standalone --nproc-per-node=8 tests/bench_mega_moe.py \
+        --case deepseek_v41_flash --num-tokens 512 4096 --routing random \
+        --num-shared-experts 1 --reference-tokens 8 --baseline serial --stage-timing
+
 Both pipelines start at BF16 input and include input preparation, quantization,
 communication, expert computation, combine and required state recycling. Setup,
 weight transforms, JIT and numerical references are outside timing. DeepEP and
@@ -19,11 +24,13 @@ that comparison on every rank. Installed but broken backends fail explicitly.
 
 import argparse
 from dataclasses import replace
+import inspect
 import json
 import math
 from pathlib import Path
 import statistics
 import sys
+from tempfile import TemporaryDirectory
 
 import torch
 import torch.distributed as dist
@@ -210,7 +217,7 @@ class _DeepEPBaseline:
             deep_gemm.ActivationMode.SITU, deep_gemm.QuantMode.MXFP4,
             raw, beta=self.case.situ_beta, linear_beta=self.case.situ_linear_beta)
 
-    def _normal(self, x, ids, weights):
+    def _normal(self, x, ids, weights, *, combine_bias=None):
         c = self.case
         quantized = torch.empty(x.shape[0], c.hidden // 2, device=x.device, dtype=torch.uint8)
         scales = torch.empty(x.shape[0], c.hidden // 32, device=x.device, dtype=torch.uint8)
@@ -250,7 +257,8 @@ class _DeepEPBaseline:
             _weighted_gather[(recv.shape[0], triton.cdiv(c.hidden, 512))](
                 down, recv_ids, recv_weights, row_map, gathered, c.hidden, c.topk, 512)
         self._warmup_barrier()
-        return self.buffer.combine(gathered, handle, config=self.combine_config)[0]
+        combine_options = {} if combine_bias is None else dict(bias=combine_bias)
+        return self.buffer.combine(gathered, handle, config=self.combine_config, **combine_options)[0]
 
     def _low_latency(self, x, ids, weights):
         c = self.case
@@ -319,6 +327,47 @@ def _benchmark_pipeline(pipeline, *, warmup=10, iterations=100, repeats=5,
                 samples_max_rank_us=samples)
 
 
+def _profile_shared_stages(pipeline, *, serial=False):
+    """Average GPU kernel time by logical stage, retaining each rank's result."""
+    warmup, samples = 4, 20
+    dist.barrier()
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profiler:
+        dist.barrier()
+        for _ in range(warmup + samples):
+            pipeline()
+        torch.cuda.synchronize()
+    with TemporaryDirectory() as tmp:
+        trace = Path(tmp) / "trace.json"
+        profiler.export_chrome_trace(str(trace))
+        kernels = sorted((event for event in json.loads(trace.read_text())["traceEvents"]
+                          if event.get("cat", "").lower() == "kernel"), key=lambda e: e["ts"])
+
+    routed = ("mega_moe_pre_dispatch", "sm89_fp4_fp4_mega_moe_l1", "sm89_fp4_fp4_mega_moe_l2")
+    if serial:
+        expected = ("per_token_quant_fp8", "fp8_dense_gemm", "_and_mul_quant_fp8",
+                    "fp8_dense_gemm", *routed, "vectorized_elementwise_kernel")
+        stage1 = (0, 1, 2, 4, 5)
+    else:
+        expected, stage1 = routed, (0, 1)
+    forwards = []
+    for i, kernel in enumerate(kernels):
+        if expected[0] not in kernel["name"]:
+            continue
+        call = kernels[i:i + len(expected)]
+        if len(call) == len(expected) and all(name in event["name"] for name, event in zip(expected, call)):
+            durations = [event["dur"] for event in call]
+            first = sum(durations[j] for j in stage1)
+            forwards.append((first, sum(durations) - first))
+    if len(forwards) != warmup + samples:
+        raise RuntimeError(f"rank {dist.get_rank()}: expected {warmup + samples} forwards in GPU trace, "
+                           f"found {len(forwards)} with pattern {expected}")
+    means = torch.tensor([statistics.mean(values) for values in zip(*forwards[warmup:])],
+                         dtype=torch.float64, device="cuda")
+    ranks = [torch.empty_like(means) for _ in range(dist.get_world_size())]
+    dist.all_gather(ranks, means)
+    return dict(samples=samples, stage1_stage2_us_by_rank=torch.stack(ranks).tolist())
+
+
 def _check_pipeline_output(actual, expected, *, max_diff=MAX_DIFF, label="DeepEP baseline"):
     sample = actual[:expected.shape[0]]
     metrics = torch.tensor([float(calc_diff(sample, expected)) if sample.numel() else 0.0,
@@ -343,11 +392,33 @@ def _benchmark_case(case, group, args, buffer_type, skip_reason):
     w1_raw = _make_weights(case.experts // world, 2 * case.intermediate, case.hidden, .5, rng, case.precision)
     w2_raw = _make_weights(case.experts // world, case.hidden, case.intermediate, .125, rng, case.precision)
     w1, w2, replica_options = _transform_weights(w1_raw, w2_raw, case.activation, args.replicas)
-    baseline = None
+    shared_options = {}
+    if args.num_shared_experts:
+        from test_megamoe_shared_fp8 import quantize, shared_reference
+
+        # Keep routed weights, inputs and routes identical to the routed-only run.
+        shared_rng = torch.Generator(device="cuda").manual_seed(args.seed + rank + 20261022)
+        width = case.intermediate * args.num_shared_experts
+        shared_w1 = quantize(torch.randn(2 * width, case.hidden, device="cuda", generator=shared_rng) * .5)
+        shared_w2 = quantize(torch.randn(case.hidden, width, device="cuda", generator=shared_rng) * .125)
+        s1, s2 = deep_gemm.transform_weights_for_mega_moe(shared_w1, shared_w2)
+        shared_options = dict(shared_l1_weights=s1, shared_l2_weights=s2)
+
+    serial = args.baseline == "serial"
+    baseline = routed_workspace = None
+    shared_baseline = bool(shared_options and (serial or buffer_type is not None))
+    if shared_baseline:
+        from sgl_kernel import sgl_per_token_quant_fp8
+
     workspace = deep_gemm.SymmBuffer(
         group, case.experts, case.capacity, case.topk, case.hidden, case.intermediate,
-        activation=case.activation, mma_type=case.mma_type)
+        activation=case.activation, mma_type=case.mma_type,
+        num_shared_experts=args.num_shared_experts)
     try:
+        if serial:
+            routed_workspace = deep_gemm.SymmBuffer(
+                group, case.experts, case.capacity, case.topk, case.hidden, case.intermediate,
+                activation=case.activation, mma_type=case.mma_type)
         if buffer_type is not None:
             baseline = _DeepEPBaseline(buffer_type, case, group, w1_raw, w2_raw, args.baseline)
         for requested in case.tokens:
@@ -362,18 +433,61 @@ def _benchmark_case(case, group, args, buffer_type, skip_reason):
             x, routed_ids, routed_weights = source[:tokens], ids[:tokens], weights[:tokens]
             y = torch.empty_like(x)
 
-            def run_mega():
-                _pre_dispatch(x, routed_ids, routed_weights, workspace)
+            def run_routed(output, buffer, shared_options):
+                _pre_dispatch(x, routed_ids, routed_weights, buffer,
+                              shared_x_sf=buffer.shared_l1_acts_sf if shared_options else None)
                 _mega_moe_entry(case)(
-                    y, w1, w2, workspace, activation=case.activation,
+                    output, w1, w2, buffer, activation=case.activation,
                     activation_clamp=case.clamp, fast_math=bool(args.fast_math),
                     situ_beta=case.situ_beta, situ_linear_beta=case.situ_linear_beta,
-                    activation_alpha=case.activation_alpha, **replica_options)
-                return y
+                    activation_alpha=case.activation_alpha, **replica_options, **shared_options)
+                return output
+
+            def run_mega():
+                return run_routed(y, workspace, shared_options)
 
             def reference(checked, *, projection_dtype=torch.float32):
-                return _reference_mega_moe(case, source, ids, weights, w1_raw, w2_raw,
-                                          tokens, checked, projection_dtype=projection_dtype)
+                routed = _reference_mega_moe(
+                    case, source, ids, weights, w1_raw, w2_raw, tokens, checked,
+                    projection_dtype=projection_dtype, round_combined_output=not shared_options)
+                if not shared_options:
+                    return routed
+                return (routed + shared_reference(case, x[:checked], shared_w1, shared_w2).float()).bfloat16()
+
+            if baseline is not None or serial:
+                normal_bias = (args.baseline == "normal" and
+                               "bias" in inspect.signature(baseline.buffer.combine).parameters)
+                shared_activation = {
+                    "swiglu": deep_gemm.ActivationMode.SILU,
+                    "swiglu_step": deep_gemm.ActivationMode.SILU_STEP,
+                    "situ": deep_gemm.ActivationMode.SITU,
+                }[case.activation] if shared_options else None
+                shared_activation_options = (
+                    dict(beta=case.situ_beta, linear_beta=case.situ_linear_beta)
+                    if case.activation == "situ" else dict(swiglu_limit=case.clamp)
+                )
+
+                def run_baseline():
+                    if not shared_options:
+                        return baseline(x, routed_ids, routed_weights)
+                    shared = torch.empty_like(y)
+                    if tokens:
+                        fp8_input = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+                        input_scale = x.new_empty((tokens, 1), dtype=torch.float32)
+                        projected = x.new_empty((tokens, 2 * width))
+                        sgl_per_token_quant_fp8(x, fp8_input, input_scale)
+                        deep_gemm.fp8_gemm_nt((fp8_input, input_scale), shared_w1, projected)
+                        acts = deep_gemm.activation_and_mul(
+                            shared_activation, deep_gemm.QuantMode.FP8_CHANNEL, projected,
+                            **shared_activation_options)
+                        deep_gemm.fp8_gemm_nt(acts, shared_w2, shared)
+                    if serial:
+                        routed = run_routed(torch.empty_like(y), routed_workspace, {})
+                        return torch.add(routed, shared)
+                    if normal_bias:
+                        return baseline._normal(x, routed_ids, routed_weights, combine_bias=shared)
+                    routed = baseline(x, routed_ids, routed_weights)
+                    return torch.add(routed, shared)
 
             report = _check_mega_moe(
                 case, x, requested, run_mega, reference,
@@ -382,7 +496,8 @@ def _benchmark_case(case, group, args, buffer_type, skip_reason):
                 replicas=args.replicas, edge_cases=args.edge_cases, verbose=False,
                 routing_weights=routed_weights, routing_ids=routed_ids,
                 max_relative_l2=0.015 if case.precision == "int8_channelwise" else None,
-                high_precision_reference=None if case.precision == "int8_channelwise" else lambda checked: _reference_mega_moe(
+                inactive_routes_zero=not shared_options,
+                high_precision_reference=None if shared_options or case.precision == "int8_channelwise" else lambda checked: _reference_mega_moe(
                     case, source, ids, weights, w1_raw, w2_raw, tokens, checked,
                     quantization_aware=False))
             mega_expected = run_mega().clone() if not args.no_check else None
@@ -390,18 +505,24 @@ def _benchmark_case(case, group, args, buffer_type, skip_reason):
             baseline_report = dict(kind=args.baseline, status="not_requested")
             if skip_reason is not None:
                 baseline_report.update(status="skipped", reason=skip_reason)
-            if baseline is not None:
-                baseline.warmup(x, routed_ids, routed_weights)
-                baseline_expected = baseline(x, routed_ids, routed_weights).clone()
+            if baseline is not None or serial:
+                if serial:
+                    baseline_expected = run_baseline()
+                else:
+                    baseline.warming_up = True
+                    try:
+                        baseline_expected = run_baseline().clone()
+                    finally:
+                        baseline.warming_up = False
                 baseline_report.update(
                     status="completed", activation=case.activation,
-                    activation_impl="gemm1_epilogue" if baseline.fused_activation else "separate_situ_and_mul",
+                    activation_impl="gemm1_epilogue" if serial or baseline.fused_activation else "separate_situ_and_mul",
                     correctness=dict(status="not_checked"))
                 if args.baseline == "low_latency":
                     baseline_report["num_max_tokens_per_rank"] = baseline.capacity
                 if not args.no_check:
                     checked = min(requested, args.reference_tokens) if args.reference_tokens else requested
-                    projection_dtype = torch.float32 if baseline.fused_activation else torch.bfloat16
+                    projection_dtype = torch.float32 if serial or baseline.fused_activation else torch.bfloat16
                     baseline_report["correctness"] = _check_pipeline_output(
                         baseline_expected, reference(checked, projection_dtype=projection_dtype))
 
@@ -411,10 +532,10 @@ def _benchmark_case(case, group, args, buffer_type, skip_reason):
             timing["scope"] = "bf16_input_to_bf16_output"
             timing["tokens_per_second"] = sum(report["tokens_per_rank"]) * 1e6 / timing["max_rank_us"]["median"]
             report.update(benchmark=timing, seed=args.seed, fast_math=bool(args.fast_math))
-            if baseline is not None:
-                def run_baseline():
-                    return baseline(x, routed_ids, routed_weights)
-
+            if baseline is not None or serial:
+                if shared_options:
+                    baseline_report["shared_input_quant"] = "sgl_per_token_quant_fp8"
+                    baseline_report["shared_combine"] = "deepep_bias" if normal_bias else "separate_add"
                 baseline_timing = _benchmark_pipeline(
                     run_baseline, expected=baseline_expected if not args.no_check else None,
                     **timing_options)
@@ -422,12 +543,18 @@ def _benchmark_case(case, group, args, buffer_type, skip_reason):
                 baseline_report["benchmark"] = baseline_timing
                 baseline_report["speedup"] = (baseline_timing["max_rank_us"]["median"]
                                                 / timing["max_rank_us"]["median"])
+            if args.stage_timing:
+                report["stage_timing"] = _profile_shared_stages(run_mega)
+                baseline_report["stage_timing"] = _profile_shared_stages(run_baseline, serial=True)
             report["baseline"] = baseline_report
+            report["num_shared_experts"] = args.num_shared_experts
             if rank == 0:
                 print(json.dumps(report), flush=True)
     finally:
         if baseline is not None:
             baseline.destroy()
+        if routed_workspace is not None:
+            routed_workspace.destroy()
         workspace.destroy()
 
 
@@ -515,9 +642,13 @@ def main(argv=None, *, cases=None):
     parser.add_argument("--reference-tokens", type=int, default=0,
                         help="check first N tokens/rank; 0 checks all")
     parser.add_argument("--no-check", action="store_true", help="skip numerical reference checks")
-    parser.add_argument("--baseline", choices=("none", "normal", "low_latency"), default="none")
+    parser.add_argument("--num-shared-experts", type=int, default=0,
+                        help="add local FP8 shared experts to the same W4A4 workload")
+    parser.add_argument("--baseline", choices=("none", "normal", "low_latency", "serial"), default="none")
+    parser.add_argument("--stage-timing", action="store_true",
+                        help="profile Stage1 and Stage2 kernel totals per rank with --baseline serial")
     parser.add_argument("--mode", choices=("graph", "eager"),
-                        help="default: eager for normal baseline, graph otherwise")
+                        help="default: eager for normal and serial baselines, graph otherwise")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--repeats", type=int, default=5)
@@ -539,9 +670,17 @@ def main(argv=None, *, cases=None):
         parser.error("tokens must be nonnegative and no larger than a positive capacity")
     if args.reference_tokens < 0 or args.warmup < 0 or args.iterations < 1 or args.repeats < 1:
         parser.error("reference-tokens/warmup must be nonnegative; iterations/repeats must be positive")
+    if args.num_shared_experts < 0 or (args.num_shared_experts and case.precision != "w4a4"):
+        parser.error("--num-shared-experts requires a nonnegative count and W4A4")
     if args.baseline != "none" and case.precision != "w4a4":
         parser.error("the DeepEP baseline adapter supports W4A4 only; use --baseline none for this precision")
-    args.mode = args.mode or ("eager" if args.baseline == "normal" else "graph")
+    if args.baseline == "serial" and not args.num_shared_experts:
+        parser.error("--baseline serial requires --num-shared-experts")
+    if args.stage_timing and (args.baseline != "serial" or args.edge_cases or min(case.tokens) == 0):
+        parser.error("--stage-timing requires the serial baseline and nonempty inputs without --edge-cases")
+    args.mode = args.mode or ("eager" if args.baseline in ("normal", "serial") else "graph")
+    if args.stage_timing and args.mode != "eager":
+        parser.error("--stage-timing requires eager timing")
     if args.baseline == "normal" and args.mode != "eager":
         parser.error("DeepEP normal requires eager timing because dispatch returns CPU expert counts; "
                      "both paths must use the same timing mode")
@@ -556,7 +695,21 @@ def main(argv=None, *, cases=None):
             raise ValueError(f"E={case.experts} must be divisible by EP{world}")
         if args.replicas and case.experts // world < 2:
             raise ValueError("--replicas requires at least two local experts")
-        buffer_type, skip_reason = _import_baseline() if args.baseline != "none" else (None, None)
+        buffer_type, skip_reason = _import_baseline() if args.baseline in ("normal", "low_latency") else (None, None)
+        if args.num_shared_experts and args.baseline != "none" and skip_reason is None:
+            # Validate on all ranks before any rank enters the benchmark.
+            try:
+                from sgl_kernel import sgl_per_token_quant_fp8
+            except ImportError as exc:
+                quant_error = str(exc)
+            else:
+                quant_error = None
+            errors = [None] * world
+            dist.all_gather_object(errors, quant_error)
+            if any(errors):
+                if args.baseline == "serial":
+                    raise RuntimeError(f"serial shared baseline requires sgl_kernel on all ranks: {errors}")
+                buffer_type, skip_reason = None, next(error for error in errors if error)
         if skip_reason is not None and dist.get_rank() == 0:
             print("DeepEP baseline skipped: " + skip_reason, file=sys.stderr, flush=True)
         if case.precision in ("w4a4", "int8_channelwise"):

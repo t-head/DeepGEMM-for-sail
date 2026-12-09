@@ -30,6 +30,12 @@ def dequant(pair):
     return pair[0].float() * pair[1]
 
 
+def shared_reference(case, x, w1, w2):
+    inp = dequant(quantize(x))
+    activated = _reference_activation(inp @ dequant(w1).T, case).bfloat16()
+    return (dequant(quantize(activated)) @ dequant(w2).T).bfloat16()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--case', default='smoke_swiglu')
@@ -70,12 +76,10 @@ def main():
                 activation_alpha=case.activation_alpha)
             return y
         def reference(checked):
-            routed = _reference_mega_moe(case, x, ids, weights, raw1, raw2, len(x), checked)
+            routed = _reference_mega_moe(case, x, ids, weights, raw1, raw2, len(x), checked,
+                                         round_combined_output=not args.shared)
             if not args.shared: return routed
-            inp = dequant(quantize(x[:checked]))
-            act = _reference_activation(inp @ dequant(sr1).T, case).bfloat16()
-            shared = (dequant(quantize(act)) @ dequant(sr2).T).bfloat16()
-            return (routed.float() + shared.float()).bfloat16()
+            return (routed + shared_reference(case, x[:checked], sr1, sr2).float()).bfloat16()
         try:
             report = _check_mega_moe(case, x, len(x), run, reference, workspace=b,
                                      edge_cases=not args.shared and not args.invalid_routes and len(x)>0,
