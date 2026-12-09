@@ -246,10 +246,15 @@ public:
     run(params, smem_buf, scheduler, DefaultEpilogue{});
   }
 
+  CUTLASS_DEVICE void operator()(Params const& params, char* smem_buf, const ElementD* row_bias) {
+    TileScheduler scheduler{params.scheduler};
+    run<true>(params, smem_buf, scheduler, DefaultEpilogue{}, row_bias);
+  }
+
   // MegaMoE shares the native mainloop and supplies activation or scatter.
-  template <class Scheduler, class Epilogue>
+  template <bool RowBias = false, class Scheduler, class Epilogue>
   CUTLASS_DEVICE void run(Params const& params, char* smem_buf,
-                         Scheduler& deep_scheduler, const Epilogue& epilogue) {
+                         Scheduler& deep_scheduler, const Epilogue& epilogue, const ElementD* row_bias = nullptr) {
     constexpr bool BatchDecode = W4A8EpilogueTraits<Epilogue>::BatchDecode;
     static_assert(!BatchDecode || (!WideM && !Compact && WarpN == 64),
                   "batched FP4 decode requires a FullK WarpN64 tile");
@@ -691,6 +696,17 @@ public:
           }
         };
 
+        // Apply the per-row A scale once, then add the column bias in FP32 before packing.
+        auto output_value = [&](int v, int m, int n, float scale) {
+          float value = accum(v, m, n) * scale;
+          if constexpr (RowBias) {
+            const int col = n_block_idx * BlockN + get<1>(tDcD(v, m, n));
+            if (col < N)
+              value += static_cast<float>(row_bias[col]);
+          }
+          return value;
+        };
+
         // The M64 tile is faster with the original two-element stores.
         if (WarpM != 64 && reinterpret_cast<uintptr_t>(params.ptr_d) % 8 == 0) {
           const bool odd_lane = (lane_idx & 1) != 0;
@@ -708,8 +724,8 @@ public:
               CUTLASS_PRAGMA_UNROLL
               for (int v = 0; v < 8; v += 4) {
                 const auto packed = deep_gemm::epilogue::pack_bf16_row4(
-                    accum(v, m, n) * scale0, accum(v + 1, m, n) * scale0,
-                    accum(v + 2, m, n) * scale1, accum(v + 3, m, n) * scale1, odd_lane);
+                    output_value(v, m, n, scale0), output_value(v + 1, m, n, scale0),
+                    output_value(v + 2, m, n, scale1), output_value(v + 3, m, n, scale1), odd_lane);
                 bool valid = odd_lane ? valid1 : valid0;
                 if constexpr (N % BlockN)
                   valid = valid && get<1>(tDcD(v, m, n)) < N - n_block_idx * BlockN;
@@ -739,7 +755,7 @@ public:
                     continue;
                 }
                 const uint32_t d =
-                    deep_gemm::tix::cvt_rte_bf16x2_f32(accum(v + 1, m, n) * a_scale, accum(v, m, n) * a_scale);
+                    deep_gemm::tix::cvt_rte_bf16x2_f32(output_value(v + 1, m, n, a_scale), output_value(v, m, n, a_scale));
                 *reinterpret_cast<uint32_t*>(&tDgD(v, m, n)) = d;
               }
             }

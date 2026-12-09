@@ -3,6 +3,7 @@
 #include "../../utils/utils.hpp"
 #include "../../utils/layout.hpp"
 #include "bf16_gemm.hpp"
+#include "fp4_gemm.hpp"
 #include "fp8_gemm.hpp"
 #include "int8_gemm.hpp"
 #include "../../jit/compiler.hpp"
@@ -36,9 +37,12 @@ extern "C" __global__ __launch_bounds__({}, 1) void {}(AddNormArgs p) {{
             if constexpr (std::is_same_v<Params, SwiGLUArgs>) return "SwiGLUArgs";
             if constexpr (std::is_same_v<Params, PrepareArgs>) return "PrepareArgs";
             if constexpr (std::is_same_v<Params, BlockArgs>) return "BlockArgs";
+            if constexpr (std::is_same_v<Params, W4A8TileArgs>) return "W4A8TileArgs";
+            if constexpr (std::is_same_v<Params, W4A8BiasDecodeArgs>) return "W4A8BiasDecodeArgs";
             if constexpr (std::is_same_v<Params, RepackArgs>) return "RepackArgs";
             static_assert(std::is_same_v<Params, AddNormArgs> || std::is_same_v<Params, SwiGLUArgs> ||
                           std::is_same_v<Params, PrepareArgs> || std::is_same_v<Params, BlockArgs> ||
+                          std::is_same_v<Params, W4A8BiasDecodeArgs> || std::is_same_v<Params, W4A8TileArgs> ||
                           std::is_same_v<Params, RepackArgs>);
         }();
         constexpr const char* header = std::is_same_v<Params, SwiGLUArgs>
@@ -97,6 +101,55 @@ extern "C" __global__ void {}({} p) {{ deep_gemm::dense_fused::{}(p); }}
 };
 
 using Tensor = torch::Tensor;
+
+// Limit the number of K partitions by the available parallelism. Each
+// additional 16-row tile reuses B but also increases live accumulator state.
+// Keep at least two K128 panels per warp to amortize the reduction.
+static void launch_w4_bias_stripe(const W4A8TileArgs& p) {
+    constexpr int tile = 16;
+    const int reuse = p.m > tile ? 2 : 1;
+    const int strips = ceil_div(p.m, reuse * tile);
+    const auto grid = int64_t(p.n / tile) * strips;
+    const int warps = get_num_sms() * (reuse == 1 ? 48 : 32);
+    int parts = 1;
+    while (parts < 8 && 2 * parts * grid <= warps && 2 * parts <= p.k / 256)
+        parts *= 2;
+    const auto fn = fmt::format("w4a8_bias_stripe<{}, {}>", parts, reuse);
+    DenseRuntime<W4A8TileArgs>::run({{dim3(p.n / tile, strips), dim3(32 * parts), 0}, "w4_row_bias_stripe", fn, p});
+}
+
+// Dense W4A8 has one weight matrix and no expert routing. Decode directly on
+// the caller stream, then use the dense mixed-format MMA with a row epilogue.
+static bool try_w4a8_bias(const Tensor& a, const Tensor& sa, const Tensor& b, const Tensor& sb,
+                         const Tensor& out, const Tensor& bias, float inv_scale) {
+    const int m = a.size(0), n = b.size(0), k = a.size(1);
+    constexpr int64_t kMaxDecodeBytes = 256LL << 20;
+    if (reinterpret_cast<uintptr_t>(a.data_ptr()) % 128 ||
+        reinterpret_cast<uintptr_t>(b.data_ptr()) % 16 ||
+        (reinterpret_cast<uintptr_t>(out.data_ptr()) | reinterpret_cast<uintptr_t>(bias.data_ptr())) % 4)
+        return false;
+    if (m <= 64 && k >= 128 && reinterpret_cast<uintptr_t>(sb.data_ptr()) % 4 == 0) {
+        W4A8TileArgs p{{static_cast<const uint8_t*>(a.data_ptr()), b.data_ptr<uint8_t>(),
+                        {sa.data_ptr(), 1, 0, 1, k, false}, {sb.data_ptr(), 0, 0, 1, 32, false},
+                        bias.data_ptr(), out.data_ptr(), k, k / 2, 0, n, m, n, k}, inv_scale};
+        launch_w4_bias_stripe(p);
+        return true;
+    }
+    // Preserve the streamed implementation when the decoded matrix is too large.
+    if (int64_t(n) * k > kMaxDecodeBytes)
+        return false;
+    auto decoded = torch::empty({n, k}, a.options().dtype(at::kFloat8_e5m2));
+    auto scale_a = torch::empty({m}, sa.options());
+    auto scale_b = torch::empty({n}, sa.options());
+    W4A8BiasDecodeArgs p{b.data_ptr<uint8_t>(), sb.data_ptr<uint8_t>(), sa.data_ptr<float>(),
+                         static_cast<uint8_t*>(decoded.data_ptr()), scale_a.data_ptr<float>(),
+                         scale_b.data_ptr<float>(), m, n, k, inv_scale};
+    const int blocks = (std::max(n * (k / 32), m) - 1) / 256 + 1;
+    DenseRuntime<W4A8BiasDecodeArgs>::run({{dim3(blocks), dim3(256), 0}, "w4a8_bias_decode",
+                                           "decode_w4a8_bias", p});
+    gemm_a8w8_per_channel_nt(a, scale_a, decoded, scale_b, out, m, n, k, std::nullopt, &bias);
+    return true;
+}
 
 using Pair = std::pair<Tensor, Tensor>;
 using Addend = std::optional<Tensor>;
@@ -235,11 +288,15 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     TORCH_INTERNAL_ASSERT(!segmented);
     check_board(a.first);
     TORCH_CHECK(a.first.dim() == (segmented ? 3 : 2) && b.first.dim() == 2 && d.dim() == 2, "Invalid GEMM tensor ranks");
-    constexpr bool a_is_fp4 = false, b_is_fp4 = false;
+    // An int8 tensor stores two packed E2M1 values per byte in this API.
+    const bool a_is_fp4 = a.first.scalar_type() == torch::kInt8;
+    const bool b_is_fp4 = b.first.scalar_type() == torch::kInt8;
     for (const auto& t : {b.first, a.second, b.second, d})
         TORCH_CHECK(t.device() == a.first.device(), "GEMM operands must share a device");
-    TORCH_CHECK(a.first.scalar_type() == torch::kFloat8_e4m3fn &&
-                b.first.scalar_type() == torch::kFloat8_e4m3fn, "Expected E4M3FN operands");
+    TORCH_CHECK((a_is_fp4 || a.first.scalar_type() == torch::kFloat8_e4m3fn) &&
+                (b_is_fp4 || b.first.scalar_type() == torch::kFloat8_e4m3fn), "Expected E4M3FN or packed E2M1 int8");
+    TORCH_CHECK((!a_is_fp4 || a.first.stride(-1) == 1) && (!b_is_fp4 || b.first.stride(-1) == 1),
+                "Packed FP4 operands must be K-major");
     TORCH_CHECK(!overlaps(d, a.first) && !overlaps(d, b.first), "Output overlaps an input");
     const auto x = segmented ? a.first : k_major_operand(a.first);
     const auto w = segmented ? b.first : k_major_operand(b.first);
@@ -265,7 +322,11 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     const auto row_scales = [k](const Tensor& sf) {
         return Scales{sf.data_ptr(), sf.stride(0), 0, 1, int(k), false};
     };
-    const auto sa = channelwise ? row_scales(a.second) :
+    // Raw W4A8 tails outside the packed-weight layout can still consume one scale per A row.
+    const bool mixed_row_scale = c && !a_is_fp4 && b_is_fp4 && k > 0 && ra &&
+        *ra == OperandRecipe{1, int(k)} && a.second.scalar_type() == torch::kFloat &&
+        a.second.sizes() == at::IntArrayRef({m, 1});
+    const auto sa = channelwise || mixed_row_scale ? row_scales(a.second) :
         check_scales(a.second, m, k, ra.value_or(OperandRecipe{std::get<0>(shared), std::get<2>(shared)}), segmented);
     const auto sb = channelwise ? row_scales(b.second) :
         check_scales(b.second, n, k, rb.value_or(OperandRecipe{std::get<1>(shared), std::get<2>(shared)}), segmented);
@@ -285,8 +346,16 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     const bool blockwise = !sa.packed && !sb.packed && sa.gran_rows == 1 && sb.gran_rows == kScaleBlock &&
         sa.gran_k == kScaleBlock && sb.gran_k == kScaleBlock;
     // Limit only broadcast Bias. Full C (including in-place M=1) keeps the raw GEMM recipes.
-    if (row_bias)
-        TORCH_CHECK(channelwise || blockwise, "FP8 row bias requires FP32 Blockwise or Channelwise scales");
+    if (row_bias) {
+        if (!a_is_fp4 && !b_is_fp4) {
+            TORCH_CHECK(channelwise || blockwise, "FP8 row bias requires FP32 Blockwise or Channelwise scales");
+        } else if (!a_is_fp4 && b_is_fp4) {
+            TORCH_CHECK(mixed_row_scale && sb.gran_rows == 1 && sb.gran_k == 32,
+                        "FP8 x FP4 row bias requires Channelwise A and Groupwise K32 B");
+        } else {
+            TORCH_CHECK(!b_is_fp4, "FP4 x FP4 row bias requires fp4_gemm_nt with uint8 inputs and FP32 bias");
+        }
+    }
     if (!m || !n) return;
     // The dense mainloop reads contiguous rows, and the epilogue stores BF16 pairs.
     // Keep the strided/FP32 fallback on the same one-scale-per-row descriptors.
@@ -371,6 +440,15 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
     const bool packed = k > 0 && k % 128 == 0 && n % 16 == 0 && sa.packed && sb.packed &&
                         sa.gran_rows == 1 && sb.gran_rows == 1 && sa.gran_k == 32 && sb.gran_k == 32 &&
                         aligned(x, a_is_fp4 ? 2 : 4) && aligned(w, b_is_fp4 ? 2 : 4);
+    // A single row scale has zero K stride. Prepare both operands once
+    // when a partial N tile cannot use preprocessed W4A8 weights.
+    if (row_bias && mixed_row_scale && sb.packed && sb.gran_rows == 1 && sb.gran_k == 32 &&
+        m > 1 && n % 16 == 0 && n % 64 != 0 && k % 128 == 0 &&
+        d.scalar_type() == torch::kBFloat16 && d.is_contiguous() && aligned(x, 16) && aligned(w, 16) &&
+        (reinterpret_cast<uintptr_t>(d.data_ptr()) | reinterpret_cast<uintptr_t>(c->data_ptr())) % 16 == 0) {
+        prepared_product(x, w, d, c, args, false, false, true, true);
+        return;
+    }
     const bool small_grid_split = packed && m > 1 && m < 64 && k >= 4 * 128 &&
         ((m + 15) / 16) * ((n + 63) / 64) < get_num_sms();
     const bool split = packed && m == 1 && k >= 512 && (!(a_is_fp4 && b_is_fp4) || (aligned(x, 4) && aligned(w, 4)));
@@ -383,6 +461,17 @@ static void raw_gemm(const Pair& a, const Pair& b, const Tensor& d, const Addend
         return;
     }
 
+    const bool native_fp4_aiu = packed && a_is_fp4 && b_is_fp4 &&
+        m >= 2 && m <= 96 && n >= 2560 && n % 64 == 0 && k >= 2048 &&
+        x.stride(0) <= INT_MAX && w.stride(0) <= INT_MAX &&
+        aligned(x, 16) && aligned(w, 16);
+    if (native_fp4_aiu) {
+        const int row_tiles = (int(m) + 15) / 16;
+        const int reuse = m > 64 && n >= 7168 ? 3 : 1;
+        const auto fn = fmt::format("aiu_narrow_gemm<false, true, true, {}, {}, false>", output, reuse);
+        DenseRuntime<BlockArgs>::run({{dim3(n / 64, ceil_div(row_tiles, reuse)), dim3(128), 0}, kind, fn, args});
+        return;
+    }
     const bool mid_m_preparation = m > 32 && m <= 48 && k >= 5120 &&
         ((segmented && n >= 25600 && k >= 6144) ||
          (!segmented && a_is_fp4 == b_is_fp4 && n >= 7168));

@@ -160,6 +160,7 @@ public:
         const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
         const bool is_aligned_n = (shape_n % args.launch_info.block_n == 0);
         const bool row_bias = args.kernel_params.collective_epilogue_params.ptr_C != nullptr;
+        const bool mixed_bias = row_bias && args.launch_info.kernel_name == "w4a8_dense_row_bias";
         return fmt::format(R"(
 #include <{15}>
 {18}#include <deep_gemm/common/gemm_occ_model.cuh>
@@ -190,7 +191,7 @@ constexpr bool kDenseS2Opt = {8};
 
 using ArchTag = cutlass::arch::PPU0015;
 using ElementA = ElementAB;
-using ElementB = ElementAB;
+using ElementB = {20};
 using LayoutA = cutlass::layout::RowMajor;
 using LayoutB = cutlass::layout::ColumnMajor;
 using ElementD = cutlass::bfloat16_t;
@@ -205,7 +206,7 @@ static constexpr int WarpOnM = BLOCK_M / WARP_M;
 static constexpr int WarpOnN = BLOCK_N / WARP_N;
 static constexpr int WarpOnK = BLOCK_K / WARP_K;
 
-using MmaInst = typename cutlass::gemm::config::GetAiuMmaInst<ArchTag, ElementA, ElementB, ElementAccumulator>::type;
+using MmaInst = {21};
 using TiledMma = TiledMMA<
     MMA_Atom<MmaInst>,
     Layout<Shape<Int<WarpOnM>, Int<WarpOnN>, Int<WarpOnK>>>,
@@ -285,7 +286,10 @@ __global__ void {10}(
                        hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
                        header, kernel, min_blocks,
                        row_bias ? "#include <deep_gemm/impls/fp8_gemm.cuh>\n" : "",
-                       row_bias ? "Fp8RowBiasEpilogue<CollectiveEpilogue, true>" : "CollectiveEpilogue");
+                       row_bias ? "Fp8RowBiasEpilogue<CollectiveEpilogue, true>" : "CollectiveEpilogue",
+                       mixed_bias ? "cutlass::float_e5m2_t" : "ElementAB",
+                       mixed_bias ? "cute::PPU0015_16x16x32_F32E4M3E5M2F32_TN" :
+                                    "typename cutlass::gemm::config::GetAiuMmaInst<ArchTag, ElementA, ElementB, ElementAccumulator>::type");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -767,6 +771,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     std::string kernel_name;
     std::string profile_type;
 
+    const bool mixed_bias = row_bias && rhs.scalar_type() == at::kFloat8_e5m2;
     if (dtype == torch::kInt8) {
         converted_input_a = lhs.data_ptr<int8_t>();
         converted_input_b = rhs.data_ptr<int8_t>();
@@ -775,7 +780,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         profile_type = "int8";
     } else {
         converted_input_a = reinterpret_cast<const void*>(lhs.data_ptr<at::Float8_e4m3fn>());
-        converted_input_b = reinterpret_cast<const void*>(rhs.data_ptr<at::Float8_e4m3fn>());
+        converted_input_b = mixed_bias ? rhs.data_ptr() : rhs.data_ptr<at::Float8_e4m3fn>();
         type_info = "cutlass::float_e4m3_t";
         kernel_name = "fp8_deep_gemm";
         profile_type = "fp8";
@@ -784,7 +789,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     if (is_ppu1v5_device()) {
         // Dense-specific JIT cache key (distinct from MoE grouped kernels) to avoid cache collision.
         std::string dense_kernel_name = (dtype == torch::kInt8) ? "int8_dense_gemm" : "fp8_dense_gemm";
-        if (row_bias) dense_kernel_name = "fp8_dense_row_bias";
+        if (row_bias) dense_kernel_name = mixed_bias ? "w4a8_dense_row_bias" : "fp8_dense_row_bias";
         const auto gemm_args = DenseINT8GemmCutlass3Runtime::GemmArguments{
             .mode = cutlass::gemm::GemmUniversalMode::kGemm,
             .problem_shape = {m, n, k, 1},

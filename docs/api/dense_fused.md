@@ -32,8 +32,21 @@ default recipe or `recipe=(1, 128, 128)`. Channelwise uses `[M, 1]` and
 `[N, 1]` with the recipe arguments omitted. These same restrictions apply
 to FP8 pairs passed through the raw entry and its layout wrappers.
 
+For FP8 × FP4 row bias, A has one FP32 scale per row and B has one scale
+per row per 32 K elements. Keep the preprocessed W4FA8 weight interface
+or use `recipe_a=(1, K), recipe_b=(1, 32)` for signed raw weights.
+
+For FP4 × FP4 row bias, use `fp4_gemm_nt((a, sa), (b, sb), bias, d)` with
+uint8 inputs, K32 scales, FP32 bias and BF16 output. The raw signed
+FP4 × FP4 entry accepts no C or a full C. Passing D as C performs in-place
+accumulation, including for M=1.
+
 Raw calls with no C or a full C retain K32 and K128 groups with packed UE8M0
 or FP32 scales. A shared recipe specifies (A rows, B rows, K elements), and
 per-operand recipes specify (rows, K elements).
 
 A `DenseFused` record includes the two scale encodings and group sizes, the logical shape, output dtype, and the presence of row bias. Replay generates synthetic operands for dense K-major inputs. Full C, exact aliasing, strided operands and outputs, and MN-major repacking require separate tests. FP32 scale tensors must describe the logical quantized values. Any upstream-compatible caller must select the PPU-supported recipe and dtype combination.
+
+### Packed FP4 operands
+
+The raw entry also accepts signed `int8` packed E2M1 operands. Each byte holds two consecutive K elements, so logical K is twice the last dimension of an FP4 operand. Either or both operands can be packed FP4. The NT entry requires unit byte stride along K for these packed operands. The existing unsigned-byte W4FA8 API keeps its separate preprocessed-weight contract. The profiling flags `a4` and `b4` select operand encoding during replay. Replay does not reproduce the original exponent values. The numerical suite separately covers exceptional scales that dispatch through the repair path.

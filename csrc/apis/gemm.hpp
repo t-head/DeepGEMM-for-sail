@@ -2018,21 +2018,34 @@ static void check_w4fa8_indices(const torch::Tensor& t, const torch::Tensor& a) 
 
 static void fp8_fp4_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
                            const std::pair<torch::Tensor, torch::Tensor>& b, const torch::Tensor& out,
-                           std::optional<W4A8ConfigTuple> configs = std::nullopt, float inv_scale = 1.0f) {
+                           std::optional<W4A8ConfigTuple> configs = std::nullopt, float inv_scale = 1.0f,
+                           const std::optional<torch::Tensor>& c = std::nullopt) {
     TORCH_CHECK(b.first.dim() == 2 && b.second.dim() == 2,
                 "dense W4FA8 requires 2D weights and preprocessed scales");
     const auto grouped_b = std::make_pair(b.first.unsqueeze(0), b.second.unsqueeze(0));
     check_w4fa8_operands(a, grouped_b, out, GemmType::MGroupedNoPad);
     TORCH_CHECK(std::isfinite(inv_scale) && inv_scale > 0.f, "inv_scale must be finite and positive");
     const int m = a.first.size(0), n = b.first.size(0), k = a.first.size(1);
+    if (c) {
+        TORCH_CHECK(c->device() == out.device() && c->scalar_type() == torch::kBFloat16 &&
+                    c->sizes() == at::IntArrayRef({1, n}) && c->is_contiguous(),
+                    "W4FA8 row bias must be contiguous BF16 [1, N] on the output device");
+        for (const auto& t : {a.first, a.second, b.first, b.second, *c})
+            TORCH_CHECK(!dense_fused::overlaps(out, t), "Output overlaps a W4FA8 input");
+    }
     if (!m)
+        return;
+    if (c && !configs && dense_fused::try_w4a8_bias(a.first, a.second, b.first, b.second, out, *c, inv_scale))
         return;
     const auto tile = configs ? deep_gemm::w4fa8::unpack_config(*configs)
                               : deep_gemm::w4fa8::get_best_configs(m, n, k, 1, GemmType::MGroupedNoPad);
     const auto plan = deep_gemm::w4fa8::resolve_config(tile, m, n, k, 1, GemmType::MGroupedNoPad);
     const auto rows = at::full({1}, m, a.first.options().dtype(torch::kInt32));
+    // The streamed epilogue loads BF16 pairs. Preserve a contiguous slice with an odd storage offset.
+    const auto bias = c && reinterpret_cast<uintptr_t>(c->data_ptr()) % alignof(uint32_t) ? c->clone() : c.value_or(torch::Tensor{});
     deep_gemm::w4fa8::execute_plan(plan, a.first, a.second, grouped_b.first, grouped_b.second, out, rows,
-                                 GemmType::MGroupedNoPad, m, inv_scale);
+                                 GemmType::MGroupedNoPad, m, inv_scale, {}, {}, {},
+                                 c ? static_cast<cutlass::bfloat16_t*>(bias.data_ptr()) : nullptr);
 }
 
 static void m_grouped_gemm_fp8_fp4_bf16_nt_nopad(const std::pair<torch::Tensor, torch::Tensor>& a,
@@ -2351,7 +2364,8 @@ Returns (block_m, ceil_div(n, block_n)); the SBO-overlap signal check consumes b
           py::arg("out_scale") = std::nullopt, py::arg("swiglu_limit") = std::nullopt, py::arg("configs") = std::nullopt,
           py::arg("activation_type") = std::nullopt, py::arg("swizzle_b") = false);
     m.def("fp8_fp4_gemm_nt", &fp8_fp4_gemm_nt, py::arg("lhs"), py::arg("rhs"), py::arg("out"),
-          py::arg("configs") = std::nullopt, py::arg("inv_scale") = 1.0f);
+          py::arg("configs") = std::nullopt, py::arg("inv_scale") = 1.0f, py::kw_only(),
+          py::arg("c") = std::nullopt);
     m.def("m_grouped_gemm_fp8_fp4_bf16_nt_nopad",&m_grouped_gemm_fp8_fp4_bf16_nt_nopad,py::arg("lhs"),py::arg("rhs"),py::arg("out"),py::arg("m_indices"),py::arg("m_rows")=std::nullopt,py::arg("configs")=std::nullopt,py::arg("inv_scale")=1.0f);
     m.def("m_grouped_gemm_fp8_fp4_bf16_nt_masked",&m_grouped_gemm_fp8_fp4_bf16_nt_masked,py::arg("lhs"),py::arg("rhs"),py::arg("out"),py::arg("masked_m"),py::arg("expected_m"),py::arg("configs")=std::nullopt,py::arg("inv_scale")=1.0f);
     m.def("m_grouped_gemm_fp8_fp4_bf16_nt_fused",&m_grouped_gemm_fp8_fp4_bf16_nt_fused,py::arg("lhs"),py::arg("rhs"),py::arg("out"),py::arg("m_rows"),py::arg("expert_ids_and_cumsum"),py::arg("sorted_token_ids"),py::arg("aligned_num_m_blocks"),py::arg("configs"),py::arg("inv_scale")=1.0f);
@@ -2487,8 +2501,8 @@ independent of execution. See docs/api/nvfp4_w4a8.md for examples.
           const std::optional<OperandRecipe>& rb, bool /*disable_ue8m0_cast*/,
           const std::optional<double>& alpha, const py::object& epilogue) {
               TORCH_CHECK(!alpha && epilogue.is_none(), "This dense entry supports the default epilogue");
-              if (b.first.scalar_type() == torch::kUInt8 && !c && !recipe && !ra && !rb) {
-                  gemm::fp8_fp4_gemm_nt(a, b, d);
+              if (b.first.scalar_type() == torch::kUInt8 && !recipe && !ra && !rb) {
+                  gemm::fp8_fp4_gemm_nt(a, b, d, std::nullopt, 1.0f, c);
                   return;
               }
               raw_gemm(a, b, d, c, recipe, ra, rb, false);

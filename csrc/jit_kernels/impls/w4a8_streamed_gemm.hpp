@@ -134,13 +134,22 @@ class StreamedCoreRuntime final : public LaunchRuntime<StreamedCoreRuntime> {
         LaunchArgs launch_args;
         StreamedCoreParams params;
         bool apply_inv_scale = false;
+        bool row_bias = false;
         float inv_scale = 1.f;
     };
+    // LaunchRuntime caches the include hash per argument type. Only the bias
+    // variant includes the FP8 row epilogue, so keep its hash independent.
+    static std::string generate(const Args& args) {
+        struct RowBiasArgs : Args {};
+        using Base = LaunchRuntime<StreamedCoreRuntime>;
+        return args.row_bias ? Base::generate(RowBiasArgs{args}) : Base::generate(args);
+    }
+
     static std::string generate_impl(const Args& a) {
         return fmt::format(R"(
 #include <deep_gemm/impls/w4a8_streamed_gemm.cuh>
-using Traits = deep_gemm::w4fa8_streamed::CoreTraits<{}, {}, {}, {}, deep_gemm::w4fa8_streamed::kBlockM, 256, 64, 64, 4, {}>;
-using Kernel = typename Traits::Kernel;
+{}using Traits = deep_gemm::w4fa8_streamed::CoreTraits<{}, {}, {}, {}, deep_gemm::w4fa8_streamed::kBlockM, 256, 64, 64, 4, {}>;
+using Kernel = {};
 using Params = typename Kernel::Params;
 static_assert(Kernel::MaxThreadsPerBlock == 512, "streamed thread count mismatch");
 static_assert(Kernel::SharedStorageSize == 262144, "streamed shared memory mismatch");
@@ -154,7 +163,11 @@ void fp8_grouped_deep_gemm_w4a8_streamed_core(Params params) {{
     Kernel{{}}(params, smem);
 }}
 )",
+                           a.row_bias ? "#include <deep_gemm/impls/fp8_gemm.cuh>\n" : "",
                            a.n, a.k, a.tile_n, a.groups, a.apply_inv_scale ? "true" : "false",
+                           a.row_bias ? "cutlass::gemm::kernel::DeepGemmUniversal<cute::Shape<int, int, int, int>, "
+                                        "Traits::ML, deep_gemm::Fp8RowBiasEpilogue<Traits::EP, true>, Traits::Scheduler, false>"
+                                      : "typename Traits::Kernel",
                            a.apply_inv_scale ? sizeof(ScaledCoreParams) : sizeof(StreamedCoreParams),
                            a.apply_inv_scale ? offsetof(ScaledCoreParams, mainloop) : offsetof(StreamedCoreParams, mainloop),
                            a.apply_inv_scale ? offsetof(ScaledCoreParams, epilogue) : offsetof(StreamedCoreParams, epilogue),
@@ -215,7 +228,7 @@ struct StreamedAsyncContext {
     std::vector<hggcEvent_t> decoded, consumed;
     std::mutex submit_mutex;
     // Shape readiness is CPU metadata only; no decoded weights are retained.
-    using ShapeKey = std::tuple<int, int, int, int, int, int, int, bool, bool, bool, bool, int, DecodeFencePolicy>;
+    using ShapeKey = std::tuple<int, int, int, int, int, int, int, bool, bool, bool, bool, bool, int, DecodeFencePolicy>;
     std::map<ShapeKey, StreamedPreparedPlan> prepared_plans;
 
     explicit StreamedAsyncContext(int device_) : device(device_) {}
@@ -291,7 +304,8 @@ static void launch_streamed_on(const std::shared_ptr<KernelRuntime>& runtime, co
 // Prepare every declared chunk/tail and numerical variant on the actual caller stream.
 static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, const torch::Tensor& b,
                          const torch::Tensor& scale, const torch::Tensor& d, const torch::Tensor& rows,
-                         const StreamedConfig& execution, const FusedInputs& fused = {}, float inv_scale = 1.f) {
+                         const StreamedConfig& execution, const FusedInputs& fused = {}, float inv_scale = 1.f,
+                         cutlass::bfloat16_t* row_bias = nullptr) {
     const auto caller = current_stream();
     hggcStreamCaptureStatus capture = hggcStreamCaptureStatusNone;
     DG_HGGC_RUNTIME_CHECK(hggcStreamIsCapturing(caller, &capture));
@@ -315,7 +329,7 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
     // The entire event submission is atomic with respect to other host callers
     // using this caller stream; previously queued waits retain their event record.
     std::lock_guard<std::mutex> lock(context->submit_mutex);
-    const StreamedAsyncContext::ShapeKey key{m, n, k, groups, num_sms, chunk, tile_n, ramp, allow_sparse, is_fused, inv_scale != 1.f, int(execution.gather), execution.decode_fence};
+    const StreamedAsyncContext::ShapeKey key{m, n, k, groups, num_sms, chunk, tile_n, ramp, allow_sparse, is_fused, inv_scale != 1.f, row_bias != nullptr, int(execution.gather), execution.decode_fence};
     // A captured call may only reuse resources and kernels warmed on this caller.
     auto prepared = context->prepared_plans.find(key);
     if (capturing && (prepared == context->prepared_plans.end() || !prepared->second.warmed || context->decoded.size() < size_t(parts) ||
@@ -339,6 +353,7 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
             pair.decode.fuse_gather = chunk_gather && is_fused;
             pair.core = {n, k, local_n, local_groups, {dim3(num_sms), dim3(threads), core_smem}, {}};
             pair.core.apply_inv_scale = inv_scale != 1.f;
+            pair.core.row_bias = row_bias != nullptr;
             pair.decoder = compiler->build(StreamedDecodeRuntime::kernel_name(pair.decode),
                                            StreamedDecodeRuntime::generate(pair.decode));
             pair.gemm =
@@ -438,7 +453,8 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
                            {m, work.n_count, k, 1},
                            {core_a.data_ptr(), stride_input, buffer.data_ptr(), stride_input, core_scale.data_ptr<float>(),
                             b_scale_storage.data_ptr<float>()},
-                           {{}, output + work.n_begin, stride_output, output + work.n_begin, stride_output},
+                           {{}, (row_bias ? row_bias : output) + work.n_begin, stride_output,
+                            output + work.n_begin, stride_output},
                            {a.get_device(), num_sms},
                            {uint32_t(m), rows.data_ptr<int32_t>() + group_start, range},
                            nullptr,

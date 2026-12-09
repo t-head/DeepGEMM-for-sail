@@ -50,6 +50,15 @@ inline constexpr int kMmaColumns = 16;
 inline constexpr int kWarpThreads = 32;
 }  // namespace swiglu_config
 
+struct W4A8BiasDecodeArgs {
+    const uint8_t *weights, *scales;
+    const float* row_scale;
+    uint8_t* decoded;
+    float *scale_a, *scale_b;
+    int m, n, k;
+    float inv_scale;
+};
+
 struct SwiGLUArgs {
     const void* a;
     const void* b;
@@ -80,6 +89,10 @@ struct BlockArgs {
     int m, n, k;
     const uint8_t* unsafe_a = nullptr;
     const uint8_t* unsafe_b = nullptr;
+};
+
+struct W4A8TileArgs : BlockArgs {
+    float inv_scale;
 };
 
 // Describes one quantized input with a byte row pitch, its scale groups, the

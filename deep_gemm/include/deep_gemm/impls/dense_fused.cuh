@@ -12,6 +12,36 @@
 namespace deep_gemm::dense_fused {
 using BF16 = cutlass::bfloat16_t;
 
+// Preprocessing limits adjusted exponents to [114, 140]. E5M2 represents
+// each scaled E2M1 value exactly, including signed zero.
+__device__ __forceinline__ uint32_t w4a8_e5m2(uint32_t codes, uint32_t low, uint32_t high) {
+    const uint32_t magnitude = __byte_perm(low, high, codes & 0x7777u);
+    const uint32_t sign = __byte_perm(codes, codes << 4, 0x1504u) & 0x80808080u;
+    return magnitude | sign;
+}
+
+__device__ __forceinline__ void decode_w4a8_bias(W4A8BiasDecodeArgs p) {
+    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < p.m) p.scale_a[idx] = p.row_scale[idx] * p.inv_scale;
+    if (idx < p.n) p.scale_b[idx] = 1.f;
+    const unsigned groups = p.k / 32;
+    const unsigned row = idx / groups;
+    if (row >= p.n) return;
+    const unsigned group = idx - row * groups;
+    // Scales are interleaved in 64-row by 2-group panels.
+    const unsigned offset = (row / 64) * (2 * p.k) + (group / 2) * 128 +
+                            (row % 8) * 16 + ((row % 64) / 8) * 2 + group % 2;
+    const uint32_t delta = (uint32_t(__ldg(p.scales + offset)) - 114u) * 0x04040404u;
+    const uint32_t lo = (0x0a080400u + delta) & 0xffffff00u, hi = 0x12100e0cu + delta;
+    const uint4 w = __ldg(reinterpret_cast<const uint4*>(p.weights) + idx);
+    auto dst = reinterpret_cast<uint4*>(p.decoded) + 2 * idx;
+    dst[0] = {w4a8_e5m2(w.x, lo, hi), w4a8_e5m2(w.x >> 16, lo, hi),
+              w4a8_e5m2(w.y, lo, hi), w4a8_e5m2(w.y >> 16, lo, hi)};
+    dst[1] = {w4a8_e5m2(w.z, lo, hi), w4a8_e5m2(w.z >> 16, lo, hi),
+              w4a8_e5m2(w.w, lo, hi), w4a8_e5m2(w.w >> 16, lo, hi)};
+}
+
+
 // The tc02 BF16 MMA consumes pairs of adjacent K elements. A and B use
 // opposite register orders for the upper row half and the upper K half.
 template <bool IsB>
@@ -544,6 +574,150 @@ __device__ void aiu_narrow_gemm(BlockArgs p) {
         if (n0 + warp * 16 >= p.n) return;
     }
     store_tiles<Out, RowBias, Reuse>(p, m0 + i, n0 + j, acc);
+}
+
+// The mixed Split-K epilogue writes adjacent BF16 columns together.
+template <int Tiles>
+__device__ __forceinline__ void store_mixed_split_k_bias(const BlockArgs& p, int row, int col, const float (*accum)[8]) {
+    using Out = BF16;
+    const auto* c = static_cast<const Out*>(p.addend);
+    using Traits = epilogue::EpilogueElementTraits<Out>;
+    constexpr unsigned kPairAlignment = sizeof(uint32_t);
+    const auto addresses = reinterpret_cast<uintptr_t>(p.out) | reinterpret_cast<uintptr_t>(c);
+    if (addresses % kPairAlignment == 0 && p.pitch_d % 2 == 0) {
+        #pragma unroll
+        for (int col_pair = 0; col_pair < 2; ++col_pair) {
+            const int n = col + col_pair * 8;
+            const uint32_t pair = *reinterpret_cast<const uint32_t*>(c + n);
+            const float bias_low = __uint_as_float(pair << 16);
+            const float bias_high = __uint_as_float(pair & 0xffff0000u);
+            #pragma unroll
+            for (int t = 0; t < Tiles; ++t) {
+                #pragma unroll
+                for (int row_half = 0; row_half < 2; ++row_half) {
+                    const int m = row + t * 16 + row_half * 8;
+                    const int i = col_pair * 4 + row_half * 2;
+                    if (m < p.m) {
+                        auto* dst = static_cast<Out*>(p.out) + int64_t(m) * p.pitch_d + n;
+                        *reinterpret_cast<uint32_t*>(dst) =
+                            Traits::cvt_pack(accum[t][i + 1] + bias_high, accum[t][i] + bias_low);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    store_tiles<BF16, true, Tiles>(p, row, col, accum);
+}
+
+// The K partitions share no data before this reduction. Reuse each warp's
+// retired input panel for its partial sums, then apply the row bias only once.
+template <int Parts, int Reuse, class Panels>
+__device__ __forceinline__ void finish_w4_bias(const W4A8TileArgs& p, int row, int col,
+                                               Panels& a, float (&acc)[Reuse][8]) {
+    const int part = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int i = lane / 4, j = lane % 4;
+    using Partial = float[Reuse][8][32];
+    if constexpr (Parts > 1) {
+        // Each warp owns its own shared A panel. It can release this
+        // storage for partials as soon as that warp completes the loop.
+        static_assert(sizeof(Partial) <= sizeof(a[0]));
+        if (part) {
+            auto& own = *reinterpret_cast<Partial*>(a[part]);
+            #pragma unroll
+            for (int t = 0; t < Reuse; ++t)
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) own[t][r][lane] = acc[t][r];
+        }
+        __syncthreads();
+        if (part) return;
+        #pragma unroll
+        for (int warp = 1; warp < Parts; ++warp) {
+            const auto& other = *reinterpret_cast<Partial*>(a[warp]);
+            #pragma unroll
+            for (int t = 0; t < Reuse; ++t)
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) acc[t][r] += other[t][r][lane];
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < Reuse; ++t) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int m = row + t * 16 + i + (r / 2 % 2) * 8;
+            if (m < p.m)
+                acc[t][r] *= static_cast<const float*>(p.sa.data)[m] * p.inv_scale;
+        }
+    }
+    store_mixed_split_k_bias<Reuse>(p, row + i, col + 2 * j, acc);
+}
+
+// A warp streams a 16-column stripe. K partitions are independent until
+// the final FP32 reduction. Read each weight panel once for the row tiles.
+template <int Parts, int Reuse>
+__device__ void w4a8_bias_stripe(const W4A8TileArgs& p) {
+    constexpr int Stages = 2;
+    constexpr int Rows = Reuse * 16, BytesA = 128;
+    __shared__ __align__(128) uint8_t a[Parts][Stages][Rows][BytesA];
+    __shared__ __align__(128) uint8_t b[Parts][Stages][16][64];
+    const int part = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int i = lane / 4, j = lane % 4;
+    const int row = blockIdx.y * Rows, col = blockIdx.x * 16;
+    const int groups = p.k / 128;
+    const int first = groups * part / Parts, last = groups * (part + 1) / Parts;
+    const auto issue = [&](int g) {
+        const int stage = g % Stages;
+        panel_to_tsm<Rows, 128>(&a[part][stage][0][0], p.a, p.m, p.k, row, g * 128);
+        deep_gemm::arch::aiu_bulk_tensor_load_bf16<16, 32>(
+            reinterpret_cast<BF16*>(b[part][stage]), reinterpret_cast<const BF16*>(p.b),
+            p.n, p.k / 4, col, 32 * g);
+        asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+    };
+    float acc[Reuse][8] = {};
+    issue(first);
+    for (int g = first; g < last; ++g) {
+        const auto& ar = a[part][g % Stages];
+        const auto& br = b[part][g % Stages];
+        uint32_t sb[2];
+        const auto* s = static_cast<const uint8_t*>(p.sb.data) + int64_t(col / 64) * p.k * 2 +
+                        (col % 64) / 4 + i * 16 + 256 * g;
+        sb[0] = *reinterpret_cast<const uint32_t*>(s);
+        sb[1] = *reinterpret_cast<const uint32_t*>(s + 128);
+        asm volatile("ppu.cp.async.wait_all;" ::: "memory");
+        if (g + 1 < last) issue(g + 1);
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            uint32_t bf[4];
+            const int base = deep_gemm::arch::smem_ptr_to_tsm_base(&br[0][0], 0);
+            deep_gemm::arch::tsm_ldmatrix_swzl_bf16<32, true>(base + 2 * half, bf);
+            #pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                uint32_t w[4];
+                #pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const uint32_t e = (sb[half] >> (16 * r + 8 * q)) & 255u;
+                    const uint32_t delta = (e - 114u) * 0x04040404u;
+                    const uint32_t lo = (0x0a080400u + delta) & 0xffffff00u, hi = 0x12100e0cu + delta;
+                    const uint32_t codes = bf[r * 2 + q];
+                    w[2 * r] = w4a8_e5m2(codes, lo, hi);
+                    w[2 * r + 1] = w4a8_e5m2(codes >> 16, lo, hi);
+                }
+                // The packed B fragment owns eight adjacent K positions per
+                // lane. Read the matching pair of FP8 registers from A.
+                const int kk = 64 * half + 32 * q + 8 * j;
+                #pragma unroll
+                for (int t = 0; t < Reuse; ++t) {
+                    const auto x = *reinterpret_cast<const uint2*>(ar[16 * t + i] + kk);
+                    const auto y = *reinterpret_cast<const uint2*>(ar[16 * t + i + 8] + kk);
+                    auto& d = acc[t];
+                    cute::PPU0015_16x16x32_F32E4M3E5M2F32_TN::fma(
+                        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], x.x, y.x, x.y, y.y,
+                        w[0], w[1], w[2], w[3], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+                }
+            }
+        }
+    }
+    finish_w4_bias<Parts, Reuse>(p, row, col, a, acc);
 }
 
 // A K256 panel covers two K128 halves with one AIU request per operand.

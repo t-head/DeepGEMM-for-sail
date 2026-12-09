@@ -177,6 +177,8 @@ On Zhenwu M890P, the following dense GEMMs accept a separate row bias.
 | Inputs | Entry | Scales with row bias |
 | --- | --- | --- |
 | FP8 × FP8 | `fp8_gemm_nt` | FP32 Blockwise (A 1×128, B 128×128) or Channelwise (one scale per row) |
+| FP8 × FP4 | `fp8_fp4_gemm_nt` | Channelwise A and Groupwise K32 B |
+| FP4 × FP4 | `fp4_gemm_nt` | Groupwise K32 on both operands, with uint8 data and FP32 bias |
 
 The raw `fp8_fp4_gemm_nt` entry and its NN, TN and TT wrappers also accept
 `c=None` and full-matrix C with FP32 or packed UE8M0 scales. A full C can

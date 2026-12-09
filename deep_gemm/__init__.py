@@ -262,8 +262,8 @@ def fp8_fp4_gemm_nn(a, b, d, c=None, **kwargs):
         a: Left (values, scales) pair in untransposed orientation.
         b: Right (values, scales) pair in untransposed orientation.
         d: Preallocated output matrix [M, N], overwritten in place.
-        c: Optional [1, N] broadcast bias or full [M, N] addend. Pass d for in-place
-            accumulation.
+        c: Optional full [M, N] addend or [1, N] bias under the NT scale rules.
+            Pass d for in-place accumulation. Use fp4_gemm_nt for FP4 × FP4 bias.
         **kwargs: Keyword arguments forwarded to fp8_fp4_gemm_nt, including scale
             recipes.
     """
@@ -277,8 +277,8 @@ def fp8_fp4_gemm_tn(a, b, d, c=None, **kwargs):
         a: Left (values, scales) pair in transposed orientation.
         b: Right (values, scales) pair in untransposed orientation.
         d: Preallocated output matrix [M, N], overwritten in place.
-        c: Optional [1, N] broadcast bias or full [M, N] addend. Pass d for in-place
-            accumulation.
+        c: Optional full [M, N] addend or [1, N] bias under the NT scale rules.
+            Pass d for in-place accumulation. Use fp4_gemm_nt for FP4 × FP4 bias.
         **kwargs: Keyword arguments forwarded to fp8_fp4_gemm_nt, including scale
             recipes.
     """
@@ -292,8 +292,8 @@ def fp8_fp4_gemm_tt(a, b, d, c=None, **kwargs):
         a: Left (values, scales) pair in transposed orientation.
         b: Right (values, scales) pair in transposed orientation.
         d: Preallocated output matrix [M, N], overwritten in place.
-        c: Optional [1, N] broadcast bias or full [M, N] addend. Pass d for in-place
-            accumulation.
+        c: Optional full [M, N] addend or [1, N] bias under the NT scale rules.
+            Pass d for in-place accumulation. Use fp4_gemm_nt for FP4 × FP4 bias.
         **kwargs: Keyword arguments forwarded to fp8_fp4_gemm_nt, including scale
             recipes.
     """

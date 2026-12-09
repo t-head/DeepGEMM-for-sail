@@ -60,12 +60,13 @@ template <class Scheduler> class Runtime final : public LaunchRuntime<Runtime<Sc
         Arguments<Scheduler> params;
         int device = 0;
         std::optional<NativeKernelConfig> kernel_config;
+        const cutlass::bfloat16_t* row_bias = nullptr;
         NativeKernelConfig kernel_spec() const {
             return kernel_config.value_or(NativeKernelConfig{config, FragmentPolicy::FullK});
         }
-        std::pair<int, int> cache_variant() const {
+        std::tuple<int, int, bool> cache_variant() const {
             const auto c = kernel_spec();
-            return {int(c.fragment) + 2 * int(c.a_load()) + 16 * int(params.inv_scale != 1.f), int(kind)};
+            return {int(c.fragment) + 2 * int(c.a_load()) + 16 * int(params.inv_scale != 1.f), int(kind), row_bias != nullptr};
         }
     };
     static const char* name() { return "m_grouped_gemm_w4fa8_mma"; }
@@ -80,19 +81,24 @@ static_assert(sizeof(Kernel::SharedStorage) == {}, "shared memory mismatch");
 static_assert(Kernel::MaxThreadsPerBlock == {}, "thread count mismatch");
 static_assert(sizeof(Kernel::Params) == {}, "kernel argument size mismatch");
 extern "C" __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
-void m_grouped_gemm_w4fa8_mma(Kernel::Params params) {{
+void m_grouped_gemm_w4fa8_mma(Kernel::Params params{}) {{
     extern __shared__ char smem[];
-    Kernel{{}}(params, smem);
+    Kernel{{}}(params, smem{});
 }}
 )",
             a.n, a.k, c.block_m, c.block_n, c.block_k, c.warp_m, c.warp_n, c.warp_k, a.groups, c.num_stages,
             get_gemm_type_name(a.kind), c.n_expand, a.params.inv_scale != 1.0f ? "true" : "false",
             kernel.fragment == FragmentPolicy::FullK ? "FullK" : "RollingK32",
             kernel.a_load() == ALoadPolicy::Bulk ? "Bulk" : "Ring2",
-            a.launch_args.smem_size, get_num_threads(c), sizeof(Arguments<Scheduler>));
+            a.launch_args.smem_size, get_num_threads(c), sizeof(Arguments<Scheduler>),
+            a.row_bias ? ", const cutlass::bfloat16_t* bias" : "", a.row_bias ? ", bias" : "");
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.params));
+        if (args.row_bias) {
+            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.params, args.row_bias));
+        } else {
+            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.params));
+        }
     }
 };
 
@@ -123,7 +129,7 @@ struct SpecializedKernel {
 template <class R>
 static std::optional<SpecializedKernel> lookup_native_kernel(const typename R::Args& args, bool capturing,
                                                             bool check_local = true) {
-    using Key = std::tuple<int, int, int, int, W4A8ConfigTuple, std::pair<int, int>>;
+    using Key = std::tuple<int, int, int, int, W4A8ConfigTuple, decltype(args.cache_variant())>;
     static std::mutex mutex;
     static std::map<Key, std::optional<SpecializedKernel>> kernels;
     const Key key{args.device, args.n, args.k, args.groups, pack_config(args.config), args.cache_variant()};
@@ -165,10 +171,12 @@ static void log_native_config(const W4A8Config& c, int m, int n, int k, int grou
 
 template <class Scheduler>
 static void launch(const W4A8Config& c, int m, int n, int k, int groups, GemmType kind, int expected_m, int topk,
-                   int32_t* m_rows, const Arguments<Scheduler>& params) {
+                   int32_t* m_rows, const Arguments<Scheduler>& params,
+                   const cutlass::bfloat16_t* row_bias = nullptr) {
     using R = Runtime<Scheduler>;
     const int threads = get_num_threads(c), smem = get_smem_size(c, k);
     typename R::Args args{c, n, k, groups, kind, {dim3(c.num_sms), dim3(threads), smem}, params};
+    args.row_bias = row_bias;
     DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&args.device));
     const auto prepared = lookup_native_kernel<R>(args, is_w4a8_capturing(), false);
     TORCH_CHECK(prepared.has_value(), "W4FA8 native plan must be warmed outside graph capture");
@@ -218,7 +226,8 @@ static torch::Tensor prepare_nopad_layout(const torch::Tensor& rows, int groups,
 static void run(const torch::Tensor& a, const torch::Tensor& a_scale, const torch::Tensor& b,
                 const torch::Tensor& scale, const torch::Tensor& d, const torch::Tensor& rows, GemmType kind,
                 int expected_m, const W4A8Config& c, float inv_scale = 1.0f, const torch::Tensor& expert_ids = {},
-                const torch::Tensor& token_ids = {}, const torch::Tensor& aligned_blocks = {}) {
+                const torch::Tensor& token_ids = {}, const torch::Tensor& aligned_blocks = {},
+                const cutlass::bfloat16_t* row_bias = nullptr) {
     TORCH_CHECK(std::isfinite(inv_scale) && inv_scale > 0, "inv_scale must be finite and positive");
     const int groups = b.size(0), n = b.size(1), k = a.size(-1);
     const int m = kind == GemmType::MGroupedMasked ? a.size(1) : a.size(0);
@@ -247,13 +256,14 @@ static void run(const torch::Tensor& a, const torch::Tensor& a_scale, const torc
                                                        inv_scale,
                                                        nullptr,
                                                        TileSchedulerArguments(static_cast<uint32_t>(m), layout)};
-        launch(c, m, n, k, groups, kind, expected_m, 0, rows.data_ptr<int32_t>(), params);
+        launch(c, m, n, k, groups, kind, expected_m, 0, rows.data_ptr<int32_t>(), params, row_bias);
     }
 }
 
 template <class Scheduler>
 static bool run_compact(const NativeKernelConfig& spec, int m, int n, int k, int groups, GemmType kind,
-                        const Arguments<Scheduler>& params, const torch::Tensor& rows, int device, bool capturing) {
+                        const Arguments<Scheduler>& params, const torch::Tensor& rows, int device, bool capturing,
+                        const cutlass::bfloat16_t* row_bias = nullptr) {
     using R = Runtime<Scheduler>;
     const bool fused = kind == GemmType::MGroupedFused;
     const auto& c = spec.tile;
@@ -261,7 +271,7 @@ static bool run_compact(const NativeKernelConfig& spec, int m, int n, int k, int
         c,      n,
         k,      groups,
         kind,   {dim3(c.num_sms), dim3(get_num_threads(c)), get_smem_size(c, k)},
-        params, device, spec};
+        params, device, spec, row_bias};
     const auto prepared = lookup_native_kernel<R>(args, capturing);
     if (!prepared)
         return false;
@@ -287,22 +297,23 @@ static bool run_compact(const NativeKernelConfig& spec, int m, int n, int k, int
 static void execute_plan(const ExecutionPlan& plan, const torch::Tensor& a, const torch::Tensor& a_scale,
                          const torch::Tensor& b, const torch::Tensor& scale, const torch::Tensor& d,
                          const torch::Tensor& rows, GemmType kind, int expected_m, float inv_scale,
-                         const torch::Tensor& experts = {}, const torch::Tensor& tokens = {}, const torch::Tensor& aligned = {}) {
+                         const torch::Tensor& experts = {}, const torch::Tensor& tokens = {}, const torch::Tensor& aligned = {},
+                         cutlass::bfloat16_t* row_bias = nullptr) {
     const int n = b.size(1), k = a.size(-1), groups = b.size(0), m = kind == GemmType::MGroupedMasked ? a.size(1) : d.size(0);
     check_plan(plan, m, n, k, groups, kind);
     if (const auto* streamed_config = std::get_if<StreamedConfig>(&plan)) {
         const auto& c = *streamed_config;
         TORCH_CHECK(streamed::run_streamed(a, a_scale, b, scale, d, rows, c,
                                           kind == GemmType::MGroupedFused ? streamed::FusedInputs{experts, tokens, aligned}
-                                                                          : streamed::FusedInputs{}, inv_scale),
+                                                                          : streamed::FusedInputs{}, inv_scale, row_bias),
                     "W4FA8 streamed plan must be warmed outside graph capture");
         return;
     }
     const auto& kernel = std::get<NativeKernelConfig>(plan);
-    using ReadyKey = std::tuple<int, uintptr_t, int, int, int, int, int, W4A8ConfigTuple, FragmentPolicy, bool>;
+    using ReadyKey = std::tuple<int, uintptr_t, int, int, int, int, int, W4A8ConfigTuple, FragmentPolicy, bool, bool>;
     static std::mutex ready_mutex;
     static std::set<ReadyKey> ready;
-    const ReadyKey key{a.get_device(), reinterpret_cast<uintptr_t>(current_stream()), m, n, k, groups, int(kind), pack_config(kernel.tile), kernel.fragment, inv_scale != 1.f};
+    const ReadyKey key{a.get_device(), reinterpret_cast<uintptr_t>(current_stream()), m, n, k, groups, int(kind), pack_config(kernel.tile), kernel.fragment, inv_scale != 1.f, row_bias != nullptr};
     const bool capturing = is_w4a8_capturing();
     if (capturing) {
         std::lock_guard<std::mutex> lock(ready_mutex);
@@ -310,7 +321,7 @@ static void execute_plan(const ExecutionPlan& plan, const torch::Tensor& a, cons
     }
 
     if (kernel.fragment == FragmentPolicy::FullK) {
-        run(a, a_scale, b, scale, d, rows, kind, expected_m, kernel.tile, inv_scale, experts, tokens, aligned);
+        run(a, a_scale, b, scale, d, rows, kind, expected_m, kernel.tile, inv_scale, experts, tokens, aligned, row_bias);
     } else if (kind == GemmType::MGroupedFused) {
         const Arguments<W4A8FusedSchedulerArguments> params{
             a.data_ptr(), b.data_ptr(), scale.data_ptr(), d.data_ptr(), a_scale.data_ptr<float>(), int(a.size(0)),
@@ -321,7 +332,7 @@ static void execute_plan(const ExecutionPlan& plan, const torch::Tensor& a, cons
         const Arguments<TileSchedulerArguments> params{
             a.data_ptr(), b.data_ptr(), scale.data_ptr(), d.data_ptr(), a_scale.data_ptr<float>(), 0,
             inv_scale, nullptr, TileSchedulerArguments(uint32_t(m), rows.data_ptr<int32_t>())};
-        TORCH_CHECK(run_compact(kernel, m, n, k, groups, kind, params, rows, a.get_device(), is_w4a8_capturing()),
+        TORCH_CHECK(run_compact(kernel, m, n, k, groups, kind, params, rows, a.get_device(), capturing, row_bias),
                     "W4FA8 native plan must be warmed outside graph capture and fit compiled resources");
     }
     if (!capturing && !is_compile_only()) {

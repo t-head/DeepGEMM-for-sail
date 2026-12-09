@@ -3,11 +3,13 @@ import torch
 import deep_gemm as dg
 from deep_gemm.testing import calc_diff
 from dense_gemm_case import check_case, packed_operand
-from quantization import quant_activation
+from quantization import decode_weight, quant_activation
 
 
 SHAPES = [
     ('raw_scaled_gemm', 5120, 3072, False, False),
+    ('raw_scaled_gemm', 5120, 3072, False, True),
+    ('raw_scaled_gemm', 5120, 3072, True, True),
 ]
 
 
@@ -26,6 +28,13 @@ def test_contract(kind, n, k, a4, b4, m):
     """
     torch.backends.cuda.matmul.allow_tf32 = False
     check_case(kind, m, n, k, a4, b4, with_c=False)
+
+
+@pytest.mark.parametrize("m,n,k", [(7, 3584, 5120), (32, 5120, 5120), (32, 7168, 5120)])
+def test_mixed_channelwise_row_bias(m, n, k):
+    """Checks per-row FP8 activations with K32 FP4 weights."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    check_case("raw_scaled_gemm", m, n, k, False, True, a_scales=(1, k, False))
 
 
 @pytest.mark.parametrize("kind,n,k,a4,b4", SHAPES)
@@ -96,6 +105,29 @@ def test_fp8_channelwise_row_bias(m, n, k):
         assert calc_diff(out, expected.to(out)) < 1e-3
 
 
+@pytest.mark.parametrize("m,n,k", [(17, 192, 512), (1031, 4160, 1024)])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_prepacked_w4a8_row_bias(m, n, k, offset):
+    """Cover dense and streamed W4A8 with a nonunit inverse and changing bias."""
+    torch.manual_seed(274)
+    lhs = quant_activation(torch.randn(m, k, device="cuda", dtype=torch.bfloat16))
+    packed = torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8)
+    scales = torch.randint(109, 125, (n, k // 32), device="cuda", dtype=torch.uint8)
+    scales[0, 0] = 109
+    w, sw, inv = dg.preprocess_weights_and_scales(dg.PreprocessMode.W4A8_MXFP4_MMA, False, packed, scales)
+    out = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(1, n + offset, device="cuda", dtype=out.dtype)[:, offset:]
+    product = (lhs[0].float() * lhs[1]) @ decode_weight(packed, scales).T
+    for c in (bias, None, -bias, None):
+        dg.fp8_fp4_gemm_nt(lhs, (w, sw), out, inv_scale=inv, c=c)
+        expected = product if c is None else product + c.float()
+        assert calc_diff(out, expected.bfloat16()) < .0015
+    with pytest.raises(RuntimeError, match="overlaps"):
+        dg.fp8_fp4_gemm_nt(lhs, (w, sw), out, c=out[:1])
+    with pytest.raises(RuntimeError, match="row bias"):
+        dg.fp8_fp4_gemm_nt(lhs, (w, sw), out, c=bias[:, :-1])
+
+
 def test_raw_default_recipe_and_inplace_fp32():
     """Checks default scales, channel-wise bias, and in-place FP32 output."""
     # The default FP32 scale recipe is per A row and per 128 B rows/columns.
@@ -142,7 +174,9 @@ def test_raw_default_recipe_and_inplace_fp32():
 
 @pytest.mark.parametrize("m", [0, 1, 17])
 @pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("a4,b4,ak,bk", [(False, False, 32, 32), (False, False, 128, 128)])
+@pytest.mark.parametrize("a4,b4,ak,bk", [(False, False, 32, 32), (False, False, 128, 128),
+                                         (False, True, 32, 32), (False, True, 128, 32),
+                                         (True, True, 32, 32)])
 def test_reject_unsupported_row_bias(m, packed, a4, b4, ak, bk):
     """Reject removed recipes before launch, including on empty and single-row calls."""
     n, k = 128, 256
@@ -155,9 +189,27 @@ def test_reject_unsupported_row_bias(m, packed, a4, b4, ak, bk):
     if not a4 and not b4:
         with pytest.raises(RuntimeError, match="row bias requires"):
             dg.fp8_gemm_nt(a, b, out, c=bias, recipe=(1, 1, ak))
+    if a4 and b4:
+        with pytest.raises(RuntimeError, match="fp4_gemm_nt"):
+            dg.fp8_fp4_gemm_nn(a, (b[0].T, b[1].T), out, c=bias, recipe=(1, 1, 32))
 
 
-@pytest.mark.parametrize("a4,b4", [(False, False)])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_native_fp4_k32(with_bias):
+    """The native uint8 K32 interface retains its optional FP32 bias."""
+    m, n, k = 17, 128, 256
+    def operand(rows):
+        data = torch.full((rows, k // 2), 0x22, device="cuda", dtype=torch.uint8)
+        scales = torch.full((rows, k // 32), 127, device="cuda", dtype=torch.uint8)
+        return data, scales
+
+    out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    bias = torch.full((1, n), 8., device="cuda") if with_bias else None
+    dg.fp4_gemm_nt(operand(m), operand(n), bias, out)
+    torch.testing.assert_close(out, torch.full_like(out, k + 8 * with_bias), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("a4,b4", [(False, False), (False, True)])
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("m,k", [(1, 512), (31, 2048), (40, 5120), (61, 5120),
                                 (65, 256), (65, 2048), (96, 5120), (513, 256)])
@@ -231,7 +283,7 @@ def test_packed_scaled_cancellation_and_extreme_rows(a4, b4, out_dtype, m, k):
     assert torch.all(out[:-1, -1] == torch.tensor(-255.75, device="cuda", dtype=out_dtype))
 
 
-@pytest.mark.parametrize("a4,b4", [(False, False)])
+@pytest.mark.parametrize("a4,b4", [(False, False), (False, True), (True, True)])
 @pytest.mark.parametrize("m,k", [(1, 3072), (64, 256), (64, 3072)])
 def test_format_and_k_dependent_scale_limits(a4, b4, m, k):
     """Checks the format-specific lower and K-dependent upper scale boundaries.
@@ -303,3 +355,92 @@ def test_mn_fp8_word_and_byte_layouts(rows, offset):
     dg.fp8_fp4_gemm_nt((a, sa), (b, sb), out, c=bias)
     expected = a.cpu().float() @ b.cpu().float().T + bias.cpu()
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("m,n,k", [(1, 128, 16384), (17, 5120, 3072), (47, 192, 896), (257, 128, 2048),
+                                   (65, 2560, 2048), (96, 7168, 5120), (32, 7168, 5120)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_packed_fp4_matrix_addend(m, n, k, dtype):
+    """Checks random packed FP4 operands and a full addend against an FP32 reference.
+
+    Args:
+        m: Number of output rows.
+        n: Number of columns in the projection (rows of the weight matrix).
+        k: Logical reduction length in elements.
+        dtype: Scalar type of the output and bias.
+    """
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.manual_seed(274)
+    a, x = packed_operand(m, k, True)
+    b, w = packed_operand(n, k, True)
+    product = x @ w.T
+    c = (torch.randn(m, n, device="cuda") * product.square().mean().sqrt()).to(dtype)
+    expected = (product + c.float()).to(dtype)
+    out = torch.empty(m, n, device="cuda", dtype=dtype)
+    dg.fp8_fp4_gemm_nt(a, b, out.copy_(c), c=out, recipe=(1, 1, 32))
+    assert calc_diff(out, expected) < 1e-5
+
+    # A NaN scale in the last row must affect only that row.
+    a[1][-1, 0] = -1  # Four packed UE8M0 NaN codes.
+    dg.fp8_fp4_gemm_nt(a, b, out.copy_(c), c=out, recipe=(1, 1, 32))
+    assert torch.isnan(out[-1]).all()
+    if m > 1:
+        assert calc_diff(out[:-1], expected[:-1]) < 1e-5
+
+
+@pytest.mark.parametrize("k", [32, 96, 576])
+def test_raw_float_scale_repair_with_k_major_fp4(k):
+    """Checks exceptional FP32 scales with a packed K-major FP4 right operand.
+
+    Args:
+        k: Logical reduction length in elements.
+    """
+    m, n = 65, 130
+    torch.manual_seed(173)
+    # Integer E4M3 times half-integer E2M1 makes each unscaled K32 dot exact.
+    # This isolates nibble addressing and repair from tensor MMA rounding.
+    x = torch.randint(-4, 5, (m, k), device="cuda").to(torch.float8_e4m3fn)
+    codes = torch.randint(0, 16, (n, k), device="cuda", dtype=torch.uint8)
+    w = (codes[:, ::2] | (codes[:, 1::2] << 4)).view(torch.int8)
+    lut = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6], device="cuda")
+    values = lut[(codes & 7).long()] * torch.where(codes < 8, 1., -1.)
+    sa = torch.ones(m, 1, device="cuda")
+    sb = torch.ones(n, k // 32, device="cuda")
+    sa[-1, 0] = .7
+    sb[1, -1] = -.3
+    bias = torch.randn(1, n, device="cuda")
+    for width in (128, 130):
+        out = torch.empty(m, width, device="cuda")
+        dg.fp8_fp4_gemm_nt((x, sa), (w[:width], sb[:width]), out, c=bias[:, :width].contiguous(),
+                           recipe_a=(1, k), recipe_b=(1, 32))
+        a_ref = x.cpu().double() * sa.cpu().double()
+        b_ref = values[:width].cpu().double() * sb[:width].cpu().double().repeat_interleave(32, 1)
+        ref = a_ref @ b_ref.T + bias[:, :width].cpu().double()
+        torch.testing.assert_close(out.cpu().double(), ref, rtol=2e-4, atol=5e-4)
+
+
+@pytest.mark.parametrize("side", ["lhs", "rhs"])
+@pytest.mark.parametrize("transpose_entry", [False, True])
+def test_row_bias_rejects_mn_major_fp4(side, transpose_entry):
+    """Checks rejection of MN-major packed FP4 after applying the entry-point
+    transpose.
+
+    Args:
+        side: Which operand is the MN-major FP4 view, either "lhs" or "rhs".
+        transpose_entry: Whether to reach NT through its NN or TT wrapper.
+    """
+    rows, k = 64, 128
+    mn_major = torch.empty(k, rows // 2, device="cuda", dtype=torch.int8).T
+    fp8 = torch.empty(rows, k, device="cuda", dtype=torch.float8_e4m3fn)
+    scales = torch.ones(rows, k // 32, device="cuda")
+    bias = torch.ones(1, rows, device="cuda")
+    out = torch.empty(rows, rows, device="cuda")
+    packed = (mn_major.T, scales.T) if transpose_entry else (mn_major, scales)
+    if side == "lhs":
+        op = dg.fp8_fp4_gemm_tt if transpose_entry else dg.fp8_fp4_gemm_nt
+        a, b = packed, (fp8, scales)
+    else:
+        op = dg.fp8_fp4_gemm_nn if transpose_entry else dg.fp8_fp4_gemm_nt
+        a, b = (fp8, scales), packed
+    with pytest.raises(RuntimeError, match="Packed FP4 operands must be K-major"):
+        op(a, b, out, c=bias, recipe=(1, 1, 32))
