@@ -444,6 +444,7 @@ public:
         bool prefetch_c_in_prologue = false;
         DenseBf16Layout layout{};
         bool row_bias = false;
+        bool add_residual = false;
         bool bias_partial = false;
     };
 
@@ -510,7 +511,7 @@ public:
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, use_packed_store, info.kernel_name, info.overlap_prologue,
                                info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major,
-                               info.row_bias, info.bias_partial);
+                               info.row_bias, info.add_residual, info.bias_partial);
         if constexpr (WithC)
             return std::tuple_cat(key, std::make_tuple(info.prefetch_c_in_prologue));
         else
@@ -543,8 +544,8 @@ __launch_bounds__(deep_gemm::Kernel::MaxThreadsPerBlock,
                   deep_gemm::Kernel::MinBlocksPerMultiprocessor)
 __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
   extern __shared__ char smem[];
-  deep_gemm::Kernel kernel;{21}
-  kernel(params, smem{20});
+  deep_gemm::Kernel kernel;{22}
+  kernel{20}(params, smem{21});
 }}
 )",
             info.gemm_type,
@@ -561,7 +562,7 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
                              : fmt::format(", {}, {}, {}, {}", WithC, WithC && info.prefetch_c_in_prologue,
                                            info.layout.a_m_major, info.layout.b_n_major),
             info.row_bias ? ", const deep_gemm::Kernel::ElementOutput* bias" : "",
-            info.row_bias ? ", bias" : "",
+            info.add_residual ? ".operator()<true>" : "", info.row_bias ? ", bias" : "",
             info.bias_partial ? R"(
   params.ptr_A += blockIdx.z * params.K;
   params.ptr_B += blockIdx.z * params.K;
@@ -582,7 +583,7 @@ struct BF16BiasRuntime final : LaunchRuntime<BF16BiasRuntime<Native, SingleWave>
 
     static std::string generate_impl(const Args& args) {
         const auto& info = args.launch_info;
-        DG_HOST_ASSERT(info.row_bias && info.overlap_prologue && info.warp_k == info.block_k);
+        DG_HOST_ASSERT(info.row_bias && info.overlap_prologue && !info.add_residual && info.warp_k == info.block_k);
         return Native::generate_impl(args, "deep_gemm/impls/bf16_bias_pipeline.cuh",
                                     SingleWave ? "BF16PreloadBias" : "BF16StreamBias");
     }
@@ -651,6 +652,7 @@ public:
         bool staticK = false;
         bool pairLoad = false;
         bool persistent = false;
+        bool add_residual = false;
         // For N == 1, use a zero bias stride so every output row reads bias[0].
         bool scalar_bias = false;
     };
@@ -666,15 +668,16 @@ public:
         return std::make_tuple(info.block_x, info.block_y, info.k_per_thread,
                                info.m == 2, info.npt, info.kernel_name, info.output_fp32,
                                info.staticK, info.pairLoad, info.persistent, info.staticK ? args.kernel_params.K : 0,
-                               args.kernel_params.bias != nullptr, info.scalar_bias);
+                               args.kernel_params.bias != nullptr, info.add_residual, info.scalar_bias);
     }
 
     static std::string generate_impl(const Args& args) {
         const bool is_m2 = args.launch_info.m == 2;
         const char* entry = is_m2 ? "gemv_dense_m2_kernel_impl" : "gemv_dense_kernel_impl";
         const bool row_bias = args.kernel_params.bias != nullptr;
-        const auto variant_args = is_m2 ? fmt::format("{}, {}", args.launch_info.npt, row_bias) :
-                                         fmt::format("{}, {}", row_bias, args.launch_info.scalar_bias);
+        const bool residual = args.launch_info.add_residual;
+        const auto variant_args = is_m2 ? fmt::format("{}, {}, {}", args.launch_info.npt, row_bias, residual) :
+                                         fmt::format("{}, {}, {}", row_bias, args.launch_info.scalar_bias, residual);
         return fmt::format(
             R"(
 #include <deep_gemm/impls/gemv_dense.cuh>
@@ -718,7 +721,7 @@ void {}(const GemvDenseArgs args) {{
 // means the shape is uncovered and the caller must fall back to the tile path.
 static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
                             const torch::Tensor& out, const int& m, const int& n, const int& k,
-                            bool transposed_n1 = false, const void* row_bias = nullptr) {
+                            bool transposed_n1 = false, const void* row_bias = nullptr, bool add_residual = false) {
     DG_HOST_ASSERT(m == 1 || m == 2);
     TORCH_CHECK(lhs.is_contiguous() && rhs.is_contiguous() && out.is_contiguous(),
                 "dense gemv requires contiguous tensors");
@@ -749,7 +752,7 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
     dim3 grid(ceil_div(n, block_y * npt));
     const int sms = device_runtime->get_num_simt_sms();
     const bool persistent = sms < prop->multiProcessorCount && grid.x > unsigned(sms);
-    if (persistent && !is810e && !row_bias) return false;
+    if (persistent && !is810e && !row_bias && !add_residual) return false;
     if (persistent) grid.x = sms;
 
     // m == 2 -> dual-accumulator variant; npt == 2 walks two W rows/thread sharing
@@ -759,12 +762,13 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
     const bool output_fp32 = out.scalar_type() == torch::kFloat;
     if (output_fp32) kernel_name += "_fp32";
     if (row_bias) kernel_name += "_bias";
+    if (add_residual) kernel_name += "_residual";
     // Bound code growth to short reductions; constant K removes loop bounds
     // and row-stride arithmetic without specializing M/N or changing the ABI.
     const bool staticK = k <= 1024 && is810e;
     auto args = DenseGemvRuntime::Args{
         .launch_info = {block_x, block_y, k_per_thread, m, npt, kernel_name, output_fp32, staticK, pairLoad, persistent,
-                        transposed_n1 && row_bias},
+                        add_residual, transposed_n1 && row_bias},
         .launch_args = {grid, block, 0},
         .kernel_params = params,
     };
@@ -841,7 +845,7 @@ static std::optional<BiasWaveTile> bf16_bias_wave_tile(int m, int n, int k, int 
 template <typename ElementOutput, bool WithC = false, bool BiasPartial = false>
 static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, const torch::Tensor& out, const int& m,
                            const int& n, const int& k, std::optional<ConfigTuple> configs = std::nullopt,
-                           const void* addend = nullptr, int bias_splits = 1, DenseBf16Layout layout = {}) {
+                           const void* addend = nullptr, bool add_residual = false, int bias_splits = 1, DenseBf16Layout layout = {}) {
     static_assert(!BiasPartial || std::is_same_v<ElementOutput, float>);
     static_assert(!WithC || !BiasPartial);
     const auto* source = WithC ? static_cast<const ElementOutput*>(addend) : nullptr;
@@ -853,7 +857,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     const bool limited = ppu1v5 && num_sms < device_runtime->get_prop()->multiProcessorCount;
     if constexpr (!WithC) {
         if (n == 1 && layout.nt() && !configs.has_value() && ppu1v5 &&
-            gemv_dense_bf16(rhs, lhs, out, 1, m, k, true, row_bias))
+            gemv_dense_bf16(rhs, lhs, out, 1, m, k, true, row_bias, add_residual))
             return;
     }
     static constexpr GemmType kGemmType = GemmType::Normal;
@@ -1025,7 +1029,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         // padding (15/16 lane waste at m==1, 14/16 at m==2). Explicit configs force tile.
         if constexpr (!WithC) {
             if ((m == 1 || m == 2) && layout.nt() && !configs.has_value() &&
-                gemv_dense_bf16(lhs, rhs, out, m, n, k, false, row_bias))
+                gemv_dense_bf16(lhs, rhs, out, m, n, k, false, row_bias, add_residual))
                 return;
         }
 
@@ -1069,7 +1073,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         // Limit the live FP32 accumulator to 128 elements per lane to leave
         // registers for operand fragments and the prefetched column pairs.
         constexpr int kMaxPreloadAccumulators = 128;
-        if (row_bias && !BiasPartial && !heuristics_runtime->get_deterministic_algorithms() &&
+        if (row_bias && !add_residual && !BiasPartial && !heuristics_runtime->get_deterministic_algorithms() &&
             block_k == warp_k && num_stages >= 2 && k >= num_stages * block_k) {
             single_wave = waves == 1 && warp_m * warp_n <= 32 * kMaxPreloadAccumulators &&
                           n % 2 == 0 && std::is_same_v<ElementOutput, cutlass::bfloat16_t> &&
@@ -1149,11 +1153,12 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         if (row_bias) cute_free_kernel_name += "_bias";
         if (single_wave) cute_free_kernel_name += "_preload";
         if (use_ring) cute_free_kernel_name += "_ring";
+        if (add_residual) cute_free_kernel_name += "_residual";
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
                             nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout,
-                            row_bias != nullptr, BiasPartial},
+                            row_bias != nullptr, add_residual, BiasPartial},
             .launch_args = {grid, block_cute_free, smem_cute_free},
             .kernel_params = params,
         };
@@ -1979,7 +1984,7 @@ static bool bf16_bias_one_wave(const torch::Tensor& a, const torch::Tensor& b, c
     if (std::get<0>(smem) > prop->sharedMemPerMultiprocessor) return false;
     ConfigTuple tile{int(tiles), kBlockM, kBlockN, kBlockK, kWarpM, kWarpN, kStages, smem};
     auto partial = torch::empty({splits, m, n}, d.options().dtype(torch::kFloat));
-    bf16_gemm_impl<float, false, true>(a, b, partial, m, n, panel, tile, nullptr, splits);
+    bf16_gemm_impl<float, false, true>(a, b, partial, m, n, panel, tile, nullptr, false, splits);
     using Merge = BF16GemmEpilogueRuntime;
     Merge::Args args{{dim3(ceil_div(d.numel(), int64_t(kThreads))), dim3(kThreads), 0},
                      {partial.data_ptr<float>(), bias, d.data_ptr(), d.numel(), n, 0}, false, splits};
@@ -2044,10 +2049,10 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         const bool use_aten = needs_aten_epilogue(d, c);
         if (ppu1v5 && !use_aten && (!layout.nt() || !configs) && can_fuse_c(a, b, *c, d)) {
             if (d.scalar_type() == torch::kFloat)
-                bf16_gemm_impl<float, true>(a, b, d, m, n, k, configs, c->data_ptr<float>(), 1, layout);
+                bf16_gemm_impl<float, true>(a, b, d, m, n, k, configs, c->data_ptr<float>(), false, 1, layout);
             else
                 bf16_gemm_impl<cutlass::bfloat16_t, true>(
-                    a, b, d, m, n, k, configs, static_cast<const cutlass::bfloat16_t*>(c->data_ptr()), 1, layout);
+                    a, b, d, m, n, k, configs, static_cast<const cutlass::bfloat16_t*>(c->data_ptr()), false, 1, layout);
             record_bf16_output_write(d);
             return;
         }
@@ -2055,7 +2060,7 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         // The only BF16 conversion follows addition; compile-only preserves C/D.
         auto accum = torch::empty({m, n}, d.options().dtype(torch::kFloat));
         if (ppu1v5)
-            bf16_gemm_impl<float>(a, b, accum, m, n, k, configs, nullptr, 1, layout);
+            bf16_gemm_impl<float>(a, b, accum, m, n, k, configs, nullptr, false, 1, layout);
         else
             bf16_gemm(a, b, accum, m, n, k, configs);
         if ((use_aten || !bf16_gemm_bounded_epilogue(accum.data_ptr<float>(), c, d)) && !is_compile_only()) {
@@ -2231,7 +2236,7 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
     if (!ppu1v5)
         bf16_gemm_810e(a, b, d, m, n, k, configs);
     else if (d.scalar_type() == torch::kFloat)
-        bf16_gemm_impl<float>(a, b, d, m, n, k, configs, row_bias, 1, layout);
+        bf16_gemm_impl<float>(a, b, d, m, n, k, configs, row_bias, false, 1, layout);
     else {
         if (layout.nt() && buffered_output_shape_stages(m, n, k) && buffered_output_automatic(m, n, k)) {
             const bool smaller_wave = row_bias && !configs &&
@@ -2274,7 +2279,7 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
                     configs = ConfigTuple{sms, kTileRows, columns, kTileK, kWarpRows, columns / 4, stages, smem};
             }
         }
-        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, row_bias, 1, layout);
+        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, row_bias, false, 1, layout);
     }
     if (row_bias) record_bf16_output_write(d);
 }

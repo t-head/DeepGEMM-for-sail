@@ -1,1 +1,2 @@
 DenseFused,data_type:bf16,variant:dense_bf16_bias,m:17,n:97,k:128,fp32_out:1
+DenseFused,data_type:bf16,variant:add_norm,m:17,n:1024,k:2816

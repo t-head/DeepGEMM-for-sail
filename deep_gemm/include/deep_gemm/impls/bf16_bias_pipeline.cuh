@@ -44,7 +44,7 @@ struct BiasTilePipeline : Base {
                 ready = true;
                 slot = next;
             }
-            Base::finish_tile(p, nullptr, bias, smem, row, col, wm, wn, 0, threadIdx.x % 32, acc);
+            Base::template finish_tile<false>(p, nullptr, bias, smem, row, col, wm, wn, 0, threadIdx.x % 32, acc);
             if (!more) break;
         }
     }
