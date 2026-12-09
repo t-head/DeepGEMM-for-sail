@@ -62,15 +62,10 @@ static void norm_project(const Tensor& a, const Tensor& b, const Tensor& d,
     const bool separate_norm = vector_norm && m >= 16 && (!bias || aligned(*bias, 8));
     if (vector_norm && !separate_norm) {
         const void* column_bias = bias ? bias->data_ptr() : nullptr;
-        const bool decoded = m == 1 &&
-            device_runtime->get_num_simt_sms() == device_runtime->get_prop()->multiProcessorCount &&
-            gemv_dense_bf16(a, b, residual, 1, n, k, false, column_bias, true);
-        if (m > 2 || decoded) {
-            if (!decoded) bf16_gemm_impl<cutlass::bfloat16_t>(a, b, residual, int(m), n, k, std::nullopt, column_bias, true);
-            RowArgs args{nullptr, nullptr, gamma.data_ptr(), residual.data_ptr(), d.data_ptr()};
-            DenseRuntime<RowArgs>::run({{dim3(m), dim3(128), 0}, kind, "normalize_row<false,false>", args});
-            return;
-        }
+        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, residual, int(m), n, k, std::nullopt, column_bias, true);
+        RowArgs args{nullptr, nullptr, gamma.data_ptr(), residual.data_ptr(), d.data_ptr()};
+        DenseRuntime<RowArgs>::run({{dim3(m), dim3(128), 0}, kind, "normalize_row<false,false>", args});
+        return;
     }
     auto z = torch::empty({m, n}, a.options().dtype(torch::kFloat));
     // Shapes, dtype, device, layout and disjoint output have been checked above.

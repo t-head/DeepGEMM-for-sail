@@ -70,7 +70,7 @@ template <typename src_type, typename acc_type, typename dst_type, typename load
           typename load_xtype, int BlockX, int BlockY, int m_per_thread, int k_per_thread,
           int k_slices, int batch_xy, bool AddResidual = false>
 __device__ void gemv_dense_op(int m, int k, acc_type alpha, const src_type* A, int lda,
-                              const src_type* x, int incx, acc_type beta, const dst_type* c,
+                              const src_type* x, int incx, acc_type beta, const dst_type* c, int bias_stride,
                               dst_type* y, int incy, int blockIndex) {
     acc_type results[m_per_thread * batch_xy];
 
@@ -160,7 +160,7 @@ __device__ void gemv_dense_op(int m, int k, acc_type alpha, const src_type* A, i
         if (beta == acc_type(0)) {
             results[0] = acc_type(alpha * accum);
         } else {
-            results[0] = acc_type(alpha * accum + beta * acc_type(c[id_m * incy]));
+            results[0] = acc_type(alpha * accum + beta * acc_type(c[id_m * bias_stride]));
         }
         if constexpr (AddResidual) results[0] += acc_type(*yy);
         *yy = results[0];
@@ -170,13 +170,13 @@ __device__ void gemv_dense_op(int m, int k, acc_type alpha, const src_type* A, i
 // Fold the optional row bias and residual into the single final store.
 template <typename src_type, typename dst_type, typename acc_type, typename load_atype,
           typename load_xtype, int BlockX, int BlockY, int k_per_thread,
-          bool RowBias = false, bool AddResidual = false>
+          bool RowBias = false, bool ScalarBias = false, bool AddResidual = false>
 __device__ void gemv_dense_kernel_impl(const GemvDenseArgs args, int blockIndex) {
     gemv_dense_op<src_type, acc_type, dst_type, load_atype, load_xtype, BlockX, BlockY,
                   /*m_per_thread=*/1, k_per_thread, /*k_slices=*/1, /*batch_xy=*/1, AddResidual>(
         args.N, args.K, acc_type(1), (const src_type*)args.w_ptr, (int)args.stride_wn,
         (const src_type*)args.x_ptr, /*incx=*/1, acc_type(RowBias), static_cast<const dst_type*>(args.bias),
-        (dst_type*)args.y_ptr, /*incy=*/1, blockIndex);
+        /*bias_stride=*/ScalarBias ? 0 : 1, (dst_type*)args.y_ptr, /*incy=*/1, blockIndex);
 }
 
 // m == 2 core loop, templated on NPT (W rows per thread). One (x0,x1) pair feeds
@@ -184,10 +184,10 @@ __device__ void gemv_dense_kernel_impl(const GemvDenseArgs args, int blockIndex)
 // same x pair (halves x's L1 flow, rows/block double so the grid halves). x handling
 // is NPT-invariant; only the W-row dimension is looped. Mirrors gemv_dense_op's form.
 template <typename src_type, typename acc_type, typename dst_type, typename load_atype,
-          typename load_xtype, int BlockX, int BlockY, int k_per_thread, int NPT>
+          typename load_xtype, int BlockX, int BlockY, int k_per_thread, int NPT, bool RowBias, bool AddResidual>
 __device__ void gemv_dense_op_m2(int n, int k, const src_type* A, int64_t lda,
                                  const src_type* x0, const src_type* x1, dst_type* y,
-                                 int64_t stride_ym, int blockIndex) {
+                                 int64_t stride_ym, const dst_type* bias, int blockIndex) {
     acc_type results[NPT * 2];
 
     int tid = threadIdx.y * BlockX + threadIdx.x;
@@ -329,6 +329,15 @@ __device__ void gemv_dense_op_m2(int n, int k, const src_type* A, int64_t lda,
             results[r * 2 + 0] = acc_type(accum[r][0]);
             results[r * 2 + 1] = acc_type(accum[r][1]);
             if (id_m + r < n) {
+                if constexpr (RowBias) {
+                    const acc_type value = acc_type(bias[id_m + r]);
+                    results[r * 2 + 0] += value;
+                    results[r * 2 + 1] += value;
+                }
+                if constexpr (AddResidual) {
+                    results[r * 2 + 0] += acc_type(y[id_m + r]);
+                    results[r * 2 + 1] += acc_type(y[stride_ym + id_m + r]);
+                }
                 y[id_m + r] = results[r * 2 + 0];
                 y[stride_ym + id_m + r] = results[r * 2 + 1];
             }
@@ -336,17 +345,16 @@ __device__ void gemv_dense_op_m2(int n, int k, const src_type* A, int64_t lda,
     }
 }
 
-// JIT entry for the m == 2 variants: NPT (1 or 2 W rows/thread) is a template arg, so
-// one entry covers both. Same constant folding (alpha==1, beta==0, unit strides, no C);
-// x/y are [2,K]/[2,N] contiguous, GemvDenseArgs matches m == 1.
+// Both output rows use the same column bias for either NPT specialization.
 template <typename src_type, typename dst_type, typename acc_type, typename load_atype,
-          typename load_xtype, int BlockX, int BlockY, int k_per_thread, int NPT>
+          typename load_xtype, int BlockX, int BlockY, int k_per_thread, int NPT,
+          bool RowBias = false, bool AddResidual = false>
 __device__ void gemv_dense_m2_kernel_impl(const GemvDenseArgs args, int blockIndex) {
     const src_type* x = (const src_type*)args.x_ptr;
     gemv_dense_op_m2<src_type, acc_type, dst_type, load_atype, load_xtype, BlockX, BlockY,
-                     k_per_thread, NPT>(args.N, args.K, (const src_type*)args.w_ptr,
-                                        (int64_t)args.stride_wn, x, x + (int64_t)args.K,
-                                        (dst_type*)args.y_ptr, (int64_t)args.N, blockIndex);
+                     k_per_thread, NPT, RowBias, AddResidual>(args.N, args.K, (const src_type*)args.w_ptr,
+                        (int64_t)args.stride_wn, x, x + (int64_t)args.K, (dst_type*)args.y_ptr,
+                        (int64_t)args.N, static_cast<const dst_type*>(args.bias), blockIndex);
 }
 
 }  // namespace deep_gemm
