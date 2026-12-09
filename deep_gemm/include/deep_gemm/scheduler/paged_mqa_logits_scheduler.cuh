@@ -280,12 +280,14 @@ template <uint32_t BlockQ> __device__ __forceinline__ uint32_t fp4_varlen_q_span
 
 // Only CTA boundaries are returned. Scan request cost from the end so a
 // single CTA can find the next request head across tiles with bounded storage.
-template <uint32_t BlockQ, uint32_t SplitKV, uint32_t NumWorkers, uint32_t SingletonCostMultiplier, uint32_t SharedRows>
+template <uint32_t BlockQ, uint32_t SplitKV, uint32_t NumWorkers, uint32_t SingletonCostMultiplier, uint32_t SharedRows, uint32_t NumCUs = 0>
 __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t *lengths, const uint32_t *indices,
                                                     FP4VarlenCTAStart *metadata, uint32_t *units,
                                                     uint64_t *suffix) {
     static_assert(BlockQ == 2 || BlockQ == 4);
     constexpr uint32_t Threads = 256, Warps = Threads / 32;
+    // Charge H32 request setup before dividing the remaining work into KV tiles.
+    constexpr uint64_t Startup = BlockQ == 4 ? 192 : 0;
     const uint32_t tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     __shared__ uint64_t warp_cost[Warps], carried_cost;
     __shared__ uint32_t warp_first[Warps], next_run;
@@ -327,9 +329,26 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
             const uint32_t shift = count == 1 ? (BlockQ == 4 ? 2u : 1u)
                 : (BlockQ == 4 && count == 2 ? 1u : 0u);
             const uint32_t pack = 1u << shift;
-            const uint32_t unit = (count << shift) * (shift == 2 ? SingletonCostMultiplier : 1);
+            // Each window of up to two Q blocks streams KV once.
+            const uint32_t kv_windows = math::ceil_div(count, 2 * BlockQ);
+            uint32_t unit = (count * (shift == 2 ? SingletonCostMultiplier : 1)) + kv_windows;
+            if constexpr (BlockQ == 4) {
+                // A three-query block remaps its spare warp between steps.
+                // Balanced blocks are either all size 3/4, or all size 2/3.
+                const uint32_t blocks = math::ceil_div(count, BlockQ);
+                const uint32_t deficit = blocks * BlockQ - count;
+                const uint32_t remapped = min(deficit, blocks * 2 - min(deficit, blocks * 2));
+                if (count < 3) {
+                    unit = (2 * unit + remapped) * 5;
+                } else {
+                    // Each query adds one warp-step per four KV tiles.
+                    // A lone three-query window also pays the warp remap cost.
+                    unit = 12 * count + (count == 3 ? 9 : 0);
+                }
+            }
+            unit *= pack;
             const uint32_t splits = math::ceil_div(lengths[end - 1], SplitKV);
-            cost = uint64_t((splits + pack - 1) >> shift) * unit;
+            cost = uint64_t((splits + pack - 1) >> shift) * unit + (splits ? Startup : 0);
             units[q] = unit;
         }
         const uint64_t own_cost = cost;
@@ -377,7 +396,21 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
     };
     for (uint32_t worker = tid; worker <= NumWorkers; worker += Threads) {
         // Quotient and remainder avoid overflow in total * worker.
-        const uint64_t target = (total / NumWorkers) * worker + ((total % NumWorkers) * worker) / NumWorkers;
+        uint64_t target;
+        if constexpr (BlockQ == 4 && NumCUs > 0 && NumCUs < NumWorkers) {
+            // The final resident group tends to finish later. Give it fewer
+            // KV tiles while keeping the request and split order.
+            static_assert(NumWorkers % NumCUs == 0);
+            constexpr uint32_t FirstLastGroup = NumWorkers - NumCUs;
+            constexpr uint32_t Weight = 64;
+            constexpr uint32_t Rebate = 3;
+            constexpr uint32_t TotalWeight = Weight * NumWorkers - Rebate * NumCUs;
+            const uint32_t last = worker > FirstLastGroup ? worker - FirstLastGroup : 0;
+            const uint32_t assigned = Weight * worker - Rebate * last;
+            target = (total / TotalWeight) * assigned + ((total % TotalWeight) * assigned) / TotalWeight;
+        } else {
+            target = (total / NumWorkers) * worker + ((total % NumWorkers) * worker) / NumWorkers;
+        }
         const uint64_t remaining = total - target;
         uint32_t q = first_below(0, remaining), split = 0;
         if (q < nq) {
@@ -387,11 +420,18 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
             const uint64_t after = suffix[q];
             const uint64_t from_start = before - remaining, to_end = remaining - after;
             const uint64_t margin = min(uint64_t(unit), total / NumWorkers / 2);
-            if (min(from_start, to_end) <= margin) {
-                if (to_end < from_start)
+            const uint64_t tile_work_from_start = from_start > Startup ? from_start - Startup : 0;
+            if (min(tile_work_from_start, to_end) <= margin) {
+                if (to_end < tile_work_from_start)
                     q = first_below(q + 1, after);
             } else {
-                split = uint32_t(from_start / unit);
+                uint64_t split_cost = tile_work_from_start;
+                if constexpr (BlockQ == 4 && NumCUs > 0 && NumCUs < NumWorkers) {
+                    // Round to the nearest tile without rounding past the request.
+                    const uint64_t rounded = split_cost + unit / 2;
+                    if (rounded < before - after - Startup) split_cost = rounded;
+                }
+                split = uint32_t(split_cost / unit);
             }
         }
         metadata[worker] = FP4VarlenCTAStart{q, split};
