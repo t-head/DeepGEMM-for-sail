@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -537,3 +538,147 @@ static ConfigResult get_best_configs(int m, int n, int k, int num_groups, int nu
     return result;
 }
 } // namespace deep_gemm_fp8_common
+
+namespace deep_gemm::dense_fused::native_admission {
+
+struct Tile { int m,n,wm,wn,stages,resident; };
+struct Work { int64_t padded,critical,waves,b_panels; };
+inline int64_t div_up(int64_t x,int64_t y) { return (x+y-1)/y; }
+inline Work work(int64_t m,int64_t n,const Tile& t) {
+    const int64_t blocks=div_up(m,t.m)*div_up(n,t.n),area=int64_t(t.m)*t.n;
+    return {blocks*area,div_up(blocks,39)*area,
+            div_up(blocks,39*t.resident)*t.resident*area,div_up(m,t.m)};
+}
+
+inline Tile choose(int64_t m,int64_t n,int64_t k,Tile selected) {
+    if (k<768 || n%128) return selected;
+    Work old=work(m,n,selected);
+    if (selected.m==64 && selected.n==128 && selected.stages==3) {
+        const Tile shallow{64,128,32,32,2,4};
+        const Work next=work(m,n,shallow);
+        if (next.waves<old.waves) { selected=shallow;old=next; }
+    }
+    constexpr double cache_bytes=32.0*1024*1024;
+    const double b_working=9.0*double(n)*double(k)/8.0;
+    if (b_working>cache_bytes) {
+        bool found=false;
+        std::tuple<int64_t,int64_t,int64_t,int64_t> best;
+        for (const Tile candidate : {Tile{144,64,48,32,2,4},Tile{160,64,32,32,2,3}}) {
+            const Work next=work(m,n,candidate);
+            if (next.padded>old.padded || next.b_panels>=old.b_panels ||
+                div_up(m,candidate.m)*div_up(n,candidate.n)<39) continue;
+            // Discount an LLC-sized part of every avoided B panel. This is
+            // a conservative model margin, not a strict cache-miss bound.
+            const double saved=double(old.b_panels-next.b_panels)*(b_working-cache_bytes);
+            const double extra=double(std::max(int64_t(0),next.waves-old.waves))*39*2*double(k);
+            // Preserve the existing promotion work-rate proxy. It is not
+            // the hardware's advertised FP32 peak or a fitted timing rate.
+            if (saved/3276e3<=extra/207.6672e6) continue;
+            const auto key=std::make_tuple(next.b_panels,next.critical,next.waves,next.padded);
+            if (!found || key<best) { found=true;best=key;selected=candidate; }
+        }
+    }
+
+    return selected;
+}
+// Reopen only the old prepared branch when a real native tile removes
+// padded work without increasing critical per-CU work. The work rates are
+// the pre-existing provisional family proxy, not fitted shape latencies.
+inline std::optional<Tile> choose_joint_family(int64_t m,int64_t n,int64_t k) {
+    if (m<=16 || k<768 || n%128) return std::nullopt;
+    const Tile base{32,64,16,32,3,6};
+    const Work old=work(m,n,base);
+    const double input=double(m+n)*k,output=2.0*m*n;
+    const double prepared=3.0*input/3276e3+
+        std::max(2.0*m*n*k/415.3344e6,(2.0*input+output)/3276e3);
+    const auto native_cost=[&](int64_t padded) {
+        return 5.0*input/32.0/3276e3+
+            std::max(2.0*double(padded)*k/207.6672e6,(1.125*input+output)/3276e3);
+    };
+    if (native_cost(old.padded)<prepared || 9.0*double(n)*k/8.0<=32.0*1024*1024)
+        return std::nullopt;
+    std::optional<Tile> selected;
+    std::tuple<int64_t,int64_t,int64_t> best;
+    for(const Tile candidate:{Tile{144,64,48,32,2,4},Tile{160,64,32,32,2,3}}) {
+        const Work current=work(m,n,candidate);
+        if(current.padded>=old.padded || current.critical>old.critical ||
+           current.b_panels>=old.b_panels ||
+           div_up(m,candidate.m)*div_up(n,candidate.n)<39*candidate.resident ||
+           native_cost(current.padded)>=prepared) continue;
+        const auto key=std::make_tuple(current.padded,current.critical,current.b_panels);
+        if(!selected || key<best) { selected=candidate;best=key; }
+    }
+    return selected;
+}
+inline Tile choose_b_panel(int64_t m,int64_t n,int64_t k,Tile selected) {
+    if(k<768 || n%128) return selected;
+    constexpr double cache_bytes=32.0*1024*1024;
+    const double b_working=9.0*double(n)*double(k)/8.0;
+    if(b_working<=cache_bytes) return selected;
+    const Work old=work(m,n,selected);
+    // Preserve the cache/panel admission first. Inside its BM96 domain,
+    // a second geometry comparison may choose BM80 without adding panel
+    // reads, padded work, or critical per-CU work, and with fewer waves.
+    for(const Tile candidate:{Tile{96,64,32,32,2,5},Tile{80,64,16,64,2,6}}) {
+        const Work next=work(m,n,candidate);
+        if(next.padded>old.padded || next.b_panels>=old.b_panels ||
+           div_up(m,candidate.m)*div_up(n,candidate.n)<39) continue;
+        const double saved=double(old.b_panels-next.b_panels)*(b_working-cache_bytes);
+        const double extra=double(std::max(int64_t(0),next.waves-old.waves))*39*2*double(k);
+        if(saved/3276e3>extra/207.6672e6) {
+            if(candidate.m==96) {
+                const Tile narrower{80,64,16,64,2,6};
+                const Work narrow=work(m,n,narrower);
+                if(narrow.b_panels<=next.b_panels && narrow.padded<=next.padded &&
+                   narrow.critical<=next.critical && narrow.waves<next.waves)
+                    return narrower;
+            }
+            return candidate;
+        }
+    }
+    return selected;
+}
+} // namespace deep_gemm::dense_fused::native_admission
+
+namespace deep_gemm::segmented_cache {
+// Distinct B panels requested by consecutive four-work-item windows. The
+// admission below guarantees nt>4, so a window cannot revisit a panel after
+// wrapping the N dimension. Count panel transitions instead of scanning N.
+inline int64_t panel_requests(int64_t mt,int64_t nt,int group) {
+    int64_t aligned=0,offset=0;
+    for(int64_t first=0;first<mt;first+=group) {
+        const int64_t actual=std::min(int64_t(group),mt-first);
+        const int64_t limit=nt-(first+actual==mt);
+        for(int residue=0;residue<4;++residue)
+            if((offset+residue*actual)%4==0)
+                aligned+=(limit+(4-residue)%4)/4;
+        offset+=nt*actual;
+    }
+    return (mt*nt+3)/4+((mt+group-1)/group)*nt-1-aligned;
+}
+
+inline int m_group(int64_t m,int64_t n,int64_t k,int bm,int bn,int num_cus) {
+    if(num_cus!=39 || m<=0 || n<=0 || k<=0 || bm<=0 || bn<=0) return 2;
+    const int64_t mt=(m+bm-1)/bm,nt=(n+bn-1)/bn;
+    constexpr int64_t ce_bytes=512*1024;
+    // 9/8 accounts for FP8 values plus the current FP32 K32 scale stream.
+    // Account for all padded A rows and four B panels.
+    if(mt*bm+4LL*bn>ce_bytes*8/(9*k) || nt<=4) return 2;
+    if(9*n*k/8<=ce_bytes) return 2;
+    return panel_requests(mt,nt,4)<panel_requests(mt,nt,2) ? 4 : 2;
+}
+inline int llc_m_group(int64_t m,int64_t n,int64_t k,int bm,int bn,
+                       int wm,int wn,int stages,int num_cus,int64_t llc_bytes,int old) {
+    if(num_cus!=39 || llc_bytes!=32LL*1024*1024 || m<=0 || n<=0 || k<=0 ||
+       bm!=32 || bn!=64 || wm!=16 || wn!=32 || stages!=3) return old;
+    const int64_t mt=(m+bm-1)/bm,nt=(n+bn-1)/bn;
+    if(mt<3 || mt>8 || nt<=4 || mt*nt<39*6) return old;
+    const int group=mt<=4?4:8;
+    if(group<=old || (mt+group-1)/group>=(mt+old-1)/old) return old;
+    // B must exceed LLC. Charge the entire padded A plus four B panels
+    // against LLC before expanding the M group; 9/8 includes FP32 scales.
+    if(double(n)*double(k)*1.125<=double(llc_bytes) ||
+       double(mt*bm+4LL*bn)*double(k)*1.125>double(llc_bytes)) return old;
+    return group;
+}
+} // namespace deep_gemm::segmented_cache

@@ -25,3 +25,7 @@ On Zhenwu M890P, `fp8_gemm_nt` accepts a contiguous row bias `[1,N]` for E4M3FN 
 ## Dense FP4 GEMM with row bias
 
 The raw `fp8_fp4_gemm_nt` entry and its transpose variants also accept signed-int8 packed E2M1 operands. An E2M1 operand may be paired with E4M3FN or packed E2M1. Bias shape, output dtype and scale layout follow the raw FP8 contract above. Unsigned-byte prepared weights retain the existing W4FA8 entry.
+
+## `experimental.fp8_gemm_nt_segmented_k256`
+
+Consumes E4M3FN `A[M,S,256]` with strides `(384S,384,1)`, `B[N,256S]` and packed MN-major per-row K32 UE8M0 scales on both sides. Requires `S>0`, writes BF16 `D[M,N]`, and preserves the K32 input contract during internal reblocking and repair.

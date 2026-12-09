@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <regex>
 #include <string>
 #include <vector>
@@ -12,6 +14,33 @@ namespace deep_gemm {
 
 class IncludeParser {
     std::unordered_map<std::string, std::optional<std::string>> cache;
+    std::optional<std::string> override_hash;
+
+    // Cutlass includes are outside the deep_gemm-only recursive parser. Hash
+    // our tracked overrides as raw files so a mainloop fix invalidates JIT
+    // binaries without attempting to parse the vendor's conditional includes.
+    const std::string& get_override_hash() {
+        if (!override_hash.has_value()) {
+            const auto root = library_include_path / "deep_gemm" / "actlize_overrides";
+            std::vector<std::filesystem::path> paths;
+            if (std::filesystem::exists(root)) {
+                for (const auto& entry : std::filesystem::recursive_directory_iterator(root))
+                    if (entry.is_regular_file()) paths.push_back(entry.path());
+            }
+            std::sort(paths.begin(), paths.end());
+            std::stringstream content;
+            for (const auto& path : paths) {
+                std::ifstream in(path, std::ios::binary);
+                DG_HOST_ASSERT(in.is_open());
+                const std::string bytes((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+                content << path.lexically_relative(root).generic_string() << '$'
+                        << get_hex_digest(bytes) << '$';
+            }
+            override_hash = get_hex_digest(content.str());
+        }
+        return override_hash.value();
+    }
 
     static std::vector<std::string> get_includes(const std::string& code, const std::filesystem::path& file_path = "") {
         std::vector<std::string> includes;
@@ -46,6 +75,7 @@ public:
 
     std::string get_hash_value(const std::string& code, const bool& exclude_code = true) {
         std::stringstream ss;
+        if (exclude_code) ss << "actlize-overrides$" << get_override_hash() << '$';
         for (const auto& i: get_includes(code))
             ss << get_hash_value_by_path(library_include_path / i) << "$";
         if (not exclude_code)
