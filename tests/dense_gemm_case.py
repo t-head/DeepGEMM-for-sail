@@ -26,7 +26,7 @@ def check_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True):
     residual = torch.randn_like(out)
     gamma = torch.randn(n, **opts)
     assert kind == "add_norm"
-    run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm_n1024_k2816(a, b, gamma, residual, out)
+    run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
     r = (z + residual.float()).bfloat16()
     ref = r.float()*torch.rsqrt(r.float().square().mean(-1, keepdim=True)+1e-6)*gamma.float()
 

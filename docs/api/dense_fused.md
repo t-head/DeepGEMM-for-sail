@@ -8,6 +8,6 @@ Reference: [DeepGEMM 09e7d8e](https://github.com/deepseek-ai/DeepGEMM/commit/09e
 
 The row bias must be contiguous, have shape `[1, N]` and the same dtype as `d`, and occupy storage disjoint from `d`. The kernel adds it in FP32 before converting the result to the output dtype. Passing `c=d` retains the existing full-matrix accumulation behavior.
 
-## `experimental.bf16_gemm_nt_with_add_norm_n1024_k2816`
+## `experimental.bf16_gemm_nt_with_add_norm`
 
 Consumes contiguous BF16 `A[M,2816]`, `B[1024,2816]` and `gamma[1024]`. Updates BF16 `residual[M,1024]` in place, then normalizes the rounded residual with epsilon `1e-6` into disjoint `D[M,1024]`.
