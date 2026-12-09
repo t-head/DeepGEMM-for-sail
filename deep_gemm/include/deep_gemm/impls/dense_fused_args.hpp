@@ -57,4 +57,53 @@ struct SwiGLUArgs {
     int rows;
 };
 
+// A borrowed FP32 multiplier or packed UE8M0 array. Strides count stored
+// elements (32-bit words for packed scales). Group sizes count logical rows and
+// K elements.
+struct Scales {
+    const void* data;
+    int64_t row_stride, k_stride;
+    int gran_rows, gran_k;
+    bool packed;
+};
+
+// Describes the scaled product and its destination. Input pitches are in bytes.
+// Addend and output pitches are in output elements. A null addend contributes
+// zero; a zero addend pitch broadcasts the first row.
+struct BlockArgs {
+    const uint8_t* a;
+    const uint8_t* b;
+    Scales sa, sb;
+    const void* addend;
+    void* out;
+    int64_t pitch_a, pitch_b, pitch_c, pitch_d;
+    int m, n, k;
+    const uint8_t* unsafe_a = nullptr;
+    const uint8_t* unsafe_b = nullptr;
+};
+
+// Describes one quantized input with a byte row pitch, its scale groups, the
+// contiguous BF16 output, and one writable safety flag per logical row.
+struct OperandArgs {
+    const uint8_t* data;
+    Scales sf;
+    void* output;
+    uint8_t* unsafe_rows;
+    int64_t pitch;
+    int rows, k;
+};
+// Pairs the A and B preparation descriptors. The first `blocks_a` launch blocks
+// belong to A.
+struct PrepareArgs {
+    OperandArgs a, b;
+    int blocks_a;
+};
+
+// Source and destination byte buffers for a logical matrix with `rows` rows and
+// `k` values per row. The kernel determines the physical input layout.
+struct RepackArgs {
+    const uint8_t* input;
+    uint8_t* output;
+    int rows, k;
+};
 }  // namespace deep_gemm::dense_fused

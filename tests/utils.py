@@ -1257,6 +1257,8 @@ def parse_deepgemm_string_re(s):
             raise ValueError('BF16xFP32 replay requires a finite positive scale')
         result['scale'] = float(result['scale'])
     if result.get("replayable") == 0:
+        if result["gemm_type"] == "DenseFused":
+            raise ValueError("This dense profiling record requires an input layout, addend, or configuration unavailable in replay")
         raise ValueError("This profiling record cannot be replayed without the group distribution")
     if result["gemm_type"] == "V41fQkvLora":
         if result.get("quant_type", "channel") != "channel":
