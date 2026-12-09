@@ -421,7 +421,7 @@ struct CollectiveMma<
     }
     bool scaleCopySendDone = false;
 
-    // Start async loads for all pipes but the last
+    // Start async loads for all pipes not already prefetched (pipes 0/1)
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (!initialized || k_pipe >= 2) {
@@ -610,17 +610,12 @@ CUTLASS_PRAGMA_UNROLL
     // TODO: original cutlass3 miss this sync
     cp_async_wait<0>();
     __syncthreads();
-    prefetch_callback();
-
-    // if (thread0()) {
-    //   print("    gSFA="); print(gSFA); print('\n');
-    //   print("    tSgSA="); print(tSgSA); print('\n');
-    //   print_tensor(tSgSA);
-    //   print("    tSsSA="); print(tSsSA); print('\n');
-    //   print_tensor(tSsSA);
-    // }
     copy(smem_tiled_copy_ScaleA, tCsSA_p(_,_,Int<0>{}), tCrSA_copy_view(_,_,Int<0>{}));
     copy(smem_tiled_copy_ScaleB, tCsSB_p(_,Int<0>{},_), tCrSB_copy_view(_,Int<0>{},_));
+    if constexpr (!std::is_same_v<PrefetchCallback, NoDenseNextTilePrefetch>) {
+      __syncthreads();
+    }
+    prefetch_callback();
 
     // dequantize
     CUTLASS_PRAGMA_UNROLL
@@ -938,6 +933,107 @@ public:
     } // Scheduler work fetch loop
   }
 };
+
+template<class Scheduler, int Factor>
+struct DenseFullRoundsScheduler : Scheduler {
+  using Params = typename Scheduler::Params;
+  uint32_t full_limit;
+
+  CUTLASS_DEVICE explicit DenseFullRoundsScheduler(Params const& params) : Scheduler(params) {
+    const uint32_t remaining = this->num_blocks % gridDim.x;
+    full_limit = this->num_blocks -
+        ((Factor > 1 && remaining && remaining * Factor <= gridDim.x) ? remaining : 0);
+  }
+
+  CUTLASS_DEVICE bool fetch_next_work(uint32_t& m, uint32_t& n) {
+    if (this->current_iter * gridDim.x + blockIdx.x >= full_limit) {
+      m = this->num_aligned_m_blocks;
+      n = this->num_n_blocks;
+      return false;
+    }
+    return Scheduler::fetch_next_work(m, n);
+  }
+};
+
+template<class ProblemShape, class Mainloop, class Output, class Scheduler, int TailFactor>
+class DenseTailKernel : public DenseGemmKernel<
+    ProblemShape, Mainloop, Output,
+    std::conditional_t<TailFactor == 1, Scheduler, DenseFullRoundsScheduler<Scheduler, TailFactor>>,
+    true> {
+  static_assert(TailFactor == 1 || TailFactor == 2 || TailFactor == 4,
+                "Dense tail splitting requires Factor 1, 2, or 4");
+  using ActiveScheduler = std::conditional_t<
+      TailFactor == 1, Scheduler, DenseFullRoundsScheduler<Scheduler, TailFactor>>;
+  using Base = DenseGemmKernel<ProblemShape, Mainloop, Output, ActiveScheduler, true>;
+  static constexpr int BM = Mainloop::CTA_M;
+  static constexpr int BN = Mainloop::CTA_N;
+  static constexpr int BK = Mainloop::CTA_K;
+  static constexpr int TM = BM / TailFactor;
+  using ElementA = typename Mainloop::ElementA;
+  using ElementB = typename Mainloop::ElementB;
+  using TiledMma = typename Mainloop::TiledMma;
+  using TailShape = cute::Shape<cute::Int<TM>, cute::Int<BN>, cute::Int<BK>>;
+  using TailA = cutlass::gemm::config::DefaultGemm_AIU_Operand<typename Mainloop::ArchTag,
+      ElementA, false, cute::Int<TM>, cute::Int<BK>, false, TM * BK>;
+  using TailMainloop = cutlass::gemm::collective::CollectiveMma<
+      typename Mainloop::ArchTag, typename Mainloop::DispatchPolicy, TailShape,
+      ElementA, typename Mainloop::StrideA, ElementB, typename Mainloop::StrideB,
+      TiledMma, typename TailA::GmemTiledCopy, typename TailA::SmemLayoutAtom,
+      typename TailA::SmemCopyAtom, cute::identity,
+      typename Mainloop::GmemTiledCopyB, typename Mainloop::SmemLayoutAtomB,
+      typename Mainloop::SmemCopyAtomB, cute::identity>;
+
+public:
+  using Params = typename Base::Params;
+
+  CUTLASS_DEVICE void operator()(Params const& params, char* smem) {
+    static_assert(BM == 256 && BN == 256 && BK == 128,
+                  "Dense tail kernel requires canonical 256x256x128 geometry");
+    static_assert(sizeof(typename TailMainloop::SharedStorage) <= Base::SharedStorageSize);
+    Base::operator()(params, smem);
+    if constexpr (TailFactor > 1) {
+      using namespace cute;
+      Scheduler mapping(params.scheduler);
+      const uint32_t remaining = mapping.num_blocks % gridDim.x;
+      if (!remaining || remaining * TailFactor > gridDim.x || blockIdx.x >= remaining * TailFactor)
+        return;
+      uint32_t original_m, n;
+      mapping.get_swizzled_block_idx(mapping.num_aligned_m_blocks,
+          mapping.num_blocks - remaining + blockIdx.x / TailFactor, original_m, n);
+      const uint32_t m = original_m * TailFactor + (blockIdx.x & (TailFactor - 1));
+      const uint32_t M = params.scheduler.shape_m;
+      const uint32_t N = params.scheduler.shape_n;
+      const uint32_t K = params.scheduler.shape_k;
+      if (m * TM >= M) return;
+
+      typename TailMainloop::Params args{params.mainloop.ptr_A, params.mainloop.dA,
+          params.mainloop.ptr_B, params.mainloop.dB,
+          params.mainloop.ptr_scale_A, params.mainloop.ptr_scale_B};
+      const auto problem = make_shape(M, N, K, uint32_t(1));
+      const auto coord = make_coord(m, n, _, 0);
+      TailMainloop mainloop(args, take<0, 3>(problem));
+      auto loads = mainloop.load_init(problem, coord, args, M, 0, 0, args.ptr_A, args.ptr_B);
+      auto gA = get<0>(loads);
+      auto gB = get<1>(loads);
+      const auto residue = make_tuple(int(M) - int(m) * TM, int(N) - int(n) * BN,
+                                      int(K) - size<1>(gA) * size<2>(gA));
+      TiledMma mma;
+      auto accum = make_fragment_like<typename Output::ElementCompute>(
+          partition_fragment_C(mma, take<0, 2>(TailShape{})));
+      clear(accum);
+      mainloop(accum, loads, accum, make_coord_iterator(shape<2>(gA)), size<2>(gA),
+               residue, int(threadIdx.x), smem);
+      auto& shared_storage = *reinterpret_cast<typename Base::SharedStorage*>(smem);
+      Output epilogue{params.epilogue, shared_storage.tensors.epilogue};
+      epilogue(problem, TailShape{}, coord, accum, mma, residue, int(threadIdx.x),
+               reinterpret_cast<char*>(&shared_storage.tensors.epilogue));
+    }
+  }
+};
+
+template<class P, class M, class O, class S> using DenseTailKernel1 = DenseTailKernel<P, M, O, S, 1>;
+template<class P, class M, class O, class S> using DenseTailKernel2 = DenseTailKernel<P, M, O, S, 2>;
+template<class P, class M, class O, class S> using DenseTailKernel4 = DenseTailKernel<P, M, O, S, 4>;
 
 } // namespace cutlass::gemm::kernel
 

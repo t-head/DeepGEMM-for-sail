@@ -136,12 +136,22 @@ public:
         const bool is_aligned_n = cute::get<1>(args.kernel_params.problem_shape) % info.block_n == 0;
         return std::make_tuple(args.type_info, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
-                               info.dense_s2_opt, is_aligned_n, info.kernel_name);
+                               info.dense_s2_opt, is_aligned_n, info.kernel_name, info.kernel_strategy);
     }
 
     static std::string generate_impl(
         const Args& args,
-        const char* kernel_type = "cutlass::gemm::kernel::DenseGemmKernel") {
+        const char* kernel_type = nullptr) {
+        if (kernel_type == nullptr) {
+            if (args.launch_info.kernel_strategy == "PrefetchTail4")
+                kernel_type = "cutlass::gemm::kernel::DenseTailKernel4";
+            else if (args.launch_info.kernel_strategy == "PrefetchTail2")
+                kernel_type = "cutlass::gemm::kernel::DenseTailKernel2";
+            else if (args.launch_info.kernel_strategy == "PrefetchTail1")
+                kernel_type = "cutlass::gemm::kernel::DenseTailKernel1";
+            else
+                kernel_type = "cutlass::gemm::kernel::DenseGemmKernel";
+        }
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
         // IsAlignedN is derived from the runtime problem N and block_n (n % block_n == 0),
@@ -743,7 +753,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     cutlass::KernelHardwareInfo hw_info;
     hw_info.device_id = 0;
     hw_info.cu_count = num_sms_new;
-    dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
+    dim3 block = (block_m / warp_m) * (block_n / warp_n) * 32;
     dim3 grid = get_grid_shape(hw_info.cu_count);
     torch::Dtype dtype = lhs.dtype().toScalarType();
 
@@ -790,8 +800,38 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         DenseINT8GemmCutlass3Runtime::GemmKernelParams params =
             DenseINT8GemmCutlass3Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
+        // Promote mid-batch aligned shapes (e.g. M=512, N=5120 -> 40 = 39 + 1 tiles) to 256x256/S4
+        // when dynamic tail splitting packs the remaining partial wave into <= 1 split wave.
+        if (!configs.has_value() && is_ppu1v5_device() && m >= 512 && n >= 2048 && k >= 1024 &&
+            n % 256 == 0 && block_m == 128 && block_n == 256 && num_sms_new > 0) {
+            const int blocks_256 = ceil_div(m, 256) * (n / 256);
+            const int rem_256 = blocks_256 % num_sms_new;
+            if (blocks_256 > num_sms_new && (rem_256 == 0 || rem_256 * 2 <= num_sms_new)) {
+                auto smem_256 = deep_gemm_int8::get_smem_config(4, k, 256, 256, 128, 1);
+                if (std::get<0>(smem_256) <= PpuHwParams::instance().tsm_per_cu) {
+                    block_m = 256; block_n = 256; block_k = 128;
+                    warp_m = 64; warp_n = 64; warp_k = 128;
+                    num_stages = 4; dense_s2_opt = false;
+                    SMSIZE = std::get<0>(smem_256);
+                    block = (block_m / warp_m) * (block_n / warp_n) * 32;
+                }
+            }
+        }
+        std::string dense_strategy = "Default";
+        if (m >= 192 && k >= 512 && (n % block_n == 0) &&
+            block_m == 256 && block_n == 256 && block_k == 128 &&
+            warp_m == 64 && warp_n == 64 && warp_k == 128 && num_stages == 4) {
+            const int num_blocks = ceil_div(m, block_m) * ceil_div(n, block_n);
+            const int rem = num_sms_new > 0 ? (num_blocks % num_sms_new) : 0;
+            if (rem > 0 && rem * 4 <= num_sms_new)
+                dense_strategy = "PrefetchTail4";
+            else if (rem > 0 && rem * 2 <= num_sms_new)
+                dense_strategy = "PrefetchTail2";
+            else
+                dense_strategy = "PrefetchTail1";
+        }
         auto args = DenseINT8GemmCutlass3Runtime::Args{
-            .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, dense_s2_opt, num_stages, "Normal", "Default",
+            .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, dense_s2_opt, num_stages, "Normal", dense_strategy,
                             dense_kernel_name, false},
             .launch_args = {grid, block, SMSIZE},
             .kernel_params = params,
