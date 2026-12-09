@@ -15,14 +15,10 @@ struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
         Params params;
     };
     static std::string generate_impl(const Args& args) {
-        constexpr const char* type = [] {
-            if constexpr (std::is_same_v<Params, RowArgs>) return "RowArgs";
-            if constexpr (std::is_same_v<Params, RepackArgs>) return "RepackArgs";
-            static_assert(std::is_same_v<Params, RowArgs> || std::is_same_v<Params, RepackArgs>);
-        }();
+        static_assert(std::is_same_v<Params, RowArgs>);
+        constexpr const char* type = "RowArgs";
         constexpr const char* bounds = "";
-        const char* header = "deep_gemm/impls/dense_fused.cuh";
-        if constexpr (std::is_same_v<Params, RowArgs>) header = "deep_gemm/experimental/bf16_gemm_nt_with_add_norm_n1024_k2816.cuh";
+        const char* header = "deep_gemm/experimental/bf16_gemm_nt_with_add_norm_n1024_k2816.cuh";
         return fmt::format(R"(
 #include <{}>
 using namespace deep_gemm::dense_fused;
@@ -35,9 +31,6 @@ extern "C" __global__ {} void {}({} p) {{ deep_gemm::dense_fused::{}(p); }}
     }
     static auto compile_key(const Args& args) { return args.function; }
     static void run(const Args& args) {
-        if (get_env<int>("show_log"))
-            printf("%s: %s grid=(%u,%u) threads=%u\n", args.name, args.function.c_str(),
-                   args.launch_args.grid_dim.x, args.launch_args.grid_dim.y, args.launch_args.block_dim.x);
         DenseRuntime::launch(compiler->build_cached<DenseRuntime>(args.name, args), args);
     }
 };

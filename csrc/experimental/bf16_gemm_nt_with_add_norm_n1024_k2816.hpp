@@ -35,9 +35,6 @@ static void norm_project(const Tensor& a, const Tensor& b, const Tensor& d,
     }
     if (!m) return;
     const char* kind = bias ? "bias_add_norm" : "add_norm";
-    DgProfParam prof;
-    if (profiling_enabled()) prof.set_dense_fused_params(kind, m, n, k, current_stream());
-    auto guard = show_gemm_ut(prof);
     const auto aligned = [](const Tensor& t, unsigned bytes) {
         return reinterpret_cast<uintptr_t>(t.data_ptr()) % bytes == 0;
     };

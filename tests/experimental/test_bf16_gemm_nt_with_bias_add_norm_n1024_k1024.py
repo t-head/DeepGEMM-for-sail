@@ -1,7 +1,7 @@
 import pytest
 import torch
 import deep_gemm as dg
-from dense_gemm_case import make_case
+from dense_gemm_case import check_case
 
 
 SHAPES = [
@@ -13,7 +13,7 @@ SHAPES = [
 @pytest.mark.parametrize("kind,n,k,a4,b4", SHAPES)
 def test_contract(kind, n, k, a4, b4, m):
     torch.backends.cuda.matmul.allow_tf32 = False
-    make_case(kind, m, n, k, a4, b4)[2]()
+    check_case(kind, m, n, k, a4, b4)
 
 
 @pytest.mark.parametrize("m,offset", [(1, 0), (2, 0), (65, 0), (17, 1)])
