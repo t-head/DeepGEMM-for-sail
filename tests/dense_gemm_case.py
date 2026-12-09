@@ -15,6 +15,6 @@ def check_row_bias(m, n, k, fp32=False):
     assert error.item() < 1e-5, (m, n, k, error.item())
 
 
-def replay_case(fields):
+def run_checkin(fields):
     assert fields["variant"] == "dense_bf16_bias"
     check_row_bias(int(fields["m"]), int(fields["n"]), int(fields["k"]), bool(int(fields.get("fp32_out", 0))))

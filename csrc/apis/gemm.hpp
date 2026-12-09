@@ -143,16 +143,6 @@ void bf16_gemm_nt(const torch::Tensor& a,
             c = c->expand_as(d);
     }
     if (m == 0 || n == 0) return;
-    auto bias_guard = [&] {
-        if (!profiling_enabled() || !c || c->data_ptr() == d.data_ptr() ||
-            (c->stride(0) != 0 && m != 1))
-            return HgtxRangeGuard();
-        DgProfParam bias_profile;
-        bias_profile.set_dense_fused_params("dense_bf16_bias", m, n, k, current_stream());
-        bias_profile.add_params("fp32_out", int(d.scalar_type() == torch::kFloat));
-        if (configs) bias_profile.add_params("replayable", 0);
-        return show_gemm_ut(bias_profile);
-    }();
     if (k == 0) {
         bf16_gemm_empty(d, c);
         return;
