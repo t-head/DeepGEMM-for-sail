@@ -11,30 +11,30 @@ SHAPES = [
 ]
 
 
-@pytest.mark.parametrize("m",[1,17])
-@pytest.mark.parametrize("kind,n,k,a4,b4",SHAPES)
-def test_contract(kind,n,k,a4,b4,m):
+@pytest.mark.parametrize("m", [1, 17])
+@pytest.mark.parametrize("kind,n,k,a4,b4", SHAPES)
+def test_contract(kind, n, k, a4, b4, m):
     torch.backends.cuda.matmul.allow_tf32 = False
-    make_case(kind,m,n,k,a4,b4)[2]()
+    make_case(kind, m, n, k, a4, b4)[2]()
 
 
 @pytest.mark.parametrize("kind,n,k,a4,b4", SHAPES)
-def test_partial_tile_after_full_tiles(kind,n,k,a4,b4):
+def test_partial_tile_after_full_tiles(kind, n, k, a4, b4):
     torch.backends.cuda.matmul.allow_tf32 = False
-    make_case(kind,65,n,k,a4,b4)[2]()
+    make_case(kind, 65, n, k, a4, b4)[2]()
 
 
 def test_raw_default_recipe_and_inplace_fp32():
     # The default FP32 scale recipe is per A row and per 128 B rows/columns.
     m, n, k = 3, 19, 256
-    a = torch.randn(m,k,device="cuda").to(torch.float8_e4m3fn)
-    b = torch.randn(n,k,device="cuda").to(torch.float8_e4m3fn)
-    sa = torch.rand(m,2,device="cuda") + 0.25
-    sb = torch.rand(1,2,device="cuda") + 0.25
+    a = torch.randn(m, k, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
+    sa = torch.rand(m, 2, device="cuda") + 0.25
+    sb = torch.rand(1, 2, device="cuda") + 0.25
     # Keep the reference independent of device BLAS and its TF32/FP32 math mode.
     x = a.float().cpu().double()
     w = b.float().cpu().double()
-    d = torch.empty(m,n,device="cuda")
+    d = torch.empty(m, n, device="cuda")
     def check_dot(lhs, rhs, bias=None):
         expected = lhs @ rhs.T
         if bias is not None:
@@ -44,102 +44,102 @@ def test_raw_default_recipe_and_inplace_fp32():
         assert torch.all(error <= 1e-4 * (lhs.abs() @ rhs.abs().T) + 2e-6)
         assert error.norm() < 2e-4 * expected.norm()
 
-    dg.fp8_fp4_gemm_nt((a,sa),(b,sb),d)
-    check_dot(x*sa.cpu().double().repeat_interleave(128,1), w*sb.cpu().double().repeat_interleave(128,1))
+    dg.fp8_fp4_gemm_nt((a, sa), (b, sb), d)
+    check_dot(x*sa.cpu().double().repeat_interleave(128, 1), w*sb.cpu().double().repeat_interleave(128, 1))
     before = d.clone()
-    dg.fp8_fp4_gemm_nt((a,sa),(b,sb),d,c=d)
-    assert torch.equal(d,before+before)
+    dg.fp8_fp4_gemm_nt((a, sa), (b, sb), d, c=d)
+    assert torch.equal(d, before+before)
     with pytest.raises(RuntimeError):
-        dg.fp8_fp4_gemm_nt((a,sa),(b,sb),d,c=d[:1])
+        dg.fp8_fp4_gemm_nt((a, sa), (b, sb), d, c=d[:1])
 
-    bias = torch.randn(1,n,device="cuda")
-    dg.fp8_gemm_nt((a,sa),(b,sb),d,c=bias)
-    assert torch.equal(d,before+bias)
-    sb = torch.rand(n,1,device="cuda")
-    dg.fp8_gemm_nt((a,sa[:,:1]),(b,sb),d,c=bias)
-    check_dot(x*sa[:,:1].cpu().double(), w*sb.cpu().double(), bias)
+    bias = torch.randn(1, n, device="cuda")
+    dg.fp8_gemm_nt((a, sa), (b, sb), d, c=bias)
+    assert torch.equal(d, before+bias)
+    sb = torch.rand(n, 1, device="cuda")
+    dg.fp8_gemm_nt((a, sa[:, :1]), (b, sb), d, c=bias)
+    check_dot(x*sa[:, :1].cpu().double(), w*sb.cpu().double(), bias)
 
 
-@pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
-@pytest.mark.parametrize("out_dtype", [torch.bfloat16,torch.float32])
-@pytest.mark.parametrize("m,k", [(1,512),(31,2048),(40,5120),(61,5120),
-                                (65,256),(65,2048),(96,5120),(513,256)])
-def test_packed_scaled_cancellation_and_extreme_rows(a4,b4,out_dtype,m,k):
+@pytest.mark.parametrize("a4,b4", [(False, False), (False, True), (True, True)])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("m,k", [(1, 512), (31, 2048), (40, 5120), (61, 5120),
+                                (65, 256), (65, 2048), (96, 5120), (513, 256)])
+def test_packed_scaled_cancellation_and_extreme_rows(a4, b4, out_dtype, m, k):
     # Two nonzero K groups contribute 256 and 0.25. Converting the
     # projection to BF16 before adding bias would lose the entire answer.
     # M31/N1152/K2048 enters the long-K AIU path. M40/N7168/K5120 checks
     # the three-row-tile reuse crossover; M61/N5120/K5120 checks preparation.
     # M65/96 exercises the native FP4 row-tail and three-tile B-panel reuse;
     # other cases cover decode and the existing large-M preparation path.
-    n = (7168 if m in (40,96) else 5120 if m == 61 else
+    n = (7168 if m in (40, 96) else 5120 if m == 61 else
          2560 if m == 65 and k == 2048 else 1152 if m == 31 else 128)
     def operand(rows, fp4):
         if fp4:
-            data = torch.zeros(rows,k//2,dtype=torch.int8,device="cuda")
-            data[:,0],data[:,16] = 2,1
+            data = torch.zeros(rows, k//2, dtype=torch.int8, device="cuda")
+            data[:, 0], data[:, 16] = 2, 1
         else:
-            data = torch.zeros(rows,k,device="cuda")
-            data[:,0],data[:,32] = 1,.5
+            data = torch.zeros(rows, k, device="cuda")
+            data[:, 0], data[:, 32] = 1, .5
             data = data.to(torch.float8_e4m3fn)
         return data
     def pack(exponents):
         rows = exponents.size(0)
-        out = torch.empty_strided((rows,k//128),(1,((rows+3)//4)*4),device="cuda",dtype=torch.int32)
-        words = exponents[:,::4].clone()
-        for offset in (1,2,3):
-            words |= exponents[:,offset::4] << (8*offset)
+        out = torch.empty_strided((rows, k//128), (1, ((rows+3)//4)*4), device="cuda", dtype=torch.int32)
+        words = exponents[:, ::4].clone()
+        for offset in (1, 2, 3):
+            words |= exponents[:, offset::4] << (8*offset)
         return out.copy_(words)
-    a,b = operand(m,a4),operand(n,b4)
-    ea = torch.full((m,k//32),127,device="cuda",dtype=torch.int32)
-    eb = torch.full((n,k//32),127,device="cuda",dtype=torch.int32)
-    ea[:,0] = 135
-    bias = torch.full((1,n),-256,device="cuda",dtype=out_dtype)
-    out = torch.empty((m,n),device="cuda",dtype=out_dtype)
+    a, b = operand(m, a4), operand(n, b4)
+    ea = torch.full((m, k//32), 127, device="cuda", dtype=torch.int32)
+    eb = torch.full((n, k//32), 127, device="cuda", dtype=torch.int32)
+    ea[:, 0] = 135
+    bias = torch.full((1, n), -256, device="cuda", dtype=out_dtype)
+    out = torch.empty((m, n), device="cuda", dtype=out_dtype)
     def run():
-        dg.fp8_fp4_gemm_nt((a,pack(ea)),(b,pack(eb)),out,c=bias,recipe=(1,1,32))
+        dg.fp8_fp4_gemm_nt((a, pack(ea)), (b, pack(eb)), out, c=bias, recipe=(1, 1, 32))
     run()
     assert torch.all(out == .25)
     # The last row and one column require the full scale range. The other
     # rows/columns keep the exact cancellation result, including the tail.
-    ea[-1,0],eb[-1,0] = 247,7
-    ea[-1,2] = 255
+    ea[-1, 0], eb[-1, 0] = 247, 7
+    ea[-1, 2] = 255
     run()
     assert torch.isnan(out[-1]).all()
-    assert torch.all(out[:-1,:-1] == .25)
-    assert torch.all(out[:-1,-1] == torch.tensor(-255.75,device="cuda",dtype=out_dtype))
+    assert torch.all(out[:-1, :-1] == .25)
+    assert torch.all(out[:-1, -1] == torch.tensor(-255.75, device="cuda", dtype=out_dtype))
 
 
-@pytest.mark.parametrize("a4,b4", [(False,False),(False,True),(True,True)])
-@pytest.mark.parametrize("m,k", [(1,3072),(64,256),(64,3072)])
-def test_format_and_k_dependent_scale_limits(a4,b4,m,k):
+@pytest.mark.parametrize("a4,b4", [(False, False), (False, True), (True, True)])
+@pytest.mark.parametrize("m,k", [(1, 3072), (64, 256), (64, 3072)])
+def test_format_and_k_dependent_scale_limits(a4, b4, m, k):
     n = 64
     def operand(rows, fp4, small):
         value = (.5 if fp4 else 2.**-9) if small else (6. if fp4 else 448.)
         exponent = (-62 if fp4 else -54) if small else (127-(k-1).bit_length())//2-(3 if fp4 else 9)
         word = (0x01010101*(exponent+127) + 2**31) % 2**32 - 2**31
-        sf = torch.empty_strided((rows,k//128),(1,max(4,rows)),dtype=torch.int32,device="cuda").fill_(word)
+        sf = torch.empty_strided((rows, k//128), (1, max(4, rows)), dtype=torch.int32, device="cuda").fill_(word)
         if fp4:
-            data = torch.zeros(rows,k//2,dtype=torch.int8,device="cuda")
+            data = torch.zeros(rows, k//2, dtype=torch.int8, device="cuda")
             if small:
-                data[:,0] = 1    # First low nibble is +0.5.
+                data[:, 0] = 1    # First low nibble is +0.5.
             else:
                 data.fill_(0x77)  # Both nibbles are +6.
         else:
-            data = torch.zeros(rows,k,device="cuda")
-            data[:,:1 if small else k] = value
+            data = torch.zeros(rows, k, device="cuda")
+            data[:, :1 if small else k] = value
             data = data.to(torch.float8_e4m3fn)
-        return (data,sf), value*2.**exponent
+        return (data, sf), value*2.**exponent
 
-    for small in (True,False):
-        a, av = operand(m,a4,small)
-        b, bv = operand(n,b4,small)
-        out = torch.empty(m,n,dtype=torch.bfloat16,device="cuda")
-        dg.fp8_fp4_gemm_nt(a,b,out,recipe=(1,1,32))
-        ref = torch.full_like(out,av*bv*(1 if small else k))
-        torch.testing.assert_close(out,ref,atol=0,rtol=0)
+    for small in (True, False):
+        a, av = operand(m, a4, small)
+        b, bv = operand(n, b4, small)
+        out = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
+        dg.fp8_fp4_gemm_nt(a, b, out, recipe=(1, 1, 32))
+        ref = torch.full_like(out, av*bv*(1 if small else k))
+        torch.testing.assert_close(out, ref, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("rows,offset", [(64,0),(65,0),(64,1)])
+@pytest.mark.parametrize("rows,offset", [(64, 0), (65, 0), (64, 1)])
 def test_mn_fp8_word_and_byte_layouts(rows, offset):
     torch.manual_seed(517)
     k, n = 96, 128
@@ -157,37 +157,37 @@ def test_mn_fp8_word_and_byte_layouts(rows, offset):
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("m,n,k", [(65,2560,2048),(96,7168,5120)])
-@pytest.mark.parametrize("fp32", [False,True])
-def test_native_fp4_row_reuse_full_product(m,n,k,fp32):
+@pytest.mark.parametrize("m,n,k", [(65, 2560, 2048), (96, 7168, 5120)])
+@pytest.mark.parametrize("fp32", [False, True])
+def test_native_fp4_row_reuse_full_product(m, n, k, fp32):
     torch.backends.cuda.matmul.allow_tf32 = False
-    make_case("raw_scaled_gemm",m,n,k,True,True,fp32)[2]()
+    make_case("raw_scaled_gemm", m, n, k, True, True, fp32)[2]()
 
 
-@pytest.mark.parametrize("k", [32,96,576])
+@pytest.mark.parametrize("k", [32, 96, 576])
 def test_raw_float_scale_repair_and_mn_fp4(k):
-    m,n=65,130
+    m, n=65, 130
     torch.manual_seed(173)
     # Integer E4M3 times half-integer E2M1 makes each unscaled K32 dot exact.
     # This isolates nibble addressing and repair from tensor MMA rounding.
-    x=torch.randint(-4,5,(m,k),device="cuda").to(torch.float8_e4m3fn)
+    x=torch.randint(-4, 5, (m, k), device="cuda").to(torch.float8_e4m3fn)
     # MN-major bytes: low and high nibbles encode a pair of output columns.
-    codes=torch.randint(0,16,(n,k),device="cuda",dtype=torch.uint8)
+    codes=torch.randint(0, 16, (n, k), device="cuda", dtype=torch.uint8)
     w=(codes[::2] | codes[1::2]<<4).T.contiguous().T.view(torch.int8)
-    lut=torch.tensor([0,.5,1,1.5,2,3,4,6],device="cuda")
-    values=lut[(codes&7).long()]*torch.where(codes<8,1.,-1.)
-    sa=torch.ones(m,(k+127)//128,device="cuda")
-    sb=torch.ones(n,k//32,device="cuda")
-    sa[-1,0]=.7
-    sb[1,-1]=-.3
-    bias=torch.randn(1,n,device="cuda")
-    for width in (128,130):
+    lut=torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6], device="cuda")
+    values=lut[(codes&7).long()]*torch.where(codes<8, 1., -1.)
+    sa=torch.ones(m, (k+127)//128, device="cuda")
+    sb=torch.ones(n, k//32, device="cuda")
+    sa[-1, 0]=.7
+    sb[1, -1]=-.3
+    bias=torch.randn(1, n, device="cuda")
+    for width in (128, 130):
         # Keep the transpose dense, including a partial 64-row/64-column tile.
         b=w[:width//2].T.contiguous().T
-        out=torch.empty(m,width,device="cuda")
-        dg.fp8_fp4_gemm_nt((x,sa),(b,sb[:width]),out,c=bias[:,:width].contiguous(),
-                           recipe_a=(1,128),recipe_b=(1,32))
-        a_ref=x.cpu().double()*sa.cpu().double().repeat_interleave(128,1)[:,:k]
-        b_ref=values[:width].cpu().double()*sb[:width].cpu().double().repeat_interleave(32,1)
-        ref=a_ref@b_ref.T+bias[:,:width].cpu().double()
-        torch.testing.assert_close(out.cpu().double(),ref,rtol=2e-4,atol=5e-4)
+        out=torch.empty(m, width, device="cuda")
+        dg.fp8_fp4_gemm_nt((x, sa), (b, sb[:width]), out, c=bias[:, :width].contiguous(),
+                           recipe_a=(1, 128), recipe_b=(1, 32))
+        a_ref=x.cpu().double()*sa.cpu().double().repeat_interleave(128, 1)[:, :k]
+        b_ref=values[:width].cpu().double()*sb[:width].cpu().double().repeat_interleave(32, 1)
+        ref=a_ref@b_ref.T+bias[:, :width].cpu().double()
+        torch.testing.assert_close(out.cpu().double(), ref, rtol=2e-4, atol=5e-4)

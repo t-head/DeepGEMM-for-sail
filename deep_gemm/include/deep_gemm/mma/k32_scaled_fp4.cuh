@@ -14,14 +14,14 @@ __device__ __forceinline__ void accumulate_k32_fp4(
     const auto broadcast_half = [](uint32_t word) { return (word & 0x00ff00ffu)*0x101u; };
     const uint32_t a_scales = a_scale | (a_scale << 16);
     float lo[8], hi[8];
-    Native::fma(lo[0],lo[1],lo[2],lo[3],lo[4],lo[5],lo[6],lo[7],
-                a_low,a_low,0,0,b0_low,0,b1_low,0,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,
-                broadcast_half(a_scales),broadcast_half(b_scales),0u,0u);
-    Native::fma(hi[0],hi[1],hi[2],hi[3],hi[4],hi[5],hi[6],hi[7],
-                0,0,a_high,a_high,0,b0_high,0,b1_high,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,
-                broadcast_half(a_scales >> 8),broadcast_half(b_scales >> 8),0u,0u);
+    Native::fma(lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+                a_low, a_low, 0, 0, b0_low, 0, b1_low, 0, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
+                broadcast_half(a_scales), broadcast_half(b_scales), 0u, 0u);
+    Native::fma(hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7],
+                0, 0, a_high, a_high, 0, b0_high, 0, b1_high, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
+                broadcast_half(a_scales >> 8), broadcast_half(b_scales >> 8), 0u, 0u);
     #pragma unroll
     for (int i=0; i<8; ++i)
-        accum[i] = __fadd_rn(__fadd_rn(accum[i],lo[i]),hi[i]);
+        accum[i] = __fadd_rn(__fadd_rn(accum[i], lo[i]), hi[i]);
 }
 }  // namespace deep_gemm::dense_fused
