@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include <cutlass/arch/arch.h>
 #include <cutlass/arch/memory_ppu.h>
@@ -476,15 +477,17 @@ struct Mainloop {
     __device__ __forceinline__ void progress() const {}
   };
 
+  struct NoDrain {};
+
   /// Run the whole K-pipeline for one output tile: prologue + mainloop.
-  template <class Progress = NoProgress>
+  template <typename Progress = NoProgress, typename Drain = NoDrain>
   static __device__ __forceinline__ void run(
       Params const& params,
       char* smem,
       int warp_id, int warp_row, int warp_col, int warp_k,
       int m_offset, int n_offset,
       float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
-      Progress const& progress = Progress{}) {
+      const Progress& progress = {}, Drain on_stage_release = {}) {
 
     int total_k_tiles = math::ceil_div(params.K, BLOCK_K);
 
@@ -518,22 +521,49 @@ struct Mainloop {
     uint32_t a_reg[2][kMmasPerWarpM][4];
     uint32_t b_reg[2][kMmasPerWarpN][4];
 
-    for (int k_iter = 0; k_iter < total_k_tiles; ++k_iter) {
-      bool issue_g2s = (k_tile_to_load < total_k_tiles);
-      int next_read_stage = (read_stage + 1 >= STAGES) ? 0 : read_stage + 1;
+    if constexpr (std::is_same_v<Drain, NoDrain>) {
+      for (int k_iter = 0; k_iter < total_k_tiles; ++k_iter) {
+        const bool issue_g2s = k_tile_to_load < total_k_tiles;
+        const int next_read_stage = read_stage + 1 >= STAGES ? 0 : read_stage + 1;
 
+        mma_tile(read_stage, warp_row, warp_col, warp_k, smem, accum,
+                 warp_id, issue_g2s,
+                 smem_a + read_stage * BLOCK_M * BLOCK_K,
+                 smem_b + read_stage * BLOCK_N * BLOCK_K,
+                 params, m_offset, n_offset, k_tile_to_load * BLOCK_K,
+                 k_iter > 0, next_read_stage, a_reg, b_reg);
+        progress.progress();
+
+        if (issue_g2s) ++k_tile_to_load;
+        if (++read_stage >= STAGES) read_stage = 0;
+      }
+    } else {
+      for (int k_iter = 0; k_iter + 1 < total_k_tiles; ++k_iter) {
+        const bool issue_g2s = k_tile_to_load < total_k_tiles;
+        const int next_read_stage = read_stage + 1 == STAGES ? 0 : read_stage + 1;
+
+        mma_tile(read_stage, warp_row, warp_col, warp_k, smem, accum,
+                 warp_id, issue_g2s,
+                 smem_a + read_stage * BLOCK_M * BLOCK_K,
+                 smem_b + read_stage * BLOCK_N * BLOCK_K,
+                 params, m_offset, n_offset, k_tile_to_load * BLOCK_K,
+                 k_iter > 0, next_read_stage, a_reg, b_reg);
+        progress.progress();
+
+        // The CTA has finished reading this stage. The next iteration commits
+        // any copies issued here before the final wait drains the pipeline.
+        if (issue_g2s) ++k_tile_to_load;
+        else on_stage_release(k_iter - (total_k_tiles - STAGES), read_stage);
+        read_stage = next_read_stage;
+      }
+      // Reuse the current stage for the unused lookahead. The next ring slot
+      // may already be receiving a residual copy.
       mma_tile(read_stage, warp_row, warp_col, warp_k, smem, accum,
-               warp_id, issue_g2s,
+               warp_id, false,
                smem_a + read_stage * BLOCK_M * BLOCK_K,
                smem_b + read_stage * BLOCK_N * BLOCK_K,
-               params, m_offset, n_offset, k_tile_to_load * BLOCK_K,
-               /*skip_preload=*/ (k_iter > 0),
-               /*next_stage=*/ next_read_stage,
-               a_reg, b_reg);
+               params, m_offset, n_offset, 0, true, read_stage, a_reg, b_reg);
       progress.progress();
-
-      if (issue_g2s) ++k_tile_to_load;
-      if (++read_stage >= STAGES) read_stage = 0;
     }
 
     cutlass::arch::cp_async_wait<0>();

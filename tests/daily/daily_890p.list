@@ -12,6 +12,7 @@ python ./tests/test_einsum.py
 python ./tests/test_gemv_dense.py
 python ./tests/run_deep_gemm.py --caselist ./tests/daily/dense_fused.list --require_supported
 python -m pytest -q ./tests/test_bf16_dense_bias.py
+python -m pytest -q ./tests/experimental/test_bf16_gemm_nt_with_add_norm.py
 python ./tests/test_hyperconnection.py
 python ./tests/test_mega_mhc.py
 python ./tests/test_w4a16.py

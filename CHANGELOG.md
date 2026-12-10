@@ -423,6 +423,7 @@ This is the first formal public release of DeepGEMM for PPU. The version identif
 - Packages the JIT headers, ACTLIZE dependencies, and shipped tuning configurations with the Python package.
 - Provides format- and caselist-driven correctness and profiling tools for dense, grouped, fused MoE, and attention workloads.
 
-## BF16 GEMM row bias on Zhenwu M890P
+## Dense projection APIs on Zhenwu M890P
 
 - `bf16_gemm_nt` accepts a contiguous row bias of shape `[1, N]` and adds it in FP32 before output conversion.
+- `experimental.bf16_gemm_nt_with_add_norm` on Zhenwu M890P.
