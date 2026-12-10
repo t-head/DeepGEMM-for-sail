@@ -165,7 +165,7 @@ struct BufferedBf16Epilogue {
 // Reuse the existing atoms, Params ABI and scheduler for arbitrary M tails
 // and vector-aligned N. Incomplete K rings restart instead of carrying a
 // prefetched prefix across the epilogue.
-template <int StaticM, int N, int K, int Stages>
+template <int N, int K, int Stages>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
     std::integral_constant<GemmType, GemmType::Normal>> {
@@ -214,9 +214,10 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     // With a full M tile or an odd number of M tiles, the scheduler's
     // final partial row is a standalone swizzle group. Keep the original
     // full-then-tail loop, avoiding per-tile geometry branches in this case.
-    constexpr bool linear_tail = StaticM >= 1024 &&
-        (StaticM % 256 == 0 || (((StaticM + 255) / 256) % 2 == 1 && StaticM % 256 <= 192));
-    if constexpr (kCarry && linear_tail) {
+    // M is a runtime parameter, so this geometry test runs per launch.
+    const bool linear_tail = p.M >= 1024 &&
+        (p.M % 256 == 0 || (((p.M + 255) / 256) % 2 == 1 && p.M % 256 <= 192));
+    if (kCarry && linear_tail) {
       bool ready = false;
       uint32_t ar[2][4][4], br[2][4][4];
       while (valid && m + 256 <= p.M) {

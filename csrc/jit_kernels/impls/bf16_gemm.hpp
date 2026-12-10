@@ -545,6 +545,8 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
 
 // LaunchRuntime caches a single include hash per Derived runtime. Keep the
 // specialized include graph separate from the unchanged legacy BF16 runtime.
+// Only N/K/stages are compile-time; M stays runtime so varying prefill sizes
+// share one kernel per (N, K, stages).
 class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime> {
 public:
     using Args = DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args;
@@ -554,23 +556,18 @@ public:
         int m, n, k, lda, ldb, ldd;
         DenseGemmTileSchedulerArguments scheduler;
     };
-    static int specialized_m(const Args& args) {
-        const int m = cute::get<0>(args.kernel_params.problem_shape);
-        return m >= 1024 ? m : 0;
-    }
     static auto compile_key(const Args& args) {
-        return std::make_tuple(specialized_m(args), cute::get<1>(args.kernel_params.problem_shape),
+        return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
             cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages);
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/bf16_buffered_output.cuh>
-using Kernel = deep_gemm::BufferedBf16Kernel<{5}, {0}, {1}, {2}>;
+using Kernel = deep_gemm::BufferedBf16Kernel<{0}, {1}, {2}>;
 static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 __global__ void {3}(typename Kernel::Params params) {{
   extern __shared__ char smem[];
-  if constexpr ({5} > 0) params.M={5};
   params.N={0}; params.K={1};
   params.lda={1}; params.ldb={1}; params.ldd={0};
   params.scheduler={{uint32_t(params.M),{0},{1},nullptr}};
@@ -578,7 +575,7 @@ __global__ void {3}(typename Kernel::Params params) {{
   kernel(params, smem);
 }}
 )", cute::get<1>(args.kernel_params.problem_shape), cute::get<2>(args.kernel_params.problem_shape),
-            args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params), specialized_m(args));
+            args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params));
     }
 };
 
