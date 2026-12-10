@@ -815,6 +815,7 @@ static bool gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         const auto& kernel = runtime->kernel;
         int blocks_per_cu = 0;
         HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
+        if (segmented_a && blocks_per_cu <= 0) return false;
         args.launch_args.grid_dim.x *= blocks_per_cu;
 
         DgProfParam dg_prof_params;

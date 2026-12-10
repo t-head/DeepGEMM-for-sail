@@ -10,6 +10,27 @@
 namespace deep_gemm::dense_fused {
 using BF16 = cutlass::bfloat16_t;
 
+// The tc02 BF16 MMA consumes pairs of adjacent K elements. A and B use
+// opposite register orders for the upper row half and the upper K half.
+template <bool IsB>
+__device__ __forceinline__ void load_bf16_fragment(const BF16* data, int rows, int k,
+    int row_start, int k_start, int lane, uint32_t (&fragment)[4]) {
+    constexpr int kHalfTile = 8;
+    constexpr int kLanesPerRow = 4;
+    const int row_base = row_start + lane / kLanesPerRow;
+    const int col_base = k_start + (lane % kLanesPerRow) * 2;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int row = row_base + (IsB ? i / 2 : i % 2) * kHalfTile;
+        const int col = col_base + (IsB ? i % 2 : i / 2) * kHalfTile;
+        fragment[i] = 0;
+        if (row < rows) {
+            const auto* pair = data + int64_t(row) * k + col;
+            fragment[i] = uint32_t(pair[0].raw()) | (uint32_t(pair[1].raw()) << 16);
+        }
+    }
+}
+
 // Reorder a 64x64 tile by moving full 32-bit words in both directions.
 // Each input word contains eight E2M1 rows or four E4M3 rows at one K.
 // Each output word contains the same number of K values at one row.
@@ -144,6 +165,65 @@ __device__ void block_gemm(BlockArgs p, int row0 = -1, int col_base = -1) {
         }
     }
 }
+// Read only logical FP8 bytes. This path handles storage offsets and scale
+// layouts that the native AIU GEMM cannot consume directly.
+template <bool ChannelWise>
+__device__ void segmented_fp8_gemm(SegmentedFp8Args p) {
+    using namespace segmented_fp8_config;
+    constexpr int kLanesPerRow = 4;
+    constexpr int kRegisters = 4;
+    constexpr int kOutputsPerLane = 8;
+    const int lane = threadIdx.x % kWarpThreads;
+    const int col_base = int(blockIdx.x) * kTileColumns + (threadIdx.x / kWarpThreads) * kMmaColumns;
+    if (col_base >= p.n) return;
+    const int input_row = lane / kLanesPerRow;
+    const int k_lane = (lane % kLanesPerRow) * kRegisters;
+    const int output_col = col_base + (lane % kLanesPerRow) * 2;
+    const int group_k = ChannelWise ? p.k : kBlockScaleK;
+
+    for (int64_t first = int64_t(blockIdx.y) * kMmaRows; first < p.m;
+         first += int64_t(gridDim.y) * kMmaRows) {
+        const int row_base = int(first);
+        float accum[kOutputsPerLane] = {};
+        for (int group = 0; group < p.k; group += group_k) {
+            float dot[kOutputsPerLane] = {};
+            for (int k = group; k < group + group_k; k += kMmaK) {
+                const auto* segment = p.a + int64_t(k / kSegmentK) * kSegmentStrideBytes;
+                const int k_in_segment = k % kSegmentK;
+                uint32_t a[kRegisters], b[kRegisters];
+                #pragma unroll
+                for (int r = 0; r < kRegisters; ++r) {
+                    a[r] = operand<false>(segment, p.pitch_a, row_base + input_row + kMmaRows / 2 * (r % 2),
+                                          p.m, k_in_segment + k_lane + kMmaK / 2 * (r / 2));
+                    b[r] = operand<false>(p.b, p.pitch_b, col_base + input_row + kMmaColumns / 2 * (r / 2),
+                                          p.n, k + k_lane + kMmaK / 2 * (r % 2));
+                }
+                cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
+                    dot[0], dot[1], dot[2], dot[3], dot[4], dot[5], dot[6], dot[7],
+                    a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],
+                    dot[0], dot[1], dot[2], dot[3], dot[4], dot[5], dot[6], dot[7]);
+            }
+            #pragma unroll
+            for (int r = 0; r < kOutputsPerLane; ++r) {
+                const int row = row_base + input_row + kMmaRows / 2 * (r / 2 % 2);
+                const int col = output_col + (r % 2) + kMmaColumns / 2 * (r / 4);
+                if (row < p.m && col < p.n) {
+                    const float scale = scale_at(p.sa, row, group) * scale_at(p.sb, col, group);
+                    if constexpr (ChannelWise) accum[r] = dot[r] * scale;
+                    else accum[r] = fmaf(dot[r], scale, accum[r]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < kOutputsPerLane; ++r) {
+            const int row = row_base + input_row + kMmaRows / 2 * (r / 2 % 2);
+            const int col = output_col + (r % 2) + kMmaColumns / 2 * (r / 4);
+            if (row < p.m && col < p.n)
+                static_cast<BF16*>(p.out)[row * p.pitch_d + col] = BF16(accum[r]);
+        }
+    }
+}
+
 // Packed per-row K32 scales: one scale-word load covers four MMA steps.
 // A lane owns two output rows and four columns for the entire K loop.
 __device__ __forceinline__ uint32_t scale_word(Scales s, int row, int kb) {

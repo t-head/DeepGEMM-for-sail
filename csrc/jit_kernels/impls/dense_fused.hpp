@@ -8,31 +8,42 @@
 #include <deep_gemm/impls/dense_fused_args.hpp>
 
 namespace deep_gemm::dense_fused {
-template <class Params, bool IsSegmentedRepack = false>
-struct DenseRuntime : LaunchRuntime<DenseRuntime<Params, IsSegmentedRepack>> {
+template <class Params>
+struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
     struct Args {
         LaunchArgs launch_args;
         const char* name;
         std::string function;
         Params params;
+        bool cooperative = false;
     };
     static std::string generate_impl(const Args& args) {
         constexpr const char* type = [] {
-            if constexpr (std::is_same_v<Params, RowArgs>) return "RowArgs";
+            if constexpr (std::is_same_v<Params, AddNormArgs>) return "AddNormArgs";
+            if constexpr (std::is_same_v<Params, SwiGLUArgs>) return "SwiGLUArgs";
+            if constexpr (std::is_same_v<Params, SegmentedFp8Args>) return "SegmentedFp8Args";
             if constexpr (std::is_same_v<Params, PrepareArgs>) return "PrepareArgs";
             if constexpr (std::is_same_v<Params, BlockArgs>) return "BlockArgs";
             if constexpr (std::is_same_v<Params, RepackArgs>) return "RepackArgs";
-            static_assert(std::is_same_v<Params, RowArgs> || std::is_same_v<Params, PrepareArgs> || std::is_same_v<Params, BlockArgs> || std::is_same_v<Params, RepackArgs>);
+            static_assert(std::is_same_v<Params, AddNormArgs> || std::is_same_v<Params, SwiGLUArgs> ||
+                          std::is_same_v<Params, SegmentedFp8Args> || std::is_same_v<Params, PrepareArgs> ||
+                          std::is_same_v<Params, BlockArgs> || std::is_same_v<Params, RepackArgs>);
         }();
+        if constexpr (std::is_same_v<Params, AddNormArgs>) {
+            return fmt::format(R"(
+#include <deep_gemm/experimental/bf16_gemm_nt_with_add_norm.cuh>
+using namespace deep_gemm::dense_fused;
+static_assert(sizeof(AddNormArgs) == {});
+extern "C" __global__ __launch_bounds__({}, 1) void {}(AddNormArgs p) {{
+    extern __shared__ __align__(128) char smem[];
+    deep_gemm::dense_fused::{}(p, smem);
+}}
+)", sizeof(Params), args.launch_args.block_dim.x, args.name, args.function);
+        }
         constexpr const char* bounds = "";
         const char* header = "deep_gemm/impls/dense_fused.cuh";
-        if constexpr (std::is_same_v<Params, RowArgs>)
-            header = args.function == "swiglu" || args.function == "vector_swiglu"
-                         ? "deep_gemm/experimental/bf16_gemm_nt_with_swiglu.cuh" : "deep_gemm/experimental/bf16_gemm_nt_with_add_norm.cuh";
-        if constexpr (IsSegmentedRepack) {
-            static_assert(std::is_same_v<Params, RepackArgs>);
-            header = "deep_gemm/experimental/fp8_gemm_nt_segmented_k256.cuh";
-        }
+        if constexpr (std::is_same_v<Params, SwiGLUArgs>)
+            header = "deep_gemm/experimental/bf16_gemm_nt_with_swiglu.cuh";
         return fmt::format(R"(
 #include <{}>
 using namespace deep_gemm::dense_fused;
@@ -40,12 +51,44 @@ static_assert(sizeof({}) == {});
 extern "C" __global__ {} void {}({} p) {{ deep_gemm::dense_fused::{}(p); }}
 )", header, type, sizeof(Params), bounds, args.name, type, args.function);
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, Args args) {
+        LaunchAttrHandle attr{};
+        if (args.cooperative) {
+#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
+            attr.id = hggcLaunchAttributeCooperative;
+            attr.val.cooperative = 1;
+#else
+            attr.id = HG_LAUNCH_ATTRIBUTE_COOPERATIVE;
+            attr.value.cooperative = 1;
+#endif
+            config.attrs = &attr;
+            config.numAttrs = 1;
+        }
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.params));
     }
     static auto compile_key(const Args& args) { return args.function; }
     static void run(const Args& args) {
-        DenseRuntime::launch(compiler->build_cached<DenseRuntime>(args.name, args), args);
+        const auto kernel = compiler->build_cached<DenseRuntime>(args.name, args);
+        if (args.cooperative && !is_compile_only()) {
+            auto limited = args;
+            int resident = 0;
+#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
+            DG_HGGC_RUNTIME_CHECK(hggcFuncSetAttribute(
+                kernel->kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, args.launch_args.smem_size));
+            DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
+                &resident, kernel->kernel, args.launch_args.block_dim.x, args.launch_args.smem_size));
+#else
+            DG_HGGC_DRIVER_CHECK(lazy_hgFuncSetAttribute(
+                kernel->kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, args.launch_args.smem_size));
+            DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
+                &resident, kernel->kernel, args.launch_args.block_dim.x, args.launch_args.smem_size));
+#endif
+            TORCH_CHECK(resident > 0, "No resident blocks for cooperative AddNorm");
+            limited.launch_args.grid_dim.x = std::min(limited.launch_args.grid_dim.x, unsigned(resident * get_num_sms()));
+            DenseRuntime::launch(kernel, limited);
+            return;
+        }
+        DenseRuntime::launch(kernel, args);
     }
 };
 

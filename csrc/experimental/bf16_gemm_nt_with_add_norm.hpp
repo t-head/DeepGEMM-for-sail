@@ -1,20 +1,25 @@
 #pragma once
 
-#include "../jit_kernels/impls/bf16_gemm.hpp"
 #include "../jit_kernels/impls/dense_fused.hpp"
 
 namespace deep_gemm::dense_fused {
 
 static void norm_project(const Tensor& a, const Tensor& b, const Tensor& d,
                          const Tensor& residual, const Tensor& gamma, const Addend& bias) {
-    constexpr int n = 1024;
-    const int k = bias ? 1024 : 2816;
+    using namespace add_norm_config;
+    constexpr int kProjectionKWithoutBias = 2816;
+    constexpr int kProjectionKWithBias = 1024;
+    constexpr unsigned kGemmInputAlignmentBytes = 16;
+    static_assert(kProjectionKWithoutBias % kTileK == 0 && kProjectionKWithBias % kTileK == 0);
+    const int k = bias ? kProjectionKWithBias : kProjectionKWithoutBias;
     check_board(a);
-    TORCH_CHECK(a.dim() == 2 && a.size(1) == k && b.sizes() == at::IntArrayRef({n, k}),
+    TORCH_CHECK(a.dim() == 2 && a.size(1) == k && b.sizes() == at::IntArrayRef({kOutputWidth, k}),
                 "Invalid projection shape");
     const auto m = a.size(0);
-    TORCH_CHECK(m <= INT_MAX/11 && d.sizes() == at::IntArrayRef({m, n}),
-                "Invalid output shape");
+    TORCH_CHECK(d.sizes() == at::IntArrayRef({m, kOutputWidth}), "Invalid output shape");
+    TORCH_CHECK(m <= INT_MAX, "Projection row count exceeds the int32 index range");
+    const auto row_tiles = ceil_div(m, int64_t(kTileRows));
+    TORCH_CHECK(row_tiles <= device_runtime->get_prop()->maxGridSize[0], "AddNorm exceeds the device grid.x limit");
     auto check_input = [&](const Tensor& t) {
         TORCH_CHECK(t.device() == a.device() && t.scalar_type() == torch::kBFloat16 && t.is_contiguous(),
                     "Projection tensors must be contiguous BF16 on the current device");
@@ -24,61 +29,84 @@ static void norm_project(const Tensor& a, const Tensor& b, const Tensor& d,
     {
         check_input(residual);
         check_input(gamma);
-        TORCH_CHECK(residual.sizes() == d.sizes() && gamma.numel() == n, "Invalid residual or gamma shape");
+        TORCH_CHECK(residual.sizes() == d.sizes() && gamma.numel() == kOutputWidth, "Invalid residual or gamma shape");
         TORCH_CHECK(!overlaps(residual, d) && !overlaps(residual, a) && !overlaps(residual, b) &&
                     !overlaps(residual, gamma) && !overlaps(d, gamma), "Overlapping norm buffers");
         if (bias) {
             check_input(*bias);
-            TORCH_CHECK(bias->numel() == n && !overlaps(*bias, d) && !overlaps(*bias, residual),
+            TORCH_CHECK(bias->numel() == kOutputWidth && !overlaps(*bias, d) && !overlaps(*bias, residual),
                         "Invalid or overlapping norm bias");
         }
     }
     if (!m) return;
-    const char* kind = bias ? "bias_add_norm" : "add_norm";
     const auto aligned = [](const Tensor& t, unsigned bytes) {
         return reinterpret_cast<uintptr_t>(t.data_ptr()) % bytes == 0;
     };
-    const bool vector_norm = aligned(residual, 8) && aligned(gamma, 8) && aligned(d, 8);
-    constexpr int bm = 128, bn = 128, bk = 64, wm = 64, wn = 32, stages = 2;
-    const auto projection_config = [=](int sms) {
-        return ConfigTuple{sms, bm, bn, bk, wm, wn, stages, {0, 0, 0}};
-    };
-    // Fixed K order and the same row reduction across prefixes and storage offsets.
-    if (heuristics_runtime->get_deterministic_algorithms()) {
-        const auto cfg = projection_config(get_num_sms());
-        const auto lhs = aligned(a, 16) ? a : a.clone();
-        const auto rhs = aligned(b, 16) ? b : b.clone();
-        auto product = torch::empty({m, n}, a.options().dtype(torch::kFloat));
-        bf16_gemm_impl<float>(lhs, rhs, product, int(m), n, k, cfg);
-        RowArgs args{product.data_ptr<float>(), bias ? bias->data_ptr() : nullptr,
-                     gamma.data_ptr(), residual.data_ptr(), d.data_ptr()};
-        const bool vector_io = vector_norm && (!bias || aligned(*bias, 8));
-        const auto fn = fmt::format("normalize_row<true, {}, {}>", bias.has_value(), vector_io);
-        DenseRuntime<RowArgs>::run({{dim3(m), dim3(256), 0}, kind, fn, args});
-        return;
+    const bool use_aiu = aligned(a, kGemmInputAlignmentBytes) && aligned(b, kGemmInputAlignmentBytes);
+    const bool vector_io = aligned(residual, kBf16VectorAlignmentBytes) &&
+                           aligned(gamma, kBf16VectorAlignmentBytes) && aligned(d, kBf16VectorAlignmentBytes);
+    const AddNormArgs args{a.data_ptr(), b.data_ptr(), bias ? bias->data_ptr() : nullptr,
+                           gamma.data_ptr(), residual.data_ptr(), d.data_ptr(), static_cast<int>(m), k};
+    if (use_aiu) {
+        constexpr int kWarpSize = 32;
+        constexpr int kTsmBytesPerCu = deep_gemm_adaptive::SMEM_SIZE;
+        // As in dense BF16 GEMM, a short K and multiple waves can amortize
+        // prefetching the next tile during the current tile's epilogue.
+        constexpr int kOverlapMaxK = 2048;
+        constexpr int kOverlapMinWaves = 3;
+        const int cus = get_num_sms();
+        constexpr int kDenseSmallMMaxRows = 512;
+        const auto groups = ceil_div(m, int64_t(kRowPartialTileM));
+        const auto partial_ctas = groups * kRowPartialCtas;
+        // Above the dense small-M region, both column tiles of each row group
+        // can exchange partials safely when all CTAs fit in one resident wave.
+        if (vector_io && m > kDenseSmallMMaxRows && partial_ctas <= cus) {
+            auto arrivals = torch::empty({groups}, a.options().dtype(torch::kInt));
+            auto partials = torch::empty({groups, kRowPartialCtas, kRowPartialTileM},
+                                         a.options().dtype(torch::kFloat));
+            auto partial_args = args;
+            partial_args.group_arrivals = reinterpret_cast<uint32_t*>(arrivals.data_ptr<int>());
+            partial_args.row_partials = partials.data_ptr<float>();
+            const auto fn = fmt::format("gemm_add_norm_row_partials<{}>", bias.has_value());
+            DenseRuntime<AddNormArgs>::run({{dim3(partial_ctas), dim3(kRowPartialThreads), kRowPartialSharedBytes},
+                bias ? "bias_add_norm_row_partials" : "add_norm_row_partials", fn, partial_args, true});
+            return;
+        }
+        int warp_k = 0;
+        const auto [sms, tile_m, tile_n, tile_k, warp_m, warp_n, stages, storage] =
+            deep_gemm_bf16_common::get_adaptive_configs_bf16(static_cast<int>(m), kOutputWidth, k, cus, &warp_k);
+        const int threads = (tile_m / warp_m) * (tile_n / warp_n) * (tile_k / warp_k) * kWarpSize;
+        const int shared_bytes = stages * (tile_m + tile_n) * tile_k * sizeof(uint16_t);
+        const int64_t tasks = ceil_div(m, int64_t(tile_m)) * ceil_div(kOutputWidth, tile_n);
+        if (k >= tile_k && tasks <= INT_MAX && m <= INT_MAX - (tile_m - 1) && shared_bytes <= kTsmBytesPerCu) {
+            const int resident_blocks = kTsmBytesPerCu / shared_bytes;
+            const int64_t blocks_per_wave = int64_t(cus) * resident_blocks;
+            const bool overlap_prologue = k <= kOverlapMaxK && tasks > kOverlapMinWaves * blocks_per_wave;
+            constexpr int kVectorAlignmentBytes = 8 * sizeof(uint16_t);
+            constexpr int kPrefetchBuffers = 2;
+            constexpr int kAiuPanelAlignmentBytes = 128;
+            const int warps = threads / kWarpSize;
+            const auto blocks = std::min(tasks, blocks_per_wave);
+            // Load gamma once per lane when the warp handles multiple rows.
+            const bool wide_io = m > blocks * warps && aligned(residual, kVectorAlignmentBytes) &&
+                                 aligned(gamma, kVectorAlignmentBytes) && aligned(d, kVectorAlignmentBytes);
+            const int norm_stage_bytes = kPrefetchBuffers * warps * kOutputWidth * sizeof(uint16_t);
+            const int64_t residual_bytes = m * kOutputWidth * sizeof(uint16_t);
+            // The short-K path benefits from overlapping copies once the residual
+            // streams beyond L2. GEMM has released its shared-memory pipeline.
+            const bool prefetch_rows = wide_io && aligned(residual, kAiuPanelAlignmentBytes) &&
+                                       k <= kOverlapMaxK && norm_stage_bytes <= shared_bytes &&
+                                       residual_bytes > device_runtime->get_prop()->l2CacheSize;
+            const auto fn = fmt::format("gemm_add_norm_cooperative<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
+                bias.has_value(), vector_io, tile_m, tile_n, tile_k, warp_m, warp_n, warp_k, stages, overlap_prologue, wide_io, prefetch_rows);
+            DenseRuntime<AddNormArgs>::run({{dim3(blocks), dim3(threads), shared_bytes},
+                bias ? "bf16_deep_gemm_cute_free_bias_add_norm" : "bf16_deep_gemm_cute_free_add_norm", fn, args, true});
+            return;
+        }
     }
-    // For prefill, keeping the GEMM's store minimal leaves more
-    // room for its mainloop. The row CTA consumes the FP32 projection in vectors.
-    const bool separate_norm = vector_norm && m >= 16 && (!bias || aligned(*bias, 8));
-    if (vector_norm && !separate_norm) {
-        const void* column_bias = bias ? bias->data_ptr() : nullptr;
-        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, residual, int(m), n, k, std::nullopt, column_bias, true);
-        RowArgs args{nullptr, nullptr, gamma.data_ptr(), residual.data_ptr(), d.data_ptr()};
-        DenseRuntime<RowArgs>::run({{dim3(m), dim3(128), 0}, kind, "normalize_row<false,false>", args});
-        return;
-    }
-    auto z = torch::empty({m, n}, a.options().dtype(torch::kFloat));
-    // Shapes, dtype, device, layout and disjoint output have been checked above.
-    bf16_gemm(a, b, z, int(m), n, k);
-    RowArgs args{z.data_ptr<float>(), bias ? bias->data_ptr() : nullptr, gamma.data_ptr(),
-                 residual.data_ptr(), d.data_ptr()};
-    if (separate_norm) {
-        DenseRuntime<RowArgs>::run({{dim3(m), dim3(256), 0}, kind,
-            bias ? "normalize_row<true,true>" : "normalize_row<true,false>", args});
-        return;
-    }
-    DenseRuntime<RowArgs>::run({{dim3(m), dim3(256), 0}, kind,
-        bias ? "add_norm<true>" : "add_norm<false>", args});
+    const auto fn = fmt::format("gemm_add_norm<{}, {}, {}>", bias.has_value(), use_aiu, vector_io);
+    DenseRuntime<AddNormArgs>::run({{dim3(row_tiles), dim3(kThreads), kSharedBytes},
+                                  bias ? "bias_add_norm" : "add_norm", fn, args});
 }
 
 static void bf16_gemm_nt_with_add_norm(const Tensor& a, const Tensor& b,
