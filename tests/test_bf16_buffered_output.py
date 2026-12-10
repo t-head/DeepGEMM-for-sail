@@ -1,0 +1,285 @@
+"""General buffered BF16 overwrite, routing boundaries, and graph updates."""
+import os
+import ctypes
+import tempfile
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+import torch
+import deep_gemm as dg
+
+
+@pytest.fixture(autouse=True)
+def full_m890(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip('requires M890')
+    p = torch.cuda.get_device_properties(0)
+    if p.name != 'ZW-M890P' or p.multi_processor_count != 39:
+        pytest.skip('qualified full 39-CU M890 required')
+    old = dg.get_num_sms()
+    dg.set_num_sms(39)
+    monkeypatch.setenv('DG_BF16_ADAPTIVE', '1')
+    monkeypatch.setattr(torch.backends.cuda.matmul, 'allow_tf32', False)
+    try:
+        yield
+    finally:
+        dg.set_num_sms(old)
+
+
+def inputs(n, k, offset=64, m=27280):
+    torch.manual_seed(390)
+    a = torch.randn(m*k+offset, device='cuda', dtype=torch.bfloat16)[offset:].view(m,k)
+    b = torch.randn(n*k+offset, device='cuda', dtype=torch.bfloat16)[offset:].view(n,k)
+    return a,b
+
+
+def output(n, dtype=torch.bfloat16, offset=64, m=27280):
+    storage = torch.full((m*n+offset+64,), -123, device='cuda', dtype=dtype)
+    return storage, storage[offset:offset+m*n].view(m,n)
+
+
+def check(a, b, d, storage, offset=64):
+    assert torch.isfinite(d).all().item(), 'partial/no-op overwrite'
+    assert (storage[:offset] == -123).all().item()
+    assert (storage[offset+d.numel():] == -123).all().item()
+    bf = b.float()
+    numerator = torch.zeros((), device='cuda', dtype=torch.float64)
+    denominator = torch.zeros_like(numerator)
+    for lo in range(0,a.shape[0],256):
+        expected = (a[lo:lo+256].float() @ bf.T).to(d.dtype).float()
+        numerator += (d[lo:lo+256].float()-expected).square().sum(dtype=torch.float64)
+        denominator += expected.square().sum(dtype=torch.float64)
+    assert (numerator/denominator).sqrt().item() < (1e-4 if d.dtype == torch.float32 else .004)
+
+
+def route(a,b,d,buffered,configs=None):
+    # Some PPU profiler captures omit very short device events. Capture the
+    # actual launcher's existing diagnostic instead of accepting an empty trace.
+    dg.bf16_gemm_nt(a,b,d,configs=configs)
+    d.fill_(float('nan'))
+    libc = ctypes.CDLL(None)
+    previous = os.environ.get('show_log')
+    with tempfile.TemporaryFile() as log:
+        libc.fflush(None)
+        saved = os.dup(1)
+        try:
+            os.dup2(log.fileno(),1)
+            os.environ['show_log']='1'
+            dg.bf16_gemm_nt(a,b,d,configs=configs)
+            torch.cuda.synchronize()
+        finally:
+            libc.fflush(None)
+            os.dup2(saved,1)
+            os.close(saved)
+            if previous is None: os.environ.pop('show_log',None)
+            else: os.environ['show_log']=previous
+        log.seek(0)
+        launched = log.read().decode()
+    assert '[DenseGemm_BF16_' in launched, launched
+    assert ('[DenseGemm_BF16_Buffered:]' in launched) == buffered, launched
+
+
+def existing_output(a, b, d):
+    # A restricted CU budget selects the existing kernel for the same inputs.
+    old = dg.get_num_sms()
+    dg.set_num_sms(38)
+    try:
+        dg.bf16_gemm_nt(a, b, d)
+        return d.clone()
+    finally:
+        dg.set_num_sms(old)
+
+
+# Exercise both scheduler parities, M-tail boundaries, partial N tiles and
+# incomplete K rings at sizes eligible for automatic buffered dispatch.
+GENERAL_SHAPES = (
+    [(m, 1544, k)
+     for m in (3328, 3329, 3391, 3392, 3393, 3455, 3456, 3457,
+               3519, 3520, 3521, 3583, 3584, 3585, 3776, 3777)
+     for k in (192, 320, 1024)] +
+    [(4096, 1288, k) for k in (448, 512, 576, 640, 704, 768, 832, 896, 960, 1088)] +
+    [(27279, 3072, 1024), (27280, 3072, 1024), (27281, 3072, 1024),
+     (4096, 7168, 1024), (27280, 14344, 3072), (27280, 3080, 14336)]
+)
+
+
+@pytest.mark.parametrize('m,n,k', GENERAL_SHAPES)
+def test_buffered_general_shapes(m, n, k):
+    a,b = inputs(n,k,m=m)
+    storage,d = output(n,m=m)
+    baseline = existing_output(a, b, d)
+    route(a,b,d,True)
+    assert torch.equal(d,baseline), f'changed accumulation/rounding: {(m,n,k)}'
+    check(a,b,d,storage)
+
+
+@pytest.mark.parametrize('m,n,k', [(4096,1281,192),(4096,1288,128),(4096,1288,200)])
+def test_buffered_alignment_boundaries(m, n, k):
+    a,b = inputs(n,k,m=m)
+    storage,d = output(n,m=m)
+    route(a,b,d,False)
+    check(a,b,d,storage)
+
+
+@pytest.mark.parametrize('m,n,k,buffered', [
+    (129, 128, 256, False),
+    (64, 7168, 8192, False),
+    (4096, 7168, 16384, False),
+    (1025, 256, 1024, False),
+    (4096, 256, 1024, False),
+    (1025, 512, 1024, False),
+    (1025, 520, 1024, False),
+    (2048, 640, 1024, False),
+    (4096, 576, 2048, False),
+    (4096, 384, 4096, False),
+    (1025, 3072, 1024, False),
+    (3328, 1528, 1024, False),
+    (3328, 1536, 1024, True),
+    (12288, 576, 2048, False),
+    (12288, 760, 1024, False),
+    (12288, 768, 1024, True),
+])
+def test_buffered_automatic_performance_boundaries(m,n,k,buffered):
+    a,b = inputs(n,k,m=m)
+    storage,d = output(n,m=m)
+    baseline = existing_output(a, b, d) if buffered else None
+    route(a,b,d,buffered)
+    if baseline is not None:
+        assert torch.equal(d,baseline)
+    check(a,b,d,storage)
+
+
+@pytest.mark.parametrize('n,k', [(14336,3072),(3072,14336)])
+def test_buffered_overwrite_and_graph(n,k):
+    a,b = inputs(n,k)
+    storage,d = output(n)
+    baseline = existing_output(a, b, d)
+    route(a,b,d,True)
+    assert torch.equal(d,baseline), 'changed BF16 accumulation/rounding'
+    check(a,b,d,storage)
+    # New content, nondefault stream, reused storage and a repeated graph.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        dg.bf16_gemm_nt(a,b,d)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        dg.bf16_gemm_nt(a,b,d)
+    for _ in range(2):
+        a.mul_(.5); b.add_(.25); d.fill_(float('nan'))
+        graph.replay()
+        check(a,b,d,storage)
+
+
+@pytest.mark.parametrize('kind', ['fp32','unaligned_d','explicit','cu_limit','adaptive_off'])
+def test_buffered_bypasses(kind,monkeypatch):
+    a,b = inputs(3072,14336)
+    offset = 1 if kind == 'unaligned_d' else 64
+    dtype = torch.float32 if kind == 'fp32' else torch.bfloat16
+    storage,d = output(3072,dtype,offset)
+    configs = (39,256,256,64,64,64,4,(0,0,0)) if kind == 'explicit' else None
+    if kind == 'cu_limit': dg.set_num_sms(38)
+    if kind == 'adaptive_off': monkeypatch.setenv('DG_BF16_ADAPTIVE','0')
+    route(a,b,d,False,configs)
+    check(a,b,d,storage,offset)
+    if dtype == torch.float32:
+        assert not torch.equal(d,d.bfloat16().float()), 'FP32 output was rounded to BF16'
+
+
+def test_buffered_lut_precedence(tmp_path):
+    # The LUT is initialized once per process, so use a fresh worker with the
+    # override present before its first call. Its smaller tile must take priority.
+    (tmp_path/'ZW-M890P_bf16_densegemm.lut').write_text('27280 3072 14336 128 256 64 32 64 3\n')
+    env = dict(os.environ,SAIL_DEEPGEMM_LUT_PATH=str(tmp_path))
+    subprocess.run([sys.executable,str(Path(__file__).resolve()),'--lut-worker'],env=env,check=True)
+
+
+def test_buffered_cache_order_independent(tmp_path):
+    manifests=[]
+    for order in ('normal_first','buffered_first'):
+        cache=tmp_path/order
+        env=dict(os.environ,DG_JIT_CACHE_DIR=str(cache))
+        env.pop('SAIL_DEEPGEMM_LUT_PATH', None)
+        subprocess.run([sys.executable,str(Path(__file__).resolve()),'--cache-worker',order],
+                       env=env,check=True)
+        sources={x.parent.name:dict(sha256=hashlib.sha256(x.read_bytes()).hexdigest(),
+                                   includes=x.read_text().splitlines()[0])
+                 for x in (cache/'cache').glob('kernel.*/kernel.cu')}
+        assert len(sources)==2, sources
+        # A runtime caches its include hash once: the two different include
+        # graphs must have independent hashes regardless of which call is first.
+        assert len({x['includes'] for x in sources.values()})==2, sources
+        manifests.append(sources)
+    assert manifests[0]==manifests[1], 'JIT dependency keys depend on call order'
+
+
+POLICY_ASSERTIONS = '''
+using deep_gemm_bf16_common::buffered_output_stages;
+static_assert(buffered_output_stages(27280,14336,3072,39,39,true,true) == 3);
+static_assert(buffered_output_stages(27280,3072,14336,39,39,true,true) == 4);
+static_assert(buffered_output_stages(27280,14336,3072,38,39,true,true) == 0);
+static_assert(buffered_output_stages(27280,14336,3072,39,40,true,true) == 0);
+static_assert(buffered_output_stages(27280,14336,3072,39,39,false,true) == 0);
+static_assert(buffered_output_stages(27280,14336,3072,39,39,true,false) == 0);
+constexpr bool general_shapes_supported() {
+    for (int m = 1; m <= 1025; m += 17)
+        for (int n : {8, 256, 264, 3072, 14344})
+            for (int k = 192; k <= 2048; k += 64)
+                if (!buffered_output_stages(m,n,k,39,39,true,true)) return false;
+    return true;
+}
+static_assert(general_shapes_supported());
+static_assert(buffered_output_stages(0,256,192,39,39,true,true) == 0);
+static_assert(buffered_output_stages(256,255,192,39,39,true,true) == 0);
+static_assert(buffered_output_stages(256,256,128,39,39,true,true) == 0);
+static_assert(buffered_output_stages(256,256,193,39,39,true,true) == 0);
+using deep_gemm_bf16_common::buffered_output_automatic;
+static_assert(buffered_output_automatic(27279,14344,3072));
+static_assert(buffered_output_automatic(4096,7168,1024));
+static_assert(!buffered_output_automatic(1025,256,1024));
+static_assert(!buffered_output_automatic(4096,256,1024));
+static_assert(!buffered_output_automatic(1025,512,1024));
+static_assert(!buffered_output_automatic(1025,520,1024));
+static_assert(!buffered_output_automatic(2048,640,1024));
+static_assert(!buffered_output_automatic(4096,576,2048));
+static_assert(!buffered_output_automatic(1025,3072,1024));
+static_assert(!buffered_output_automatic(3328,1528,1024));
+static_assert(buffered_output_automatic(3328,1536,1024));
+static_assert(!buffered_output_automatic(12288,576,2048));
+static_assert(!buffered_output_automatic(12288,760,1024));
+static_assert(buffered_output_automatic(12288,768,1024));
+static_assert(buffered_output_stages(1025,512,1024,39,39,true,true) == 4);
+static_assert(!buffered_output_automatic(129,128,256));
+static_assert(!buffered_output_automatic(64,7168,8192));
+static_assert(!buffered_output_automatic(4096,7168,16384));
+'''
+
+
+def test_buffered_policy_compile_time_assertions(tmp_path):
+    header = (Path(__file__).resolve().parents[1] /
+              'csrc/jit_kernels/heuristics/bf16_buffered_output.hpp')
+    source = tmp_path / 'bf16_buffered_policy.cpp'
+    source.write_text(f'#include <initializer_list>\n#include "{header}"\n' + POLICY_ASSERTIONS)
+    subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-pedantic', '-fsyntax-only',
+                    str(source)], check=True)
+
+
+if __name__ == '__main__':
+    torch.backends.cuda.matmul.allow_tf32 = False
+    dg.set_num_sms(39)
+    a,b = inputs(3072,14336)
+    storage,d = output(3072)
+    if sys.argv[1:] == ['--lut-worker']:
+        route(a,b,d,False)
+        check(a,b,d,storage)
+    else:
+        assert sys.argv[1] == '--cache-worker'
+        budgets = (38, 39) if sys.argv[2] == 'normal_first' else (39, 38)
+        for budget in budgets:
+            dg.set_num_sms(budget)
+            dg.bf16_gemm_nt(a,b,d)
+        torch.cuda.synchronize()

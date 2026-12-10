@@ -33,6 +33,14 @@ DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1,configs:[20,64,64,64,16,16,2]
 
 # --- DenseGemm / bf16 ---
+# Qualified full-CU buffered output plans, including the 144-row M tail.
+DenseGemm,data_type:bf16,m:27280,n:14336,k:3072
+DenseGemm,data_type:bf16,m:27280,n:3072,k:14336
+# Buffered output boundaries: full/partial M tiles, partial N tile, incomplete K ring.
+DenseGemm,data_type:bf16,m:3328,n:1544,k:1024
+DenseGemm,data_type:bf16,m:3329,n:1544,k:1024
+DenseGemm,data_type:bf16,m:3728,n:1544,k:1024
+DenseGemm,data_type:bf16,m:3328,n:1544,k:320
 # Small M with N/K tails, retained from the legacy shape sweep.
 DenseGemm,data_type:bf16,m:64,n:2112,k:576
 DenseGemm,data_type:bf16,m:2048,n:4096,k:7168
