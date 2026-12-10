@@ -26,7 +26,52 @@ def check_row_bias(m, n, k, fp32=False, *, check_accuracy=True):
     assert error.item() < 1e-5, (m, n, k, error.item())
 
 
-def check_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True, *, check_accuracy=True):
+def packed_operand(rows, k, fp4, gran=32, *, scale_rows=1, packed=True):
+    """Builds raw quantized data and packed scales together with a reference
+    operand.
+
+    Args:
+        rows: Number of logical operand rows.
+        k: Logical reduction length in elements.
+        fp4: Whether to encode two E2M1 values per byte instead of one E4M3.
+        gran: Number of K elements sharing each scale.
+        scale_rows: Number of rows sharing each scale.
+        packed: Whether to store scales as packed UE8M0 rather than FP32.
+
+    Returns:
+        A pair containing (quantized data, packed scales) and the corresponding
+        scaled FP32 matrix.
+    """
+    # Vary exponents across both rows and K groups to expose lane/scale swaps.
+    device = "cuda"
+    groups = (k + gran - 1) // gran
+    scales_rows = (rows + scale_rows - 1) // scale_rows
+    exps = torch.randint(124, 131, (scales_rows, groups), device=device, dtype=torch.int32)
+    scales = torch.exp2((exps - 127).float())
+    if packed:
+        cols = (groups + 3) // 4
+        padded = torch.nn.functional.pad(exps, (0, 4 * cols - groups), value=127)
+        word = torch.zeros((scales_rows, cols), device=device, dtype=torch.int32)
+        for i in range(4):
+            word |= padded[:, i::4] << (i * 8)
+        sf = torch.empty_strided(word.shape, (1, max(4, (scales_rows + 3) // 4 * 4)),
+                                 dtype=word.dtype, device=device)
+        sf.copy_(word)
+    else:
+        sf = scales
+    if fp4:
+        bits = torch.randint(0, 16, (rows, k), device=device, dtype=torch.int32)
+        lut = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6], device=device)
+        decoded = lut[(bits & 7).long()] * torch.where(bits < 8, 1., -1.)
+        q = (bits[:, ::2] | (bits[:, 1::2] << 4)).to(torch.int8)
+    else:
+        q = torch.randn(rows, k, device=device).to(torch.float8_e4m3fn)
+        decoded = q.float()
+    return (q, sf), decoded * scales.repeat_interleave(scale_rows, 0).repeat_interleave(gran, 1)[:rows, :k]
+
+
+def check_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True, *, check_accuracy=True,
+               a_scales=(1, 32, True), b_scales=(1, 32, True)):
     """Runs one dense operator case and optionally checks its output and side
     effects.
 
@@ -47,24 +92,35 @@ def check_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True, *, ch
     size_n = n // 2 if kind == "swiglu" else n
     out = torch.empty(m, size_n, device="cuda", dtype=torch.float32 if fp32 else torch.bfloat16)
     bias = torch.randn(1, n, device="cuda", dtype=out.dtype)
-    a = torch.randn(m, k, **opts)
-    b = torch.randn(n, k, **opts)
-    z = a.float() @ b.float().T
-    if kind == "swiglu":
-        run = lambda: dg.experimental.bf16_gemm_nt_with_swiglu(a, b, out)
-        g, u = z.chunk(2, dim=1)
-        ref = torch.nn.functional.silu(g) * u
+    if kind == "raw_scaled_gemm":
+        ar, ak, ap = a_scales
+        br, bk, bp = b_scales
+        a, x = packed_operand(m, k, a4, ak, scale_rows=ar, packed=ap)
+        b, w = packed_operand(n, k, b4, bk, scale_rows=br, packed=bp)
+        run = lambda: dg.fp8_fp4_gemm_nt(a, b, out, c=bias if with_c else None,
+                                        recipe_a=(ar, ak), recipe_b=(br, bk))
+        ref = x @ w.T
+        if kind == "raw_scaled_gemm" and with_c:
+            ref += bias.float()
     else:
-        assert kind in ("add_norm", "bias_add_norm")
-        residual = torch.randn_like(out)
-        gamma = torch.randn(n, **opts)
-        if kind == "add_norm":
-            run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
+        a = torch.randn(m, k, **opts)
+        b = torch.randn(n, k, **opts)
+        z = a.float() @ b.float().T
+        if kind == "swiglu":
+            run = lambda: dg.experimental.bf16_gemm_nt_with_swiglu(a, b, out)
+            g, u = z.chunk(2, dim=1)
+            ref = torch.nn.functional.silu(g) * u
         else:
-            run = lambda: dg.experimental.bf16_gemm_nt_with_bias_add_norm(a, b, bias[0], gamma, residual, out)
-            z += bias.float()
-        r = (z + residual.float()).bfloat16()
-        ref = r.float() * torch.rsqrt(r.float().square().mean(-1, keepdim=True) + 1e-6) * gamma.float()
+            assert kind in ("add_norm", "bias_add_norm")
+            residual = torch.randn_like(out)
+            gamma = torch.randn(n, **opts)
+            if kind == "add_norm":
+                run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
+            else:
+                run = lambda: dg.experimental.bf16_gemm_nt_with_bias_add_norm(a, b, bias[0], gamma, residual, out)
+                z += bias.float()
+            r = (z + residual.float()).bfloat16()
+            ref = r.float() * torch.rsqrt(r.float().square().mean(-1, keepdim=True) + 1e-6) * gamma.float()
 
     run()
     if not check_accuracy:
@@ -97,9 +153,14 @@ def run_checkin(fields, *, check_accuracy=True):
         check_accuracy: Whether to compare the device output with the reference.
     """
     torch.backends.cuda.matmul.allow_tf32 = False
+    def scales(operand):
+        return (int(fields.get(f"{operand}_scale_rows", 1)), int(fields.get(f"{operand}_scale_k", 32)),
+                bool(int(fields.get(f"{operand}_scale_packed", 1))))
+
     check_case(fields["variant"], int(fields["m"]), int(fields["n"]), int(fields["k"]),
                bool(int(fields.get("a4", 0))), bool(int(fields.get("b4", 0))),
-               bool(int(fields.get("fp32_out", 0))), bool(int(fields.get("with_c", 1))), check_accuracy=check_accuracy)
+               bool(int(fields.get("fp32_out", 0))), bool(int(fields.get("with_c", 1))),
+               check_accuracy=check_accuracy, a_scales=scales("a"), b_scales=scales("b"))
 
 
 def check_norm_graph_replay(with_bias):

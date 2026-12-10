@@ -15,6 +15,7 @@ python -m pytest -q ./tests/test_bf16_dense_bias.py
 python -m pytest -q ./tests/experimental/test_bf16_gemm_nt_with_add_norm.py
 python -m pytest -q ./tests/experimental/test_bf16_gemm_nt_with_bias_add_norm.py
 python -m pytest -q ./tests/experimental/test_bf16_gemm_nt_with_swiglu.py
+python -m pytest -q ./tests/test_fp8_fp4_dense_bias.py
 python ./tests/test_hyperconnection.py
 python ./tests/test_mega_mhc.py
 python ./tests/test_w4a16.py

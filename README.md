@@ -160,6 +160,13 @@ The wrapper accepts only these five arguments and returns BF16 by default
 or FP32 when requested. No external workspace is accepted. The native
 `deep_gemm.bf16xfp32_gemm_nt` additionally accepts optional `configs`.
 
+On Zhenwu M890P, `fp8_gemm_nt` accepts the same row bias for E4M3FN inputs.
+The raw `fp8_fp4_gemm_nt` entry and its NN, TN and TT wrappers accept `(values, scales)`
+pairs and write BF16 or FP32 output. Pass `c=None`, a row bias or a full-matrix
+addend. FP32 scale factors apply directly. Packed UE8M0 scales store four K groups
+per int32 word. Scale groups span 32 or 128 elements along K. The raw entry
+requires the default `alpha=None` and `epilogue=None`.
+
 #### Experimental dense projections (M890P)
 
 These `deep_gemm.experimental` functions write to caller-provided output buffers
@@ -962,7 +969,6 @@ For API compatibility with the upstream DeepGEMM, some symbols are exported by `
 
 - K-axis grouped GEMMs: `k_grouped_fp8_gemm_nt_contiguous`, `k_grouped_fp8_gemm_tn_contiguous`
 - M-grouped NN contiguous: `m_grouped_fp8_gemm_nn_contiguous`
-- FP8xFP4 dense GEMMs: `fp8_fp4_gemm_nt`, `fp8_fp4_gemm_nn`, `fp8_fp4_gemm_tn`, `fp8_fp4_gemm_tt`
 - FP8xFP4 M-grouped GEMMs: `m_grouped_fp8_fp4_gemm_nt_contiguous`, `m_grouped_fp8_fp4_gemm_nn_contiguous`, `m_grouped_fp8_fp4_gemm_nt_masked`
 - `fp8_gemm_nt_skip_head_mid`
 
