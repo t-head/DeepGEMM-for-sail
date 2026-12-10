@@ -106,4 +106,27 @@ struct RepackArgs {
     uint8_t* output;
     int rows, k;
 };
+namespace segmented_fp8_config {
+inline constexpr int kSegmentK = 256;
+inline constexpr int kSegmentStrideBytes = 384;
+inline constexpr int kBlockScaleK = 128;
+inline constexpr int kBRowsPerBlockScale = 128;
+inline constexpr int kMmaRows = 16;
+inline constexpr int kMmaColumns = 16;
+inline constexpr int kMmaK = 32;
+inline constexpr int kWarpsPerBlock = 4;
+inline constexpr int kWarpThreads = 32;
+inline constexpr int kTileColumns = kMmaColumns * kWarpsPerBlock;
+inline constexpr int kThreads = kWarpThreads * kWarpsPerBlock;
+}  // namespace segmented_fp8_config
+
+struct SegmentedFp8Args {
+    const uint8_t* a;
+    const uint8_t* b;
+    Scales sa, sb;
+    void* out;
+    int64_t pitch_a, pitch_b, pitch_d;
+    int m, n, k;
+};
+
 }  // namespace deep_gemm::dense_fused

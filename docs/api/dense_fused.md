@@ -31,3 +31,9 @@ Raw scales are packed UE8M0 or FP32, with K32 or K128 groups. A shared recipe sp
 ### Packed FP4 operands
 
 The raw entry also accepts signed `int8` packed E2M1 operands. Each byte holds two consecutive K elements, so logical K is twice the last dimension of an FP4 operand. Either or both operands can be packed FP4. The NT entry requires unit byte stride along K for these packed operands. The existing unsigned-byte W4FA8 API keeps its separate preprocessed-weight contract. The profiling flags `a4` and `b4` select operand encoding during replay. Replay does not reproduce the original exponent values. The numerical suite separately covers exceptional scales that dispatch through the repair path.
+
+## Segmented FP8 GEMM
+
+`experimental.fp8_gemm_nt_segmented_k((a, sa), (b, sb), d)` uses E4M3FN A with shape `[M,1,256]` and strides `(384,384,1)`. B is contiguous E4M3FN `[N,256]` and D is contiguous BF16 `[M,N]`, disjoint from all inputs. A and B use the same FP32 scale scheme. Channel-wise scaling uses `sa[M,1]` and `sb[N,1]` over the complete K dimension. Block-wise scaling uses `sa[M,2]` and `sb[ceil(N/128),2]`, with K128 groups and 128 B rows per scale. Empty M or N performs no work.
+
+The upstream `fp8_gemm_nt_segmented_k256` supports multiple segments and packed UE8M0. The M890P entry supports the fixed K256 FP32-scale contract above. Aligned operands with contiguous K-major or MN-major A scales use the native strided-input FP8 pipeline and read the scales in place. The fallback reads logical bytes directly in the GEMM kernel. Both paths write the caller's existing D. The `DenseFused` variant records which scale scheme to reconstruct. Workload replay does not preserve a particular storage offset or scale value.

@@ -123,11 +123,12 @@ __global__ void computeBlockInfoKernel(
     }
 };
 
-class FP8GemmRuntime final : public LaunchRuntime<FP8GemmRuntime> {
+template <bool ScaleAKMajor>
+class FP8GemmRuntimeT final : public LaunchRuntime<FP8GemmRuntimeT<ScaleAKMajor>> {
 public:
     using ScaleGranularityShape = cute::Shape<cute::_1, cute::_128, cute::_128>;
     using ScaleConfig =
-        decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, false, true>(
+        decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, ScaleAKMajor, true>(
             ScaleGranularityShape{}));
     using LayoutSFA = decltype(ScaleConfig::deduce_layoutSFA()); // Layout type for SFA matrix operand
     using LayoutSFB = decltype(ScaleConfig::deduce_layoutSFB());
@@ -242,7 +243,7 @@ public:
                                info.block_m, info.block_n, info.block_k, info.num_groups,
                                info.warp_m, info.warp_n, info.num_stages, info.gemm_type,
                                info.kernel_strategy, info.enable_sbo_overlap,
-                               info.kernel_name, args.launch_args.smem_size);
+                               info.kernel_name, args.launch_args.smem_size, ScaleAKMajor);
     }
 
     static std::string generate_impl(const Args& args, const char* header = "deep_gemm/impls/fp8_gemm.cuh",
@@ -278,7 +279,7 @@ static constexpr KernelStrategy kKernelStrategy = KernelStrategy::{10}; //Defaul
 static constexpr bool kEnableSboOverlap = {11};
 
 using ScaleGranularityShape = cute::Shape<cute::_1,{20},cute::_128>;
-using ScaleConfig         = decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, false, true>(ScaleGranularityShape{{}}));
+using ScaleConfig         = decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, {22}, true>(ScaleGranularityShape{{}}));
 using LayoutSFA           = decltype(ScaleConfig::deduce_layoutSFA());                     // Layout type for SFA matrix operand
 using LayoutSFB           = decltype(ScaleConfig::deduce_layoutSFB());
 static constexpr bool kUseNStageKernel = SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * KernelAiuMultistageOnN::N_EXPAND) == 0)
@@ -373,6 +374,7 @@ using GemmKernel = {19}<
   kUseNStageKernel
 >;
 static_assert(GemmKernel::SharedStorageSize == {17}, "FP8 shared storage size differs from host");
+static_assert(sizeof(typename CollectiveEpilogue::Params) == {21}, "FP8 epilogue ABI differs from host");
 
 // scale-A cp.async address keeps a 64-bit global address and a 32-bit shared
 // address, for 3 VREGs; A/B use the AIU load path.
@@ -399,7 +401,7 @@ __global__ void {12}(
             args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.num_stages, args.launch_info.gemm_type,
             args.launch_info.kernel_strategy, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_name,
             hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-            args.launch_args.smem_size, header, kernel, scale_n);
+            args.launch_args.smem_size, header, kernel, scale_n, sizeof(EpilogueArgs), ScaleAKMajor);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -409,12 +411,15 @@ __global__ void {12}(
 
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 
-inline FP8GemmRuntime::GemmArguments make_fp8_dense_gemm_args(
+using FP8GemmRuntime = FP8GemmRuntimeT<false>;
+
+template <typename Runtime = FP8GemmRuntime>
+inline typename Runtime::GemmArguments make_fp8_dense_gemm_args(
         const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
         const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
         const torch::Tensor& out, int m, int n, int k, int num_sms) {
     using Stride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
-    using ScaleConfig = FP8GemmRuntime::ScaleConfig;
+    using ScaleConfig = typename Runtime::ScaleConfig;
     const auto shape = cute::make_shape(m, n, k, 1);
     const auto sd = cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(m, n, 1));
     return {
@@ -432,10 +437,16 @@ inline FP8GemmRuntime::GemmArguments make_fp8_dense_gemm_args(
     };
 }
 
+template <bool ScaleAKMajor = false>
 static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
                      const torch::Tensor& rhs_scales, const torch::Tensor& out, const int& m, const int& n,
-                     const int& k, std::optional<ConfigTuple> configs = std::nullopt) {
-    auto lhs_scales_aligned = get_mn_major_tma_aligned_tensor(lhs_scales);
+                     const int& k, std::optional<ConfigTuple> configs = std::nullopt,
+                     std::optional<int64_t> lhs_row_stride = std::nullopt) {
+    using Runtime = FP8GemmRuntimeT<ScaleAKMajor>;
+    const auto scale_a = [&] {
+        if constexpr (ScaleAKMajor) return lhs_scales;
+        else return get_mn_major_tma_aligned_tensor(lhs_scales);
+    }();
     int num_sms = get_num_sms();
 
     ConfigTuple selected_config;
@@ -453,16 +464,21 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
 
     dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
     dim3 grid = get_grid_shape(num_sms_new);
-    const auto gemm_args = make_fp8_dense_gemm_args(lhs, lhs_scales_aligned, rhs, rhs_scales, out, m, n, k, num_sms_new);
+    auto gemm_args = make_fp8_dense_gemm_args<Runtime>(lhs, scale_a, rhs, rhs_scales, out, m, n, k, num_sms_new);
+    if (lhs_row_stride) {
+        const auto row_stride = lhs_row_stride.value();
+        cute::get<0>(gemm_args.mainloopargs.stride_A) = row_stride;
+        cute::get<2>(gemm_args.mainloopargs.stride_A) = m * row_stride;
+    }
 
-    FP8GemmRuntime::GemmKernelParams params = FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
+    const auto params = Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
-    auto args = FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
+    auto args = typename Runtime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
                                                      "Normal", "Default", "fp8_deep_gemm", false},
                                      .launch_args = {grid, block, SMSIZE},
                                      .kernel_params = params};
 
-    const auto& runtime = compiler->build_cached<FP8GemmRuntime>("fp8_deep_gemm", args);
+    const auto& runtime = compiler->build_cached<Runtime>("fp8_deep_gemm", args);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
     HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
@@ -474,7 +490,7 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP8GemmRuntime::launch(runtime, args);
+        Runtime::launch(runtime, args);
     }
 
     char* pEnv_params = std::getenv("show_log");

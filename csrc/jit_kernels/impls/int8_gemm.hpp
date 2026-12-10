@@ -234,6 +234,7 @@ using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     cutlass::epilogue::thread::LinearCombination<ElementC, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing>,
     cutlass::gemm::EpilogueDefault,
     IsAlignedN>;
+static_assert(sizeof(typename CollectiveEpilogue::Params) == {18}, "Dense A8W8 epilogue ABI differs from host");
 
 using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
 using GemmKernel = {16}<
@@ -274,7 +275,7 @@ __global__ void {10}(
                        is_aligned_n ? "true" : "false",
                        args.launch_info.kernel_name,
                        hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-                       header, kernel, min_blocks);
+                       header, kernel, min_blocks, sizeof(EpilogueArgs));
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -688,7 +689,8 @@ using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool,
 static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
                                      const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                      const torch::Tensor& out, const int& m, const int& n, const int& k,
-                                     std::optional<ConfigTuple> configs = std::nullopt) {
+                                     std::optional<ConfigTuple> configs = std::nullopt,
+                                     std::optional<int64_t> lhs_row_stride = std::nullopt) {
     TORCH_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous");
     if (m == 0) {
         return;
@@ -730,6 +732,11 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
 
     static constexpr bool kEnableMultistageOnN = false;
     auto stride_A = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, k, 1));
+    if (lhs_row_stride) {
+        const auto row_stride = lhs_row_stride.value();
+        cute::get<0>(stride_A) = row_stride;
+        cute::get<2>(stride_A) = m * row_stride;
+    }
     auto stride_B = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(n, k, 1));
     auto stride_D = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, n, 1));
 
