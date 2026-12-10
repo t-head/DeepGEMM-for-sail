@@ -2,6 +2,7 @@
 #include <deep_gemm/common/shared_fp8_params.cuh>
 #include <deep_gemm/impls/fp8_channelwise_mega_moe_gemm1_mma.cuh>
 #include <deep_gemm/epilogue/fp8_row_quant.cuh>
+#include <deep_gemm/impls/mega_moe_shared_fp8_native.cuh>
 
 namespace deep_gemm {
 // Reuse the native E4M3 A8W8 collective, including row/channel rescaling.
@@ -14,7 +15,8 @@ struct MegaMoESharedFP8 {
     using Mainloop = typename Cfg::CollectiveMainloop;
     using Tile = typename Cfg::TileShapeMNK;
     static constexpr int MaxThreadsPerBlock = Cfg::ThreadNum;
-    static constexpr int SharedStorageSize = sizeof(typename Mainloop::SharedStorage);
+    static constexpr int SharedStorageSize = Linear1 ? sizeof(typename Mainloop::SharedStorage) :
+        MegaMoESharedFP8Native<N, K, BM, BN, WM, WN, false, Activation, FastMath>::SharedStorageSize;
     static constexpr bool kFP8 = true;
 
     __device__ static void compute(const Params& p, int rows, int mb, int nb, char* smem) {
@@ -73,6 +75,10 @@ struct MegaMoESharedFP8 {
 
     template<int CopyBlocks = 0>
     __device__ static void run(const Params& p, uint32_t rows, char* smem) {
+        if constexpr (!Linear1) {
+            MegaMoESharedFP8Native<N, K, BM, BN, WM, WN, false, Activation, FastMath>::template run<CopyBlocks>(p, rows, smem);
+            return;
+        }
         if (blockIdx.x < CopyBlocks) return;
         constexpr uint32_t cols = (N + BN - 1) / BN;
         const uint32_t mtiles = (rows + BM - 1) / BM;

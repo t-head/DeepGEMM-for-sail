@@ -427,8 +427,12 @@ static void sm89_fp4_fp4_mega_moe(
             p.output = mega_buffer.shared_output.data(base);
             p.rows = num_tokens;
             const int shared_bm = l2_args.launch_info.warp_pipeline ? 256 : l2_args.launch_info.block_m;
+            const bool wide_shared = l2_args.shared_n == 5120 && l2_args.shared_k == 2304 &&
+                shared_bm == 256 && l2_args.launch_info.block_n == 256 &&
+                l2_args.launch_info.warp_m == 64 && l2_args.launch_info.warp_n == 64;
+            const int shared_bk = wide_shared ? 128 : 64;
             l2_args.launch_args.smem_size = std::max(l2_args.launch_args.smem_size,
-                (shared_bm + l2_args.launch_info.block_n) * 128 * 2);
+                (shared_bm + l2_args.launch_info.block_n) * shared_bk * 4);
         }
         l2_args.reduce_ids = mega_buffer.topk_idx.data<int64_t>(base);
         l2_args.reduce_weights = mega_buffer.topk_weights.data<float>(base);
