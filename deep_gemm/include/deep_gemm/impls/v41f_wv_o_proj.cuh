@@ -1,7 +1,7 @@
 #pragma once
 
 #include <deep_gemm/common/api_builtin.cuh>
-#if DG_PPU_HAS_SDK_23_API
+#if !DG_PPU_USE_LEGACY_SDK_API
 #include <sail/cooperative_groups.h>
 #else
 #include <cooperative_groups.h>

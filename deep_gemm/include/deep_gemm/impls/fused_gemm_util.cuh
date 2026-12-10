@@ -1,6 +1,6 @@
 #pragma once
 #include <deep_gemm/common/api_builtin.cuh>
-#if DG_PPU_HAS_SDK_23_API
+#if !DG_PPU_USE_LEGACY_SDK_API
 #include <sail/cub/block/block_scan.cuh>
 #include <sail/cub/block/block_reduce.cuh>
 #else

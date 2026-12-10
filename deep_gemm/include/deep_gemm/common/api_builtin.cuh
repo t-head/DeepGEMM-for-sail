@@ -1,14 +1,16 @@
 #pragma once
 
+// SDK 2.3 is the boundary of the BF16 builtin, CUB and cooperative-groups API rename:
+// 2.3 and later use the current spellings, older SDKs keep the legacy ones.
 #if defined(__HGGCCC_VER_MAJOR__) && defined(__HGGCCC_VER_MINOR__) && \
     (__HGGCCC_VER_MAJOR__ > 2 || \
      (__HGGCCC_VER_MAJOR__ == 2 && __HGGCCC_VER_MINOR__ >= 3))
-#define DG_PPU_HAS_SDK_23_API 1
+#define DG_PPU_USE_LEGACY_SDK_API 0
 #else
-#define DG_PPU_HAS_SDK_23_API 0
+#define DG_PPU_USE_LEGACY_SDK_API 1
 #endif
 
-#if DG_PPU_HAS_SDK_23_API
+#if !DG_PPU_USE_LEGACY_SDK_API
 #define DG_BF162FLOAT(...) __hg_bfloat162float(__VA_ARGS__)
 #define DG_BF1622FLOAT2(...) __hg_bfloat1622float2(__VA_ARGS__)
 #define DG_FLOATS2BF162_RN(...) __hg_floats2bfloat162_rn(__VA_ARGS__)
