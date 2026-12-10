@@ -217,68 +217,67 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     constexpr bool linear_tail = StaticM >= 1024 &&
         (StaticM % 256 == 0 || (((StaticM + 255) / 256) % 2 == 1 && StaticM % 256 <= 192));
     if constexpr (kCarry && linear_tail) {
-    bool ready = false;
-    uint32_t ar[2][4][4], br[2][4][4];
-    while (valid && m + 256 <= p.M) {
-      const bool next = scheduler.fetch_next_work(mb, nb);
-      const int next_m = int(mb) * 256, next_n = int(nb) * 256;
-      float acc[4][4][8] = {};
-      Loop<64>::run_buffered(q, smem, warp, warp / 4, warp % 4, m, n, acc,
-          ar, br, ready, ready, next, next_m, next_n);
-      // The loop proves every root row valid. Keep W11d's qualified checked
-      // epilogue; only the three-stage plan removes those predicates.
-      write<64, !kDouble>(p, smem, warp, lane, m, n, acc);
-      valid = next; ready = next; m = next_m; n = next_n;
-    }
-    if (valid) {
-      // Four physical warp rows compute 48 rows each for the 144-row tail.
-      // All 512 threads still participate in every pipeline/release barrier.
-      typename Loop<48>::Params tail{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
-      uint32_t ta[2][3][4], tb[2][4][4];
-      bool registers_ready = false;
-      while (n < p.N) {
-        const int next_n = n + int(gridDim.x) * 256;
-        const bool next = next_n < p.N;
-        float acc[3][4][8] = {};
-        Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,
-            ta, tb, ready, ready && registers_ready, next, m, next_n);
-        write<48, true>(p, smem, warp, lane, m, n, acc);
-        ready = next; registers_ready = true; n = next_n;
-      }
-    }
-    } else {
-    bool ready = false, previous_compact = false;
-    uint32_t ar[2][4][4], br[2][4][4];
-    uint32_t ta[2][3][4], tb[2][4][4];
-    while (valid) {
-      const bool compact = m + 256 > p.M && p.M - m <= 192;
-      const bool next = scheduler.fetch_next_work(mb, nb);
-      const int next_m = int(mb) * 256, next_n = int(nb) * 256;
-      if (compact) {
-        typename Loop<48>::Params tail{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
-        float acc[3][4][8] = {};
-        Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,
-            ta, tb, ready, ready && previous_compact, kCarry && next, next_m, next_n);
-        if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
-        write<48, true>(p, smem, warp, lane, m, n, acc);
-      } else {
+      bool ready = false;
+      uint32_t ar[2][4][4], br[2][4][4];
+      while (valid && m + 256 <= p.M) {
+        const bool next = scheduler.fetch_next_work(mb, nb);
+        const int next_m = int(mb) * 256, next_n = int(nb) * 256;
         float acc[4][4][8] = {};
         Loop<64>::run_buffered(q, smem, warp, warp / 4, warp % 4, m, n, acc,
-            ar, br, ready, ready && !previous_compact, kCarry && next, next_m, next_n);
-        if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
-        if (m + 256 <= p.M) write<64, !kDouble>(p, smem, warp, lane, m, n, acc);
-        else write<64, true>(p, smem, warp, lane, m, n, acc);
+            ar, br, ready, ready, next, next_m, next_n);
+        // The loop proves every root row valid. Keep W11d's qualified checked
+        // epilogue; only the three-stage plan removes those predicates.
+        write<64, !kDouble>(p, smem, warp, lane, m, n, acc);
+        valid = next; ready = next; m = next_m; n = next_n;
       }
-      valid = next;
-      ready = kCarry && next;
-      previous_compact = compact;
-      m = next_m; n = next_n;
-      if constexpr (!kCarry) {
-        if (valid) Loop<64>::issue_buffered_prefix(smem, warp, q, m, n);
+      if (valid) {
+        // Four physical warp rows compute 48 rows each for the 144-row tail.
+        // All 512 threads still participate in every pipeline/release barrier.
+        typename Loop<48>::Params tail{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
+        uint32_t ta[2][3][4], tb[2][4][4];
+        bool registers_ready = false;
+        while (n < p.N) {
+          const int next_n = n + int(gridDim.x) * 256;
+          const bool next = next_n < p.N;
+          float acc[3][4][8] = {};
+          Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,
+              ta, tb, ready, ready && registers_ready, next, m, next_n);
+          write<48, true>(p, smem, warp, lane, m, n, acc);
+          ready = next; registers_ready = true; n = next_n;
+        }
+      }
+    } else {
+      bool ready = false, previous_compact = false;
+      uint32_t ar[2][4][4], br[2][4][4];
+      uint32_t ta[2][3][4], tb[2][4][4];
+      while (valid) {
+        const bool compact = m + 256 > p.M && p.M - m <= 192;
+        const bool next = scheduler.fetch_next_work(mb, nb);
+        const int next_m = int(mb) * 256, next_n = int(nb) * 256;
+        if (compact) {
+          typename Loop<48>::Params tail{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
+          float acc[3][4][8] = {};
+          Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,
+              ta, tb, ready, ready && previous_compact, kCarry && next, next_m, next_n);
+          if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
+          write<48, true>(p, smem, warp, lane, m, n, acc);
+        } else {
+          float acc[4][4][8] = {};
+          Loop<64>::run_buffered(q, smem, warp, warp / 4, warp % 4, m, n, acc,
+              ar, br, ready, ready && !previous_compact, kCarry && next, next_m, next_n);
+          if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
+          if (m + 256 <= p.M) write<64, !kDouble>(p, smem, warp, lane, m, n, acc);
+          else write<64, true>(p, smem, warp, lane, m, n, acc);
+        }
+        valid = next;
+        ready = kCarry && next;
+        previous_compact = compact;
+        m = next_m; n = next_n;
+        if constexpr (!kCarry) {
+          if (valid) Loop<64>::issue_buffered_prefix(smem, warp, q, m, n);
+        }
       }
     }
-    }
-
   }
 };
 
