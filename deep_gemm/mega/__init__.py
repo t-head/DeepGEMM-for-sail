@@ -134,7 +134,12 @@ class SymmBuffer:
             self.handle = base.handle
 
         # Create input buffer views
-        if mma_type in ('fp4xfp4', 'int8xint8'):
+        if mma_type == 'fp4xfp4':
+            (self.x, self.x_sf, self.topk_idx, self.topk_weights,
+             self.shared_l1_acts, self.shared_l1_acts_sf,
+             self.shared_l2_acts, self.shared_l2_acts_sf,
+             self.l1_acts, self.l1_acts_sf, self.l2_acts, self.l2_acts_sf) = slice_input_buffers(self.buffer)
+        elif mma_type == 'int8xint8':
             (self.x, self.x_sf,
              self.topk_idx, self.topk_weights,
              self.l1_acts, self.l1_acts_sf,
@@ -154,6 +159,9 @@ class SymmBuffer:
             return
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("SymmBuffer cannot be destroyed during graph capture")
+        if self.mma_type == 'fp4xfp4':
+            self.shared_l1_acts = self.shared_l1_acts_sf = None
+            self.shared_l2_acts = self.shared_l2_acts_sf = None
         self.handle = self.buffer = self.group = None
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         if self.mma_type in ('fp4xfp4', 'int8xint8'):
@@ -198,7 +206,7 @@ def transform_weights_for_mega_moe(
     l2_weights: Tuple[torch.Tensor, torch.Tensor],
     activation: str = "swiglu",
 ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
-    """Prepare raw MXFP4 or INT8 weights once at load time, selected by dtype.
+    """Prepare routed MXFP4/INT8 or 2D shared FP8 channelwise weights once at load time.
 
     MXFP4 uses uint8 packed weights [E,2*I,H/2] / [E,H,I/2] and raw uint8
     UE8M0 scales with one scale per 32 elements. L1 gate/up rows interleave
@@ -206,6 +214,8 @@ def transform_weights_for_mega_moe(
     INT8 uses int8 weights [E,2*I,H] / [E,H,I] and FP32 per-output-channel
     scales [E,2*I] / [E,H]. SM80 interleaves L1 weights and scales in groups
     of four. L2 weights are unchanged in both formats.
+    Shared E4M3 pairs use 2D weights and FP32 [N,1] scales; L1 gate/up rows
+    interleave in groups of eight, while L2 remains unchanged.
     Pass raw [gate...][up...] L1 rows; do not transform prepared pairs twice.
     Transform independently allocated master and replica banks separately.
     """
@@ -235,6 +245,26 @@ def transform_weights_for_mega_moe(
         if tuple(sf.shape) != expected_sf_shape:
             raise ValueError(f'{name} scale shape must be {expected_sf_shape}, got {tuple(sf.shape)}')
         return weight, sf
+
+    if isinstance(l1_weights, (tuple, list)) and len(l1_weights) == 2 and getattr(l1_weights[0], 'ndim', None) == 2:
+        if not all(isinstance(pair, (tuple, list)) and len(pair) == 2 and
+                   all(isinstance(t, torch.Tensor) and t.ndim == 2 for t in pair) for pair in (l1_weights, l2_weights)):
+            raise ValueError('weights and scales must be all rank-2 (shared) or all rank-3 (routed)')
+        w1, s1 = l1_weights
+        w2, s2 = l2_weights
+        for w, sf in (l1_weights, l2_weights):
+            if w.dtype != torch.float8_e4m3fn or sf.dtype != torch.float32:
+                raise TypeError('shared weights require FP8 E4M3 with FP32 channel scales')
+            if min(w.shape) <= 0 or sf.shape != (w.shape[0], 1) or not w.is_contiguous() or not sf.is_contiguous():
+                raise ValueError('shared weights must be positive-sized with contiguous [N, 1] channel scales')
+            if w.device != w1.device or sf.device != w.device:
+                raise ValueError('shared weights/scales must share one device')
+        if w1.shape[1] != w2.shape[0] or w1.shape[0] != 2 * w2.shape[1]:
+            raise ValueError('shared L1/L2 H/I must agree')
+        if w1.shape[0] % 16:
+            raise ValueError('shared L1 requires groups of eight gate/up channels')
+        return ((_interleave_weights(w1.view(torch.uint8).unsqueeze(0)).squeeze(0).view(w1.dtype),
+                 _interleave_weights(s1.unsqueeze(0)).squeeze(0)), (w2, s2))
 
     w1, s1 = validate_pair('l1_weights', l1_weights)
     w2, s2 = validate_pair('l2_weights', l2_weights)
@@ -267,12 +297,15 @@ def mega_moe_pre_dispatch(
     num_tokens: int,
     group_size: int = 32,
     mma_type: str = "fp4xfp4",
+    *, shared_x_sf: Optional[torch.Tensor] = None,
 ) -> None:
     """Prepare BF16 inputs and routes for the selected precision workspace.
 
     Pass the four original views of one live SymmBuffer, as in SGLang.
     num_tokens must match x.shape[0]. MXFP4 requires group_size=32 and INT8 requires 0;
     other precisions use the quantization granularity fixed by their workspace.
+    Shared workspaces require shared_x_sf=symm_buffer.shared_l1_acts_sf;
+    this call also fills shared_l1_acts with whole-row E4M3 quantization.
     Input expert IDs can be int32 or int64. The workspace stores them as int64.
     Valid physical expert IDs must be distinct within each token.
     W4A4 SFA is produced and pushed directly into internal owner staging; x_sf is not
@@ -281,7 +314,7 @@ def mega_moe_pre_dispatch(
     _C.mega_moe_pre_dispatch(
         x, topk_idx, topk_weights,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
-        num_tokens, group_size, _normalize_mma_type(mma_type))
+        num_tokens, group_size, _normalize_mma_type(mma_type), shared_x_sf)
 
 
 def fp4_fp4_mega_moe(
@@ -295,6 +328,8 @@ def fp4_fp4_mega_moe(
     activation_clamp: Optional[float] = None,
     fast_math: bool = True,
     *,
+    shared_l1_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    shared_l2_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     l1_weights_replicas: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     l2_weights_replicas: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     situ_beta: Optional[float] = 4.0,
@@ -313,7 +348,9 @@ def fp4_fp4_mega_moe(
     situ_linear_beta=None disables up softcap; a provided value must be positive and finite.
     OAI uses gate * sigmoid(alpha * gate) * (up + 1), after gate/up clamping.
     activation_alpha is OAI-only, defaults to 1.702, and must be positive finite.
-    All activations consume FP32 accumulators before MXFP4 quantization.
+    Routed activations consume FP32 accumulators before MXFP4 quantization.
+    Shared pairs use E4M3 weights with FP32 [N,1] scales and whole-row FP8
+    activation quantization after BF16 rounding.
     fast_math selects reciprocal-based SiTU division versus regular FP32
     division. Sigmoid and tanh always use native PPU instructions.
     cumulative_local_expert_recv_stats is an optional HGGC int32 vector with
@@ -340,14 +377,18 @@ def fp4_fp4_mega_moe(
     if activation != 'situ':
         situ_beta = None if situ_beta == 4.0 else situ_beta
         situ_linear_beta = None if situ_linear_beta == 25.0 else situ_linear_beta
+    if ((shared_l1_weights is not None) != bool(sym_buffer.num_shared_experts) or
+            (shared_l2_weights is not None) != bool(sym_buffer.num_shared_experts)):
+        raise ValueError('provide both shared weight pairs when shared experts are enabled')
     _C.fp4_fp4_mega_moe(
-        y, l1_weights, l2_weights, cumulative_local_expert_recv_stats, sym_buffer.buffer,
+        y, l1_weights, l2_weights, shared_l1_weights, shared_l2_weights,
+        cumulative_local_expert_recv_stats, sym_buffer.buffer,
         sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
         sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
         tuple(recipe), activation, activation_clamp, fast_math,
         situ_beta, situ_linear_beta, activation_alpha,
         l1_weights_replicas, l2_weights_replicas,
-        sym_buffer.staging_config)
+        sym_buffer.staging_config, sym_buffer.num_shared_experts)
 
 
 def int8_int8_mega_moe(

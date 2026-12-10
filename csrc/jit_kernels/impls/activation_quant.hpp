@@ -164,6 +164,22 @@ static std::pair<torch::Tensor, torch::Tensor> run_activation_fp8_channel(
     return {output, scales};
 }
 
+// Same kernel as run_activation_fp8_channel, but writes caller-owned buffers.
+static void run_activation_fp8_channel_into(
+        const torch::Tensor& input, int64_t n, int64_t rows, float limit, float weight_inv_scale,
+        const torch::Tensor& output, const torch::Tensor& scales, bool reordered,
+        const ActivationSoftcapArgs& softcap = {}) {
+    if (!rows) return;
+    LaunchArgs launch_args{dim3(rows), dim3(activation_fp8_channel_threads(n)), 0};
+    auto args = make_activation_args(n, input, output, scales.data_ptr(), limit, {}, softcap,
+        launch_args, 0, weight_inv_scale);
+    args.mode = QuantMode::FP8_CHANNEL;
+    args.reordered = reordered;
+    const auto& runtime = compiler->build(activation_kernel_name(args),
+        PPUActivationQuantRuntime::generate(args));
+    PPUActivationQuantRuntime::launch(runtime, args);
+}
+
 template<bool FP4, bool Reordered = false>
 static std::pair<torch::Tensor, torch::Tensor> run_activation_mx(
         const torch::Tensor& input, int64_t n, int64_t rows, float limit, const ActivationMaskArgs& mask = {},

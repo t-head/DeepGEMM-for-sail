@@ -89,10 +89,13 @@ struct MegaMoEBufferLayout {
     Buffer staging_scales[2], staging_counts[2], staging_tokens[2], topk_idx, topk_weights;
     MegaMoEStaging staging;
     int64_t bytes = 0, groups = 0, compact = 0, blocks = 0;
+    int num_shared_experts = 0;
+    Buffer shared_l1_acts, shared_l1_sf, shared_activated, shared_l2_acts, shared_l2_sf, shared_output, shared_control;
 
     __host__ __device__
     constexpr MegaMoEBufferLayout(int ranks, int experts, int capacity, int topk, int hidden, int intermediate,
-                                 MegaMoEStaging staging_capacity = {}) {
+                                 MegaMoEStaging staging_capacity = {}, int shared = 0) {
+        num_shared_experts = shared;
         groups = experts / ranks;
         int64_t owner = int64_t(ranks) * capacity;
         compact = max_local_routed_rows(owner, topk, groups);
@@ -134,6 +137,16 @@ struct MegaMoEBufferLayout {
         // INT8 computes activations in FP32, then stores BF16 rows for quantization.
         if constexpr (Int8)
             activated = allocate(compact * intermediate * sizeof(uint16_t));
+        if (shared > 0) {
+            shared_l1_acts = allocate(int64_t(capacity) * hidden);
+            shared_l1_sf = allocate(int64_t(capacity) * sizeof(float));
+            shared_activated = allocate(int64_t(capacity) * shared * intermediate * sizeof(uint16_t));
+            shared_l2_acts = allocate(int64_t(capacity) * shared * intermediate);
+            shared_l2_sf = allocate(int64_t(capacity) * sizeof(float));
+            shared_output = allocate(int64_t(capacity) * hidden * sizeof(uint16_t));
+            shared_control = allocate(2 * sizeof(int32_t));
+            bytes = math::constexpr_align<int64_t>(bytes, 256);
+        }
     }
 
     int64_t get_num_bytes() const { return bytes; }

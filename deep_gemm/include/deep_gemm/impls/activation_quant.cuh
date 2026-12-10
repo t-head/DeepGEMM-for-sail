@@ -29,11 +29,12 @@ __device__ __forceinline__ float situ_and_mul_value(float gate, float up, float 
 } // namespace deep_gemm
 
 namespace deep_gemm {
-template<int N, bool Aligned = false>
+template<int N, bool Aligned = false, bool Reordered = false>
 __device__ __forceinline__ void activation_load_eight(const cutlass::bfloat16_t* input,
         int64_t row, int col, cutlass::bfloat16_t* gate, cutlass::bfloat16_t* up) {
-    const auto* g = input + row * (2 * N) + col;
-    const auto* u = g + N;
+    // Reordered input groups eight gate rows followed by eight up rows.
+    const auto* g = input + row * (2 * N) + (Reordered ? (col / 8) * 16 : col);
+    const auto* u = g + (Reordered ? 8 : N);
     if constexpr (N % 8 == 0) {
         if (col < N && (Aligned || reinterpret_cast<uintptr_t>(g) % 16 == 0)) {
             *reinterpret_cast<uint4*>(gate) = *reinterpret_cast<const uint4*>(g);
@@ -199,7 +200,7 @@ __device__ __forceinline__ void int8_quant_activated(
 
 namespace deep_gemm {
 // One CTA per row, eight consecutive columns per thread and work round.
-template<int N, int Threads, bool Situ = false, bool Clamp = false, bool Step = false>
+template<int N, int Threads, bool Situ = false, bool Clamp = false, bool Step = false, bool Reordered = false>
 __device__ void activation_fp8_channel_impl(const cutlass::bfloat16_t* input,
                                   cutlass::float_e4m3_t* output, float* scales,
                                   float weight_inv_scale, float limit, int64_t row, float beta = 1.0f, float linear_beta = 0.0f) {
@@ -212,7 +213,7 @@ __device__ void activation_fp8_channel_impl(const cutlass::bfloat16_t* input,
     for (int r = 0; r < Rounds; ++r) {
         const int col = (r * Threads + tid) * 8;
         alignas(16) cutlass::bfloat16_t gate[8], up[8];
-        activation_load_eight<N>(input, row, col, gate, up);
+        activation_load_eight<N, false, Reordered>(input, row, col, gate, up);
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const float value = Situ ? situ_and_mul_value(float(gate[i]), float(up[i]), beta, linear_beta)
@@ -405,11 +406,11 @@ __device__ void run(const cutlass::bfloat16_t* input, void* output, uint8_t* sca
 } // namespace deep_gemm::activation_mx
 
 namespace deep_gemm {
-template<int N, QuantMode Mode, bool Situ, bool Clamp, bool Step>
+template<int N, QuantMode Mode, bool Situ, bool Clamp, bool Step, bool Reordered = false>
 __device__ __forceinline__ void activation_quant_row(const ActivationParams& p, int64_t row) {
     const auto* input = static_cast<const cutlass::bfloat16_t*>(p.input);
     if constexpr (Mode == QuantMode::FP8_CHANNEL)
-        activation_fp8_channel_impl<N, activation_fp8_channel_threads(N), Situ, Clamp, Step>(input, static_cast<cutlass::float_e4m3_t*>(p.output),
+        activation_fp8_channel_impl<N, activation_fp8_channel_threads(N), Situ, Clamp, Step, Reordered>(input, static_cast<cutlass::float_e4m3_t*>(p.output),
             static_cast<float*>(p.scales), p.weight_inv_scale, p.limit, row, p.beta, p.linear_beta);
 
 }
@@ -430,14 +431,14 @@ __device__ void activation_quant(const ActivationParams& p) {
             const int valid = p.masked_m[expert];
             for (int64_t local_row = slot; local_row < valid; local_row += p.row_slots) {
                 const int64_t row = int64_t(expert) * p.rows_per_batch + local_row;
-                activation_quant_row<N, Mode, Situ, Clamp, Step>(p, row);
+                activation_quant_row<N, Mode, Situ, Clamp, Step, Reordered>(p, row);
                 if constexpr (Mode == QuantMode::FP8_CHANNEL) __syncthreads();
             }
         } else {
             if constexpr (RouteMasked) {
                 if (p.masked_m[work] < 0) return;
             }
-            activation_quant_row<N, Mode, Situ, Clamp, Step>(p, work);
+            activation_quant_row<N, Mode, Situ, Clamp, Step, Reordered>(p, work);
         }
     }
 }

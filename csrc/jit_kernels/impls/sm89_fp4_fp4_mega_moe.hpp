@@ -9,6 +9,9 @@
 #include <deep_gemm/scheduler/sm89_mega_moe.cuh>
 #include <deep_gemm/epilogue/gated_activation.cuh>
 #include "fp4_gemm.hpp"
+#include "int8_gemm.hpp"
+#include "activation_quant.hpp"
+#include <deep_gemm/common/shared_fp8_params.cuh>
 #include "mega_moe_runtime.hpp"
 #include "../heuristics/mega_moe.hpp"
 
@@ -47,6 +50,7 @@ public:
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
+    using SharedParams = SharedFP8Params;
 
     struct LaunchInfo {
         int n, k, block_m, block_n, block_k, warp_m, warp_n, num_groups, num_stages, num_sms;
@@ -71,6 +75,9 @@ public:
         void* reduce_output = nullptr;
         int tokens = 0, topk = 0;
         bool split_sync = false;
+        int shared_n = 0, shared_k = 0;
+        int32_t* shared_control = nullptr;
+        SharedParams shared_params{};
     };
 
     static std::string generate_impl(const Args& a) {
@@ -79,51 +86,85 @@ public:
         if constexpr (!kIsLinear1)
             reduce = mega::select_reduce_config(
                 a.tokens, info.n, static_cast<int>(a.launch_args.block_dim.x), info.num_sms);
+        const char* activation = Activation == GatedActivation::SiTU ? "SiTU" :
+            Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
+            Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU";
+        std::string shared_type;
+        if (a.shared_n) {
+            shared_type = fmt::format(R"(
+using SharedKernel = deep_gemm::MegaMoESharedFP8<{}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}>;
+static_assert(sizeof(SharedKernel::Params) == {}, "Shared FP8 parameter size differs from host");
+static_assert(SharedKernel::MaxThreadsPerBlock == Kernel::MaxThreadsPerBlock, "Shared FP8 thread count differs from routed kernel");
+static_assert(SharedKernel::SharedStorageSize <= {}, "Shared FP8 storage exceeds launch allocation");
+)", a.shared_n, a.shared_k, info.warp_pipeline ? 256 : info.block_m, info.block_n,
+                info.warp_m, info.warp_n, kIsLinear1, activation, info.fast_math,
+                sizeof(SharedParams), a.launch_args.smem_size);
+        }
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
         return fmt::format(R"(
+#define DG_MEGAMOE_HAS_SHARED {}
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_OWNER_READER_OPT {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #define DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR {}
+#if DG_MEGAMOE_HAS_SHARED
+#define DG_MOE_FAST_MATH {}
+#endif
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
 using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}>;
 using Kernel = Builder::Kernel;
-static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
+{}
+static_assert(Kernel::SharedStorageSize {} {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
 static_assert(sizeof(Kernel::EpilogueParams) == {}, "MegaMoE epilogue size differs from host");
 static_assert(sizeof(Kernel::SchedulerParams) == {}, "MegaMoE scheduler size differs from host");
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}{}>);
 }}
-)", static_cast<int>(!kIsLinear1), static_cast<int>(!kIsLinear1),
+)", static_cast<int>(a.shared_n > 0), static_cast<int>(!kIsLinear1), static_cast<int>(!kIsLinear1),
             static_cast<int>(a.split_sync),
             static_cast<int>(!kIsLinear1 && get_env<int>("DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR", 0) != 0),
+            static_cast<int>(info.fast_math),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
             info.copy_blocks, info.k_tiles_per_flag, info.source_capacity, info.topk,
             info.apply_clamp, info.wide_offsets, info.warp_pipeline,
-            Activation == GatedActivation::SiTU ? "SiTU" :
-            Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
-            Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr,
+            activation, info.has_linear_beta, info.fast_math,
+            a.replica_weights.weights != nullptr, shared_type, a.shared_n ? "<=" : "==",
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
-            a.kernel_name, kernel_args);
+            a.kernel_name, kernel_args, a.shared_n ? ", SharedKernel" : "");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args a) {
         if constexpr (kIsLinear1) {
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.mainloop, a.epilogue, a.scheduler,
-                                                a.signals, a.replica_weights));
+            if (a.shared_n) {
+                DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.mainloop, a.epilogue, a.scheduler,
+                                                    a.signals, a.replica_weights, a.shared_params, a.shared_control));
+            } else {
+                DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.mainloop, a.epilogue, a.scheduler,
+                                                    a.signals, a.replica_weights));
+            }
         } else {
             MegaMoEReduceParams reduce{a.reduce_ids, a.reduce_weights, a.reduce_output, a.tokens};
             if (a.split_sync && std::string_view(a.kernel_name) == kReduceKernelName) {
-                DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.scatter_buffer, a.epilogue.token_capacity,
-                                                    a.signals, reduce));
+                if (a.shared_n) {
+                    DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.scatter_buffer, a.epilogue.token_capacity,
+                                                        a.signals, reduce, a.shared_params, a.shared_control));
+                } else {
+                    DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.scatter_buffer, a.epilogue.token_capacity,
+                                                        a.signals, reduce));
+                }
             } else {
-                DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.mainloop, a.epilogue, a.scheduler,
-                                                    a.signals, a.scatter_buffer, reduce, a.replica_weights));
+                if (a.shared_n) {
+                    DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.mainloop, a.epilogue, a.scheduler,
+                                                        a.signals, a.scatter_buffer, reduce, a.replica_weights,
+                                                        a.shared_params, a.shared_control));
+                } else {
+                    DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.mainloop, a.epilogue, a.scheduler,
+                                                        a.signals, a.scatter_buffer, reduce, a.replica_weights));
+                }
             }
         }
     }
@@ -202,6 +243,41 @@ static auto make_linear1_args(
         .replica_weights = replicas};
 }
 
+// Shared GEMM1 on the tuned dense per-channel kernel plus a G8-paired
+// silu_and_mul FP8 quantization, reusing the shared symmetric buffers.
+template <GatedActivation Activation>
+static bool try_launch_shared_dense(
+    const torch::Tensor& weights, const torch::Tensor& scales, int num_tokens,
+    float activation_clamp, float situ_beta, float situ_linear_beta,
+    uint8_t* base, const layout::MegaMoEBuffer& buffers) {
+    if (get_env<int>("DG_SHARED_DENSE_L1", 0) == 0)
+        return false;
+    // The in-kernel shared mainloop only pays off in a narrow batch window; the
+    // dense GEMM1 + activation pair is the cheaper schedule everywhere else.
+    if constexpr (Activation == GatedActivation::SwiGLUOAI)
+        return false;
+    const int n = weights.size(0), k = weights.size(1);
+    const int64_t m = num_tokens;
+    if (n % 16 != 0 || m * n * int64_t(sizeof(uint16_t)) > buffers.shared_output.bytes)
+        return false;
+    const auto opts = weights.options();
+    auto lhs = torch::from_blob(buffers.shared_l1_acts.data(base), {m, k}, opts);
+    auto lhs_sf = torch::from_blob(buffers.shared_l1_sf.data<float>(base), {m}, opts.dtype(torch::kFloat32));
+    // L2 overwrites the whole row range afterwards; the scratch layout is [m, 2I].
+    auto scratch = torch::from_blob(buffers.shared_output.data(base), {m, n}, opts.dtype(torch::kBFloat16));
+    gemm_a8w8_per_channel_nt(lhs, lhs_sf, weights, scales, scratch, static_cast<int>(m), n, k);
+    auto acts = torch::from_blob(buffers.shared_l2_acts.data(base), {m, n / 2}, opts);
+    auto acts_sf = torch::from_blob(buffers.shared_l2_sf.data<float>(base), {m, 1}, opts.dtype(torch::kFloat32));
+    ActivationSoftcapArgs softcap{ActivationMode::SILU, 1.0f, 0.0f};
+    if constexpr (Activation == GatedActivation::SiTU)
+        softcap = ActivationSoftcapArgs{ActivationMode::SITU, situ_beta, situ_linear_beta};
+    else if constexpr (Activation == GatedActivation::SwiGLUStep)
+        softcap = ActivationSoftcapArgs{ActivationMode::SILU_STEP, 1.0f, 0.0f};
+    activation::run_activation_fp8_channel_into(scratch, n / 2, m, activation_clamp, 1.0f,
+        acts, acts_sf, true, softcap);
+    return true;
+}
+
 template <int Ranks>
 static void launch_linear1(
     GatedActivation activation, float activation_clamp, float situ_beta, float situ_linear_beta, float activation_alpha,
@@ -209,7 +285,9 @@ static void launch_linear1(
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     uint8_t* l2_acts, uint16_t* l2_acts_sf, int compact_m, int num_topk,
     const sched::MegaMoESchedulerArguments& scheduler, layout::MegaMoESignals* signals,
-    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync) {
+    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync,
+    int num_tokens, int capacity, uint8_t* base, const layout::MegaMoEBuffer& buffers,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l1) {
     auto launch = [&](auto activation_tag) {
         constexpr auto kind = decltype(activation_tag)::value;
         using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks, kind>;
@@ -223,6 +301,30 @@ static void launch_linear1(
 
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
+        if (shared_l1) {
+            const auto& [weights, scales] = *shared_l1;
+            if (try_launch_shared_dense<kind>(weights, scales, num_tokens, activation_clamp,
+                                              situ_beta, situ_linear_beta, base, buffers)) {
+                // Shared L1 already ran on the dense kernel; L2 still reads the shared buffers.
+            } else {
+                args.shared_n = weights.size(0);
+                args.shared_k = weights.size(1);
+                args.shared_control = buffers.shared_control.data<int32_t>(base);
+                auto& p = args.shared_params;
+                p.a = buffers.shared_l1_acts.data(base);
+                p.b = reinterpret_cast<const uint8_t*>(weights.data_ptr());
+                p.scale_a = buffers.shared_l1_sf.data<float>(base);
+                p.scale_b = scales.data_ptr<float>();
+                p.output = buffers.shared_activated.data(base);
+                p.quantized = buffers.shared_l2_acts.data(base);
+                p.output_scale = buffers.shared_l2_sf.data<float>(base);
+                p.rows = num_tokens;
+                p.clamp = activation_clamp; p.alpha = activation_alpha;
+                p.beta = situ_beta; p.linear_beta = situ_linear_beta;
+                args.launch_args.smem_size = std::max(args.launch_args.smem_size,
+                    (config.block_m + config.block_n) * 128 * 2);
+            }
+        }
         args.split_sync = split_sync;
         launch_gemm<Runtime>(args, expected_m);
     };
@@ -283,7 +385,9 @@ static void sm89_fp4_fp4_mega_moe(
     int rank_idx, int num_max_tokens_per_rank,
     int num_experts_per_rank, int num_tokens, int num_topk, int hidden, int intermediate_hidden,
     float activation_clamp, int expected_m, GatedActivation activation,
-    float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math) {
+    float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l1,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& shared_l2) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                                             hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms());
@@ -310,6 +414,22 @@ static void sm89_fp4_fp4_mega_moe(
         auto l2_args = make_linear2_args<Ranks>(
             l2_acts, l2_acts_sf, compact_m, l2_weights, l2_weights_sf, l2_replicas, num_experts_per_rank,
             masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, expected_m, l2_config);
+        if (shared_l1) {
+            const auto& [weights, scales] = *shared_l2;
+            l2_args.shared_n = weights.size(0);
+            l2_args.shared_k = weights.size(1);
+            l2_args.shared_control = mega_buffer.shared_control.data<int32_t>(base);
+            auto& p = l2_args.shared_params;
+            p.a = mega_buffer.shared_l2_acts.data(base);
+            p.b = reinterpret_cast<const uint8_t*>(weights.data_ptr());
+            p.scale_a = mega_buffer.shared_l2_sf.data<float>(base);
+            p.scale_b = scales.data_ptr<float>();
+            p.output = mega_buffer.shared_output.data(base);
+            p.rows = num_tokens;
+            const int shared_bm = l2_args.launch_info.warp_pipeline ? 256 : l2_args.launch_info.block_m;
+            l2_args.launch_args.smem_size = std::max(l2_args.launch_args.smem_size,
+                (shared_bm + l2_args.launch_info.block_n) * 128 * 2);
+        }
         l2_args.reduce_ids = mega_buffer.topk_idx.data<int64_t>(base);
         l2_args.reduce_weights = mega_buffer.topk_weights.data<float>(base);
         l2_args.reduce_output = y.data_ptr();
@@ -319,7 +439,8 @@ static void sm89_fp4_fp4_mega_moe(
 
         launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
                               l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
-                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync);
+                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync,
+                              num_tokens, num_max_tokens_per_rank, base, mega_buffer, shared_l1);
         if (split_sync) {
             launch_gemm<Linear2Runtime>(l2_args, expected_m);
             launch_sync("mega_moe_scatter_sync", num_ranks, signals);

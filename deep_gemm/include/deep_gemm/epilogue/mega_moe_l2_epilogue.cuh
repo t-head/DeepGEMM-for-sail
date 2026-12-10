@@ -505,12 +505,13 @@ __device__ __forceinline__ int4 moe_reduce_load(
 }
 
 template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kBulkRemote,
-          int kThreads, int kColumnSplits = 1, bool Blocked=false, int Active=kTopK, bool CheckLast=false, bool ColumnOpt=false>
+          int kThreads, int kColumnSplits = 1, bool Blocked=false, int Active=kTopK, bool CheckLast=false, bool ColumnOpt=false, bool HasShared=false>
 __device__ __forceinline__ void moe_reduce_token(
         const __ppu_bfloat16* __restrict__ input,
         __ppu_bfloat16* __restrict__ output,
         const int64_t (&slots)[kTopK], const float (&weights)[kTopK],
-        const bool (&remote_slots)[kTopK], int token, int column_part, unsigned int reduce_thread) {
+        const bool (&remote_slots)[kTopK], int token, int column_part, unsigned int reduce_thread,
+        const __ppu_bfloat16* shared_output = nullptr, uint32_t shared_rows = 0) {
     constexpr int kVector = sizeof(int4) / sizeof(__ppu_bfloat16);
     constexpr int kStride = kThreads * kVector;
     constexpr int kColumns = kHidden / kColumnSplits;
@@ -531,6 +532,16 @@ __device__ __forceinline__ void moe_reduce_token(
                 input + (Blocked ? int64_t(token)*kTopK*kHidden+((column/256)*kTopK+index)*256+column%256 : slots[index]*kHidden+column), remote_slots[index]);
         }
         float accumulator[kVector] = {0.0f};
+        if constexpr (HasShared) {
+            if (static_cast<uint32_t>(token) < shared_rows) {
+                const int4 packed = __ldg(reinterpret_cast<const int4*>(
+                    shared_output + static_cast<int64_t>(token) * kHidden + column));
+                const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
+                #pragma unroll
+                for (int lane = 0; lane < kVector; ++lane)
+                    accumulator[lane] = __bfloat162float(values[lane]);
+            }
+        }
         #pragma unroll
         for (int index = 0; index < Active; ++index) {
             if constexpr (CheckLast) { if (index==kTopK-1 && slots[index]<0) continue; }
@@ -570,6 +581,16 @@ __device__ __forceinline__ void moe_reduce_token(
                 input + (Blocked ? int64_t(token)*kTopK*kHidden+((column/256)*kTopK+index)*256+column%256 : slots[index]*kHidden+column), remote_slots[index]);
         }
         float accumulator[kVector] = {0.0f};
+        if constexpr (HasShared) {
+            if (static_cast<uint32_t>(token) < shared_rows) {
+                const int4 packed = __ldg(reinterpret_cast<const int4*>(
+                    shared_output + static_cast<int64_t>(token) * kHidden + column));
+                const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
+                #pragma unroll
+                for (int lane = 0; lane < kVector; ++lane)
+                    accumulator[lane] = __bfloat162float(values[lane]);
+            }
+        }
         #pragma unroll
         for (int index = 0; index < Active; ++index) {
             if constexpr (CheckLast) { if (index==kTopK-1 && slots[index]<0) continue; }
@@ -595,13 +616,14 @@ __device__ __forceinline__ void moe_reduce_token(
 }
 
 // GEMM2 scatter completes peer synchronization before this weighted reduction.
-template <bool kOutputAligned, int kTopK, int kHidden, bool kBulkRemote, int kThreads, int kColumnSplits = 1, bool Blocked=false,bool LocalBulkRows=false,bool AllBulkRows=false>
+template <bool kOutputAligned, int kTopK, int kHidden, bool kBulkRemote, int kThreads, int kColumnSplits = 1, bool Blocked=false,bool LocalBulkRows=false,bool AllBulkRows=false, bool HasShared=false>
 __device__ __forceinline__ void moe_reduce_impl(
         const __ppu_bfloat16* __restrict__ input,
         const int64_t* __restrict__ topk_indices,
         const float* __restrict__ topk_weights,
         __ppu_bfloat16* __restrict__ output,
-        int max_m, int local_experts, int rank_idx, int token, int column_part, uint64_t writer_mask, unsigned int reduce_thread) {
+        int max_m, int local_experts, int rank_idx, int token, int column_part, uint64_t writer_mask, unsigned int reduce_thread,
+        const __ppu_bfloat16* shared_output = nullptr, uint32_t shared_rows = 0) {
     static_assert(kThreads % 32 == 0);
     static_assert(kHidden % kColumnSplits == 0 && (kHidden / kColumnSplits) % 256 == 0,
                   "each column split must contain complete 256-element warp rows");
@@ -622,14 +644,14 @@ __device__ __forceinline__ void moe_reduce_impl(
             weights[j]=__ldg(topk_weights+int64_t(token)*6+j);
         }
         if(valid==63){
-            moe_reduce_token<false,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,kTopK,false,true>(
-                input,output,slots,weights,remote_slots,token,column_part,reduce_thread);
+            moe_reduce_token<false,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,kTopK,false,true,HasShared>(
+                input,output,slots,weights,remote_slots,token,column_part,reduce_thread,shared_output,shared_rows);
         }else if(valid==31){
-            moe_reduce_token<false,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,5,false,true>(
-                input,output,slots,weights,remote_slots,token,column_part,reduce_thread);
+            moe_reduce_token<false,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,5,false,true,HasShared>(
+                input,output,slots,weights,remote_slots,token,column_part,reduce_thread,shared_output,shared_rows);
         }else{
-            moe_reduce_token<true,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked>(
-                input,output,slots,weights,remote_slots,token,column_part,reduce_thread);
+            moe_reduce_token<true,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,kTopK,false,false,HasShared>(
+                input,output,slots,weights,remote_slots,token,column_part,reduce_thread,shared_output,shared_rows);
         }
         return;
     }
@@ -668,8 +690,8 @@ __device__ __forceinline__ void moe_reduce_impl(
             #pragma unroll
             for(int i=0;i<kTopK;++i)remote_slots[i]=true;
         }
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked>(
-            input, output, slots, weights, remote_slots, token, column_part, reduce_thread);
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked, kTopK, false, false, HasShared>(
+            input, output, slots, weights, remote_slots, token, column_part, reduce_thread, shared_output, shared_rows);
         return;
     }
     if constexpr (Blocked && kTopK==6 && kHidden==5120) {
@@ -694,8 +716,8 @@ __device__ __forceinline__ void moe_reduce_impl(
             #pragma unroll
             for(int i=0;i<kTopK;++i)remote_slots[i]=true;
         }
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked, kTopK-1>(
-            input, output, slots, weights, remote_slots, token, column_part, reduce_thread);
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked, kTopK-1, false, false, HasShared>(
+            input, output, slots, weights, remote_slots, token, column_part, reduce_thread, shared_output, shared_rows);
         return;
     }
     }
@@ -733,25 +755,26 @@ __device__ __forceinline__ void moe_reduce_impl(
             #pragma unroll
             for(int i=0;i<kTopK;++i)remote_slots[i]=true;
         }
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked>(
-            input, output, slots, weights, remote_slots, token, column_part, reduce_thread);
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked, kTopK, false, false, HasShared>(
+            input, output, slots, weights, remote_slots, token, column_part, reduce_thread, shared_output, shared_rows);
     } else {
         if constexpr(AllBulkRows){
             #pragma unroll
             for(int i=0;i<kTopK;++i)remote_slots[i]=true;
         }
-        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked>(
-            input, output, slots, weights, remote_slots, token, column_part, reduce_thread);
+        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked, kTopK, false, false, HasShared>(
+            input, output, slots, weights, remote_slots, token, column_part, reduce_thread, shared_output, shared_rows);
     }
 }
 
 // Distribute token/column tasks across warp-aligned groups for every operand type.
 template <bool kOutputAligned, int kTopK, int kHidden, int kCtaThreads,
-          int kColumnSplits = 1, int kReduceGroupThreads = 0, bool Blocked=false,bool LocalBulkRows=false>
+          int kColumnSplits = 1, int kReduceGroupThreads = 0, bool Blocked=false,bool LocalBulkRows=false, bool HasShared=false>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
         __ppu_bfloat16* output, int token_capacity, int local_experts, int rank_idx,
-        int tokens, uint64_t writer_mask) {
+        int tokens, uint64_t writer_mask,
+        const __ppu_bfloat16* shared_output = nullptr, uint32_t shared_rows = 0) {
     constexpr int kReduceThreads = kReduceGroupThreads > 0 ? kReduceGroupThreads : kCtaThreads;
     static_assert(kReduceThreads % 32 == 0 && kCtaThreads % kReduceThreads == 0);
     constexpr int kTokenGroups = kCtaThreads / kReduceThreads;
@@ -766,18 +789,20 @@ __device__ __forceinline__ void moe_reduce_dispatch(
         for (int work = blockIdx.x * kTokenGroups + token_group;
              work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
             if constexpr(LocalBulkRows) if(writer_mask==UINT64_MAX) {
-            moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits, Blocked,true,true>(
+            moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits, Blocked,true,true,HasShared>(
                 input,
                 ids, weights, output,
                 token_capacity, local_experts,
-                rank_idx, work / kColumnSplits, work % kColumnSplits, writer_mask, reduce_thread);
+                rank_idx, work / kColumnSplits, work % kColumnSplits, writer_mask, reduce_thread,
+                shared_output, shared_rows);
                 continue;
             }
-            moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits, Blocked,LocalBulkRows>(
+            moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits, Blocked,LocalBulkRows,false,HasShared>(
                 input,
                 ids, weights, output,
                 token_capacity, local_experts,
-                rank_idx, work / kColumnSplits, work % kColumnSplits, writer_mask, reduce_thread);
+                rank_idx, work / kColumnSplits, work % kColumnSplits, writer_mask, reduce_thread,
+                shared_output, shared_rows);
         }
     }
 }
