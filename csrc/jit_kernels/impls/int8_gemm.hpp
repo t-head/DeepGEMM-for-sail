@@ -720,9 +720,11 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         bool from_runtime_lut = false;
         auto [ns, bm, bn, bk, wm, wn, nst, sc] = deep_gemm_int8::get_best_configs(
             m, n, k, 1, num_sms, GemmType::Normal, 256, lut_kind, &from_runtime_lut);
-        // Prefer the compact streaming kernel when the legacy config would
-        // issue the same B tile for multiple M tiles.
-        if (!from_runtime_lut && bm < m && lhs.scalar_type() == torch::kInt8 &&
+        // Avoid repeated B loads across M tiles or reduce padding in a 64-row
+        // legacy tile when the 48-row tile covers the entire input.
+        const bool compact_m = bm < m || (m > 32 && m <= 48 && bm > 48);
+        if (!from_runtime_lut && compact_m && !is_ppu1v5_device() &&
+            lhs.scalar_type() == torch::kInt8 &&
             get_env<std::string>("DG_INT8_810E_ADAPTIVE") == "1") {
             const auto prop = device_runtime->get_prop();
             if (std::string(prop->name).find("ZW810E") != std::string::npos &&
@@ -731,14 +733,16 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
                 reinterpret_cast<uintptr_t>(rhs.data_ptr()) % 16 == 0 &&
                 reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0) {
                 const int tensor_cus = device_runtime->get_tensor_cu_count();
-                // Preserve the tuned configurations in the large-M static
-                // table while supporting unseen shapes in the same regime.
-                const bool tuned_large_m = m > 96 && deep_gemm_int8_lut::get_best_configs_from_lut(
+                // Preserve tuned large-M entries and existing single-M LUT tiles.
+                const bool tuned_static = (m > 96 || bm >= m) && deep_gemm_int8_lut::get_best_configs_from_lut(
                     m, n, k, GemmType::Normal).has_value();
                 // The legacy persistent scheduler retains smaller caller CU budgets.
-                if (!tuned_large_m && num_sms >= tensor_cus) {
-                    dense_810e = select_dense_810e_tile(m, n, k, tensor_cus, prop->l2CacheSize,
-                        prop->sharedMemPerBlockOptin, PpuHwParams::instance());
+                if (!tuned_static && num_sms >= tensor_cus) {
+                    const auto& hw = PpuHwParams::instance();
+                    if (m <= 96 || !keep_dense_810e_legacy(m, n, ns, bm, bn, bk, wm, wn, std::get<0>(sc), hw)) {
+                        dense_810e = select_dense_810e_tile(m, n, k, bm >= m ? 48 : 128, tensor_cus,
+                            prop->l2CacheSize, prop->sharedMemPerBlockOptin, hw);
+                    }
                 }
                 if (dense_810e) {
                     ns = tensor_cus;
@@ -938,6 +942,8 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n, block_k,
                    warp_m, warp_n, block_k, num_stages);
             printf("SMSIZE:%d, vreg:%d, stack:%d\n",int(SMSIZE), int(numRegs), int(localSize));
+            printf("kernel:%s, persistent:%d, delayed_s2_wait:%d\n", kernel_name.c_str(),
+                   args.launch_info.dense_810e_persistent, args.launch_info.dense_810e_s2_overlap);
         }
 
     }

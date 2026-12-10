@@ -1188,6 +1188,7 @@ struct CollectiveMma<
     // Size of the register pipeline
     auto K_BLOCK_MAX = size<2>(tCrA_copy_view);
     auto K_ATOM_PER_COPY = size<2>(tCrA) / size<2>(tCrA_copy_view);
+    static_assert(!DenseS2Opt || decltype(K_BLOCK_MAX)::value > 1);
 
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
