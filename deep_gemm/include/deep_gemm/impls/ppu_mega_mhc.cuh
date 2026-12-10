@@ -3800,7 +3800,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
 // overlaps 4-route fn bulk loads with route-3 MMA and next-tile Mix, and runs 1-shot parallel 2-warp/token Norm
 // (sharing one SMEM weight load across 2 tokens per CTA) alongside 1-warp or 2-warp Mix+Sinkhorn.
 template<int H, int S, int Iters, bool TailRows,
-         bool StoreBF16, bool StoreFP8, int SFBlockM, bool PerTokenFP8, bool StoreFP4=false>
+         bool StoreBF16, bool StoreFP8, int SFBlockM, bool PerTokenFP8, bool StoreFP4=false,
+         bool BlockResidualLoad=false>
 __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
     static_assert(H == 5120 && Iters == 20 && S >= 48 && S <= 160,
                   "ppu_mega_mhc_decode_tm64_device expects H=5120, Iters=20, 48<=S<=160");
@@ -3813,7 +3814,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
     constexpr int BCubeStride = 24 * 32;
     constexpr int ASwizzle = 1;
     constexpr int PStride = 25;
-    constexpr bool WarpLocalResidual = StoreFP8 && PerTokenFP8;
+    constexpr bool WarpLocalResidual = StoreFP8 && PerTokenFP8 && !BlockResidualLoad;
     constexpr int ResidualRows = WarpLocalResidual ? 16 : TileM;
 
     struct __align__(1024) HighMStorage {

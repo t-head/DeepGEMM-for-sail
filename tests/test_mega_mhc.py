@@ -511,14 +511,15 @@ def check_per_token_fp8_boundaries(hidden=5120):
 
 
 @torch.no_grad()
-def test_shared_expert_graph():
+def test_shared_expert_graph(tokens_list=(1, 4, 8, 16, 24, 32, 48, 63, 64, 96, 97, 128, 144, 192,
+                                          255, 256, 257, 384, 512, 1024, 2048, 4096),
+                             layouts=('bf16', 'col', 'token', 'token_fp4')):
     if torch.cuda.get_device_capability() != (8, 9):
         return
     assert deep_gemm._C.mega_mhc_supports_shared_expert
     assert deep_gemm._C.mega_mhc_supports_shared_expert_256
-    for tokens in (1, 4, 8, 16, 24, 32, 48, 63, 64, 96, 97, 128, 144, 192, 256,
-                   384, 512, 1024, 2048, 4096):
-        for layout in ('bf16', 'col', 'token', 'token_fp4'):
+    for tokens in tokens_list:
+        for layout in layouts:
             inputs, fused, _ = make_case(tokens=tokens, sf_layout=layout)
             _, reference, _ = make_case(tokens=tokens, sf_layout=layout)
             x = inputs['x']
