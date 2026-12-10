@@ -1,0 +1,155 @@
+#pragma once
+
+#include "int8_gemm.hpp"
+
+namespace deep_gemm {
+
+class QBFP8GemmRuntime final : public LaunchRuntime<QBFP8GemmRuntime> {
+public:
+    using Base = DenseINT8GemmCutlass3Runtime;
+    using Stride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
+    // Keep the field order in sync with q_b_detail::Epilogue::Arguments.
+    // Pointer element types differ between BF16/FP8 but have the same ABI.
+    struct EpilogueArgs {
+        const void* ptr_C;
+        Stride stride_C;
+        void* ptr_D;
+        Stride stride_D;
+        const int32_t* positions;
+        const float* angles;
+        void* ptr_index;
+    };
+    struct KernelParams {
+        Base::GemmUniversalMode mode;
+        Base::GemmProblemSize problem_shape;
+        Base::MainLoopArguments mainloop;
+        EpilogueArgs epilogue;
+        cutlass::KernelHardwareInfo hw_info;
+        DenseGemmTileSchedulerArguments scheduler;
+        void* workspace;
+    };
+    struct Args {
+        Base::Args base;
+        LaunchArgs launch_args;
+        KernelParams kernel_params;
+        bool native_q8;
+        bool packet_store;
+        bool prefetch_next;
+        bool split_index;
+    };
+
+    static auto compile_key(const Args& args) {
+        return std::tuple_cat(Base::compile_key(args.base),
+                              std::make_tuple(args.native_q8, args.packet_store, args.prefetch_next,
+                                              args.split_index));
+    }
+
+    static std::string generate_impl(const Args& args) {
+        auto code = args.prefetch_next
+            ? Base::generate_impl(args.base, "deep_gemm::q_b_detail::TailKernel")
+            : Base::generate_impl(args.base);
+        const auto start = code.find("using CollectiveEpilogue = ");
+        const auto end = code.find("\n\nusing TileScheduler", start);
+        DG_HOST_ASSERT(start != std::string::npos && end != std::string::npos);
+        code.replace(start, end - start, fmt::format(
+            "using CollectiveEpilogue = deep_gemm::q_b_detail::Epilogue<{}, {}, BLOCK_M, BLOCK_N, {}>;",
+            args.native_q8 ? "true" : "false", args.packet_store ? "true" : "false",
+            args.split_index ? "true" : "false"));
+        return std::string(args.prefetch_next
+            ? "#include <deep_gemm/impls/fp8_q_b_tail.cuh>\n"
+            : "#include <deep_gemm/impls/fp8_q_b_epilogue.cuh>\n") + code;
+    }
+
+    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, args.kernel_params));
+    }
+};
+
+inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
+                          const torch::Tensor& b, const torch::Tensor& bs,
+                          const torch::Tensor& out, const int32_t* positions,
+                          const float* angles, bool native_q8,
+                          const std::optional<ConfigTuple>& configs = std::nullopt,
+                          const torch::Tensor* index_out = nullptr) {
+    const int m = static_cast<int>(a.size(0));
+    const bool split_index = index_out != nullptr;
+    const int n = split_index ? 36864 : 32768;
+    constexpr int k = 1280;
+    TORCH_CHECK(!split_index || (!native_q8 && !configs),
+                "Combined packet Q-B currently supports BF16 output and automatic tiling");
+    int num_sms = get_num_sms();
+    bool from_lut = false;
+    auto [ns, bm, bn, bk, wm, wn, stages, smem] = deep_gemm_int8::get_best_configs(
+        m, n, k, 1, num_sms, GemmType::Normal, 256,
+        deep_gemm_int8::get_a8w8_lut_kind(torch::kFloat8_e4m3fn), &from_lut);
+    bool packet = m >= 1024;
+    bool dense_s2 = false;
+    if (configs) {
+        std::tie(ns, bm, bn, bk, wm, wn, stages, smem) = configs.value();
+        TORCH_CHECK(bm > 0 && bn > 0 && bk > 0 && wm > 0 && wn > 0 && stages >= 2 &&
+                    bm % wm == 0 && bn % wn == 0 && bk % 32 == 0 &&
+                    wm % 16 == 0 && wn % 16 == 0 && ns > 0,
+                    "Invalid Q_B GEMM configuration");
+        TORCH_CHECK((bm / wm) * (bn / wn) * 32 <= 1024,
+                    "Q_B GEMM configuration exceeds the thread limit");
+        packet = bn == 256 && wn == 64;
+        smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
+        dense_s2 = deep_gemm_adaptive::int8_adaptive_enabled(m, n, k);
+    } else if (packet) {
+        ns = num_sms; bm = bn = 256;
+        bk = 128; wm = wn = 64; stages = 4;
+        smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
+    } else if (m == 128) {
+        ns = num_sms; bm = 128; bn = 256;
+        bk = 128; wm = 32; wn = 64; stages = 2;
+        packet = true; dense_s2 = true;
+        smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
+    } else if (!from_lut && deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {
+        dense_s2 = true;
+    }
+    // The main query uses packet column order; the indexer tail keeps plain
+    // row order. Do not let one CTA tile cross that layout boundary.
+    if (split_index && 32768 % bn != 0) {
+        ns = num_sms; bm = 128; bn = 128; bk = 128; wm = 32; wn = 64; stages = 3;
+        smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
+        packet = false;
+        dense_s2 = false;
+    }
+    int device = 0;
+    DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&device));
+    if (configs) {
+        int shared_limit = 0;
+        DG_HGGC_RUNTIME_CHECK(hggcDeviceGetAttribute(&shared_limit, hggcDevAttrMaxSharedMemoryPerMultiprocessor, device));
+        TORCH_CHECK(std::get<0>(smem) <= shared_limit, "Q_B GEMM configuration exceeds shared memory");
+    }
+    cutlass::KernelHardwareInfo hw{device, ns};
+    using Runtime = QBFP8GemmRuntime;
+    auto sa = cute::make_stride(int64_t(k), cute::Int<1>{}, int64_t(m) * k);
+    auto sb = cute::make_stride(int64_t(k), cute::Int<1>{}, int64_t(n) * k);
+    auto sd = cute::make_stride(int64_t(32768), cute::Int<1>{}, int64_t(m) * 32768);
+    const std::string name = "fp8_gemm_nt_q_b";
+    Runtime::Base::Args base{};
+    base.type_info = "cutlass::float_e4m3_t";
+    base.launch_info = {bm, bn, bk, wm, wn, bk, dense_s2, stages,
+                        "Normal", "Default", name, false};
+    base.kernel_params.problem_shape = {m, n, k, 1};
+    Runtime::Args args{
+        base,
+        {get_grid_shape(ns), dim3((bm / wm) * (bn / wn) * 32), std::get<0>(smem)},
+        {cutlass::gemm::GemmUniversalMode::kGemm, {m, n, k, 1},
+         {a.data_ptr(), sa, b.data_ptr(), sb, as.data_ptr<float>(), bs.data_ptr<float>()},
+         {nullptr, sd, out.data_ptr(), sd, positions, angles,
+          split_index ? index_out->data_ptr() : nullptr}, hw,
+         {uint32_t(m), uint32_t(n), uint32_t(k), nullptr}, nullptr},
+        native_q8, packet,
+        m >= 1024 && bm == 256 && bn == 256 && bk == 128 &&
+            wm == 64 && wn == 64 && stages == 4 && !split_index,
+        split_index};
+    const auto& runtime = compiler->build_cached<Runtime>(name, args);
+    int blocks = 0;
+    DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks, runtime->kernel, args.launch_args.block_dim.x, args.launch_args.smem_size));
+    args.launch_args.grid_dim.x *= blocks;
+    Runtime::launch(runtime, args);
+}
+} // namespace deep_gemm

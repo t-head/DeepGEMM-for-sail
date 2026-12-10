@@ -24,16 +24,18 @@ def gemm_reference(a, b):
     return ((a[0].float() @ b[0].float().T) * a[1] * b[1].T).bfloat16()
 
 
-def cache_reference(kv, weight, cos_sin, positions, eps, *, keep_fp32=False):
-    kv = normalize(kv, weight, eps, keep_fp32=keep_fp32).float()
+def cache_reference(kv, weight, cos_sin, positions, eps, *, keep_fp32=False, uniform_fp8=False):
+    kv = normalize(kv, weight, eps, keep_fp32=keep_fp32 or uniform_fp8).float()
     cos, sin = cos_sin[positions.long()].chunk(2, dim=-1)
     even, odd = kv[:, 448::2].clone(), kv[:, 449::2].clone()
-    if keep_fp32:
+    if keep_fp32 or uniform_fp8:
         kv[:, 448::2] = torch.addcmul(even * cos, odd, sin, value=-1)
         kv[:, 449::2] = torch.addcmul(odd * cos, even, sin)
     else:
         kv[:, 448::2] = (even * cos - odd * sin).bfloat16().float()
         kv[:, 449::2] = (even * sin + odd * cos).bfloat16().float()
+    if uniform_fp8:
+        return kv.bfloat16().to(torch.float8_e4m3fn).view(torch.uint8), None
     groups = kv.view(-1, 16, 32)
     mantissa, exponent = torch.frexp(groups.abs().amax(dim=-1))
     # 448 = 0.875 * 2**9. Compare mantissas to handle exact FP32 scale boundaries.
@@ -64,6 +66,13 @@ def test_v41f_qkv_lora_general(monkeypatch):
 def test_v41f_qkv_lora_prefill_tail():
     require_m890()
     run_case(513, 32768, check_replay=True)
+
+
+@pytest.mark.parametrize("m,skip_slot_zero", [(32, False), (129, True)])
+def test_v41f_qkv_lora_uniform_fp8(m, skip_slot_zero):
+    require_m890()
+    run_case(m, 32768, slots_per_page=17, cache_slot_bytes=512,
+             skip_slot_zero=skip_slot_zero, check_replay=True)
 
 
 def test_v41f_qkv_lora_mega_mhc():
@@ -105,12 +114,17 @@ def replay_v41f_qkv_lora(case, *, check_accuracy, benchmark=False):
         case["m"], case["n"], cos_rows=case.get("cos_rows"), cache_pages=case.get("cache_pages"),
         slots_per_page=case.get("slots_per_page", 8), page_stride_bytes=case.get("page_stride_bytes"),
         eps=case.get("eps", 1e-6), check_accuracy=check_accuracy, benchmark=benchmark,
+        cache_slot_bytes=case.get("cache_slot_bytes", 528),
+        skip_slot_zero=bool(case.get("skip_slot_zero", 0)),
     )
 
 
 def run_case(m, n, *, cos_rows=None, cache_pages=None, slots_per_page=8,
              page_stride_bytes=None, eps=1e-6, check_accuracy=True, check_replay=False,
-             check_producer=False, benchmark=False):
+             check_producer=False, benchmark=False, cache_slot_bytes=528, skip_slot_zero=False):
+    if cache_slot_bytes not in (512, 528) or (skip_slot_zero and cache_slot_bytes != 512):
+        raise ValueError("expected 512B or 528B cache; skip_slot_zero applies only to 512B")
+    uniform_fp8 = cache_slot_bytes == 512
     generator = torch.Generator().manual_seed(41)
     x = fp8_operand((m, 5120), generator, row_scales=[0., 1e-6][:m])
     w_a = fp8_operand((1792, 5120), generator)
@@ -125,7 +139,7 @@ def run_case(m, n, *, cos_rows=None, cache_pages=None, slots_per_page=8,
     page_slots = slots_per_page
     page_count = (m + page_slots - 1) // page_slots if cache_pages is None else cache_pages
     capacity = page_count * page_slots
-    page_stride = 528 * page_slots + 12 if page_stride_bytes is None else page_stride_bytes
+    page_stride = cache_slot_bytes * page_slots + 12 if page_stride_bytes is None else page_stride_bytes
     sentinels = min(2, m - 1)
     num_slots = min(capacity, m - sentinels)
     slots = torch.full((m,), -1, dtype=torch.int32)
@@ -134,7 +148,11 @@ def run_case(m, n, *, cos_rows=None, cache_pages=None, slots_per_page=8,
     if sentinels == 2 and capacity < 2 ** 31:
         slots[-1] = capacity
     backing = torch.full((page_count, page_stride), 0xA5, device="cuda", dtype=torch.uint8)
-    cache = backing.as_strided((page_count, page_slots, 1, 528), (page_stride, 528, 528, 1))
+    shape = (page_count, page_slots, 1, cache_slot_bytes)
+    stride = (page_stride, cache_slot_bytes, cache_slot_bytes, 1)
+    cache = backing.as_strided(shape, stride)
+    if uniform_fp8:
+        cache = cache.view(torch.float8_e4m3fn)
     if check_accuracy:
         q_storage = torch.empty(m * n + 128, device="cuda", dtype=torch.bfloat16)
         q = q_storage[:m * n].view(m, n)
@@ -147,7 +165,11 @@ def run_case(m, n, *, cos_rows=None, cache_pages=None, slots_per_page=8,
     row_args = [t.cuda() for t in (w_q_norm, w_kv_norm, positions, cos_sin, slots)]
 
     def run():
-        deep_gemm.experimental.v41f_qkv_lora(*operands, *row_args, q, cache, eps)
+        if uniform_fp8:
+            deep_gemm.experimental.v41f_qkv_lora_uniform_fp8(
+                *operands, *row_args, q, cache, eps, skip_slot_zero=skip_slot_zero)
+        else:
+            deep_gemm.experimental.v41f_qkv_lora(*operands, *row_args, q, cache, eps)
 
     def report_benchmark():
         elapsed = bench(run)
@@ -162,8 +184,9 @@ def run_case(m, n, *, cos_rows=None, cache_pages=None, slots_per_page=8,
     a = projected.cpu()
     a_error = (a.float() - a_reference).norm() / a_reference.norm().clamp_min(1e-10)
     assert a_error < 0.006, a_error
-    keep_fp32 = m > 128
-    qa = normalize(a[:, :1280], w_q_norm, eps, multiplier=2, keep_fp32=keep_fp32).float()
+    keep_fp32 = m > 128 and not uniform_fp8
+    qa = normalize(a[:, :1280], w_q_norm, eps, multiplier=1 if uniform_fp8 else 2,
+                   keep_fp32=keep_fp32).float()
     maximum = qa.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10)
     qa_fp8 = (qa * (448.0 / maximum)).to(torch.float8_e4m3fn)
     q_reference = gemm_reference((qa_fp8, maximum * (1 / 448)), w_b).float()
@@ -172,7 +195,7 @@ def run_case(m, n, *, cos_rows=None, cache_pages=None, slots_per_page=8,
     expected_q = q_from_reference_qa.cpu().float()
     assert (q_reference - expected_q).norm() < 0.004 * q_reference.norm().clamp_min(1e-10)
     expected_kv, expected_scale = cache_reference(a[:, 1280:], w_kv_norm, cos_sin, positions, eps,
-                                                  keep_fp32=keep_fp32)
+                                                  keep_fp32=keep_fp32, uniform_fp8=uniform_fp8)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -189,22 +212,24 @@ def run_case(m, n, *, cos_rows=None, cache_pages=None, slots_per_page=8,
     assert eager_q[0].count_nonzero() == 0
 
     untouched = torch.ones_like(eager_cache, dtype=torch.bool)
-    valid_slots = slots[:num_slots].long()
+    valid_rows = (slots >= int(skip_slot_zero)) & (slots < capacity)
+    valid_slots = slots[valid_rows].long()
     page_ids, page_offsets = valid_slots // page_slots, valid_slots % page_slots
-    cache_view = eager_cache.as_strided((page_count, page_slots, 1, 528), (page_stride, 528, 528, 1))
+    cache_view = eager_cache.as_strided(shape, stride)
     actual = cache_view[page_ids, page_offsets, 0]
     for page, col in zip(page_ids.tolist(), page_offsets.tolist()):
-        start = col * 528
-        untouched[page, start:start + 528] = False
+        start = col * cache_slot_bytes
+        untouched[page, start:start + cache_slot_bytes] = False
     assert torch.all(eager_cache[untouched] == 0xA5)
-    assert torch.equal(actual[:, 512:], expected_scale[:num_slots])
-    assert torch.equal(actual[:2, :512], expected_kv[:min(2, num_slots)])
+    if not uniform_fp8:
+        assert torch.equal(actual[:, 512:], expected_scale[valid_rows])
+        assert torch.equal(actual[:2, :512], expected_kv[:min(2, num_slots)])
 
     # The SWA consumer addresses slots independently and expands the UE8M0
     # exponent before consuming the E4M3 data.
-    exponents = (actual[:, 512:].float() - 127).exp2().unsqueeze(-1)
+    exponents = 1.0 if uniform_fp8 else (actual[:, 512:].float() - 127).exp2().unsqueeze(-1)
     actual_kv = actual[:, :512].contiguous().view(torch.float8_e4m3fn).float().view(-1, 16, 32)
-    reference_kv = expected_kv[:num_slots].contiguous().view(torch.float8_e4m3fn).float().view(-1, 16, 32)
+    reference_kv = expected_kv[valid_rows].contiguous().view(torch.float8_e4m3fn).float().view(-1, 16, 32)
     # FP32 reduction order can move a value across an FP8 rounding boundary.
     errors = ((actual_kv - reference_kv) * exponents).flatten(1).norm(dim=1)
     assert torch.all(errors <= 0.02 * (reference_kv * exponents).flatten(1).norm(dim=1))

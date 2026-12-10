@@ -77,12 +77,12 @@ __device__ __forceinline__ void v41_normalize(const __ppu_bfloat16* row, const _
     }
 }
 
-template <bool KeepFp32>
+template <bool KeepFp32, bool UniformFP8 = false>
 __device__ __forceinline__ void v41_store_qa(const V41fQkvRowsArgs& args, int row_idx, int lane,
                                             const __ppu_bfloat16* row) {
     V41fNormalizedPack<KeepFp32> normalized[kV41QRank / 256];
     v41_normalize<kV41QRank, KeepFp32>(row, static_cast<const __ppu_bfloat16*>(args.q_norm_weight),
-                            normalized, lane, args.eps, 2.f);
+                            normalized, lane, args.eps, UniformFP8 ? 1.f : 2.f);
 
     float maximum = 0;
     if constexpr (KeepFp32) {
@@ -132,11 +132,11 @@ __device__ __forceinline__ void v41_store_qa(const V41fQkvRowsArgs& args, int ro
     }
 }
 
-template <bool KeepFp32>
+template <bool KeepFp32, bool UniformFP8 = false>
 __device__ __forceinline__ void v41_store_kv(const V41fQkvRowsArgs& args, int row_idx, int lane,
                                             const __ppu_bfloat16* row) {
     const int32_t slot = args.slots[row_idx];
-    if (slot < 0 || slot >= args.total_slots)
+    if (slot < 0 || slot >= args.total_slots || (UniformFP8 && args.skip_slot_zero && slot == 0))
         return;
     uint32_t page = 0;
     uint32_t in_page = slot;
@@ -158,9 +158,11 @@ __device__ __forceinline__ void v41_store_kv(const V41fQkvRowsArgs& args, int ro
             }
         }
     }
-    auto* out = args.cache + page * args.page_stride + int64_t(in_page) * kV41SlotBytes;
-    V41fNormalizedPack<KeepFp32> normalized[kV41KVRank / 256];
-    v41_normalize<kV41KVRank, KeepFp32>(row, static_cast<const __ppu_bfloat16*>(args.kv_norm_weight),
+    constexpr int kSlotBytes = UniformFP8 ? kV41KVRank : kV41SlotBytes;
+    constexpr bool kFp32Norm = KeepFp32 || UniformFP8;
+    auto* out = args.cache + page * args.page_stride + int64_t(in_page) * kSlotBytes;
+    V41fNormalizedPack<kFp32Norm> normalized[kV41KVRank / 256];
+    v41_normalize<kV41KVRank, kFp32Norm>(row, static_cast<const __ppu_bfloat16*>(args.kv_norm_weight),
                              normalized, lane, args.eps, 1.f);
     #pragma unroll
     for (int i = 0; i < kV41KVRank / 256; ++i) {
@@ -168,7 +170,7 @@ __device__ __forceinline__ void v41_store_kv(const V41fQkvRowsArgs& args, int ro
         float values[8];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float2 v = v41_normalized_pair<KeepFp32>(normalized[i], j);
+            const float2 v = v41_normalized_pair<kFp32Norm>(normalized[i], j);
             values[2 * j] = v.x;
             values[2 * j + 1] = v.y;
         }
@@ -187,23 +189,37 @@ __device__ __forceinline__ void v41_store_kv(const V41fQkvRowsArgs& args, int ro
             }
         }
 
-        float maximum = 0;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j)
-            maximum = fmaxf(maximum, fabsf(values[j]));
-        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1, 4));
-        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 2, 4));
+        if constexpr (UniformFP8) {
+            // SGLang's uniform store rounds after FP32 norm and RoPE.
+            #pragma unroll
+            for (int j = 0; j < 8; j += 2) {
+                const auto bf = __floats2bfloat162_rn(values[j], values[j + 1]);
+                const float2 v = __bfloat1622float2(bf);
+                values[j] = v.x;
+                values[j + 1] = v.y;
+            }
+            auto* payload = reinterpret_cast<uint32_t*>(out + col);
+            payload[0] = v41_pack_fp8(values, 1.f);
+            payload[1] = v41_pack_fp8(values + 4, 1.f);
+        } else {
+            float maximum = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                maximum = fmaxf(maximum, fabsf(values[j]));
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1, 4));
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 2, 4));
 
-        // ceil(log2(max(amax / 448, 1e-4))) encoded as UE8M0, as in V41_NEW.
-        const uint32_t bits = __float_as_uint(maximum);
-        const int exponent = max(static_cast<int>(bits >> 23) - 8 +
-                                 static_cast<int>((bits & 0x7fffffu) > 0x600000u), 114);
-        const float inverse = __uint_as_float(static_cast<uint32_t>(254 - exponent) << 23);
-        auto* payload = reinterpret_cast<uint32_t*>(out + col);
-        payload[0] = v41_pack_fp8(values, inverse);
-        payload[1] = v41_pack_fp8(values + 4, inverse);
-        if (lane % 4 == 0)
-            out[kV41KVRank + col / 32] = static_cast<uint8_t>(exponent);
+            // ceil(log2(max(amax / 448, 1e-4))) encoded as UE8M0, as in V41_NEW.
+            const uint32_t bits = __float_as_uint(maximum);
+            const int exponent = max(static_cast<int>(bits >> 23) - 8 +
+                                     static_cast<int>((bits & 0x7fffffu) > 0x600000u), 114);
+            const float inverse = __uint_as_float(static_cast<uint32_t>(254 - exponent) << 23);
+            auto* payload = reinterpret_cast<uint32_t*>(out + col);
+            payload[0] = v41_pack_fp8(values, inverse);
+            payload[1] = v41_pack_fp8(values + 4, inverse);
+            if (lane % 4 == 0)
+                out[kV41KVRank + col / 32] = static_cast<uint8_t>(exponent);
+        }
     }
 }
 
@@ -272,26 +288,28 @@ __device__ __forceinline__ void v41_store_qa_factored(const V41fQkvRowsArgs& arg
     }
 }
 
-template <bool UseFp32>
+template <bool UseFp32, bool UniformFP8 = false>
 __device__ __forceinline__ void v41f_qkv_row(const V41fQkvRowsArgs& args, int row_idx) {
     const auto* row = static_cast<const __ppu_bfloat16*>(args.projected) +
                       int64_t(row_idx) * (kV41QRank + kV41KVRank);
     const int lane = threadIdx.x % 32;
     if (threadIdx.x / 32 % 2 == 0) {
-        if constexpr (UseFp32)
+        if constexpr (UniformFP8)
+            v41_store_qa<false, true>(args, row_idx, lane, row);
+        else if constexpr (UseFp32)
             v41_store_qa_factored(args, row_idx, lane, row);
         else
             v41_store_qa<false>(args, row_idx, lane, row);
     } else {
-        v41_store_kv<UseFp32>(args, row_idx, lane, row + kV41QRank);
+        v41_store_kv<UseFp32 || UniformFP8, UniformFP8>(args, row_idx, lane, row + kV41QRank);
     }
 }
 
-template <bool UseFp32>
+template <bool UseFp32, bool UniformFP8 = false>
 __device__ __forceinline__ void v41f_qkv_rows(const V41fQkvRowsArgs& args) {
     const int row_idx = blockIdx.x * (blockDim.x / 64) + threadIdx.x / 64;
     if (row_idx < args.m)
-        v41f_qkv_row<UseFp32>(args, row_idx);
+        v41f_qkv_row<UseFp32, UniformFP8>(args, row_idx);
 }
 
 } // namespace deep_gemm::experimental
