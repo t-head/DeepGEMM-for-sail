@@ -3,6 +3,7 @@
 #include <pybind11/pybind11.h>
 
 #include "../experimental/bf16_gemm_nt_with_add_norm.hpp"
+#include "../experimental/bf16_gemm_nt_with_bias_add_norm.hpp"
 #include "../experimental/v41f_qkv_lora.hpp"
 #include "../experimental/v41f_wv_o_proj.hpp"
 
@@ -21,6 +22,17 @@ Args:
     residual: BF16 [M, 1024] buffer updated in place before normalization.
     d: Disjoint BF16 [M, 1024] buffer overwritten with the normalized result.)doc",
             py::arg("a"), py::arg("b"), py::arg("gamma"), py::arg("residual"), py::arg("d"));
+    sub.def("bf16_gemm_nt_with_bias_add_norm", &dense_fused::bf16_gemm_nt_with_bias_add_norm,
+            R"doc(Adds a biased BF16 projection to the residual and applies RMSNorm.
+
+Args:
+    a: Contiguous BF16 activations [M, 1024].
+    b: Contiguous BF16 weights [1024, 1024].
+    bias: 1024 BF16 values broadcast across projection rows.
+    gamma: 1024 BF16 channel weights for RMSNorm.
+    residual: BF16 [M, 1024] buffer updated in place before normalization.
+    d: Disjoint BF16 [M, 1024] buffer overwritten with the normalized result.)doc",
+            py::arg("a"), py::arg("b"), py::arg("bias"), py::arg("gamma"), py::arg("residual"), py::arg("d"));
     sub.def("v41f_qkv_lora", &v41f_qkv_lora,
             py::arg("x"), py::arg("qkv_weight"), py::arg("q_b_weight"), py::arg("q_norm_weight"),
             py::arg("kv_norm_weight"), py::arg("positions"), py::arg("cos_sin"), py::arg("slots"),

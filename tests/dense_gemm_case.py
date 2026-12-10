@@ -45,13 +45,18 @@ def check_case(kind, m, n, k, a4=False, b4=False, fp32=False, with_c=True, *, ch
         return check_row_bias(m, n, k, fp32, check_accuracy=check_accuracy)
     opts = dict(device="cuda", dtype=torch.bfloat16)
     out = torch.empty(m, n, device="cuda", dtype=torch.float32 if fp32 else torch.bfloat16)
+    bias = torch.randn(1, n, device="cuda", dtype=out.dtype)
     a = torch.randn(m, k, **opts)
     b = torch.randn(n, k, **opts)
     z = a.float() @ b.float().T
+    assert kind in ("add_norm", "bias_add_norm")
     residual = torch.randn_like(out)
     gamma = torch.randn(n, **opts)
-    assert kind == "add_norm"
-    run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
+    if kind == "add_norm":
+        run = lambda: dg.experimental.bf16_gemm_nt_with_add_norm(a, b, gamma, residual, out)
+    else:
+        run = lambda: dg.experimental.bf16_gemm_nt_with_bias_add_norm(a, b, bias[0], gamma, residual, out)
+        z += bias.float()
     r = (z + residual.float()).bfloat16()
     ref = r.float() * torch.rsqrt(r.float().square().mean(-1, keepdim=True) + 1e-6) * gamma.float()
 
