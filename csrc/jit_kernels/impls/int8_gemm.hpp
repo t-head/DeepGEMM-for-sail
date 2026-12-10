@@ -14,6 +14,7 @@
 #include "../../utils/layout_type_name.hpp"
 #include "cute/arch/mma.hpp"
 #include "../heuristics/common_int8.hpp"
+#include "../heuristics/int8_810e.hpp"
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
 #include <deep_gemm/scheduler/densegemm_scheduler_cutlass3.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
@@ -334,6 +335,9 @@ public:
         bool enable_sbo_overlap;
         // Select the PPU0010 A8W4 INT8 mainloop.
         bool a8w4_int8 = false;
+        bool dense_810e = false;
+        bool dense_810e_s2_overlap = false;
+        bool dense_810e_persistent = false;
     };
 
     struct GemmArguments {
@@ -435,6 +439,7 @@ public:
         // sizeof of what the driver copies; the device asserts it equals its own Params size.
         const auto host_params_size = with_tsm_epilogue ? sizeof(args.kernel_params.with_tsm)
                                                         : sizeof(args.kernel_params.no_tsm);
+        const bool dense_810e = args.launch_info.dense_810e;
         return fmt::format(R"(
 #include <deep_gemm/impls/int8_gemm_cutlass3.cuh>
 #include <deep_gemm/impls/a8w4_int8_gemm_cutlass3.cuh>
@@ -517,7 +522,7 @@ using KernelSchedule = cute::conditional_t<
 using DispatchPolicy = cute::conditional_t<
     EnableOverlapPrologue,
     cutlass::gemm::MainloopPPUAiuA8W8OverlapPrologue<STAGES, KernelSchedule>,
-    cutlass::gemm::MainloopPPUAiuA8W8<STAGES, KernelSchedule>>;
+    cutlass::gemm::MainloopPPUAiuA8W8<STAGES, KernelSchedule, 0, {21}>>;
 static constexpr bool TransA = cutlass::platform::is_same<LayoutA, cutlass::layout::RowMajor>::value ? false : true;
 static constexpr bool TransB = cutlass::platform::is_same<LayoutB, cutlass::layout::ColumnMajor>::value ? false : true;
 static constexpr int TSM_LD_NUM = BLOCK_M == 8 ? 2 : 4;
@@ -619,12 +624,13 @@ static constexpr GemmType kGemmType = GemmType::{12};
 using TileScheduler = DeepGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N * N_EXPAND, NUM_GROUPS,
                                         ceil_div((uint32_t)SHAPE_N, (uint32_t)(BLOCK_N * N_EXPAND)), 2,
                                         EpilogueType::Default>;
-using GemmKernel = cutlass::gemm::kernel::DeepGemmUniversal<
+using StandardKernel = cutlass::gemm::kernel::DeepGemmUniversal<
     Shape<int,int,int,int>,
     CollectiveMainloop,
     CollectiveEpilogue,
     TileScheduler,
     kEnableSboOverlap>;
+using GemmKernel = {22};
 
 // Host/device Params ABI check (the driver copies sizeof(device Params) bytes from the host struct).
 static_assert(sizeof(GemmKernel::Params) == {19}, "host/device kernel Params size mismatch");
@@ -663,14 +669,18 @@ __global__ void {13}(
 }}
 }}
 )",
-                           cute::get<1>(problem_shape),
-                           cute::get<2>(problem_shape), args.launch_info.block_m,
+                           dense_810e ? 128 : cute::get<1>(problem_shape),
+                           dense_810e ? 128 : cute::get<2>(problem_shape), args.launch_info.block_m,
                            args.launch_info.block_n, args.launch_info.block_k, args.launch_info.num_groups,
                            args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.num_stages,
                            args.type_info, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_strategy,
                            args.launch_info.gemm_type, args.launch_info.kernel_name,
                            hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-                           with_tsm_epilogue, host_params_size, static_cast<int>(args.launch_info.a8w4_int8));
+                           with_tsm_epilogue, host_params_size, static_cast<int>(args.launch_info.a8w4_int8),
+                           args.launch_info.dense_810e_s2_overlap,
+                           dense_810e ? fmt::format("INT8GemmTsmKernel810E<StandardKernel, {}, {}>",
+                               args.launch_args.smem_size, args.launch_info.dense_810e_persistent)
+                                      : "StandardKernel");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -696,6 +706,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     int num_sms = get_num_sms();
 
     WorkConfigTuple selected_config;
+    std::optional<Dense810eTile> dense_810e;
     if (configs.has_value()) {
         // Explicit config path: unpack the 8-element public tuple; force warp_k = block_k and
         // dense_s2_opt = false without re-evaluating adaptive selection.
@@ -709,6 +720,34 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         bool from_runtime_lut = false;
         auto [ns, bm, bn, bk, wm, wn, nst, sc] = deep_gemm_int8::get_best_configs(
             m, n, k, 1, num_sms, GemmType::Normal, 256, lut_kind, &from_runtime_lut);
+        // Prefer the compact streaming kernel when the legacy config would
+        // issue the same B tile for multiple M tiles.
+        if (!from_runtime_lut && bm < m && lhs.scalar_type() == torch::kInt8 &&
+            get_env<std::string>("DG_INT8_810E_ADAPTIVE") == "1") {
+            const auto prop = device_runtime->get_prop();
+            if (std::string(prop->name).find("ZW810E") != std::string::npos &&
+                lhs_scales.numel() == m && lhs_scales.is_contiguous() && rhs_scales.numel() == n &&
+                reinterpret_cast<uintptr_t>(lhs.data_ptr()) % 16 == 0 &&
+                reinterpret_cast<uintptr_t>(rhs.data_ptr()) % 16 == 0 &&
+                reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0) {
+                const int tensor_cus = device_runtime->get_tensor_cu_count();
+                // Preserve the tuned configurations in the large-M static
+                // table while supporting unseen shapes in the same regime.
+                const bool tuned_large_m = m > 96 && deep_gemm_int8_lut::get_best_configs_from_lut(
+                    m, n, k, GemmType::Normal).has_value();
+                // The legacy persistent scheduler retains smaller caller CU budgets.
+                if (!tuned_large_m && num_sms >= tensor_cus) {
+                    dense_810e = select_dense_810e_tile(m, n, k, tensor_cus, prop->l2CacheSize,
+                        prop->sharedMemPerBlockOptin, PpuHwParams::instance());
+                }
+                if (dense_810e) {
+                    ns = tensor_cus;
+                    const auto& t = *dense_810e;
+                    std::tie(bm, bn, bk, wm, wn, nst) = std::tie(t.bm, t.bn, t.bk, t.wm, t.wn, t.stages);
+                    sc = {t.smem, 128, 0};
+                }
+            }
+        }
         int warp_k = bk;  // default: WarpOnK=1
         bool dense_s2_opt = false;
         if (!from_runtime_lut && is_ppu1v5_device() &&
@@ -855,12 +894,27 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             .kernel_params = params,
             .type_info = type_info,
         };
+        if (dense_810e) {
+            args.launch_info.dense_810e = true;
+            args.launch_info.dense_810e_s2_overlap = dense_810e->overlap;
+            args.launch_info.dense_810e_persistent = dense_810e->persistent;
+            args.launch_info.kernel_name = kernel_name = "int8_deep_gemm_810e";
+        }
         const auto& code = INT8GemmCutlass3Runtime::generate(args);
         const auto& runtime = compiler->build(kernel_name, code);
         const auto& kernel = runtime->kernel;
         int blocks_per_cu = 0;
-        HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-        args.launch_args.grid_dim.x *= blocks_per_cu;
+        const HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_per_cu, kernel, block.x, SMSIZE);
+        if (dense_810e) {
+            const int tiles = ceil_div(n, block_n);
+            TORCH_CHECK(result == HGGC_SUCCESS && blocks_per_cu > 0,
+                        "810E INT8 kernel has no resident CTAs");
+            args.launch_args.grid_dim.x = dense_810e->persistent
+                ? std::min(tiles, num_sms_new * blocks_per_cu) : tiles;
+        } else {
+            args.launch_args.grid_dim.x *= blocks_per_cu;
+        }
 
         DgProfParam dg_prof_params;
         if (deep_gemm::profiling_enabled()) {
