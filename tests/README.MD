@@ -1,4 +1,6 @@
 # UT Functional Test
+
+For check-in suite conventions, see the [check-in test guide](checkin/README.md).
 Use `run_deep_gemm.py` with --format to specify input parameters.
 ## Usage
 run_deep_gemm.py [-h] [--format FORMAT] [--caselist CASELIST] [--case_idx CASE_IDX] [--disable_acc] [--benchmark] [--ref_backend {host,device}]
