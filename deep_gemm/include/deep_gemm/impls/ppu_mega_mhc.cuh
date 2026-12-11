@@ -31,6 +31,7 @@ struct Args {
 #include <cute/arch/mma_ppu0015.hpp>
 #include <cute/arch/util.hpp>
 #include <deep_gemm/tix/cvt.cuh>
+#include <deep_gemm/tix/ld_st.cuh>
 
 namespace deep_gemm::mhc::primitives {
 
@@ -41,29 +42,6 @@ CUTLASS_DEVICE void cp_async_16(void* dst, const void* src, const bool pred) {
     asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::
                  "r"(dst_addr), "l"(src), "r"(src_size));
 #endif
-}
-
-CUTLASS_DEVICE void st_global_wt_v4(void* dst, uint4 v) {
-    asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
-}
-
-CUTLASS_DEVICE void st_global_wt_v2(void* dst, uint2 v) {
-    asm volatile("ppu.st.global.wt.v2.u32 [%0], {%1,%2};"
-                 :: "l"(dst), "r"(v.x), "r"(v.y));
-}
-
-CUTLASS_DEVICE void st_global_cs_v4(void* dst, uint4 v) {
-    asm volatile("ppu.st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
-}
-
-CUTLASS_DEVICE void st_global_wt_u32(void* dst, uint32_t v) {
-    asm volatile("ppu.st.global.wt.u32 [%0], %1;" :: "l"(dst), "r"(v));
-}
-
-CUTLASS_DEVICE void st_global_cs_u32(void* dst, uint32_t v) {
-    asm volatile("ppu.st.global.cs.u32 [%0], %1;" :: "l"(dst), "r"(v));
 }
 
 CUTLASS_DEVICE void ldsm_x4(const void* smem_ptr,
@@ -225,7 +203,7 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
             if constexpr(StreamingOut) {
                 if (a.tokens >= 3200) {
                     const uint4 v = values[part];
-                    primitives::st_global_wt_v4(bf16_dst + part * 128, v);
+                    tix::st_global_wt_v4(bf16_dst + part * 128, v);
                 } else {
                     *reinterpret_cast<uint4*>(bf16_dst+part*128)=values[part];
                 }
@@ -300,7 +278,7 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
             if(valid) {
                 if constexpr(StreamingOut) {
                     if (a.tokens >= 3200) {
-                        primitives::st_global_wt_v2(a.y_fp8+int64_t(token)*H+hidden+part*128, packed);
+                        tix::st_global_wt_v2(a.y_fp8+int64_t(token)*H+hidden+part*128, packed);
                     } else {
                         *reinterpret_cast<uint2*>(a.y_fp8+int64_t(token)*H+hidden+part*128)=packed;
                     }
@@ -358,7 +336,7 @@ __device__ __forceinline__ void store_token_fp8(Args a, Load load,
                         make_float4(lo.x*inverse,lo.y*inverse,hi.x*inverse,hi.y*inverse)).__x;
                 }
                 if constexpr(StreamingOut) {
-                    primitives::st_global_wt_v2(dst+(group*4+part)*Lanes*8, packed);
+                    tix::st_global_wt_v2(dst+(group*4+part)*Lanes*8, packed);
                 } else {
                     *reinterpret_cast<uint2*>(dst+(group*4+part)*Lanes*8)=packed;
                 }
@@ -1304,7 +1282,7 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                 }
                 if constexpr (PerTokenFP8) {
                     if constexpr (StoreBF16) {
-                        primitives::st_global_wt_v4(y_row + h, output);
+                        tix::st_global_wt_v4(y_row + h, output);
                     }
                     const uint32_t local_amax = bf16x8_amax_u16(output);
                     if constexpr (StoreFP4) {
@@ -1313,10 +1291,10 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                     token_amax = max(token_amax, local_amax);
                     norm_out[pack] = output;
                 } else if constexpr (StoreBF16 && !StoreFP8 && !StoreFP4) {
-                    primitives::st_global_wt_v4(y_row + h, output);
+                    tix::st_global_wt_v4(y_row + h, output);
                 } else if constexpr (!StoreFP8 && StoreFP4) {
                     if constexpr (StoreBF16) {
-                        primitives::st_global_wt_v4(y_row + h, output);
+                        tix::st_global_wt_v4(y_row + h, output);
                     }
                     store_mxfp4_vec<H>(a, output, t, h, true, bf16x8_amax_u16(output));
                 } else {
@@ -1349,7 +1327,7 @@ __device__ __forceinline__ void single_ring_finish_shifted_decoupled(Args a, voi
                         reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                             make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
                     }
-                    primitives::st_global_wt_v2(dst + pack * (Threads * 8), packed);
+                    tix::st_global_wt_v2(dst + pack * (Threads * 8), packed);
                 }
             }
         } else {
@@ -2278,12 +2256,12 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
                     const float4 pv = *reinterpret_cast<const float4*>(a.pre + int64_t(tok) * 4);
                     const uint4 r0 = ld_smem_v4(smem_u32(storage.inputs[0]) + smem_off);
                     const uint4 r1 = ld_smem_v4(smem_u32(storage.inputs[1]) + smem_off);
-                    primitives::st_global_wt_v4(nr_base, r0);
-                    primitives::st_global_wt_v4(nr_base + H, r1);
+                    tix::st_global_wt_v4(nr_base, r0);
+                    tix::st_global_wt_v4(nr_base + H, r1);
                     const uint4 r2 = ld_smem_v4(smem_u32(storage.inputs[2]) + smem_off);
                     const uint4 r3 = ld_smem_v4(smem_u32(storage.inputs[3]) + smem_off);
-                    primitives::st_global_wt_v4(nr_base + 2 * H, r2);
-                    primitives::st_global_wt_v4(nr_base + 3 * H, r3);
+                    tix::st_global_wt_v4(nr_base + 2 * H, r2);
+                    tix::st_global_wt_v4(nr_base + 3 * H, r3);
                     const auto* p0 = reinterpret_cast<const __ppu_bfloat162*>(&r0);
                     const auto* p1 = reinterpret_cast<const __ppu_bfloat162*>(&r1);
                     const auto* p2 = reinterpret_cast<const __ppu_bfloat162*>(&r2);
@@ -2307,7 +2285,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
                     usq[0] = usq[1];
                     usq[1] = uu;
                     __ppu_bfloat16* y_dst = y_ptr + int64_t(tok) * H + kb * K + cw_g * 8;
-                    primitives::st_global_wt_v4(y_dst, yu);
+                    tix::st_global_wt_v4(y_dst, yu);
                 } else {
                     const float tmp = usq[0];
                     usq[0] = usq[1];
@@ -2495,14 +2473,14 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
             uint2 packed;
             packed.x = __hg_fp8x4_e4m3(make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv)).__x;
             packed.y = __hg_fp8x4_e4m3(make_float4(f2.x * inv, f2.y * inv, f3.x * inv, f3.y * inv)).__x;
-            primitives::st_global_wt_v2(fp8_dst, packed);
+            tix::st_global_wt_v2(fp8_dst, packed);
             const float scale_f32 = __uint_as_float((254u - biased_exp) << 23);
             const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y * scale_f32, f0.x * scale_f32);
             const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y * scale_f32, f1.x * scale_f32);
             const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y * scale_f32, f2.x * scale_f32);
             const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y * scale_f32, f3.x * scale_f32);
             const uint32_t fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
-            primitives::st_global_wt_u32(fp4_dst, fp4_word);
+            tix::st_global_wt_u32(fp4_dst, fp4_word);
         };
 
         uint4 token_values[RegVectors];
@@ -2587,7 +2565,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 ov[3] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
                 if constexpr (StoreBF16) {
                     if (valid) {
-                        primitives::st_global_wt_v4(y_row + iter * 256, output);
+                        tix::st_global_wt_v4(y_row + iter * 256, output);
                     }
                 }
                 const __ppu_bfloat16 local_amax = bf16x8_amax_bf16(output);
@@ -2629,10 +2607,10 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                     return __byte_perm(e.x, e.y, 0x6420);
                 };
                 const uint32_t sf_w0 = pack_sf4(lane);
-                primitives::st_global_cs_u32(sf_dst + lane, sf_w0);
+                tix::st_global_cs_u32(sf_dst + lane, sf_w0);
                 if (lane < 8) {
                     const uint32_t sf_w1 = pack_sf4(32 + lane);
-                    primitives::st_global_cs_u32(sf_dst + 32 + lane, sf_w1);
+                    tix::st_global_cs_u32(sf_dst + 32 + lane, sf_w1);
                 }
                 #pragma unroll
                 for (int shift = 1; shift < 32; shift <<= 1) {
@@ -2710,7 +2688,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                     make_float4(lo.x * inv, lo.y * inv, hi.x * inv, hi.y * inv)).__x;
             }
-            primitives::st_global_wt_v2(dst, packed);
+            tix::st_global_wt_v2(dst, packed);
         };
 
         uint4 token_values[RegVectors];
@@ -2793,7 +2771,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 ov[3] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
                 if constexpr (StoreBF16) {
                     if (valid) {
-                        primitives::st_global_wt_v4(y_row + iter * 256, output);
+                        tix::st_global_wt_v4(y_row + iter * 256, output);
                     }
                 }
                 const auto* words = reinterpret_cast<const uint32_t*>(&output);
@@ -2962,7 +2940,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 ov[3] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
                 if constexpr (StoreBF16) {
                     if (valid) {
-                        primitives::st_global_wt_v4(y_row + iter * 256, output);
+                        tix::st_global_wt_v4(y_row + iter * 256, output);
                     }
                 }
                 const uint32_t biased_exp = mxfp4_biased_exp_from_amax(bf16x8_amax_bf16(output));
@@ -2981,7 +2959,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y, f3.x);
                 const uint32_t fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
                 if (valid) {
-                    primitives::st_global_wt_u32(fp4_row + iter * 128, fp4_word);
+                    tix::st_global_wt_u32(fp4_row + iter * 128, fp4_word);
                 }
 
                 sum = c + __shfl_xor_sync(0xffffffff, c, 4, 16);
@@ -3013,10 +2991,10 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                     return __byte_perm(__byte_perm(e.x, e.y, 0x0040), __byte_perm(e.z, e.w, 0x0040), 0x5410);
                 };
                 const uint32_t sf_w0 = pack_sf4(lane);
-                primitives::st_global_cs_u32(sf_dst + lane, sf_w0);
+                tix::st_global_cs_u32(sf_dst + lane, sf_w0);
                 if (lane < 8) {
                     const uint32_t sf_w1 = pack_sf4(32 + lane);
-                    primitives::st_global_cs_u32(sf_dst + 32 + lane, sf_w1);
+                    tix::st_global_cs_u32(sf_dst + 32 + lane, sf_w1);
                 }
                 if (lane < 16) a.new_comb[t * 16 + lane] = c;
             }
@@ -3148,7 +3126,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                     const uint4 output = normalize(part);
                     if constexpr (StoreBF16) {
                         if (valid) {
-                            primitives::st_global_wt_v4(y_row + h + part * 128, output);
+                            tix::st_global_wt_v4(y_row + h + part * 128, output);
                         }
                     }
                     if (part == 0) {
@@ -3374,7 +3352,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             cutlass::arch::shared_store<16>(
                 static_cast<uint32_t>(__cvta_generic_to_shared(inputs[route] + off)),
                 &matrix_packed);
-            primitives::st_global_wt_v4(res_out + route * H, v);
+            tix::st_global_wt_v4(res_out + route * H, v);
         }
 
         uint4 packed_u;
@@ -3611,7 +3589,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                     quantize_mxfp4_word(output, local_amax, fp4_word, sf_word);
                     if constexpr (StoreBF16) {
                         if (norm_valid) {
-                            primitives::st_global_wt_v4(norm_y_row + h, output);
+                            tix::st_global_wt_v4(norm_y_row + h, output);
                         }
                     }
                     if (norm_valid) {
@@ -3622,7 +3600,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                 } else {
                     if constexpr (StoreBF16) {
                         if (norm_valid) {
-                            primitives::st_global_wt_v4(norm_y_row + h, output);
+                            tix::st_global_wt_v4(norm_y_row + h, output);
                         }
                     }
                 }
@@ -3630,14 +3608,14 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                 norm_out[pack] = output;
             } else if constexpr (StoreBF16 && !StoreFP8 && !StoreFP4) {
                 if (norm_valid) {
-                    primitives::st_global_wt_v4(norm_y_row + h, output);
+                    tix::st_global_wt_v4(norm_y_row + h, output);
                 }
             } else if constexpr (!StoreFP8 && StoreFP4) {
                 uint32_t fp4_word, sf_word;
                 quantize_mxfp4_word(output, bf16x8_amax_u16(output), fp4_word, sf_word);
                 if constexpr (StoreBF16) {
                     if (norm_valid) {
-                        primitives::st_global_wt_v4(norm_y_row + h, output);
+                        tix::st_global_wt_v4(norm_y_row + h, output);
                     }
                 }
                 if (norm_valid) {
@@ -3692,7 +3670,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
                         reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                             make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
                     }
-                    primitives::st_global_wt_v2(dst + pack * PackStride, packed);
+                    tix::st_global_wt_v2(dst + pack * PackStride, packed);
                 }
             }
         }
@@ -3952,7 +3930,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 cutlass::arch::shared_store<16>(
                     static_cast<uint32_t>(__cvta_generic_to_shared(inputs[route] + off)),
                     &matrix_packed);
-                primitives::st_global_wt_v4(res_out + route * H, v);
+                tix::st_global_wt_v4(res_out + route * H, v);
             }
 
             uint4 packed_u;
@@ -4156,25 +4134,25 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                         uint32_t fp4_word, sf_word;
                         quantize_mxfp4_word(output, local_amax, fp4_word, sf_word);
                         if constexpr (StoreBF16) {
-                            primitives::st_global_wt_v4(y_row + h, output);
+                            tix::st_global_wt_v4(y_row + h, output);
                         }
                         *reinterpret_cast<uint32_t*>(a.y_fp4 + int64_t(t) * (H / 2) + (h >> 1)) = fp4_word;
                         const uint32_t sf_src = __shfl_sync(0xffffffff, sf_word, sf_src_lane);
                         sf_reg = (lane_pair == pack) ? sf_src : sf_reg;
                     } else {
                         if constexpr (StoreBF16) {
-                            primitives::st_global_wt_v4(y_row + h, output);
+                            tix::st_global_wt_v4(y_row + h, output);
                         }
                     }
                     token_amax = max(token_amax, local_amax);
                     norm_out[pack] = output;
                 } else if constexpr (StoreBF16 && !StoreFP8 && !StoreFP4) {
-                    primitives::st_global_wt_v4(y_row + h, output);
+                    tix::st_global_wt_v4(y_row + h, output);
                 } else if constexpr (!StoreFP8 && StoreFP4) {
                     uint32_t fp4_word, sf_word;
                     quantize_mxfp4_word(output, bf16x8_amax_u16(output), fp4_word, sf_word);
                     if constexpr (StoreBF16) {
-                        primitives::st_global_wt_v4(y_row + h, output);
+                        tix::st_global_wt_v4(y_row + h, output);
                     }
                     *reinterpret_cast<uint32_t*>(a.y_fp4 + int64_t(t) * (H / 2) + (h >> 1)) = fp4_word;
                     const uint32_t sf_src = __shfl_sync(0xffffffff, sf_word, sf_src_lane);
@@ -4220,7 +4198,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                         reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                             make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
                     }
-                    primitives::st_global_wt_v2(dst + pack * (Threads * 8), packed);
+                    tix::st_global_wt_v2(dst + pack * (Threads * 8), packed);
                 }
             }
             return;
@@ -4326,7 +4304,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
             if constexpr (PerTokenFP8) {
                 if constexpr (StoreBF16) {
                     if (valid) {
-                        primitives::st_global_wt_v4(y_row + h, output);
+                        tix::st_global_wt_v4(y_row + h, output);
                     }
                 }
                 if constexpr (StoreFP4) {
@@ -4343,12 +4321,12 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                 norm_out[pack] = output;
             } else if constexpr (StoreBF16 && !StoreFP8 && !StoreFP4) {
                 if (valid) {
-                    primitives::st_global_wt_v4(y_row + h, output);
+                    tix::st_global_wt_v4(y_row + h, output);
                 }
             } else if constexpr (!StoreFP8 && StoreFP4) {
                 if constexpr (StoreBF16) {
                     if (valid) {
-                        primitives::st_global_wt_v4(y_row + h, output);
+                        tix::st_global_wt_v4(y_row + h, output);
                     }
                 }
                 const uint32_t biased_exp = mxfp4_biased_exp_from_amax(bf16x8_amax_bf16(output));
@@ -4423,7 +4401,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
                     uint2 packed;
                     packed.x = __hg_fp8x4_e4m3(make_float4(f0.x * fp8_inv, f0.y * fp8_inv, f1.x * fp8_inv, f1.y * fp8_inv)).__x;
                     packed.y = __hg_fp8x4_e4m3(make_float4(f2.x * fp8_inv, f2.y * fp8_inv, f3.x * fp8_inv, f3.y * fp8_inv)).__x;
-                    primitives::st_global_wt_v2(dst + pack * (SlotThreads * 8), packed);
+                    tix::st_global_wt_v2(dst + pack * (SlotThreads * 8), packed);
                     if constexpr (StoreFP4) {
                         const float scale_f32 = __uint_as_float((254u - biased_exp) << 23);
                         const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y * scale_f32, f0.x * scale_f32);
@@ -4938,9 +4916,9 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                                     }
                                 }
                                 if constexpr (QuadWeight) {
-                                    primitives::st_global_wt_v4(residual_out+route*H+half*8, v);
+                                    tix::st_global_wt_v4(residual_out+route*H+half*8, v);
                                 } else if constexpr (FnBf16) {
-                                    primitives::st_global_cs_v4(residual_out+route*H+half*8, v);
+                                    tix::st_global_cs_v4(residual_out+route*H+half*8, v);
                                 } else {
                                     asm volatile("ppu.st.global.v4.u32 [%0], {%1,%2,%3,%4};"
                                         :: "l"(residual_out+route*H+half*8),

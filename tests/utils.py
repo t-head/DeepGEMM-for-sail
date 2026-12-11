@@ -4073,13 +4073,21 @@ def test_mega_mhc(args):
                   store_bf16=args.get('store_bf16', 1), mode=mode)
     if kwargs['store_bf16'] not in (0, 1):
         raise ValueError('MegaMhc store_bf16 must be 0 or 1')
-    if dtype == torch.float8_e4m3fn and kwargs['sf_layout'] not in ('col', 'extra', 'token'):
-        raise ValueError('MegaMhc FP8 output requires sf_layout:col, extra or token')
+    if dtype == torch.float8_e4m3fn and kwargs['sf_layout'] not in ('col', 'extra', 'token', 'fp4', 'token_fp4'):
+        raise ValueError('MegaMhc FP8 output requires sf_layout:col, extra, token, fp4 or token_fp4')
     num_sms = args.get('num_sms')
     original_num_sms = deep_gemm.get_num_sms()
     try:
         if num_sms is not None:
             deep_gemm.set_num_sms(num_sms)
+        if args.get('case') == 'large_m':
+            from test_mega_mhc import check_large_m_case
+            return check_large_m_case(
+                tokens=kwargs['tokens'], hidden=kwargs['hidden'],
+                sf_layout=kwargs['sf_layout'], mode=mode,
+                store_bf16=bool(kwargs['store_bf16']),
+                check_accuracy=kwargs['check_accuracy'],
+                benchmark=kwargs['benchmark'])
         if args.get('case') == 'layout' and get_acc_check():
             from test_mega_mhc import check_layout
             return check_layout(kwargs['tokens'], kwargs['hidden'], mode)
