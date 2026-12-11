@@ -1,6 +1,12 @@
 #pragma once
 
+#include <deep_gemm/common/api_builtin.cuh>
+#if !DG_PPU_USE_LEGACY_SDK_API
+#include <sail/cooperative_groups.h>
+#else
 #include <cooperative_groups.h>
+namespace sail { namespace cooperative_groups = ::cooperative_groups; }
+#endif
 #include <deep_gemm/impls/v41f_wv_o_tile.cuh>
 #include <deep_gemm/scheduler/densegemm_scheduler_cutlass3.cuh>
 
@@ -310,7 +316,7 @@ CUTLASS_DEVICE void run(int m, const void* x, const float* x_scale,
     const int cta = blockIdx.x;
     const int ctas = gridDim.x;
     constexpr int wv_n_tiles = kGroupRank / Wn;
-    const auto grid = cooperative_groups::this_grid();
+    const auto grid = sail::cooperative_groups::this_grid();
     constexpr bool small_tiles = Wm == 16 && Om == 16 && Wn == On && (On == 64 || On == 128);
     const int wv_m_tiles = (m + Wm - 1) / Wm;
     const DenseGemmTileSchedulerParams wv_params(m, kGroupRank, kInputRank);

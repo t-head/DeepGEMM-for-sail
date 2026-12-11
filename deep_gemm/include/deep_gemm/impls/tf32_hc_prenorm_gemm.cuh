@@ -23,6 +23,7 @@
 #include <cute/ppu_util.hpp>
 #include <cute/arch/copy_ppu.hpp>
 
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
 #include <deep_gemm/common/utils_cutlass3.cuh>
 #include <deep_gemm/common/exception.cuh>
@@ -234,9 +235,9 @@ template <bool kFastBF16ToTF32>
 struct ToTF32 {
     CUTLASS_DEVICE cutlass::tfloat32_t operator()(const __ppu_bfloat16& value) const {
         if constexpr (kFastBF16ToTF32) {
-            return cutlass::tfloat32_t::bitcast(static_cast<uint32_t>(__bfloat16_as_ushort(value)) << 16);
+            return cutlass::tfloat32_t::bitcast(static_cast<uint32_t>(DG_BF16_AS_USHORT(value)) << 16);
         } else {
-            return cutlass::tfloat32_t(__bfloat162float(value));
+            return cutlass::tfloat32_t(DG_BF162FLOAT(value));
         }
     }
     CUTLASS_DEVICE cutlass::tfloat32_t operator()(const float& value) const {
@@ -396,8 +397,8 @@ CUTLASS_DEVICE void gemm_explicit(ThrMma const& thr_mma,
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
             CUTE_UNROLL
             for (int i = 0; i < size(tCrAi_k); i += 2) {
-                const float value_lo = __bfloat162float(tCrAi_k(i));
-                const float value_hi = __bfloat162float(tCrAi_k(i + 1));
+                const float value_lo = DG_BF162FLOAT(tCrAi_k(i));
+                const float value_hi = DG_BF162FLOAT(tCrAi_k(i + 1));
                 sqr_sum_acc_lo = fmaf(value_lo, value_lo, sqr_sum_acc_lo);
                 sqr_sum_acc_hi = fmaf(value_hi, value_hi, sqr_sum_acc_hi);
             }
@@ -405,12 +406,12 @@ CUTLASS_DEVICE void gemm_explicit(ThrMma const& thr_mma,
             constexpr int kHalf = decltype(size(tCrAi_k))::value / 2;
             CUTE_UNROLL
             for (int i = 0; i < kHalf; ++i) {
-                const float value = __bfloat162float(tCrAi_k(i));
+                const float value = DG_BF162FLOAT(tCrAi_k(i));
                 sqr_sum_acc_lo = fmaf(value, value, sqr_sum_acc_lo);
             }
             CUTE_UNROLL
             for (int i = kHalf; i < size(tCrAi_k); ++i) {
-                const float value = __bfloat162float(tCrAi_k(i));
+                const float value = DG_BF162FLOAT(tCrAi_k(i));
                 sqr_sum_acc_hi = fmaf(value, value, sqr_sum_acc_hi);
             }
 #endif
@@ -421,8 +422,8 @@ CUTLASS_DEVICE void gemm_explicit(ThrMma const& thr_mma,
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
             CUTE_UNROLL
             for (int i = 0; i < size(tCrAi_k); i += 2) {
-                const float value_lo = __bfloat162float(tCrAi_k(i));
-                const float value_hi = __bfloat162float(tCrAi_k(i + 1));
+                const float value_lo = DG_BF162FLOAT(tCrAi_k(i));
+                const float value_hi = DG_BF162FLOAT(tCrAi_k(i + 1));
                 sqr_sum_acc_lo = fmaf(value_lo, value_lo, sqr_sum_acc_lo);
                 sqr_sum_acc_hi = fmaf(value_hi, value_hi, sqr_sum_acc_hi);
                 tCrA_k(i) = cutlass::tfloat32_t(value_lo);
@@ -432,13 +433,13 @@ CUTLASS_DEVICE void gemm_explicit(ThrMma const& thr_mma,
             constexpr int kHalf = decltype(size(tCrAi_k))::value / 2;
             CUTE_UNROLL
             for (int i = 0; i < kHalf; ++i) {
-                const float value = __bfloat162float(tCrAi_k(i));
+                const float value = DG_BF162FLOAT(tCrAi_k(i));
                 sqr_sum_acc_lo = fmaf(value, value, sqr_sum_acc_lo);
                 tCrA_k(i) = cutlass::tfloat32_t(value);
             }
             CUTE_UNROLL
             for (int i = kHalf; i < size(tCrAi_k); ++i) {
-                const float value = __bfloat162float(tCrAi_k(i));
+                const float value = DG_BF162FLOAT(tCrAi_k(i));
                 sqr_sum_acc_hi = fmaf(value, value, sqr_sum_acc_hi);
                 tCrA_k(i) = cutlass::tfloat32_t(value);
             }
@@ -610,8 +611,8 @@ CUTLASS_DEVICE void warp_reuse2_prenorm(
                 #pragma unroll
                 for(int i=0;i<8;++i){
                     uint2 raw=*(uint2*)(xh_local+i*4); float4 v_;
-                    ((float2*)(&v_))[0]=__bfloat1622float2((reinterpret_cast<__ppu_bfloat162*>(&raw))[0]);
-                    ((float2*)(&v_))[1]=__bfloat1622float2((reinterpret_cast<__ppu_bfloat162*>(&raw))[1]);
+                    ((float2*)(&v_))[0]=DG_BF1622FLOAT2((reinterpret_cast<__ppu_bfloat162*>(&raw))[0]);
+                    ((float2*)(&v_))[1]=DG_BF1622FLOAT2((reinterpret_cast<__ppu_bfloat162*>(&raw))[1]);
                     *(float4*)(a_cache.values[wm]+i*4)=v_;
                 }
                 for(int j=0;j<16;++j){
@@ -655,9 +656,9 @@ CUTLASS_DEVICE void warp_reuse2_prenorm(
                     }
                     uint2 raw = *reinterpret_cast<const uint2*>(a_half);
                     float a_frag[4];
-                    reinterpret_cast<float2*>(a_frag)[0] = __bfloat1622float2(
+                    reinterpret_cast<float2*>(a_frag)[0] = DG_BF1622FLOAT2(
                         reinterpret_cast<const __ppu_bfloat162*>(&raw)[0]);
-                    reinterpret_cast<float2*>(a_frag)[1] = __bfloat1622float2(
+                    reinterpret_cast<float2*>(a_frag)[1] = DG_BF1622FLOAT2(
                         reinterpret_cast<const __ppu_bfloat162*>(&raw)[1]);
                     // Each row sees the original square accumulation sequence.
                     sq4[wm][0] += a_frag[0] * a_frag[0];
@@ -846,8 +847,8 @@ tf32_hc_prenorm_gemm_device(
         #pragma unroll
         for(int i=0;i<8;++i){
             uint2 raw=*(uint2*)(xh+i*4); float4 v_;
-            ((float2*)(&v_))[0]=__bfloat1622float2((reinterpret_cast<__ppu_bfloat162*>(&raw))[0]);
-            ((float2*)(&v_))[1]=__bfloat1622float2((reinterpret_cast<__ppu_bfloat162*>(&raw))[1]);
+            ((float2*)(&v_))[0]=DG_BF1622FLOAT2((reinterpret_cast<__ppu_bfloat162*>(&raw))[0]);
+            ((float2*)(&v_))[1]=DG_BF1622FLOAT2((reinterpret_cast<__ppu_bfloat162*>(&raw))[1]);
             *(float4*)(x_f+i*4)=v_;
         }
         for(int j=0;j<16;++j){

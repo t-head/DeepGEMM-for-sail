@@ -7,6 +7,7 @@
 #include <cutlass/epilogue/thread/linear_combination.h>
 #include <cutlass/gemm/config/gemm_operands.hpp>
 #include <cute/tensor.hpp>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/layout/mega_moe.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
@@ -363,10 +364,10 @@ private:
                         } else {
                             const float4 low = reinterpret_cast<const float4*>(source)[0];
                             const float4 high = reinterpret_cast<const float4*>(source)[1];
-                            value.bf16[0] = __floats2bfloat162_rn(low.x, low.y);
-                            value.bf16[1] = __floats2bfloat162_rn(low.z, low.w);
-                            value.bf16[2] = __floats2bfloat162_rn(high.x, high.y);
-                            value.bf16[3] = __floats2bfloat162_rn(high.z, high.w);
+                            value.bf16[0] = DG_FLOATS2BF162_RN(low.x, low.y);
+                            value.bf16[1] = DG_FLOATS2BF162_RN(low.z, low.w);
+                            value.bf16[2] = DG_FLOATS2BF162_RN(high.x, high.y);
+                            value.bf16[3] = DG_FLOATS2BF162_RN(high.z, high.w);
                         }
                         const auto packed = *reinterpret_cast<const uint4*>(&value.packed);
                         if (destination_rank == scatter_buffer.rank_idx)
@@ -376,9 +377,9 @@ private:
                     } else {
                         const float4 values = *reinterpret_cast<const float4*>(source);
                         const __ppu_bfloat162 low =
-                            __floats2bfloat162_rn(values.x, values.y);
+                            DG_FLOATS2BF162_RN(values.x, values.y);
                         const __ppu_bfloat162 high =
-                            __floats2bfloat162_rn(values.z, values.w);
+                            DG_FLOATS2BF162_RN(values.z, values.w);
                         const uint2 packed = {
                             *reinterpret_cast<const uint32_t*>(&low),
                             *reinterpret_cast<const uint32_t*>(&high)};
@@ -470,14 +471,14 @@ __device__ __forceinline__ void moe_reduce_token(
             const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
             #pragma unroll
             for (int lane = 0; lane < kVector; ++lane) {
-                accumulator[lane] += __bfloat162float(values[lane]) * weights[index];
+                accumulator[lane] += DG_BF162FLOAT(values[lane]) * weights[index];
             }
         }
         int4 packed_output;
         auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed_output);
         #pragma unroll
         for (int pair = 0; pair < kVector / 2; ++pair) {
-            pairs[pair] = __floats2bfloat162_rn(
+            pairs[pair] = DG_FLOATS2BF162_RN(
                 accumulator[2 * pair], accumulator[2 * pair + 1]);
         }
         auto* dst = output + static_cast<int64_t>(token) * kHidden + column;

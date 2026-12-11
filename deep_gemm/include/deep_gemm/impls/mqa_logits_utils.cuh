@@ -1,5 +1,6 @@
 #pragma once
 #include <ppu_include.hpp>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/common/cute_tie.cuh>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/impls/mqa_logits_types.cuh>
@@ -399,7 +400,7 @@ __ppu_bfloat16 bf16_epilogue_reduce_wq2(const AccTensor& accum, int m, uint32_t 
                                         reinterpret_cast<const __ppu_bfloat162&>(other_row));
     const uint32_t other_half = __shfl_xor_sync(0xffffffffu, reinterpret_cast<const uint32_t&>(halves), 2);
     const __ppu_bfloat162 totals = __hadd2(halves, reinterpret_cast<const __ppu_bfloat162&>(other_half));
-    return query ? __high2bfloat16(totals) : __low2bfloat16(totals);
+    return query ? DG_HIGH2BF16(totals) : DG_LOW2BF16(totals);
 }
 
 template <int kRowStride, typename ScaleSource, typename ScaleFragment>

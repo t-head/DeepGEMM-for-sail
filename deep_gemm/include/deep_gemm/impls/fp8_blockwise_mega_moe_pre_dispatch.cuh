@@ -1,6 +1,7 @@
 #pragma once
 
 // Publish 1x128-quantized activations and routes to the MegaMoE input buffer.
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/impls/fp8_blockwise_moe_utils.cuh>
 #include <deep_gemm/impls/mega_moe_io.cuh>
 
@@ -23,7 +24,7 @@ CUTLASS_DEVICE void pre_dispatch_kernel_device(
         const int64_t base = int64_t(row) * kHidden + group * kGroupK;
         #pragma unroll
         for (int i = 0; i < 4; ++i)
-            values[i] = __bfloat162float(input[base + lane * 4 + i]);
+            values[i] = DG_BF162FLOAT(input[base + lane * 4 + i]);
         quantize_group(values, output + base,
                        scales + int64_t(row) * kScales + group, lane);
     }
