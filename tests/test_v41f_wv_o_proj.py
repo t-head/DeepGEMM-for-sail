@@ -54,7 +54,8 @@ def check_projection(m, *, graph=False, check_accuracy=True, benchmark=False):
         if m:
             ref = torch.empty_like(out)
             split_projection(x, wv, wo, ref, torch_quantize)
-            assert calc_diff(out, ref) < 1e-5
+            diff = calc_diff(out, ref)
+            assert diff < 1e-5, f"M={m}, calc_diff={diff:.6g}"
         if m > 1:
             assert torch.count_nonzero(out[-1]).item() == 0
 
@@ -125,10 +126,11 @@ def check_input_errors():
 def test_v41f_wv_o_proj():
     torch.manual_seed(0)
     check_input_errors()
-    for m in (1, 33, 128, 256, 479, 480, 513, 1024, 2049, 3889, 4032, 8064):
-        check_projection(m, graph=m in (1, 480, 2049))
+    for m in (1, 33, 128, 224, 256, 320, 384, 448, 479, 480, 512, 513, 768, 1024, 2049, 3889, 4032, 8064):
+        check_projection(m, graph=m in (1, 128, 224, 320, 384, 448, 480, 512, 768, 2049))
     with patch.dict(os.environ, {"DG_V41F_WV_O_GENERAL": "1"}):
         check_projection(33)
+        check_projection(385, graph=True)
         check_projection(3889)
 
 
