@@ -22,6 +22,8 @@ def device_version_supported(one_case):
     """
     data_type = one_case.get('data_type')
     gemm_type = one_case.get('gemm_type')
+    if gemm_type == 'DenseFused' and get_arch_version() != 89:
+        return False, 'Dense fused check-in requires Zhenwu M890P (PPU 1.5)'
     if gemm_type in ('V41fQkvLora', 'V41fWvOProj') and get_arch_version() != 89:
         return False, f'{gemm_type} requires M890 (sm_89)'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):
@@ -106,6 +108,9 @@ def run_gemm_reduce_scatter(args):
 
 
 def call_test_func(gemm_type, func_args):
+    if gemm_type == "DenseFused":
+        from dense_gemm_case import run_checkin
+        return run_checkin(func_args, check_accuracy=get_acc_check())
     supported_call_funcs = {
         "KGroupedContiguous": test_k_grouped_gemm_contiguous,
         "KGroupedNopad": test_k_grouped_gemm_nopad,

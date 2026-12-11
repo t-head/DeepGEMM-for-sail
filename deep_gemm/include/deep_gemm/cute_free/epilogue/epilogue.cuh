@@ -49,6 +49,31 @@ struct Epilogue {
   static constexpr int kMmasPerWarpN  = WARP_N / kMmaN;
   static constexpr bool kIsAlignedN   = IsAlignedN;
 
+  // Called after WarpKReduce, before packing or converting the FP32 fragment.
+  // Adds one value per output column from `bias` to every row of the lane's
+  // FP32 fragment `accum` in place. The block column origin `n_offset`, warp
+  // column `warp_col`, and warp lane `lane` locate the columns; `max_col` is
+  // the exclusive matrix bound.
+  static __device__ __forceinline__ void add_row_bias(
+      int n_offset, int warp_col, int lane, int max_col, Element const* bias,
+      float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
+    const int first = n_offset + warp_col * WARP_N + (lane % kThreadsCol) * kColsPerThread;
+    #pragma unroll
+    for (int ni = 0; ni < kMmasPerWarpN; ++ni) {
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int col = first + ni * kMmaN + (j / 2) * kHalfMmaN + j % 2;
+        const float value = (IsAlignedN || col < max_col) ? float(bias[col]) : 0.f;
+        const int idx = (j / 2) * 4 + j % 2;
+        #pragma unroll
+        for (int mi = 0; mi < kMmasPerWarpM; ++mi) {
+          accum[mi][ni][idx] += value;
+          accum[mi][ni][idx + 2] += value;
+        }
+      }
+    }
+  }
+
   /// Store one warp's accumulator tile to global memory D.
   ///   - m_offset/n_offset : tile origin in the output matrix
   ///   - warp_row/warp_col : warp position within the tile

@@ -438,6 +438,7 @@ public:
         bool overlap_prologue;
         bool nonpersistent = false;
         int b_cache_policy = 1;
+        bool row_bias = false;
     };
 
     struct GemmArguments {
@@ -502,7 +503,7 @@ public:
         return std::make_tuple(info.gemm_type, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, use_packed_store, info.kernel_name, info.overlap_prologue,
-                               info.b_cache_policy, info.nonpersistent);
+                               info.b_cache_policy, info.nonpersistent, info.row_bias);
     }
 
     static std::string generate_impl(const Args& args,
@@ -529,10 +530,10 @@ using Kernel = {17}<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, Gem
 extern "C"
 __launch_bounds__(deep_gemm::Kernel::MaxThreadsPerBlock,
                   deep_gemm::Kernel::MinBlocksPerMultiprocessor)
-__global__ void {10}(typename deep_gemm::Kernel::Params params) {{
+__global__ void {10}(typename deep_gemm::Kernel::Params params{18}) {{
   extern __shared__ char smem[];
   deep_gemm::Kernel kernel;
-  kernel(params, smem);
+  kernel(params, smem{19});
 }}
 )",
             info.gemm_type,
@@ -544,7 +545,9 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
             info.overlap_prologue ? "true" : "false",
             std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             use_packed_store ? "true" : "false",
-            info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel);
+            info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
+            info.row_bias ? ", const deep_gemm::Kernel::ElementOutput* bias" : "",
+            info.row_bias ? ", bias" : "");
     }
 
 };
@@ -585,7 +588,7 @@ __global__ void {3}(typename Kernel::Params params) {{
     }
 };
 
-// Dense GEMV (m == 1) JIT runtime. Host-side mirror of the device GemvDenseArgs
+// Dense GEMV (m == 1 or 2) JIT runtime. Host-side mirror of the device GemvDenseArgs
 // in deep_gemm/impls/gemv_dense.cuh -- the two PODs must stay field-for-field
 // identical (same convention as GemvRuntime::GemvtArgs vs gemvt.cuh), since the
 // kernel receives it by value.
@@ -598,6 +601,7 @@ public:
         const void* w_ptr;   // rhs [N, K] row-major
         void* y_ptr;         // out [1, N]
         int64_t stride_wn;   // W row stride (elements, == K for contiguous rhs)
+        const void* bias;
     };
 
     struct LaunchInfo {
@@ -609,6 +613,8 @@ public:
         bool staticK = false;
         bool pairLoad = false;
         bool persistent = false;
+        // For N == 1, use a zero bias stride so every output row reads bias[0].
+        bool scalar_bias = false;
     };
 
     struct Args {
@@ -621,14 +627,16 @@ public:
         const auto& info = args.launch_info;
         return std::make_tuple(info.block_x, info.block_y, info.k_per_thread,
                                info.m == 2, info.npt, info.kernel_name, info.output_fp32,
-                               info.staticK, info.pairLoad, info.persistent, info.staticK ? args.kernel_params.K : 0);
+                               info.staticK, info.pairLoad, info.persistent, info.staticK ? args.kernel_params.K : 0,
+                               args.kernel_params.bias != nullptr, info.scalar_bias);
     }
 
     static std::string generate_impl(const Args& args) {
         const bool is_m2 = args.launch_info.m == 2;
         const char* entry = is_m2 ? "gemv_dense_m2_kernel_impl" : "gemv_dense_kernel_impl";
-        // m2 entry carries a trailing NPT template arg (1 or 2 W rows/thread); m1 has none.
-        const std::string npt_arg = is_m2 ? fmt::format(", {}", args.launch_info.npt) : "";
+        const bool row_bias = args.kernel_params.bias != nullptr;
+        const auto variant_args = is_m2 ? fmt::format("{}, {}", args.launch_info.npt, row_bias) :
+                                         fmt::format("{}, {}", row_bias, args.launch_info.scalar_bias);
         return fmt::format(
             R"(
 #include <deep_gemm/impls/gemv_dense.cuh>
@@ -640,7 +648,7 @@ void {}(const GemvDenseArgs args) {{
     {}
     {}
     {}<__ppu_bfloat16, {}, float,
-       {}, {}, {}, {}, {}{}>({}, blockIndex);
+       {}, {}, {}, {}, {}, {}>({}, blockIndex);
     {}
 }}
 
@@ -659,7 +667,7 @@ void {}(const GemvDenseArgs args) {{
             args.launch_info.pairLoad ? "int" : "int4",
             args.launch_info.pairLoad ? "int" : "int4",
             args.launch_info.block_x, args.launch_info.block_y, args.launch_info.k_per_thread,
-            npt_arg, args.launch_info.staticK ? "fixed_args" : "args",
+            variant_args, args.launch_info.staticK ? "fixed_args" : "args",
             args.launch_info.persistent ? "__syncthreads(); }" : "");
     }
 
@@ -672,7 +680,7 @@ void {}(const GemvDenseArgs args) {{
 // means the shape is uncovered and the caller must fall back to the tile path.
 static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
                             const torch::Tensor& out, const int& m, const int& n, const int& k,
-                            bool transposed_n1 = false) {
+                            bool transposed_n1 = false, const void* row_bias = nullptr) {
     DG_HOST_ASSERT(m == 1 || m == 2);
     TORCH_CHECK(lhs.is_contiguous() && rhs.is_contiguous() && out.is_contiguous(),
                 "dense gemv requires contiguous tensors");
@@ -696,10 +704,11 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
     params.w_ptr = rhs.data_ptr<at::BFloat16>();
     params.y_ptr = out.data_ptr();
     params.stride_wn = k;
+    params.bias = row_bias;
 
     dim3 block(block_x, block_y);
     dim3 grid(ceil_div(n, block_y * npt));
-    const bool persistent = is810e && device_runtime->get_num_simt_sms() < device_runtime->get_prop()->multiProcessorCount &&
+    const bool persistent = (is810e || row_bias) && device_runtime->get_num_simt_sms() < device_runtime->get_prop()->multiProcessorCount &&
                             grid.x > unsigned(device_runtime->get_num_simt_sms());
     if (persistent) grid.x = device_runtime->get_num_simt_sms();
 
@@ -709,11 +718,13 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
                                      : (npt == 2 ? "gemv_dense_m2r2_bf16" : "gemv_dense_m2_bf16");
     const bool output_fp32 = out.scalar_type() == torch::kFloat;
     if (output_fp32) kernel_name += "_fp32";
+    if (row_bias) kernel_name += "_bias";
     // Bound code growth to short reductions; constant K removes loop bounds
     // and row-stride arithmetic without specializing M/N or changing the ABI.
     const bool staticK = k <= 1024 && is810e;
     auto args = DenseGemvRuntime::Args{
-        .launch_info = {block_x, block_y, k_per_thread, m, npt, kernel_name, output_fp32, staticK, pairLoad, persistent},
+        .launch_info = {block_x, block_y, k_per_thread, m, npt, kernel_name, output_fp32, staticK, pairLoad, persistent,
+                        transposed_n1 && row_bias},
         .launch_args = {grid, block, 0},
         .kernel_params = params,
     };
@@ -750,14 +761,15 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 template <typename ElementOutput>
 static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, const torch::Tensor& out, const int& m,
-                           const int& n, const int& k, std::optional<ConfigTuple> configs = std::nullopt) {
+                           const int& n, const int& k, std::optional<ConfigTuple> configs = std::nullopt,
+                           const void* row_bias = nullptr) {
     const int num_sms = get_num_tensor_sms_810e();
     // A GEMV grid can occupy every CU, so use the persistent tile scheduler
     // when the caller restricts the CU budget.
     const bool limited_n1 = n == 1 && is_ppu1v5_device() &&
                             num_sms < device_runtime->get_prop()->multiProcessorCount;
     if (n == 1 && !configs.has_value() && is_ppu1v5_device() && !limited_n1 &&
-        gemv_dense_bf16(rhs, lhs, out, 1, m, k, true))
+        gemv_dense_bf16(rhs, lhs, out, 1, m, k, true, row_bias))
         return;
     static constexpr GemmType kGemmType = GemmType::Normal;
 
@@ -814,7 +826,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         // Dense GEMV fast path (m == 1 or 2): SIMT avoids the tile path's BM=16
         // padding (15/16 lane waste at m==1, 14/16 at m==2). Explicit configs force tile.
         if ((m == 1 || m == 2) && !configs.has_value() && !limited_n1 &&
-            gemv_dense_bf16(lhs, rhs, out, m, n, k)) {
+            gemv_dense_bf16(lhs, rhs, out, m, n, k, false, row_bias)) {
             return;
         }
 
@@ -892,10 +904,11 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         // kernel. Single compilation, single launch.
         std::string cute_free_kernel_name =
             overlap_on ? "bf16_deep_gemm_cute_free_ovlp" : "bf16_deep_gemm_cute_free";
+        if (row_bias) cute_free_kernel_name += "_bias";
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
-                            nonpersistent, memory_policy.b_cache_policy},
+                            nonpersistent, memory_policy.b_cache_policy, row_bias != nullptr},
             .launch_args = {grid, block_cute_free, smem_cute_free},
             .kernel_params = params,
         };
@@ -936,7 +949,11 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         }
         {
             auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, hparams));
+            if (row_bias) {
+                DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, hparams, row_bias));
+            } else {
+                DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, hparams));
+            }
         }
 
         char* pEnv_params = std::getenv("show_log");
@@ -1544,6 +1561,13 @@ extern "C" __global__ void bf16_gemm_epilogue(deep_gemm::BF16GemmEpilogueParams 
     }
 };
 
+// Returns whether the validated addend `c` supplies one bias row for `d`. A
+// single row or a zero row stride broadcasts across M. Matching data pointers
+// select accumulation into the existing output.
+static bool is_bf16_row_bias(const torch::Tensor& c, const torch::Tensor& d) {
+    return (c.size(0) == 1 || c.stride(0) == 0) && c.data_ptr() != d.data_ptr();
+}
+
 static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional<torch::Tensor>& c,
                                        const torch::Tensor& d) {
     const int sms = device_runtime->get_num_simt_sms();
@@ -1553,14 +1577,15 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
     // Large unrestricted outputs retain ATen's vectorized memory path.
     const int64_t fusionLimit = d.scalar_type() == torch::kBFloat16 ? 1 << 20 : 1 << 16;
     const bool fuseSmallOutput = product && is_810e_device() && d.numel() <= fusionLimit;
-    if (!limited && !fuseSmallOutput) return false;
+    const bool row_bias = c && is_bf16_row_bias(*c, d);
+    if (!row_bias && !limited && !fuseSmallOutput) return false;
     const int threads = std::min(256, prop->maxThreadsPerBlock);
     const int blocks = int(std::min<int64_t>(limited ? sms : prop->maxGridSize[0],
                                             ceil_div(d.numel(), int64_t(threads))));
     TORCH_CHECK(blocks > 0 && blocks <= prop->maxGridSize[0], "Invalid BF16 epilogue grid");
     BF16GemmEpilogueRuntime::Args args{
         {dim3(blocks), dim3(threads), 0},
-        {product, c ? c->data_ptr() : nullptr, d.data_ptr(), d.numel(), d.size(1), c ? c->stride(0) : 0},
+        {product, c ? c->data_ptr() : nullptr, d.data_ptr(), d.numel(), d.size(1), c && !row_bias ? c->stride(0) : 0},
         d.scalar_type() == torch::kFloat};
     const auto code = BF16GemmEpilogueRuntime::generate(args);
     const auto runtime = compiler->build("bf16_gemm_epilogue", code);
@@ -1633,7 +1658,10 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
                         (reinterpret_cast<uintptr_t>(d.data_ptr()) & 15) == 0,
                         "BF16 dense explicit/LUT configs require vector-aligned output");
     }
-    if (c) {
+    const void* row_bias = nullptr;
+    if (c && is_ppu1v5_device() && is_bf16_row_bias(*c, d)) {
+        row_bias = c->data_ptr();
+    } else if (c) {
         // Preserve C until the FP32 product is complete, including C == D.
         // The only BF16 conversion follows addition; compile-only preserves C/D.
         auto accum = torch::empty({m, n}, d.options().dtype(torch::kFloat));
@@ -1654,12 +1682,12 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
     if (!is_ppu1v5_device())
         bf16_gemm_810e(a, b, d, m, n, k, configs);
     else if (d.scalar_type() == torch::kFloat)
-        bf16_gemm_impl<float>(a, b, d, m, n, k, configs);
+        bf16_gemm_impl<float>(a, b, d, m, n, k, configs, row_bias);
     else {
-        if (buffered_output_shape_stages(m, n, k) &&
+        if (!row_bias && buffered_output_shape_stages(m, n, k) &&
             buffered_output_automatic(m, n, k) &&
             bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
-        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs);
+        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, row_bias);
     }
 }
 

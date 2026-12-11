@@ -127,16 +127,29 @@ void bf16_gemm_nt(const torch::Tensor& a,
     TORCH_CHECK(is_contiguous_output_disjoint(d, a) && is_contiguous_output_disjoint(d, b),
                 "GEMM output must not overlap an input");
     if (c.has_value()) {
-        TORCH_CHECK(c->sizes() == d.sizes(), "C and D must have the same shape");
+        const bool row_bias = c->dim() == 2 && c->size(0) == 1 && c->size(1) == n &&
+                              (!d.numel() || c->data_ptr() != d.data_ptr());
+        TORCH_CHECK(row_bias || c->sizes() == d.sizes(), "C must have shape [1, N] or the shape of D");
+        TORCH_CHECK(!row_bias || c->is_contiguous(), "Row bias must be contiguous");
         TORCH_CHECK(c->scalar_type() == d.scalar_type(), "C and D must have the same dtype");
         TORCH_CHECK(c->device() == d.device(), "C and D must be on the same device");
         check_major_type_cd(c.value());
-        TORCH_CHECK(c->data_ptr() != d.data_ptr() || c->strides() == d.strides(),
+        TORCH_CHECK(!d.numel() || c->data_ptr() != d.data_ptr() || c->strides() == d.strides(),
                     "C and D sharing the same address must have the same strides");
         TORCH_CHECK(c->data_ptr() == d.data_ptr() || is_contiguous_output_disjoint(d, *c),
                     "BF16 GEMM C/D must be disjoint or exactly aliased");
     }
     if (m == 0 || n == 0) return;
+    const auto bias_profile = [&] {
+        if (!profiling_enabled() || !is_ppu1v5_device() || !c || !is_bf16_row_bias(*c, d))
+            return HgtxRangeGuard();
+        DgProfParam profile;
+        profile.set_dense_fused_params("dense_bf16_bias", m, n, k, current_stream());
+        profile.add_params("fp32_out", int(d.scalar_type() == torch::kFloat));
+        if (configs || c->size(0) != 1)
+            profile.add_params("replayable", 0);
+        return show_gemm_ut(profile);
+    }();
     if (k == 0) {
         bf16_gemm_empty(d, c);
         return;
