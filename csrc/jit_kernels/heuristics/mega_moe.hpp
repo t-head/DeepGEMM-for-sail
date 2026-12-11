@@ -246,10 +246,18 @@ static MegaMoEL1Config get_l1_config(
 }
 
 static MegaMoEL2Config get_l2_config(
-    int shape_m, int expected_m, int n, int k, int num_experts_per_rank, int num_sms) {
+    int shape_m, int expected_m, int n, int k, int num_experts_per_rank, int num_sms,
+    const std::optional<Tile>& tile = std::nullopt) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 128));
+    if (tile) {
+        const auto [bm, bn, bk, wm, wn, stages] = *tile;
+        DG_HOST_ASSERT(bm > 0 && bn > 0 && bk > 0 && wm > 0 && wn > 0 && stages > 0);
+        config = {num_sms, bm, bn, bk, wm, wn, stages,
+            std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+                stages, bm, bn, wm, wn, bk, n, false, false))};
+    }
     // Scatter uses b32x2 bulk stores for BN128 and b32x4 for BN256.
     // The owner protocol lets each reader match its writer's layout.
     const int old_wn = config.warp_n;
@@ -924,7 +932,25 @@ inline const MegaMoEPrecisionConfigs& get_mega_moe_precision_configs(
     const int expected = mega::expected_expert_rows(tokens, topk, groups, ranks, capacity);
     MegaMoEPrecisionConfigs result;
     result.expected_m = expected;
-    if (precision == Precision::W4A16) {
+    if (precision == Precision::W4A4) {
+        // W4A4 K tiles count packed FP4 bytes, as in the native kernels.
+        const int sms = get_num_sms();
+        const auto up = get_l1_config(expected * groups, 2 * intermediate, hidden / 2,
+                                      groups, sms, ranks, expected);
+        // Dispatch and launch geometry stay with the native W4A4 builders.
+        auto& c = result.l1;
+        c.tile = up;
+        c.dispatch.pull_ctas = up.copy_blocks;
+        if (tuning.gemm1.pull_ctas && *tuning.gemm1.pull_ctas > 0 && *tuning.gemm1.pull_ctas < sms)
+            c.dispatch.pull_ctas = *tuning.gemm1.pull_ctas;
+        const auto down = get_l2_config(ranks * capacity, expected, hidden, intermediate / 2,
+                                        groups, sms, tuning.gemm2.tile);
+        auto& g2 = result.l2;
+        g2.num_sms = down.num_sms;
+        g2.block_m = down.block_m; g2.block_n = down.block_n; g2.block_k = down.block_k;
+        g2.warp_m = down.warp_m; g2.warp_n = down.warp_n;
+        g2.num_stages = down.num_stages; g2.smem_size = down.smem_size;
+    } else if (precision == Precision::W4A16) {
         auto c = make_gemm1_config(ranks, experts, topk, capacity, hidden * 2, 0);
         c.dispatch.block_m = tuning.buffer.block_m.value_or(64);
         result.l1 = w4a16_gemm1_config(c, 2 * intermediate, expected, tuning.gemm1);

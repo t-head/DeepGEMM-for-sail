@@ -1061,6 +1061,18 @@ def test_mega_moe(case, fast_math, mega_moe_group):
                   fast_math=fast_math)
 
 
+@pytest.mark.parametrize("fast_math", [True, False])
+def test_mega_moe_qwen38_decode(fast_math, mega_moe_group):
+    # Cover standard buckets, former crossover points and the selector fallback.
+    case = replace(CASES[0], hidden=2560, intermediate=640, experts=512, topk=10,
+                   capacity=129, worlds=(4,), routing="random",
+                   tokens=(0, 1, 8, 9, 12, 13, 14, 15, 16, 17, 24, 25,
+                           31, 32, 33, 63, 64, 65, 127, 128, 129))
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, reference_tokens=0, edge_cases=True,
+                  fast_math=fast_math, verbose=False)
+
+
 @pytest.mark.parametrize("linear_beta", [0.25, None], ids=["capped", "uncapped"])
 def test_mega_moe_situ_softcap(linear_beta, mega_moe_group):
     smoke = next(c for c in CASES if c.name == "smoke_situ")

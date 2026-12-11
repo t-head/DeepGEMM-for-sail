@@ -419,6 +419,9 @@ static void fp4_fp4_mega_moe(
     if (arch_major != 8 || arch_minor != 9)
         DG_HOST_UNREACHABLE("FP4 MegaMoE requires SM89 (M890)");
 
+    const auto& configs = get_mega_moe_precision_configs(
+        Precision::W4A4, num_ranks, num_experts, num_topk, hidden, intermediate_hidden,
+        num_max_tokens_per_rank, num_tokens, num_experts_per_rank, activation, y.device().index());
     sm89_fp4_fp4_mega_moe(
         y, l1_weights, l2_weights, l1_weights_sf_t, l2_weights_sf_t,
         l1_replicas, l2_replicas,
@@ -426,7 +429,7 @@ static void fp4_fp4_mega_moe(
         sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank,
         num_experts_per_rank_with_replicas, num_tokens, num_topk, hidden, intermediate_hidden,
         activation_clamp, em, activation_kind,
-        situ_beta, situ_linear_beta, activation_alpha, fast_math);
+        situ_beta, situ_linear_beta, activation_alpha, fast_math, &configs);
 }
 
 static void check_device() {
