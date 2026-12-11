@@ -510,6 +510,71 @@ def check_per_token_fp8_boundaries(hidden=5120):
             assert_bitwise_equal(y_fp8, ref_fp8, f'Boundary FP8 ({sf_layout}, M={tokens})')
 
 
+@torch.no_grad()
+def check_large_m():
+    """Verify M > 32768 (64k prefill & tail) without OOMing FP64 reference checks."""
+    cases = (
+        ('shifted', 5120, 65536, ('bf16', 'token', 'fp4', 'token_fp4')),
+        ('shifted', 5120, 65537, ('token', 'token_fp4')),
+        ('normal', 4096, 65536, ('bf16',)),
+        ('normal', 7168, 65536, ('bf16',)),
+    )
+    for mode, hidden, tokens, layouts in cases:
+        sample_rows = sorted(set(
+            list(range(0, 32))
+            + list(range(32760, 32784))
+            + list(range(52424, 52440))
+            + list(range(tokens - 33, tokens))
+        ))
+        idx = torch.tensor(sample_rows, device='cuda', dtype=torch.long)
+        for layout in layouts:
+            inputs, outputs, _ = make_case(
+                tokens, hidden, seed=2026 + tokens + hidden, sf_layout=layout, mode=mode)
+            deep_gemm.mega_mhc(**inputs, **outputs)
+            torch.cuda.synchronize()
+            assert torch.isfinite(outputs['new_residual']).all()
+            if outputs.get('y_bf16') is not None:
+                assert torch.isfinite(outputs['y_bf16']).all()
+            sampled_inputs = {
+                k: (v[idx].contiguous() if isinstance(v, torch.Tensor) and v.dim() >= 1 and v.size(0) == tokens else v)
+                for k, v in inputs.items()
+            }
+            sampled_outputs = {
+                k: (v[idx].contiguous() if isinstance(v, torch.Tensor) and v.dim() >= 1 and v.size(0) == tokens else v)
+                for k, v in outputs.items()
+            }
+            expected = mhc_reference(
+                sampled_inputs['x'], sampled_inputs['residual'], sampled_inputs['post_mix'],
+                sampled_inputs['comb_res_mix'], sampled_inputs['fn'], sampled_inputs['mix_scales'],
+                sampled_inputs['mix_bases'], sampled_inputs['rmsnorm_weight'],
+                sampled_inputs['hc_mult'], sampled_inputs['hc_norm_eps'], sampled_inputs['hc_pre_eps'],
+                sampled_inputs['hc_post_scale'], sampled_inputs['sinkhorn_eps'],
+                sampled_inputs['num_sinkhorn_iters'], sampled_inputs['rmsnorm_eps'],
+                sampled_inputs['rmsnorm_scale'], sampled_inputs['shifted_prev_mix'],
+                sf_layout=layout,
+            )
+            check_correctness(logical_outputs(sampled_outputs), expected, (mode, layout, tokens, hidden))
+            if layout in ('token', 'token_fp4'):
+                fp8, sf = fp8_reference(sampled_outputs['y_bf16'], per_token=True)
+                fp8_diff = (sampled_outputs['y_fp8'].view(torch.uint8).int() - fp8.view(torch.uint8).int()).abs()
+                assert int(fp8_diff.max().item()) <= 1
+                assert_bitwise_equal(sampled_outputs['y_token_sf'], sf, f'Large-M per-token scale ({layout}, M={tokens})')
+            if layout in ('fp4', 'token_fp4'):
+                fp4, fp4_sf = mxfp4_reference(sampled_outputs['y_bf16'])
+                assert_bitwise_equal(sampled_outputs['y_fp4'], fp4, f'Large-M MXFP4 ({layout}, M={tokens})')
+                assert_bitwise_equal(sampled_outputs['y_fp4_sf'], fp4_sf, f'Large-M MXFP4 SF ({layout}, M={tokens})')
+                if tokens == 65536 and layout == 'token_fp4':
+                    quant_only = {k: v for k, v in outputs.items() if k != 'y_bf16'}
+                    deep_gemm.mega_mhc(**inputs, **quant_only)
+                    torch.cuda.synchronize()
+                    assert_bitwise_equal(quant_only['y_fp8'][idx], sampled_outputs['y_fp8'], 'Large-M quant-only FP8')
+                    assert_bitwise_equal(quant_only['y_token_sf'][idx], sampled_outputs['y_token_sf'], 'Large-M quant-only token SF')
+                    assert_bitwise_equal(quant_only['y_fp4'][idx], fp4, 'Large-M quant-only MXFP4')
+                    assert_bitwise_equal(quant_only['y_fp4_sf'][idx], fp4_sf, 'Large-M quant-only MXFP4 SF')
+            del inputs, outputs, sampled_inputs, sampled_outputs, expected
+            torch.cuda.empty_cache()
+
+
 def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
     arch = torch.cuda.get_device_capability()
     if mode in (None, 'shifted') and sf_layout in (None, 'bf16'):
@@ -518,6 +583,8 @@ def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
         check_layout(65)
     if mode in (None, 'shifted') and sf_layout in (None, 'token', 'token_fp4') and arch != (8, 0):
         check_per_token_fp8_boundaries()
+    if mode is None and sf_layout is None and store_bf16 and arch != (8, 0):
+        check_large_m()
     supported_layouts = ('bf16',) if arch == (8, 0) else ('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4')
     layouts = (sf_layout,) if sf_layout else supported_layouts
     if mode in (None, 'shifted'):

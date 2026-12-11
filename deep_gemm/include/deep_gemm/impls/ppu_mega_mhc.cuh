@@ -58,6 +58,10 @@ CUTLASS_DEVICE void st_global_cs_v4(void* dst, uint4 v) {
                  :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
 
+CUTLASS_DEVICE void st_global_wt_u32(void* dst, uint32_t v) {
+    asm volatile("ppu.st.global.wt.u32 [%0], %1;" :: "l"(dst), "r"(v));
+}
+
 CUTLASS_DEVICE void st_global_cs_u32(void* dst, uint32_t v) {
     asm volatile("ppu.st.global.cs.u32 [%0], %1;" :: "l"(dst), "r"(v));
 }
@@ -1672,7 +1676,7 @@ __device__ __forceinline__ void single_ring_finish(Args a, void* scratch, uint32
     static_assert(!Shifted || sizeof(FinishStorage)<=(TileM==64 ? 53248 : TileM==16 ? 24576 : 32768),"FinishStorage exceeds SMEM");
     FinishStorage& storage=*reinterpret_cast<FinishStorage*>(scratch);
     const int tid=threadIdx.x,lane=tid%32,warp=tid/32;
-    auto* padding=reinterpret_cast<__ppu_bfloat16*>(a.partials+((tokens+63)/64)*S*64*P);
+    auto* padding=reinterpret_cast<__ppu_bfloat16*>(a.partials+int64_t((tokens+63)/64)*S*64*P);
     if constexpr(Shifted) {
         auto* raw_weight=reinterpret_cast<__ppu_bfloat16*>(storage.weight);
         for(int pos=tid*8;pos<H;pos+=Threads*8)
@@ -2117,23 +2121,27 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
     auto sel4 = [](int idx, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) -> uint32_t {
         return (idx == 0) ? v0 : (idx == 1) ? v1 : (idx == 2) ? v2 : v3;
     };
+    const int row_base = mb * M;
+    const int rem_rows = TailRows ? min(M, tokens - row_base) : M;
+    const auto* res_tile_ptr = res_ptr + int64_t(row_base) * (4 * H);
+    const auto* x_tile_ptr   = x_ptr + int64_t(row_base) * H;
     auto load_res_all = [&](int k_col) {
         asm volatile(
             "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b16"
             "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
-            :: "r"((void*)storage.inputs[0]), "l"(res_ptr),
-               "r"(H), "r"(tokens), "r"(4), "r"(K), "r"(M), "r"(4),
+            :: "r"((void*)storage.inputs[0]), "l"(res_tile_ptr),
+               "r"(H), "r"(rem_rows), "r"(4), "r"(K), "r"(M), "r"(4),
                "l"((uint64_t)(4 * H * 2)), "l"((uint64_t)(H * 2)),
-               "r"(k_col), "r"(mb * M), "r"(0), "r"(ASwizzle));
+               "r"(k_col), "r"(0), "r"(0), "r"(ASwizzle));
     };
     auto load_x = [&](int k_col) {
         asm volatile(
             "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b16"
             "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
-            :: "r"((void*)storage.x_scratch), "l"(x_ptr),
-               "r"(H), "r"(tokens), "r"(1), "r"(K), "r"(M), "r"(1),
-               "l"((uint64_t)(H * 2)), "l"((uint64_t)(H * 2 * tokens)),
-               "r"(k_col), "r"(mb * M), "r"(0), "r"(ASwizzle));
+            :: "r"((void*)storage.x_scratch), "l"(x_tile_ptr),
+               "r"(H), "r"(rem_rows), "r"(1), "r"(K), "r"(M), "r"(1),
+               "l"((uint64_t)(H * 2)), "l"(uint64_t(H) * 2 * uint64_t(rem_rows)),
+               "r"(k_col), "r"(0), "r"(0), "r"(ASwizzle));
     };
     auto load_b_pair = [&](__ppu_bfloat16* dest, int k_off) {
         asm volatile(
@@ -2166,13 +2174,13 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
             float f0 = 0.f, f1 = 0.f;
             if (!TailRows || b_tok < tokens) {
                 if (s == 0) {
-                    f0 = a.post[b_tok * 4 + b_route];
-                    f1 = a.comb[b_tok * 16 + 0 * 4 + b_route];
+                    f0 = a.post[int64_t(b_tok) * 4 + b_route];
+                    f1 = a.comb[int64_t(b_tok) * 16 + 0 * 4 + b_route];
                 } else if (s == 1) {
-                    f0 = a.comb[b_tok * 16 + 1 * 4 + b_route];
-                    f1 = a.comb[b_tok * 16 + 2 * 4 + b_route];
+                    f0 = a.comb[int64_t(b_tok) * 16 + 1 * 4 + b_route];
+                    f1 = a.comb[int64_t(b_tok) * 16 + 2 * 4 + b_route];
                 } else if (s == 2) {
-                    f0 = a.comb[b_tok * 16 + 3 * 4 + b_route];
+                    f0 = a.comb[int64_t(b_tok) * 16 + 3 * 4 + b_route];
                 }
             }
             const __ppu_bfloat162 bh = __floats2bfloat162_rn(f0, f1);
@@ -2267,7 +2275,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
                 if (!TailRows || tok < tokens) {
                     const uint32_t smem_off = uint32_t(row * K + ((cw_g ^ (row & 7)) * 8)) * 2u;
                     __ppu_bfloat16* nr_base = new_res_ptr + int64_t(tok) * (4 * H) + kb * K + cw_g * 8;
-                    const float4 pv = *reinterpret_cast<const float4*>(a.pre + tok * 4);
+                    const float4 pv = *reinterpret_cast<const float4*>(a.pre + int64_t(tok) * 4);
                     const uint4 r0 = ld_smem_v4(smem_u32(storage.inputs[0]) + smem_off);
                     const uint4 r1 = ld_smem_v4(smem_u32(storage.inputs[1]) + smem_off);
                     primitives::st_global_wt_v4(nr_base, r0);
@@ -2421,7 +2429,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
 
 // Dedicated persistent Finish kernel for shifted Mega-mHC prefill (H=5120, Iters=20).
 // - Per-token FP8 + MXFP4: 8-warp (256-thread, 64 KB SMEM, 4 CTAs/SM), 32 lanes/token (8 tokens/CTA),
-//   fusing previous-token FP8 (wt) and MXFP4 (cs) writeback with shared BF16->FP32 unpack.
+//   fusing previous-token FP8 (wt) and MXFP4 (wt data, cs sf) writeback with shared BF16->FP32 unpack.
 // - Per-token FP8: 4-warp (128-thread, 32 KB SMEM), 32 lanes/token (4 tokens/CTA),
 //   ping-pong overlapped FP8 writeback of previous token during current token normalization.
 // - MXFP4 without FP8: 4-warp (128-thread, 32 KB SMEM, 8 CTAs/SM), 32 lanes/token (4 tokens/CTA).
@@ -2494,7 +2502,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
             const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y * scale_f32, f2.x * scale_f32);
             const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y * scale_f32, f3.x * scale_f32);
             const uint32_t fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
-            primitives::st_global_cs_u32(fp4_dst, fp4_word);
+            primitives::st_global_wt_u32(fp4_dst, fp4_word);
         };
 
         uint4 token_values[RegVectors];
@@ -2973,7 +2981,7 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_finish_device(Args a) {
                 const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y, f3.x);
                 const uint32_t fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
                 if (valid) {
-                    primitives::st_global_cs_u32(fp4_row + iter * 128, fp4_word);
+                    primitives::st_global_wt_u32(fp4_row + iter * 128, fp4_word);
                 }
 
                 sum = c + __shfl_xor_sync(0xffffffff, c, 4, 16);
@@ -4748,7 +4756,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                         "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
                         :: "r"(x_dst), "l"(a.x),
                         "r"(H), "r"(tokens), "r"(1), "r"(K), "r"(M), "r"(1),
-                        "l"((uint64_t)(H*2)), "l"((uint64_t)(H*2*tokens)),
+                        "l"((uint64_t)(H*2)), "l"(uint64_t(H)*2*uint64_t(tokens)),
                         "r"(xkb*K), "r"(mb*M), "r"(0), "r"(ASwizzle));
                 }
             }
@@ -5470,7 +5478,7 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
         float* p=a.partials+(DecoupledPartials
                 ? (int64_t(mb)*S+split)*32*PStride
                 : SingleKernel
-                ? ((mb/(64/M))*S*64+split*64+(mb%(64/M))*M)*P
+                ? (int64_t(mb/(64/M))*S*64+split*64+(mb%(64/M))*M)*P
                 : (int64_t)task*M*P);
         float* p_usq = DecoupledPartials ? (a.partials + int64_t((tokens + 63) / 64) * 64 * S * PStride) : nullptr;
         constexpr int AccPairs = SingleKernel ? 6 : 8;
