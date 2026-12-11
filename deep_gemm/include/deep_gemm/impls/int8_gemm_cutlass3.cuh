@@ -33,10 +33,12 @@ using namespace cute;
 
 namespace cutlass::gemm {
 
-template<int Stages_, typename Schedule_ = KernelAiuMultistage, int CopyKTilesPerFlag_ = 0>
+template<int Stages_, typename Schedule_ = KernelAiuMultistage, int CopyKTilesPerFlag_ = 0,
+         bool DenseS2Opt_ = false>
 struct MainloopPPUAiuA8W8 {
   constexpr static int Stages = Stages_;
   constexpr static int CopyKTilesPerFlag = CopyKTilesPerFlag_;
+  constexpr static bool DenseS2Opt = DenseS2Opt_;
 #if __HGGC_ARCH__ == 100
   using ArchTag = arch::PPU0010;
 #else
@@ -82,7 +84,9 @@ CUTLASS_DEVICE __forceinline__ auto compute_channelwise_tile(
   auto g_b = get<1>(load_inputs);
   const auto m_residue = m - size<0>(g_a) * get<0>(block_coord);
   const auto n_residue = [&] {
-    if constexpr (kCanonicalNResidue && ShapeN % size<1>(TileShape{}) == 0)
+    if constexpr (ShapeN == 0)
+      return get<1>(problem_shape) - size<0>(g_b) * get<1>(block_coord);
+    else if constexpr (kCanonicalNResidue && ShapeN % size<1>(TileShape{}) == 0)
       return size<1>(TileShape{});
     else
       return ShapeN - size<0>(g_b) * get<1>(block_coord);
@@ -745,6 +749,7 @@ template <
   int Stages,
   class KernelSchedule,
   int CopyKTilesPerFlag,
+  bool DenseS2Opt,
   class TileShape_,
   class ElementA_,
   class StrideA_,
@@ -761,7 +766,7 @@ template <
   class TransformB_>
 struct CollectiveMma<
     Arch_,
-    MainloopPPUAiuA8W8<Stages, KernelSchedule, CopyKTilesPerFlag>,
+    MainloopPPUAiuA8W8<Stages, KernelSchedule, CopyKTilesPerFlag, DenseS2Opt>,
     TileShape_,
     ElementA_,
     StrideA_,
@@ -779,7 +784,8 @@ struct CollectiveMma<
   //
   // Type Aliases
   //
-  using DispatchPolicy = MainloopPPUAiuA8W8<Stages, KernelSchedule, CopyKTilesPerFlag>;
+  using DispatchPolicy = MainloopPPUAiuA8W8<Stages, KernelSchedule, CopyKTilesPerFlag, DenseS2Opt>;
+  static_assert(!DenseS2Opt || (Stages == 2 && CopyKTilesPerFlag == 0));
   using TileShape = TileShape_;
   using ElementA = ElementA_;
   using StrideA = StrideA_;
@@ -1182,6 +1188,7 @@ struct CollectiveMma<
     // Size of the register pipeline
     auto K_BLOCK_MAX = size<2>(tCrA_copy_view);
     auto K_ATOM_PER_COPY = size<2>(tCrA) / size<2>(tCrA_copy_view);
+    static_assert(!DenseS2Opt || decltype(K_BLOCK_MAX)::value > 1);
 
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
@@ -1196,6 +1203,10 @@ struct CollectiveMma<
 
     auto process_kblock_iterations = [&](int k_block) {
       if (k_block == K_BLOCK_MAX - 1) {
+        if constexpr (DenseS2Opt) {
+          cp_async_wait<1>();
+          __syncthreads();
+        }
         // Slice the smem_pipe_read smem
         tCsA_p = tCsA(_,_,_,smem_pipe_read);
         tCsB_p = tCsB(_,_,_,smem_pipe_read);
@@ -1219,8 +1230,14 @@ CUTLASS_PRAGMA_UNROLL
       // Copy gmem to smem after computing gemm on each k-pipe
       if (k_block == K_BLOCK_MAX - 2) {
 
-        // Commit the smem for smem_pipe_read
-        cp_async_wait<DispatchPolicy::Stages-2>();
+        // The two-stage path waits for the next tile just before reading it.
+        // Drain here before reusing a slot for the scale loads during teardown.
+        if constexpr (DenseS2Opt) {
+          if (k_tile_count <= 0)
+            cp_async_wait<0>();
+        } else {
+          cp_async_wait<DispatchPolicy::Stages-2>();
+        }
 
         __syncthreads();
 
@@ -1669,6 +1686,52 @@ public:
 };
 
 } // namespace cutlass::gemm::kernel
+
+namespace deep_gemm {
+
+template <class Base, int SmemBytes, bool Persistent>
+struct INT8GemmTsmKernel810E {
+  using Params = typename Base::Params;
+  using Mainloop = typename Base::CollectiveMainloop;
+  using Epilogue = typename Base::CollectiveEpilogue;
+  using Tile = typename Base::TileShape;
+  using Mma = typename Base::TiledMma;
+  static constexpr int SharedStorageSize = Base::SharedStorageSize;
+  static constexpr int MaxThreadsPerBlock = Base::MaxThreadsPerBlock;
+  static_assert(SmemBytes >= SharedStorageSize, "810E INT8 shared storage exceeds launch allocation");
+
+  CUTLASS_DEVICE void operator()(Params const& p, char* smem) {
+    using namespace cute;
+    const int m = get<0>(p.problem_shape);
+    const int thread = int(threadIdx.x), warp = cutlass::canonical_warp_idx_sync();
+    const auto compute_tile = [&](int tile) {
+      // One M tile per projection. Each CTA streams a distinct B tile.
+      const auto coord = make_coord(_0{}, tile, _, 0);
+      Mma mma;
+      auto accum = make_fragment_like<float>(partition_fragment_C(mma, take<0, 2>(Tile{})));
+      clear(accum);
+      const auto residue = compute_channelwise_tile<Mainloop, 0, false>(
+          p.problem_shape, coord, p.mainloop, m, 0, 0, p.mainloop.ptr_A, p.mainloop.ptr_B,
+          accum, thread, warp, smem);
+      auto& storage = *reinterpret_cast<typename Epilogue::SharedStorage*>(smem);
+      Epilogue epilogue{p.epilogue, storage};
+      epilogue(p.problem_shape, Tile{}, coord, accum, mma, residue, thread, smem);
+    };
+    if constexpr (Persistent) {
+      const int n = get<1>(p.problem_shape);
+      const int tiles = (n - 1) / size<1>(Tile{}) + 1;
+      for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+        compute_tile(tile);
+        cp_async_wait<0>();
+        __syncthreads();
+      }
+    } else {
+      compute_tile(blockIdx.x);
+    }
+  }
+};
+
+} // namespace deep_gemm
 
 #include <deep_gemm/impls/int8_gemm_cutlass3_overlap_prologue.cuh>
 
