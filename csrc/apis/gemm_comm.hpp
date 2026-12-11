@@ -1,5 +1,7 @@
 #pragma once
 
+#include <tuple>
+
 #include "../jit_kernels/impls/bf16_gemm_comm.hpp"
 #include "../jit_kernels/impls/fp8_blockwise_gemm_comm.hpp"
 #include "../jit_kernels/impls/fp8_channelwise_gemm_comm.hpp"
@@ -54,8 +56,9 @@ inline void bf16_gemm_nt_reduce_scatter(const torch::Tensor& a, const torch::Ten
 
 // Compile-only inspection and replay can supply the recorded kernel configuration.
 template <GemmRSKind Kind, typename Operand, typename Config>
-inline auto launch_recorded_gemm_rs(const Operand& a, const Operand& b, const torch::Tensor& out,
-                                    const GemmRSContext& ctx, int m, const Config& config, bool launch) {
+inline std::tuple<int, int, int, int> launch_recorded_gemm_rs(
+        const Operand& a, const Operand& b, const torch::Tensor& out,
+        const GemmRSContext& ctx, int m, const Config& config, bool launch) {
     const auto& state = ctx.state;
     const int rank = ctx.rank, world = ctx.world;
     TORCH_CHECK(world > 1, "GEMM/RS configured replay requires TP2/4/8");
