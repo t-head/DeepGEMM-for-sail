@@ -10,7 +10,7 @@
 
 namespace deep_gemm::mega_moe::detail {
 
-constexpr uint64_t kBarrierTimeoutCycles = 600000000000ULL;
+constexpr uint64_t kBarrierTimeoutCycles = 3600ULL * 2000000000ULL;
 
 // Every rank enqueues this kernel after its scatter on the same stream. Each
 // flag points to one zero-initialized, peer-visible int32 generation counter.
