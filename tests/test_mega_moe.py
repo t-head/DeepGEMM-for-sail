@@ -1087,6 +1087,31 @@ def test_mega_moe_smoke_grouped_workspace(mega_moe_group):
     _run_mega_moe(case, mega_moe_group, verbose=False)
 
 
+@pytest.mark.parametrize("wide_tile_threshold", ("32", "8"), ids=("default", "skewed_threshold"))
+def test_mega_moe_int8_wide_tile_and_edge_cases(wide_tile_threshold, mega_moe_group, monkeypatch):
+    """Cover SM80 INT8 wide-tile threshold (default & skewed override), small-batch, replicas, and Graph replay."""
+    case = replace(INT8_CASES[0], intermediate=512, experts=16, topk=2, capacity=512,
+                   tokens=(1, 10, 33, 512), routing="skewed")
+    case.require_world()
+    monkeypatch.setenv("DG_MEGAMOE_WIDE_TILE_THRESHOLD", wide_tile_threshold)
+    _run_mega_moe(case, mega_moe_group, replicas=True, edge_cases=True,
+                  reference_tokens=64, verbose=False)
+
+
+def test_mega_moe_int8_wide_tile_threshold_validation(mega_moe_smoke, monkeypatch):
+    """Reject malformed DG_MEGAMOE_WIDE_TILE_THRESHOLD values and accept boundary 0."""
+    sample = mega_moe_smoke
+    if sample.case.precision != "int8_channelwise":
+        pytest.skip("DG_MEGAMOE_WIDE_TILE_THRESHOLD applies to SM80 INT8 MegaMoE only")
+    for bad in ("", "abc", "-1", " 8", "8x"):
+        monkeypatch.setenv("DG_MEGAMOE_WIDE_TILE_THRESHOLD", bad)
+        with pytest.raises(RuntimeError, match="DG_MEGAMOE_WIDE_TILE_THRESHOLD"):
+            sample.pipeline()
+    monkeypatch.setenv("DG_MEGAMOE_WIDE_TILE_THRESHOLD", "0")
+    _check_mega_moe(sample.case, sample.x, 33, sample.pipeline, sample.reference,
+                    workspace=sample.buffer, verbose=False)
+
+
 # Standalone torchrun entry; pytest uses the same driver and case table.
 
 
