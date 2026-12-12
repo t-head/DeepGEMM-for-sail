@@ -110,5 +110,20 @@ inline void register_apis(pybind11::module_& m) {
                       &launch_recorded_gemm_rs<GemmRSKind::FP8Blockwise, GemmRSFp8Operand, Fp8GemmRSConfig>);
     register_recorded("_gemm_comm_fp8_channelwise_gemm_rs",
                       &launch_recorded_gemm_rs<GemmRSKind::FP8Channelwise, GemmRSFp8Operand, Fp8GemmRSConfig>);
+
+    m.def("_gemm_comm_bf16_gemm_ag_config", &get_bf16_gemm_ag_config, pybind11::arg("m"), pybind11::arg("n"),
+          pybind11::arg("k"), pybind11::arg("world"), pybind11::arg("configs") = std::nullopt);
+    m.def("_gemm_comm_bf16_gemm_ag", &launch_bf16_gemm_ag, pybind11::arg("a"), pybind11::arg("b"),
+          pybind11::arg("out"), pybind11::arg("workspace"), pybind11::arg("launch") = true);
+    m.def("_gemm_comm_fp8_blockwise_gemm_ag_config", &get_blockwise_gemm_ag_config, pybind11::arg("m"), pybind11::arg("n"),
+          pybind11::arg("k"), pybind11::arg("world"), pybind11::arg("configs") = std::nullopt,
+          pybind11::arg("quantize") = false);
+    m.def("_gemm_comm_fp8_blockwise_gemm_ag", &launch_blockwise_gemm_ag, pybind11::arg("a"), pybind11::arg("b"),
+          pybind11::arg("out"), pybind11::arg("workspace"), pybind11::arg("launch") = true);
+    m.def("_gemm_comm_fp8_channelwise_gemm_ag_config", &get_channelwise_gemm_ag_config, pybind11::arg("m"), pybind11::arg("n"),
+          pybind11::arg("k"), pybind11::arg("world"), pybind11::arg("configs") = std::nullopt,
+          pybind11::arg("quantize") = false);
+    m.def("_gemm_comm_fp8_channelwise_gemm_ag", &launch_channelwise_gemm_ag, pybind11::arg("a"), pybind11::arg("b"),
+          pybind11::arg("out"), pybind11::arg("workspace"), pybind11::arg("launch") = true);
 }
 } // namespace deep_gemm::gemm_comm
