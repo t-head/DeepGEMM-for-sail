@@ -210,6 +210,12 @@ static void launch_gemm(typename Runtime::Args& args, int expected_m) {
     const auto& info = args.launch_info;
     const auto name = args.kernel_name;
     const auto runtime = compiler->build(name, Runtime::generate(args));
+    // The standalone reduce shares GEMM2's JIT storage checks, not its scratch
+    // space. Drop the reservation after generation, before sizing the grid.
+    if (args.split_sync && args.shared_n && args.tokens >= 1024 &&
+        std::string_view(name) == kReduceKernelName &&
+        get_env<int>("DG_MEGAMOE_PREFILL_SPLIT_REDUCE_NO_SMEM", 0) != 0)
+        args.launch_args.smem_size = 0;
     const int blocks = get_kernel_occupancy(runtime, args.launch_args.block_dim.x, args.launch_args.smem_size);
     args.launch_args.grid_dim.x = info.num_sms * blocks;
     const MegaMoEGemmProfile profile{
