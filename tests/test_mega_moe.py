@@ -1078,6 +1078,15 @@ def test_mega_moe_physical_experts(case, mega_moe_group):
                   replicas=True, edge_cases=True, verbose=False)
 
 
+@pytest.mark.parametrize("case", [
+    # A hot expert spans multiple BM64 tiles. The 24 warps must stop at each tile boundary.
+    MegaMoECase("skewed_mtp", 5120, 2304, 80, 3, 8192, tokens=(48,), clamp=10., worlds=(16,), routing="skewed"),
+], ids=lambda case: case.name)
+def test_mega_moe_smoke_stage1_tiles(case, mega_moe_group):
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, verbose=False)
+
+
 def test_mega_moe_smoke_grouped_workspace(mega_moe_group):
     """Exercise the grouped scheduler's buffer-owned scratch at 128+ experts."""
     if dist.get_world_size() > 2:
