@@ -75,6 +75,8 @@ public:
         int tokens = 0, topk = 0;
         bool split_sync = false;
         int shared_n = 0, shared_k = 0;
+        bool compact_shared = false;
+        int shared_bm_override = 0;
         int32_t* shared_control = nullptr;
         SharedParams shared_params{};
     };
@@ -92,12 +94,12 @@ public:
         std::string shared_type;
         if (a.shared_n) {
             shared_type = fmt::format(R"(
-using SharedKernel = deep_gemm::MegaMoESharedFP8<{}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}>;
+using SharedKernel = deep_gemm::MegaMoESharedFP8<{}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}>;
 static_assert(sizeof(SharedKernel::Params) == {});
 static_assert(SharedKernel::MaxThreadsPerBlock == Kernel::MaxThreadsPerBlock);
 static_assert(SharedKernel::SharedStorageSize <= {});
-)", a.shared_n, a.shared_k, info.warp_pipeline ? 256 : info.block_m, info.block_n,
-                info.warp_m, info.warp_n, kIsLinear1, activation, info.fast_math,
+)", a.shared_n, a.shared_k, a.shared_bm_override ? a.shared_bm_override : (info.warp_pipeline ? 256 : info.block_m),
+                info.block_n, a.shared_bm_override ? a.shared_bm_override : info.warp_m, info.warp_n, kIsLinear1, activation, info.fast_math, a.compact_shared,
                 sizeof(SharedParams), a.launch_args.smem_size);
         }
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
@@ -276,8 +278,13 @@ static void launch_linear1(
             p.rows = num_tokens;
             p.clamp = activation_clamp; p.alpha = activation_alpha;
             p.beta = situ_beta; p.linear_beta = situ_linear_beta;
+            const bool native_shared_l1 = args.shared_n == 4608 && args.shared_k == 5120 &&
+                config.block_m == 256 && config.block_n == 256 &&
+                config.warp_m == 64 && config.warp_n == 64;
+            const int shared_bk = args.compact_shared ? 64 : 128;
+            const int shared_stages = native_shared_l1 ? 4 : 2;
             args.launch_args.smem_size = std::max(args.launch_args.smem_size,
-                (config.block_m + config.block_n) * 128 * 2);
+                (config.block_m + config.block_n) * shared_bk * shared_stages);
         }
         args.split_sync = split_sync;
         launch_gemm<Runtime>(args, expected_m);
@@ -323,6 +330,39 @@ static auto make_linear2_args(
                      .token_capacity = static_cast<uint32_t>(num_max_tokens_per_rank)},
         .scheduler = TileSchedulerArguments(m, masked_m), .signals = signals,
         .scatter_buffer = scatter_buffer, .replica_weights = replicas};
+}
+
+template <int Ranks>
+static void configure_shared_gemm2_tile(
+    typename GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>::Args& args, int num_tokens) {
+    const auto& info = args.launch_info;
+    const int shared_bm = info.warp_pipeline ? 256 : info.block_m;
+    const bool flash_shape = args.shared_n == 5120 && args.shared_k == 2304;
+    const bool wide_shared = flash_shape && shared_bm == 256 && info.block_n == 256 &&
+        info.warp_m == 64 && info.warp_n == 64;
+
+    if (Ranks == 8 && flash_shape && !info.warp_pipeline &&
+        info.block_m == 32 && info.block_n == 256 && info.block_k == 64 &&
+        info.warp_m == 32 && info.warp_n == 64 && info.num_stages == 3 &&
+        num_tokens > 32) {
+        // Use the smallest measured BM that fits, capped at 128 for multi-tile batches.
+        if (num_tokens <= 48)
+            args.shared_bm_override = 48;
+        else if (num_tokens <= 64)
+            args.shared_bm_override = 64;
+        else if (num_tokens <= 96)
+            args.shared_bm_override = 96;
+        else
+            args.shared_bm_override = 128;
+    }
+
+    // Halving both BN and warp N preserves the routed CTA's thread count.
+    args.compact_shared = args.shared_bm_override != 0;
+    const int block_m = args.compact_shared ? args.shared_bm_override : shared_bm;
+    const int block_n = args.compact_shared ? info.block_n / 2 : info.block_n;
+    const int block_k = wide_shared ? 128 : 64;
+    args.launch_args.smem_size = std::max(args.launch_args.smem_size,
+                                         (block_m + block_n) * block_k * 4);
 }
 
 static void sm89_fp4_fp4_mega_moe(
@@ -379,9 +419,7 @@ static void sm89_fp4_fp4_mega_moe(
             p2.scale_b = sf2.data_ptr<float>();
             p2.output = mega_buffer.shared_output.data(base);
             p2.rows = num_tokens;
-            const int shared_bm = l2_args.launch_info.warp_pipeline ? 256 : l2_config.block_m;
-            l2_args.launch_args.smem_size = std::max(l2_args.launch_args.smem_size,
-                (shared_bm + l2_config.block_n) * 128 * 2);
+            configure_shared_gemm2_tile<Ranks>(l2_args, num_tokens);
         }
         l2_args.reduce_ids = mega_buffer.topk_idx.data<int64_t>(base);
         l2_args.reduce_weights = mega_buffer.topk_weights.data<float>(base);
