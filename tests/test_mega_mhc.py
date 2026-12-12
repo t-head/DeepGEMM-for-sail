@@ -510,6 +510,115 @@ def check_per_token_fp8_boundaries(hidden=5120):
             assert_bitwise_equal(y_fp8, ref_fp8, f'Boundary FP8 ({sf_layout}, M={tokens})')
 
 
+@torch.no_grad()
+def check_large_m_case(tokens, hidden=5120, sf_layout='bf16', mode='shifted',
+                       store_bf16=True, check_accuracy=True, benchmark=False):
+    """Verify one large-M (>32768) case via full isfinite + sampled-row reference."""
+    inputs, outputs, _ = make_case(
+        tokens, hidden, seed=2026 + tokens + hidden, sf_layout=sf_layout,
+        store_bf16=store_bf16, mode=mode)
+    deep_gemm.mega_mhc(**inputs, **outputs)
+    torch.cuda.synchronize()
+    if not check_accuracy:
+        if os.environ.get('HGGC_WARM_UP') and sf_layout != 'bf16' and store_bf16:
+            quant_only = {k: v for k, v in outputs.items() if k != 'y_bf16'}
+            deep_gemm.mega_mhc(**inputs, **quant_only)
+            torch.cuda.synchronize()
+        if benchmark:
+            benchmark_case(inputs, outputs)
+        del inputs, outputs
+        torch.cuda.empty_cache()
+        return
+
+    assert torch.isfinite(outputs['new_residual']).all()
+    if outputs.get('y_bf16') is not None:
+        assert torch.isfinite(outputs['y_bf16']).all()
+
+    rows = (
+        list(range(0, 32))
+        + list(range(32760, 32784))
+        + list(range(52424, 52440))
+        + list(range(tokens - 33, tokens))
+    )
+    if tokens > 100032:
+        rows += list(range(100000, 100032))
+    sample_rows = sorted(r for r in set(rows) if 0 <= r < tokens)
+    idx = torch.tensor(sample_rows, device='cuda', dtype=torch.long)
+
+    sampled_inputs = {
+        k: (v[idx].contiguous() if isinstance(v, torch.Tensor) and v.dim() >= 1 and v.size(0) == tokens else v)
+        for k, v in inputs.items()
+    }
+    sampled_outputs = {
+        k: (v[idx].contiguous() if isinstance(v, torch.Tensor) and v.dim() >= 1 and v.size(0) == tokens else v)
+        for k, v in outputs.items()
+    }
+    expected = mhc_reference(
+        sampled_inputs['x'], sampled_inputs['residual'], sampled_inputs['post_mix'],
+        sampled_inputs['comb_res_mix'], sampled_inputs['fn'], sampled_inputs['mix_scales'],
+        sampled_inputs['mix_bases'], sampled_inputs['rmsnorm_weight'],
+        sampled_inputs['hc_mult'], sampled_inputs['hc_norm_eps'], sampled_inputs['hc_pre_eps'],
+        sampled_inputs['hc_post_scale'], sampled_inputs['sinkhorn_eps'],
+        sampled_inputs['num_sinkhorn_iters'], sampled_inputs['rmsnorm_eps'],
+        sampled_inputs['rmsnorm_scale'], sampled_inputs['shifted_prev_mix'],
+        sf_layout=sf_layout,
+    )
+    check_correctness(logical_outputs(sampled_outputs), expected, (mode, sf_layout, tokens, hidden))
+    if sf_layout in ('token', 'token_fp4') and store_bf16:
+        fp8, sf = fp8_reference(sampled_outputs['y_bf16'], per_token=True)
+        fp8_diff = (sampled_outputs['y_fp8'].view(torch.uint8).int() - fp8.view(torch.uint8).int()).abs()
+        assert int(fp8_diff.max().item()) <= 1
+        assert_bitwise_equal(sampled_outputs['y_token_sf'], sf, f'Large-M per-token scale ({sf_layout}, M={tokens})')
+    if sf_layout in ('fp4', 'token_fp4'):
+        if store_bf16:
+            fp4, fp4_sf = mxfp4_reference(sampled_outputs['y_bf16'])
+        else:
+            ref_out = dict(outputs, y_bf16=torch.empty_like(inputs['x']))
+            deep_gemm.mega_mhc(**inputs, **ref_out)
+            torch.cuda.synchronize()
+            fp4, fp4_sf = mxfp4_reference(ref_out['y_bf16'][idx].contiguous())
+            del ref_out
+        assert_bitwise_equal(sampled_outputs['y_fp4'], fp4, f'Large-M MXFP4 ({sf_layout}, M={tokens})')
+        assert_bitwise_equal(sampled_outputs['y_fp4_sf'], fp4_sf, f'Large-M MXFP4 SF ({sf_layout}, M={tokens})')
+
+    if sf_layout != 'bf16' and store_bf16:
+        quant_only = {k: v for k, v in outputs.items() if k != 'y_bf16'}
+        for v in quant_only.values():
+            if isinstance(v, torch.Tensor):
+                if v.dtype == torch.float8_e4m3fn:
+                    v.view(torch.uint8).zero_()
+                else:
+                    v.zero_()
+        deep_gemm.mega_mhc(**inputs, **quant_only)
+        torch.cuda.synchronize()
+        for name, value in logical_outputs(quant_only).items():
+            assert_bitwise_equal(
+                value[idx].contiguous(), sampled_outputs[name],
+                f'Large-M quant-only ({mode}, {sf_layout}, M={tokens}): {name}')
+
+    if benchmark:
+        benchmark_case(inputs, outputs)
+    del inputs, outputs, sampled_inputs, sampled_outputs, expected
+    torch.cuda.empty_cache()
+
+
+@torch.no_grad()
+def check_large_m():
+    """Verify M > 32768 (64k/128k prefill & tails) without OOMing FP64 reference checks."""
+    cases = (
+        ('shifted', 5120, 65536, ('bf16', 'token', 'fp4', 'token_fp4')),
+        ('shifted', 5120, 65537, ('bf16', 'token', 'fp4', 'token_fp4')),
+        ('shifted', 5120, 131072, ('token_fp4',)),
+        ('normal', 4096, 65536, ('bf16', 'col')),
+        ('normal', 4096, 65537, ('bf16', 'col')),
+        ('normal', 7168, 65536, ('bf16', 'col')),
+        ('normal', 7168, 65537, ('bf16',)),
+    )
+    for mode, hidden, tokens, layouts in cases:
+        for layout in layouts:
+            check_large_m_case(tokens, hidden, sf_layout=layout, mode=mode)
+
+
 def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
     arch = torch.cuda.get_device_capability()
     if mode in (None, 'shifted') and sf_layout in (None, 'bf16'):
@@ -518,6 +627,8 @@ def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
         check_layout(65)
     if mode in (None, 'shifted') and sf_layout in (None, 'token', 'token_fp4') and arch != (8, 0):
         check_per_token_fp8_boundaries()
+    if mode is None and sf_layout is None and store_bf16 and arch != (8, 0):
+        check_large_m()
     supported_layouts = ('bf16',) if arch == (8, 0) else ('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4')
     layouts = (sf_layout,) if sf_layout else supported_layouts
     if mode in (None, 'shifted'):
