@@ -96,6 +96,16 @@ CUTLASS_DEVICE bool fetch_scatter_work(
         state.curr_group_idx ++, state.curr_cumsum = current_m_block_cumsum;
         state.curr_cumsum_m += state.curr_group_m;
     }
+#if defined(DG_MEGAMOE_PREFILL_L2_GROUP_THREE)
+    // Adjacent CTAs reuse the same W2 panel. With 39 CTAs a fixed order
+    // would send short tails to the same CTAs on every three-block expert.
+    if (num_m_blocks == 3) {
+        const uint32_t local = next_block_idx - state.curr_cumsum * Scheduler::kNumNBlocks;
+        n_block_idx = local / 3;
+        m_block_idx = (local + state.curr_group_idx) % 3;
+        return true;
+    }
+#endif
     MegaMoETileOrder<Scheduler::kNumNBlocks, Scheduler::kNumRanks, GroupSpan>::get_block_idx(
         num_m_blocks, next_block_idx - state.curr_cumsum * Scheduler::kNumNBlocks,
         m_block_idx, n_block_idx);
