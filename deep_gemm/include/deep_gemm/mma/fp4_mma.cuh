@@ -204,7 +204,11 @@ struct CollectiveMmaScaleFp4
   static constexpr auto smem_layout_sfa = deduce_smem_layout_sf(SmemLayoutSFA_{}, Int<SwizzlePaddingSFA>{});
   using SmemLayoutSFA = decltype(smem_layout_sfa);
 
-  static constexpr int SwizzlePaddingSFB = deduce_smem_swizzle_padding_sf(shape<1>(TileShape{}));
+  static constexpr int SwizzlePaddingSFB =
+#if defined(DG_MEGAMOE_FP4_DECODE)
+      size<0>(TileShape{}) == 64 ? 8 :
+#endif
+      deduce_smem_swizzle_padding_sf(shape<1>(TileShape{}));
   static constexpr auto smem_layout_sfb = deduce_smem_layout_sf(SmemLayoutSFB_{}, Int<SwizzlePaddingSFB>{});
   using SmemLayoutSFB = decltype(smem_layout_sfb);
 

@@ -256,7 +256,11 @@ static MegaMoEL1Config get_fp4_decode_config(int tokens, int num_sms) {
     const int down = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
         stages, bm, bn, wm, wn, bk, 5120, false, false));
     const int scatter = 2 * (bm / wm) * 16 * bn * static_cast<int>(sizeof(float));
-    return {{num_sms, bm, bn, bk, wm, wn, stages, std::max({up, down, scatter})},
+    // BM64 uses eight uint16_t padding elements per 64-column SFB panel
+    // instead of sixteen. The last panel has no trailing padding.
+    const int saved = small ? 0 : (stages * (bn / 64) - 1) * 8 * static_cast<int>(sizeof(uint16_t));
+    const int smem = std::max(std::max(up, down) - saved, scatter);
+    return {{num_sms, bm, bn, bk, wm, wn, stages, smem},
             small ? 6 : 4, aligned_copy_ktpf(2560, bk)};
 }
 
