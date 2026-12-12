@@ -89,7 +89,16 @@ CUTLASS_DEVICE bool fetch_scatter_work(
             return false;
         }
         state.curr_group_m = static_cast<uint32_t>(__ldg(state.params.grouped_layout + state.curr_group_idx));
+#if defined(DG_MEGAMOE_PREFILL_L2_MERGE_TAIL16)
+        // Each of the last two full tiles may absorb at most 16 rows.
+        // Keep the original row prefixes and descriptor dimensions.
+        static_assert(Scheduler::BLOCK_M == 256);
+        const uint32_t rows = state.curr_group_m;
+        const uint32_t slack = rows > 512 ? 32u : rows > 256 ? 16u : 0u;
+        num_m_blocks = math::ceil_div(rows - slack, Scheduler::BLOCK_M);
+#else
         num_m_blocks = math::ceil_div(state.curr_group_m, Scheduler::BLOCK_M);
+#endif
         const auto current_m_block_cumsum = state.curr_cumsum + num_m_blocks;
         if (next_block_idx < current_m_block_cumsum * Scheduler::kNumNBlocks)
             break;

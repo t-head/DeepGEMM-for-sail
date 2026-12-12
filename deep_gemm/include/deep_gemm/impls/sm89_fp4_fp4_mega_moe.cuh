@@ -177,6 +177,12 @@ struct MegaMoEMxfp4Kernel {
                 static_assert(offsetof(MS,smem_b)==BM*BK*Stages && offsetof(MS,smem_sfa)>=(BM+BN)*BK*Stages);
                 static_assert(cute::cosize_v<typename Mainloop::SmemLayoutA> == BM*BK*Stages && cute::cosize_v<typename Mainloop::SmemLayoutB> == BN*BK*Stages);
                 static_assert(sizeof(typename Epilogue::SharedStorage)/2 <= (Stages-2)*BM*BK && sizeof(typename Epilogue::SharedStorage)/2 <= (Stages-2)*BN*BK);
+#if defined(DG_MEGAMOE_PREFILL_L2_MERGE_TAIL16)
+                static_assert(kFlashPrefill && Handoff && BM == 256 && BK == 128 && Stages == 3);
+                static_assert(DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS == 2 && MaxThreadsPerBlock == 512);
+                static_assert(offsetof(MS, tail_a) >= (BM + BN) * BK * Stages);
+                static_assert(offsetof(MS, tail_pairs) % 16 == 0 && sizeof(MS) + 8 <= 256 * 1024);
+#endif
                 epilogue_smem=smem_buf+2*BM*BK;
             }
             bool more=false; int warmed=0;
@@ -284,10 +290,17 @@ struct MegaMoEMxfp4Kernel {
                     // Keep the static prefix for W2 locality and balance the
                     // last few waves across CTAs with different short tails.
                     static_assert(DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS == 2 && sizeof(MS) + 8 <= 256 * 1024);
-#if defined(DG_MEGAMOE_PREFILL_L2_GROUP_THREE)
-                    constexpr uint32_t fixed_waves = 55;
+#if defined(DG_MEGAMOE_PREFILL_L2_MERGE_TAIL16)
+                    // Merging takes Flash down to about 28 or 51 waves.
+                    // Advance the handoff so the last waves still share tickets.
+                    constexpr bool merge_short_rows = true;
 #else
-                    constexpr uint32_t fixed_waves = 29;
+                    constexpr bool merge_short_rows = false;
+#endif
+#if defined(DG_MEGAMOE_PREFILL_L2_GROUP_THREE)
+                    constexpr uint32_t fixed_waves = merge_short_rows ? 42 : 55;
+#else
+                    constexpr uint32_t fixed_waves = merge_short_rows ? 21 : 29;
 #endif
                     auto* slots = reinterpret_cast<uint32_t*>(smem_buf + sizeof(MS));
                     const uint32_t wave = i_ticket++;
@@ -316,7 +329,17 @@ struct MegaMoEMxfp4Kernel {
                 if constexpr(preload_routes){
                     constexpr int warps=MaxThreadsPerBlock/32;
                     uint32_t row=tid/32+(tid%32)*warps;
-                    if(tid%32<BM/warps && m_block*BM+row<scheduler.curr_problem_m()) {
+#if defined(DG_MEGAMOE_PREFILL_L2_MERGE_TAIL16)
+                    // Lanes 0..15 carry the regular 256 rows. Lane 16 holds
+                    // this warp's extra row, possibly two M blocks ahead.
+                    const unsigned rows = scheduler.curr_problem_m();
+                    const unsigned tail = Mainloop::tail_offset(rows, rows - m_block * BM);
+                    if (tid % 32 == 16) row = tail + tid / 32;
+                    const bool needed = tid % 32 < BM / warps || (tid % 32 == 16 && tail);
+                    if (needed && m_block * BM + row < rows) {
+#else
+                    if (tid % 32 < BM / warps && m_block * BM + row < scheduler.curr_problem_m()) {
+#endif
                         future_route=__ldg(reinterpret_cast<const uint64_t*>(epilogue_params.src_info)+scheduler.curr_offset_m()+m_block*BM+row);
                         if constexpr(absolute){
                             const auto* base=scatter_buffer->template get_base_ptr<__ppu_bfloat16*>();
@@ -503,6 +526,25 @@ struct MegaMoEMxfp4Kernel {
                     } else if constexpr (WarpPipeline) {
                         epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
+#if defined(DG_MEGAMOE_PREFILL_L2_MERGE_TAIL16)
+                        const unsigned left = get<0>(residue);
+                        const unsigned tail = Mainloop::tail_offset(m, left);
+                        if (tail && tail + unsigned(tid / 32) < left) {
+                            // The next tile's route may already be cached in future_route.
+                            // Use this tile's saved offset, coordinates and packed output.
+                            const uint4 data = reinterpret_cast<const uint4*>(shared.mainloop.tail_pairs)[tid];
+                            auto* base = scatter_buffer->template get_base_ptr<__ppu_bfloat16*>() +
+                                uint64_t(get<1>(coord)) * BN * route_slots;
+                            const uint64_t peer = warp_routes + reinterpret_cast<uint64_t>(base);
+                            const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(peer), 16);
+                            const uint32_t hi = __shfl_sync(0xffffffffu, uint32_t(peer >> 32), 16);
+                            const uint64_t address = (uint64_t(__ppu_read_firstlane(hi)) << 32) |
+                                                     __ppu_read_firstlane(lo);
+                            auto* dst = reinterpret_cast<__ppu_bfloat16*>(address & ~uint64_t(1));
+                            if (address & 1u) __ppu_remote_store_bulk_ncp_b32x4(dst, data);
+                            else __ppu_global_stbl_bulk_b32x4(dst, data);
+                        }
+#endif
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
                             this_expert, this_offset, *scatter_buffer, Handoff ? int((Stages-2)*BM*BK+2*BN*BK-sizeof(typename ScatterEpilogue::SharedStorage)/2) : 0);
                     }
