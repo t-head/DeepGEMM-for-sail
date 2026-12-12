@@ -112,7 +112,7 @@ __device__ __forceinline__ void rank_barrier(
 }
 
 // Release all local P2P stores before notifying every peer.
-template <uint32_t kWorldSize>
+template <uint32_t kWorldSize, bool kNotifyFromLastCTA = false>
 __device__ __forceinline__ void scatter_release(
         layout::MegaMoESignals& signals,
         const layout::SymBuffer<kWorldSize>& sym_buffer,
@@ -125,6 +125,25 @@ __device__ __forceinline__ void scatter_release(
         __ppu_threadfence_system_uncache();
     }
 
+    if constexpr (kNotifyFromLastCTA && !DG_MEGAMOE_SPLIT_SYNC && kWorldSize <= 32) {
+        // Every writer warp has drained its peer stores before its CTA takes a ticket.
+        __syncthreads();
+        if (thread_idx < 32) {
+            bool last = false;
+            if (thread_idx == 0) {
+                constexpr uint32_t tag = 0x80000000u;
+                uint32_t delta = block_idx == 0 ? tag - (num_blocks - 1u) : 1u;
+                auto* counter = &signals.grid_sync_count;
+                uint32_t old = tix::atomic_add_rel(counter, delta);
+                last = ((old ^ (old + delta)) & tag) != 0;
+                if (last) (void)tix::ld_acq(counter);
+            }
+            if (__shfl_sync(0xffffffffu, int(last), 0))
+                rank_arrive(sym_buffer, signals.scatter_arrivals, (generation << 1) | uint32_t(bulk_writer));
+        }
+        // All CTAs still acquire the generation from every rank, including their own.
+        return;
+    }
     grid_sync(
         signals, num_blocks, block_idx, thread_idx);
 

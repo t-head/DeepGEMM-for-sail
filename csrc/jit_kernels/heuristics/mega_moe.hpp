@@ -219,7 +219,7 @@ static MegaMoEL2Config get_l2_config(
 static MegaMoEConfig get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
     int hidden, int intermediate_hidden, int expected_m, int num_sms) {
-    return {
+    MegaMoEConfig config{
         get_l1_config(expected_m * num_experts_per_rank,
             intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
             num_sms, num_ranks, expected_m),
@@ -227,6 +227,21 @@ static MegaMoEConfig get_mega_moe_config(
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms)
     };
+    if (num_ranks == 8 && num_experts_per_rank == 48 && hidden == 5120 &&
+        intermediate_hidden == 2304 && expected_m > 128) {
+        auto& tile = config.l2;
+        tile.block_m = 256;
+        tile.block_n = 256;
+        tile.block_k = 128;
+        tile.warp_m = tile.warp_n = 64;
+        tile.num_stages = 3;
+        tile.smem_size = std::max(
+            std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+                tile.num_stages, tile.block_m, tile.block_n, tile.warp_m, tile.warp_n,
+                tile.block_k, hidden, false, false)),
+            2 * (tile.block_m / tile.warp_m) * 16 * tile.block_n * static_cast<int>(sizeof(float)));
+    }
+    return config;
 }
 
 // Split-copy uses eight vector-CU warps independently of the MMA tile width.

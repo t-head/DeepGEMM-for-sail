@@ -110,6 +110,7 @@ static_assert(SharedKernel::SharedStorageSize <= {});
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_OWNER_READER_OPT {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
+#define DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR {}
 #define DG_MOE_FAST_MATH {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
 using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}>;
@@ -123,7 +124,9 @@ static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}{}>);
 }}
 )", static_cast<int>(a.shared_n > 0), static_cast<int>(!kIsLinear1), static_cast<int>(!kIsLinear1),
-            static_cast<int>(a.split_sync), static_cast<int>(info.fast_math),
+            static_cast<int>(a.split_sync),
+            static_cast<int>(!kIsLinear1 && get_env<int>("DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR", 0) != 0),
+            static_cast<int>(info.fast_math),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
             info.copy_blocks, info.k_tiles_per_flag, info.source_capacity, info.topk,
@@ -306,10 +309,13 @@ static auto make_linear2_args(
     const torch::Tensor& l2_weights, const torch::Tensor& l2_weights_sf,
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     int32_t* masked_m, const layout::TokenSrcMetadata* src_info, const layout::SymBuffer<Ranks>& scatter_buffer,
-    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, MegaMoEL2Config config) {
+    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, int expected_m, MegaMoEL2Config config) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
-    const bool warp_pipeline = config.block_m == 256 && config.block_n == 256;
+    const bool warp_pipeline = !(Ranks == 8 && num_experts_per_rank == 48 &&
+                                 n == 5120 && k == 1152 && expected_m > 128) &&
+                               config.block_m == 256 && config.block_n == 256 &&
+                               get_env<int>("DG_MEGAMOE_SCATTER_WARP_PIPELINE", 0) != 0;
     if (warp_pipeline) {
         config.block_m = 128;
         config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
@@ -404,7 +410,7 @@ static void sm89_fp4_fp4_mega_moe(
         scatter_buffer.base += mega_buffer.scatter_storage.offset;
         auto l2_args = make_linear2_args<Ranks>(
             l2_acts, l2_acts_sf, compact_m, l2_weights, l2_weights_sf, l2_replicas, num_experts_per_rank,
-            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, l2_config);
+            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, expected_m, l2_config);
         if (shared_l1) {
             const auto& [w2, sf2] = *shared_l2;
             auto* control = mega_buffer.shared_control.data<int32_t>(base);

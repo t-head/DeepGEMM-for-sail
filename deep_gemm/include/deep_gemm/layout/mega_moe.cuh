@@ -28,6 +28,7 @@ struct alignas(256) MegaMoESignals {
     uint32_t grid_sync_count;
     uint64_t scatter_writer_mask;  // Passed from the standalone scatter wait to reduce.
     alignas(16) uint32_t dispatch_retire[4];
+    uint32_t l2_ticket;
     // Each forward publishes dispatch, then scatter, before either slot is reused.
     alignas(128) uint32_t dispatch_arrivals[kNumMaxRanks];
     alignas(128) uint32_t scatter_arrivals[kNumMaxRanks];
@@ -124,12 +125,16 @@ struct MegaMoEBufferLayout {
         local_data = allocate(compact * Storage::row_bytes(hidden));
         const auto sfa_rows = Int8 ? compact : FusedSfaPartitionLayout::row_offset(compact, groups);
         local_sfa = allocate(sfa_rows * Storage::scale_bytes(hidden));
-        scatter_storage = allocate(int64_t(topk) * capacity * hidden * sizeof(uint16_t));
         src_info = allocate(compact * sizeof(TokenSrcMetadata));
         l2_acts = allocate(compact * Storage::row_bytes(intermediate));
         l2_acts_sf = allocate(compact * Storage::scale_bytes(intermediate));
         topk_idx = allocate(int64_t(capacity) * topk * sizeof(int64_t));
         topk_weights = allocate(int64_t(capacity) * topk * sizeof(float));
+        // Pre-dispatch reconstructs the routed layout independently of Shared.
+        const int64_t combine_slot_bytes = int64_t(capacity) * hidden * sizeof(uint16_t);
+        scatter_storage = allocate((int64_t(topk) + (shared > 0)) * combine_slot_bytes);
+        if (shared > 0)
+            shared_output = {scatter_storage.offset + int64_t(topk) * combine_slot_bytes, combine_slot_bytes};
         if (shared > 0) {
             // Routed remains packed FP4; shared uses dense E4M3 and FP32 row scales.
             shared_l1_acts = allocate(int64_t(capacity) * hidden);
@@ -137,7 +142,6 @@ struct MegaMoEBufferLayout {
             shared_activated = allocate(int64_t(capacity) * shared * intermediate * sizeof(uint16_t));
             shared_l2_acts = allocate(int64_t(capacity) * shared * intermediate);
             shared_l2_sf = allocate(int64_t(capacity) * sizeof(float));
-            shared_output = allocate(int64_t(capacity) * hidden * sizeof(uint16_t));
             shared_control = allocate(2 * sizeof(int32_t));  // Published token count and GEMM2 work counter.
         }
         bytes = math::constexpr_align<int64_t>(bytes, 256);

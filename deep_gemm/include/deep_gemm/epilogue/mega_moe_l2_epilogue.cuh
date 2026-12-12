@@ -14,6 +14,10 @@
 #include <hggc.h>
 #include <hggc_bf16.h>
 
+#ifndef DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR
+#define DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR 0
+#endif
+
 // Linear2 output: scatter expert results, then reduce TopK contributions after rank synchronization.
 namespace deep_gemm::epilogue {
 
@@ -42,7 +46,7 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    bool kWaitScatterPair = false>
+    bool kWaitScatterPair = false, bool kAddress = false, bool LocalBulkRows=false, bool Pack32=false>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -59,7 +63,8 @@ public:
     static constexpr int kPipelineSlots = 3;
     static constexpr int kReadyBarrier = 4;
     static constexpr int kFreeBarrier = kReadyBarrier + kPipelineSlots;
-    using SharedElement = std::conditional_t<kWarpPipeline, ElementD, ElementAccumulator>;
+    static constexpr bool kPacked = kAddress && !kWarpPipeline && (cute::size<0>(SmemLayout{}) == 64 || (Pack32 && cute::size<0>(SmemLayout{}) == 32)) && cute::size<1>(SmemLayout{}) == 256 && std::is_same_v<ElementD, cutlass::bfloat16_t>;
+    using SharedElement = std::conditional_t<kWarpPipeline || kPacked, ElementD, ElementAccumulator>;
     static_assert(!kWarpPipeline ||
                   (cute::size<0>(SmemLayout{}) == 32 && cute::size<1>(SmemLayout{}) == 256),
                   "warp pipeline uses complete 32x256 BF16 subtiles");
@@ -77,6 +82,7 @@ public:
     };
 
     using Params = Arguments;
+    int route_slots=1; bool cached=false, absolute_routes=false; uint64_t warp_routes=0;
 
     template <class ProblemShape>
     static constexpr Params to_underlying_arguments(
@@ -109,7 +115,7 @@ public:
             cute::Tensor<FrgEngine, FrgLayout> const& accumulators,
             TiledMma tiled_mma, ResidueMNK, int thread_idx, char* smem,
             uint32_t expert, uint32_t offset_m,
-            layout::SymBuffer<kWorldSize> const& scatter_buffer) {
+            layout::SymBuffer<kWorldSize> const& scatter_buffer, int gap_bytes=0) {
         static_assert(!kWarpPipeline, "use produce/consume for warp pipeline");
         using namespace cute;
 
@@ -140,8 +146,10 @@ public:
         const uint32_t block_row = offset_m + tile_row;
         const uint32_t valid_rows = get<0>(problem_shape_mnkl);
 
+        auto scatter_rows = [&](auto mask) {
         CUTLASS_PRAGMA_UNROLL
-        for (int step_m = 0; step_m < size<2>(divided_identity); ++step_m) {
+        for (int seq = 0; seq < size<2>(divided_identity); ++seq) {
+            const int step_m = seq ^ decltype(mask)::value;
             const uint32_t subtile_m_begin = tile_row + step_m * kSmemM;
             if (subtile_m_begin >= valid_rows) {
                 break;
@@ -150,10 +158,10 @@ public:
             CUTLASS_PRAGMA_UNROLL
             for (int step_n = 0; step_n < size<3>(divided_identity); ++step_n) {
                 const int smem_stage =
-                    (step_m * int(size<3>(divided_identity)) + step_n) & 1;
+                    (seq * int(size<3>(divided_identity)) + step_n) & 1;
                 Tensor shared_accumulator_stage = make_tensor(
                     make_smem_ptr(storage.accumulator.data() +
-                                  smem_stage * kSmemStageElements),
+                                  smem_stage * (kSmemStageElements + gap_bytes/sizeof(SharedElement))),
                     SmemLayout{});
                 Tensor shared_r2s =
                     thread_r2s.partition_D(shared_accumulator_stage);
@@ -168,12 +176,21 @@ public:
                             step_m * size<1>(shared_r2s) + pipe_m;
                         const int mma_n =
                             step_n * size<2>(shared_r2s) + pipe_n;
-                        copy(tiled_r2s,
+                        if constexpr (kPacked) {
+auto fragment = register_accumulator(_, mma_m, mma_n);
+                        auto converted = make_tensor<ElementD>(shape(fragment));
+                        cutlass::NumericConverter<ElementD, ElementAccumulator,
+                            cutlass::FloatRoundStyle::round_to_nearest> convert;
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int i = 0; i < size(fragment); ++i)
+                            converted(i) = convert(fragment(i));
+                        copy(converted, shared_r2s(_, pipe_m, pipe_n));
+                        } else copy(tiled_r2s,
                              register_accumulator(_, mma_m, mma_n),
                              shared_r2s(_, pipe_m, pipe_n));
                     }
                 }
-                __syncthreads();
+                if constexpr (kAddress && (kSmemM == 64 || (Pack32 && kSmemM == 32)) && kSmemN == 256) __ppu_barrier_sync_nocnt(0, 1); else __syncthreads();
 
                 scatter_subtile<kNumThreads>(shared_accumulator_stage, N,
                     thread_idx, block_row + step_m * kSmemM, subtile_m_begin,
@@ -181,9 +198,14 @@ public:
 
             }
         }
+        };
+        if constexpr (kAddress && kPacked && size<2>(divided_identity)==4 && size<3>(divided_identity)==1) {
+            if (valid_rows - tile_row >= 4*kSmemM && (blockIdx.x & 1)) scatter_rows(Int<2>{});
+            else scatter_rows(Int<0>{});
+        } else scatter_rows(Int<0>{});
         // Alternating buffers remove subtile read/write hazards, but the next
         // persistent GEMM tile still reuses this storage for its mainloop.
-        __syncthreads();
+        if constexpr (kAddress && (kSmemM == 64 || (Pack32 && kSmemM == 32)) && kSmemN == 256) __ppu_barrier_sync_nocnt(0, 1); else __syncthreads();
     }
 
     template <class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
@@ -295,7 +317,7 @@ public:
 
 private:
 
-    template <int kNumThreads, class SharedTensor>
+    template <int kNumThreads, bool Full=false, class SharedTensor>
     CUTLASS_DEVICE void scatter_subtile(SharedTensor shared_accumulator_stage,
             int N, int thread_idx, uint32_t global_row, uint32_t subtile_m_begin,
             uint32_t valid_rows, uint32_t n_base,
@@ -308,19 +330,56 @@ private:
         constexpr int kRowsPerSubtile = kSmemM / kRowsPerIteration;
         static_assert(kNumThreads % 32 == 0 && kSmemM % kRowsPerIteration == 0);
         static_assert(kRowsPerSubtile % 2 == 0 && (kVector == 4 || kVector == 8));
+        if constexpr (!Full && kPacked && Pack32 && !kWarpPipeline &&
+                      kSmemM==32 && kSmemN==256 && kNumThreads==256) {
+            if (valid_rows >= subtile_m_begin && valid_rows-subtile_m_begin >= kSmemM) {
+                scatter_subtile<kNumThreads,true>(shared_accumulator_stage, N, thread_idx,
+                    global_row, subtile_m_begin, valid_rows, n_base, scatter_buffer);
+                return;
+            }
+        }
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
-        auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + n_base;
-        layout::TokenSrcMetadata metadata[kRowsPerSubtile];
-        CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < kRowsPerSubtile; ++i) {
-            const uint32_t row = row_lane + i * kRowsPerIteration;
-            // Compact metadata has no padding after the last expert.
-            // Mask the load itself, not only the later scatter store.
-            metadata[i] = {};
-            if (subtile_m_begin + row < valid_rows) {
-                metadata[i] = params_.src_info[
-                    global_row + row];
+        auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + (kAddress ? (uint64_t(n_base/256)*256*route_slots+n_base%256) : n_base);
+        using Route=std::conditional_t<kAddress,uint64_t,layout::TokenSrcMetadata>;
+        Route metadata[kRowsPerSubtile];
+        constexpr bool kPrecompute = DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR && kAddress && kRowsPerSubtile <= 32;
+        if constexpr (kPrecompute) {
+            // Each lane owns one row address. The low bit tags remote writes.
+            const unsigned lane = thread_idx % 32;
+            const unsigned row = row_lane + lane * kRowsPerIteration;
+            uint64_t address = 0;
+            unsigned first_lane = 0;
+            if (cached && kPacked && (kSmemM == 32 || kSmemM == 64) && kSmemN == 256) {
+                address = warp_routes;
+                first_lane = (subtile_m_begin % (4 * kSmemM)) / kRowsPerIteration;
+            } else if (lane < kRowsPerSubtile && (Full || subtile_m_begin + row < valid_rows)) {
+                address = reinterpret_cast<const uint64_t*>(params_.src_info)[global_row + row];
+            }
+            if (!absolute_routes)
+                address += reinterpret_cast<uint64_t>(local_tile_base);
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < kRowsPerSubtile; ++i) {
+                const auto lo = __shfl_sync(0xffffffffu, uint32_t(address), first_lane + i);
+                const auto hi = __shfl_sync(0xffffffffu, uint32_t(address >> 32), first_lane + i);
+                metadata[i] = (uint64_t(hi) << 32) | lo;
+            }
+        } else {
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < kRowsPerSubtile; ++i) {
+                const uint32_t row = row_lane + i * kRowsPerIteration;
+                // Compact metadata has no padding after the last expert.
+                // Mask the load itself, not only the later scatter store.
+                metadata[i] = {};
+                if (Full || subtile_m_begin + row < valid_rows) {
+                    if constexpr(kAddress && kPacked && (kSmemM==32 || kSmemM==64) && kSmemN==256){
+                        if(cached){
+                            unsigned lane=((subtile_m_begin % (4*kSmemM))/kRowsPerIteration)+i;
+                            metadata[i]=uint64_t(__shfl_sync(0xffffffffu,uint32_t(warp_routes),lane)) |
+                                (uint64_t(__shfl_sync(0xffffffffu,uint32_t(warp_routes>>32),lane))<<32);
+                        }else metadata[i] = reinterpret_cast<const Route*>(params_.src_info)[global_row+row];
+                    }else metadata[i] = reinterpret_cast<const Route*>(params_.src_info)[global_row+row];
+                }
             }
         }
 
@@ -330,7 +389,7 @@ private:
             const int rows[2] = {
                 row_lane + row_base,
                 row_lane + row_base + kRowsPerIteration};
-            const layout::TokenSrcMetadata infos[2] = {
+            const Route infos[2] = {
                 metadata[row_base / kRowsPerIteration],
                 metadata[(row_base + kRowsPerIteration) /
                          kRowsPerIteration]};
@@ -339,12 +398,16 @@ private:
             CUTLASS_PRAGMA_UNROLL
             for (int pair = 0; pair < 2; ++pair) {
                 const int row = rows[pair];
-                const layout::TokenSrcMetadata token_info = infos[pair];
+                const Route token_info = infos[pair];
                 const uint32_t expert_row = subtile_m_begin + row;
-                const uint32_t destination_rank = token_info.rank_idx;
-                if (row < kSmemM && expert_row < valid_rows) {
-                    __ppu_bfloat16* destination = scatter_buffer.map(
-                        local_tile_base, destination_rank);
+                bool local; if constexpr(kAddress) local=(token_info & 1u)==0; else local=token_info.rank_idx==scatter_buffer.rank_idx;
+                if (Full || (row < kSmemM && expert_row < valid_rows)) {
+                    __ppu_bfloat16* destination;
+                    if constexpr(kAddress) {
+                      if(kPrecompute || absolute_routes) destination=reinterpret_cast<__ppu_bfloat16*>(token_info & ~uint64_t(1))+column;
+                      else destination=reinterpret_cast<__ppu_bfloat16*>(uint64_t(local_tile_base)+(token_info & ~uint64_t(1)))+column;
+                    } else {
+                    destination=scatter_buffer.map(local_tile_base,token_info.rank_idx);
                     if constexpr (kWideScatterOffset) {
                         destination +=
                             (static_cast<uint64_t>(token_info.topk_idx) *
@@ -357,13 +420,14 @@ private:
                              token_info.token_idx) * N + column;
                     }
 
+                    }
                     const auto* source = &shared_accumulator_stage(row, column);
                     if constexpr (kVector == 8) {
                         union {
                             __ppu_bfloat162 bf16[4];
                             int4 packed;
                         } value;
-                        if constexpr (kWarpPipeline) {
+                        if constexpr (kWarpPipeline || kPacked) {
                             value.packed = *reinterpret_cast<const int4*>(source);
                         } else {
                             const float4 low = reinterpret_cast<const float4*>(source)[0];
@@ -373,14 +437,16 @@ private:
                             value.bf16[2] = __floats2bfloat162_rn(high.x, high.y);
                             value.bf16[3] = __floats2bfloat162_rn(high.z, high.w);
                         }
-                        if (destination_rank == scatter_buffer.rank_idx) {
+                        if(local && LocalBulkRows){
+                            __ppu_global_stbl_bulk_b32x4(destination,*reinterpret_cast<uint4*>(&value.packed));
+                        }else if (local) {
                             asm volatile(
                                 "ppu.st.global.bl.v4.b32 [%0], {%1, %2, %3, %4};"
                                 :: "l"(destination), "r"(value.packed.x),
                                    "r"(value.packed.y), "r"(value.packed.z),
                                    "r"(value.packed.w) : "memory");
                         } else {
-                            __ppu_remote_store_bulk_volatile_b32x4(
+                            if(cached)__ppu_remote_store_bulk_ncp_b32x4(destination,*reinterpret_cast<uint4*>(&value.packed));else __ppu_remote_store_bulk_volatile_b32x4(
                                 reinterpret_cast<volatile void*>(destination),
                                 *reinterpret_cast<uint4*>(&value.packed));
                         }
@@ -399,7 +465,7 @@ private:
                                "r"(packed.y) : "memory");
                     }
                     if constexpr (kWaitScatterPair)
-                        pending_remote |= destination_rank != scatter_buffer.rank_idx;
+                        pending_remote |= !local;
                 }
             }
             // Opt-in pacing applies to every remote row pair, independent of EP or tile width.
@@ -439,37 +505,95 @@ __device__ __forceinline__ int4 moe_reduce_load(
 }
 
 template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kBulkRemote,
-          int kThreads, int kColumnSplits = 1, bool init_shared = false>
+          int kThreads, int kColumnSplits = 1, bool Blocked=false, int Active=kTopK, bool CheckLast=false, bool ColumnOpt=false, bool HasShared=false>
 __device__ __forceinline__ void moe_reduce_token(
         const __ppu_bfloat16* __restrict__ input,
         __ppu_bfloat16* __restrict__ output,
         const int64_t (&slots)[kTopK], const float (&weights)[kTopK],
-        const bool (&remote_slots)[kTopK], int token, int column_part, unsigned int reduce_thread, const __ppu_bfloat16* shared_row = nullptr) {
+        const bool (&remote_slots)[kTopK], int token, int column_part, unsigned int reduce_thread,
+        const __ppu_bfloat16* shared_output = nullptr, uint32_t shared_rows = 0) {
     constexpr int kVector = sizeof(int4) / sizeof(__ppu_bfloat16);
     constexpr int kStride = kThreads * kVector;
     constexpr int kColumns = kHidden / kColumnSplits;
+    if constexpr(ColumnOpt && Blocked && kThreads==128 && kColumnSplits==1 && kHidden==5120 && !kCheckInvalid) {
+        #pragma unroll
+        for(int nth=0;nth<5;++nth) {
+            const int column=nth*kStride+reduce_thread*kVector;
+        int4 inputs[kTopK];
+        // The fused GEMM grid has fewer resident warps. Overlap TopK
+        // reads before consuming them, preserving the original sum order.
+        #pragma unroll
+        for (int index = 0; index < Active; ++index) {
+            if constexpr (CheckLast) { if (index==kTopK-1 && slots[index]<0) continue; }
+            if constexpr (kCheckInvalid) {
+                if (slots[index] < 0) continue;
+            }
+            inputs[index] = moe_reduce_load<kBulkRemote>(
+                input + (Blocked ? int64_t(token)*kTopK*kHidden+((column/256)*kTopK+index)*256+column%256 : slots[index]*kHidden+column), remote_slots[index]);
+        }
+        float accumulator[kVector] = {0.0f};
+        if constexpr (HasShared) {
+            if (static_cast<uint32_t>(token) < shared_rows) {
+                const int4 packed = __ldg(reinterpret_cast<const int4*>(
+                    shared_output + static_cast<int64_t>(token) * kHidden + column));
+                const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
+                #pragma unroll
+                for (int lane = 0; lane < kVector; ++lane)
+                    accumulator[lane] = __bfloat162float(values[lane]);
+            }
+        }
+        #pragma unroll
+        for (int index = 0; index < Active; ++index) {
+            if constexpr (CheckLast) { if (index==kTopK-1 && slots[index]<0) continue; }
+            if constexpr (kCheckInvalid) {
+                if (slots[index] < 0) continue;
+            }
+            const int4 packed = inputs[index];
+            const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
+            #pragma unroll
+            for (int lane = 0; lane < kVector; ++lane) {
+                accumulator[lane] += __bfloat162float(values[lane]) * weights[index];
+            }
+        }
+        int4 packed_output;
+        auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed_output);
+        #pragma unroll
+        for (int pair = 0; pair < kVector / 2; ++pair) {
+            pairs[pair] = __floats2bfloat162_rn(
+                accumulator[2 * pair], accumulator[2 * pair + 1]);
+        }
+        tix::store_bf16x8<kOutputAligned>(output + static_cast<int64_t>(token) * kHidden + column, packed_output);
+        }
+        return;
+    }
     for (int column = column_part * kColumns + reduce_thread * kVector;
          column < (column_part + 1) * kColumns; column += kStride) {
         int4 inputs[kTopK];
         // The fused GEMM grid has fewer resident warps. Overlap TopK
         // reads before consuming them, preserving the original sum order.
         #pragma unroll
-        for (int index = 0; index < kTopK; ++index) {
+        for (int index = 0; index < Active; ++index) {
+            if constexpr (CheckLast) { if (index==kTopK-1 && slots[index]<0) continue; }
             if constexpr (kCheckInvalid) {
                 if (slots[index] < 0) continue;
             }
             inputs[index] = moe_reduce_load<kBulkRemote>(
-                input + slots[index] * kHidden + column, remote_slots[index]);
+                input + (Blocked ? int64_t(token)*kTopK*kHidden+((column/256)*kTopK+index)*256+column%256 : slots[index]*kHidden+column), remote_slots[index]);
         }
         float accumulator[kVector] = {0.0f};
-        if constexpr (init_shared) {
-            const int4 packed = __ldg(reinterpret_cast<const int4*>(shared_row + column));
-            const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
-            #pragma unroll
-            for (int lane = 0; lane < kVector; ++lane) accumulator[lane] = __bfloat162float(values[lane]);
+        if constexpr (HasShared) {
+            if (static_cast<uint32_t>(token) < shared_rows) {
+                const int4 packed = __ldg(reinterpret_cast<const int4*>(
+                    shared_output + static_cast<int64_t>(token) * kHidden + column));
+                const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
+                #pragma unroll
+                for (int lane = 0; lane < kVector; ++lane)
+                    accumulator[lane] = __bfloat162float(values[lane]);
+            }
         }
         #pragma unroll
-        for (int index = 0; index < kTopK; ++index) {
+        for (int index = 0; index < Active; ++index) {
+            if constexpr (CheckLast) { if (index==kTopK-1 && slots[index]<0) continue; }
             if constexpr (kCheckInvalid) {
                 if (slots[index] < 0) continue;
             }
@@ -492,19 +616,45 @@ __device__ __forceinline__ void moe_reduce_token(
 }
 
 // GEMM2 scatter completes peer synchronization before this weighted reduction.
-template <bool kOutputAligned, int kTopK, int kHidden, bool kBulkRemote, int kThreads, int kColumnSplits = 1, bool init_shared = false>
+template <bool kOutputAligned, int kTopK, int kHidden, bool kBulkRemote, int kThreads, int kColumnSplits = 1, bool Blocked=false,bool LocalBulkRows=false,bool AllBulkRows=false, bool HasShared=false>
 __device__ __forceinline__ void moe_reduce_impl(
         const __ppu_bfloat16* __restrict__ input,
         const int64_t* __restrict__ topk_indices,
         const float* __restrict__ topk_weights,
         __ppu_bfloat16* __restrict__ output,
-        int max_m, int local_experts, int rank_idx, int token, int column_part, uint64_t writer_mask, unsigned int reduce_thread, const __ppu_bfloat16* shared_row = nullptr) {
+        int max_m, int local_experts, int rank_idx, int token, int column_part, uint64_t writer_mask, unsigned int reduce_thread,
+        const __ppu_bfloat16* shared_output = nullptr, uint32_t shared_rows = 0) {
     static_assert(kThreads % 32 == 0);
     static_assert(kHidden % kColumnSplits == 0 && (kHidden / kColumnSplits) % 256 == 0,
                   "each column split must contain complete 256-element warp rows");
     int64_t slots[kTopK];
     float weights[kTopK];
     bool remote_slots[kTopK];
+    if constexpr(AllBulkRows && Blocked && kTopK==6 && kHidden==5120) {
+        // When every writer uses the same encoding, reduction only needs slot validity and weight.
+        unsigned lane=threadIdx.x%32;
+        int id=-1;
+        if(lane<kTopK)id=int(__ldg(topk_indices+int64_t(token)*kTopK+lane));
+        const unsigned valid=__ballot_sync(0xffffffffu,id>=0)&63;
+
+        #pragma unroll
+        for(int j=0;j<kTopK;++j){
+            slots[j]=(valid&(1u<<j)) ? 0 : -1;
+            remote_slots[j]=true;
+            weights[j]=__ldg(topk_weights+int64_t(token)*6+j);
+        }
+        if(valid==63){
+            moe_reduce_token<false,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,kTopK,false,true,HasShared>(
+                input,output,slots,weights,remote_slots,token,column_part,reduce_thread,shared_output,shared_rows);
+        }else if(valid==31){
+            moe_reduce_token<false,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,5,false,true,HasShared>(
+                input,output,slots,weights,remote_slots,token,column_part,reduce_thread,shared_output,shared_rows);
+        }else{
+            moe_reduce_token<true,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,kTopK,false,false,HasShared>(
+                input,output,slots,weights,remote_slots,token,column_part,reduce_thread,shared_output,shared_rows);
+        }
+        return;
+    }
     bool all_valid = true;
     // Expert IDs are contiguous within each rank. Reuse the local interval
     // across TopK instead of dividing every expert ID by local_experts.
@@ -512,11 +662,12 @@ __device__ __forceinline__ void moe_reduce_impl(
     const int local_expert_end = local_expert_begin + local_experts;
     // Publication validates each int64 route before storing an in-range ID or -1.
     int32_t expert_ids[kTopK];
-    bool metadata_valid = true;
+    bool metadata_valid = true, prefix_valid = true;
     #pragma unroll
     for (int index = 0; index < kTopK; ++index) {
         expert_ids[index] = static_cast<int32_t>(__ldg(topk_indices + token * kTopK + index));
         metadata_valid &= expert_ids[index] >= 0;
+        if(index<kTopK-1) prefix_valid &= expert_ids[index]>=0;
     }
     if (metadata_valid) {
         // The common all-valid path has no per-slot load dependency on
@@ -526,7 +677,7 @@ __device__ __forceinline__ void moe_reduce_impl(
             slots[index] = index * static_cast<int64_t>(max_m) + token;
             weights[index] = __ldg(topk_weights + token * kTopK + index);
             remote_slots[index] = kBulkRemote &&
-                (expert_ids[index] < local_expert_begin || expert_ids[index] >= local_expert_end);
+                (LocalBulkRows || expert_ids[index] < local_expert_begin || expert_ids[index] >= local_expert_end);
 #if DG_MEGAMOE_OWNER_MODE
 #if DG_MEGAMOE_OWNER_READER_OPT
             // Uniform all-bulk launches need no per-route owner calculation.
@@ -535,9 +686,40 @@ __device__ __forceinline__ void moe_reduce_impl(
                 remote_slots[index] &= ((writer_mask >> (expert_ids[index] / local_experts)) & 1) != 0;
 #endif
         }
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, init_shared>(
-            input, output, slots, weights, remote_slots, token, column_part, reduce_thread, shared_row);
+        if constexpr(AllBulkRows){
+            #pragma unroll
+            for(int i=0;i<kTopK;++i)remote_slots[i]=true;
+        }
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked, kTopK, false, false, HasShared>(
+            input, output, slots, weights, remote_slots, token, column_part, reduce_thread, shared_output, shared_rows);
         return;
+    }
+    if constexpr (Blocked && kTopK==6 && kHidden==5120) {
+    if (prefix_valid) {
+        // The common all-valid path has no per-slot load dependency on
+        // validity, allowing route and weight metadata reads to overlap.
+        #pragma unroll
+        for (int index = 0; index < kTopK-1; ++index) {
+            slots[index] = index * static_cast<int64_t>(max_m) + token;
+            weights[index] = __ldg(topk_weights + token * kTopK + index);
+            remote_slots[index] = kBulkRemote &&
+                (LocalBulkRows || expert_ids[index] < local_expert_begin || expert_ids[index] >= local_expert_end);
+#if DG_MEGAMOE_OWNER_MODE
+#if DG_MEGAMOE_OWNER_READER_OPT
+            // Uniform all-bulk launches need no per-route owner calculation.
+            if (writer_mask != UINT64_MAX && remote_slots[index])
+#endif
+                remote_slots[index] &= ((writer_mask >> (expert_ids[index] / local_experts)) & 1) != 0;
+#endif
+        }
+        if constexpr(AllBulkRows){
+            #pragma unroll
+            for(int i=0;i<kTopK;++i)remote_slots[i]=true;
+        }
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked, kTopK-1, false, false, HasShared>(
+            input, output, slots, weights, remote_slots, token, column_part, reduce_thread, shared_output, shared_rows);
+        return;
+    }
     }
     #pragma unroll
     for (int index = 0; index < kTopK; ++index) {
@@ -547,7 +729,7 @@ __device__ __forceinline__ void moe_reduce_impl(
         all_valid &= valid;
         if constexpr (kBulkRemote) {
             remote_slots[index] = valid &&
-                (expert < local_expert_begin || expert >= local_expert_end);
+                (LocalBulkRows || expert < local_expert_begin || expert >= local_expert_end);
         } else {
             remote_slots[index] = false;
         }
@@ -569,21 +751,30 @@ __device__ __forceinline__ void moe_reduce_impl(
 
     // Skip invalid slots before loading scatter data, even when their weight is zero.
     if (all_valid) {
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, init_shared>(
-            input, output, slots, weights, remote_slots, token, column_part, reduce_thread, shared_row);
+        if constexpr(AllBulkRows){
+            #pragma unroll
+            for(int i=0;i<kTopK;++i)remote_slots[i]=true;
+        }
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked, kTopK, false, false, HasShared>(
+            input, output, slots, weights, remote_slots, token, column_part, reduce_thread, shared_output, shared_rows);
     } else {
-        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, init_shared>(
-            input, output, slots, weights, remote_slots, token, column_part, reduce_thread, shared_row);
+        if constexpr(AllBulkRows){
+            #pragma unroll
+            for(int i=0;i<kTopK;++i)remote_slots[i]=true;
+        }
+        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kBulkRemote, kThreads, kColumnSplits, Blocked, kTopK, false, false, HasShared>(
+            input, output, slots, weights, remote_slots, token, column_part, reduce_thread, shared_output, shared_rows);
     }
 }
 
 // Distribute token/column tasks across warp-aligned groups for every operand type.
 template <bool kOutputAligned, int kTopK, int kHidden, int kCtaThreads,
-          int kColumnSplits = 1, int kReduceGroupThreads = 0, bool kHasShared = false>
+          int kColumnSplits = 1, int kReduceGroupThreads = 0, bool Blocked=false,bool LocalBulkRows=false, bool HasShared=false>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
         __ppu_bfloat16* output, int token_capacity, int local_experts, int rank_idx,
-        int tokens, uint64_t writer_mask, const __ppu_bfloat16* shared_output = nullptr, uint32_t shared_rows = 0) {
+        int tokens, uint64_t writer_mask,
+        const __ppu_bfloat16* shared_output = nullptr, uint32_t shared_rows = 0) {
     constexpr int kReduceThreads = kReduceGroupThreads > 0 ? kReduceGroupThreads : kCtaThreads;
     static_assert(kReduceThreads % 32 == 0 && kCtaThreads % kReduceThreads == 0);
     constexpr int kTokenGroups = kCtaThreads / kReduceThreads;
@@ -595,29 +786,23 @@ __device__ __forceinline__ void moe_reduce_dispatch(
         token_group = __ppu_read_firstlane(threadIdx.x / kReduceThreads);
     }
     if (kColumnSplits == 1 || reduce_thread * 8 < kHidden / kColumnSplits) {
-        if constexpr (kHasShared) {
-            int work = blockIdx.x * kTokenGroups + token_group;
-            const auto consume = [&](auto tag, int limit) {
-                constexpr bool init_shared = decltype(tag)::value;
-                for (; work < limit * kColumnSplits; work += gridDim.x * kTokenGroups) {
-                    const __ppu_bfloat16* row = nullptr;
-                    if constexpr (init_shared) row = shared_output + int64_t(work / kColumnSplits) * kHidden;
-                    moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits, init_shared>(
-                        input, ids, weights, output, token_capacity, local_experts, rank_idx,
-                        work / kColumnSplits, work % kColumnSplits, writer_mask, reduce_thread, row);
-                }
-            };
-            consume(std::true_type{}, min(static_cast<int>(shared_rows), tokens));
-            consume(std::false_type{}, tokens);
-        } else {
-            for (int work = blockIdx.x * kTokenGroups + token_group;
-                 work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
-                moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits>(
-                    input,
-                    ids, weights, output,
-                    token_capacity, local_experts,
-                    rank_idx, work / kColumnSplits, work % kColumnSplits, writer_mask, reduce_thread);
+        for (int work = blockIdx.x * kTokenGroups + token_group;
+             work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
+            if constexpr(LocalBulkRows) if(writer_mask==UINT64_MAX) {
+            moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits, Blocked,true,true,HasShared>(
+                input,
+                ids, weights, output,
+                token_capacity, local_experts,
+                rank_idx, work / kColumnSplits, work % kColumnSplits, writer_mask, reduce_thread,
+                shared_output, shared_rows);
+                continue;
             }
+            moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits, Blocked,LocalBulkRows,false,HasShared>(
+                input,
+                ids, weights, output,
+                token_capacity, local_experts,
+                rank_idx, work / kColumnSplits, work % kColumnSplits, writer_mask, reduce_thread,
+                shared_output, shared_rows);
         }
     }
 }
