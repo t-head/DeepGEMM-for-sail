@@ -113,12 +113,23 @@ __device__ __forceinline__ void prepare_expert_metadata(
     // All warps must finish reading prefixes before lane 0 reuses this slot.
     __syncthreads();
     uint32_t& share_rows = smem_workspace[0];
+#if defined(DG_MEGAMOE_PREFILL_L1_COMPACT_QUEUE)
+    // Rank prefixes have already been published. Reuse their scratch for
+    // the exclusive count of merged blocks, including the sentinel at E.
+    static_assert(ReshapeSfa && BlockM == 256 && NumLocalExperts == 48 && NumRanks == 8);
+    static_assert(NumLocalExperts + 3 <= total_pairs);
+    auto* skipped = pair_counts + 1;
+    auto& physical_count = pair_counts[NumLocalExperts + 2];
+#endif
     // Scan experts a warp at a time, keeping both block and row offsets.
     if (threadIdx.x < 32) {
         uint32_t lane = threadIdx.x;
         uint32_t block_prefix = 0;
         uint32_t row_prefix = 0;
         uint32_t max_rows = 0;
+#if defined(DG_MEGAMOE_PREFILL_L1_COMPACT_QUEUE)
+        uint32_t dropped = 0;
+#endif
         for (uint32_t base = 0; base < NumLocalExperts; base += 32) {
             uint32_t e = base + lane;
             uint32_t blocks = (e < NumLocalExperts)
@@ -126,6 +137,14 @@ __device__ __forceinline__ void prepare_expert_metadata(
             uint32_t rows = (e < NumLocalExperts)
                 ? expert_counts[e] : 0u;
             if constexpr (ReshapeSfa) max_rows = max(max_rows, rows);
+#if defined(DG_MEGAMOE_PREFILL_L1_COMPACT_QUEUE)
+            const uint32_t fringe = rows % BlockM;
+            const uint32_t limit = DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16 == 2 && blocks >= 3 ? 32u : 16u;
+            const auto mask = __ballot_sync(0xffffffffu, blocks > 1 && fringe && fringe <= limit);
+            if (e < NumLocalExperts)
+                skipped[e] = dropped + __popc(mask & ((1u << lane) - 1u));
+            dropped += __popc(mask);
+#endif
             uint32_t block_scan = blocks;
             uint32_t row_scan = rows;
             #pragma unroll
@@ -155,6 +174,11 @@ __device__ __forceinline__ void prepare_expert_metadata(
             share_rows = ReshapeSfa && multiple_m_blocks &&
                 uint64_t(max_rows) * num_compute_ctas > uint64_t(2) * kSfaPartitions * row_prefix;
             copy_grouped_layout[0] = block_prefix;
+#if defined(DG_MEGAMOE_PREFILL_L1_COMPACT_QUEUE)
+            physical_count = block_prefix;
+            skipped[NumLocalExperts] = dropped;
+            copy_grouped_layout[3] = block_prefix - dropped;
+#endif
             if constexpr (ReshapeSfa) copy_grouped_layout[2] = share_rows;
         }
     }
@@ -175,6 +199,16 @@ __device__ __forceinline__ void prepare_expert_metadata(
             expert_base[NumLocalExperts] = entry.w + entry.y;
         for (uint32_t mb = 0; mb < expert_m_blocks[e]; ++mb)
             reinterpret_cast<uint4*>(copy_grouped_layout + 4)[entry.z + mb] = entry;
+#if defined(DG_MEGAMOE_PREFILL_L1_COMPACT_QUEUE)
+        // Append compute-only entries after the physical copy descriptors.
+        // The high bits of the local expert id restore the physical flag index.
+        const uint32_t prior = skipped[e];
+        const uint32_t kept = expert_m_blocks[e] - (skipped[e + 1] - prior);
+        const uint4 compact = {e | (prior << 8), entry.y, entry.z - prior, entry.w};
+        auto* compute = reinterpret_cast<uint4*>(copy_grouped_layout + 4) + physical_count;
+        for (uint32_t mb = 0; mb < kept; ++mb)
+            compute[compact.z + mb] = compact;
+#endif
     }
 
     // FP4 compute CTAs consume a shared tile queue; INT8 traverses expert rows.

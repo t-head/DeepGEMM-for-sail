@@ -187,7 +187,18 @@ struct MegaMoEMxfp4Kernel {
             static_assert(sizeof(MS) + 2 * sizeof(uint32_t) <= Dense::SharedStorageSize);
             auto* tickets = reinterpret_cast<uint32_t*>(smem_buf + sizeof(MS));
             auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + 1);
+#if defined(DG_MEGAMOE_PREFILL_L1_COMPACT_QUEUE)
+            // The workspace reserves one uint4 per BM16 block per expert.
+            // Both BM256 tables fit even if a token routed all slots to one expert.
+            constexpr uint64_t owner_rows = uint64_t(Ranks) * SourceCapacity;
+            static_assert(2 * ((owner_rows * TopK + BM - 1) / BM) <= (owner_rows + 15) / 16);
+            static_assert(Groups == 48 && !sched::IndexedMegaMoEBlocks::kCacheLastExpert);
+            sched::IndexedMegaMoEBlocks blocks{
+                scheduler_params.copy_grouped_layout + 4 * scheduler.num_aligned_m_blocks,
+                static_cast<uint32_t>(scheduler_params.copy_grouped_layout[3])};
+#else
             sched::IndexedMegaMoEBlocks blocks{scheduler_params.copy_grouped_layout, scheduler.num_aligned_m_blocks};
+#endif
             uint32_t turn = 0;
             __syncthreads();
             sched::MegaMoEWorkQueue{counter, tickets}.prime(tid);
@@ -196,6 +207,8 @@ struct MegaMoEMxfp4Kernel {
                 static_assert(kIsLinear1 && kTrimFlashTail && !HasReplicas && K == 2560 &&
                               Mainloop::SfaScaleBlocks == 80 && DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 3);
                 static_assert(BM == 256 && BN == 256 && BK == 128 && WM == 64 && WN == 64 && Stages == 3);
+#endif
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16) && !defined(DG_MEGAMOE_PREFILL_L1_COMPACT_QUEUE)
                 // Dispatch keeps the original copy blocks. Skip a compute ticket
                 // only when the preceding full tiles can cover its entire tail.
                 while (true) {
@@ -213,6 +226,14 @@ struct MegaMoEMxfp4Kernel {
                 const uint32_t work = reinterpret_cast<volatile uint32_t*>(tickets)[turn];
                 if (!scheduler.template select_work<BM, N / BN>(work, m_block, n_block, blocks))
                     return false;
+#if defined(DG_MEGAMOE_PREFILL_L1_COMPACT_QUEUE)
+                // select_work decoded local M/N using the compact prefix. Both
+                // copy-ready waits still address the original physical table.
+                const uint32_t prior = scheduler.curr_group_idx >> 8;
+                scheduler.curr_group_idx &= 0xffu;
+                scheduler.curr_global_block_m_idx += prior;
+                scheduler.curr_cumsum += prior;
+#endif
 #endif
                 // compute_tile joins the entire CTA before anyone consumes
                 // this ticket. Only the first one needs an explicit barrier.
