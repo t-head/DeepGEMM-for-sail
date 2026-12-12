@@ -427,8 +427,7 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     int stripe_rows = 0;
     if (tune_bf16_einsum && m > 0 && m <= 128 && n > 0 && n % 256 == 0 && k % 128 == 0 && !c.has_value() &&
         b.is_contiguous() && d.stride(0) == n && d.stride(1) == groups * n &&
-        sfa.stride(0) == 1 && sfa.stride(1) == groups && sfb.is_contiguous() &&
-        reinterpret_cast<uintptr_t>(d.data_ptr()) % alignof(uint32_t) == 0) {
+        sfa.stride(0) == 1 && sfa.stride(1) == groups && sfb.is_contiguous()) {
         const auto full = m < 32 ? get_ppu1v5_fp8_einsum_bf16_config(32, n, k, groups, num_sms) : selected_config;
         const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = full;
         const auto slots = get_grid_shape(sms).x;
@@ -436,12 +435,15 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         const bool narrow = bm == 32 && wm == bm && wn == 32;
         const bool wide = bm >= 64 && bm <= 128 && bm % 32 == 0 && wm % 16 == 0 && wn == 64;
         const int rows = ceil_div<int>(m, 16) * 16;
+        // A full narrow tile stores eight BF16 values per lane. Other tiles store pairs.
+        const auto store_alignment = narrow && m == bm ? 16 : alignof(uint32_t);
+        const bool aligned_d = reinterpret_cast<uintptr_t>(d.data_ptr()) % store_alignment == 0;
         const bool aligned_sfb = (narrow && m < bm) || reinterpret_cast<uintptr_t>(sfb.data_ptr()) % alignof(float2) == 0;
         const bool vector_a = narrow || (wm > 32 && rows < bm);
         const bool aligned_a = reinterpret_cast<uintptr_t>(a.data_ptr()) % 16 == 0 &&
                                a.stride(0) % 16 == 0 && a.stride(1) % 16 == 0 &&
                                a.stride(1) <= (INT32_MAX - k) / (bm - 1);
-        if ((narrow || wide) && aligned_sfb && (!vector_a || aligned_a) &&
+        if ((narrow || wide) && aligned_d && aligned_sfb && (!vector_a || aligned_a) &&
             bn == 256 && bk == 128 && m <= bm && k / bk >= stages &&
             tiles < slots && slots <= tiles + groups - 1 &&
             int64_t(groups) * (n + bm) <= int64_t(slots) * (narrow ? bn - bm : bn)) {

@@ -1261,6 +1261,18 @@ CUTLASS_PRAGMA_UNROLL
       }
     };
 
+    // Issue one new tile per steady-state iteration. The original loop below
+    // drains the resident stages with the same waits and barriers.
+    if constexpr (Striped) {
+      if constexpr (Stripe::FullNarrow) {
+        CUTLASS_PRAGMA_NO_UNROLL
+        while (k_tile_count > 0) {
+          for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
+            process_kblock_iterations(k_block);
+          });
+        }
+      }
+    }
     for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
       process_kblock_iterations(k_block);
     }); // for_each
@@ -1706,6 +1718,12 @@ public:
             }
           }
         }
+        auto* output = params.epilogue.ptr_D;
+        if constexpr (Stripe::FullNarrow) {
+          // Compute the lane's store address before the first AIU load.
+          output += row0 * groups * N + col + (lane % 4) * 8;
+          asm volatile("" : "+l"(output));
+        }
         collective_mma.template operator()<false>(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
             residue_mnk, thread_idx, warp_idx, smem_buf, nullptr, nullptr, stripe);
 
@@ -1718,6 +1736,7 @@ public:
             const int row = row0 + 16 * m + 8 * r;
             if (row >= rows) continue;
             const float scale = sa[m][r];
+            unsigned pairs[4];
             CUTLASS_PRAGMA_UNROLL
             for (int n = 0; n < wn / 16; ++n) {
               if (n >= 2 && avail < wn) continue;
@@ -1728,9 +1747,14 @@ public:
                 cutlass::Array<ElementD, 2> v;
                 v[0] = ElementD(accumulators(i, m, n) * scale * sb[n][2 * p]);
                 v[1] = ElementD(accumulators(i + 1, m, n) * scale * sb[n][2 * p + 1]);
-                *reinterpret_cast<decltype(v)*>(params.epilogue.ptr_D + row * groups * N + offset) = v;
+                if constexpr (Stripe::FullNarrow)
+                  pairs[2 * n + p] = v.raw_data()[0];
+                else
+                  *reinterpret_cast<decltype(v)*>(params.epilogue.ptr_D + row * groups * N + offset) = v;
               }
             }
+            if constexpr (Stripe::FullNarrow)
+              Stripe::store_row(output + (16 * m + 8 * r) * groups * N, pairs, lane);
           }
         }
         return;

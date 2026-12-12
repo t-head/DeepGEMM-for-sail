@@ -24,6 +24,8 @@ CUTLASS_DEVICE void load_batch_fp8(uint32_t dst, const void* src, uint64_t strid
 template <int N, int K, int Groups, int BM, int WM, int WN, class Element, unsigned Grid, bool Partial, int ActiveRows>
 struct BatchColumnStripe {
   static constexpr int Unit = 32, BN = 256, BK = 128, WarpsM = BM / WM;
+  // Each four-lane group of a full narrow tile writes a 64-byte row.
+  static constexpr bool FullNarrow = BM == Unit && WN == Unit && !Partial;
   static constexpr bool VectorA = BM == Unit || (WM > Unit && ActiveRows < BM);
   static_assert(BM % Unit == 0 && BM % WM == 0 && (WN == Unit || WN == 2 * Unit));
 
@@ -94,6 +96,24 @@ struct BatchColumnStripe {
           load_a(dst + (BN - BM) * BK, a + head_stride);
       }
     }
+  }
+
+  // Transpose a 4x4 group of BF16 pairs so each lane owns eight adjacent columns.
+  template <class D>
+  CUTLASS_DEVICE static void store_row(D* dst, unsigned (&v)[4], int lane) {
+    auto exchange = [&](unsigned& x, unsigned& y, int bit) {
+      const bool high = lane & bit;
+      const unsigned peer = __shfl_xor_sync(0xffffffffu, high ? x : y, bit);
+      if (high) x = peer;
+      else y = peer;
+    };
+    exchange(v[0], v[2], 2);
+    exchange(v[1], v[3], 2);
+    exchange(v[0], v[1], 1);
+    exchange(v[2], v[3], 1);
+
+    asm volatile("ppu.st.global.cg.v4.b32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(dst), "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]) : "memory");
   }
 
   template <class A, class B, class Step>
