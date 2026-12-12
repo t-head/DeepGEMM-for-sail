@@ -435,8 +435,8 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         const bool narrow = bm == 32 && wm == bm && wn == 32;
         const bool wide = bm >= 64 && bm <= 128 && bm % 32 == 0 && wm % 16 == 0 && wn == 64;
         const int rows = ceil_div<int>(m, 16) * 16;
-        // A full narrow tile stores eight BF16 values per lane. Other tiles store pairs.
-        const auto store_alignment = narrow && m == bm ? 16 : alignof(uint32_t);
+        // Full tiles store eight BF16 values per lane. Partial tiles store pairs.
+        const auto store_alignment = m == bm ? 16 : alignof(uint32_t);
         const bool aligned_d = reinterpret_cast<uintptr_t>(d.data_ptr()) % store_alignment == 0;
         const bool aligned_sfb = (narrow && m < bm) || reinterpret_cast<uintptr_t>(sfb.data_ptr()) % alignof(float2) == 0;
         const bool vector_a = narrow || (wm > 32 && rows < bm);

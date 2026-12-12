@@ -1736,7 +1736,7 @@ public:
           }
         }
         auto* output = params.epilogue.ptr_D;
-        if constexpr (Stripe::FullNarrow) {
+        if constexpr (!PartialM) {
           // Compute the lane's store address before the first AIU load.
           output += row0 * groups * N + col + (lane % 4) * 8;
           asm volatile("" : "+l"(output));
@@ -1764,14 +1764,17 @@ public:
                 cutlass::Array<ElementD, 2> v;
                 v[0] = ElementD(accumulators(i, m, n) * scale * sb[n][2 * p]);
                 v[1] = ElementD(accumulators(i + 1, m, n) * scale * sb[n][2 * p + 1]);
-                if constexpr (Stripe::FullNarrow)
-                  pairs[2 * n + p] = v.raw_data()[0];
+                if constexpr (!PartialM)
+                  pairs[2 * (n % 2) + p] = v.raw_data()[0];
                 else
                   *reinterpret_cast<decltype(v)*>(params.epilogue.ptr_D + row * groups * N + offset) = v;
               }
+              if constexpr (!PartialM) {
+                // A 32-column stripe is two adjacent 16-column MMA fragments.
+                if (n % 2 == 1)
+                  Stripe::store_row(output + (16 * m + 8 * r) * groups * N + 16 * (n - 1), pairs, lane);
+              }
             }
-            if constexpr (Stripe::FullNarrow)
-              Stripe::store_row(output + (16 * m + 8 * r) * groups * N, pairs, lane);
           }
         }
         return;
