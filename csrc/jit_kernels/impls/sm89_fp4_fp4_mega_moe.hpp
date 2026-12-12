@@ -291,6 +291,14 @@ static void launch_linear1(
             const bool native_shared_l1 = args.shared_n == 4608 && args.shared_k == 5120 &&
                 config.block_m == 256 && config.block_n == 256 &&
                 config.warp_m == 64 && config.warp_n == 64;
+            // The shared GEMM gives copy CTAs a head start. Publish the whole
+            // 2560-byte FP4 row once instead of separately signaling its last
+            // 512 bytes. SFA partitions still use their own readiness flags.
+            if (native_shared_l1 && Ranks == 8 && num_experts_per_rank == 48 && num_topk == 6 &&
+                num_tokens >= 1024 && config.block_k == 128 && config.num_stages == 3 &&
+                args.launch_info.k == 2560 && !replicas.weights &&
+                get_env<int>("DG_MEGAMOE_PREFILL_L1_SINGLE_STRIPE", 0) != 0)
+                args.launch_info.k_tiles_per_flag = args.launch_info.k / config.block_k;
             const int shared_bk = args.compact_shared ? 64 : 128;
             const int shared_stages = native_shared_l1 ? 4 : 2;
             args.launch_args.smem_size = std::max(args.launch_args.smem_size,
