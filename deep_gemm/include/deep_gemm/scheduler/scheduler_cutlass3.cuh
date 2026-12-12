@@ -187,6 +187,16 @@ struct DeepGemmScheduler {
             col = (longer ? regular : 0) + local / count;
             rows = wide ? BLOCK_M : ShortM;
             start = (wide ? 0 : num_full * BLOCK_M) + (local % count) * rows;
+            // Spread whole fragments of tail padding across alternate tiles.
+            // Trimming twice still leaves at least three fragments per warp.
+            if constexpr (BLOCK_M >= 5 * fragment) {
+                if (num_full == 0) {
+                    const auto part = local % count;
+                    const auto trim = (count * ShortM - params.shape_m) / fragment;
+                    start -= min(part / 2, trim) * fragment;
+                    rows -= (part % 2 && part / 2 < trim) * fragment;
+                }
+            }
         }
         m_block_idx = 0;
         curr_group_idx = col / kNumNBlocks;

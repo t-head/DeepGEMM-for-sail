@@ -263,7 +263,17 @@ struct CollectiveMma<
     return cutlass::Status::kSuccess;
   }
 
-  template <bool SplitLoads = SplitAIU, class... Ts>
+  template <bool SplitLoads, bool BFirst, class CA, class GA, class SA, class CB, class GB, class SB>
+  CUTLASS_DEVICE static void copy_tile(CA const& ca, GA const& a, SA&& sa,
+                                       CB const& cb, GB const& b, SB&& sb, int& warp_idx) {
+    if constexpr (BFirst && CTA_M > CTA_N) {
+      copy_aiu<SplitLoads>(cb, b, cute::move(sb), ca, a, cute::move(sa), warp_idx);
+    } else {
+      copy_aiu<SplitLoads>(ca, a, cute::move(sa), cb, b, cute::move(sb), warp_idx);
+    }
+  }
+
+  template <bool SplitLoads = SplitAIU, bool BFirst = false, class... Ts>
   CUTLASS_DEVICE void
   prologue(
       cute::tuple<Ts...> const& load_inputs,
@@ -310,7 +320,7 @@ struct CollectiveMma<
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages-1; ++k_pipe) {
       if (tile_valid && k_tile_count > 0) {
-        copy_aiu<SplitLoads>(
+        copy_tile<SplitLoads, BFirst>(
           gmem_tiled_copy_A, tAgA(_,_,_,k_tile_iter), tAsA(_,_,_,smem_pipe_write),
           gmem_tiled_copy_B, tBgB(_,_,_,k_tile_iter), tBsB(_,_,_,smem_pipe_write),
           warp_idx
@@ -500,7 +510,7 @@ struct CollectiveMma<
 
 
     if (k_tile_count > 0) {
-      copy_aiu<SplitLoads>(
+      copy_tile<SplitLoads, BFirst>(
         gmem_tiled_copy_A, tAgA(_,_,_,k_tile_iter), tAsA(_,_,_,smem_pipe_write),
         gmem_tiled_copy_B, tBgB(_,_,_,k_tile_iter), tBsB(_,_,_,smem_pipe_write),
         warp_idx
@@ -593,9 +603,9 @@ CUTLASS_PRAGMA_UNROLL
         cute::transform(tCrB(_,_,atom_idx), TransformB{});
         // gemm for one tiled_mma atom on K
         if constexpr (decltype(partial)::value) {
-          // All warps omit the same fully padded M fragment. Keep the MMA traversal order.
+          // Skip fully padded M fragments without changing the MMA traversal order.
           CUTLASS_PRAGMA_UNROLL
-          for (int im = 0; im < size<1>(accum) - 1; ++im) {
+          for (int im = 0; im < size<1>(accum) - decltype(partial)::value; ++im) {
             CUTLASS_PRAGMA_UNROLL
             for (int j = 0; j < size<2>(accum); ++j) {
               const int in = im % 2 ? size<2>(accum) - 1 - j : j;
@@ -616,7 +626,7 @@ CUTLASS_PRAGMA_UNROLL
         // __ppu_sched_bound();
         // __syncthreads();
         if (k_tile_count > 0) {
-          copy_aiu<SplitLoads>(
+          copy_tile<SplitLoads, BFirst>(
             gmem_tiled_copy_A, tAgA(_,_,_,k_tile_iter), tAsA(_,_,_,smem_pipe_write),
             gmem_tiled_copy_B, tBgB(_,_,_,k_tile_iter), tBsB(_,_,_,smem_pipe_write),
             warp_idx
@@ -655,6 +665,12 @@ CUTLASS_PRAGMA_UNROLL
     } else {
       if constexpr (TrimTail) {
         constexpr int rows_per_fragment = CTA_M / decltype(size<1>(accum))::value;
+        if constexpr (decltype(size<1>(accum))::value >= 5) {
+          if (get<0>(residue_mnk) <= CTA_M - 2 * rows_per_fragment) {
+            run(Int<2>{});
+            return;
+          }
+        }
         if (get<0>(residue_mnk) <= CTA_M - rows_per_fragment) {
           run(Int<1>{});
           return;
@@ -930,6 +946,8 @@ public:
       }
     };
 
+    // For tall split tiles, issue B first in both the prologue and steady state.
+    constexpr bool tall_split = ShortM > 0 && !ShortOnly && !kSplitLoads && size<0>(TileShape{}) > size<1>(TileShape{});
     bool tile_valid = next_tile();
     if constexpr (kBatchGemm) {
       if (!tile_valid) return;
@@ -942,7 +960,7 @@ public:
     int k_tile_count = size<2>(get<0>(load_inputs));
     int k_tile_iter = 0;
     int smem_pipe_write = 0;
-    collective_mma_prologue.template prologue<kSplitLoads>(load_inputs, k_tile_iter, k_tile_count, thread_idx, smem_pipe_write, tile_valid, smem_buf);
+    collective_mma_prologue.template prologue<kSplitLoads, tall_split>(load_inputs, k_tile_iter, k_tile_count, thread_idx, smem_pipe_write, tile_valid, smem_buf);
 
     //#pragma clang loop licm(disable)
     while (tile_valid) {
@@ -985,8 +1003,8 @@ public:
       // Perform the collective scoped MMA
       if constexpr (kBatchGemm) {
         // Short M tiles still consume all of B. Keep A first for short K to avoid spills.
-        constexpr bool b_first = ShortM > 0 && DispatchPolicy::Stages == 4 &&
-            size<0>(TileShape{}) == size<1>(TileShape{}) && K >= 16 * size<2>(TileShape{});
+        constexpr bool b_first = tall_split || (ShortM > 0 && DispatchPolicy::Stages == 4 &&
+            size<0>(TileShape{}) == size<1>(TileShape{}) && K >= 16 * size<2>(TileShape{}));
         collective_mma.template operator()<kSplitLoads, (ShortM > 0), ShortOnly, b_first>(
             mma_acc, load_inputs, mma_acc, k_tile_iter, k_tile_count, residue_mnk, thread_idx,
             smem_pipe_write, smem_pipe_scale, smem_buf);
@@ -1000,7 +1018,7 @@ public:
       k_tile_iter = 0;
       smem_pipe_write = smem_pipe_scale + 1;
       smem_pipe_write = (smem_pipe_write == CollectiveMainloop_::DispatchPolicy::Stages) ? 0 : smem_pipe_write;
-      collective_mma_next.template prologue<kSplitLoads>(load_inputs, k_tile_iter, k_tile_count, thread_idx, smem_pipe_write, tile_valid, smem_buf);
+      collective_mma_next.template prologue<kSplitLoads, tall_split>(load_inputs, k_tile_iter, k_tile_count, thread_idx, smem_pipe_write, tile_valid, smem_buf);
 
       Tensor accumulators = make_fragment_like<ElementCompute>(mma_acc);
       collective_mma.dequant(mma_acc, accumulators, thread_idx, smem_pipe_scale, smem_buf);
