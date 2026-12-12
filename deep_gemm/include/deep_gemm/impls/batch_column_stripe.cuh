@@ -56,10 +56,13 @@ struct BatchColumnStripe {
     return (begin() < split() ? min(width, split()) : width) - begin();
   }
 
-  CUTLASS_DEVICE void issue(int stage, int tile) const {
+  CUTLASS_DEVICE void issue(int stage, int tile, int stages) const {
     const uint32_t dst = base + stage * (BN + BM) * BK;
     if (warp == 0) {
-      if ((blockIdx.x + tile) & 1)
+      // Keep the initial prefetch unchanged. Use regular B loads for the
+      // last two pipeline windows, where fewer later loads compete for cache.
+      const bool tail = tile >= stages && tile >= K / BK - 2 * stages;
+      if (!tail && ((blockIdx.x + tile) & 1))
         load_batch_fp8<0, true>(dst, b, K, tile * BK, width, K);
       else
         load_batch_fp8<0>(dst, b, K, tile * BK, width, K);

@@ -1102,7 +1102,7 @@ struct CollectiveMma<
     // Start async loads for all pipes but the last
     auto issue = [&](int stage) {
       if constexpr (Striped)
-        stripe.issue(stage, *k_tile_iter);
+        stripe.issue(stage, *k_tile_iter, DispatchPolicy::Stages);
       else
         copy_aiu<SplitLoads>(
           gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,stage),
