@@ -22,6 +22,9 @@ def device_version_supported(one_case):
     """
     data_type = one_case.get('data_type')
     gemm_type = one_case.get('gemm_type')
+    if gemm_type == 'AttentionRegression' and one_case.get('case') == 'fp4_tuned_decode_rows':
+        if get_arch_version() != 89 or deep_gemm.get_num_sms() != 39:
+            return False, 'FP4 tuned decode rows require a 39-CU M890 (sm_89)'
     if gemm_type in ('V41fQkvLora', 'V41fWvOProj') and get_arch_version() != 89:
         return False, f'{gemm_type} requires M890 (sm_89)'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):
@@ -68,8 +71,11 @@ atexit.register(device_sync_at_exit)
 
 
 def run_attention_regression(args):
-    from test_attention import test_ks_ke, test_per_layer_cache_view
-    functions = {'ks_ke': test_ks_ke, 'cache_view': test_per_layer_cache_view}
+    from test_attention import test_ks_ke, test_per_layer_cache_view, test_fp4_tuned_decode_rows
+    from test_sparse_fp4_paged import test_sparse_fp4_paged
+    functions = {'ks_ke': test_ks_ke, 'cache_view': test_per_layer_cache_view,
+                 'sparse_fp4_paged': test_sparse_fp4_paged,
+                 'fp4_tuned_decode_rows': test_fp4_tuned_decode_rows}
     return functions[args['case']](check_accuracy=get_acc_check())
 
 

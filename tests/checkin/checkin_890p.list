@@ -436,6 +436,13 @@ PagedMqaLogits,data_type:fp4,batch_size:8,next_n:1,num_heads:32,head_dim:128,is_
 PagedMqaLogits,data_type:fp4,batch_size:1,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0],context_lens:[0],page_kv:64,max_context_len:256
 PagedMqaLogits,data_type:fp4,batch_size:6,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,0,0,0],context_lens:[131072,131071,65537,0,131069,131073],page_kv:128,max_context_len:131584
 PagedMqaLogits,data_type:fp4,batch_size:7,next_n:1,num_heads:64,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,1,1,1,1],context_lens:[257,0,4097,128,129,63,4096],page_kv:64,max_context_len:4608
+# H32 grouped plans: S64/three-stage, two-stage, combined pages and wide-capacity dispatch.
+PagedMqaLogits,data_type:fp4,batch_size:4,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,0],context_lens:[8192,8192,8192,8192],page_kv:64,max_context_len:8192
+PagedMqaLogits,data_type:fp4,batch_size:4,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,1,1,2],context_lens:[129,1,65,0],page_kv:64,max_context_len:256
+PagedMqaLogits,data_type:fp4,batch_size:8,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,0,1,1,1,1],context_lens:[16384,16384,16384,16384,16384,16384,16384,16384],page_kv:64,max_context_len:16384
+PagedMqaLogits,data_type:fp4,batch_size:32,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,6,6,6,6,7,7,7,7],context_lens:[65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536],page_kv:64,max_context_len:65536
+PagedMqaLogits,data_type:fp4,batch_size:64,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,6,6,6,6,7,7,7,7,8,8,8,8,9,9,9,9,10,10,10,10,11,11,11,11,12,12,12,12,13,13,13,13,14,14,14,14,15,15,15,15],context_lens:[16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384],page_kv:64,max_context_len:132096
+PagedMqaLogits,data_type:fp4,batch_size:132,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,6,6,6,6,7,7,7,7,8,8,8,8,9,9,9,9,10,10,10,10,11,11,11,11,12,12,12,12,13,13,13,13,14,14,14,14,15,15,15,15,16,16,16,16,17,17,17,17,18,18,18,18,19,19,19,19,20,20,20,20,21,21,21,21,22,22,22,22,23,23,23,23,24,24,24,24,25,25,25,25,26,26,26,26,27,27,27,27,28,28,28,28,29,29,29,29,30,30,30,30,31,31,31,31,32,32,32,32],context_lens:[16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384,16384],page_kv:64,max_context_len:132096
 
 # ============ MqaAvgLogits ============
 
@@ -524,3 +531,10 @@ Activation,data_type:bf16,activation:silu_step,quant_mode:MXFP4
 
 # ============ MoE align routing regression ============
 MoeAlign,data_type:bf16,case:invalid_routes
+
+# Calibrated sparse FP4 pipelines, FP32 references, metadata and mutable graph inputs.
+AttentionRegression,data_type:fp4,case:sparse_fp4_paged
+# Small P128 sparse tensor heads and large grouped metadata/compute plans.
+AttentionRegression,data_type:fp4,case:fp4_tuned_decode_rows
+PagedSparseMqaLogits,data_type:fp4,seq_len_q:9,seq_len_kv:639,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,page_kv:128,check_metadata:1
+PagedSparseMqaLogits,data_type:fp4,seq_len_q:129,seq_len_kv:65535,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:4096,page_kv:128,check_metadata:1
