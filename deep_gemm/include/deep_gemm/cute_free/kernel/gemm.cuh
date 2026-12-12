@@ -8,8 +8,9 @@
 #include <cutlass/arch/memory_ppu.h>
 #include <deep_gemm/cute_free/arch/ppu_common.cuh>
 #include <deep_gemm/cute_free/mainloop/mainloop.cuh>
+#include <deep_gemm/cute_free/epilogue/shared_c_tile.cuh>
 #include <deep_gemm/cute_free/epilogue/warp_k_reduce.cuh>
-#include <deep_gemm/scheduler/densegemm_scheduler_cutlass3.cuh>
+#include <deep_gemm/cute_free/kernel/dense_gemm_params.cuh>
 #include <deep_gemm/common/utils_cutlass3.cuh>
 
 namespace deep_gemm {
@@ -55,7 +56,8 @@ template <typename Element_,
           int BLOCK_M, int BLOCK_N, int BLOCK_K,
           int WARP_M, int WARP_N, int WARP_K, int STAGES,
           bool DenseS2Opt, bool OverlapPrologue,
-          typename GemmTypeTag, bool NonPersistent = false>
+          typename GemmTypeTag, bool NonPersistent = false, bool WithC = false,
+          bool PrefetchCInPrologue = false>
 struct GemmKernel {
   // ---- Injected atoms / types ----
   using Element  = Element_;
@@ -66,11 +68,27 @@ struct GemmKernel {
   using MmaAtom  = MmaAtom_;
   using Epilogue = Epilogue_;
   using ElementOutput = typename Epilogue::ElementOutput;
+  using CTile = epilogue::SharedCTile<ElementOutput, BLOCK_M, BLOCK_N>;
+
+  static constexpr int kAbSlotBytes = (BLOCK_M + BLOCK_N) * BLOCK_K * sizeof(Element);
+  static constexpr bool kCanStageC = WithC && !OverlapPrologue && BLOCK_K == WARP_K &&
+      CTile::kStorageBytes <= STAGES * kAbSlotBytes;
+  static constexpr bool kUseCPrefetchPipeline = kCanStageC &&
+      (STAGES >= 3 || PrefetchCInPrologue) && kAbSlotBytes % (BLOCK_M * 128) == 0;
+  // S2 only changes C copy timing; retain its original shared-memory reader.
+  static constexpr bool kReorderFP32CLoads = kUseCPrefetchPipeline && STAGES >= 3;
+  static_assert(!PrefetchCInPrologue || kUseCPrefetchPipeline,
+                "Prologue C prefetch requires the staged-C pipeline");
+
+  // The bounds-checked N-tail store keeps its original C release schedule.
+  static constexpr bool kReleaseCBeforeReuse = kCanStageC && !NonPersistent &&
+      std::is_same_v<ElementOutput, cutlass::bfloat16_t> && Epilogue::kIsAlignedN;
 
   // Collective mainloop assembled from the injected copy / mma atoms.
   using Mainloop = mainloop::Mainloop<
       Element, G2SAtomA, G2SAtomB, S2RAtomA, S2RAtomB, MmaAtom,
-      BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, STAGES, DenseS2Opt, OverlapPrologue>;
+      BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, STAGES, DenseS2Opt, OverlapPrologue,
+      mainloop::DefaultBlockSync, kUseCPrefetchPipeline, ElementOutput, PrefetchCInPrologue>;
 
   static constexpr GemmType kGemmType = GemmTypeTag::value;
 
@@ -101,17 +119,7 @@ struct GemmKernel {
   static_assert(BLOCK_K % WARP_K == 0, "BLOCK_K must be a multiple of WARP_K");
   static_assert(STAGES >= 2, "STAGES must be >= 2 for the async pipeline");
 
-  // Must stay byte-identical to the host-side CuteFreeParams in
-  // csrc/jit_kernels/impls/bf16_gemm.hpp. `scheduler` now carries the runtime
-  // shape (m/n/k) because the DenseGemm scheduler is no longer templated on them.
-  struct Params {
-    Element const* ptr_A;
-    Element const* ptr_B;
-    ElementOutput* ptr_D;
-    int M, N, K;
-    int lda, ldb, ldd;
-    DenseGemmTileSchedulerArguments scheduler;
-  };
+  using Params = DenseGemmParams<Element, ElementOutput, WithC>;
 
   // Shared memory: no padding (swizzled layout handled by AIU hardware)
   // A: STAGES * BLOCK_M * BLOCK_K elements
@@ -131,10 +139,70 @@ struct GemmKernel {
       kWarpsK, kWarpsMN, kMmasPerWarpM, kMmasPerWarpN, kAccumPerThread,
       kSmemFloatCapacity>;
 
+  using Accumulator = float[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread];
+  using CommonParams = DenseGemmParams<Element, ElementOutput>;
+
+  static __device__ __forceinline__ bool aligned_c(CommonParams const& p, ElementOutput const* c) {
+    return c != nullptr && reinterpret_cast<uintptr_t>(c) % 16 == 0 && p.ldd % (16 / sizeof(ElementOutput)) == 0;
+  }
+
+  static __device__ __forceinline__ bool can_prefetch_c(CommonParams const& p, ElementOutput const* c) {
+    return aligned_c(p, c) &&
+        (math::ceil_div(p.K, BLOCK_K) >= STAGES || (PrefetchCInPrologue && p.K > 0));
+  }
+
+  // Return whether C was added from SMEM. Otherwise the direct epilogue reads it.
+  static __device__ __forceinline__ bool try_add_c_from_smem(
+      CommonParams const& p, ElementOutput const* c, char* smem,
+      int m0, int n0, int warp_row, int warp_col, int lane, Accumulator& acc) {
+    if constexpr (kCanStageC) {
+      if (aligned_c(p, c)) {
+        auto* tile = reinterpret_cast<ElementOutput*>(smem);
+        if (!(kUseCPrefetchPipeline && can_prefetch_c(p, c))) {
+          if (threadIdx.x < 32) CTile::load_async(tile, c, p.M, p.N, m0, n0);
+          cutlass::arch::cp_async_fence();
+          cutlass::arch::cp_async_wait<0>();
+          __syncthreads();
+        }
+        CTile::template accumulate<typename MmaAtom::CLayout, kReorderFP32CLoads, Epilogue::kIsAlignedN>(
+            tile, warp_row, warp_col, lane, acc);
+        // Eligible BF16 stores release shared C before the next tile reuses it.
+        if constexpr (!NonPersistent && !kReleaseCBeforeReuse) __syncthreads();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static __device__ __forceinline__ void finish_tile(
+      CommonParams const& p, ElementOutput const* c, char* smem,
+      int m0, int n0, int warp_row, int warp_col, int warp_k, int lane, Accumulator& acc) {
+    if constexpr (WithC) {
+      if (try_add_c_from_smem(p, c, smem, m0, n0, warp_row, warp_col, lane, acc)) {
+        Epilogue::template store_with_c<false>(
+            m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc);
+      } else if (warp_k == 0) {
+        Epilogue::template store_with_c<true>(
+            m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc, c);
+      }
+    } else if (warp_k == 0) {
+      Epilogue::store(m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc);
+    }
+  }
+
   static_assert(kKSteps >= 2, "kKSteps must be >= 2 for G2S pipeline interleaving");
 
   __device__ void operator()(Params const& params, char* smem) {
+    if constexpr (WithC)
+      run(params.common, smem, params.ptr_C);
+    else
+      run(params, smem, nullptr);
+  }
 
+  // The with-C entry appends a source pointer to the original launch ABI.
+  // The no-C specialization retains the original scheduler, mainloop and K reduction.
+  __device__ __forceinline__ void run(DenseGemmParams<Element, ElementOutput> const& params,
+                                       char* smem, ElementOutput const* ptr_C) {
     using Scheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
     Scheduler scheduler(params.scheduler);
 
@@ -148,6 +216,8 @@ struct GemmKernel {
     typename Mainloop::Params ml_params{
         params.ptr_A, params.ptr_B, params.M, params.N, params.K,
         params.lda, params.ldb};
+    if constexpr (kUseCPrefetchPipeline)
+      ml_params.c = {can_prefetch_c(params, ptr_C) ? ptr_C : nullptr, smem};
 
     if constexpr (NonPersistent) {
       static_assert(!OverlapPrologue, "One-tile CTAs do not overlap the next tile");
@@ -163,10 +233,7 @@ struct GemmKernel {
       Mainloop::run(ml_params, smem, warp_id, warp_row, warp_col, warp_k,
                     m_offset, n_offset, accum);
       WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
-      if (warp_k == 0) {
-        Epilogue::store(m_offset, n_offset, warp_row, warp_col, lane,
-                        params.ptr_D, params.ldd, params.M, params.N, accum);
-      }
+      finish_tile(params, ptr_C, smem, m_offset, n_offset, warp_row, warp_col, warp_k, lane, accum);
     } else if constexpr (OverlapPrologue) {
       // --- Overlap path: hoist first tile's stage-0 G2S, then interleave
       //     next-tile prologue with current-tile epilogue. ---
@@ -195,10 +262,7 @@ struct GemmKernel {
         }
 
         // Epilogue (NoTsm: no SMEM usage, safe to run with G2S in flight)
-        if (warp_k == 0) {
-          Epilogue::store(m_offset, n_offset, warp_row, warp_col, lane,
-                          params.ptr_D, params.ldd, params.M, params.N, accum);
-        }
+        finish_tile(params, ptr_C, smem, m_offset, n_offset, warp_row, warp_col, warp_k, lane, accum);
         m_offset = m_next;
         n_offset = n_next;
       }
@@ -206,16 +270,18 @@ struct GemmKernel {
       // --- Original non-overlap path (unchanged logic) ---
       uint32_t m_block = 0, n_block = 0;
       while (scheduler.fetch_next_work(m_block, n_block)) {
+        if constexpr (kReleaseCBeforeReuse) {
+          // The first tile has no C readers to wait for. Later tiles must
+          // release shared C before the A/B prologue overwrites its storage.
+          if (scheduler.current_iter > 1 && aligned_c(params, ptr_C)) __syncthreads();
+        }
         int m_offset = static_cast<int>(m_block) * BLOCK_M;
         int n_offset = static_cast<int>(n_block) * BLOCK_N;
         float accum[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread] = {};
         Mainloop::run(ml_params, smem, warp_id, warp_row, warp_col, warp_k,
                       m_offset, n_offset, accum);
         WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
-        if (warp_k == 0) {
-          Epilogue::store(m_offset, n_offset, warp_row, warp_col, lane,
-                          params.ptr_D, params.ldd, params.M, params.N, accum);
-        }
+        finish_tile(params, ptr_C, smem, m_offset, n_offset, warp_row, warp_col, warp_k, lane, accum);
       }
     }
   }

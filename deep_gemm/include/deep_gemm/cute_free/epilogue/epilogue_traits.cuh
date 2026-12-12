@@ -26,6 +26,11 @@ struct EpilogueElementTraits<cutlass::bfloat16_t> {
   using PackedType  = uint32_t;        // one cvt produces this many bits
   static constexpr int kVecWidth = 2;  // elements packed per cvt instruction
 
+  static __device__ __forceinline__ void add_pair(PackedType src, float& lo, float& hi) {
+    lo += __uint_as_float(src << 16);
+    hi += __uint_as_float(src & 0xffff0000u);
+  }
+
   /// Convert two f32 accumulators into one packed bf16x2 register.
   /// The instruction packs {hi, lo} into the high/low half respectively.
   static __device__ __forceinline__ PackedType cvt_pack(float hi, float lo) {
@@ -41,6 +46,11 @@ struct EpilogueElementTraits<float> {
   using StorageType = float;
   using PackedType = float2;
   static constexpr int kVecWidth = 2;
+
+  static __device__ __forceinline__ void add_pair(PackedType src, float& lo, float& hi) {
+    lo += src.x;
+    hi += src.y;
+  }
 
   static __device__ __forceinline__ PackedType cvt_pack(float hi, float lo) {
     return make_float2(lo, hi);

@@ -37,7 +37,8 @@ template <int BLOCK_M, int BLOCK_N, int BLOCK_K,
           bool IsAlignedN,
           bool UsePackedStore,
           typename GemmTypeTag, typename ElementOutput = cutlass::bfloat16_t,
-          int BCachePolicy = 1, bool NonPersistent = false>
+          int BCachePolicy = 1, bool NonPersistent = false, bool WithC = false,
+          bool PrefetchCInPrologue = false>
 using BF16GemmCuteFreeKernel = kernel::GemmKernel<
     cutlass::bfloat16_t,
     copy::AiuG2SAtom<cutlass::bfloat16_t, BLOCK_M, BLOCK_K>,   // G2S A
@@ -48,6 +49,6 @@ using BF16GemmCuteFreeKernel = kernel::GemmKernel<
     epilogue::Epilogue<ElementOutput, mma::Bf16MmaAtom::CLayout,
                              WARP_M, WARP_N, IsAlignedN, UsePackedStore>,
     BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, STAGES, DenseS2Opt, OverlapPrologue,
-    GemmTypeTag, NonPersistent>;
+    GemmTypeTag, NonPersistent, WithC, PrefetchCInPrologue>;
 
 } // namespace deep_gemm

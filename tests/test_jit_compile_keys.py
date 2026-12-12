@@ -89,8 +89,9 @@ int dynamic_checks(const typename Runtime::Args& args) {
     return count;
 }
 
-template <typename Runtime>
+template <typename Output, bool WithC = false>
 int bf16_checks() {
+    using Runtime = DenseBF16GemmCuteFreeRuntimeT<Output, WithC>;
     auto args = dense_args<Runtime>();
     args.launch_info.warp_k = 64;
     int count = tile_checks<Runtime>(args) + dynamic_checks<Runtime>(args);
@@ -120,6 +121,18 @@ int bf16_checks() {
         using Element = std::remove_pointer_t<std::remove_reference_t<decltype(ptr_d)>>;
         ptr_d = reinterpret_cast<std::remove_reference_t<decltype(ptr_d)>>(uintptr_t(sizeof(Element)));
     }, "output pointer alignment changes packed-store eligibility");
+    count += check_change<Runtime>(args, [](auto& a) {
+        a.launch_info.prefetch_c_in_prologue = true;
+    }, "prefetch_c_in_prologue", WithC);
+    for (bool prefetch : {false, true}) {
+        args.launch_info.prefetch_c_in_prologue = prefetch;
+        const std::string output = std::is_same_v<Output, float> ? "float" : "cutlass::bfloat16_t";
+        const std::string tail = "GemmTypeTag, " + output + ", 1, false" +
+            (WithC ? (prefetch ? ", true, true" : ", true") : "") + ">;";
+        if (Runtime::generate_impl(args).find(tail) == std::string::npos)
+            throw std::runtime_error("Unexpected dense BF16 output/with-C/prefetch template arguments");
+        ++count;
+    }
     return count;
 }
 
@@ -496,8 +509,17 @@ void bf16_notsm_810e_checks() {
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("bf16_cute_free", [] { return bf16_checks<deep_gemm::DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>>()
-                                    + bf16_checks<deep_gemm::DenseBF16GemmCuteFreeRuntimeT<float>>(); });
+    m.def("bf16_cute_free", [] { return bf16_checks<cutlass::bfloat16_t>() + bf16_checks<float>(); });
+    m.def("bf16_cute_free_with_c", [] {
+        return bf16_checks<cutlass::bfloat16_t, true>() + bf16_checks<float, true>();
+    });
+    m.def("bf16_with_c_null_source", [](bool fp32) {
+        const torch::Tensor empty;
+        if (fp32)
+            deep_gemm::bf16_gemm_impl<float, true>(empty, empty, empty, 64, 64, 64);
+        else
+            deep_gemm::bf16_gemm_impl<cutlass::bfloat16_t, true>(empty, empty, empty, 64, 64, 64);
+    });
     m.def("dual_b", [] { return dual_b_checks<cutlass::bfloat16_t>() + dual_b_checks<float>() + dual_b_lut_checks(); });
     m.def("dual_b_sources", [] {
         std::vector<std::string> sources;
@@ -542,6 +564,39 @@ class CompileKeyTests(unittest.TestCase):
 
     def test_bf16_cute_free_both_output_types(self):
         self.assertGreater(self.native.bf16_cute_free(), 0)
+
+    def test_bf16_cute_free_with_c_both_output_types(self):
+        self.assertGreater(self.native.bf16_cute_free_with_c(), 0)
+
+    def test_bf16_with_c_rejects_null_source(self):
+        for fp32 in (False, True):
+            with self.subTest(fp32=fp32), self.assertRaisesRegex(RuntimeError, 'non-null C pointer'):
+                self.native.bf16_with_c_null_source(fp32)
+
+    def test_bf16_rejects_nonpositive_configs(self):
+        import deep_gemm
+        from deep_gemm.utils import SMEM_CONFIG_UNUSED
+        if torch.cuda.get_device_capability() != (8, 9):
+            self.skipTest('explicit dense config validation requires PPU1.5')
+        a = torch.zeros((16, 64), device='cuda', dtype=torch.bfloat16)
+        b = torch.zeros_like(a)
+        config = [deep_gemm.get_num_sms(), 64, 64, 64, 64, 64, 4]
+        for dtype in (torch.bfloat16, torch.float32):
+            d = torch.full((16, 16), 7., device='cuda', dtype=dtype)
+            independent_c = torch.full_like(d, 3.)
+            for mode, c in (('none', None), ('separate', independent_c), ('alias', d)):
+                for field in range(len(config)):
+                    for value in (0, -1):
+                        invalid = config.copy()
+                        invalid[field] = value
+                        with self.subTest(dtype=dtype, mode=mode, field=field, value=value):
+                            version = d._version
+                            with self.assertRaisesRegex(RuntimeError, 'explicit configs must be positive'):
+                                deep_gemm.bf16_gemm_nt(a, b, d, c=c,
+                                    configs=tuple(invalid) + (SMEM_CONFIG_UNUSED,))
+                            self.assertEqual(d._version, version)
+                            self.assertTrue(torch.equal(d, torch.full_like(d, 7.)))
+                            self.assertTrue(torch.equal(independent_c, torch.full_like(independent_c, 3.)))
 
     def test_dual_b_lut_and_codegen_keys(self):
         self.assertGreater(self.native.dual_b(), 0)

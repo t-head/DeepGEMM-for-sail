@@ -99,6 +99,105 @@ DenseGemm,data_type:w4a8_nvfp4,m:1,n:192,k:160,quant_type:channel,execution:fuse
 DenseGemm,data_type:w4a8_nvfp4,m:17,n:192,k:160,execution:fused
 DenseGemm,data_type:w4a8_nvfp4,m:17,n:192,k:160,execution:dequantize
 
+
+# Dense BF16-input beta=1 API regressions (BF16/FP32 output).
+
+# bf16: separate C, one rounding, tensor contracts, K=0 and alias Graph replay.
+DenseGemm,data_type:bf16,m:259,n:264,k:288,device:m890p,accumulate:separate,pattern:rounding,graph_replays:3
+DenseGemm,data_type:bf16,m:259,n:264,k:288,device:m890p,accumulate:alias,pattern:rounding,repeats:20
+DenseGemm,data_type:bf16,m:259,n:263,k:288,device:m890p,accumulate:separate,pattern:rounding,c_broadcast:1,offset_d:1
+DenseGemm,data_type:bf16,m:3,n:8,k:0,device:m890p,accumulate:separate
+DenseGemm,data_type:bf16,m:3,n:8,k:0,device:m890p,accumulate:alias
+DenseGemm,data_type:bf16,m:3328,n:3072,k:4096,device:m890p,accumulate:alias,pattern:pipeline,repeats:20,graph_replays:3
+
+# bf16: independently aligned C and D, M/N tails, staged/direct C stores.
+DenseGemm,data_type:bf16,m:257,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:0,repeats:2
+DenseGemm,data_type:bf16,m:257,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:0,repeats:20
+DenseGemm,data_type:bf16,m:257,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:2,repeats:2
+DenseGemm,data_type:bf16,m:257,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:2,repeats:20
+DenseGemm,data_type:bf16,m:257,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:4,repeats:2
+DenseGemm,data_type:bf16,m:257,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:4,repeats:20
+DenseGemm,data_type:bf16,m:257,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:6,repeats:2
+DenseGemm,data_type:bf16,m:257,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:6,repeats:20
+DenseGemm,data_type:bf16,m:521,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:0,repeats:2
+DenseGemm,data_type:bf16,m:521,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:0,repeats:20
+DenseGemm,data_type:bf16,m:521,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:2,repeats:2
+DenseGemm,data_type:bf16,m:521,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:2,repeats:20
+DenseGemm,data_type:bf16,m:521,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:4,repeats:2
+DenseGemm,data_type:bf16,m:521,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:4,repeats:20
+DenseGemm,data_type:bf16,m:521,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:6,repeats:2
+DenseGemm,data_type:bf16,m:521,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:6,repeats:20
+DenseGemm,data_type:bf16,m:521,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_c:2
+DenseGemm,data_type:bf16,m:521,n:520,k:352,device:m890p,accumulate:separate,pattern:rounding,offset_c:0
+DenseGemm,data_type:bf16,m:521,n:520,k:352,device:m890p,accumulate:separate,pattern:rounding,offset_c:2
+DenseGemm,data_type:bf16,m:521,n:518,k:352,device:m890p,accumulate:separate,pattern:rounding,offset_c:0
+
+# bf16: representative short K, stage-ring boundaries, long K and aspect ratios.
+DenseGemm,data_type:bf16,m:1793,n:1032,k:32,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16,m:1793,n:1032,k:32,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16,m:1793,n:1032,k:224,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16,m:1793,n:1032,k:224,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16,m:1793,n:1032,k:256,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16,m:1793,n:1032,k:256,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16,m:1793,n:1032,k:288,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16,m:1793,n:1032,k:288,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16,m:3329,n:3080,k:4128,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16,m:3329,n:3080,k:4128,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16,m:544,n:3584,k:544,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16,m:544,n:3584,k:544,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16,m:3584,n:544,k:544,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16,m:3584,n:544,k:544,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16,m:259,n:264,k:288,device:m890p,accumulate:separate
+DenseGemm,data_type:bf16,m:259,n:264,k:288,device:m890p,accumulate:alias
+
+# bf16_bf16_fp32: separate C, one rounding, tensor contracts, K=0 and alias Graph replay.
+DenseGemm,data_type:bf16_bf16_fp32,m:259,n:264,k:288,device:m890p,accumulate:separate,pattern:rounding,check_contract:1,graph_replays:3
+DenseGemm,data_type:bf16_bf16_fp32,m:259,n:264,k:288,device:m890p,accumulate:alias,pattern:rounding,repeats:20
+DenseGemm,data_type:bf16_bf16_fp32,m:259,n:263,k:288,device:m890p,accumulate:separate,pattern:rounding,c_broadcast:1,offset_d:1
+DenseGemm,data_type:bf16_bf16_fp32,m:3,n:8,k:0,device:m890p,accumulate:separate
+DenseGemm,data_type:bf16_bf16_fp32,m:3,n:8,k:0,device:m890p,accumulate:alias
+DenseGemm,data_type:bf16_bf16_fp32,m:3328,n:3072,k:4096,device:m890p,accumulate:alias,pattern:pipeline,repeats:20,graph_replays:3
+
+# bf16_bf16_fp32: independently aligned C and D, M/N tails, staged/direct C stores.
+DenseGemm,data_type:bf16_bf16_fp32,m:257,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:0,repeats:2
+DenseGemm,data_type:bf16_bf16_fp32,m:257,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:0,repeats:20
+DenseGemm,data_type:bf16_bf16_fp32,m:257,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:1,repeats:2
+DenseGemm,data_type:bf16_bf16_fp32,m:257,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:1,repeats:20
+DenseGemm,data_type:bf16_bf16_fp32,m:257,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:2,repeats:2
+DenseGemm,data_type:bf16_bf16_fp32,m:257,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:2,repeats:20
+DenseGemm,data_type:bf16_bf16_fp32,m:257,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:3,repeats:2
+DenseGemm,data_type:bf16_bf16_fp32,m:257,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:3,repeats:20
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:0,repeats:2
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:0,repeats:20
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:1,repeats:2
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:1,repeats:20
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:2,repeats:2
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:2,repeats:20
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_d:3,repeats:2
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:512,k:288,device:m890p,accumulate:alias,pattern:pipeline,offset_d:3,repeats:20
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:512,k:288,device:m890p,accumulate:separate,pattern:pipeline,offset_c:2
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:520,k:352,device:m890p,accumulate:separate,pattern:rounding,offset_c:0
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:520,k:352,device:m890p,accumulate:separate,pattern:rounding,offset_c:2
+DenseGemm,data_type:bf16_bf16_fp32,m:521,n:518,k:352,device:m890p,accumulate:separate,pattern:rounding,offset_c:0
+
+# bf16_bf16_fp32: representative short K, stage-ring boundaries, long K and aspect ratios.
+DenseGemm,data_type:bf16_bf16_fp32,m:1793,n:1032,k:32,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:1793,n:1032,k:32,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:1793,n:1032,k:224,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:1793,n:1032,k:224,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:1793,n:1032,k:256,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:1793,n:1032,k:256,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:1793,n:1032,k:288,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:1793,n:1032,k:288,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:3329,n:3080,k:4128,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:3329,n:3080,k:4128,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:544,n:3584,k:544,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:544,n:3584,k:544,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:3584,n:544,k:544,device:m890p,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:3584,n:544,k:544,device:m890p,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,m:259,n:264,k:288,device:m890p,accumulate:separate
+DenseGemm,data_type:bf16_bf16_fp32,m:259,n:264,k:288,device:m890p,accumulate:alias
+
 # ============ HcPrenormGemm ============
 
 HcPrenormGemm,data_type:tf32,m:3,n:24,k:16384
