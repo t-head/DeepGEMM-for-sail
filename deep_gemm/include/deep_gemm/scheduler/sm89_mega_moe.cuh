@@ -266,12 +266,19 @@ struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
         if constexpr (kIsFusedDispatch && kNumCopyBlocks > 0) {
             // Finish the previous tile before reusing GEMM shared storage for a ticket.
             __syncthreads();
-            const MegaMoEWorkQueue queue{
-                reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
-            queue.claim(threadIdx.x);
-            __syncthreads();
-            next_block_idx = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
-            __syncthreads();
+            // Check the compact M count and actual grid before bypassing the queue.
+            // Reverse each wave so low-index copy CTAs take its last tickets.
+            if (kNumCopyBlocks > kMaxDefaultCopyBlocks && kNumCopyBlocks == kNumGroups &&
+                num_aligned_m_blocks == kNumCopyBlocks && num_blocks % gridDim.x == 0) {
+                next_block_idx = current_iter++ * gridDim.x + (gridDim.x - 1u - blockIdx.x);
+            } else {
+                const MegaMoEWorkQueue queue{
+                    reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
+                queue.claim(threadIdx.x);
+                __syncthreads();
+                next_block_idx = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
+                __syncthreads();
+            }
         } else {
             next_block_idx = current_iter++ * gridDim.x + blockIdx.x;
         }

@@ -1081,6 +1081,9 @@ def test_mega_moe_physical_experts(case, mega_moe_group):
 @pytest.mark.parametrize("case", [
     # A hot expert spans multiple BM64 tiles. The 24 warps must stop at each tile boundary.
     MegaMoECase("skewed_mtp", 5120, 2304, 80, 3, 8192, tokens=(48,), clamp=10., worlds=(16,), routing="skewed"),
+    # At the same estimated load, skew splits M blocks and forces the work queue.
+    MegaMoECase("full_waves", 5120, 2304, 208, 6, 8192, tokens=(32,), clamp=10., worlds=(16,)),
+    MegaMoECase("split_rows", 5120, 2304, 208, 6, 8192, tokens=(32,), clamp=10., worlds=(16,), routing="skewed"),
 ], ids=lambda case: case.name)
 def test_mega_moe_smoke_stage1_tiles(case, mega_moe_group):
     case.require_world()
