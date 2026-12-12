@@ -114,6 +114,26 @@ struct MegaMoESharedFP8Native {
                 }
                 return true;
             }(), "shared FP8 output requires adjacent aligned column pairs");
+#if DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS == 2
+            static_assert(WideShape && N == 5120 && K == 2304);
+            // Dense rows stay local. Match the routed bulk load's register
+            // order so the common reduce path needs no cross-lane shuffle.
+            const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+            CUTLASS_PRAGMA_UNROLL
+            for (int im = 0; im < 4; ++im) {
+                CUTLASS_PRAGMA_UNROLL
+                for (int mm = 0; mm < 2; ++mm) {
+                    const int row = 64 * im + 16 * (warp % 4) + lane / 4 + 8 * mm;
+                    if (row >= valid_m) continue;
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int mn = 0; mn < 2; ++mn) {
+                        const int slot = 8 * (warp / 4) + 4 * mn + lane % 4;
+                        reinterpret_cast<int4*>(p.output)[(uint64_t(m + row) * N + n) / 8 + slot] =
+                            epilogue::pack_prefill_pairs(accum, im, mm, mn);
+                    }
+                }
+            }
+#else
             CUTLASS_PRAGMA_UNROLL
             for (int i = 0; i < size(accum); i += 2) {
                 const int row = get<0>(coords(i)), col = get<1>(coords(i));
@@ -121,6 +141,7 @@ struct MegaMoESharedFP8Native {
                     reinterpret_cast<__ppu_bfloat162*>(p.output)[(uint64_t(m + row) * N + n + col) / 2] =
                         __floats2bfloat162_rn(accum(i), accum(i + 1));
             }
+#endif
         }
         __syncthreads();
     }

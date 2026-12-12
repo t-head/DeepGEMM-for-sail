@@ -25,6 +25,23 @@
 // Linear2 output: scatter expert results, then reduce TopK contributions after rank synchronization.
 namespace deep_gemm::epilogue {
 
+#if DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS
+// The 16x16 MMA fragment has one BF16 pair in each 64-column band.
+// Pack the same four pairs for the routed and dense projection.
+template <class Accum>
+__device__ __forceinline__ int4 pack_prefill_pairs(const Accum& accum, int im, int mm, int mn) {
+    int4 packed;
+    auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed);
+    CUTLASS_PRAGMA_UNROLL
+    for (int j = 0; j < 4; ++j) {
+        pairs[j] = __floats2bfloat162_rn(
+            accum(cute::make_coord(0, mm, mn), im, j),
+            accum(cute::make_coord(1, mm, mn), im, j));
+    }
+    return packed;
+}
+#endif
+
 // The selected epilogue is the single source of scatter mode and rank count.
 template <class Epilogue, class = void>
 struct MegaMoEScatterTraits {
@@ -180,14 +197,7 @@ public:
                 for (int mm = 0; mm < 2; ++mm) {
                     CUTLASS_PRAGMA_UNROLL
                     for (int mn = 0; mn < 2; ++mn) {
-                        int4 packed;
-                        auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed);
-                        CUTLASS_PRAGMA_UNROLL
-                        for (int j = 0; j < 4; ++j) {
-                            pairs[j] = __floats2bfloat162_rn(
-                                accumulators(make_coord(0, mm, mn), step_m, j),
-                                accumulators(make_coord(1, mm, mn), step_m, j));
-                        }
+                        const int4 packed = pack_prefill_pairs(accumulators, step_m, mm, mn);
                         const int row = 16 * (warp % 4) + lane / 4 + 8 * mm;
                         const int slot = 8 * (warp / 4) + 4 * mn + lane % 4;
                         reinterpret_cast<int4*>(slab)[row * 32 + slot] = packed;
@@ -569,8 +579,33 @@ __device__ __forceinline__ int4 moe_reduce_load(
     return __ldbl(reinterpret_cast<const int4*>(source));
 }
 
+#if DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS == 2
+// An all-natural scratch can be read in bulk. Its four words per lane
+// match the FP8 projection, which is kept in the original register order.
+// Mixed writers and outputs without 512-byte alignment need natural columns.
+template <bool Packed>
+__device__ __forceinline__ int4 load_prefill_shared(const __ppu_bfloat16* ptr, int lane) {
+    if constexpr (Packed)
+        return __ldg(reinterpret_cast<const int4*>(ptr));
+    const int slot = (lane % 8) * 4 + lane / 8;
+    int4 v = __ldg(reinterpret_cast<const int4*>(ptr - lane * 8) + slot);
+    auto exchange = [&](int& a, int& b, int bit) {
+        const bool hi = lane & bit;
+        const int x = __shfl_xor_sync(0xffffffffu, hi ? a : b, bit);
+        a = hi ? x : a;
+        b = hi ? b : x;
+    };
+    exchange(v.x, v.y, 8);
+    exchange(v.z, v.w, 8);
+    exchange(v.x, v.z, 16);
+    exchange(v.y, v.w, 16);
+    return v;
+}
+#endif
+
 template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kBulkRemote,
-          int kThreads, int kColumnSplits = 1, bool Blocked=false, int Active=kTopK, bool CheckLast=false, bool ColumnOpt=false, bool HasShared=false>
+          int kThreads, int kColumnSplits = 1, bool Blocked=false, int Active=kTopK, bool CheckLast=false, bool ColumnOpt=false,
+          bool HasShared=false, bool PackedColumns=false>
 __device__ __forceinline__ void moe_reduce_token(
         const __ppu_bfloat16* __restrict__ input,
         __ppu_bfloat16* __restrict__ output,
@@ -580,6 +615,24 @@ __device__ __forceinline__ void moe_reduce_token(
     constexpr int kVector = sizeof(int4) / sizeof(__ppu_bfloat16);
     constexpr int kStride = kThreads * kVector;
     constexpr int kColumns = kHidden / kColumnSplits;
+    auto load_shared = [&](int column) {
+        const auto* ptr = shared_output + static_cast<int64_t>(token) * kHidden + column;
+#if DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS == 2
+        static_assert(kColumns % 256 == 0);
+        return load_prefill_shared<PackedColumns>(ptr, reduce_thread % 32);
+#else
+        return __ldg(reinterpret_cast<const int4*>(ptr));
+#endif
+    };
+    auto store_output = [&](int column, int4 value) {
+        auto* dst = output + static_cast<int64_t>(token) * kHidden + column;
+        if constexpr (PackedColumns) {
+            // Restore natural order in the final store, after weighting all slots.
+            __ppu_global_store_bulk_b32x4(dst, *reinterpret_cast<uint4*>(&value));
+        } else {
+            tix::store_bf16x8<kOutputAligned>(dst, value);
+        }
+    };
     if constexpr(ColumnOpt && Blocked && kThreads==128 && kColumnSplits==1 && kHidden==5120 && !kCheckInvalid) {
         #pragma unroll
         for(int nth=0;nth<5;++nth) {
@@ -599,8 +652,7 @@ __device__ __forceinline__ void moe_reduce_token(
         float accumulator[kVector] = {0.0f};
         if constexpr (HasShared) {
             if (static_cast<uint32_t>(token) < shared_rows) {
-                const int4 packed = __ldg(reinterpret_cast<const int4*>(
-                    shared_output + static_cast<int64_t>(token) * kHidden + column));
+                const int4 packed = load_shared(column);
                 const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
                 #pragma unroll
                 for (int lane = 0; lane < kVector; ++lane)
@@ -627,7 +679,7 @@ __device__ __forceinline__ void moe_reduce_token(
             pairs[pair] = __floats2bfloat162_rn(
                 accumulator[2 * pair], accumulator[2 * pair + 1]);
         }
-        tix::store_bf16x8<kOutputAligned>(output + static_cast<int64_t>(token) * kHidden + column, packed_output);
+        store_output(column, packed_output);
         }
         return;
     }
@@ -648,8 +700,7 @@ __device__ __forceinline__ void moe_reduce_token(
         float accumulator[kVector] = {0.0f};
         if constexpr (HasShared) {
             if (static_cast<uint32_t>(token) < shared_rows) {
-                const int4 packed = __ldg(reinterpret_cast<const int4*>(
-                    shared_output + static_cast<int64_t>(token) * kHidden + column));
+                const int4 packed = load_shared(column);
                 const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
                 #pragma unroll
                 for (int lane = 0; lane < kVector; ++lane)
@@ -676,7 +727,7 @@ __device__ __forceinline__ void moe_reduce_token(
             pairs[pair] = __floats2bfloat162_rn(
                 accumulator[2 * pair], accumulator[2 * pair + 1]);
         }
-        tix::store_bf16x8<kOutputAligned>(output + static_cast<int64_t>(token) * kHidden + column, packed_output);
+        store_output(column, packed_output);
     }
 }
 
@@ -708,14 +759,15 @@ __device__ __forceinline__ void moe_reduce_impl(
             remote_slots[j]=true;
             weights[j]=__ldg(topk_weights+int64_t(token)*6+j);
         }
+        constexpr bool packed = DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS == 2;
         if(valid==63){
-            moe_reduce_token<false,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,kTopK,false,true,HasShared>(
+            moe_reduce_token<false,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,kTopK,false,true,HasShared,packed>(
                 input,output,slots,weights,remote_slots,token,column_part,reduce_thread,shared_output,shared_rows);
         }else if(valid==31){
-            moe_reduce_token<false,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,5,false,true,HasShared>(
+            moe_reduce_token<false,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,5,false,true,HasShared,packed>(
                 input,output,slots,weights,remote_slots,token,column_part,reduce_thread,shared_output,shared_rows);
         }else{
-            moe_reduce_token<true,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,kTopK,false,false,HasShared>(
+            moe_reduce_token<true,kOutputAligned,kTopK,kHidden,kBulkRemote,kThreads,kColumnSplits,Blocked,kTopK,false,false,HasShared,packed>(
                 input,output,slots,weights,remote_slots,token,column_part,reduce_thread,shared_output,shared_rows);
         }
         return;
@@ -856,8 +908,10 @@ __device__ __forceinline__ void moe_reduce_dispatch(
 #if DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS
             // Only the low eight bits represent peers. Mixed launches must
             // retain the existing per-slot selection of bulk vs. normal reads.
-            if ((writer_mask & 0xffu) == 0) {
-                moe_reduce_impl<kOutputAligned, kTopK, kHidden, false, kReduceThreads,
+            constexpr bool packed = DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS == 2;
+            const bool aligned = (reinterpret_cast<uint64_t>(output) & 511u) == 0;
+            if ((writer_mask & 0xffu) == 0 && (!packed || aligned)) {
+                moe_reduce_impl<kOutputAligned, kTopK, kHidden, packed, kReduceThreads,
                                 kColumnSplits, Blocked, false, true, HasShared>(
                     input, ids, weights, output, token_capacity, local_experts, rank_idx,
                     work / kColumnSplits, work % kColumnSplits, writer_mask, reduce_thread,
