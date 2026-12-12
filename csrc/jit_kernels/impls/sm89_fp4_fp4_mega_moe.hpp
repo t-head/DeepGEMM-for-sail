@@ -102,11 +102,18 @@ static_assert(SharedKernel::SharedStorageSize <= {});
                 info.block_n, a.shared_bm_override ? a.shared_bm_override : info.warp_m, info.warp_n, kIsLinear1, activation, info.fast_math, a.compact_shared,
                 sizeof(SharedParams), a.launch_args.smem_size);
         }
+        // Generate a separate JIT identity only for the measured shared L1 geometry.
+        const bool trim_l1 = kIsLinear1 && a.shared_n == 4608 && a.shared_k == 5120 &&
+            Ranks == 8 && info.num_groups == 48 && info.n == 4608 && info.k == 2560 &&
+            info.block_m == 256 && info.block_n == 256 && info.block_k == 128 &&
+            info.warp_m == 64 && info.warp_n == 64 && info.num_stages == 3 &&
+            !a.replica_weights.weights && get_env<int>("DG_MEGAMOE_PREFILL_L1_TRIM_M", 0) != 0;
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
         return fmt::format(R"(
 #define DG_MEGAMOE_HAS_SHARED {}
+#define DG_MEGAMOE_PREFILL_L1_TRIM_M {}
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_OWNER_READER_OPT {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
@@ -123,7 +130,7 @@ static_assert(sizeof(Kernel::SchedulerParams) == {}, "MegaMoE scheduler size dif
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}{}>);
 }}
-)", static_cast<int>(a.shared_n > 0), static_cast<int>(!kIsLinear1), static_cast<int>(!kIsLinear1),
+)", static_cast<int>(a.shared_n > 0), static_cast<int>(trim_l1), static_cast<int>(!kIsLinear1), static_cast<int>(!kIsLinear1),
             static_cast<int>(a.split_sync),
             static_cast<int>(!kIsLinear1 && get_env<int>("DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR", 0) != 0),
             static_cast<int>(info.fast_math),

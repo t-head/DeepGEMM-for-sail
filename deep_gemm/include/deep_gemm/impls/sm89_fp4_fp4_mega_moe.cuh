@@ -46,6 +46,13 @@ struct MegaMoEMxfp4Kernel {
     static constexpr bool kFlashPrefill = !kIsLinear1 && !WarpPipeline && !HasReplicas &&
         Ranks == 8 && Groups == 48 && N == 5120 && K == 1152 &&
         BN == 256 && WM == 64 && WN == 64;
+    // Only retire whole 64-row MMA bands. Dispatch, stripe waits and scale
+    // publication still cover the original tile, including partially valid bands.
+#if DG_MEGAMOE_PREFILL_L1_TRIM_M
+    static constexpr bool kTrimFlashTail = kFlashPrefill || kIsLinear1;
+#else
+    static constexpr bool kTrimFlashTail = kFlashPrefill;
+#endif
     using WarpOnM = Int<BM / WM>;
     using WarpOnN = Int<BN / WN>;
     using Arch = cutlass::arch::PPU0015;
@@ -298,7 +305,7 @@ struct MegaMoEMxfp4Kernel {
                     uint64_t warp_routes=future_route;
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
-                    auto residue = Mainloop::template compute_tile<kFlashPrefill>(tile, shape, coord, accum, tid, smem_buf, warmed);
+                    auto residue = Mainloop::template compute_tile<kTrimFlashTail>(tile, shape, coord, accum, tid, smem_buf, warmed);
                     const uint32_t this_expert=scheduler.problem_index(), this_offset=scheduler.curr_offset_m();
                     if constexpr (Handoff) {
                         more=next_l2();

@@ -482,7 +482,12 @@ struct CollectiveMmaScaleFp4
         get<1>(problem) - size<0>(b) * get<1>(coord),
         get<2>(problem) - size<1>(a) * size<2>(a));
     clear(accumulators);
-    if constexpr (TrimFlashTail && decltype(size<1>(accumulators))::value==4 && SharedSync && SfaScaleBlocks==0 && size<1>(TileShape{})==256 && (size<2>(TileShape{})==128 || size<2>(TileShape{})==64) && (size<0>(TileShape{})==128 || size<0>(TileShape{})==256)) {
+    constexpr bool trim_l1 = SfaScaleBlocks == 80 && size<0>(TileShape{}) == 256 && size<2>(TileShape{}) == 128;
+    constexpr bool trim_l2 = SharedSync && SfaScaleBlocks == 0 &&
+        (size<2>(TileShape{}) == 128 || size<2>(TileShape{}) == 64) &&
+        (size<0>(TileShape{}) == 128 || size<0>(TileShape{}) == 256);
+    if constexpr (TrimFlashTail && decltype(size<1>(accumulators))::value == 4 &&
+                  size<1>(TileShape{}) == 256 && (trim_l1 || trim_l2)) {
       // The M fragments are interleaved across warps. Whole bands outside the
       // logical expert row count cannot contribute to the scatter output.
       constexpr int band=size<0>(TileShape{})/4;
