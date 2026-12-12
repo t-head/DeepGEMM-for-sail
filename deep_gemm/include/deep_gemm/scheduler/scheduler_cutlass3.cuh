@@ -151,6 +151,51 @@ struct DeepGemmScheduler {
         }
     }
 
+    // Use the last wave's spare CTAs to split batched columns into shorter M tiles.
+    template <int ShortM, bool ShortOnly>
+    CUTLASS_DEVICE bool fetch_batch_tile(uint32_t& m_block_idx, uint32_t& n_block_idx) {
+        const auto next_block_idx = (current_iter++) * gridDim.x + blockIdx.x;
+        constexpr uint32_t cols = kNumGroups * kNumNBlocks;
+        constexpr uint32_t fragment = BLOCK_M - ShortM;
+        uint32_t col, start, rows;
+        if constexpr (ShortOnly) {
+            const uint32_t bands = math::ceil_div(params.shape_m, uint32_t(ShortM));
+            if (next_block_idx >= bands * cols) return false;
+            col = next_block_idx / bands;
+            start = (next_block_idx % bands) * ShortM;
+            rows = ShortM;
+        } else {
+            // Each column gets either bands or bands+1 pieces. Schedule the full pieces first.
+            const auto slots = math::ceil_div(num_blocks * kNumGroups, gridDim.x) * gridDim.x;
+            if (next_block_idx >= slots) return false;
+            const auto bands = slots / cols;
+            const auto extra = slots % cols;
+            const auto regular = cols - extra;
+            const auto full = [&](uint32_t count) {
+                return params.shape_m > count * ShortM
+                    ? math::ceil_div(params.shape_m - count * ShortM, fragment) : 0u;
+            };
+            const auto a = full(bands), b = full(bands + 1);
+            const auto long_count = regular * a + extra * b;
+            const bool wide = next_block_idx < long_count;
+            const auto index = wide ? next_block_idx : next_block_idx - long_count;
+            const auto boundary = regular * (wide ? a : bands - a);
+            const bool longer = index >= boundary;
+            const auto num_full = longer ? b : a;
+            const auto count = wide ? num_full : bands + longer - num_full;
+            const auto local = longer ? index - boundary : index;
+            col = (longer ? regular : 0) + local / count;
+            rows = wide ? BLOCK_M : ShortM;
+            start = (wide ? 0 : num_full * BLOCK_M) + (local % count) * rows;
+        }
+        m_block_idx = 0;
+        curr_group_idx = col / kNumNBlocks;
+        n_block_idx = col % kNumNBlocks;
+        curr_cumsum_m = start;
+        curr_group_m = min(rows, params.shape_m - start);
+        return true;
+    }
+
     CUTLASS_DEVICE bool fetch_next_work(uint32_t& m_block_idx, uint32_t& n_block_idx) {
         const auto next_block_idx = (current_iter++) * gridDim.x + blockIdx.x;
         if constexpr(kIsNoPadPreprocessLayout) {

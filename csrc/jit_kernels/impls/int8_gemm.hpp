@@ -285,6 +285,8 @@ struct BatchGemmPolicy {
     bool single_m_tile = false;
     int stripe_rows = 0;
     bool m_first = false;
+    int short_m = 0;
+    bool short_only = false;
 };
 
 // MoE grouped-path runtime restored to baseline 753f28f form (no warp_k / dense_s2_opt).
@@ -740,10 +742,12 @@ __global__ void {13}(
                            share_rows, stripe_rows,
                            kPerTokenOutput ? args.epilogue_class->get_epilogue_operator_type() : "", register_rows, compact_row_groups ? 64 : 128,
                            small_row_subgroups, args.policy.m_first,
-                           kIsBatchGemm ? fmt::format(".template operator()<{}, {}, {}, {}, {}>",
-                                                      args.policy.single_m_tile, args.policy.single_loader,
-                                                      args.policy.stripe_rows, args.policy.stripe_rows > 0 && tokens < info.block_m,
-                                                      args.policy.stripe_rows ? args.launch_args.grid_dim.x : 0u) : "");
+                           kIsBatchGemm && info.kernel_strategy != "OverlapPrologue" ? fmt::format(".template operator()<{}, {}, {}, {}, {}>",
+                                                      args.policy.single_m_tile, args.policy.single_loader, args.policy.stripe_rows,
+                                                      args.policy.stripe_rows > 0 && tokens < info.block_m,
+                                                      args.policy.stripe_rows ? args.launch_args.grid_dim.x : 0u) :
+                           args.policy.short_m ? fmt::format(".template operator()<{}, {}>",
+                                                          args.policy.short_m, args.policy.short_only) : "");
     }
 
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle configs, Args args) {

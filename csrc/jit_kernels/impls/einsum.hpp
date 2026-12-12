@@ -559,15 +559,32 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
                    m_tiles >= 2 * n_tiles && m_tiles <= 2LL * grid.x,
     };
 
+    // Overlap the next tile's prologue with BF16 writeback on a persistent grid.
+    // Keep wide N warps on their existing writeback path.
+    const auto columns = n_tiles * groups;
+    const auto work = m_tiles * columns;
+    const bool overlap_prologue = tune_bf16_einsum && !c.has_value() && work > grid.x && warp_n <= 64 &&
+        n % block_n == 0 && k % block_k == 0 && k / block_k >= num_stages &&
+        2 * SMSIZE > device_runtime->get_prop()->sharedMemPerMultiprocessor;
+
     auto args = typename Runtime::Args{
         .launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
-                        "Batched", "Default", kernel_name, false},
+                        "Batched", overlap_prologue ? "OverlapPrologue" : "Default", kernel_name, false},
         .launch_args = {grid, block, SMSIZE},
         .kernel_params = params,
         .type_info = type_info,
         .epilogue_class = epilogue_class,
         .register_rows = register_rows,
         .policy = policy};
+
+    // Use spare CTA slots to drop one 16-row MMA fragment per M warp.
+    const int short_m = block_m - 16 * (block_m / warp_m);
+    if (overlap_prologue && !policy.m_first && short_m > 0 && columns <= grid.x &&
+        m_tiles > 2 && m_tiles < 2 * n_tiles) {
+        const auto capacity = ceil_div<int64_t>(work, grid.x) * grid.x;
+        args.policy.short_m = short_m;
+        args.policy.short_only = ceil_div<int64_t>(m, short_m) * columns <= capacity;
+    }
 
     const auto& code = Runtime::generate(args);
     auto runtime = compiler->build(kernel_name, code);
