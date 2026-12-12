@@ -305,6 +305,13 @@ public:
                 } else if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty()) {
                     per_kernel_flags += " -Xllvm " + option;
                 }
+            } else if (name == "attention_mqa_logits_fp4_dsa") {
+                // Wide compressed FP4 DSA mixes FP4 MMA and TC02 BF16 MMA; omit
+                // -ppu-adjust-tsm-valu-war, -ppu-pref-mma-reuse, and -ppu-force-vregrr.
+                per_kernel_flags += " -Xllvm -ppu-blksync-nb-schedule-boundary=true"
+                                    " -Xllvm -ppu-simt-branch=false"
+                                    " -Xllvm -ppu-reassign-subregs=true"
+                                    " -Xllvm -ppu-pref-fma-reuse=true";
             } else {
                 per_kernel_flags += " -Xllvm -ppu-blksync-nb-schedule-boundary=true"
                                     " -Xllvm -ppu-simt-branch=false"
@@ -433,6 +440,13 @@ public:
                     });
                     if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty())
                         opts_insert({"--ppu-tuning-options=" + option});
+                } else if (name == "attention_mqa_logits_fp4_dsa") {
+                    opts_insert({
+                        "--ppu-tuning-options=-ppu-blksync-nb-schedule-boundary=true",
+                        "--ppu-tuning-options=-ppu-simt-branch=false",
+                        "--ppu-tuning-options=-ppu-reassign-subregs=true",
+                        "--ppu-tuning-options=-ppu-pref-fma-reuse=true",
+                    });
                 } else {
                     opts_insert({
                         "--ppu-tuning-options=-ppu-blksync-nb-schedule-boundary=true",
@@ -445,6 +459,10 @@ public:
                     // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
                     if (name != "attention_mqa_logits_fp4")
                         opts_insert({"--ppu-tuning-options=-ppu-pref-mma-reuse=true"});
+                }
+                if (name == "attention_mqa_logits_fp4" || name == "attention_sparse_mqa_logits_fp4" ||
+                    name == "attention_paged_mqa_logits_fp4_grouped") {
+                    opts_insert({"--ppu-tuning-options=-ppu-force-vregrr=true"});
                 }
                 if (name.find("w4a16") != std::string::npos || name.find("w4a8_nvfp4") != std::string::npos) {
                     opts_insert({

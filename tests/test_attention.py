@@ -230,36 +230,50 @@ def test_mqa_compressed_boundaries():
 def test_fp4_mqa_compressed_boundaries():
     if not is_ppu1v5_device():
         return
-    starts, ends = _compressed_mqa_windows()
-    # H32 uses eight query rows per CTA. Keep their common KV interior nonempty.
-    starts[4:4] = [11, 6, 13, 2]
-    ends[4:4] = [1028, 1026, 1030, 1029]
-    nq, nk, dim = len(starts), max(ends), 128
-    ks = torch.tensor(starts, device='cuda', dtype=torch.int32)
-    ke = torch.tensor(ends, device='cuda', dtype=torch.int32)
-    for heads in (32, 64):
-        q = torch.randn(nq * heads, dim, device='cuda', dtype=torch.bfloat16)
-        k = torch.randn(nk, dim, device='cuda', dtype=torch.bfloat16)
-        qp, qs = per_token_cast_to_fp4(q, use_ue8m0=True, gran_k=32,
-                                       use_packed_ue8m0=True)
-        kp, sf = per_token_cast_to_fp4(k, use_ue8m0=True, gran_k=32,
-                                       use_packed_ue8m0=True)
-        qr = cast_back_from_fp4(qp, qs, gran_k=32, use_packed_ue8m0=True)
-        kr = cast_back_from_fp4(kp, sf, gran_k=32, use_packed_ue8m0=True)
-        weights = torch.randn(nq, heads, device='cuda', dtype=torch.bfloat16)
-        logits = deep_gemm.fp8_fp4_mqa_logits(
-            (qp.view(nq, heads, dim // 2), qs.view(nq, heads)),
-            (kp, sf.view(nk)), weights, ks, ke, nk)
-        reference = (torch.einsum('qhd,kd->qhk', qr.float().view(nq, heads, dim),
-                                  kr.float()).relu() * weights.float()[:, :, None]).sum(1)
-        actual = torch.cat([logits[i, :end - start]
-                            for i, (start, end) in enumerate(zip(starts, ends))])
-        expected = torch.cat([reference[i, start:end]
-                              for i, (start, end) in enumerate(zip(starts, ends))])
-        assert torch.isfinite(actual).all()
-        diff = calc_diff(actual, expected)
-        assert diff < 1e-3, (heads, diff)
-    print('PASS: FP4 compressed MQA interior, boundaries and Q tail')
+    base_starts, base_ends = _compressed_mqa_windows()
+    # H32 uses 8 rows (256x256) or 16 rows (512x128) per CTA; keep interior nonempty + Q tail.
+    base_starts[4:4] = [11, 6, 13, 2]
+    base_ends[4:4] = [1028, 1026, 1030, 1029]
+    wide_starts = [3, 7, 5, 9, 11, 6, 13, 2, 0, 63, 64, 65, 511, 512, 8191, 8192, 1023, 1024, 8189]
+    wide_ends = [8705, 8709, 8710, 8707, 8708, 8706, 8710, 8709, 0, 64, 65, 8257, 512, 8448, 8711, 8711, 1024, 1031, 8711]
+    for label, starts, ends in (('short', base_starts, base_ends), ('wide', wide_starts, wide_ends)):
+        nq, nk, dim = len(starts), max(ends), 128
+        ks = torch.tensor(starts, device='cuda', dtype=torch.int32)
+        ke = torch.tensor(ends, device='cuda', dtype=torch.int32)
+        valid = torch.arange(nk, device='cuda')[None, :] < (ke - ks)[:, None]
+        for heads in (32, 64):
+            q = torch.randn(nq * heads, dim, device='cuda', dtype=torch.bfloat16)
+            k = torch.randn(nk, dim, device='cuda', dtype=torch.bfloat16)
+            qp, qs = per_token_cast_to_fp4(q, use_ue8m0=True, gran_k=32,
+                                           use_packed_ue8m0=True)
+            kp, sf = per_token_cast_to_fp4(k, use_ue8m0=True, gran_k=32,
+                                           use_packed_ue8m0=True)
+            qr = cast_back_from_fp4(qp, qs, gran_k=32, use_packed_ue8m0=True)
+            kr = cast_back_from_fp4(kp, sf, gran_k=32, use_packed_ue8m0=True)
+            weights = torch.randn(nq, heads, device='cuda', dtype=torch.bfloat16)
+            deterministic = torch.are_deterministic_algorithms_enabled()
+            warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+            fill = torch.utils.deterministic.fill_uninitialized_memory
+            try:
+                torch.use_deterministic_algorithms(True)
+                torch.utils.deterministic.fill_uninitialized_memory = True
+                logits = deep_gemm.fp8_fp4_mqa_logits(
+                    (qp.view(nq, heads, dim // 2), qs.view(nq, heads)),
+                    (kp, sf.view(nk)), weights, ks, ke, nk)
+            finally:
+                torch.utils.deterministic.fill_uninitialized_memory = fill
+                torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+            reference = (torch.einsum('qhd,kd->qhk', qr.float().view(nq, heads, dim),
+                                      kr.float()).relu() * weights.float()[:, :, None]).sum(1)
+            actual = torch.cat([logits[i, :end - start]
+                                for i, (start, end) in enumerate(zip(starts, ends))])
+            expected = torch.cat([reference[i, start:end]
+                                  for i, (start, end) in enumerate(zip(starts, ends))])
+            assert torch.isnan(logits[~valid]).all(), (label, heads)
+            assert torch.isfinite(actual).all(), (label, heads)
+            diff = calc_diff(actual, expected)
+            assert diff < 1e-3, (label, heads, diff)
+    print('PASS: FP4 compressed MQA short & wide (512x128) interior, boundaries and Q tail')
 
 
 def _check_paged_metadata_scan():
@@ -879,6 +893,296 @@ def test_sparse_workspace():
     print("PASS: cold capture rejected; warmup then capture/replay succeeds", flush=True)
 
 
+def test_fp4_sparse_q4():
+    """Verify Q4 sparse FP4 metadata, bitwise parity, graph replay, and page-bound assert."""
+    if not is_ppu1v5_device():
+        print('Skipping FP4 sparse Q4: requires PPU1.5')
+        return
+    import subprocess
+    import sys
+
+    def verify_q4_metadata(metadata, sparse_indices, counts, sparse_block_kv, is_paged,
+                           page_kv=0, block_table=None, request_ids=None):
+        num_slots = deep_gemm.get_num_sms() * 6
+        bps = 128 // sparse_block_kv
+        half_b = bps // 2
+        half_ok = (not is_paged) or (page_kv >= 64)
+        bpp = (page_kv // sparse_block_kv) if is_paged else 1
+        words = metadata.view(torch.int32).cpu().tolist()
+        num_splits, num_waves, unaligned = words[0], words[1], words[2]
+        assert unaligned == 0 and num_waves >= 1
+        split_words = 4 + bps * 2
+        got_splits, base_ranges, base_nq = [], {}, {}
+        for s in range(num_splits):
+            off = 4 + s * split_words
+            w0, w1, w2, w3 = (words[off + i] & 0xFFFFFFFF for i in range(4))
+            qb, nq = w0 & 0x0FFFFFFF, w0 >> 28
+            assert 1 <= nq <= 4
+            nb = w1 & 0x1FFFFFFF
+            flags = (bool(w1 & 0x80000000), bool(w1 & 0x40000000), bool(w1 & 0x20000000))
+            sbases = (w2 & 0xFFFF, w2 >> 16, w3 & 0xFFFF, w3 >> 16)
+            blks = []
+            for bi in range(bps):
+                phys = words[off + 4 + bi * 2] & 0xFFFFFFFF
+                po = words[off + 5 + bi * 2] & 0xFFFFFFFF
+                blks.append((phys, (po & 0xFF, (po >> 8) & 0xFF, (po >> 16) & 0xFF, po >> 24)))
+            got_splits.append((qb, nq, nb, flags, sbases, blks))
+            if qb not in base_ranges:
+                base_ranges[qb] = [s, s + 1]
+                base_nq[qb] = nq
+            else:
+                assert base_ranges[qb][1] == s and base_nq[qb] == nq
+                base_ranges[qb][1] = s + 1
+
+        # Build canonical Q4 reference splits.
+        idx_cpu = sparse_indices.cpu().tolist()
+        bt_cpu = block_table.cpu().tolist() if is_paged else None
+        req_cpu = request_ids.cpu().tolist() if is_paged else None
+        total_q = len(counts)
+        groups = []
+        if is_paged:
+            i = 0
+            while i < total_q:
+                j = i + 1
+                while j < total_q and req_cpu[j] == req_cpu[i]:
+                    j += 1
+                for g in range(i, j, 4):
+                    groups.append((g, min(4, j - g)))
+                i = j
+        else:
+            groups = [(g, min(4, total_q - g)) for g in range(0, total_q, 4)]
+
+        def is_contig(lo, hi, cnt):
+            return hi == lo + cnt - 1 and (not is_paged or (lo // bpp) == (hi // bpp))
+
+        ref_splits = []
+        for qb, nq in groups:
+            rows = [idx_cpu[qb + k][:counts[qb + k]] if k < nq else [] for k in range(4)]
+            pos = [0, 0, 0, 0]
+            merged = []
+            while any(pos[k] < len(rows[k]) for k in range(4)):
+                v = min(rows[k][pos[k]] for k in range(4) if pos[k] < len(rows[k]))
+                present = tuple(pos[k] < len(rows[k]) and rows[k][pos[k]] == v for k in range(4))
+                merged.append((v, tuple(pos), present))
+                for k in range(4):
+                    pos[k] += int(present[k])
+            for sp in range(0, len(merged), bps):
+                chunk = merged[sp:sp + bps]
+                nb = len(chunk)
+                cf = (nb == bps) and is_contig(chunk[0][0], chunk[-1][0], nb)
+                h0 = half_ok and not cf and nb >= half_b and is_contig(chunk[0][0], chunk[half_b - 1][0], half_b)
+                h1 = half_ok and not cf and nb == bps and is_contig(chunk[half_b][0], chunk[-1][0], half_b)
+                sbases = chunk[0][1]
+                blks = []
+                for log_id, p4, pres in chunk:
+                    phys = (bt_cpu[qb][log_id // bpp] * bpp + (log_id % bpp)) if is_paged else (log_id * sparse_block_kv)
+                    offs = tuple((p4[k] - sbases[k]) if pres[k] else 0xFF for k in range(4))
+                    blks.append((phys, offs))
+                blks += [(0, (0xFF, 0xFF, 0xFF, 0xFF))] * (bps - nb)
+                ref_splits.append((qb, nq, nb, (cf, h0, h1), sbases, blks))
+
+        assert len(got_splits) == len(ref_splits), (len(got_splits), len(ref_splits))
+        sort_key = lambda x: (x[0], tuple(b[0] for b in x[5]), x[2])
+        got_sorted = sorted(got_splits, key=sort_key)
+        ref_sorted = sorted(ref_splits, key=sort_key)
+        for g, r in zip(got_sorted, ref_sorted):
+            assert g[:4] == r[:4] and g[5] == r[5], (g[:5], r[:5])
+            for k in range(4):
+                if any(b[1][k] != 0xFF for b in r[5]):
+                    assert g[4][k] == r[4][k], (k, g[4], r[4])
+
+        # Validate schedule tiling across all 6*SMs slots.
+        sched_off = 4 + num_splits * split_words
+        covered = []
+        for e in range(num_waves * num_slots):
+            b, en, qb, nq = words[sched_off + e * 4:sched_off + (e + 1) * 4]
+            if b == 0 and en == 0:
+                continue
+            lo, hi = base_ranges[qb]
+            assert lo <= b < en <= hi and nq == base_nq[qb], (b, en, qb, nq)
+            covered.append((b, en))
+        covered.sort()
+        cur = 0
+        for b, en in covered:
+            assert b == cur and en > b
+            cur = en
+        assert cur == num_splits
+
+    # 1. Paged Q4 (page64/sbk16 + CUDA Graph replay with changing inputs, plus page128/sbk8).
+    for page_kv, block_kv, do_graph in ((64, 16, True), (128, 8, False)):
+        rows, topk, num_pages = 512, 512, 64
+        bpp = page_kv // block_kv
+        avail_blocks = 640
+        max_pages = (avail_blocks + bpp - 1) // bpp
+        q_raw = torch.randn(rows, 32, 128, device='cuda', dtype=torch.bfloat16)
+        qp, qs = per_token_cast_to_fp4(q_raw.view(-1, 128), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+        q_in = (qp.view(rows, 1, 32, 64), qs.view(rows, 1, 32))
+        weights = torch.randn(rows, 32, device='cuda', dtype=torch.bfloat16)
+        kv_raw = torch.randn(num_pages, page_kv, 1, 128, device='cuda', dtype=torch.bfloat16)
+        kv_cache, _ = kv_cache_cast_to_fp4(kv_raw)
+        lens_t = torch.empty(rows, dtype=torch.int32, device='cuda')
+        table_t = torch.empty((rows, max_pages), dtype=torch.int32, device='cuda')
+        blocks_t = torch.empty((rows, topk), dtype=torch.int32, device='cuda')
+        req_t = torch.empty(rows, dtype=torch.int32, device='cuda')
+
+        def fill_paged(phase):
+            # Mix request run sizes 1..6, empty rows, single-pair bypass, full/half-contig, and 2-stage merge.
+            req_list, lens_list, tables, blks, counts = [], [], [], [], []
+            r, idx = 0, 0
+            run_pat = (4, 3, 2, 1, 6, 5, 4, 4)
+            while idx < rows:
+                sz = min(run_pat[(r + phase) % len(run_pat)], rows - idx)
+                tbl = [((r * 5 + p * 3 + phase) % num_pages) for p in range(max_pages)]
+                for local in range(sz):
+                    req_list.append(r)
+                    tables.append(tbl)
+                    mode = (r + phase) % 5
+                    if (mode == 0 and local >= 2) or (mode == 1 and local < 2):
+                        c, ln, sel = 0, 0, []  # Trigger single-pair bypass (n2+n3==0 or n0+n1==0).
+                    elif mode == 2:
+                        c, ln, sel = topk, topk * block_kv, list(range(topk))  # Contiguous fast path.
+                    elif mode == 3:
+                        # Non-contiguous topk from avail_blocks > topk, preserving half/full-page runs.
+                        drop = set(range(bpp + (local % 4), avail_blocks, 7))
+                        sel = [b for b in range(avail_blocks) if b not in drop][:topk]
+                        c, ln = topk, avail_blocks * block_kv
+                    else:
+                        c = min(topk, 16 + local * 9)
+                        ln, sel = c * block_kv - (local % block_kv), list(range(c))
+                    counts.append(c)
+                    lens_list.append(ln)
+                    blks.append(sel + [0] * (topk - c))
+                idx += sz
+                r += 1
+            req_t.copy_(torch.tensor(req_list, dtype=torch.int32))
+            lens_t.copy_(torch.tensor(lens_list, dtype=torch.int32))
+            table_t.copy_(torch.tensor(tables, dtype=torch.int32))
+            blocks_t.copy_(torch.tensor(blks, dtype=torch.int32))
+            return counts, lens_list
+
+        def run_paged():
+            meta = deep_gemm.get_paged_sparse_mqa_logits_metadata(
+                lens_t, table_t, req_t, page_kv, blocks_t, torch.int8, block_kv)
+            out = deep_gemm.fp8_fp4_paged_sparse_mqa_logits(
+                q_in, kv_cache, weights, meta, topk, block_kv)
+            return meta, out
+
+        def check_paged(meta, out, counts, lens_list):
+            verify_q4_metadata(meta, blocks_t, counts, block_kv, True, page_kv, table_t, req_t)
+            page_bytes = kv_cache.view(num_pages, -1)
+            p_fp = page_bytes[:, :page_kv * 64].view(num_pages, page_kv, 64)
+            p_sf = page_bytes[:, page_kv * 64:].view(torch.int32).view(num_pages, page_kv)
+            for qi in (0, 1, 2, 3, 4, 7, 10, 15, 24, 63, 255, 511):
+                c = counts[qi]
+                if c == 0:
+                    continue
+                npages = (lens_list[qi] + page_kv - 1) // page_kv
+                pages = table_t[qi, :npages].long()
+                k_fp = p_fp[pages].reshape(-1, 64).view(torch.int8)
+                k_sf = p_sf[pages].reshape(-1)
+                ref_full = deep_gemm.fp8_fp4_mqa_logits(
+                    (q_in[0][qi:qi + 1, 0], q_in[1][qi:qi + 1, 0]),
+                    (k_fp, k_sf), weights[qi:qi + 1],
+                    torch.zeros(1, device='cuda', dtype=torch.int32),
+                    torch.tensor([lens_list[qi]], device='cuda', dtype=torch.int32),
+                    max_seqlen_k=int(k_fp.size(0)))
+                sel_toks = (blocks_t[qi, :c].long()[:, None] * block_kv +
+                            torch.arange(block_kv, device='cuda')).reshape(-1)
+                valid_tok = sel_toks < lens_list[qi]
+                torch.testing.assert_close(
+                    out[qi, :c * block_kv][valid_tok], ref_full[0, sel_toks[valid_tok]], rtol=0, atol=0)
+
+        counts, lens_list = fill_paged(0)
+        if do_graph:
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    meta, out = run_paged()
+            stream.synchronize()
+            check_paged(meta, out, counts, lens_list)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=stream):
+                g_meta, g_out = run_paged()
+            for phase in (1, 2, 3):
+                with torch.cuda.stream(stream):
+                    counts, lens_list = fill_paged(phase)
+                    g_out.fill_(float('nan'))
+                    g.replay()
+                stream.synchronize()
+                check_paged(g_meta, g_out, counts, lens_list)
+        else:
+            for _ in range(2):
+                meta, out = run_paged()
+            torch.cuda.synchronize()
+            check_paged(meta, out, counts, lens_list)
+
+    # 2. Contiguous (non-paged) Q4 with odd Q tail (259 % 4 == 3) and both block sizes.
+    for block_kv, rows, nk in ((16, 259, 12288), (8, 257, 6144)):
+        topk = 512
+        q_raw = torch.randn(rows, 32, 128, device='cuda', dtype=torch.bfloat16)
+        k_raw = torch.randn(nk, 128, device='cuda', dtype=torch.bfloat16)
+        qp, qs = per_token_cast_to_fp4(q_raw.view(-1, 128), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+        kp, ksf = per_token_cast_to_fp4(k_raw, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+        q_in = (qp.view(rows, 32, 64), qs.view(rows, 32))
+        kv_in = (kp, ksf.view(nk))
+        weights = torch.randn(rows, 32, device='cuda', dtype=torch.bfloat16)
+        ks_list, ke_list, blks, counts = [], [], [], []
+        nblocks = nk // block_kv
+        for i in range(rows):
+            if i % 19 == 0:
+                ks_list.append(0); ke_list.append(0); counts.append(0); blks.append([0] * topk)
+            elif i < 64:
+                ks_list.append(0); ke_list.append(topk * block_kv); counts.append(topk)
+                blks.append(list(range(topk)))
+            elif i < 128:
+                c = 32 + (i % 13) * 7
+                ks_b = (i // 16) * 8
+                ks_list.append(ks_b * block_kv); ke_list.append((ks_b + c) * block_kv - (i % block_kv))
+                counts.append(c); blks.append(list(range(ks_b, ks_b + c)) + [0] * (topk - c))
+            else:
+                ks_b = ((i // 32) * 8) % (nblocks - topk - 64)
+                drop = set(range(ks_b + (i % 4), nblocks, 11))
+                sel = [b for b in range(ks_b, nblocks) if b not in drop][:topk]
+                ks_list.append(ks_b * block_kv); ke_list.append(nk)
+                counts.append(topk); blks.append(sel)
+        ks_t = torch.tensor(ks_list, dtype=torch.int32, device='cuda')
+        ke_t = torch.tensor(ke_list, dtype=torch.int32, device='cuda')
+        blocks_t = torch.tensor(blks, dtype=torch.int32, device='cuda')
+        meta = deep_gemm.get_sparse_mqa_logits_metadata(ks_t, ke_t, nk, blocks_t, torch.int8, block_kv)
+        verify_q4_metadata(meta, blocks_t, counts, block_kv, False)
+        out = deep_gemm.fp8_fp4_sparse_mqa_logits(q_in, kv_in, weights, meta, topk, block_kv)
+        ref_dense = deep_gemm.fp8_fp4_mqa_logits(q_in, kv_in, weights, ks_t, ke_t, max_seqlen_k=nk)
+        for qi in (0, 1, 2, 3, 19, 63, 64, 65, 128, rows - 3, rows - 2, rows - 1):
+            c = counts[qi]
+            if c == 0:
+                continue
+            toks = (blocks_t[qi, :c].long()[:, None] * block_kv +
+                    torch.arange(block_kv, device='cuda')).reshape(-1)
+            valid_tok = toks < ke_list[qi]
+            rel = toks[valid_tok] - ks_list[qi]
+            torch.testing.assert_close(out[qi, :c * block_kv][valid_tok], ref_dense[qi, rel], rtol=0, atol=0)
+
+    # 3. Isolated-subprocess regression: invalid page candidate must trigger Q4 device assert.
+    for contig_bad in (True, False):
+        code = (
+            "import sys, torch; sys.path[:] = sys.argv[1:]; import deep_gemm\n"
+            "rows, topk, page_kv, block_kv, width = 512, 512, 64, 16, 4\n"
+            "lens = torch.full((rows,), 32, dtype=torch.int32, device='cuda')\n"
+            "table = torch.zeros((rows, width), dtype=torch.int32, device='cuda')\n"
+            "req = torch.arange(rows, dtype=torch.int32, device='cuda') // 4\n"
+            "blocks = torch.zeros((rows, topk), dtype=torch.int32, device='cuda')\n"
+            + ("blocks[:, 0] = 16; blocks[:, 1] = 17\n" if contig_bad
+               else "blocks[:, 0] = 0; blocks[:, 1] = 16\n")
+            + "deep_gemm.get_paged_sparse_mqa_logits_metadata("
+              "lens, table, req, page_kv, blocks, torch.int8, block_kv)\n"
+              "torch.cuda.synchronize()\n"
+        )
+        res = subprocess.run([sys.executable, '-c', code, *sys.path], text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+        assert res.returncode != 0, f'Invalid Q4 page candidate accepted (contig={contig_bad}): {res.stdout}'
+    print('PASS: FP4 sparse Q4 paged/contiguous metadata, bitwise parity, Graph replay, and page-bound assert')
+
+
 # Request-grouped FP4 regressions: keep broad shape/performance sweeps offline.
 def test_paged_fp4_varlen_metadata_scan():
     if not is_ppu1v5_device():
@@ -1180,5 +1484,6 @@ if __name__ == '__main__':
     test_sparse_mqa_logits_loop()
     test_sparse_input_contracts()
     test_sparse_workspace()
+    test_fp4_sparse_q4()
     test_paged_fp4_varlen_metadata_scan()
     test_paged_fp4_varlen_replay()

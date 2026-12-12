@@ -19,6 +19,7 @@ enum class MqaLogitsSchedule {
     PersistentQ,
     OutputTiles,
     QKVTiles,
+    QKVGrid,
 };
 
 // Tile / stage selection for the non-paged MQA logits kernel
@@ -80,6 +81,23 @@ static std::pair<unsigned, unsigned> get_mqa_logits_grid(
         const uint64_t tasks = q_blocks * config.kv_partitions;
         // Preserve a valid launch for the existing empty-Q AVG path.
         return {static_cast<unsigned>(std::min(capacity, std::max(uint64_t{1}, tasks))), 1};
+    }
+    if (config.schedule == MqaLogitsSchedule::QKVGrid) {
+        const uint64_t q_grid = std::max(uint64_t{1}, q_blocks);
+        const uint64_t key_tiles = std::max(uint64_t{1}, ceil_div(seq_len_k, static_cast<uint64_t>(config.block_kv)));
+        const uint64_t max_splits = std::min<uint64_t>(
+            32, std::max<uint64_t>(1, std::min(key_tiles, static_cast<uint64_t>(config.kv_partitions) / 8)));
+        uint64_t best_splits = 1;
+        double best_cost = 1e30;
+        for (uint64_t s = 1; s <= max_splits; ++s) {
+            const uint64_t waves = ceil_div(q_grid * s, capacity);
+            const double cost = static_cast<double>(waves) * (static_cast<double>(config.kv_partitions) / s + 4.0);
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_splits = s;
+            }
+        }
+        return {static_cast<unsigned>(q_grid), static_cast<unsigned>(best_splits)};
     }
     const uint64_t q_workers = std::min(capacity, std::max(uint64_t{1}, q_blocks));
     const uint64_t key_tiles = ceil_div(seq_len_k, static_cast<uint64_t>(config.block_kv));
@@ -452,14 +470,21 @@ static MqaLogitsConfig get_best_configs(torch::ScalarType qk_dtype, int seq_len_
 
     if (is_fp4) {
         // FP4 DSA is BF16-only with H32/H64; AVG returned above.
-        // Each warp handles 64 query-head rows in both head configurations.
-        config.block_qh = 256;
+        // Compressed DSA uses a wide 512x128 8-stage batched tile (2x KV reuse)
+        // with a 2D (q_block, kv_split) grid; uncompressed retains the 256x256 tile.
         config.warp_qh = 64;
-        config.block_q = config.block_qh / num_heads;
-        config.block_kv = 256;
         config.warp_kv = 64;
         config.num_q_stages = 1;
-        config.num_kv_stages = 3;
+        const int kv_span = std::min(seq_len_k, max_seqlen_k);
+        const bool wide_dsa = is_compressed && kv_span >= 8192;
+        config.block_qh = wide_dsa ? 512 : 256;
+        config.block_q = config.block_qh / num_heads;
+        config.block_kv = wide_dsa ? 128 : 256;
+        config.num_kv_stages = wide_dsa ? 8 : 3;
+        if (wide_dsa) {
+            config.kv_partitions = std::max(1, ceil_div(kv_span, config.block_kv));
+            config.schedule = MqaLogitsSchedule::QKVGrid;
+        }
     } else {
         config.num_q_stages = 1;
         config.num_kv_stages = 3;

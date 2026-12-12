@@ -58,9 +58,11 @@ public:
     static constexpr int InstN = 16;
     static constexpr int MmaIterM = WARP_M / InstM;
     static constexpr int MmaIterN = WARP_N / InstN;
+    static constexpr bool kWideBF16DSA = (BLOCK_N == 512) && kIsCompressedLogits && (kNumHeads == 32 || kNumHeads == 64) &&
+        kScaleMode == deep_gemm::kScaleModeWeights && cute::is_same_v<ElementWeights, __ppu_bfloat16>;
     // Assign adjacent 16-row slices to different warps. Each MMA
     // round then covers a contiguous prefix of the remaining KV rows.
-    static constexpr bool InterleaveM = kIsCompressedLogits && (kNumHeads == 32 || kNumHeads == 64) &&
+    static constexpr bool InterleaveM = !kWideBF16DSA && kIsCompressedLogits && (kNumHeads == 32 || kNumHeads == 64) &&
         kScaleMode == deep_gemm::kScaleModeWeights && cute::is_same_v<ElementWeights, __ppu_bfloat16>;
     static constexpr int WarpMStride = InterleaveM ? InstM : WARP_M;
     static constexpr int MmaMStride = InterleaveM ? InstM * WarpOnM : InstM;
@@ -71,10 +73,10 @@ public:
 
     static constexpr int NumThreadsPerCTA = size(TiledMma{});
     static constexpr int MaxThreadsPerBlock = CUTE_STATIC_V(size(TiledMma{}));
-    static constexpr int MinBlocksPerMultiprocessor = 1;
+    static constexpr int MinBlocksPerMultiprocessor = kWideBF16DSA ? 2 : 1;
     static_assert(cute::is_same_v<ElementLogits, __ppu_bfloat16>, "FP4 MQA requires BF16 output");
     static_assert(kMBlockGroup > 0, "M-block group must be positive");
-    static constexpr bool WarpInterleaving = NumThreadsPerCTA == 512;
+    static constexpr bool WarpInterleaving = (NumThreadsPerCTA == 512) && !kWideBF16DSA;
     // Output ownership and task distribution are independent of M-block grouping.
     static constexpr bool kIsAvg = kScaleMode != deep_gemm::kScaleModeWeights;
     static_assert(!(kIsAvg && kNumHeads == 8) || (WARP_Q == 2 && MmaIterN == 1),
@@ -286,22 +288,8 @@ public:
 
         // ── MMA setup ─────────────────────────────────────────────────────
         TiledMma tiled_mma;
-        Tensor accum = partition_fragment_C(tiled_mma, take<0, 2>(TileShape{}));
         auto thr_mma = tiled_mma.get_thread_slice(thread_idx);
-        Tensor tCrA = thr_mma.partition_fragment_A(sA(_, _, 0));
         Tensor tCrB = thr_mma.partition_fragment_B(sB(_, _, 0));
-
-        CUTE_STATIC_ASSERT_V(size<1>(tCrA) == size<1>(accum));
-        CUTE_STATIC_ASSERT_V(size<1>(tCrB) == size<2>(accum));
-        CUTE_STATIC_ASSERT_V(size<2>(tCrA) == size<2>(tCrB));
-
-        // S2R copies for A / B
-        auto smem_tiled_copy_A = make_tiled_copy_A(SmemCopyAtomA{}, tiled_mma);
-        auto smem_thr_copy_A = smem_tiled_copy_A.get_thread_slice(warp_idx * 32);
-        Tensor tCsA = smem_thr_copy_A.partition_S(make_mix_tensor_like(sA));
-        Tensor tCrA_copy_view = smem_thr_copy_A.retile_D(tCrA);
-        CUTE_STATIC_ASSERT_V(size<1>(tCsA) == size<1>(tCrA_copy_view));
-        CUTE_STATIC_ASSERT_V(size<2>(tCsA) == size<2>(tCrA_copy_view));
 
         auto smem_tiled_copy_B = make_tiled_copy_B(SmemCopyAtomB{}, tiled_mma);
         auto smem_thr_copy_B = smem_tiled_copy_B.get_thread_slice(warp_idx * 32);
@@ -309,6 +297,272 @@ public:
         Tensor tCrB_copy_view = smem_thr_copy_B.retile_D(tCrB);
         CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<1>(tCrB_copy_view));
         CUTE_STATIC_ASSERT_V(size<2>(tCsB) == size<2>(tCrB_copy_view));
+
+        // ── SFB s2r setup ─────────────────────────────────────────────────
+        Tensor sSFBUint16 = recast<uint16_t>(sSFB);
+        Tensor sSFBTrans = make_tensor(sSFBUint16.data(), sSFBTransLayout{});
+        SmemTiledCopySFB smem_tiled_copy_SFB;
+        auto smem_thr_copy_SFB = smem_tiled_copy_SFB.get_slice(warp_n_idx * 32 + lane_idx);
+        Tensor tCsSFB = smem_thr_copy_SFB.partition_S(sSFBTrans);
+        Tensor tCrSFB_stage = smem_thr_copy_SFB.partition_D(sSFBTrans(_, _, 0));
+        using SFBRegType = decltype(make_fragment_like(tCrSFB_stage));
+        SFBRegType tCrSFB_copy_view;
+        Tensor tCrSFB = recast<uint32_t>(tCrSFB_copy_view);
+
+        if constexpr (kWideBF16DSA) {
+            static_assert(BLOCK_N == 512 && BLOCK_M == 128 && WARP_N == 64 && WARP_M == 64 &&
+                          kNumQStages == 1 && kNumKVStages >= 4 && (kNumKVStages % 2 == 0));
+            constexpr uint32_t kBatchKV = kNumKVStages / 2;
+            constexpr int N_BLOCK = MmaIterN;
+            constexpr int n_group = N_BLOCK / size<1>(tCrSFB);
+
+            if (params.seq_len_q <= 0 || params.seq_len_k <= 0) return;
+            const uint32_t num_q_blocks = deep_gemm::math::ceil_div(params.seq_len_q, BLOCK_Q);
+            if (blockIdx.x >= num_q_blocks) return;
+            const uint32_t block_q_idx = num_q_blocks - 1u - blockIdx.x;  // LPT reverse order
+
+            auto load_q_range = [&](uint32_t raw_q, uint32_t& ks, uint32_t& ke) {
+                ks = static_cast<uint32_t>(min(max(__ldg(params.cu_seq_len_k_start + raw_q), 0), params.seq_len_k));
+                ke = max(ks, static_cast<uint32_t>(min(max(__ldg(params.cu_seq_len_k_end + raw_q), 0), params.seq_len_k)));
+            };
+            uint32_t s_min = static_cast<uint32_t>(params.seq_len_k), e_max = 0u;
+            #pragma unroll 4
+            for (uint32_t q = 0; q < BLOCK_Q; ++q) {
+                const uint32_t raw_q = block_q_idx * BLOCK_Q + q;
+                if (raw_q >= static_cast<uint32_t>(params.seq_len_q)) continue;
+                uint32_t ks, ke; load_q_range(raw_q, ks, ke);
+                if (ks < ke) { s_min = min(s_min, ks); e_max = max(e_max, ke); }
+            }
+            if (s_min >= e_max) return;
+            uint32_t kv_start = (s_min / 4u) * 4u, kv_end = e_max;
+            const uint32_t total_kv_blocks = deep_gemm::math::ceil_div(kv_end - kv_start, static_cast<uint32_t>(BLOCK_KV));
+            const uint32_t split_begin = (total_kv_blocks * blockIdx.y) / gridDim.y;
+            const uint32_t split_end = (total_kv_blocks * (blockIdx.y + 1u)) / gridDim.y;
+            if (split_begin >= split_end) return;
+            kv_start += split_begin * BLOCK_KV;
+            const uint32_t num_kv_blocks = split_end - split_begin;
+            kv_end = min(kv_end, kv_start + num_kv_blocks * BLOCK_KV);
+
+            const uint32_t t0 = static_cast<uint32_t>(lane_idx & 3), t1 = static_cast<uint32_t>(lane_idx >> 2);
+            const uint32_t kv_ring = static_cast<uint32_t>(warp_m_idx), warp_offset = kv_ring * WARP_M;
+            const bool issues_k_copy = (warp_n_idx == 0);
+            const uint32_t sfa_row = t0 * InstM + t1;
+            using DefaultOperandAPanel = cutlass::gemm::config::DefaultGemm_AIU_Operand<
+                cutlass::arch::PPU0015, ElementQK, false, Int<WARP_M>, Int<BLOCK_K>, false>;
+            using LoadKPanel = typename DefaultOperandAPanel::CopyInst;
+            using LoadSFPanel = cute::PPU0015_AIU_LOAD<cute::Int<WARP_M * 32>, uint32_t, false, 1, WARP_M, false>;
+            using LoadSFBatch = cute::PPU0015_AIU_LOAD<cute::Int<kBatchKV * WARP_M * 32>, uint32_t, false, kBatchKV, WARP_M, false>;
+            using FragAType = decltype(make_fragment_like(thr_mma.partition_fragment_A(sA(_, _, 0))(_, _0{}, _0{})));
+            constexpr uint32_t kPanelKStageStride = WARP_M * BLOCK_K;
+            ElementQK* const panel_k_base = shared_storage.smem_k.data() + kv_ring * (kNumKVStages * kPanelKStageStride);
+            uint32_t* const panel_sf_base = shared_storage.smem_k_sf.data() + kv_ring * (kNumKVStages * WARP_M);
+
+            tBgB.data() = tBgB.data() + static_cast<size_t>(block_q_idx) * BLOCK_Q * kNumHeads * BLOCK_K;
+            tSFBgSFB.data() = tSFBgSFB.data() + static_cast<size_t>(block_q_idx) * BLOCK_Q * kNumHeads;
+            tWgW.data() = tWgW.data() + static_cast<size_t>(block_q_idx) * BLOCK_Q * kNumHeads;
+
+            auto prefetch_kv_batch = [&](uint32_t batch_kv_idx, uint32_t half) {
+                if (!issues_k_copy) return;
+                cute::AiuDesc k_desc{}, sf_desc{};
+                k_desc.dim_w = k_desc.stride_w = BLOCK_K;
+                auto* dst_k = panel_k_base + half * (kBatchKV * kPanelKStageStride);
+                auto* dst_sf = panel_sf_base + half * (kBatchKV * WARP_M);
+                const uint32_t base_row = kv_start + batch_kv_idx * BLOCK_KV + warp_offset;
+                const bool full_batch = base_row + (kBatchKV - 1u) * BLOCK_KV + WARP_M <= kv_end;
+                k_desc.dim_h = WARP_M;
+                sf_desc.dim_w = WARP_M;
+                sf_desc.dim_h = full_batch ? kBatchKV : 1;
+                sf_desc.stride_w = full_batch ? BLOCK_KV : WARP_M;
+                #pragma unroll
+                for (uint32_t s = 0; s < kBatchKV; ++s) {
+                    const uint32_t row_off = base_row + s * BLOCK_KV;
+                    if (full_batch || row_off < kv_end) {
+                        if (!full_batch)
+                            k_desc.dim_h = sf_desc.dim_w = static_cast<int>(min(static_cast<uint32_t>(WARP_M), kv_end - row_off));
+                        LoadKPanel::copy(dst_k + s * kPanelKStageStride,
+                                         params.ptr_k + static_cast<size_t>(row_off) * BLOCK_K, k_desc, 0, 0);
+                        if (!full_batch)
+                            LoadSFPanel::copy(dst_sf + s * WARP_M, params.k_sf + row_off, sf_desc, 0, 0);
+                    }
+                }
+                if (full_batch)
+                    LoadSFBatch::copy(dst_sf, params.k_sf + base_row, sf_desc, 0, 0);
+                cp_async_fence();
+            };
+
+            {
+                const int residual_n = (params.seq_len_q - static_cast<int>(block_q_idx * BLOCK_Q)) * kNumHeads;
+                gmem_tiled_copy_B.desc_.dim_h = residual_n;
+                gmem_tiled_copy_SFB.desc_.dim_w = residual_n;
+                gmem_tiled_copy_weight.desc_.dim_w = residual_n;
+                copy_aiu(gmem_tiled_copy_B, tBgB(_, _, _, 0), tBsB(_, _, _, 0), warp_idx);
+                copy_aiu<true>(gmem_tiled_copy_SFB, tSFBgSFB(_, _, _, 0), tSFBsSFB(_, _, _, 0),
+                               gmem_tiled_copy_weight, tWgW(_, _, _, 0), tWsW(_, _, _, 0), warp_idx);
+            }
+            prefetch_kv_batch(0u, 0u);
+            if (!issues_k_copy) cp_async_fence();
+            cp_async_wait<0>();
+            __syncthreads();
+
+            copy(smem_tiled_copy_B, tCsB(_, _, _, 0), tCrB_copy_view);
+            copy(smem_tiled_copy_SFB, tCsSFB(_, _, _, 0), tCrSFB_copy_view);
+            uint32_t tc_w[8];
+            {
+                const uint32_t* w32 = reinterpret_cast<const uint32_t*>(sW(_, _, 0).data().get()) + warp_n_idx * 32;
+                if constexpr (kNumHeads == 64) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) tc_w[i] = deep_gemm::tix::ld_shared_u32(w32 + i * 4 + t0);
+                } else {
+                    const bool is_q0 = (t1 == 0u || t1 == 2u), is_q1 = (t1 == 4u || t1 == 6u);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        tc_w[i]     = is_q0 ? deep_gemm::tix::ld_shared_u32(w32 + i * 4 + t0) : 0u;
+                        tc_w[i + 4] = is_q1 ? deep_gemm::tix::ld_shared_u32(w32 + 16u + i * 4 + t0) : 0u;
+                    }
+                }
+            }
+            if (kBatchKV < num_kv_blocks) prefetch_kv_batch(kBatchKV, 1u);
+
+            const uint32_t lane_col_off = (kNumHeads == 64) ? (t0 * 8u + t1) : ((t0 & 1u) * 8u + t1);
+            const uint32_t local_q = (kNumHeads == 32) ? static_cast<uint32_t>(warp_n_idx * 2) + (t0 >> 1)
+                                                       : static_cast<uint32_t>(warp_n_idx);
+            const uint32_t my_q_idx = block_q_idx * BLOCK_Q + local_q;
+            uint32_t my_k_start = 0u, my_k_len = 0u;
+            if (my_q_idx < static_cast<uint32_t>(params.seq_len_q)) {
+                uint32_t ks, ke;
+                load_q_range(my_q_idx, ks, ke);
+                my_k_start = ks;
+                my_k_len = ke - ks;
+            }
+            ElementLogits* const my_row_ptr = params.logits + static_cast<StrideKType>(my_q_idx) * params.stride_k;
+            uint32_t tile_rel = kv_start + warp_offset + lane_col_off - my_k_start;
+            constexpr uint32_t kMaxTileOff = (kNumHeads == 64 ? 2u : 3u) * InstM;
+            const uint32_t fast_k_len = my_k_len > kMaxTileOff ? my_k_len - kMaxTileOff : 0u;
+
+            auto load_k_frag = [&](const ElementQK* stage_k, auto k_block, auto m_block, FragAType& dst) {
+                DefaultOperandAPanel::SmemCopyOp::copy(
+                    cute::raw_pointer_cast(dst.data()), const_cast<ElementQK*>(stage_k), int(k_block) * 32, int(m_block) * InstM, 0, 0);
+            };
+            auto tc02_pack = [&](uint32_t lo, uint32_t hi) -> __ppu_bfloat16 {
+                const uint32_t rv = (t0 & 1u) ? hi : lo;
+                return __low2bfloat16(reinterpret_cast<const __ppu_bfloat162&>(rv));
+            };
+
+            uint32_t cvt_prev[1][16], sfa0 = 0u, sfa1 = 0u;
+            ElementLogits pend[3];
+            auto run_step = [&](const ElementQK* stage_k, const uint32_t* stage_sf, auto m_block, auto emit_prev, auto do_emit_tag) {
+                FragAType ka0, ka1;
+                load_k_frag(stage_k, _0{}, m_block, ka0);
+                uint32_t row0 = 0u, row1 = 0u;
+                if constexpr (decltype(m_block)::value == 0) {
+                    row0 = stage_sf[sfa_row];
+                    row1 = stage_sf[sfa_row + InstM / 2];
+                }
+                uint32_t lo[1], hi[1];
+                if constexpr (decltype(do_emit_tag)::value)
+                    deep_gemm::tc02_reduce_bf16<4>(cvt_prev, tc_w, lo, hi);
+                load_k_frag(stage_k, _1{}, m_block, ka1);
+                if constexpr (decltype(m_block)::value == 0) {
+                    sfa0 = __byte_perm(row0, row1, 0x5410);
+                    sfa1 = __byte_perm(row0, row1, 0x7632);
+                }
+                Tensor accum_m = make_tensor<float>(Shape<_8, _1, Int<N_BLOCK>>{});
+                clear(accum_m);
+                MMA_Atom<MmaInst> mma_atom;
+                for_each(make_int_sequence<2>{}, [&](auto kb) {
+                    auto& ka = decltype(kb)::value == 0 ? ka0 : ka1;
+                    const uint32_t sfa = decltype(kb)::value == 0 ? sfa0 : sfa1;
+                    #pragma unroll
+                    for (int n = 0; n < N_BLOCK; ++n) {
+                        Tensor s = make_tensor<uint32_t>(Int<4>{});
+                        s[0] = sfa;
+                        s[1] = tCrSFB(_, _, kb)[n / n_group];
+                        s[2] = m_block;
+                        s[3] = n % n_group;
+                        Tensor d = accum_m(_, _0{}, n);
+                        cute::mma_unpack(mma_atom, d, ka, tCrB(_, n, kb), d, s);
+                    }
+                });
+                if constexpr (decltype(do_emit_tag)::value)
+                    emit_prev(tc02_pack(lo[0], hi[0]));
+                __ppu_sched_bound();
+                deep_gemm::cvt_accum_to_bf16x2_buf<16>(accum_m, 0, cvt_prev[0]);
+                __ppu_sched_bound();
+            };
+            auto run_m123 = [&](const ElementQK* sk, const uint32_t* ssf) {
+                for_each(make_int_sequence<3>{}, [&](auto i) {
+                    run_step(sk, ssf, Int<decltype(i)::value + 1>{},
+                             [&](ElementLogits v) { pend[decltype(i)::value] = v; }, cute::true_type{});
+                });
+            };
+            auto store_and_advance = [&](ElementLogits v3) {
+                auto emit = [&](auto put) {
+                    if constexpr (kNumHeads == 64) {
+                        put(0u, (t0 & 2u) ? pend[1] : pend[0]);
+                        put(2u * InstM, (t0 & 2u) ? v3 : pend[2]);
+                    } else {
+                        put(0u, pend[0]);
+                        put(InstM, pend[1]);
+                        put(2u * InstM, pend[2]);
+                        put(3u * InstM, v3);
+                    }
+                };
+                if (tile_rel < fast_k_len) {
+                    ElementLogits* p = my_row_ptr + tile_rel;
+                    emit([&](uint32_t o, ElementLogits v) { p[o] = v; });
+                } else {
+                    emit([&](uint32_t o, ElementLogits v) {
+                        if (tile_rel + o < my_k_len)
+                            my_row_ptr[tile_rel + o] = v;
+                    });
+                }
+                tile_rel += BLOCK_KV;
+            };
+
+            const uint32_t num_batches = deep_gemm::math::ceil_div(num_kv_blocks, kBatchKV);
+            run_step(panel_k_base, panel_sf_base, _0{}, [](ElementLogits) {}, cute::false_type{});
+            for (uint32_t b = 0u; b < num_batches; ++b) {
+                const ElementQK* half_k = panel_k_base + (b & 1u) * (kBatchKV * kPanelKStageStride);
+                const uint32_t* half_sf = panel_sf_base + (b & 1u) * (kBatchKV * WARP_M);
+                if (b > 0u) {
+                    if (issues_k_copy) cp_async_wait<0>();
+                    __ppu_barrier_sync(5 + kv_ring, NumThreadsPerCTA / 2, 0u);
+                    if ((b + 1u) * kBatchKV < num_kv_blocks)
+                        prefetch_kv_batch((b + 1u) * kBatchKV, 1u - (b & 1u));
+                    run_step(half_k, half_sf, _0{}, store_and_advance, cute::true_type{});
+                }
+                const uint32_t batch_tiles = min(kBatchKV, num_kv_blocks - b * kBatchKV);
+                run_m123(half_k, half_sf);
+                for_each(make_int_sequence<kBatchKV - 1>{}, [&](auto s_idx) {
+                    constexpr uint32_t s = decltype(s_idx)::value + 1u;
+                    if (s < batch_tiles) {
+                        const ElementQK* sk = half_k + s * kPanelKStageStride;
+                        const uint32_t* ssf = half_sf + s * WARP_M;
+                        run_step(sk, ssf, _0{}, store_and_advance, cute::true_type{});
+                        run_m123(sk, ssf);
+                    }
+                });
+            }
+            uint32_t lo[1], hi[1];
+            deep_gemm::tc02_reduce_bf16<4>(cvt_prev, tc_w, lo, hi);
+            store_and_advance(tc02_pack(lo[0], hi[0]));
+            if (issues_k_copy) cp_async_wait<0>();
+        } else {
+
+        Tensor accum = partition_fragment_C(tiled_mma, take<0, 2>(TileShape{}));
+        Tensor tCrA = thr_mma.partition_fragment_A(sA(_, _, 0));
+
+        CUTE_STATIC_ASSERT_V(size<1>(tCrA) == size<1>(accum));
+        CUTE_STATIC_ASSERT_V(size<1>(tCrB) == size<2>(accum));
+        CUTE_STATIC_ASSERT_V(size<2>(tCrA) == size<2>(tCrB));
+
+        // S2R copies for A
+        auto smem_tiled_copy_A = make_tiled_copy_A(SmemCopyAtomA{}, tiled_mma);
+        auto smem_thr_copy_A = smem_tiled_copy_A.get_thread_slice(warp_idx * 32);
+        Tensor tCsA = smem_thr_copy_A.partition_S(make_mix_tensor_like(sA));
+        Tensor tCrA_copy_view = smem_thr_copy_A.retile_D(tCrA);
+        CUTE_STATIC_ASSERT_V(size<1>(tCsA) == size<1>(tCrA_copy_view));
+        CUTE_STATIC_ASSERT_V(size<2>(tCsA) == size<2>(tCrA_copy_view));
 
         // ── SFA s2r setup ─────────────────────────────────────────────────
         Tensor sSFAUint16 = recast<uint16_t>(sSFA);
@@ -325,19 +579,8 @@ public:
         using SFARegType = decltype(make_fragment_like(tCrSFA_stage));
         SFARegType tCrSFA_copy_view;
 
-        // ── SFB s2r setup ─────────────────────────────────────────────────
-        Tensor sSFBUint16 = recast<uint16_t>(sSFB);
-        Tensor sSFBTrans = make_tensor(sSFBUint16.data(), sSFBTransLayout{});
-        SmemTiledCopySFB smem_tiled_copy_SFB;
-        auto smem_thr_copy_SFB = smem_tiled_copy_SFB.get_slice(warp_n_idx * 32 + lane_idx);
-        Tensor tCsSFB = smem_thr_copy_SFB.partition_S(sSFBTrans);
-        Tensor tCrSFB_stage = smem_thr_copy_SFB.partition_D(sSFBTrans(_, _, 0));
-        using SFBRegType = decltype(make_fragment_like(tCrSFB_stage));
-        SFBRegType tCrSFB_copy_view;
-
         // FP4 scale as uint32_t for the 6-operand gemm
         Tensor tCrSFA = recast<uint32_t>(tCrSFA_copy_view);
-        Tensor tCrSFB = recast<uint32_t>(tCrSFB_copy_view);
 
         // ── Weights s2r setup ─────────────────────────────────────────────
         constexpr int elem_weights = WARP_QH / 4;
@@ -1116,6 +1359,7 @@ public:
                 CUTE_TIE(deep_gemm::get_next_block_q_idx(block_q_idx, q_iter_idx), block_q_idx, q_iter_idx);
             }
         } // end Q loop
+        } // end else (!kCompressedBF16DSA)
     }
 };
 

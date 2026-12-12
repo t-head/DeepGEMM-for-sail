@@ -48,7 +48,8 @@ public:
     static constexpr int BLOCK_K = kHeadDim;                     // 64 (packed)
     static constexpr int WARP_M = WARP_KV;
     static constexpr int WARP_N = WARP_QH;
-    static constexpr int BLOCK_Q = BLOCK_QH / kNumHeads;         // 2
+    static constexpr int BLOCK_Q = BLOCK_QH / kNumHeads;         // 2 or 4
+    static constexpr bool kIsQ4 = (BLOCK_Q == 4);
     static constexpr int WARP_Q = WARP_QH / kNumHeads;           // 1
 
     using TileShape = Shape<Int<BLOCK_M>, Int<BLOCK_N>, Int<BLOCK_K>>;
@@ -97,16 +98,21 @@ public:
     using DefaultOperandAGather =
         cutlass::gemm::config::DefaultGemm_AIU_Operand<cutlass::arch::PPU0015, ElementQK, false, Int<SPARSE_BLOCK_KV>, Int<BLOCK_K>, false>;
     using GatherAiuCopy = typename DefaultOperandAGather::CopyInst;
-    // Non-paged gathers and scale loads can advance as two independent KV groups.
-    // Paged tiles retain the single CTA-wide group.
-    static constexpr int kNumKVGroups = !kIsPaged && !WarpInterleaving ? 2 : 1;
+    // Non-paged Q2 gathers and scale loads advance as two independent KV groups.
+    // Paged and Q4 tiles retain the single CTA-wide group.
+    static constexpr int kNumKVGroups = !kIsPaged && !WarpInterleaving && !kIsQ4 ? 2 : 1;
     static constexpr int kRowsPerKVGroup = BLOCK_M / kNumKVGroups;
     static constexpr int kWarpMPerKVGroup = WarpOnM / kNumKVGroups;
     static constexpr int kThreadsPerKVGroup = NumThreadsPerCTA / kNumKVGroups;
+    static constexpr bool kHalfContigSupported = kIsQ4 && (!kIsPaged || PAGE_KV >= BLOCK_M / 2);
+    static constexpr int kHalfBlocks = kNumKVBlocksPerSplit / 2;
     static_assert(WarpOnM % kNumKVGroups == 0);
     using DefaultOperandAGroup = cutlass::gemm::config::DefaultGemm_AIU_Operand<
         cutlass::arch::PPU0015, ElementQK, false, Int<kRowsPerKVGroup>, Int<BLOCK_K>, false>;
+    using DefaultOperandAHalf = cutlass::gemm::config::DefaultGemm_AIU_Operand<
+        cutlass::arch::PPU0015, ElementQK, false, Int<BLOCK_M / 2>, Int<BLOCK_K>, false>;
     using ContiguousAiuCopy = typename DefaultOperandAGroup::CopyInst;
+    using HalfContiguousAiuCopy = typename DefaultOperandAHalf::CopyInst;
 
     // SFA / SFB / Weight AIU operands
     using DefaultOperandSFA =
@@ -217,10 +223,12 @@ public:
         Tensor tWgW = gmem_thr_copy_weight.partition_S(gW);
         Tensor tWsW = gmem_thr_copy_weight.partition_D(sW);
 
-        // MMA setup
+        // MMA setup (Q4 uses a compact 1-M-block accumulator to stay within 80 VRegs / 6 CTAs per CU)
         TiledMma tiled_mma;
-        Tensor accum = partition_fragment_C(tiled_mma, take<0, 2>(TileShape{}));
+        auto full_accum = partition_fragment_C(tiled_mma, take<0, 2>(TileShape{}));
+        auto accum = make_tensor<ElementAcc>(make_shape(size<0>(full_accum), Int<kIsQ4 ? 1 : MmaIterM>{}, size<2>(full_accum)));
         auto thr_mma = tiled_mma.get_thread_slice(thread_idx);
+        using FragAType = decltype(make_fragment_like(thr_mma.partition_fragment_A(sA(_, _, 0))(_, Int<0>{}, Int<0>{})));
         Tensor tCrA = thr_mma.partition_fragment_A(sA(_, _, 0));
         Tensor tCrB = thr_mma.partition_fragment_B(sB(_, _, 0));
 
@@ -273,9 +281,8 @@ public:
         const auto schedule_entries = reinterpret_cast<const SML::ScheduleEntry*>(
             kv_splits + header->num_kv_splits);
 
-        // Each paged scale block is 16-byte aligned. One warp loads all of its
-        // tile's scales with vector copies. Unaligned non-paged starts use u32.
-        constexpr int kScaleRowsPerThread = kIsPaged ? 4 : 1;
+        // Paged and aligned Q4 scale blocks are 16-byte aligned (vectorized uint4 cp_async).
+        constexpr int kScaleRowsPerThread = (kIsPaged || kIsQ4) ? 4 : 1;
         const int kv_group = kNumKVGroups == 1 ? 0 : warp_m_idx / kWarpMPerKVGroup;
         const uint32_t group_first_row = kv_group * kRowsPerKVGroup;
         const int group_warp = kNumKVGroups == 1 ? warp_idx :
@@ -289,8 +296,12 @@ public:
         cute::AiuDesc gather_desc;
         gather_desc.template init<ElementQK, false, SPARSE_BLOCK_KV, BLOCK_K>(
             nullptr, SPARSE_BLOCK_KV, BLOCK_K, StrideAB{});
+        cute::AiuDesc half_desc;
+        if constexpr (kHalfContigSupported)
+            half_desc.template init<ElementQK, false, BLOCK_M / 2, BLOCK_K>(
+                nullptr, BLOCK_M / 2, BLOCK_K, StrideAB{});
         cute::AiuDesc contiguous_desc;
-        if constexpr (not kIsPaged)
+        if constexpr (not kIsPaged || (kIsQ4 && PAGE_KV >= BLOCK_M))
             contiguous_desc.template init<ElementQK, false, kRowsPerKVGroup, BLOCK_K>(
                 nullptr, kRowsPerKVGroup, BLOCK_K, StrideAB{});
         constexpr int kStageBytes = BLOCK_M * BLOCK_K;
@@ -313,10 +324,14 @@ public:
                            tWgW(_, _, _, 0), tWsW(_, _, _, 0), warp_idx);
         };
 
-        auto load_q_s2r = [&]() {
-            copy(smem_tiled_copy_B, tCsB(_, _, _, 0), tCrB_copy_view);
-            copy(smem_tiled_copy_SFB, tCsSFB(_, _, _, 0), tCrSFB_copy_view);
-            copy(smem_tiled_copy_weights, tCsW(_, _, _, 0), tCrW_copy_view);
+        auto load_q_s2r = [&](uint32_t eff_q_idx) {
+            auto q_src = smem_tiled_copy_B.get_thread_slice((static_cast<int>(eff_q_idx) * WarpOnM + warp_m_idx) * 32)
+                             .partition_S(make_mix_tensor_like(sB));
+            copy(smem_tiled_copy_B, q_src(_, _, _, 0), tCrB_copy_view);
+            auto sf_src = smem_tiled_copy_SFB.get_slice(static_cast<int>(eff_q_idx) * 32 + lane_idx).partition_S(sSFBTrans);
+            copy(smem_tiled_copy_SFB, sf_src(_, _, _, 0), tCrSFB_copy_view);
+            auto w_src = smem_tiled_copy_weights.get_slice(static_cast<int>(eff_q_idx) * 4 + lane_idx % 4).partition_S(sW_copy);
+            copy(smem_tiled_copy_weights, w_src(_, _, _, 0), tCrW_copy_view);
             deep_gemm::load_weights_from_copy_view<ElementWeights, ElementLogits>(
                 tCrW_copy_view, weights, elem_weights);
         };
@@ -347,16 +362,33 @@ public:
             constexpr int kBlocksPerGroup = kRowsPerKVGroup / SPARSE_BLOCK_KV;
             constexpr int kBlocksPerGatherWarp = kBlocksPerGroup / kGatherWarpsPerGroup;
             static_assert(kBlocksPerGroup % kGatherWarpsPerGroup == 0);
+            const uint32_t packed_nb = __ldg(&split.header.packed_num_kv_blocks);
             bool is_contiguous = false;
-            if constexpr (not kIsPaged)
-                is_contiguous = SML::KVSplitHeader::is_contiguous(__ldg(&split.header.packed_num_kv_blocks));
+            if constexpr (not kIsPaged || (kIsQ4 && PAGE_KV >= BLOCK_M))
+                is_contiguous = SML::KVSplitHeader::is_contiguous(packed_nb);
+            const bool in_h1 = kHalfContigSupported && (warp_idx >= 4);
+            const bool is_half_contig = kHalfContigSupported && !is_contiguous &&
+                ((packed_nb & (in_h1 ? SML::kHalf1ContiguousFlag : SML::kHalf0ContiguousFlag)) != 0u);
             if (is_contiguous) {
                 if (group_thread == 0) {
-                    const uint32_t physical = __ldg(&split.kv_block_infos[0].physical_kv_block_idx) + group_first_row;
+                    const ElementQK* src_kv;
+                    uint32_t dummy_sf;
+                    resolve_block(__ldg(&split.kv_block_infos[0].physical_kv_block_idx), 0, &src_kv, &dummy_sf);
                     auto* destination = shared_storage.smem_k.data() +
                         kv_stage_idx * kStageBytes + group_first_row * BLOCK_K;
-                    ContiguousAiuCopy::copy(destination, params.ptr_k + static_cast<uint64_t>(physical) * BLOCK_K,
-                                           contiguous_desc, 0, 0, 0);
+                    ContiguousAiuCopy::copy(destination, src_kv + group_first_row * BLOCK_K, contiguous_desc, 0, 0, 0);
+                }
+            } else if (is_half_contig) {
+                if constexpr (kHalfContigSupported) {
+                    if (lane_idx == 0 && (warp_idx == 0 || warp_idx == 4)) {
+                        const ElementQK* src_kv;
+                        uint32_t dummy_sf;
+                        resolve_block(__ldg(&split.kv_block_infos[in_h1 ? kHalfBlocks : 0].physical_kv_block_idx),
+                                      0, &src_kv, &dummy_sf);
+                        HalfContiguousAiuCopy::copy(
+                            shared_storage.smem_k.data() + kv_stage_idx * kStageBytes + (in_h1 ? kStageBytes / 2 : 0),
+                            src_kv, half_desc, 0, 0, 0);
+                    }
                 }
             } else if ((!WarpInterleaving || group_warp < kGatherWarpsPerGroup) && lane_idx == 0) {
                 CUTE_UNROLL
@@ -389,7 +421,7 @@ public:
                 }
                 uint32_t* dst = shared_storage.smem_k_sf.data() +
                                 SmemLayoutSFA{}(0, row, kv_stage_idx);
-                if constexpr (kIsPaged)
+                if constexpr (kScaleRowsPerThread == 4)
                     PPU_CP_ASYNC_CACHEALWAYS<uint4>::copy(
                         *reinterpret_cast<const uint4*>(src), *reinterpret_cast<uint4*>(dst));
                 else
@@ -410,7 +442,7 @@ public:
                 return;
 
             using HeadMma = PPU0015_16x8x16_BF16BF16BF16BF16_TN;
-            static_assert(MmaIterM == 2 && cute::is_same_v<ElementLogits, __ppu_bfloat16>);
+            static_assert((MmaIterM == 2 || kIsQ4) && cute::is_same_v<ElementLogits, __ppu_bfloat16>);
             uint32_t lo = 0, hi = 0;
             for_each(make_int_sequence<size<2>(accum)>{}, [&](auto n) {
                 // Each FP4 score fragment already matches the BF16 MMA A layout.
@@ -452,6 +484,15 @@ public:
             if (entry.kv_split_begin == entry.kv_split_end)
                 continue;
             const uint32_t output_row_offset = (entry.q_token_base + warp_q_idx) * params.logits_stride;
+            const uint32_t eff_q_idx = kIsQ4
+                ? (entry.num_q_tokens == 1u ? 0u : (entry.num_q_tokens == 2u ? (warp_q_idx & 1u) : warp_q_idx))
+                : warp_q_idx;
+            const uint32_t m_mine = (lane_idx >> 1) & 1u;
+            const uint32_t block_p0 = (warp_offset + m_mine * InstM + lane_row) / SPARSE_BLOCK_KV;
+            const uint32_t block_p1 = (warp_offset + (2u + m_mine) * InstM + lane_row) / SPARSE_BLOCK_KV;
+            const uint32_t q_shift_bits = eff_q_idx * SML::kNumSparseSlotBitsQ4;
+            ElementLogits* const q_row_ptr = params.logits +
+                static_cast<uint64_t>(entry.q_token_base + eff_q_idx) * params.logits_stride + lane_row % SPARSE_BLOCK_KV;
 
             // The previous entry drained copies and synchronized.
             load_q_g2s(entry);
@@ -464,7 +505,13 @@ public:
             }
             cp_async_wait<kNumKVStages - 2>();
             __syncthreads();
-            load_q_s2r();
+            load_q_s2r(eff_q_idx);
+            uint32_t tc_w[4];
+            if constexpr (kIsQ4) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    __builtin_memcpy(tc_w + i, weights + 2 * i, sizeof(uint32_t));
+            }
 
             deep_gemm::warp_interleave_start<WarpInterleaving>(warp_idx / 8, NumThreadsPerCTA);
 
@@ -481,8 +528,13 @@ public:
             for (uint32_t split_in_entry = 0; split_in_entry < num_splits; ++split_in_entry) {
                 const uint32_t kv_split_idx = entry.kv_split_begin + split_in_entry;
                 const auto& split = kv_splits[kv_split_idx];
-                const uint32_t q_slot_base = __ldg(
-                    warp_q_idx == 0 ? &split.header.q0_slot_base : &split.header.q1_slot_base);
+                uint32_t q_slot_base;
+                if constexpr (kIsQ4) {
+                    const uint32_t sb = __ldg(eff_q_idx < 2u ? &split.header.q0_slot_base : &split.header.q1_slot_base);
+                    q_slot_base = (eff_q_idx & 1u) ? (sb >> 16) : (sb & 0xFFFFu);
+                } else {
+                    q_slot_base = __ldg(warp_q_idx == 0 ? &split.header.q0_slot_base : &split.header.q1_slot_base);
+                }
 
                 deep_gemm::warp_interleave_sync<WarpInterleaving>(warp_idx / 8, NumThreadsPerCTA);
                 {
@@ -499,11 +551,74 @@ public:
                         next_sf_physical = __ldg(&kv_splits[entry.kv_split_begin + next]
                             .kv_block_infos[scale_row / SPARSE_BLOCK_KV].physical_kv_block_idx);
                 }
-                constexpr int M_BLOCK = size<1>(accum);
+                constexpr int M_BLOCK = MmaIterM;
                 constexpr int N_BLOCK = size<2>(accum);
-                constexpr int K_BLOCK = size<2>(tCrA);
+                constexpr int K_BLOCK = size<2>(tCrB);
                 constexpr int m_group = M_BLOCK / size<1>(tCrSFA);
                 constexpr int n_group = N_BLOCK / size<1>(tCrSFB);
+
+                if constexpr (kIsQ4) {
+                    deep_gemm::load_fp4_kv_scale_group<InstM / 2>(tCsSFA, tCrSFA, 0, kv_stage_idx);
+                    ElementLogits* const split_out_ptr = q_row_ptr + q_slot_base * SPARSE_BLOCK_KV;
+                    auto store_q4 = [&](uint32_t rv, uint32_t off) {
+                        if (off != SML::kInvalidSparseSlotQ4)
+                            split_out_ptr[off * SPARSE_BLOCK_KV] =
+                                __low2bfloat16(reinterpret_cast<const __ppu_bfloat162&>(rv));
+                    };
+                    auto compute_mblock_cvt = [&](auto m_ic, uint32_t (&cvt_buf)[8]) {
+                        constexpr int m_abs = decltype(m_ic)::value;
+                        clear(accum);
+                        for_each(make_int_sequence<K_BLOCK>{}, [&](auto k_block) {
+                            FragAType frag_a;
+                            DefaultOperandA::SmemCopyOp::copy(
+                                cute::raw_pointer_cast(frag_a.data()), shared_storage.smem_k.data(),
+                                int(k_block) * 32, warp_offset + m_abs * InstM, 0, kv_stage_idx);
+                            for_each(make_int_sequence<N_BLOCK>{}, [&](auto n_block) {
+                                Tensor s = make_tensor<uint32_t>(Int<4>{});
+                                MMA_Atom<MmaInst> mma_atom;
+                                Tensor d = accum(_, Int<0>{}, n_block);
+                                s[0] = tCrSFA(_, _, k_block)[m_abs / m_group];
+                                s[1] = tCrSFB(_, _, k_block)[n_block / n_group];
+                                s[2] = m_abs % m_group;
+                                s[3] = n_block % n_group;
+                                cute::mma_unpack(mma_atom, d, frag_a, tCrB(_, n_block, k_block), d, s);
+                            });
+                        });
+                        __ppu_sched_bound();
+                        deep_gemm::cvt_accum_to_bf16x2_buf<8>(accum, 0, cvt_buf);
+                    };
+                    auto run_pair = [&](auto m_base, uint32_t slot_word) {
+                        uint32_t cvt[2][8], lo[2], hi[2];
+                        compute_mblock_cvt(Int<decltype(m_base)::value + 0>{}, cvt[0]);
+                        compute_mblock_cvt(Int<decltype(m_base)::value + 1>{}, cvt[1]);
+                        __ppu_sched_bound();
+                        deep_gemm::tc02_reduce_bf16<2, 2>(cvt, tc_w, lo, hi);
+                        const uint32_t rv = high_row ? (m_mine ? hi[1] : hi[0]) : (m_mine ? lo[1] : lo[0]);
+                        store_q4(rv, (slot_word >> q_shift_bits) & SML::kInvalidSparseSlotQ4);
+                    };
+                    if (entry.num_q_tokens == 1u) {
+                        const uint32_t blk_single = (warp_offset + warp_q_idx * InstM + lane_row) / SPARSE_BLOCK_KV;
+                        const uint32_t slot_word = __ldg(&split.kv_block_infos[blk_single].packed_slot_offsets);
+                        for_each(make_int_sequence<4>{}, [&](auto m_ic) {
+                            if (warp_q_idx == decltype(m_ic)::value) {
+                                uint32_t cvt[1][8], lo[1], hi[1];
+                                compute_mblock_cvt(m_ic, cvt[0]);
+                                __ppu_sched_bound();
+                                deep_gemm::tc02_reduce_bf16<2>(cvt, tc_w, lo, hi);
+                                if ((lane_idx & 2u) == 0u)
+                                    store_q4(high_row ? hi[0] : lo[0], slot_word & SML::kInvalidSparseSlotQ4);
+                            }
+                        });
+                    } else if (entry.num_q_tokens == 2u) {
+                        if (warp_q_idx < 2u)
+                            run_pair(Int<0>{}, __ldg(&split.kv_block_infos[block_p0].packed_slot_offsets));
+                        else
+                            run_pair(Int<2>{}, __ldg(&split.kv_block_infos[block_p1].packed_slot_offsets));
+                    } else if (eff_q_idx < entry.num_q_tokens) {
+                        run_pair(Int<0>{}, __ldg(&split.kv_block_infos[block_p0].packed_slot_offsets));
+                        run_pair(Int<2>{}, __ldg(&split.kv_block_infos[block_p1].packed_slot_offsets));
+                    }
+                } else {
                 for_each(make_int_sequence<M_BLOCK>{}, [&](auto m_block) {
                     if constexpr (m_block > 0)
                         deep_gemm::warp_interleave_sync<WarpInterleaving>(warp_idx / 8, NumThreadsPerCTA);
@@ -536,6 +651,8 @@ public:
                     deep_gemm::warp_interleave_arrive<WarpInterleaving>(warp_idx / 8, NumThreadsPerCTA);
                     epilogue_mblock(row, q_slot_base, output_row_offset, entry.num_q_tokens, packed_slot_offsets, m_block);
                 });
+                clear(accum);
+                }
                 cp_async_wait<kNumKVStages - 2>();
                 // The two groups write and consume disjoint KV rows. The full
                 // CTA still rendezvous when replacing the shared query tile.
@@ -543,7 +660,6 @@ public:
                     __ppu_barrier_sync(1 + kv_group, kThreadsPerKVGroup, 0);
                 else if constexpr (!WarpInterleaving)
                     __syncthreads();
-                clear(accum);
                 kv_stage_idx = kv_stage_idx + 1 == kNumKVStages ? 0 : kv_stage_idx + 1;
             }
 
