@@ -6,6 +6,8 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ## unreleased
 
+## 1.1.0+v1.2.0
+
 ### Changed
 
 - **M890 FP4 AVG output**: non-paged and paged H4/H8 AVG now return BF16 only.
@@ -13,6 +15,13 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   `fp8_fp4_paged_mqa_avg_logits`, along with FP32 epilogues and scheduling
   policies. Callers must omit this argument. The separate FP8 AVG APIs retain
   BF16/FP32 output selection through `logits_dtype`.
+
+- **W4A16 grouped GEMM** now requires 8-byte-aligned BF16 output addresses
+  for NoPad, Masked, and Fused.
+
+- For **W4A16 VALU on 810E and M890P**, replace a pinned
+  `block_m=128, warp_m=64` with `block_m=64, warp_m=64` or use automatic tile
+  selection. Regenerate Fused routing metadata when `block_m` changes.
 
 ### Added
 
@@ -88,6 +97,34 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   permuted offline per 16-col MMA atom via
   `preprocess_weights_and_scales(mode=MXFP4, fuse_activation=False, weight, scale, swizzle_b=True)`,
   enabling the kernel epilogue to write coalesced b64 stores (halved store requests). Requires N%16==0, no bias, no fused epilogue.
+
+### Fixed
+
+- **Grouped NoPad small-K GEMV** orders each lane's shared-memory reads before
+  the next asynchronous refill of the same slot, preventing intermittent
+  incorrect results in eager execution and graph replay.
+- **W4A16 Fused VALU on 810E and M890P** handles K tails by selecting a
+  `block_k` that divides K.
+- **810E dense BF16 GEMM** restores performance for regressed shapes by tuning
+  persistent dispatch, pipeline stages, and tile width.
+- **PPU SDK 2.3 builds** use an updated ACTLIZE dependency that accommodates
+  the renamed driver header.
+
+### Performance
+
+- **810E dense BF16 GEMM** adds a NoTSM epilogue that writes BF16 or FP32
+  output directly from registers to global memory for eligible shapes.
+- **M890 K-grouped BF16 wgrad GEMM** tunes tile selection and pipeline depth
+  for grouped K lengths and adds vectorized FP32 stores and accumulator
+  prefetching.
+- **M890 W4A8 MegaMoE** fuses GEMM2 scatter with weighted top-k combine and
+  tunes GEMM tiling and data movement for decode and prefill.
+- **M890 FP4 DSA** improves non-paged H32/H64 logits and grouped paged decode
+  with three-stage KV loading for prefill and a more compact metadata scan
+  for variable-length requests.
+- **W4 BF16 epilogues** use four-element stores in W4A16 VALU on 810E and
+  M890P, and in eligible W4A16 and W4A8 MMA tiles on M890P. W4A16 VALU and
+  MMA also use a distributed split-K reduction.
 
 ## 1.1.0+v1.1.0
 
