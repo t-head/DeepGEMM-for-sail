@@ -407,7 +407,7 @@ struct CollectiveMma<
 
   /// Perform a collective-scoped matrix multiply-accumulate
   template <
-    bool SplitLoads = SplitAIU, bool TrimTail = false, bool ShortOnly = false,
+    bool SplitLoads = SplitAIU, bool TrimTail = false, bool ShortOnly = false, bool BFirst = false,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
@@ -580,8 +580,10 @@ struct CollectiveMma<
 
       // Load A, B shmem->regs for k_block+1
       auto k_block_next = (k_block + Int<1>{}) % K_BLOCK_MAX;  // static
+      auto read_b = [&] { copy(smem_tiled_copy_B, tCsB_p(_,_,k_block_next), tCrB_copy_view(_,_,k_block_next)); };
+      if constexpr (BFirst) read_b();
       copy(smem_tiled_copy_A, tCsA_p(_,_,k_block_next), tCrA_copy_view(_,_,k_block_next));
-      copy(smem_tiled_copy_B, tCsB_p(_,_,k_block_next), tCrB_copy_view(_,_,k_block_next));
+      if constexpr (!BFirst) read_b();
 
 CUTLASS_PRAGMA_UNROLL
       for (int k_loop = 0; k_loop < K_ATOM_PER_COPY; k_loop++) {
@@ -982,7 +984,10 @@ public:
       smem_pipe_write = (smem_pipe_write == 0) ? (CollectiveMainloop_::DispatchPolicy::Stages - 1) : (smem_pipe_write - 1); // prologue + stage - 1
       // Perform the collective scoped MMA
       if constexpr (kBatchGemm) {
-        collective_mma.template operator()<kSplitLoads, (ShortM > 0), ShortOnly>(
+        // Short M tiles still consume all of B. Keep A first for short K to avoid spills.
+        constexpr bool b_first = ShortM > 0 && DispatchPolicy::Stages == 4 &&
+            size<0>(TileShape{}) == size<1>(TileShape{}) && K >= 16 * size<2>(TileShape{});
+        collective_mma.template operator()<kSplitLoads, (ShortM > 0), ShortOnly, b_first>(
             mma_acc, load_inputs, mma_acc, k_tile_iter, k_tile_count, residue_mnk, thread_idx,
             smem_pipe_write, smem_pipe_scale, smem_buf);
       } else {
