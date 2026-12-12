@@ -76,6 +76,7 @@ public:
         bool split_sync = false;
         int shared_n = 0, shared_k = 0;
         bool compact_shared = false;
+        bool native_decode = false;
         int shared_bm_override = 0;
         int32_t* shared_control = nullptr;
         SharedParams shared_params{};
@@ -93,13 +94,17 @@ public:
                 Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU";
         std::string shared_type;
         if (a.shared_n) {
+            const int shared_m = a.native_decode ? 2 * info.block_m :
+                (a.shared_bm_override ? a.shared_bm_override : (info.warp_pipeline ? 256 : info.block_m));
+            const int shared_n = a.native_decode ? info.block_n / 2 : info.block_n;
             shared_type = fmt::format(R"(
-using SharedKernel = deep_gemm::MegaMoESharedFP8<{}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}>;
+using SharedKernel = deep_gemm::MegaMoESharedFP8<{}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}>;
 static_assert(sizeof(SharedKernel::Params) == {});
 static_assert(SharedKernel::MaxThreadsPerBlock == Kernel::MaxThreadsPerBlock);
 static_assert(SharedKernel::SharedStorageSize <= {});
-)", a.shared_n, a.shared_k, a.shared_bm_override ? a.shared_bm_override : (info.warp_pipeline ? 256 : info.block_m),
-                info.block_n, a.shared_bm_override ? a.shared_bm_override : info.warp_m, info.warp_n, kIsLinear1, activation, info.fast_math, a.compact_shared,
+)", a.shared_n, a.shared_k, shared_m, shared_n,
+                a.shared_bm_override ? a.shared_bm_override : info.warp_m, info.warp_n,
+                kIsLinear1, activation, info.fast_math, a.compact_shared, a.native_decode,
                 sizeof(SharedParams), a.launch_args.smem_size);
         }
         // Generate a separate JIT identity only for the measured shared L1 geometry.
@@ -299,19 +304,24 @@ static void launch_linear1(
                 args.launch_info.k == 2560 && !replicas.weights &&
                 get_env<int>("DG_MEGAMOE_PREFILL_L1_SINGLE_STRIPE", 0) != 0)
                 args.launch_info.k_tiles_per_flag = args.launch_info.k / config.block_k;
-            // Keep the routed CTA geometry. BK64 halves the two-stage shared
-            // FP8 allocation and restores 4 (BM32) or 3 (BM64) resident CTAs.
             if (Ranks == 8 && num_experts_per_rank == 48 && num_topk == 6 &&
                 args.shared_n == 4608 && args.shared_k == 5120 && num_tokens <= 512 &&
                 (config.block_m == 32 || config.block_m == 64) && config.block_n == 256 &&
                 config.block_k == 64 && config.num_stages == 3 &&
-                config.warp_m == 32 && config.warp_n == 64 && !replicas.weights &&
-                get_env<int>("DG_MEGAMOE_DECODE_L1_COMPACT", 0) != 0)
-                args.compact_shared = true;
+                config.warp_m == 32 && config.warp_n == 64 && !replicas.weights) {
+                // Doubling M and halving N preserves the routed CTA's warp count.
+                // Reuse the native four-stage FP8 pipeline without growing the
+                // routed SMEM allocation (48/64 KiB for BM64/BM128).
+                args.native_decode = num_tokens > 32 && num_tokens <= 256 &&
+                    kind == GatedActivation::SwiGLU && fast_math &&
+                    get_env<int>("DG_MEGAMOE_DECODE_L1_NATIVE", 0) != 0;
+                args.compact_shared = args.native_decode || get_env<int>("DG_MEGAMOE_DECODE_L1_COMPACT", 0) != 0;
+            }
             const int shared_bk = args.compact_shared ? 64 : 128;
-            const int shared_stages = native_shared_l1 ? 4 : 2;
-            args.launch_args.smem_size = std::max(args.launch_args.smem_size,
-                (config.block_m + config.block_n) * shared_bk * shared_stages);
+            const int shared_bytes = args.native_decode
+                ? (2 * config.block_m + config.block_n / 2) * shared_bk * 4
+                : (config.block_m + config.block_n) * shared_bk * (native_shared_l1 ? 4 : 2);
+            args.launch_args.smem_size = std::max(args.launch_args.smem_size, shared_bytes);
         }
         args.split_sync = split_sync;
         launch_gemm<Runtime>(args, expected_m);

@@ -8,14 +8,14 @@ namespace deep_gemm {
 // Reuse the native E4M3 A8W8 collective, including row/channel rescaling.
 // Shared work is dense; it has no routing or remote stores.
 template<int N, int K, int BM, int BN, int WM, int WN, bool Linear1,
-         GatedActivation Activation, bool FastMath, bool Compact = false>
+         GatedActivation Activation, bool FastMath, bool Compact = false, bool NativeDecode = false>
 struct MegaMoESharedFP8 {
     using Params = SharedFP8Params;
     using Cfg = mega_moe::fp8_channelwise::Gemm1MmaConfig<BM, BN, Compact && Linear1 ? 64 : 128, WM, WN, 2>;
     using Mainloop = typename Cfg::CollectiveMainloop;
     using Tile = typename Cfg::TileShapeMNK;
     static constexpr int MaxThreadsPerBlock = Cfg::ThreadNum;
-    static constexpr bool UseNative = !Linear1 ||
+    static constexpr bool UseNative = !Linear1 || NativeDecode ||
         (N == 4608 && K == 5120 && BM == 256 && BN == 256 && WM == 64 && WN == 64);
     using NativeGemm = MegaMoESharedFP8Native<N, K, BM, Compact && !Linear1 ? BN / 2 : BN,
         WM, Compact && !Linear1 ? WN / 2 : WN, Linear1, Activation, FastMath>;
