@@ -171,6 +171,21 @@ static std::optional<CopyTile> select_copy_tile(
             return expected_m <= 117 ? wide : large;
         }
     }
+    // DeepSeek-V4.1-Flash L1 geometry (H5120 / I2304 -> packed n=4608, k=2560).
+    // Widen mid-batch bm=32 to bm=64 to reduce hot-expert weight reloads under
+    // skewed routing while keeping uniform/random latency flat.
+    if (n == 4608 && k == 2560 && num_experts_per_rank >= 16 &&
+        base.block_m == 32 && base.block_n == 256 && base.block_k == 64)
+        return CopyTile{64, 256, 64, 32, 64, 3};
+    return std::nullopt;
+}
+
+static std::optional<CopyTile> select_l2_tile(
+    int n, int k, int num_experts_per_rank, const MegaMoEPhaseConfig& base) {
+    // DeepSeek-V4.1-Flash L2 geometry (H5120 / I2304 -> packed n=5120, k=1152).
+    if (n == 5120 && k == 1152 && num_experts_per_rank >= 16 &&
+        base.block_m == 32 && base.block_n == 256 && base.block_k == 64)
+        return CopyTile{64, 256, 64, 32, 64, 3};
     return std::nullopt;
 }
 
@@ -252,6 +267,13 @@ static MegaMoEL2Config get_l2_config(
         GemmType::MegaMoE, 256, 128));
     // Scatter uses b32x2 bulk stores for BN128 and b32x4 for BN256.
     // The owner protocol lets each reader match its writer's layout.
+    if (const auto record = select_l2_tile(n, k, num_experts_per_rank, config)) {
+        const auto& t = *record;
+        const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            t.stages, t.bm, t.bn, t.wm, t.wn, t.bk, n, false, false));
+        if (smem <= 256 * 1024 && k % t.bk == 0 && (t.bn == 128 || t.bn == 256))
+            config = {config.num_sms, t.bm, t.bn, t.bk, t.wm, t.wn, t.stages, smem};
+    }
     const int old_wn = config.warp_n;
     config.warp_n = std::max(config.warp_n, 32);
     if (config.warp_n != old_wn)
