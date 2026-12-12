@@ -204,12 +204,18 @@ struct CollectiveMmaScaleFp4
   static constexpr auto smem_layout_sfa = deduce_smem_layout_sf(SmemLayoutSFA_{}, Int<SwizzlePaddingSFA>{});
   using SmemLayoutSFA = decltype(smem_layout_sfa);
 
-  static constexpr int SwizzlePaddingSFB =
 #if defined(DG_MEGAMOE_FP4_DECODE)
-      size<0>(TileShape{}) == 64 ? 8 :
-#endif
-      deduce_smem_swizzle_padding_sf(shape<1>(TileShape{}));
+  // Keep the native [K/32, N] weight scale order in shared memory. The
+  // nested 64-column coordinate is also used by cal_ldmat_offset().
+  static constexpr int SfbColumns = size<1>(TileShape{});
+  static_assert(SfbColumns == 128 || SfbColumns == 256);
+  static constexpr auto smem_layout_sfb = make_layout(
+      make_shape(make_shape(Int<64>{}, Int<SfbColumns / 64>{}), Int<BlockKSF>{}, Int<DispatchPolicy::Stages>{}),
+      make_stride(make_stride(Int<1>{}, Int<64>{}), Int<SfbColumns>{}, Int<SfbColumns * BlockKSF>{}));
+#else
+  static constexpr int SwizzlePaddingSFB = deduce_smem_swizzle_padding_sf(shape<1>(TileShape{}));
   static constexpr auto smem_layout_sfb = deduce_smem_layout_sf(SmemLayoutSFB_{}, Int<SwizzlePaddingSFB>{});
+#endif
   using SmemLayoutSFB = decltype(smem_layout_sfb);
 
   static_assert(DispatchPolicy::Stages >= 2, "CpAsync mainloop must have at least 2 stages in the pipeline.");
@@ -262,6 +268,7 @@ struct CollectiveMmaScaleFp4
   Params params_;
 #if defined(DG_MEGAMOE_FP4_DECODE)
   const uint8_t* weight_tile;
+  int weight_sf_panel;
 #endif
 
   // Copy descriptors are initialized on device rather than passed through Params.
@@ -400,6 +407,7 @@ struct CollectiveMmaScaleFp4
       BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem) {
     CollectiveMmaScaleFp4 mma(params, problem);
 #if defined(DG_MEGAMOE_FP4_DECODE)
+    mma.weight_sf_panel = static_cast<int>(get<1>(coord)) * (SfbColumns / 64);
     mma.weight_tile = reinterpret_cast<const uint8_t*>(params.ptr_B)
         + int64_t(get<1>(coord)) * size<1>(TileShape{}) * get<2>(problem);
 #endif
@@ -496,10 +504,10 @@ struct CollectiveMmaScaleFp4
 
     auto copy_to_tsm = [&](int k_pipe_write, int k_idx, int warp_idx) {
 #if defined(DG_MEGAMOE_FP4_DECODE)
-      // Stream each expert's weights once. Preserve the activation and scale cache policies.
+      // Stream weights and their scales. Activation data and scales are shared across N tiles.
       if (warp_idx == 1) {
         constexpr int bn = size<1>(TileShape{}), bk = size<2>(TileShape{});
-        static_assert(bk == 64 && bn == 256);
+        static_assert(bk == 64);
         auto* dst = raw_pointer_cast(tBsB(_,_,_,k_pipe_write).data());
         asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b8 "
                      "[%0], [%1], {%2,%3,%4}, {%5,%3,%4}, {%6,%7}, {%8,%9,%9}, %4;"
@@ -519,7 +527,17 @@ struct CollectiveMmaScaleFp4
         copy(gmem_tiled_copy_SFA, tSFAgSFA(_,_,_,k_idx), tSFAsSFA(_,_,_,k_pipe_write));
       }
       if (warp_idx == AIU_SFB_WARP) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        // Fetch all 64-column panels for one K tile in one AIU operation.
+        auto* dst = storage.smem_sfb.data() + k_pipe_write * SfbColumns * BlockKSF;
+        asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.padz.linear.b16 "
+                     "[%0], [%1], {%2,%3,%4}, {%2,%5,%6}, {%7,%8}, {%9,%10,%11}, %9;"
+                     :: "r"(dst), "l"(params_.ptr_scale_B), "r"(64), "r"(N / 64), "r"(K / 32),
+                        "r"(SfbColumns / 64), "r"(BlockKSF), "l"(uint64_t(128)), "l"(uint64_t(N) * 2),
+                        "r"(0), "r"(weight_sf_panel), "r"(k_idx * BlockKSF) : "memory");
+#else
         copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_idx), tSFBsSFB(_,_,_,k_pipe_write));
+#endif
       }
     };
 

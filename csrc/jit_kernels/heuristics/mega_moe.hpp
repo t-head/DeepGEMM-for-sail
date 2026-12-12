@@ -247,22 +247,21 @@ static MegaMoEL1Config get_l1_config(
 
 // M890P EP8 decode uses the same M tile and CTA size for the two projections.
 // K is in packed bytes. Both projections overlay their shared storage.
-static MegaMoEL1Config get_fp4_decode_config(const MegaMoEL1Config& base) {
+static MegaMoEL1Config get_fp4_decode_config(const MegaMoEL1Config& base, bool narrow_down) {
     const int bm = base.block_m;
     const bool small = bm == 32;
     const int stages = small ? 2 : 3;
     const int bn = 256, bk = 64, wm = 32, wn = 64;
-    const int up = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
-        stages, bm, bn, wm, wn, bk, 4608, false, true));
-    const int down = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
-        stages, bm, bn, wm, wn, bk, 5120, false, false));
-    const int scatter = 2 * (bm / wm) * 16 * bn * static_cast<int>(sizeof(float));
-    // BM64 uses eight uint16_t padding elements per 64-column SFB panel
-    // instead of sixteen. The last panel has no trailing padding.
-    const int saved = small ? 0 : (stages * (bn / 64) - 1) * 8 * static_cast<int>(sizeof(uint16_t));
-    const int smem = std::max(std::max(up, down) - saved, scatter);
-    return {{base.num_sms, bm, bn, bk, wm, wn, stages, smem},
-            small ? 6 : 4, aligned_copy_ktpf(2560, bk)};
+    // Packed K bytes and one uint16_t scale per 32 bytes. Decode streams
+    // contiguous scale panels without padding. The two mainloops alias.
+    const auto mainloop_bytes = [=](int width, int depth) {
+        return depth * (bm + width) * (bk + bk / 32 * static_cast<int>(sizeof(uint16_t)));
+    };
+    const int down_bn = narrow_down ? 128 : bn;
+    const int scatter = 2 * (bm / wm) * 16 * down_bn * static_cast<int>(sizeof(float));
+    const int smem = std::max({mainloop_bytes(bn, stages), mainloop_bytes(down_bn, narrow_down ? 3 : stages), scatter});
+    const int copies = narrow_down ? 8 : (small ? 6 : 4);
+    return {{base.num_sms, bm, bn, bk, wm, wn, stages, smem}, copies, aligned_copy_ktpf(2560, bk)};
 }
 
 static MegaMoEL2Config get_l2_config(

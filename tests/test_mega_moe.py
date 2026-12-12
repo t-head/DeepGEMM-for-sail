@@ -1076,7 +1076,9 @@ def test_fp4_mega_moe_decode_graph(mega_moe_group, monkeypatch):
                                   case.hidden, case.intermediate, mma_type=case.mma_type)
     monkeypatch.setenv("DG_MEGAMOE_SPLIT_SYNC", "0")
     try:
-        for tokens in case.tokens:
+        # Exercise narrow, wide, and mixed scatter writers in the same graph.
+        mixed = (32, 48, 128, 192)[dist.get_rank() % 4]
+        for tokens in (*case.tokens, mixed):
             def random_inputs():
                 return (torch.randn(tokens, case.hidden, device="cuda", dtype=torch.bfloat16, generator=rng) * .5,
                         _make_routes(case, tokens, rng),

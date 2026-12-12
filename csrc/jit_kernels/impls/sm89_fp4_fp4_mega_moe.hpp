@@ -281,6 +281,7 @@ struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime> {
         LaunchArgs launch_args;
         GemmRuntime<MegaMoEPhaseKind::Linear1, 8>::Args up;
         GemmRuntime<MegaMoEPhaseKind::Linear2, 8>::Args down;
+        bool narrow_down;
     };
 
     static std::string generate_impl(const Args& a) {
@@ -292,10 +293,10 @@ struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime> {
 #define DG_MEGAMOE_FP4_DECODE 1
 #include <deep_gemm/impls/sm89_fp4_mega_moe_decode.cuh>
 static void __instantiate_kernel() {{
-    auto ptr = &deep_gemm::sm89_fp4_mega_moe_decode<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
+    auto ptr = &deep_gemm::sm89_fp4_mega_moe_decode<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
 }}
 )", t.block_m, t.block_n, t.block_k, t.warp_m, t.warp_n, t.num_stages,
-            t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads);
+            t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads, a.narrow_down);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& a) {
@@ -360,7 +361,9 @@ static void sm89_fp4_fp4_mega_moe(
                 num_tokens > 0 && num_tokens <= 256 && l1_config.num_sms == 39 &&
                 l1_config.block_m == l2_config.block_m &&
                 (l1_config.block_m == 32 || l1_config.block_m == 64)) {
-                const auto tile = get_fp4_decode_config(l1_config);
+                // Keep GEMM2's native BN128 for short batches and split the scatter tail into smaller jobs.
+                const bool narrow_down = l1_config.block_m == 32 && l2_config.block_n == 128;
+                const auto tile = get_fp4_decode_config(l1_config, narrow_down);
                 scheduler.num_copy_blocks = tile.copy_blocks;
                 auto up = make_linear1_args<8, GatedActivation::SwiGLU>(
                     l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
@@ -370,7 +373,7 @@ static void sm89_fp4_fp4_mega_moe(
                 const MegaMoEGemmProfile profile{"fp4", num_experts_per_rank, static_cast<int>(scheduler.shape_m),
                                                   up.launch_info.n, up.launch_info.k, expected_m, tile};
                 launch_mega_moe_kernel<Fp4DecodeRuntime, false, -1>(
-                    {"sm89_fp4_mega_moe_decode", up.launch_args, up, l2_args}, profile);
+                    {"sm89_fp4_mega_moe_decode", up.launch_args, up, l2_args, narrow_down}, profile);
                 return;
             }
         }

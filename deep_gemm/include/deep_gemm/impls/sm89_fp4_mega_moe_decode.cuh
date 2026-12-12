@@ -7,10 +7,13 @@ namespace deep_gemm {
 // Both projections use the same compact expert layout. GEMM1 publishes a tile
 // after quantization. GEMM2 can consume earlier experts while later tiles drain.
 template <int BM, int BN, int BK, int WM, int WN, int Stages, int Copies, int Stripe,
-          int Smem, int Parts, int Reducers,
+          int Smem, int Parts, int Reducers, bool NarrowDown,
           class Up = MegaMoEMxfp4Kernel<4608, 2560, BM, BN, BK, WM, WN, 48, Stages, 8,
-                                       MegaMoEPhaseKind::Linear1, Copies, Stripe, 6, true>,
-          class Down = MegaMoEMxfp4Kernel<5120, 1152, BM, BN, BK, WM, WN, 48, Stages, 8,
+                                       MegaMoEPhaseKind::Linear1, Copies, Stripe, 6, true, false, false,
+                                       GatedActivation::SwiGLU, true, true, false,
+                                       NarrowDown ? Stage1RoutePolicy::PerPeer : Stage1RoutePolicy::PerToken>,
+          class Down = MegaMoEMxfp4Kernel<5120, 1152, BM, NarrowDown ? 128 : BN, BK, WM,
+                                         NarrowDown ? 32 : WN, 48, NarrowDown ? 3 : Stages, 8,
                                          MegaMoEPhaseKind::Linear2>>
 __global__ __launch_bounds__((BM / WM) * (BN / WN) * 32, 1)
 void sm89_fp4_mega_moe_decode(
@@ -27,7 +30,9 @@ void sm89_fp4_mega_moe_decode(
 
     const int tid = threadIdx.x;
     const uint32_t blocks = scheduler.copy_grouped_layout[0];
-    constexpr uint32_t cols = 5120 / BN;
+    static_assert(Up::Kernel::MaxThreadsPerBlock == Down::Kernel::MaxThreadsPerBlock);
+    constexpr uint32_t down_bn = cute::size<1>(Tile{});
+    constexpr uint32_t cols = 5120 / down_bn;
     const sched::MegaMoEWorkQueue queue{reinterpret_cast<uint32_t*>(scheduler.copy_grouped_layout + 3),
                                        reinterpret_cast<uint32_t*>(scratch)};
     #pragma clang loop licm(disable)
@@ -64,7 +69,7 @@ void sm89_fp4_mega_moe_decode(
         typename Down::Epilogue ep{scatter, *reinterpret_cast<typename Down::Epilogue::SharedStorage*>(scratch)};
         ep(shape, Tile{}, coord, acc, mma, residue, tid, scratch, expert, entry.w, peers);
     }
-    comm::scatter_release<8>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, true);
+    comm::scatter_release<8>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, down_bn == 256);
     comm::rank_barrier<8, true>(signals->scatter_arrivals, generation, reinterpret_cast<uint32_t*>(scratch));
     mega_moe_reduce<typename Down::Kernel, 8, 6, 5120, 48, Parts, Reducers, true>(
         peers, scheduler.shape_m / 8, reduce, *reinterpret_cast<const uint64_t*>(scratch));
