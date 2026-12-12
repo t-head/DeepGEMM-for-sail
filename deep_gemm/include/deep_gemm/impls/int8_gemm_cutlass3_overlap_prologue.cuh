@@ -948,6 +948,8 @@ public:
 
     // For tall split tiles, issue B first in both the prologue and steady state.
     constexpr bool tall_split = ShortM > 0 && !ShortOnly && !kSplitLoads && size<0>(TileShape{}) > size<1>(TileShape{});
+    constexpr bool square_split = ShortM > 0 && DispatchPolicy::Stages == 4 &&
+        size<0>(TileShape{}) == size<1>(TileShape{}) && K >= 16 * size<2>(TileShape{});
     bool tile_valid = next_tile();
     if constexpr (kBatchGemm) {
       if (!tile_valid) return;
@@ -1003,9 +1005,7 @@ public:
       // Perform the collective scoped MMA
       if constexpr (kBatchGemm) {
         // Short M tiles still consume all of B. Keep A first for short K to avoid spills.
-        constexpr bool b_first = tall_split || (ShortM > 0 && DispatchPolicy::Stages == 4 &&
-            size<0>(TileShape{}) == size<1>(TileShape{}) && K >= 16 * size<2>(TileShape{}));
-        collective_mma.template operator()<kSplitLoads, (ShortM > 0), ShortOnly, b_first>(
+        collective_mma.template operator()<kSplitLoads, (ShortM > 0), ShortOnly, tall_split || square_split>(
             mma_acc, load_inputs, mma_acc, k_tile_iter, k_tile_count, residue_mnk, thread_idx,
             smem_pipe_write, smem_pipe_scale, smem_buf);
       } else {
@@ -1023,6 +1023,18 @@ public:
       Tensor accumulators = make_fragment_like<ElementCompute>(mma_acc);
       collective_mma.dequant(mma_acc, accumulators, thread_idx, smem_pipe_scale, smem_buf);
 
+      // Rebase the no-TSM store on wide heads. Full N tiles give every
+      // thread the same store pattern, with constant offsets for row checks.
+      int store_thread = thread_idx;
+      if constexpr (kBatchGemm && square_split && N >= 4 * size<1>(TileShape{})) {
+        static_assert(CollectiveEpilogue::kIsAlignedN);
+        const auto [row, col] = tiled_mma.get_thread_slice(thread_idx)
+            .partition_C(make_identity_tensor(take<0, 2>(blk_shape)))(0);
+        const bool valid = row < m_max_coord;
+        params_epilogue_local.ptr_D += (valid ? row : 0) * get<0>(params_epilogue_local.dD) + col;
+        get<0>(residue_mnk) = valid ? m_max_coord - row : 0;
+        store_thread = 0;
+      }
       // Epilogue and write to gD
       CollectiveEpilogue epilogue{params_epilogue_local, shared_storage.tensors.epilogue};
       epilogue(
@@ -1032,7 +1044,7 @@ public:
         accumulators,
         tiled_mma,
         residue_mnk,
-        thread_idx,
+        store_thread,
         (char*)&shared_storage.tensors.epilogue
       );
       __syncthreads();
