@@ -700,9 +700,28 @@ using GemmOcc = GemmOccModel<BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, BLOCK_K,
 extern "C"
 __launch_bounds__(GemmKernel::MaxThreadsPerBlock, GemmOcc::kMinBlocksPerMultiprocessor)
 __global__ void {13}(
+#if {31}
+  const ElementA* a, const ElementB* b, const float* sa, const float* sb, ElementD* d,
+  int64_t lda, int64_t head_stride, uint32_t m
+#else
   LaunchParams params
+#endif
 ) {{
   extern __shared__ char smem[];
+#if {31}
+  // Column stripes only need the five pointers, the A view and the actual row count.
+  LaunchParams params{{}};
+  params.mainloop.ptr_A = a;
+  params.mainloop.dA = GemmKernel::StrideA{{lda, Int<1>{{}}, head_stride}};
+  params.mainloop.ptr_B = b;
+  params.mainloop.dB = GemmKernel::StrideB{{int64_t(SHAPE_K), Int<1>{{}}, int64_t(SHAPE_N) * SHAPE_K}};
+  params.mainloop.ptr_scale_A = sa;
+  params.mainloop.ptr_scale_B = sb;
+  params.mainloop.stride_scale_A = {{NUM_GROUPS, 1}};
+  params.mainloop.stride_scale_B = {{1, SHAPE_N}};
+  params.epilogue.ptr_D = d;
+  params.scheduler.shape_m = m;
+#endif
   GemmKernel op;
 #if {21}
 #if {26}
@@ -747,10 +766,20 @@ __global__ void {13}(
                                                       args.policy.stripe_rows > 0 && tokens < info.block_m,
                                                       args.policy.stripe_rows ? args.launch_args.grid_dim.x : 0u) :
                            args.policy.short_m ? fmt::format(".template operator()<{}, {}>",
-                                                          args.policy.short_m, args.policy.short_only) : "");
+                                                          args.policy.short_m, args.policy.short_only) : "",
+                           static_cast<int>(args.policy.stripe_rows > 0));
     }
 
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle configs, Args args) {
+        if (args.policy.stripe_rows > 0) {
+            auto& p = args.kernel_params.no_tsm;
+            auto& main = p.collective_mainloop_params;
+            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, main.ptr_A, main.ptr_B, main.ptr_scale_A,
+                                               main.ptr_scale_B, p.collective_epilogue_params.ptr_D,
+                                               cute::get<0>(main.stride_A), cute::get<2>(main.stride_A),
+                                               p.scheduler.shape_m));
+            return;
+        }
         LaunchAttrHandle attr{};
         if constexpr (kPerTokenOutput) {
 #if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
