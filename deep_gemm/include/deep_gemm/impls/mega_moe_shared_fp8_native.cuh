@@ -44,7 +44,15 @@ struct MegaMoESharedFP8Native {
         if constexpr (Linear1) {
             using ClampedSwiGLU = GatedActivationOp<GatedActivation::SwiGLU, true, true, FastMath>;
             using SwiGLU = GatedActivationOp<GatedActivation::SwiGLU, false, true, FastMath>;
-            const bool clamp = p.clamp >= 0;
+#if DG_MEGAMOE_PREFILL_L1_SHARED_SWIGLU
+            // The FP4 host entry has already checked the SwiGLU limit.
+            // Keep its BF16 rounding, but avoid branching for every output pair.
+            static_assert(WideShape && N == 4608 && K == 5120 && Activation == GatedActivation::SwiGLU);
+            constexpr bool paired = true;
+#else
+            constexpr bool paired = false;
+#endif
+            const bool clamp = paired || p.clamp >= 0;
             const float limit = __bfloat162float(__float2bfloat16(p.clamp));
             CUTLASS_PRAGMA_UNROLL
             for (int warp_m = 0; warp_m < size<1>(coords); ++warp_m) {
@@ -63,7 +71,7 @@ struct MegaMoESharedFP8Native {
                             constexpr int vec = int(size(gate_chunk));
                             const int tile_n = get<1>(coords(make_coord(Int<0>{}, mma_m, mma_n), warp_m, warp_n));
                             const int compact_n = (tile_n / 16) * 8 + tile_n % 8;
-                            if (tile_n >= valid_n) continue;
+                            if (!paired && tile_n >= valid_n) continue;
                             float gates[vec], sigmoid[vec];
                             if constexpr (Activation == GatedActivation::SwiGLU) {
                                 // Give the SFU independent work before consuming any sigmoid result.
@@ -80,13 +88,20 @@ struct MegaMoESharedFP8Native {
                                 auto* out = reinterpret_cast<__ppu_bfloat16*>(p.output) +
                                     uint64_t(m + row) * (N / 2) + n / 2 + compact_n;
                                 if constexpr (Activation == GatedActivation::SwiGLU) {
+                                    float pair[2];
                                     CUTLASS_PRAGMA_UNROLL
                                     for (int v = 0; v < 2; ++v) {
                                         const int j = 2 * i + v;
                                         const float silu = SwiGLU::gate_times_sigmoid(gates[j], sigmoid[j], limit);
                                         const float value = clamp ? ClampedSwiGLU::multiply_up(silu, up[j], limit)
                                                                   : SwiGLU::multiply_up(silu, up[j], limit);
-                                        out[v] = epilogue::quant::bf16(value);
+                                        if constexpr (paired) pair[v] = value;
+                                        else out[v] = epilogue::quant::bf16(value);
+                                    }
+                                    if constexpr (paired) {
+                                        // Each lane owns two adjacent BF16 values at an even
+                                        // column. Preserve the row layout for per-token quantization.
+                                        *reinterpret_cast<uint32_t*>(out) = epilogue::quant::bf16_pair(pair[0], pair[1]);
                                     }
                                 } else {
                                     out[0] = epilogue::quant::bf16(routed_gated_activation<Activation, FastMath>(

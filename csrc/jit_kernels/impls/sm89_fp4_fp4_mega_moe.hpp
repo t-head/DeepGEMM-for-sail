@@ -123,8 +123,11 @@ static_assert(SharedKernel::SharedStorageSize <= {});
             info.warp_m == 64 && info.warp_n == 64 && info.num_stages == 3 &&
             !a.replica_weights.weights;
         const bool trim_l1 = flash_l1 && get_env<int>("DG_MEGAMOE_PREFILL_L1_TRIM_M", 0) != 0;
-        const bool warp_quant = flash_l1 && !a.split_sync && info.topk == 6 &&
-            Activation == GatedActivation::SwiGLU && a.shared_params.rows >= 1024 &&
+        const bool flash_swiglu = flash_l1 && !a.split_sync && info.topk == 6 &&
+            Activation == GatedActivation::SwiGLU && a.shared_params.rows >= 1024;
+        const bool shared_swiglu = flash_swiglu && a.shared_params.clamp >= 0 &&
+            get_env<int>("DG_MEGAMOE_PREFILL_L1_SHARED_SWIGLU", 0) != 0;
+        const bool warp_quant = flash_swiglu &&
             get_env<int>("DG_MEGAMOE_PREFILL_L1_WARP_QUANT", 0) != 0;
         // Level 1 fetches a ticket early. Level 2 also fills the three free
         // operand slots before the current tile's register-only quantization.
@@ -147,7 +150,7 @@ static_assert(SharedKernel::SharedStorageSize <= {});
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
         return fmt::format(R"(
-{}#define DG_MEGAMOE_HAS_SHARED {}
+{}{}#define DG_MEGAMOE_HAS_SHARED {}
 #define DG_MEGAMOE_PREFILL_L1_TRIM_M {}
 #define DG_MEGAMOE_PREFILL_L1_WARP_QUANT {}
 #define DG_MEGAMOE_PREFILL_L1_LOOKAHEAD {}
@@ -167,7 +170,8 @@ static_assert(sizeof(Kernel::SchedulerParams) == {}, "MegaMoE scheduler size dif
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}{}>);
 }}
-)", pack_columns == 2 ? "#define DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS 2\n" :
+)", shared_swiglu ? "#define DG_MEGAMOE_PREFILL_L1_SHARED_SWIGLU 1\n" : "",
+            pack_columns == 2 ? "#define DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS 2\n" :
             pack_columns == 1 ? "#define DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS 1\n" : "",
             static_cast<int>(a.shared_n > 0), static_cast<int>(trim_l1), static_cast<int>(warp_quant),
             lookahead >= 1 && lookahead <= 3 ? lookahead : 0,
