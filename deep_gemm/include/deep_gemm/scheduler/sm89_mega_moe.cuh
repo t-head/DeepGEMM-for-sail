@@ -264,14 +264,22 @@ struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
                                         uint32_t* ticket_storage = nullptr) {
         uint32_t next_block_idx;
         if constexpr (kIsFusedDispatch && kNumCopyBlocks > 0) {
-            // Finish the previous tile before reusing GEMM shared storage for a ticket.
-            __syncthreads();
-            const MegaMoEWorkQueue queue{
-                reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
-            queue.claim(threadIdx.x);
-            __syncthreads();
-            next_block_idx = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
-            __syncthreads();
+#if defined(DG_MEGAMOE_FP4_DECODE)
+            if (current_iter++ == 0 && blockIdx.x >= kNumCopyBlocks) {
+                // prepare_stage1_metadata reserved these consecutive tickets.
+                next_block_idx = blockIdx.x - kNumCopyBlocks;
+            } else
+#endif
+            {
+                // Finish the previous tile before reusing GEMM shared storage for a ticket.
+                __syncthreads();
+                const MegaMoEWorkQueue queue{
+                    reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
+                queue.claim(threadIdx.x);
+                __syncthreads();
+                next_block_idx = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
+                __syncthreads();
+            }
         } else {
             next_block_idx = current_iter++ * gridDim.x + blockIdx.x;
         }

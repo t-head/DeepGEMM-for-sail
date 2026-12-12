@@ -196,8 +196,14 @@ __device__ __forceinline__ void prepare_stage1_metadata(
     if (threadIdx.x == 0) copy_grouped_layout[3] = 0;  // GEMM2 queue
 #endif
     // FP4 compute CTAs consume a shared tile queue; INT8 traverses expert rows.
-    if constexpr (ReshapeSfa)
+    if constexpr (ReshapeSfa) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        // Each compute CTA owns its first ticket. Copy CTAs join the remaining queue.
+        if (threadIdx.x == 0) copy_grouped_layout[1] = num_compute_ctas;
+#else
         if (threadIdx.x == 0) copy_grouped_layout[1] = 0;
+#endif
+    }
     // Route slots and scales are ready only after all sources signal dispatch_arrivals.
     comm::rank_barrier<NumRanks>(arrival_slots, generation);
     __threadfence();
