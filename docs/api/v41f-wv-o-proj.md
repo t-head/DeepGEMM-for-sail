@@ -35,11 +35,8 @@ validation without launching a kernel.
 ### Supported value range
 
 Choose `x`, `wv_weight`, and their scales so that the BF16 Wv projection
-produces finite values. For each nonzero Wv row, let `amax` be the maximum
-absolute value across its 8,192 elements and let `s = amax / 448` in FP32.
-Both `s` and its FP32 reciprocal must be positive and finite. This requires a
-nonzero `amax` of approximately `1.32e-36` or greater. All-zero rows are
-supported.
+produces finite values. The row quantizer clamps the maximum absolute
+value to at least `1e-10` before computing the scale. All-zero rows are supported.
 
 Host-side tensor validation covers metadata only. The caller must ensure these
 value constraints hold on every execution, including Graph replay after
@@ -54,10 +51,11 @@ in-place updates.
 
 Wv applies the supplied scales and rounds its output to BF16. It flattens
 the eight groups in order to form an 8,192-element row for each token and
-quantizes that row to E4M3FN with FP32 scale `amax / 448`. A zero row produces
-zero codes and scale. O consumes that FP8 pair and its per-channel FP8
-weights and writes BF16 hidden states. The operator has no masking, bias,
-or collective.
+quantizes that row to E4M3FN. It computes `amax * (1.0f / 448.0f)` for the
+FP32 scale and `__fdividef(448.0f, amax)` for quantization, using the
+clamped `amax`. A zero row produces zero FP8 codes. O consumes that FP8
+pair and its per-channel FP8 weights and writes BF16 hidden states. The
+operator has no masking, bias, or collective.
 
 ## Upstream compatibility
 
@@ -104,10 +102,15 @@ tile's scales and output are consumed. Compiled occupancy bounds the
 cooperative grid.
 
 On 39 configured tensor CUs, both plans use wave-balanced O tiles and
-shape-dependent row quantization where applicable. For `129 <= M <= 192`,
-one 192-row Wv tile covers M in each group, two warps quantize each row, and
-O covers its 5,120 columns in one wave of 37 narrow 128-column tiles and
-two wide 192-column tiles.
+shape-dependent row quantization where applicable. For `385 <= M <= 448`,
+the two Wv row tiles publish their progress separately, so each O row tile
+can start once its own FP8 rows and scales are ready. The tuned plan
+specializes the full tiles at `M=448`.
+
+The tuned plan keeps Wv results in registers before row quantization for
+`17 <= M <= 256` and `M=384`. At `M=224, 256, 384`, it starts prefetching
+O weights before quantization completes. At `M=512`, it distributes both O
+row tiles across the 39 CTAs.
 
 Set `DG_V41F_WV_O_GENERAL=1` to disable additional tuned tile and schedule
 overrides. Use the default HGCC JIT on the validated M890 SDK. HGRTC on that
