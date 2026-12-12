@@ -550,13 +550,14 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     const bool fp8 = dtype == torch::kFloat8_e4m3fn;
     // One warp can issue both loads when B dominates and M spans one warp.
     const bool wide_b = fp8 && !register_rows && block_m == warp_m && block_n >= 8 * block_m;
+    const bool compact_m = m_tiles <= 2LL * grid.x;
     const BatchGemmPolicy policy{
         .single_loader = prefer_single_aiu_loader(block_m, block_n) || wide_b || stripe_rows != 0,
         .single_m_tile = tune_bf16_einsum && m_tiles == 1 && groups * n_tiles <= grid.x,
         .stripe_rows = stripe_rows,
         // Traverse M first when several M tiles can reuse each B tile.
         .m_first = fp8 && !kPerTokenOutput && is_ppu1v5_device() && n_tiles > 1 &&
-                   m_tiles >= 2 * n_tiles && m_tiles <= 2LL * grid.x,
+                   m_tiles >= 2 * n_tiles && compact_m,
     };
 
     // Overlap the next tile's prologue with BF16 writeback on a persistent grid.
@@ -577,13 +578,18 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         .register_rows = register_rows,
         .policy = policy};
 
-    // Use spare CTA slots to drop one 16-row MMA fragment per M warp.
-    const int short_m = block_m - 16 * (block_m / warp_m);
-    if (overlap_prologue && !policy.m_first && short_m > 0 && columns <= grid.x &&
-        m_tiles > 2 && m_tiles < 2 * n_tiles) {
+    // Short tiles also traverse M first. Keep N-first traversal for long M sweeps.
+    if (overlap_prologue && compact_m && warp_m > 16 && columns <= grid.x) {
+        const int fragment_m = 16 * (block_m / warp_m);
         const auto capacity = ceil_div<int64_t>(work, grid.x) * grid.x;
-        args.policy.short_m = short_m;
-        args.policy.short_only = ceil_div<int64_t>(m, short_m) * columns <= capacity;
+        const auto fragments = ceil_div<int64_t>(m, fragment_m) * columns;
+        // Keep the column traversal for short M sweeps. Otherwise split only if
+        // every CTA can save at least one 16-row MMA fragment per M warp.
+        const bool short_sweep = m_tiles > 2 && m_tiles < 2 * n_tiles;
+        if (short_sweep || capacity * (warp_m / 16) - fragments >= grid.x) {
+            args.policy.short_m = block_m - fragment_m;
+            args.policy.short_only = ceil_div<int64_t>(m, args.policy.short_m) * columns <= capacity;
+        }
     }
 
     const auto& code = Runtime::generate(args);
