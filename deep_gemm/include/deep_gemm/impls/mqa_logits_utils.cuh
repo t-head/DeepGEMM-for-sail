@@ -4,7 +4,6 @@
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/impls/mqa_logits_types.cuh>
 #include <deep_gemm/common/utils_cutlass3.cuh>
-#include <deep_gemm/common/profiling_interface.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/cvt.cuh>
 
@@ -540,6 +539,27 @@ __forceinline__ __device__ void warp_interleave_end(int warp_group_id, int threa
             __ppu_barrier_sync(5, thread_count, 0);
         }
     }
+}
+
+// TC02 BF16 head reduction shared by wide FP4 DSA (kRounds=4, kPairs=1) and Q4 sparse MQA (kRounds=2, kPairs=1/2).
+template <int kRounds, int kPairs = 1>
+__forceinline__ __device__ void tc02_reduce_bf16(
+        const uint32_t (&cvt)[kPairs][4 * kRounds], const uint32_t (&tc_w)[2 * kRounds],
+        uint32_t (&lo)[kPairs], uint32_t (&hi)[kPairs]) {
+    #pragma unroll
+    for (int p = 0; p < kPairs; ++p)
+        lo[p] = hi[p] = 0u;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    #pragma unroll
+    for (int i = 0; i < kRounds; ++i)
+        #pragma unroll
+        for (int p = 0; p < kPairs; ++p)
+            cute::PPU0015_16x8x16_BF16BF16BF16BF16_TN::fma(
+                lo[p], hi[p], cvt[p][4 * i], cvt[p][4 * i + 1], cvt[p][4 * i + 2], cvt[p][4 * i + 3],
+                tc_w[2 * i], tc_w[2 * i + 1], lo[p], hi[p]);
+#else
+    (void)cvt; (void)tc_w;
+#endif
 }
 
 } // namespace deep_gemm

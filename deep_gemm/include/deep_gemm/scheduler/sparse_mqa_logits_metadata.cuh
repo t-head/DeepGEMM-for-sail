@@ -92,7 +92,8 @@ __device__ __forceinline__ uint32_t cta_exclusive_sum_u32(const uint32_t value, 
 
 // Divide `total` KV splits evenly across grid slots, then cut each range at Q-block boundaries.
 // `smem_max_entries[kNumSlots]` is per-thread scratch for the wave-count reduction.
-template <uint32_t kNumKVBlocksPerSplit, uint32_t kNumSlots, uint32_t kNumThreads, bool kIsPaged = false>
+template <uint32_t kNumKVBlocksPerSplit, uint32_t kNumSlots, uint32_t kNumThreads,
+          bool kIsPaged = false, uint32_t kQ = kBlockQ>
 __device__ __forceinline__ uint32_t build_balanced_schedule(
     ScheduleEntry* schedule_entries, const KVSplit<kNumKVBlocksPerSplit>* kv_splits,
     const QBlockInfo* q_block_infos, const uint32_t num_q_tokens, const uint32_t total_kv_splits,
@@ -113,11 +114,14 @@ __device__ __forceinline__ uint32_t build_balanced_schedule(
             (static_cast<uint64_t>(total_kv_splits) * (slot + 1) + kNumSlots - 1) / kNumSlots);
         while (kv_split_idx < kv_split_end) {
             const auto& split_header = kv_splits[kv_split_idx].header;
-            const uint32_t q_token_base = split_header.q_token_base;
+            const uint32_t q_token_base = kQ == kBlockQFP4
+                ? (split_header.q_token_base & kQTokenBaseMaskQ4) : split_header.q_token_base;
             const QBlockInfo q_block_info = q_block_infos[q_token_base];
             const uint32_t entry_kv_split_end = min(kv_split_end, q_block_info.kv_split_base + q_block_info.num_kv_splits);
             uint32_t num_q_block_tokens;
-            if constexpr (kIsPaged) {
+            if constexpr (kQ == kBlockQFP4) {
+                num_q_block_tokens = split_header.q_token_base >> kNumQTokensShiftQ4;
+            } else if constexpr (kIsPaged) {
                 // This sentinel denotes an unpaired Q, not an empty second context.
                 // It preserves request boundaries even when the entry starts mid-pair.
                 num_q_block_tokens = split_header.q1_slot_base == kInvalidSparseSlot ? 1u : kBlockQ;
@@ -148,8 +152,81 @@ __device__ __forceinline__ uint32_t build_balanced_schedule(
     return num_waves;
 }
 
+// Merge-path union of two sorted SMEM u32 arrays into per-thread register buffer `local[]`.
+template <uint32_t kNumThreads, uint32_t kPerThr>
+__device__ __forceinline__ uint32_t merge_smem_to_local(
+    const uint32_t* sa, uint32_t na, const uint32_t* sb, uint32_t nb,
+    uint32_t* warp_sums, uint32_t tid, uint32_t (&local)[kPerThr], uint32_t& cnt, uint32_t& base) {
+    constexpr uint32_t kPresent = 1u << (kNumSparseSlotBits - 1);
+    const uint32_t total = na + nb;
+    const uint32_t mb = tid * total / kNumThreads;
+    const uint32_t me = (tid + 1u) * total / kNumThreads;
+    uint32_t lo = max(mb, nb) - nb, hi = min(mb, na);
+    while (lo < hi) {
+        const uint32_t ma = (lo + hi) >> 1;
+        const uint32_t mb_idx = mb - ma;
+        if (mb_idx > 0u && ma < na && sb[mb_idx - 1u] >= sa[ma]) lo = ma + 1u;
+        else hi = ma;
+    }
+    uint32_t ia = lo, ib = mb - lo, rem = me - mb;
+    cnt = 0u;
+    if (rem > 0u && ia > 0u && ib < nb && sa[ia - 1u] == sb[ib]) {
+        ++ib;
+        --rem;
+    }
+    for (uint32_t k = 0u; k < kPerThr && rem > 0u; ++k) {
+        const uint32_t va = ia < na ? sa[ia] : ~0u;
+        const uint32_t vb = ib < nb ? sb[ib] : ~0u;
+        const bool in_a = va <= vb, in_b = vb <= va;
+        const bool eat_b = in_b && rem > static_cast<uint32_t>(in_a);
+        local[cnt++] = (ia | (in_a ? kPresent : 0u)) | ((ib | (in_b ? kPresent : 0u)) << 16);
+        ia += in_a;
+        ib += eat_b;
+        rem -= static_cast<uint32_t>(in_a) + static_cast<uint32_t>(eat_b);
+    }
+    uint32_t merged = 0u;
+    base = cta_exclusive_sum_u32<kNumThreads>(cnt, warp_sums, merged);
+    return merged;
+}
+
+template <uint32_t kNumThreads, uint32_t kNumMaxBlocksCap>
+__device__ __forceinline__ uint32_t merge_global_pair(
+    const uint32_t* ra, uint32_t na, const uint32_t* rb, uint32_t nb, uint32_t* buf_ab,
+    uint32_t* out_slots, uint32_t* out_keys, uint32_t* warp_sums, uint32_t tid) {
+    constexpr uint32_t kPresent = 1u << (kNumSparseSlotBits - 1);
+    constexpr uint32_t kMask = kPresent - 1u;
+    if (na + nb == 0u) return 0u;
+    if (nb == 0u || na == 0u) {
+        const uint32_t n = nb == 0u ? na : nb, sh = nb == 0u ? 0u : 16u;
+        const uint32_t* r = nb == 0u ? ra : rb;
+        for (uint32_t i = tid; i < n; i += kNumThreads) {
+            out_slots[i] = (i | kPresent) << sh;
+            out_keys[i] = __ldg(r + i);
+        }
+        __syncthreads();
+        return n;
+    }
+    uint32_t* sa = buf_ab;
+    uint32_t* sb = buf_ab + kNumMaxBlocksCap;
+    for (uint32_t i = tid; i < na; i += kNumThreads) sa[i] = __ldg(ra + i);
+    for (uint32_t i = tid; i < nb; i += kNumThreads) sb[i] = __ldg(rb + i);
+    __syncthreads();
+    constexpr uint32_t kPerThr = (2u * kNumMaxBlocksCap + kNumThreads - 1u) / kNumThreads;
+    uint32_t local[kPerThr], cnt, base;
+    const uint32_t merged = merge_smem_to_local<kNumThreads, kPerThr>(
+        sa, na, sb, nb, warp_sums, tid, local, cnt, base);
+    for (uint32_t k = 0u; k < cnt; ++k) {
+        const uint32_t p = local[k];
+        out_slots[base + k] = p;
+        out_keys[base + k] = (p & kPresent) ? sa[p & kMask] : sb[(p >> 16) & kMask];
+    }
+    __syncthreads();
+    return merged;
+}
+
 template <uint32_t kNumThreads, uint32_t kNumMaxBlocksCap, uint32_t kNumSlots,
-          uint32_t SPARSE_BLOCK_KV, bool kUseUnalignedKs, bool kIsPaged, uint32_t PAGE_KV>
+          uint32_t SPARSE_BLOCK_KV, bool kUseUnalignedKs, bool kIsPaged, uint32_t PAGE_KV,
+          uint32_t kQ = kBlockQ>
 __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     const uint32_t num_q_tokens, const uint32_t num_kv_tokens,
     const uint32_t* cu_seq_len_k_start, const uint32_t* cu_seq_len_k_end,
@@ -158,11 +235,13 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     const uint32_t* indices,
     const uint32_t* sparse_kv_block_indices, const uint32_t num_max_sparse_blocks,
     uint8_t* metadata, uint8_t* workspace) {
+    constexpr bool kIsQ4 = (kQ == kBlockQFP4);
     constexpr uint32_t kNumKVBlocksPerSplit = kSplitKV / SPARSE_BLOCK_KV;
     constexpr uint32_t kNumMergedBlocksCap = kBlockQ * kNumMaxBlocksCap;
     constexpr uint32_t kNumKVBlocksPerThread = (kNumMergedBlocksCap + kNumThreads - 1) / kNumThreads;
     DG_STATIC_ASSERT(not kIsPaged or (PAGE_KV > 0 and PAGE_KV % SPARSE_BLOCK_KV == 0), "Invalid page shape");
     DG_STATIC_ASSERT(not kIsPaged or not kUseUnalignedKs, "Paged sparse MQA does not use ks");
+    DG_STATIC_ASSERT(not kIsQ4 or not kUseUnalignedKs, "Q4 sparse MQA requires aligned ks");
 
     const uint32_t tid = threadIdx.x;
 
@@ -179,11 +258,13 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     __shared__ struct {
         uint32_t q_token_base;
         uint32_t num_q_tokens;
-        uint32_t num_kv_blocks[kBlockQ];
+        uint32_t num_kv_blocks[kQ];
         uint32_t kv_split_base;
+        uint32_t contig;
+        uint32_t base0;
     } q_block;
 
-    uint32_t q_token_idx = blockIdx.x * (kIsPaged ? 1u : kBlockQ);
+    uint32_t q_token_idx = blockIdx.x * (kIsPaged ? 1u : kQ);
     // The first warp caches the previous claim's run start. Claims increase
     // monotonically within each CTA; no state survives a launch/graph replay.
     uint32_t cached_q_token_idx = 0;
@@ -218,7 +299,7 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
                         request_q_token_base = cached_request_q_token_base;
                     cached_q_token_idx = q_token_idx;
                     cached_request_q_token_base = request_q_token_base;
-                    if ((q_token_idx - request_q_token_base) % kBlockQ != 0) {
+                    if ((q_token_idx - request_q_token_base) % kQ != 0) {
                         if (tid == 0) {
                             q_block_infos[q_token_idx] = QBlockInfo(0, 0);
                             q_token_idx = gridDim.x + atomic_add_relaxed_global_u32(&workspace_state->next_q_offset, 1u);
@@ -227,14 +308,20 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
                         continue;
                     }
                     if (tid == 0) {
-                        const uint32_t num_q_block_tokens = q_token_idx + 1 < num_q_tokens and
-                            indices[q_token_idx + 1] == request_idx ? kBlockQ : 1;
+                        uint32_t num_q_block_tokens = 1u;
+                        #pragma unroll
+                        for (uint32_t k = 1u; k < kQ; ++k) {
+                            if (num_q_block_tokens == k and q_token_idx + k < num_q_tokens and
+                                indices[q_token_idx + k] == request_idx)
+                                ++num_q_block_tokens;
+                        }
                         q_block.q_token_base = q_token_idx;
                         q_block.num_q_tokens = num_q_block_tokens;
-                        q_block.num_kv_blocks[0] = min(num_max_sparse_blocks,
-                            math::ceil_div(context_lens[q_token_idx], SPARSE_BLOCK_KV));
-                        q_block.num_kv_blocks[1] = num_q_block_tokens == kBlockQ ? min(num_max_sparse_blocks,
-                            math::ceil_div(context_lens[q_token_idx + 1], SPARSE_BLOCK_KV)) : 0;
+                        #pragma unroll
+                        for (uint32_t k = 0u; k < kQ; ++k) {
+                            q_block.num_kv_blocks[k] = k < num_q_block_tokens ? min(num_max_sparse_blocks,
+                                math::ceil_div(context_lens[q_token_idx + k], SPARSE_BLOCK_KV)) : 0u;
+                        }
                     }
                     break;
                 }
@@ -242,7 +329,7 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
         } else if (tid == 0) {
             q_block.num_q_tokens = 0;
             while (q_token_idx < num_q_tokens) {
-                uint32_t num_q_block_tokens = min(kBlockQ, num_q_tokens - q_token_idx);
+                uint32_t num_q_block_tokens = min(kQ, num_q_tokens - q_token_idx);
                 const auto get_num_kv_blocks = [&](const uint32_t q_idx) {
                     const uint32_t kv_begin = min(cu_seq_len_k_start[q_idx], num_kv_tokens);
                     const uint32_t kv_end = max(kv_begin, min(cu_seq_len_k_end[q_idx], num_kv_tokens));
@@ -252,8 +339,9 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
                 };
                 q_block.q_token_base = q_token_idx;
                 q_block.num_q_tokens = num_q_block_tokens;
-                q_block.num_kv_blocks[0] = get_num_kv_blocks(q_token_idx);
-                q_block.num_kv_blocks[1] = num_q_block_tokens == kBlockQ ? get_num_kv_blocks(q_token_idx + 1) : 0;
+                #pragma unroll
+                for (uint32_t k = 0u; k < kQ; ++k)
+                    q_block.num_kv_blocks[k] = k < num_q_block_tokens ? get_num_kv_blocks(q_token_idx + k) : 0u;
                 break;
             }
         }
@@ -263,6 +351,159 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
         if (num_q_block_tokens == 0)
             break;
         const uint32_t q_token_base = q_block.q_token_base;
+        uint32_t num_merged_kv_blocks = 0u;
+        uint32_t num_kv_splits_in_q_block = 0u;
+
+        if constexpr (kIsQ4) {
+            constexpr uint32_t kHalfB = kNumKVBlocksPerSplit / 2u;
+            constexpr bool kHalfOk = not kIsPaged or (PAGE_KV >= kSplitKV / 2u);
+            constexpr uint32_t kPresent = 1u << (kNumSparseSlotBits - 1);
+            constexpr uint32_t kMask = kPresent - 1u;
+
+            const uint32_t n0 = q_block.num_kv_blocks[0], n1 = q_block.num_kv_blocks[1];
+            const uint32_t n2 = q_block.num_kv_blocks[2], n3 = q_block.num_kv_blocks[3];
+            if (n0 + n1 + n2 + n3 == 0u) {
+                if (tid == 0u)
+                    q_block_infos[q_token_base] = QBlockInfo(0u, 0u);
+            } else {
+                const uint32_t* r0 = sparse_kv_block_indices + static_cast<uint64_t>(q_token_base) * num_max_sparse_blocks;
+                const uint32_t* r1 = r0 + num_max_sparse_blocks;
+                const uint32_t* r2 = r1 + num_max_sparse_blocks;
+                const uint32_t* r3 = r2 + num_max_sparse_blocks;
+                const uint32_t* bt_row = kIsPaged ? (block_table + static_cast<uint64_t>(q_token_base) * block_table_stride) : nullptr;
+                constexpr uint32_t kChunk = 2u * kNumMaxBlocksCap;
+                DG_STATIC_ASSERT(kChunk % kNumKVBlocksPerSplit == 0u, "Q4 chunk must align to split size");
+                uint32_t* buf_ab    = smem_dynamic;
+                uint32_t* m01_slots = smem_dynamic + kChunk;
+                uint32_t* m01_keys  = m01_slots + 2u * kNumMaxBlocksCap;
+                uint32_t* m23_slots = m01_keys  + 2u * kNumMaxBlocksCap;
+                uint32_t* m23_keys  = m23_slots + 2u * kNumMaxBlocksCap;
+
+                constexpr uint32_t kBpp = kIsPaged ? (PAGE_KV / SPARSE_BLOCK_KV) : 1u;
+                auto to_phys = [&](uint32_t logical) -> uint32_t {
+                    if constexpr (kIsPaged)
+                        return __ldg(bt_row + logical / kBpp) * kBpp + (logical % kBpp);
+                    return logical * SPARSE_BLOCK_KV;
+                };
+                auto is_contig = [](uint32_t lo, uint32_t hi, uint32_t cnt) -> bool {
+                    return hi == lo + cnt - 1u && (!kIsPaged || (lo / kBpp) == (hi / kBpp));
+                };
+                auto write_hdr = [&](KVSplitHeader& hdr, uint32_t nb, uint32_t k0, uint32_t kh0_end,
+                                     uint32_t kh1_beg, uint32_t kend, uint32_t q01_sb, uint32_t q23_sb) {
+                    const bool cf = (nb == kNumKVBlocksPerSplit) && is_contig(k0, kend, nb);
+                    const bool h0 = kHalfOk && !cf && nb >= kHalfB && is_contig(k0, kh0_end, kHalfB);
+                    const bool h1 = kHalfOk && !cf && nb == kNumKVBlocksPerSplit && is_contig(kh1_beg, kend, kHalfB);
+                    hdr.q_token_base = (q_token_base & kQTokenBaseMaskQ4) | (num_q_block_tokens << kNumQTokensShiftQ4);
+                    hdr.packed_num_kv_blocks = nb | (cf ? kContiguousFlag : 0u) |
+                                               (h0 ? kHalf0ContiguousFlag : 0u) | (h1 ? kHalf1ContiguousFlag : 0u);
+                    hdr.q0_slot_base = q01_sb;
+                    hdr.q1_slot_base = q23_sb;
+                };
+                auto pack_pair = [&](uint32_t p, uint32_t b0, uint32_t b1) -> uint32_t {
+                    const uint32_t lo = (p & kPresent) ? ((p & kMask) - b0) : kInvalidSparseSlotQ4;
+                    const uint32_t hi = ((p >> 16) & kPresent) ? (((p >> 16) & kMask) - b1) : kInvalidSparseSlotQ4;
+                    return lo | (hi << 8);
+                };
+                auto alloc_splits = [&](uint32_t merged_len) -> uint32_t {
+                    const uint32_t ns = math::ceil_div(merged_len, kNumKVBlocksPerSplit);
+                    if (tid == 0u) {
+                        q_block.kv_split_base = atomic_add_relaxed_global_u32(&workspace_state->num_kv_splits, ns);
+                        q_block_infos[q_token_base] = QBlockInfo(q_block.kv_split_base, ns);
+                    }
+                    __syncthreads();
+                    return ns;
+                };
+
+                if (tid == 0u) {
+                    const uint32_t b0 = n0 ? __ldg(r0) : (n1 ? __ldg(r1) : (n2 ? __ldg(r2) : __ldg(r3)));
+                    q_block.base0 = b0;
+                    auto row_contig = [&](const uint32_t* r, uint32_t n) {
+                        return n == 0u || (__ldg(r) == b0 && __ldg(r + n - 1u) == b0 + n - 1u);
+                    };
+                    q_block.contig = (row_contig(r0, n0) && row_contig(r1, n1) &&
+                                      row_contig(r2, n2) && row_contig(r3, n3)) ? 1u : 0u;
+                }
+                __syncthreads();
+
+                if (q_block.contig) {
+                    num_merged_kv_blocks = max(max(n0, n1), max(n2, n3));
+                    num_kv_splits_in_q_block = alloc_splits(num_merged_kv_blocks);
+                    const uint32_t sb = q_block.kv_split_base, b0 = q_block.base0;
+                    for (uint32_t idx = tid; idx < num_merged_kv_blocks; idx += kNumThreads) {
+                        const uint32_t s = idx / kNumKVBlocksPerSplit, off = idx % kNumKVBlocksPerSplit;
+                        const uint32_t sp = s * kNumKVBlocksPerSplit, log_id = b0 + idx;
+                        auto& dst = kv_splits[sb + s];
+                        if (off == 0u) {
+                            const uint32_t nb = min(kNumKVBlocksPerSplit, num_merged_kv_blocks - idx);
+                            write_hdr(dst.header, nb, log_id, log_id + kHalfB - 1u, log_id + kHalfB, log_id + nb - 1u,
+                                      (sp < n0 ? sp : 0u) | ((sp < n1 ? sp : 0u) << 16),
+                                      (sp < n2 ? sp : 0u) | ((sp < n3 ? sp : 0u) << 16));
+                        }
+                        dst.kv_block_infos[off].physical_kv_block_idx = to_phys(log_id);
+                        dst.kv_block_infos[off].packed_slot_offsets =
+                            (idx < n0 ? off : kInvalidSparseSlotQ4) | ((idx < n1 ? off : kInvalidSparseSlotQ4) << 8) |
+                            ((idx < n2 ? off : kInvalidSparseSlotQ4) << 16) | ((idx < n3 ? off : kInvalidSparseSlotQ4) << 24);
+                    }
+                } else {
+                    const uint32_t m01_len = merge_global_pair<kNumThreads, kNumMaxBlocksCap>(
+                        r0, n0, r1, n1, buf_ab, m01_slots, m01_keys, warp_sums, tid);
+                    const uint32_t m23_len = (n2 + n3) ? merge_global_pair<kNumThreads, kNumMaxBlocksCap>(
+                        r2, n2, r3, n3, buf_ab, m23_slots, m23_keys, warp_sums, tid) : 0u;
+                    auto emit_chunk = [&](uint32_t cbase, uint32_t clen, bool single_pair, uint32_t single_sh) {
+                        const uint32_t sb = q_block.kv_split_base;
+                        auto get_pf = [&](uint32_t li) {
+                            return single_pair ? ((li | kPresent) << single_sh) : buf_ab[li];
+                        };
+                        auto fkey = [&](uint32_t pf) {
+                            return (pf & kPresent) ? m01_keys[pf & kMask] : m23_keys[(pf >> 16) & kMask];
+                        };
+                        for (uint32_t li = tid; li < clen; li += kNumThreads) {
+                            const uint32_t gi = cbase + li, s = gi / kNumKVBlocksPerSplit, off = gi % kNumKVBlocksPerSplit;
+                            const uint32_t pf = get_pf(li), pb = get_pf(li - off);
+                            const uint32_t p01 = (pf & kPresent) ? m01_slots[pf & kMask] : 0u;
+                            const uint32_t p23 = ((pf >> 16) & kPresent) ? m23_slots[(pf >> 16) & kMask] : 0u;
+                            const uint32_t b01 = (pb & kMask) < m01_len ? m01_slots[pb & kMask] : 0u;
+                            const uint32_t b23 = ((pb >> 16) & kMask) < m23_len ? m23_slots[(pb >> 16) & kMask] : 0u;
+                            const uint32_t q0b = b01 & kMask, q1b = (b01 >> 16) & kMask;
+                            const uint32_t q2b = b23 & kMask, q3b = (b23 >> 16) & kMask;
+                            const uint32_t log_id = fkey(pf);
+                            auto& dst = kv_splits[sb + s];
+                            if (off == 0u) {
+                                const uint32_t nb = min(kNumKVBlocksPerSplit, num_merged_kv_blocks - gi);
+                                write_hdr(dst.header, nb, log_id, nb >= kHalfB ? fkey(get_pf(li + kHalfB - 1u)) : 0u,
+                                          nb == kNumKVBlocksPerSplit ? fkey(get_pf(li + kHalfB)) : 0u,
+                                          fkey(get_pf(li + nb - 1u)), q0b | (q1b << 16), q2b | (q3b << 16));
+                            }
+                            dst.kv_block_infos[off].physical_kv_block_idx = to_phys(log_id);
+                            dst.kv_block_infos[off].packed_slot_offsets =
+                                pack_pair(p01, q0b, q1b) | (pack_pair(p23, q2b, q3b) << 16);
+                        }
+                    };
+                    if (m23_len == 0u || m01_len == 0u) {
+                        num_merged_kv_blocks = m23_len == 0u ? m01_len : m23_len;
+                        num_kv_splits_in_q_block = alloc_splits(num_merged_kv_blocks);
+                        emit_chunk(0u, num_merged_kv_blocks, true, m23_len == 0u ? 0u : 16u);
+                    } else {
+                        constexpr uint32_t kPerThr4 = (4u * kNumMaxBlocksCap + kNumThreads - 1u) / kNumThreads;
+                        uint32_t local[kPerThr4], cnt, base;
+                        num_merged_kv_blocks = merge_smem_to_local<kNumThreads, kPerThr4>(
+                            m01_keys, m01_len, m23_keys, m23_len, warp_sums, tid, local, cnt, base);
+                        num_kv_splits_in_q_block = alloc_splits(num_merged_kv_blocks);
+                        for (uint32_t cbase = 0u; cbase < num_merged_kv_blocks; cbase += kChunk) {
+                            const uint32_t clen = min(kChunk, num_merged_kv_blocks - cbase);
+                            for (uint32_t k = 0u; k < cnt; ++k) {
+                                const uint32_t pos = base + k;
+                                if (pos >= cbase && pos < cbase + clen)
+                                    buf_ab[pos - cbase] = local[k];
+                            }
+                            __syncthreads();
+                            emit_chunk(cbase, clen, false, 0u);
+                            __syncthreads();
+                        }
+                    }
+                }
+            }
+        } else {
         const uint32_t num_kv_blocks_in_q0 = q_block.num_kv_blocks[0];
         const uint32_t num_kv_blocks_in_q1 = q_block.num_kv_blocks[1];
 
@@ -335,10 +576,9 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
         DG_DEVICE_ASSERT(num_remaining_inputs == 0);
 
         // Compact merged blocks and reserve their KV-split range
-        uint32_t num_merged_kv_blocks;
         const uint32_t merged_kv_block_base = cta_exclusive_sum_u32<kNumThreads>(
             num_merged_kv_blocks_in_thread, warp_sums, num_merged_kv_blocks);
-        const uint32_t num_kv_splits_in_q_block = math::ceil_div(num_merged_kv_blocks, kNumKVBlocksPerSplit);
+        num_kv_splits_in_q_block = math::ceil_div(num_merged_kv_blocks, kNumKVBlocksPerSplit);
         if (tid == 0) {
             q_block.kv_split_base = num_kv_splits_in_q_block == 0 ? 0 :
                 atomic_add_relaxed_global_u32(&workspace_state->num_kv_splits, num_kv_splits_in_q_block);
@@ -431,11 +671,13 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
             kv_splits[kv_split_idx].kv_block_infos[kv_block_idx_in_split].packed_slot_offsets =
                 q0_slot_offset | (q1_slot_offset << kNumSparseSlotBits);
         }
+        }
 
         // Pad the last split so the main-kernel copy loop stays branch-free
+        const uint32_t kv_split_base_pad = q_block.kv_split_base;
         for (uint32_t padded_idx = num_merged_kv_blocks + tid;
              padded_idx < num_kv_splits_in_q_block * kNumKVBlocksPerSplit; padded_idx += kNumThreads) {
-            auto& pad_block = kv_splits[kv_split_base + padded_idx / kNumKVBlocksPerSplit]
+            auto& pad_block = kv_splits[kv_split_base_pad + padded_idx / kNumKVBlocksPerSplit]
                                        .kv_block_infos[padded_idx % kNumKVBlocksPerSplit];
             pad_block.physical_kv_block_idx = 0;
             pad_block.packed_slot_offsets =
@@ -443,7 +685,7 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
         }
         if (tid == 0) {
             q_token_idx = kIsPaged ? gridDim.x + atomic_add_relaxed_global_u32(&workspace_state->next_q_offset, 1u)
-                                   : q_token_idx + gridDim.x * kBlockQ;
+                                   : q_token_idx + gridDim.x * kQ;
         }
         __syncthreads();
     }
@@ -464,7 +706,7 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     const auto schedule_entries = reinterpret_cast<ScheduleEntry*>(kv_splits + total_kv_splits);
     // At most ceil(total_kv_splits / kNumSlots) entries fit in any column,
     // so padding to num_waves still fits the existing metadata allocation.
-    const uint32_t num_waves = build_balanced_schedule<kNumKVBlocksPerSplit, kNumSlots, kNumThreads, kIsPaged>(
+    const uint32_t num_waves = build_balanced_schedule<kNumKVBlocksPerSplit, kNumSlots, kNumThreads, kIsPaged, kQ>(
         schedule_entries, kv_splits, q_block_infos, num_q_tokens, total_kv_splits, &smem_num_waves,
         smem_max_entries);
     if (tid == 0) {
