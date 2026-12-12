@@ -16,6 +16,7 @@ struct Args {
     uint8_t* y_fp8;
     int32_t *primary_sf, *shared_sf;
     int64_t sf_stride_token, sf_stride_word, shared_sf_stride_word;
+    const __ppu_bfloat16* shared_expert = nullptr;
     __ppu_bfloat16* fn_bf16 = nullptr;
     float* weight_scaled = nullptr;
     uint8_t* y_fp4 = nullptr;
@@ -2192,6 +2193,29 @@ __device__ __forceinline__ void ppu_mega_mhc_prefill_main_device(Args a) {
         const int lane = tid & 31;
         if (warp == 1) cute::cp_async_wait<0>();
         __syncthreads();
+#ifdef DG_MHC_SHARED_ADD
+        {
+            #pragma unroll
+            for (int iter = 0; iter < 2; ++iter) {
+                const int vec_idx = tid + iter * Threads;
+                const int r = vec_idx >> 3;
+                const int g = vec_idx & 7;
+                const int tok = mb * M + r;
+                const uint4 sh_v = (!TailRows || tok < tokens)
+                    ? *reinterpret_cast<const uint4*>(a.shared_expert + int64_t(tok) * H + kb * K + g * 8)
+                    : make_uint4(0, 0, 0, 0);
+                const uint32_t smem_off = uint32_t(r * K + ((g ^ (r & 7)) * 8)) * 2u;
+                uint4 x_v = ld_smem_v4(smem_u32(storage.x_scratch) + smem_off);
+                auto* xp = reinterpret_cast<__ppu_bfloat162*>(&x_v);
+                const auto* sp = reinterpret_cast<const __ppu_bfloat162*>(&sh_v);
+                #pragma unroll
+                for (int pair = 0; pair < 4; ++pair)
+                    xp[pair] = __hadd2(xp[pair], sp[pair]);
+                cutlass::arch::shared_store<16>(smem_u32(storage.x_scratch) + smem_off, &x_v);
+            }
+            __syncthreads();
+        }
+#endif
         if (tid == 0) load_b_pair(storage.weights[1], H + kb * K);
         if (warp == 0) cute::cp_async_fence();
 
@@ -3250,6 +3274,9 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
     __ppu_bfloat16* res_row_base[2];
     __ppu_bfloat16* y_row_base[2];
     const __ppu_bfloat16* x_row_base[2];
+#ifdef DG_MHC_SHARED_ADD
+    const __ppu_bfloat16* shared_row_base[2];
+#endif
     #pragma unroll
     for (int part = 0; part < 2; ++part) {
         const int row = mw * 16 + part * 8 + (lane >> 2);
@@ -3263,6 +3290,9 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             res_row_base[part] = a.new_residual + int64_t(t) * (4 * H);
             y_row_base[part] = a.y + int64_t(t) * H;
             x_row_base[part] = a.x + int64_t(t) * H;
+#ifdef DG_MHC_SHARED_ADD
+            shared_row_base[part] = a.shared_expert + int64_t(t) * H;
+#endif
         } else {
             res_pre[part] = make_float4(0, 0, 0, 0);
             res_post[part] = make_float4(0, 0, 0, 0);
@@ -3271,6 +3301,9 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
             res_row_base[part] = padding + int64_t(t - tokens) * (5 * H);
             y_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
             x_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
+#ifdef DG_MHC_SHARED_ADD
+            shared_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
+#endif
         }
     }
 
@@ -3284,6 +3317,9 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
     // Issue coalesced direct loads of a.x before waiting on residual AIU.
     const int k_off = (lane & 3) * 8;
     uint4 x_preload[2];
+#ifdef DG_MHC_SHARED_ADD
+    uint4 shared_preload[2];
+#endif
     #pragma unroll
     for (int xp = 0; xp < 2; ++xp) {
         const int row = mw * 16 + xp * 8 + (lane >> 2);
@@ -3291,6 +3327,11 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
         x_preload[xp] = (!TailRows || t < tokens)
             ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_base + k_off)
             : make_uint4(0, 0, 0, 0);
+#ifdef DG_MHC_SHARED_ADD
+        shared_preload[xp] = (!TailRows || t < tokens)
+            ? *reinterpret_cast<const uint4*>(shared_row_base[xp] + k_base + k_off)
+            : make_uint4(0, 0, 0, 0);
+#endif
     }
     if constexpr (TileM == 64) {
         if (mw == 0) cute::cp_async_wait<1>();
@@ -3308,7 +3349,16 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
     for (int part = 0; part < 2; ++part) {
         const int row = mw * 16 + part * 8 + (lane >> 2);
         const int off = (TileM == InputRows ? row : row % InputRows) * KSub + (k_off ^ (((row >> 1) & 3) * 8));
-        const uint4 x_cur = x_preload[part];
+        uint4 x_cur = x_preload[part];
+#ifdef DG_MHC_SHARED_ADD
+        {
+            auto* routed_pair = reinterpret_cast<__ppu_bfloat162*>(&x_cur);
+            const auto* shared_pair = reinterpret_cast<const __ppu_bfloat162*>(&shared_preload[part]);
+            #pragma unroll
+            for (int pair = 0; pair < 4; ++pair)
+                routed_pair[pair] = __hadd2(routed_pair[pair], shared_pair[pair]);
+        }
+#endif
         const float* pre_f = reinterpret_cast<const float*>(&res_pre[part]);
         const float* post_f = reinterpret_cast<const float*>(&res_post[part]);
         const float* comb_f = reinterpret_cast<const float*>(res_comb[part]);
@@ -3750,7 +3800,8 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_device(Args a) {
 // overlaps 4-route fn bulk loads with route-3 MMA and next-tile Mix, and runs 1-shot parallel 2-warp/token Norm
 // (sharing one SMEM weight load across 2 tokens per CTA) alongside 1-warp or 2-warp Mix+Sinkhorn.
 template<int H, int S, int Iters, bool TailRows,
-         bool StoreBF16, bool StoreFP8, int SFBlockM, bool PerTokenFP8, bool StoreFP4=false>
+         bool StoreBF16, bool StoreFP8, int SFBlockM, bool PerTokenFP8, bool StoreFP4=false,
+         bool BlockResidualLoad=false>
 __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
     static_assert(H == 5120 && Iters == 20 && S >= 48 && S <= 160,
                   "ppu_mega_mhc_decode_tm64_device expects H=5120, Iters=20, 48<=S<=160");
@@ -3763,7 +3814,7 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
     constexpr int BCubeStride = 24 * 32;
     constexpr int ASwizzle = 1;
     constexpr int PStride = 25;
-    constexpr bool WarpLocalResidual = StoreFP8 && PerTokenFP8;
+    constexpr bool WarpLocalResidual = StoreFP8 && PerTokenFP8 && !BlockResidualLoad;
     constexpr int ResidualRows = WarpLocalResidual ? 16 : TileM;
 
     struct __align__(1024) HighMStorage {
@@ -3831,6 +3882,9 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
     __ppu_bfloat16* res_row_base[2];
     __ppu_bfloat16* y_row_base[2];
     const __ppu_bfloat16* x_row_base[2];
+#ifdef DG_MHC_SHARED_ADD
+    const __ppu_bfloat16* shared_row_base[2];
+#endif
     #pragma unroll
     for (int part = 0; part < 2; ++part) {
         const int row = warp * 16 + part * 8 + (lane >> 2);
@@ -3844,6 +3898,9 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
             res_row_base[part] = a.new_residual + int64_t(t) * (4 * H);
             y_row_base[part] = a.y + int64_t(t) * H;
             x_row_base[part] = a.x + int64_t(t) * H;
+#ifdef DG_MHC_SHARED_ADD
+            shared_row_base[part] = a.shared_expert + int64_t(t) * H;
+#endif
         } else {
             res_pre[part] = make_float4(0, 0, 0, 0);
             res_post[part] = make_float4(0, 0, 0, 0);
@@ -3852,12 +3909,18 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
             res_row_base[part] = padding + int64_t(t - tokens) * (5 * H);
             y_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
             x_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
+#ifdef DG_MHC_SHARED_ADD
+            shared_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
+#endif
         }
     }
 
     float acc[12] = {}, sq[2] = {}, usq[2] = {};
 
     uint4 x_preload[2];
+#ifdef DG_MHC_SHARED_ADD
+    uint4 shared_preload[2];
+#endif
     auto load_x = [&](int k_col) {
         #pragma unroll
         for (int xp = 0; xp < 2; ++xp) {
@@ -3866,6 +3929,11 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
             x_preload[xp] = (!TailRows || t < tokens)
                 ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_col + k_off)
                 : make_uint4(0, 0, 0, 0);
+#ifdef DG_MHC_SHARED_ADD
+            shared_preload[xp] = (!TailRows || t < tokens)
+                ? *reinterpret_cast<const uint4*>(shared_row_base[xp] + k_col + k_off)
+                : make_uint4(0, 0, 0, 0);
+#endif
         }
     };
     if constexpr (WarpLocalResidual) load_x(begin_k * K);
@@ -3886,7 +3954,16 @@ __device__ __forceinline__ void ppu_mega_mhc_decode_tm64_device(Args a) {
         for (int part = 0; part < 2; ++part) {
             const int row = warp * 16 + part * 8 + (lane >> 2);
             const int off = (row % ResidualRows) * K + (k_off ^ (((row >> 1) & 3) * 8));
-            const uint4 x_cur = x_preload[part];
+            uint4 x_cur = x_preload[part];
+#ifdef DG_MHC_SHARED_ADD
+            {
+                auto* routed_pair = reinterpret_cast<__ppu_bfloat162*>(&x_cur);
+                const auto* shared_pair = reinterpret_cast<const __ppu_bfloat162*>(&shared_preload[part]);
+                #pragma unroll
+                for (int pair = 0; pair < 4; ++pair)
+                    routed_pair[pair] = __hadd2(routed_pair[pair], shared_pair[pair]);
+            }
+#endif
             const float* pre_f = reinterpret_cast<const float*>(&res_pre[part]);
             const float* post_f = reinterpret_cast<const float*>(&res_post[part]);
             const float* comb_f = reinterpret_cast<const float*>(res_comb[part]);
@@ -4756,6 +4833,24 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
         for(int kb=begin;kb<end;++kb) {
             cute::AiuDesc dr;dr.dim_h=tokens;dr.dim_w=H;dr.stride_w=4*H;
             cute::AiuDesc dx;dx.dim_h=tokens;dx.dim_w=H;dx.stride_w=H;
+#ifdef DG_MHC_SHARED_ADD
+            // Issue the shared-expert reads while the routed/residual tile is in flight.
+            uint4 shared_pre[2][2] = {};
+            #pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int row = mb * M + warp * 16 + part * 8 + lane / 4;
+                const int col = kb * K + (lane % 4) * LaneK;
+                if (FullRows || row < tokens) {
+                    #pragma unroll
+                    for (int half = 0; half < Copies; ++half) {
+                        auto& v = shared_pre[part][half];
+                        asm volatile("ppu.ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                            : "l"(a.shared_expert + int64_t(row) * H + col + half * 8));
+                    }
+                }
+            }
+#endif
             uint4 delayed_u[Copies];
             uint4 x_preload[2][Copies];
             if constexpr (QuadWeight) {
@@ -4875,6 +4970,14 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             for(int j=0;j<4;++j)
                                 packed[j]=old_preload[j][half];
                             packed[4]=x_preload[part][half];
+#ifdef DG_MHC_SHARED_ADD
+                            // Round the sum to BF16 before applying the post coefficients.
+                            auto* routed_pair = reinterpret_cast<__ppu_bfloat162*>(&packed[4]);
+                            const auto* shared_pair = reinterpret_cast<const __ppu_bfloat162*>(&shared_pre[part][half]);
+                            #pragma unroll
+                            for (int pair = 0; pair < 4; ++pair)
+                                routed_pair[pair] = __hadd2(routed_pair[pair], shared_pair[pair]);
+#endif
                             #pragma unroll
                             for(int z=0;z<8;z+=2) {
                             float old[5][2];
@@ -4986,6 +5089,17 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                             #pragma unroll
                             for(int half=0;half<2;++half) packed[j][half]=*reinterpret_cast<uint4*>(inputs[j]+(offset^(half*8)));
                         }
+#ifdef DG_MHC_SHARED_ADD
+                        // Match the BF16 add before applying the FP32 post coefficients.
+                        #pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            auto* routed = reinterpret_cast<__ppu_bfloat162*>(&packed[4][half]);
+                            const auto* shared = reinterpret_cast<const __ppu_bfloat162*>(&shared_pre[part][half]);
+                            #pragma unroll
+                            for (int pair = 0; pair < 4; ++pair)
+                                routed[pair] = __hadd2(routed[pair], shared[pair]);
+                        }
+#endif
                         float4 coeff_vec[6];
                         #pragma unroll
                         for(int j=Shifted?0:1;j<6;++j) coeff_vec[j]=*reinterpret_cast<const float4*>(storage.coeff[row]+j*4);
@@ -5057,6 +5171,18 @@ __device__ __forceinline__ void ppu_mega_mhc_device(Args a) {
                         #pragma unroll
                         for(int half=0;half<2;++half) packed[j][half]=*reinterpret_cast<uint4*>(inputs[j]+(offset^(half*8)));
                     }
+#ifdef DG_MHC_SHARED_ADD
+                    if (FullRows || t < tokens) {
+                        #pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            auto* routed = reinterpret_cast<__ppu_bfloat162*>(&packed[4][half]);
+                            const auto* shared = reinterpret_cast<const __ppu_bfloat162*>(&shared_pre[part][half]);
+                            #pragma unroll
+                            for (int pair = 0; pair < 4; ++pair)
+                                routed[pair] = __hadd2(routed[pair], shared[pair]);
+                        }
+                    }
+#endif
                     float old[5][16];
                     #pragma unroll
                     for(int j=0;j<5;++j) {

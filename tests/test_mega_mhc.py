@@ -510,6 +510,42 @@ def check_per_token_fp8_boundaries(hidden=5120):
             assert_bitwise_equal(y_fp8, ref_fp8, f'Boundary FP8 ({sf_layout}, M={tokens})')
 
 
+@torch.no_grad()
+def test_shared_expert_graph(tokens_list=(1, 4, 8, 16, 24, 32, 48, 63, 64, 96, 97, 128, 144, 192,
+                                          255, 256, 257, 384, 512, 1024, 2048, 4096),
+                             layouts=('bf16', 'col', 'token', 'token_fp4')):
+    if torch.cuda.get_device_capability() != (8, 9):
+        return
+    assert deep_gemm._C.mega_mhc_supports_shared_expert
+    assert deep_gemm._C.mega_mhc_supports_shared_expert_256
+    for tokens in tokens_list:
+        for layout in layouts:
+            inputs, fused, _ = make_case(tokens=tokens, sf_layout=layout)
+            _, reference, _ = make_case(tokens=tokens, sf_layout=layout)
+            x = inputs['x']
+            shared = torch.randn_like(x)
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                deep_gemm.mega_mhc(**inputs, shared_expert=shared, **fused)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    deep_gemm.mega_mhc(**inputs, shared_expert=shared, **fused)
+            torch.cuda.current_stream().wait_stream(stream)
+            for sign in (-1, 1):
+                shared.normal_()
+                inputs['residual'][0, :, :4] = 0
+                inputs['post_mix'][0] = 1
+                x[0, :4] = sign
+                shared[0, :4] = x.new_tensor([2**-8, 3*2**-8, -sign, -2**-8])
+                graph.replay()
+                deep_gemm.mega_mhc(**dict(inputs, x=x + shared), **reference)
+                for name, expected in logical_outputs(reference).items():
+                    assert torch.isfinite(expected.float()).all()
+                    assert torch.equal(fused[name].contiguous().view(torch.uint8),
+                                       expected.contiguous().view(torch.uint8)), (tokens, layout, name)
+
+
 def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
     arch = torch.cuda.get_device_capability()
     if mode in (None, 'shifted') and sf_layout in (None, 'bf16'):
@@ -551,6 +587,8 @@ if __name__ == '__main__':
         parser.error('--store-bf16=0 requires an FP8 --sf-layout')
     print('device', torch.cuda.get_device_name(), 'visible', torch.cuda.device_count(), flush=True)
     if args.tokens is None:
+        if args.mode in (None, 'shifted') and args.sf_layout is None:
+            test_shared_expert_graph()
         test_mega_mhc(benchmark=args.benchmark, sf_layout=args.sf_layout, store_bf16=args.store_bf16, mode=args.mode)
     else:
         mode = args.mode or 'shifted'
