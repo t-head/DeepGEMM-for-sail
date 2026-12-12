@@ -247,9 +247,10 @@ static MegaMoEL1Config get_l1_config(
 
 // M890P EP8 decode uses the same M tile and CTA size for the two projections.
 // K is in packed bytes. Both projections overlay their shared storage.
-static MegaMoEL1Config get_fp4_decode_config(int tokens, int num_sms) {
-    const bool small = tokens <= 128;
-    const int bm = small ? 32 : 64, stages = small ? 2 : 3;
+static MegaMoEL1Config get_fp4_decode_config(const MegaMoEL1Config& base) {
+    const int bm = base.block_m;
+    const bool small = bm == 32;
+    const int stages = small ? 2 : 3;
     const int bn = 256, bk = 64, wm = 32, wn = 64;
     const int up = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
         stages, bm, bn, wm, wn, bk, 4608, false, true));
@@ -260,7 +261,7 @@ static MegaMoEL1Config get_fp4_decode_config(int tokens, int num_sms) {
     // instead of sixteen. The last panel has no trailing padding.
     const int saved = small ? 0 : (stages * (bn / 64) - 1) * 8 * static_cast<int>(sizeof(uint16_t));
     const int smem = std::max(std::max(up, down) - saved, scatter);
-    return {{num_sms, bm, bn, bk, wm, wn, stages, smem},
+    return {{base.num_sms, bm, bn, bk, wm, wn, stages, smem},
             small ? 6 : 4, aligned_copy_ktpf(2560, bk)};
 }
 

@@ -357,8 +357,10 @@ static void sm89_fp4_fp4_mega_moe(
                 activation == GatedActivation::SwiGLU && std::isfinite(activation_clamp) && fast_math &&
                 !l1_replicas.weights && !l2_replicas.weights && is_bf16x8_aligned(y.data_ptr()) &&
                 !l2_args.launch_info.wide_offsets && num_max_tokens_per_rank >= 16 &&
-                num_tokens > 0 && num_tokens <= 256 && l1_config.num_sms == 39) {
-                const auto tile = get_fp4_decode_config(num_tokens, l1_config.num_sms);
+                num_tokens > 0 && num_tokens <= 256 && l1_config.num_sms == 39 &&
+                l1_config.block_m == l2_config.block_m &&
+                (l1_config.block_m == 32 || l1_config.block_m == 64)) {
+                const auto tile = get_fp4_decode_config(l1_config);
                 scheduler.num_copy_blocks = tile.copy_blocks;
                 auto up = make_linear1_args<8, GatedActivation::SwiGLU>(
                     l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
