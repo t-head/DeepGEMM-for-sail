@@ -4,6 +4,7 @@
 #include "../../utils/layout.hpp"
 #include <limits>
 #include <string_view>
+#include <utility>
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/layout/mega_moe.cuh>
 #include <deep_gemm/scheduler/sm89_mega_moe.cuh>
@@ -80,6 +81,16 @@ public:
         int shared_bm_override = 0;
         int32_t* shared_control = nullptr;
         SharedParams shared_params{};
+
+        // Small decode tiles double M and halve N. At BM128, the original
+        // 128x256 FP8 tile already fits four BK64 stages in 96 KiB.
+        auto shared_tile() const {
+            const auto& info = launch_info;
+            if (native_decode && info.block_m < 128)
+                return std::make_pair(2 * info.block_m, info.block_n / 2);
+            const int bm = shared_bm_override ? shared_bm_override : (info.warp_pipeline ? 256 : info.block_m);
+            return std::make_pair(bm, info.block_n);
+        }
     };
 
     static std::string generate_impl(const Args& a) {
@@ -94,9 +105,7 @@ public:
                 Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU";
         std::string shared_type;
         if (a.shared_n) {
-            const int shared_m = a.native_decode ? 2 * info.block_m :
-                (a.shared_bm_override ? a.shared_bm_override : (info.warp_pipeline ? 256 : info.block_m));
-            const int shared_n = a.native_decode ? info.block_n / 2 : info.block_n;
+            const auto [shared_m, shared_n] = a.shared_tile();
             shared_type = fmt::format(R"(
 using SharedKernel = deep_gemm::MegaMoESharedFP8<{}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}>;
 static_assert(sizeof(SharedKernel::Params) == {});
@@ -306,21 +315,21 @@ static void launch_linear1(
                 args.launch_info.k_tiles_per_flag = args.launch_info.k / config.block_k;
             if (Ranks == 8 && num_experts_per_rank == 48 && num_topk == 6 &&
                 args.shared_n == 4608 && args.shared_k == 5120 && num_tokens <= 512 &&
-                (config.block_m == 32 || config.block_m == 64) && config.block_n == 256 &&
-                config.block_k == 64 && config.num_stages == 3 &&
-                config.warp_m == 32 && config.warp_n == 64 && !replicas.weights) {
-                // Doubling M and halving N preserves the routed CTA's warp count.
-                // Reuse the native four-stage FP8 pipeline without growing the
-                // routed SMEM allocation (48/64 KiB for BM64/BM128).
-                args.native_decode = num_tokens > 32 && num_tokens <= 256 &&
+                config.block_n == 256 && config.block_k == 64 && config.num_stages == 3 &&
+                config.warp_n == 64 && !replicas.weights) {
+                const bool small = (config.block_m == 32 || config.block_m == 64) && config.warp_m == 32;
+                const bool wide = config.block_m == 128 && config.warp_m == 64;
+                args.native_decode = ((small && num_tokens > 32 && num_tokens <= 256) ||
+                                      (wide && num_tokens > 384)) &&
                     kind == GatedActivation::SwiGLU && fast_math &&
                     get_env<int>("DG_MEGAMOE_DECODE_L1_NATIVE", 0) != 0;
-                args.compact_shared = args.native_decode || get_env<int>("DG_MEGAMOE_DECODE_L1_COMPACT", 0) != 0;
+                args.compact_shared = args.native_decode ||
+                    (small && get_env<int>("DG_MEGAMOE_DECODE_L1_COMPACT", 0) != 0);
             }
+            const auto [shared_m, shared_n] = args.shared_tile();
             const int shared_bk = args.compact_shared ? 64 : 128;
-            const int shared_bytes = args.native_decode
-                ? (2 * config.block_m + config.block_n / 2) * shared_bk * 4
-                : (config.block_m + config.block_n) * shared_bk * (native_shared_l1 ? 4 : 2);
+            const int shared_stages = (args.native_decode || native_shared_l1) ? 4 : 2;
+            const int shared_bytes = (shared_m + shared_n) * shared_bk * shared_stages;
             args.launch_args.smem_size = std::max(args.launch_args.smem_size, shared_bytes);
         }
         args.split_sync = split_sync;
