@@ -136,10 +136,11 @@ static_assert(SharedKernel::SharedStorageSize <= {});
         int lookahead = warp_quant ? get_env<int>("DG_MEGAMOE_PREFILL_L1_LOOKAHEAD", 0) : 0;
         if (lookahead == 3 && info.k_tiles_per_flag != info.k / info.block_k)
             lookahead = 2;
-        // The merged fringe shares the full tile's scale publication and
-        // requires both adjacent input blocks to be ready in one stripe.
-        const bool merge_tail16 = trim_l1 && lookahead == 3 && a.shared_params.rows >= 2048 &&
-            get_env<int>("DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16", 0) != 0;
+        // One or two full W1 tiles can each absorb up to 16 extra rows.
+        // Splitting a fringe requires two full tiles for the same expert.
+        const int merge_tail16 = trim_l1 && lookahead == 3 && a.shared_params.rows >= 2048
+            ? get_env<int>("DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16", 0) : 0;
+        const bool split_tail = merge_tail16 == 2 && a.shared_params.rows >= 4096;
         // Restrict the 64x256 scatter layout to the profiled shared FP8 launch.
         // Every peer publishes its own scratch layout, even with uneven token counts.
         const bool can_pack = !kIsLinear1 && !a.split_sync && !a.replica_weights.weights &&
@@ -180,6 +181,7 @@ static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}{}>);
 }}
 )", shared_swiglu ? "#define DG_MEGAMOE_PREFILL_L1_SHARED_SWIGLU 1\n" : "",
+            split_tail ? "#define DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16 2\n" :
             merge_tail16 ? "#define DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16 1\n" : "",
             pack_columns == 2 ? "#define DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS 2\n" :
             pack_columns == 1 ? "#define DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS 1\n" : "",

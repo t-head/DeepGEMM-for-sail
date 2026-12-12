@@ -230,7 +230,19 @@ struct CollectiveMmaScaleFp4
   using TailLayoutA = decltype(tile_to_shape(typename TailA::SmemLayoutAtom{}, Shape<_16,_128,_3>{}));
   using TailLayoutSFA = decltype(tile_to_shape(typename TailSFA::SmemLayoutAtom{}, Shape<_16,_4,_3>{}));
   using TailMma = TiledMMA<MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>, Layout<Shape<_1,_1,_1>>>;
-  static CUTLASS_DEVICE bool join_tail16(unsigned left) { return left > 256 && left <= 272; }
+  static constexpr bool split_tail = DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16 == 2;
+
+  // Relative row of this tile's extra fragment. For a 17..32 row tail,
+  // the penultimate full tile owns the first 16 rows. The final full tile
+  // owns the rest. Both wait for the same physical copy block.
+  static CUTLASS_DEVICE unsigned tail_offset(unsigned rows, unsigned left) {
+    if (left > 256 && left <= 272) return 256;
+    if constexpr (split_tail) {
+      if (left > 528 && left <= 544) return 512;
+      if (rows > 512 && left > 272 && left <= 288) return 272;
+    }
+    return 0;
+  }
 #endif
 
   struct SharedStorage
@@ -411,10 +423,10 @@ struct CollectiveMmaScaleFp4
 #if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
   // Reuse the expert-relative descriptor dimensions and aligned SFA pitch.
   // The AIU zero-fills rows outside the logical expert. Only 1..16 are stored.
-  CUTLASS_DEVICE void copy_tail16(SharedStorage& buf, int tid, int warp, int stage, int k_idx) {
+  CUTLASS_DEVICE void copy_tail16(SharedStorage& buf, int tid, int warp, int stage, int k_idx, unsigned left) {
     const int rows = get<0>(params_.problem_shape);
     const int k = get<2>(params_.problem_shape);
-    const int m16 = ((rows - 1) / 256) * 16;
+    const int m16 = split_tail ? (rows - left + tail_offset(rows, left)) / 16 : ((rows - 1) / 256) * 16;
     if (warp == 0) {
       typename TailA::GmemTiledCopy cp;
       cp.desc_.template init<ElementA, false, 16, 128>(nullptr, rows, k, params_.dA);
@@ -446,19 +458,21 @@ struct CollectiveMmaScaleFp4
     CollectiveMmaScaleFp4 mma(p,shape);
     auto inputs=mma.load_init(shape,coord,p);
 #if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
-    if (join_tail16(get<0>(shape) - 256u * get<0>(coord))) {
+    const unsigned left = get<0>(shape) - 256u * get<0>(coord);
+    if (tail_offset(get<0>(shape), left)) {
       // A and tail A are produced by separate copy CTAs. Both share the
       // same expert-wide SFA readiness sequence, checked by the normal path.
       if (tid / 32 == 0)
-        deep_gemm::comm::wait_copy_stripe(p.copy_ready_flags + 1, p.generation, 1u);
-      mma.template issue_start<Depth, true>(inputs,tid,base);
+        deep_gemm::comm::wait_copy_stripe(p.copy_ready_flags + (split_tail && left > 512 ? 2 : 1),
+                                          p.generation, 1u);
+      mma.template issue_start<Depth, true>(inputs,tid,base,left);
       return;
     }
 #endif
     mma.template issue_start<Depth>(inputs,tid,base);
   }
   template <int Depth, bool Tail = false, class Inputs>
-  CUTLASS_DEVICE void issue_start(Inputs const& load_inputs,int thread_idx,char* smem_buf) {
+  CUTLASS_DEVICE void issue_start(Inputs const& load_inputs,int thread_idx,char* smem_buf, unsigned left=0) {
     using namespace cute;
     int warp_idx = canonical_warp_idx_sync();
     int lane_idx = threadIdx.x % 32;
@@ -525,7 +539,7 @@ struct CollectiveMmaScaleFp4
       }
 #if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
       if constexpr (Tail)
-        copy_tail16(storage, thread_idx, warp_idx, k_pipe_write, k_idx);
+        copy_tail16(storage, thread_idx, warp_idx, k_pipe_write, k_idx, left);
 #endif
     };
 
@@ -559,7 +573,7 @@ struct CollectiveMmaScaleFp4
       unsigned left=get<0>(residue);
 #if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
       // 5 means four complete bands plus one distributed 16-row fringe.
-      if (join_tail16(left)) mma.template operator()<5>(accumulators, inputs, accumulators,
+      if (tail_offset(get<0>(problem), left)) mma.template operator()<5>(accumulators, inputs, accumulators,
           cute::make_coord_iterator(shape<2>(a)), size<2>(a), residue, thread_idx, smem, warmed);
       else
 #endif
@@ -668,7 +682,7 @@ struct CollectiveMmaScaleFp4
       }
 #if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
       if constexpr (ActiveM == 5)
-        copy_tail16(storage, thread_idx, warp_idx, k_pipe_write, k_idx);
+        copy_tail16(storage, thread_idx, warp_idx, k_pipe_write, k_idx, get<0>(residue_mnk));
 #endif
     };
 
@@ -690,7 +704,9 @@ struct CollectiveMmaScaleFp4
         deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1u);
 #if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
         if constexpr (ActiveM == 5)
-          deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags + 1, params_.generation, 1u);
+          deep_gemm::comm::wait_copy_stripe(
+              params_.copy_ready_flags + (split_tail && get<0>(residue_mnk) > 512 ? 2 : 1),
+              params_.generation, 1u);
 #endif
       }
       if (warp_idx == AIU_SFA_WARP) {
@@ -994,7 +1010,9 @@ struct CollectiveMmaScaleFp4
           smem_pipe_write = smem_pipe_read;
         }
   };
-    if constexpr (kDynamicTileId != deep_gemm::FP4DynamicTileId::LargeEM) {
+    // The fringe keeps eight extra accumulators per thread. Peeling the
+    // first K step spilled registers on this specialization.
+    if constexpr (ActiveM != 5 && kDynamicTileId != deep_gemm::FP4DynamicTileId::LargeEM) {
       for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto k_block)
       {
         process_kblock_iterations(k_block);

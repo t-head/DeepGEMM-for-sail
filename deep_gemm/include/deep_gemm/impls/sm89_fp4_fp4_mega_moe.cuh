@@ -196,13 +196,14 @@ struct MegaMoEMxfp4Kernel {
                 static_assert(kIsLinear1 && kTrimFlashTail && !HasReplicas && K == 2560 &&
                               Mainloop::SfaScaleBlocks == 80 && DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 3);
                 static_assert(BM == 256 && BN == 256 && BK == 128 && WM == 64 && WN == 64 && Stages == 3);
-                // Keep the physical copy layout intact. A 1..16 row block with a
-                // predecessor is computed by the preceding ticket for the same N.
+                // Dispatch keeps the original copy blocks. Skip a compute ticket
+                // only when the preceding full tiles can cover its entire tail.
                 while (true) {
                     const auto work = reinterpret_cast<volatile uint32_t*>(tickets)[turn];
                     if (!scheduler.template select_work<BM, N / BN>(work, m_block, n_block, blocks))
                         return false;
-                    if (!m_block || !Mainloop::join_tail16(scheduler.curr_problem_m() - (m_block - 1) * BM))
+                    const unsigned capacity = Mainloop::split_tail && m_block > 1 ? 32u : 16u;
+                    if (!m_block || scheduler.curr_problem_m() - m_block * BM > capacity)
                         break;
                     turn ^= 1;
                     // Skipping a ticket also skips compute_tile's CTA barrier.
@@ -425,12 +426,14 @@ struct MegaMoEMxfp4Kernel {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
 #if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
                         const unsigned left = get<0>(residue);
-                        if (Mainloop::join_tail16(left) && tid / 32 < left - BM) {
+                        const auto tail = Mainloop::tail_offset(m, left);
+                        const auto delta = Mainloop::split_tail ? tail : unsigned(BM);
+                        if (tail && tid / 32 < left - delta) {
                             // All warps have published their 16x16 gate/up fragments.
                             // Each warp now owns one valid row of four scale groups.
                             using Act = GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>;
                             const unsigned lane = tid % 32;
-                            const unsigned row = (get<0>(coord) + 1u) * BM + tid / 32;
+                            const unsigned row = get<0>(coord) * BM + delta + tid / 32;
                             const unsigned n_tile = get<1>(coord);
                             auto* dst = output.ptr_D + int64_t(row) * (N / 4) + n_tile * 64;
                             auto* scales = output.ptr_SFD + row + int64_t(n_tile) * 2 * output.shape_m;
