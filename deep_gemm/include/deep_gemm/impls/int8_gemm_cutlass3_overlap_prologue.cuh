@@ -187,10 +187,10 @@ struct CollectiveMma<
                     Layout<Shape < Int<ScaleNsPerThread>,_1>>{});
   };
 
-  template <class ProblemShape_MNKL, class BlockCoord_MNKL>
+  template <bool kBatchGemm = false, class ProblemShape_MNKL, class BlockCoord_MNKL, class MainloopParams>
   CUTLASS_DEVICE auto
-  load_init(ProblemShape_MNKL const& problem_shape_MNKL, BlockCoord_MNKL const& blk_coord_mnkl, Params const& params,
-            int offset_m, int64_t offset_b, ElementA const* ptr_A, ElementB const* ptr_B) {
+  load_init(ProblemShape_MNKL const& problem_shape_MNKL, BlockCoord_MNKL const& blk_coord_mnkl, MainloopParams const& params,
+            int offset_m, int64_t offset_b, ElementA const* ptr_A, ElementB const* ptr_B, int batch_idx = 0) {
     auto [M,N,K,L] = problem_shape_MNKL;
     auto [m_coord, n_coord, _, l_coord] = blk_coord_mnkl;
     // load init A
@@ -203,14 +203,28 @@ struct CollectiveMma<
     Tensor mB_nk = make_mix_tensor_like(mB_nkl(_,_,l_coord));                                 // (n,k)
     Tensor gB = local_tile(mB_nk, TileShape{}, take<0,3>(blk_coord_mnkl), Step< X,_1,_1>{});  // (BLK_N,BLK_K,k)
 
-    // // load init scale A/B
-    Tensor mSFA_mk = make_tensor(make_gmem_ptr(params.ptr_scale_A + offset_m), make_shape(M,1));      // (n,scale_k,l)
+    // load init scale A/B
+    auto mSFA_mk = [&] {
+      if constexpr (kBatchGemm) {
+        return make_tensor(make_gmem_ptr(params.ptr_scale_A + int64_t(batch_idx) * get<1>(params.stride_scale_A)),
+                           make_shape(M, 1), make_stride(get<0>(params.stride_scale_A), Int<1>{}));
+      } else {
+        return make_tensor(make_gmem_ptr(params.ptr_scale_A + offset_m), make_shape(M, 1));
+      }
+    }();
     auto sfa_shape = make_shape(Int<CTA_M>{}, Int<1>{});
     Tensor gSFA = local_tile(mSFA_mk, sfa_shape, make_coord(m_coord, _));    // (BLK_N, 1, scale_k)
     Tensor iSFA_mk = make_identity_tensor(sfa_shape);
     Tensor cSFA = local_tile(iSFA_mk, sfa_shape, make_coord(m_coord, _));
 
-    Tensor mSFB_nk = make_tensor(make_gmem_ptr(params.ptr_scale_B + offset_b / K), make_shape(N,1));           // (n,scale_k,l)
+    auto mSFB_nk = [&] {
+      if constexpr (kBatchGemm) {
+        return make_tensor(make_gmem_ptr(params.ptr_scale_B + int64_t(batch_idx) * get<1>(params.stride_scale_B)),
+                           make_shape(N, 1), make_stride(get<0>(params.stride_scale_B), Int<1>{}));
+      } else {
+        return make_tensor(make_gmem_ptr(params.ptr_scale_B + offset_b / K), make_shape(N, 1));
+      }
+    }();
     auto sfb_shape = make_shape(Int<CTA_N>{}, Int<1>{});
     Tensor gSFB = local_tile(mSFB_nk, sfb_shape, make_coord(n_coord, _));    // (BLK_N, 1, scale_k)
     Tensor iSFB_nk = make_identity_tensor(sfb_shape);
@@ -674,7 +688,9 @@ public:
   using ElementAccumulator = typename CollectiveMainloop::ElementAccumulator;
   using ClusterShape = typename DispatchPolicy::ClusterShape;
   using MainloopArguments = typename CollectiveMainloop::Arguments;
-  using MainloopParams = typename CollectiveMainloop::Params;
+  using MainloopParams = cute::conditional_t<TileScheduler_::GEMM_TYPE == GemmType::Batched,
+      deep_gemm::BatchGemmMainloopArguments<typename CollectiveMainloop::Params>,
+      typename CollectiveMainloop::Params>;
 
   // Epilogue derived types
   using CollectiveEpilogue = CollectiveEpilogue_;
@@ -869,14 +885,19 @@ public:
     uint32_t M = deep_scheduler.curr_problem_m();
     auto problem_shape_MNKL = ProblemShape{M, N, K, L};
     CollectiveMainloop collective_mma_prologue(params.mainloop, take<0, 3>(problem_shape_MNKL));
+    static constexpr bool kIsBatched = TileScheduler::GEMM_TYPE == GemmType::Batched;
     auto offset_m = deep_scheduler.curr_offset_m();
     auto expert_id = deep_scheduler.problem_index();
-    auto offset_a = deep_scheduler.curr_offset_a();
-    auto offset_b = deep_scheduler.curr_offset_b(m_coord);
+    const auto scale_offset_b = deep_scheduler.curr_offset_b(m_coord);
+    const auto offset_a = deep_scheduler.curr_offset_a(get<2>(params.mainloop.dA));
+    const auto offset_b = deep_scheduler.curr_offset_b(m_coord, get<2>(params.mainloop.dB));
     const ElementA* ptr_A = reinterpret_cast<const ElementA*>(params.mainloop.ptr_A) + offset_a;
-    const ElementB* ptr_B = reinterpret_cast<const ElementB*>(params.mainloop.ptr_B) + offset_b;
-    auto load_inputs = collective_mma_prologue.load_init(problem_shape_MNKL, blk_coord_mnkl, params.mainloop,
-                                                  offset_m, offset_b, ptr_A, ptr_B);
+    const ElementB* ptr_B = reinterpret_cast<const ElementB*>(
+        reinterpret_cast<const uint8_t*>(params.mainloop.ptr_B) +
+        offset_b * cutlass::sizeof_bits<ElementB>::value / 8);
+    auto load_inputs = collective_mma_prologue.template load_init<kIsBatched>(
+        problem_shape_MNKL, blk_coord_mnkl, params.mainloop,
+        offset_m, scale_offset_b, ptr_A, ptr_B, expert_id);
     int k_tile_count = size<2>(get<0>(load_inputs));
     int k_tile_iter = 0;
     int smem_pipe_write = 0;
@@ -897,8 +918,8 @@ public:
 
       // update params.epilogue for ptrC and ptrD
       auto params_epilogue_local = params.epilogue;
-      params_epilogue_local.ptr_C += deep_scheduler.curr_offset_c();
-      params_epilogue_local.ptr_D += deep_scheduler.curr_offset_c();
+      params_epilogue_local.ptr_C += deep_scheduler.curr_offset_c(cute::get<2>(params_epilogue_local.dC));
+      params_epilogue_local.ptr_D += deep_scheduler.curr_offset_c(cute::get<2>(params_epilogue_local.dD));
       auto curr_group_idx = deep_scheduler.curr_group_idx;
       auto curr_m_coord = m_coord;
 
@@ -909,10 +930,13 @@ public:
       CollectiveMainloop collective_mma_next(params.mainloop, take<0, 3>(problem_shape_MNKL_next));
       auto offset_m_next = deep_scheduler.curr_offset_m();
       auto expert_id_next = deep_scheduler.problem_index();
-      auto offset_a_next = deep_scheduler.curr_offset_a();
-      auto offset_b_next = deep_scheduler.curr_offset_b(m_coord);
+      const auto scale_offset_b_next = deep_scheduler.curr_offset_b(m_coord);
+      const auto offset_a_next = deep_scheduler.curr_offset_a(get<2>(params.mainloop.dA));
+      const auto offset_b_next = deep_scheduler.curr_offset_b(m_coord, get<2>(params.mainloop.dB));
       const ElementA* ptr_A_next = reinterpret_cast<const ElementA*>(params.mainloop.ptr_A) + offset_a_next;
-      const ElementB* ptr_B_next = reinterpret_cast<const ElementB*>(params.mainloop.ptr_B) + offset_b_next;
+      const ElementB* ptr_B_next = reinterpret_cast<const ElementB*>(
+          reinterpret_cast<const uint8_t*>(params.mainloop.ptr_B) +
+          offset_b_next * cutlass::sizeof_bits<ElementB>::value / 8);
 
       // Allocate the tiled_mma and the accumulators for the (M,N) blk_shape
       TiledMma tiled_mma;
@@ -934,8 +958,9 @@ public:
         smem_buf
       );
 
-      load_inputs = collective_mma_next.load_init(problem_shape_MNKL_next, blk_coord_mnkl_next, params.mainloop,
-                                                      offset_m_next, offset_b_next, ptr_A_next, ptr_B_next);
+      load_inputs = collective_mma_next.template load_init<kIsBatched>(
+          problem_shape_MNKL_next, blk_coord_mnkl_next, params.mainloop,
+          offset_m_next, scale_offset_b_next, ptr_A_next, ptr_B_next, expert_id_next);
       k_tile_count = size<2>(get<0>(load_inputs));
       k_tile_iter = 0;
       smem_pipe_write = smem_pipe_scale + 1;
