@@ -129,11 +129,20 @@ static_assert(SharedKernel::SharedStorageSize <= {});
         // Level 1 fetches a ticket early. Level 2 also fills the three free
         // operand slots before the current tile's register-only quantization.
         const int lookahead = warp_quant ? get_env<int>("DG_MEGAMOE_PREFILL_L1_LOOKAHEAD", 0) : 0;
+        // Restrict the 64x256 scatter layout to the profiled shared FP8 launch.
+        // Every peer publishes its own scratch layout, even with uneven token counts.
+        const bool pack_columns = !kIsLinear1 && !a.split_sync && !a.replica_weights.weights &&
+            !info.warp_pipeline && Ranks == 8 && info.num_groups == 48 && a.topk == 6 &&
+            a.shared_n == 5120 && a.shared_k == 2304 && info.n == 5120 && info.k == 1152 &&
+            info.block_m == 256 && info.block_n == 256 && info.block_k == 128 &&
+            info.warp_m == 64 && info.warp_n == 64 && info.num_stages == 3 &&
+            a.tokens >= 1024 && a.launch_args.smem_size >= 256 * 1024 &&
+            get_env<int>("DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS", 0) != 0;
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
         return fmt::format(R"(
-#define DG_MEGAMOE_HAS_SHARED {}
+{}#define DG_MEGAMOE_HAS_SHARED {}
 #define DG_MEGAMOE_PREFILL_L1_TRIM_M {}
 #define DG_MEGAMOE_PREFILL_L1_WARP_QUANT {}
 #define DG_MEGAMOE_PREFILL_L1_LOOKAHEAD {}
@@ -153,7 +162,8 @@ static_assert(sizeof(Kernel::SchedulerParams) == {}, "MegaMoE scheduler size dif
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}{}>);
 }}
-)", static_cast<int>(a.shared_n > 0), static_cast<int>(trim_l1), static_cast<int>(warp_quant),
+)", pack_columns ? "#define DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS 1\n" : "",
+            static_cast<int>(a.shared_n > 0), static_cast<int>(trim_l1), static_cast<int>(warp_quant),
             lookahead == 1 || lookahead == 2 ? lookahead : 0,
             static_cast<int>(!kIsLinear1), static_cast<int>(!kIsLinear1),
             static_cast<int>(a.split_sync),

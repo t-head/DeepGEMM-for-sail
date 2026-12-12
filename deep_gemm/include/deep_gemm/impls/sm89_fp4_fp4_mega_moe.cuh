@@ -241,6 +241,9 @@ struct MegaMoEMxfp4Kernel {
             };
             constexpr bool preload_routes=Handoff && Groups==48 && Ranks==8 && K==1152 && N==5120;
             constexpr bool absolute=preload_routes && BM==128 && BN==256 && BK==64 && Stages==4;
+#if DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS
+            static_assert(preload_routes && !absolute && BM == 256 && BK == 128 && Stages == 3);
+#endif
             uint64_t future_route=0;
             auto stage_route=[&](){
                 if constexpr(preload_routes){
@@ -420,7 +423,8 @@ struct MegaMoEMxfp4Kernel {
             if constexpr (WarpPipeline) __syncthreads();
             if constexpr (!kIsLinear1) {
                 comm::scatter_release<Ranks, !WarpPipeline && BN == 256 && (BM == 256 || (Ranks==8 && Groups==48 && N==5120 && K==1152 && BM==128 && BK==64 && WM==64 && WN==64 && Stages==4))>(*signals, *scatter_buffer,
-                    gridDim.x, blockIdx.x, threadIdx.x, generation, BN == 256);
+                    // Publish the scratch layout expected by the reader.
+                    gridDim.x, blockIdx.x, threadIdx.x, generation, BN == 256 && !DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS);
             }
         }
     };

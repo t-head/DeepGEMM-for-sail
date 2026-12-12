@@ -18,6 +18,10 @@
 #define DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR 0
 #endif
 
+#ifndef DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS
+#define DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS 0
+#endif
+
 // Linear2 output: scatter expert results, then reduce TopK contributions after rank synchronization.
 namespace deep_gemm::epilogue {
 
@@ -163,10 +167,35 @@ public:
                     make_smem_ptr(storage.accumulator.data() +
                                   smem_stage * (kSmemStageElements + gap_bytes/sizeof(SharedElement))),
                     SmemLayout{});
+#if DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS
+                static_assert(kPacked && kNumThreads == 512 && kSmemM == 64 && kSmemN == 256);
+                static_assert(size<2>(divided_identity) == 4 && size<3>(divided_identity) == 1);
+                auto* slab = &shared_accumulator_stage(0, 0);
+                // Slot l holds pairs l + 32*j of the 256-column row for scatter lane l.
+                // One vector store replaces four scattered pair stores. Both
+                // local and peer bulk stores undo this permutation on the wire.
+                const int lane = thread_idx % 32;
+                const int warp = thread_idx / 32;
+                CUTLASS_PRAGMA_UNROLL
+                for (int mm = 0; mm < 2; ++mm) {
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int mn = 0; mn < 2; ++mn) {
+                        int4 packed;
+                        auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed);
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int j = 0; j < 4; ++j) {
+                            pairs[j] = __floats2bfloat162_rn(
+                                accumulators(make_coord(0, mm, mn), step_m, j),
+                                accumulators(make_coord(1, mm, mn), step_m, j));
+                        }
+                        const int row = 16 * (warp % 4) + lane / 4 + 8 * mm;
+                        const int slot = 8 * (warp / 4) + 4 * mn + lane % 4;
+                        reinterpret_cast<int4*>(slab)[row * 32 + slot] = packed;
+                    }
+                }
+#else
                 Tensor shared_r2s =
                     thread_r2s.partition_D(shared_accumulator_stage);
-                const uint32_t n_base =
-                    n_coord * get<1>(block_shape_mnk) + step_n * kSmemN;
 
                 CUTLASS_PRAGMA_UNROLL
                 for (int pipe_m = 0; pipe_m < size<1>(shared_r2s); ++pipe_m) {
@@ -190,8 +219,11 @@ auto fragment = register_accumulator(_, mma_m, mma_n);
                              shared_r2s(_, pipe_m, pipe_n));
                     }
                 }
+#endif
                 if constexpr (kAddress && (kSmemM == 64 || (Pack32 && kSmemM == 32)) && kSmemN == 256) __ppu_barrier_sync_nocnt(0, 1); else __syncthreads();
 
+                const uint32_t n_base =
+                    n_coord * get<1>(block_shape_mnk) + step_n * kSmemN;
                 scatter_subtile<kNumThreads>(shared_accumulator_stage, N,
                     thread_idx, block_row + step_m * kSmemM, subtile_m_begin,
                     valid_rows, n_base, scatter_buffer);
@@ -341,6 +373,39 @@ private:
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
         auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + (kAddress ? (uint64_t(n_base/256)*256*route_slots+n_base%256) : n_base);
+#if DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS
+        static_assert(kPacked && kNumThreads == 512 && kWorldSize == 8 && !kWaitScatterPair);
+        // Each warp consumes four complete rows, including initialized padding.
+        // Start all local reads before resolving the route or waiting on a store.
+        uint4 data[kRowsPerSubtile];
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < kRowsPerSubtile; ++i)
+            data[i] = *reinterpret_cast<const uint4*>(
+                &shared_accumulator_stage(row_lane + i * kRowsPerIteration, column));
+
+        // stage_route cached one row offset per lane. The bulk instruction
+        // takes a single row base per warp and supplies the lane displacement.
+        const unsigned first = (subtile_m_begin % 256) / kRowsPerIteration;
+        const uint64_t peer = warp_routes + reinterpret_cast<uint64_t>(local_tile_base);
+        uint64_t address[kRowsPerSubtile];
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < kRowsPerSubtile; ++i) {
+            const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(peer), first + i);
+            const uint32_t hi = __shfl_sync(0xffffffffu, uint32_t(peer >> 32), first + i);
+            address[i] = (uint64_t(__ppu_read_firstlane(hi)) << 32) | __ppu_read_firstlane(lo);
+        }
+        const unsigned row = __ppu_read_firstlane(row_lane);
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < kRowsPerSubtile; ++i) {
+            if (subtile_m_begin + row + i * kRowsPerIteration >= valid_rows) continue;
+            auto* dst = reinterpret_cast<__ppu_bfloat16*>(address[i] & ~uint64_t(1));
+            if (address[i] & 1u)
+                __ppu_remote_store_bulk_ncp_b32x4(dst, data[i]);
+            else
+                __ppu_global_stbl_bulk_b32x4(dst, data[i]);
+        }
+        return;
+#endif
         using Route=std::conditional_t<kAddress,uint64_t,layout::TokenSrcMetadata>;
         Route metadata[kRowsPerSubtile];
         constexpr bool kPrecompute = DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR && kAddress && kRowsPerSubtile <= 32;
@@ -788,6 +853,18 @@ __device__ __forceinline__ void moe_reduce_dispatch(
     if (kColumnSplits == 1 || reduce_thread * 8 < kHidden / kColumnSplits) {
         for (int work = blockIdx.x * kTokenGroups + token_group;
              work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
+#if DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS
+            // Only the low eight bits represent peers. Mixed launches must
+            // retain the existing per-slot selection of bulk vs. normal reads.
+            if ((writer_mask & 0xffu) == 0) {
+                moe_reduce_impl<kOutputAligned, kTopK, kHidden, false, kReduceThreads,
+                                kColumnSplits, Blocked, false, true, HasShared>(
+                    input, ids, weights, output, token_capacity, local_experts, rank_idx,
+                    work / kColumnSplits, work % kColumnSplits, writer_mask, reduce_thread,
+                    shared_output, shared_rows);
+                continue;
+            }
+#endif
             if constexpr(LocalBulkRows) if(writer_mask==UINT64_MAX) {
             moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits, Blocked,true,true,HasShared>(
                 input,
