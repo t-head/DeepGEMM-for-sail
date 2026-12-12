@@ -310,6 +310,10 @@ __global__ void mega_moe_pre_dispatch(
             constexpr int kQuantIterations =
                 (kQuantChunks + kActiveQuantThreads - 1) / kActiveQuantThreads;
             int4 raw[kQuantIterations][2];
+#ifdef DG_MEGAMOE_PREFILL_REUSE_INPUT
+            static_assert(kElementsPerThread == 16 && Hidden % kElementsPerThread == 0);
+            float row_max = 1e-10f;
+#endif
             #pragma unroll
             for (int it = 0; it < kQuantIterations; ++it) {
                 int i = it * kActiveQuantThreads + threadIdx.x;
@@ -331,6 +335,9 @@ __global__ void mega_moe_pre_dispatch(
                     amax2 = __hmax2(amax2, __habs2(local_v2[j]));
                 }
                 __ppu_bfloat16 amax = __hmax(amax2.x, amax2.y);
+#ifdef DG_MEGAMOE_PREFILL_REUSE_INPUT
+                row_max = fmaxf(row_max, __bfloat162float(amax));
+#endif
 
                 amax = __hmax(amax, __shfl_xor_sync(0xffffffffu, amax, 1, 2));
 
@@ -352,11 +359,34 @@ __global__ void mega_moe_pre_dispatch(
 
                 reinterpret_cast<int2*>(s_data)[i] = int_value;
             }
+#ifdef DG_MEGAMOE_PREFILL_REUSE_INPUT
+            // Fold the FP4 chunk maxima into one FP32 scale per shared token.
+            // Inactive lanes contribute the same floor as quantize_fp8_row.
+            __shared__ float warp_max[8];
+            const float sf = tix::block_reduce_max<256>(row_max, warp_max, 1e-10f) / 448.0f;
+            if (threadIdx.x == 0) shared_scales[token_idx] = sf;
+            const float inv = 1.0f / sf;
+            auto* out = reinterpret_cast<uint4*>(shared_input + uint64_t(token_idx) * Hidden);
+            #pragma unroll
+            for (int it = 0; it < kQuantIterations; ++it) {
+                const int i = it * kActiveQuantThreads + threadIdx.x;
+                if (threadIdx.x >= kActiveQuantThreads || i >= kQuantChunks) continue;
+                uint4 packed;
+                #pragma unroll
+                for (int j = 0; j < kElementsPerThread / 2; ++j) {
+                    const auto pair = reinterpret_cast<const __ppu_bfloat162*>(&raw[it][j / 4])[j % 4];
+                    const float2 x = __bfloat1622float2(pair);
+                    reinterpret_cast<uint16_t*>(&packed)[j] = __hg_cvt_float2_to_fp8x2(
+                        make_float2(x.x * inv, x.y * inv), __HG_SATFINITE, __HG_E4M3);
+                }
+                out[i] = packed;
+            }
+#endif
         }
         // Make slot claims, payload data and scales available to all warps.
         __syncthreads();
         generation = s_generation;
-#ifdef DG_MEGAMOE_WRITE_SHARED_SFA
+#if defined(DG_MEGAMOE_WRITE_SHARED_SFA) && !defined(DG_MEGAMOE_PREFILL_REUSE_INPUT)
         __shared__ float shared_warp_max[8];
         quantize_fp8_row<256>(token_data, shared_input + uint64_t(token_idx) * Hidden,
                              shared_scales + token_idx, Hidden, shared_warp_max);

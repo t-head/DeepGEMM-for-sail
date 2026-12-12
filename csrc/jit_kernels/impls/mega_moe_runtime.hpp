@@ -145,7 +145,16 @@ public:
     };
 
     static std::string generate_impl(const Args& args) {
-        return std::string(args.shared_scales ? "#define DG_MEGAMOE_WRITE_SHARED_SFA 1\n" : "") + fmt::format(R"(
+        std::string defines;
+        if (args.shared_scales) {
+            defines = "#define DG_MEGAMOE_WRITE_SHARED_SFA 1\n";
+            if (!Int8 && args.hidden == 5120 && args.intermediate_hidden == 2304 &&
+                args.num_ranks == 8 && args.num_experts == 384 && args.num_topk == 6 &&
+                args.num_tokens >= 1024 && reinterpret_cast<uintptr_t>(args.shared_input) % 16 == 0 &&
+                get_env<int>("DG_MEGAMOE_PREFILL_REUSE_INPUT", 0) != 0)
+                defines += "#define DG_MEGAMOE_PREFILL_REUSE_INPUT 1\n";
+        }
+        return defines + fmt::format(R"(
 #include <deep_gemm/impls/mega_moe_pre_dispatch.cuh>
 using TopkIdx = {};
 static void __instantiate_kernel() {{
