@@ -126,6 +126,9 @@ static_assert(SharedKernel::SharedStorageSize <= {});
         const bool warp_quant = flash_l1 && !a.split_sync && info.topk == 6 &&
             Activation == GatedActivation::SwiGLU && a.shared_params.rows >= 1024 &&
             get_env<int>("DG_MEGAMOE_PREFILL_L1_WARP_QUANT", 0) != 0;
+        // Level 1 fetches a ticket early. Level 2 also fills the three free
+        // operand slots before the current tile's register-only quantization.
+        const int lookahead = warp_quant ? get_env<int>("DG_MEGAMOE_PREFILL_L1_LOOKAHEAD", 0) : 0;
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
@@ -133,6 +136,7 @@ static_assert(SharedKernel::SharedStorageSize <= {});
 #define DG_MEGAMOE_HAS_SHARED {}
 #define DG_MEGAMOE_PREFILL_L1_TRIM_M {}
 #define DG_MEGAMOE_PREFILL_L1_WARP_QUANT {}
+#define DG_MEGAMOE_PREFILL_L1_LOOKAHEAD {}
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_OWNER_READER_OPT {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
@@ -150,6 +154,7 @@ static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}{}>);
 }}
 )", static_cast<int>(a.shared_n > 0), static_cast<int>(trim_l1), static_cast<int>(warp_quant),
+            lookahead == 1 || lookahead == 2 ? lookahead : 0,
             static_cast<int>(!kIsLinear1), static_cast<int>(!kIsLinear1),
             static_cast<int>(a.split_sync),
             static_cast<int>(!kIsLinear1 && get_env<int>("DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR", 0) != 0),

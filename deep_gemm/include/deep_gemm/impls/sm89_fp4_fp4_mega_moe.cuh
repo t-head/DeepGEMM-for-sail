@@ -180,6 +180,31 @@ struct MegaMoEMxfp4Kernel {
                 epilogue_smem=smem_buf+2*BM*BK;
             }
             bool more=false; int warmed=0;
+#if DG_MEGAMOE_PREFILL_L1_LOOKAHEAD
+            // The dense FP8 tile has retired. Keep both queue tickets outside
+            // the routed MMA slots so an early producer never clobbers a reader.
+            static_assert(DG_MEGAMOE_PREFILL_L1_WARP_QUANT && kIsLinear1 && N % BN == 0);
+            static_assert(sizeof(MS) + 2 * sizeof(uint32_t) <= Dense::SharedStorageSize);
+            auto* tickets = reinterpret_cast<uint32_t*>(smem_buf + sizeof(MS));
+            auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + 1);
+            sched::IndexedMegaMoEBlocks blocks{scheduler_params.copy_grouped_layout, scheduler.num_aligned_m_blocks};
+            uint32_t turn = 0;
+            __syncthreads();
+            sched::MegaMoEWorkQueue{counter, tickets}.prime(tid);
+            auto next_l1 = [&]() {
+                const uint32_t work = reinterpret_cast<volatile uint32_t*>(tickets)[turn];
+                if (!scheduler.template select_work<BM, N / BN>(work, m_block, n_block, blocks))
+                    return false;
+                // compute_tile joins the entire CTA before anyone consumes
+                // this ticket. Only the first one needs an explicit barrier.
+                turn ^= 1;
+                sched::MegaMoEWorkQueue{counter, tickets + turn}.claim(tid);
+                return true;
+            };
+#if DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 2
+            more = next_l1();
+#endif
+#endif
             unsigned row_count=0, prefix_rows=0, prefix_blocks=0, count_blocks=0;
             if constexpr(Handoff && Groups<=32){
                 unsigned lane=tid%32;row_count=lane<Groups?__ldg(scheduler_params.grouped_layout+lane):0;
@@ -248,6 +273,21 @@ struct MegaMoEMxfp4Kernel {
                 get<1>(mainloop.dSFB) = N;
             }
 
+            auto set_l1_inputs = [&](typename Mainloop::Params& tile, uint32_t m) {
+                if constexpr (kIsLinear1) {
+                    const uint64_t base_m = scheduler.curr_cumsum_m;
+                    tile.ptr_A = reinterpret_cast<const typename Mainloop::ElementA*>(fp4 + base_m * K);
+                    const auto sfa_base_m = FusedSfaPartitionLayout::row_offset(base_m, scheduler.problem_index());
+                    tile.ptr_scale_A = sfa + sfa_base_m * ((K + 31u) / 32u);
+                    get<1>(tile.dSFA) = FusedSfaPartitionLayout::align_rows(m);
+                    tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx;
+                    tile.generation = generation;
+                    tile.copy_k_tiles_per_flag = KTilesPerFlag;
+                    tile.sfa_ready_flags = signals->preprocess_ready + 1 +
+                        static_cast<uint32_t>(scheduler.problem_index()) * FusedSfaPartitionLayout::kNumPartitions;
+                }
+            };
+
             if (WarpPipeline && tid >= scatter_pipeline::kComputeThreads) {
                 if constexpr (WarpPipeline) {
                     static_assert(CUTE_STATIC_V(size(Mma{})) == scatter_pipeline::kComputeThreads);
@@ -267,8 +307,14 @@ struct MegaMoEMxfp4Kernel {
                 #pragma clang loop licm(disable)
                 while (true) {
                     if constexpr (kIsLinear1) {
+#if DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 2
+                        if (!more) break;
+#elif DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 1
+                        if (!next_l1()) break;
+#else
                         if (!scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
                             break;
+#endif
                     } else if constexpr (Handoff) { if (!more) break; } else if (!scheduler.fetch_next_work(m_block, n_block)) {
                         break;
                     }
@@ -282,16 +328,7 @@ struct MegaMoEMxfp4Kernel {
                     tile.dSFA = mainloop.dSFA;
                     tile.dSFB = mainloop.dSFB;
                     if constexpr (kIsLinear1) {
-                        const uint64_t base_m = scheduler.curr_cumsum_m;
-                        tile.ptr_A = reinterpret_cast<const typename Mainloop::ElementA*>(fp4 + base_m * K);
-                        const auto sfa_base_m = FusedSfaPartitionLayout::row_offset(base_m, scheduler.problem_index());
-                        tile.ptr_scale_A = sfa + sfa_base_m * ((K + 31u) / 32u);
-                        get<1>(tile.dSFA) = FusedSfaPartitionLayout::align_rows(m);
-                        tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx;
-                        tile.generation = generation;
-                        tile.copy_k_tiles_per_flag = KTilesPerFlag;
-                        tile.sfa_ready_flags = signals->preprocess_ready + 1 +
-                            static_cast<uint32_t>(scheduler.problem_index()) * FusedSfaPartitionLayout::kNumPartitions;
+                        set_l1_inputs(tile, m);
                     } else {
                         tile.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
                         tile.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
@@ -334,6 +371,32 @@ struct MegaMoEMxfp4Kernel {
                     if constexpr (kIsLinear1) {
                         output.ptr_D += scheduler.curr_offset_c();
                         output.ptr_SFD += scheduler.curr_offset_c_scales();
+#if DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 2
+                        // Save the current output offsets before advancing the scheduler.
+                        // The register epilogue leaves all three MMA slots untouched.
+                        static_assert(Stages == 3 && KTilesPerFlag >= Stages && Mainloop::SfaPartition1KTile >= Stages);
+                        more = next_l1();
+                        if (more) {
+                            auto ahead = tile;
+                            const uint32_t rows = scheduler.curr_problem_m();
+                            ahead.problem_shape = {rows, n, k};
+                            set_l1_inputs(ahead, rows);
+                            ahead.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
+                            ahead.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
+                            // Only the A and SFA producers depend on dispatch. The
+                            // first stripe and first scale partition cover all slots.
+                            if (tid / 32 == 0)
+                                comm::wait_copy_stripe(ahead.copy_ready_flags, generation, 1u);
+                            if (tid / 32 == Mainloop::AIU_SFA_WARP) {
+                                if (tid % 32 == 0)
+                                    while (tix::ld_ready_flag_uncached(ahead.sfa_ready_flags) != generation) {}
+                                __syncwarp();
+                            }
+                            Mainloop::template prefetch_start<Stages>(ahead, ProblemShape{rows, n, k, 1},
+                                make_coord(m_block, n_block, _, 0), tid, smem_buf);
+                            warmed = Stages;
+                        }
+#endif
                     }
                     Epilogue epilogue{output, shared.epilogue}; if constexpr (!kIsLinear1) epilogue.route_slots=route_slots; if constexpr(preload_routes){epilogue.absolute_routes=absolute;epilogue.cached=true;epilogue.warp_routes=warp_routes;}
                     if constexpr (kIsLinear1) {
