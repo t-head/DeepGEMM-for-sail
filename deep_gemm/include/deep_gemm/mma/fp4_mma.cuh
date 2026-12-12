@@ -222,12 +222,30 @@ struct CollectiveMmaScaleFp4
   static constexpr int AIU_SFA_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 2) ? 2 : 0;
   static constexpr int AIU_SFB_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 3) ? 3 : 0;
 
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+  using TailA = cutlass::gemm::config::DefaultGemm_AIU_Operand<
+      cutlass::arch::PPU0015, ElementA, false, _16, _128, false>;
+  using TailSFA = cutlass::gemm::config::DefaultGemm_AIU_Operand<
+      cutlass::arch::PPU0015, uint16_t, true, _16, _4, true, 0, false>;
+  using TailLayoutA = decltype(tile_to_shape(typename TailA::SmemLayoutAtom{}, Shape<_16,_128,_3>{}));
+  using TailLayoutSFA = decltype(tile_to_shape(typename TailSFA::SmemLayoutAtom{}, Shape<_16,_4,_3>{}));
+  using TailMma = TiledMMA<MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>, Layout<Shape<_1,_1,_1>>>;
+  static CUTLASS_DEVICE bool join_tail16(unsigned left) { return left > 256 && left <= 272; }
+#endif
+
   struct SharedStorage
   {
     cute::array_aligned<ElementA, cute::cosize_v<SmemLayoutA>> smem_a;
     cute::array_aligned<ElementB, cute::cosize_v<SmemLayoutB>> smem_b;
     cute::array_aligned<ElementSFA, cute::cosize_v<SmemLayoutSFA>> smem_sfa;
     cute::array_aligned<ElementSFB, cute::cosize_v<SmemLayoutSFB>> smem_sfb;
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+    // Disjoint from both the three operand slots and the double-buffered
+    // tickets. The next tile may start loading while the current one quantizes.
+    alignas(128) cute::array_aligned<ElementA, cute::cosize_v<TailLayoutA>> tail_a;
+    cute::array_aligned<uint16_t, cute::cosize_v<TailLayoutSFA>> tail_sfa;
+    float2 tail_pairs[16 * 128];
+#endif
   };
 
   // Host side kernel arguments
@@ -390,13 +408,56 @@ struct CollectiveMmaScaleFp4
   }
 
 
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+  // Reuse the expert-relative descriptor dimensions and aligned SFA pitch.
+  // The AIU zero-fills rows outside the logical expert. Only 1..16 are stored.
+  CUTLASS_DEVICE void copy_tail16(SharedStorage& buf, int tid, int warp, int stage, int k_idx) {
+    const int rows = get<0>(params_.problem_shape);
+    const int k = get<2>(params_.problem_shape);
+    const int m16 = ((rows - 1) / 256) * 16;
+    if (warp == 0) {
+      typename TailA::GmemTiledCopy cp;
+      cp.desc_.template init<ElementA, false, 16, 128>(nullptr, rows, k, params_.dA);
+      auto a = make_tensor(make_gmem_ptr(params_.ptr_A), make_shape(rows, k, 1), params_.dA);
+      auto g = local_tile(make_mix_tensor_like(a(_,_,0)), Shape<_16,_128>{}, make_coord(m16, _));
+      auto s = make_tensor(make_smem_ptr(buf.tail_a.data()), TailLayoutA{});
+      auto thr = cp.get_slice(tid);
+      auto src = thr.partition_S(g);
+      auto dst = thr.partition_D(s);
+      copy(cp, src(_,_,_,k_idx), dst(_,_,_,stage));
+    }
+    if (warp == AIU_SFA_WARP) {
+      typename TailSFA::GmemTiledCopy cp;
+      cp.desc_.template init<ElementSFA, true, 16, 4>(nullptr, rows, k / 32, params_.dSFA);
+      auto sf = make_tensor(make_gmem_ptr(params_.ptr_scale_A),
+          make_layout(make_shape(rows, k / 32), make_stride(_1{}, get<1>(params_.dSFA))));
+      auto g = local_tile(make_mix_tensor_like(sf), Shape<_16,_4>{}, make_coord(m16, _));
+      auto s = make_tensor(make_smem_ptr(buf.tail_sfa.data()), TailLayoutSFA{});
+      auto thr = cp.get_thread_slice(tid);
+      auto src = thr.partition_S(g);
+      auto dst = thr.partition_D(s);
+      copy(cp, src(_,_,_,k_idx), dst(_,_,_,stage));
+    }
+  }
+#endif
+
   template <int Depth, class ProblemShape, class BlockCoord>
   static CUTLASS_DEVICE void prefetch_start(Params const& p, ProblemShape const& shape, BlockCoord const& coord, int tid, char* base) {
     CollectiveMmaScaleFp4 mma(p,shape);
     auto inputs=mma.load_init(shape,coord,p);
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+    if (join_tail16(get<0>(shape) - 256u * get<0>(coord))) {
+      // A and tail A are produced by separate copy CTAs. Both share the
+      // same expert-wide SFA readiness sequence, checked by the normal path.
+      if (tid / 32 == 0)
+        deep_gemm::comm::wait_copy_stripe(p.copy_ready_flags + 1, p.generation, 1u);
+      mma.template issue_start<Depth, true>(inputs,tid,base);
+      return;
+    }
+#endif
     mma.template issue_start<Depth>(inputs,tid,base);
   }
-  template <int Depth, class Inputs>
+  template <int Depth, bool Tail = false, class Inputs>
   CUTLASS_DEVICE void issue_start(Inputs const& load_inputs,int thread_idx,char* smem_buf) {
     using namespace cute;
     int warp_idx = canonical_warp_idx_sync();
@@ -462,6 +523,10 @@ struct CollectiveMmaScaleFp4
       if (warp_idx == AIU_SFB_WARP) {
         copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_idx), tSFBsSFB(_,_,_,k_pipe_write));
       }
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+      if constexpr (Tail)
+        copy_tail16(storage, thread_idx, warp_idx, k_pipe_write, k_idx);
+#endif
     };
 
 
@@ -492,6 +557,12 @@ struct CollectiveMmaScaleFp4
       // logical expert row count cannot contribute to the scatter output.
       constexpr int band=size<0>(TileShape{})/4;
       unsigned left=get<0>(residue);
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+      // 5 means four complete bands plus one distributed 16-row fringe.
+      if (join_tail16(left)) mma.template operator()<5>(accumulators, inputs, accumulators,
+          cute::make_coord_iterator(shape<2>(a)), size<2>(a), residue, thread_idx, smem, warmed);
+      else
+#endif
       if(left<=band) mma.template operator()<1>(accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
         size<2>(a), residue, thread_idx, smem, warmed);
       else if(left<=2*band) mma.template operator()<2>(accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
@@ -595,6 +666,10 @@ struct CollectiveMmaScaleFp4
       if (warp_idx == AIU_SFB_WARP) {
         copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_idx), tSFBsSFB(_,_,_,k_pipe_write));
       }
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+      if constexpr (ActiveM == 5)
+        copy_tail16(storage, thread_idx, warp_idx, k_pipe_write, k_idx);
+#endif
     };
 
     // Before issuing the async load of K tile t, wait until the copy CTA has
@@ -611,8 +686,13 @@ struct CollectiveMmaScaleFp4
     constexpr bool ready_once = SfaScaleBlocks > 0;
     if constexpr (ready_once) {
       static_assert(SfaTotalKTiles == 20 && SfaPartition1KTile >= DispatchPolicy::Stages);
-      if (!warmed && warp_idx == 0)
+      if (!warmed && warp_idx == 0) {
         deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1u);
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+        if constexpr (ActiveM == 5)
+          deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags + 1, params_.generation, 1u);
+#endif
+      }
       if (warp_idx == AIU_SFA_WARP) {
         if (lane_idx < deep_gemm::FusedSfaPartitionLayout::kNumPartitions && (!warmed || lane_idx != 0)) {
           while (deep_gemm::tix::ld_ready_flag_uncached(
@@ -784,6 +864,45 @@ struct CollectiveMmaScaleFp4
 #else
     cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
 #endif
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+    // Each warp reads the same 16 extra rows and a distinct 16-column
+    // fragment of the B/SFB panel already in shared memory. This avoids
+    // a second global weight load and keeps just eight more FP32 accumulators.
+    TailMma tail_mma;
+    auto tail_c = partition_fragment_C(tail_mma, Shape<_16,_16>{});
+    if constexpr (ActiveM == 5) clear(tail_c);
+    auto tail_sa = make_tensor(make_smem_ptr(storage.tail_a.data()), TailLayoutA{});
+    auto tail_ra = tail_mma.get_thread_slice(lane_idx).partition_fragment_A(tail_sa(_,_,0));
+    auto tail_ca = make_tiled_copy_A(typename TailA::SmemCopyAtom{}, tail_mma);
+    tail_ca.smem_base_ = storage.tail_a.data();
+    auto tail_thr = tail_ca.get_thread_slice(0);
+    auto tail_src = tail_thr.partition_S(make_mix_tensor_like(tail_sa));
+    auto tail_dst = tail_thr.retile_D(tail_ra);
+    using TailBMma = TiledMMA<MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>, Layout<Shape<_1,_16,_1>>>;
+    TailBMma bmma;
+    auto tail_rb = bmma.get_thread_slice(thread_idx).partition_fragment_B(sB(_,_,0));
+    auto tail_cb = make_tiled_copy_B(SmemCopyAtomB{}, bmma);
+    tail_cb.smem_base_ = storage.smem_b.data();
+    auto tail_bthr = tail_cb.get_thread_slice(aiu_warp_group_thread_idx);
+    auto tail_bsrc = tail_bthr.partition_S(make_mix_tensor_like(sB));
+    auto tail_bdst = tail_bthr.retile_D(tail_rb);
+    int tail_base = 0;
+    cal_ldmat_offset(tail_base, SmemLayoutSFB{}, lane_idx, warp_idx, Int<1>{}, Int<16>{});
+    auto tail_sfb = make_tensor<uint32_t>(Shape<_1, _1, _4>{});
+    uint32_t tail_scales[4];
+    auto load_tail_regs = [&](auto kb, int stage) {
+      if constexpr (ActiveM == 5) {
+        static_assert(decltype(size<2>(tail_ra))::value == 4);
+        copy(tail_ca, tail_src(_,_,kb,stage), tail_dst(_,_,kb));
+        copy(tail_cb, tail_bsrc(_,_,kb,stage), tail_bdst(_,_,kb));
+        sf_s2r(sSFB,tail_sfb,tail_base,lane_idx,kb,stage);
+        // Match the BM16 transposed scale load. Lanes 0/1 supply the
+        // two eight-row halves selected by the MMA's M scale selector 0.
+        auto* sf = storage.tail_sfa.data() + stage * 64 + kb * 16 + (lane_idx == 1 ? 8 : 0);
+        ld_mat_m8n8_x1_b16(*reinterpret_cast<uint128_t const*>(sf), tail_scales[kb]);
+      }
+    };
+#endif
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
       // Wait until our first prefetched tile is loaded in
@@ -795,6 +914,9 @@ struct CollectiveMmaScaleFp4
       copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
       sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, 0);
       sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, 0);
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+      load_tail_regs(Int<0>{}, 0);
+#endif
     }
 
     auto process_kblock_iterations = [&](auto k_block) {
@@ -807,12 +929,18 @@ struct CollectiveMmaScaleFp4
         copy(smem_tiled_copy_B, tCsB_p(_,_,_0{}), tCrB_copy_view(_,_,_0{}));
         sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, smem_pipe_read);
         sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, smem_pipe_read);
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+        load_tail_regs(Int<0>{}, smem_pipe_read);
+#endif
       } else {
         auto k_block_next = k_block + Int<1>{};  // static
         copy(smem_tiled_copy_A, tCsA_p(_,_,k_block_next), tCrA_copy_view(_,_,k_block_next));
         copy(smem_tiled_copy_B, tCsB_p(_,_,k_block_next), tCrB_copy_view(_,_,k_block_next));
         sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, k_block_next, smem_pipe_read);
         sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, k_block_next, smem_pipe_read);
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+        load_tail_regs(k_block_next, smem_pipe_read);
+#endif
       }
       // Transform before compute
       cute::transform(tCrA(_,_,k_block), TransformA{});
@@ -834,6 +962,19 @@ struct CollectiveMmaScaleFp4
           }
         }
       } else cute::gemm(tiled_mma, accum, tCrA(_,_,k_block), tCrSFA(_,_,k_block), tCrB(_,_,k_block), tCrSFB(_,_,k_block), src_accum);
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+      if constexpr (ActiveM == 5) {
+        auto a = tail_ra(_, _0{}, k_block);
+        auto b = tail_rb(_, _0{}, k_block);
+        auto c = tail_c(_, _0{}, _0{});
+        auto scales = make_tensor<uint32_t>(Int<4>{});
+        scales[0] = tail_scales[k_block];
+        scales[1] = tail_sfb(0,0,k_block);
+        scales[2] = 0;
+        scales[3] = 0;
+        cute::mma_unpack(tiled_mma,c,a,b,c,scales);
+      }
+#endif
       if constexpr (k_block == K_BLOCK_MAX - 2) {
         // Commit the smem for smem_pipe_read
         cp_async_wait<DispatchPolicy::Stages-2>();
@@ -873,6 +1014,20 @@ struct CollectiveMmaScaleFp4
 
     // TODO: original cutlass3 miss this sync
     cp_async_wait<0>();
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+    if constexpr (ActiveM == 5) {
+      // The normal quantization path is warp-local. The extra row group
+      // spans four warps, so transpose just its gate/up pairs for the epilogue.
+      cute::for_each(make_int_sequence<2>{}, [&](auto mi) {
+        cute::for_each(make_int_sequence<2>{}, [&](auto ni) {
+          auto pair = tail_c(make_coord(_, mi, ni), _0{}, _0{});
+          const int row = 8 * mi + lane_idx / 4;
+          const int col = 8 * warp_idx + 4 * ni + lane_idx % 4;
+          storage.tail_pairs[row * 128 + col] = make_float2(pair[0], pair[1]);
+        });
+      });
+    }
+#endif
     sync_compute_group();
   }
 };

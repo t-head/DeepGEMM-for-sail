@@ -192,9 +192,27 @@ struct MegaMoEMxfp4Kernel {
             __syncthreads();
             sched::MegaMoEWorkQueue{counter, tickets}.prime(tid);
             auto next_l1 = [&]() {
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+                static_assert(kIsLinear1 && kTrimFlashTail && !HasReplicas && K == 2560 &&
+                              Mainloop::SfaScaleBlocks == 80 && DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 3);
+                static_assert(BM == 256 && BN == 256 && BK == 128 && WM == 64 && WN == 64 && Stages == 3);
+                // Keep the physical copy layout intact. A 1..16 row block with a
+                // predecessor is computed by the preceding ticket for the same N.
+                while (true) {
+                    const auto work = reinterpret_cast<volatile uint32_t*>(tickets)[turn];
+                    if (!scheduler.template select_work<BM, N / BN>(work, m_block, n_block, blocks))
+                        return false;
+                    if (!m_block || !Mainloop::join_tail16(scheduler.curr_problem_m() - (m_block - 1) * BM))
+                        break;
+                    turn ^= 1;
+                    // Skipping a ticket also skips compute_tile's CTA barrier.
+                    sched::MegaMoEWorkQueue{counter, tickets + turn}.prime(tid);
+                }
+#else
                 const uint32_t work = reinterpret_cast<volatile uint32_t*>(tickets)[turn];
                 if (!scheduler.template select_work<BM, N / BN>(work, m_block, n_block, blocks))
                     return false;
+#endif
                 // compute_tile joins the entire CTA before anyone consumes
                 // this ticket. Only the first one needs an explicit barrier.
                 turn ^= 1;
@@ -405,6 +423,33 @@ struct MegaMoEMxfp4Kernel {
                     Epilogue epilogue{output, shared.epilogue}; if constexpr (!kIsLinear1) epilogue.route_slots=route_slots; if constexpr(preload_routes){epilogue.absolute_routes=absolute;epilogue.cached=true;epilogue.warp_routes=warp_routes;}
                     if constexpr (kIsLinear1) {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+#if defined(DG_MEGAMOE_PREFILL_L1_MERGE_TAIL16)
+                        const unsigned left = get<0>(residue);
+                        if (Mainloop::join_tail16(left) && tid / 32 < left - BM) {
+                            // All warps have published their 16x16 gate/up fragments.
+                            // Each warp now owns one valid row of four scale groups.
+                            using Act = GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>;
+                            const unsigned lane = tid % 32;
+                            const unsigned row = (get<0>(coord) + 1u) * BM + tid / 32;
+                            const unsigned n_tile = get<1>(coord);
+                            auto* dst = output.ptr_D + int64_t(row) * (N / 4) + n_tile * 64;
+                            auto* scales = output.ptr_SFD + row + int64_t(n_tile) * 2 * output.shape_m;
+                            #pragma unroll
+                            for (int group = 0; group < 4; ++group) {
+                                const auto pair = shared.mainloop.tail_pairs[(tid / 32) * 128 + group * 32 + lane];
+                                const float v = Act::apply(pair.x, pair.y, output.activation);
+                                const uint32_t peak = __reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(v)));
+                                const uint32_t bits = deep_gemm::epilogue::quant::mxfp4_scale_bits(peak);
+                                const float q = v * deep_gemm::epilogue::quant::mxfp4_inverse(bits);
+                                const float hi = __shfl_xor_sync(0xffffffffu, q, 1);
+                                if (!(lane & 1))
+                                    dst[group * 16 + lane / 2] = deep_gemm::epilogue::quant::fp4_pair(hi, q);
+                                if (!lane)
+                                    reinterpret_cast<uint8_t*>(scales + (group / 2) * output.shape_m)[group & 1] =
+                                        static_cast<uint8_t>(bits >> 23);
+                            }
+                        }
+#endif
                     } else if constexpr (WarpPipeline) {
                         epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
