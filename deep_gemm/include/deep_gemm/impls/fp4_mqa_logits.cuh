@@ -82,9 +82,8 @@ public:
     static_assert(!kQOwnerEpilogue ||
                   (kIsAvg && kNumHeads == 4 && WARP_Q == 4 && MmaIterN == 1),
                   "Q-owner requires H4 AVG with WARP_Q=4");
-    static_assert(!kBalanceOutputTiles ||
-                  (kIsAvg && (kNumHeads == 4 || kNumHeads == 8) && kNumQStages == 1),
-                  "balanced output tiles require H4/H8 AVG with one Q stage");
+    static_assert(!kBalanceOutputTiles || kNumQStages == 1,
+                  "balanced output tiles require one Q stage");
 
 
     // ── AIU operands for Q/K ────────────────────────────────────────────
