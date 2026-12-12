@@ -320,7 +320,8 @@ static torch::Tensor mqa_logits(const torch::Tensor& q, const torch::Tensor& k, 
     const int smem_size = deep_gemm_mqa_common::get_smem_config(
         config, head_dim, static_cast<int>(q.element_size()), static_cast<int>(weights.element_size()), is_fp4);
     const int num_threads = deep_gemm_mqa_common::get_num_threads(config);
-    const auto& kernel_name = "attention_mqa_logits_" + dtype_tag + (is_avg ? "_avg" : "");
+    const bool is_fp4_dsa = is_fp4 && is_compressed && !is_avg && weights_bf16 && config.block_qh == 512;
+    const auto& kernel_name = "attention_mqa_logits_" + dtype_tag + (is_avg ? "_avg" : (is_fp4_dsa ? "_dsa" : ""));
 
     // `k_scales` is an empty tensor for FP4 (`k_sf` is used instead)
     const float* k_scales_ptr = is_fp4 ? nullptr : k_scales.data_ptr<float>();

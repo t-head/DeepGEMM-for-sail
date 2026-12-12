@@ -582,8 +582,12 @@ torch::Tensor get_sparse_mqa_logits_metadata(const torch::Tensor& cu_seq_len_k_s
     DG_HOST_ASSERT(sparse_block_kv == 8 or sparse_block_kv == 16);
     sparse_mqa_logits::get_sparse_split_kv(qk_dtype);  // Packed MXFP4 and INT8 both use torch.int8.
     const int num_max_sparse_blocks = static_cast<int>(sparse_kv_block_indices.size(1));
+    const bool use_q4 = sparse_mqa_logits::should_use_fp4_q4(
+        use_unaligned_ks, static_cast<uint32_t>(num_q_tokens), /*is_paged=*/false,
+        static_cast<uint32_t>(num_kv_tokens), static_cast<uint32_t>(num_max_sparse_blocks),
+        static_cast<uint32_t>(sparse_block_kv));
     const int64_t num_metadata_bytes = sparse_mqa_logits::get_num_sparse_metadata_bytes(
-        num_q_tokens, num_max_sparse_blocks, sparse_block_kv, sparse_mqa_logits::get_num_sparse_slots());
+        num_q_tokens, num_max_sparse_blocks, sparse_block_kv, sparse_mqa_logits::get_num_sparse_slots(use_q4));
     auto metadata = torch::empty({num_metadata_bytes},
                                  sparse_kv_block_indices.options().dtype(torch::kUInt8));
     auto& workspace = sparse_mqa_logits::get_sparse_workspace(metadata.options(), num_q_tokens);
@@ -690,7 +694,10 @@ torch::Tensor get_paged_sparse_mqa_logits_metadata(const torch::Tensor& context_
     TORCH_CHECK(qk_dtype == torch::kInt8, "paged sparse metadata requires torch.int8 for packed MXFP4 or INT8");
     check_sparse_metadata_arch();
     const int num_max_sparse_blocks = static_cast<int>(sparse_kv_block_indices.size(1));
-    const int num_slots = sparse_mqa_logits::get_num_sparse_slots();
+    const bool use_q4 = sparse_mqa_logits::should_use_fp4_q4(
+        /*use_unaligned_ks=*/false, static_cast<uint32_t>(num_q_tokens), /*is_paged=*/true,
+        0u, static_cast<uint32_t>(num_max_sparse_blocks), static_cast<uint32_t>(sparse_block_kv));
+    const int num_slots = sparse_mqa_logits::get_num_sparse_slots(use_q4);
     TORCH_CHECK(num_slots > 0, "sparse metadata requires a positive schedule slot count");
     const int64_t num_metadata_bytes = sparse_mqa_logits::get_num_sparse_metadata_bytes(
         num_q_tokens, num_max_sparse_blocks, sparse_block_kv, num_slots,

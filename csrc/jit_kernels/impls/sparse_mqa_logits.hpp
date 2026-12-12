@@ -32,10 +32,20 @@ namespace sparse_mqa_logits {
 
 // Schedule table columns: one slot per CTA in the sparse main-kernel grid.
 // Select by architecture because packed FP4 and true INT8 both use torch.int8.
-inline int get_num_sparse_slots() {
+// Enable Q4 (4 queries/split) on PPU1.5 MXFP4 for large decode batches and dense-prefix prefill windows.
+inline bool should_use_fp4_q4(bool use_unaligned_ks, uint32_t num_q_tokens, bool is_paged,
+                              uint32_t num_kv_tokens, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv) {
+    if (use_unaligned_ks || num_max_sparse_blocks < 512u || num_max_sparse_blocks > 4096u) return false;
+    const auto [arch_major, arch_minor] = device_runtime->get_arch_pair();
+    if (arch_major != 8 || arch_minor != 9) return false;
+    if (is_paged) return num_q_tokens >= 512u;
+    return num_q_tokens >= 256u && static_cast<uint64_t>(num_kv_tokens) <= 2ull * num_max_sparse_blocks * sparse_block_kv;
+}
+
+inline int get_num_sparse_slots(bool use_q4 = false) {
     const auto [arch_major, arch_minor] = device_runtime->get_arch_pair();
     const uint32_t slots_per_cu = arch_major == 8 and arch_minor == 0
-        ? kNumTbPerCuPPU0010 : kNumTbPerCuPPU0015;
+        ? kNumTbPerCuPPU0010 : (use_q4 ? kNumTbPerCuPPU0015Q4 : kNumTbPerCuPPU0015);
     return get_num_sms() * slots_per_cu;
 }
 
@@ -86,7 +96,7 @@ public:
 
     struct LaunchInfo {
         int num_max_blocks_cap, num_slots, sparse_block_kv, num_threads, smem_size;
-        bool use_unaligned_ks, is_paged;
+        bool use_unaligned_ks, is_paged, use_q4;
         uint32_t page_kv;
         std::string kernel_name;
     };
@@ -110,6 +120,7 @@ constexpr uint32_t kSparseBlockKV = {};
 constexpr bool kUseUnalignedKs = {};
 constexpr bool kIsPaged = {};
 constexpr uint32_t kPageKV = {};
+constexpr uint32_t kBlockQParam = {};
 
 extern "C"
 __global__ void {}(
@@ -120,7 +131,7 @@ __global__ void {}(
   const uint32_t* __restrict__ sparse_kv_block_indices, const uint32_t num_max_sparse_blocks,
   uint8_t* __restrict__ metadata, uint8_t* __restrict__ workspace) {{
   sparse_mqa_logits::sparse_mqa_logits_metadata_device<
-      kNumThreads, kNumMaxBlocksCap, kNumSlots, kSparseBlockKV, kUseUnalignedKs, kIsPaged, kPageKV>(
+      kNumThreads, kNumMaxBlocksCap, kNumSlots, kSparseBlockKV, kUseUnalignedKs, kIsPaged, kPageKV, kBlockQParam>(
       num_q_tokens, num_kv_tokens, cu_seq_len_k_start, cu_seq_len_k_end, context_lens, block_table,
       block_table_width, block_table_stride, indices, sparse_kv_block_indices, num_max_sparse_blocks, metadata, workspace);
 }}
@@ -129,7 +140,7 @@ __global__ void {}(
             args.launch_info.num_threads, args.launch_info.num_max_blocks_cap, args.launch_info.num_slots,
             args.launch_info.sparse_block_kv, args.launch_info.use_unaligned_ks ? "true" : "false",
             args.launch_info.is_paged ? "true" : "false", args.launch_info.page_kv,
-            args.launch_info.kernel_name);
+            args.launch_info.use_q4 ? kBlockQFP4 : kBlockQ, args.launch_info.kernel_name);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -176,24 +187,22 @@ static void launch_sparse_mqa_logits_metadata(const torch::Tensor& metadata, tor
                                               const uint32_t block_table_width = 0,
                                               const uint32_t block_table_stride = 0,
                                               const uint32_t* indices_ptr = nullptr) {
-    constexpr uint32_t kNumThreads = 256;
-    const int num_slots = get_num_sparse_slots();
+    const bool use_q4 = should_use_fp4_q4(use_unaligned_ks, num_q_tokens, is_paged, num_kv_tokens, num_max_sparse_blocks, sparse_block_kv);
+    const int num_slots = get_num_sparse_slots(use_q4);
     const uint32_t num_max_blocks_cap = get_num_sparse_blocks_bucket(num_max_sparse_blocks);
-    // Dynamic smem: the packed merge output (2 × Cap words)
-    const int smem_size = static_cast<int>(2 * num_max_blocks_cap * sizeof(uint32_t));
-    const auto kernel_name = "sparse_mqa_logits_metadata";
-    // Metadata producers are independent of the compute CTAs. Populate more
-    // producers for paged request discovery without changing the schedule's
-    // num_slots columns or the compute launch geometry on either architecture.
+    const uint32_t kNumThreads = use_q4 ? (num_max_blocks_cap > 2048u ? 1024u : 512u) : 256u;
+    const int smem_size = static_cast<int>((use_q4 ? 10u : 2u) * num_max_blocks_cap * sizeof(uint32_t));
+    const auto kernel_name = use_q4 ? "sparse_mqa_logits_metadata_q4" : "sparse_mqa_logits_metadata";
     constexpr uint32_t kProducerMultiplier = 4;
-    const int num_metadata_ctas = is_paged
-        ? static_cast<int>(std::min<uint64_t>(num_q_tokens,
-              static_cast<uint64_t>(num_slots) * kProducerMultiplier))
-        : ceil_div<int>(static_cast<int>(num_q_tokens), static_cast<int>(kBlockQ));
+    const int max_q4_ctas = get_num_sms() * std::max(1, std::min({6, 2048 / static_cast<int>(kNumThreads), 262144 / std::max(smem_size + 2048, 1)}));
+    const int num_metadata_ctas = use_q4
+        ? static_cast<int>(std::min<uint64_t>(is_paged ? num_q_tokens : ceil_div<uint64_t>(num_q_tokens, kBlockQFP4), static_cast<uint64_t>(max_q4_ctas)))
+        : (is_paged ? static_cast<int>(std::min<uint64_t>(num_q_tokens, static_cast<uint64_t>(num_slots) * kProducerMultiplier))
+                    : ceil_div<int>(static_cast<int>(num_q_tokens), static_cast<int>(kBlockQ)));
 
     auto args = SparseMqaLogitsMetadataRuntime::Args{
         .launch_info = {static_cast<int>(num_max_blocks_cap), num_slots, static_cast<int>(sparse_block_kv),
-                        static_cast<int>(kNumThreads), smem_size, use_unaligned_ks, is_paged, page_kv, kernel_name},
+                        static_cast<int>(kNumThreads), smem_size, use_unaligned_ks, is_paged, use_q4, page_kv, kernel_name},
         .launch_args = {dim3(num_metadata_ctas, 1, 1),
                         dim3(static_cast<int>(kNumThreads), 1, 1), smem_size},
         .kernel_args = {num_q_tokens, num_kv_tokens,
@@ -233,7 +242,7 @@ public:
     struct LaunchInfo {
         std::string kernel_name;
         uint32_t num_slots, sparse_block_kv;
-        bool is_paged;
+        bool is_paged, use_q4;
         uint32_t page_kv;
         int num_threads, smem_size;
     };
@@ -252,7 +261,7 @@ namespace deep_gemm {{
 
 using AttnKernel = cutlass::gemm::kernel::PPUSparseMqaLogitsFP4<
   uint8_t, float, __ppu_bfloat16, __ppu_bfloat16,
-  64, deep_gemm::sparse_mqa_logits::kSplitKV, 32, {}, 1, 3, {}, {}, {}, {}>;
+  {}, deep_gemm::sparse_mqa_logits::kSplitKV, 32, {}, 1, 3, {}, {}, {}, {}>;
 
 // The host computes these instead of reading them off the kernel type, so pin them down here
 static_assert(AttnKernel::SharedStorageSize == {}, "host/device shared memory size mismatch");
@@ -268,7 +277,8 @@ __global__ void {}(
 }}
 }}
 )",
-            kSplitKV * kBlockQ / kNumWarpsPerCTAPPU0015,
+            args.launch_info.use_q4 ? 128 : 64,
+            kSplitKV * (args.launch_info.use_q4 ? kBlockQFP4 : kBlockQ) / kNumWarpsPerCTAPPU0015,
             args.launch_info.sparse_block_kv, args.launch_info.num_slots,
             args.launch_info.is_paged ? "true" : "false", args.launch_info.page_kv,
             args.launch_info.smem_size, args.launch_info.num_threads, args.launch_info.kernel_name);
@@ -290,12 +300,12 @@ static void launch_fp4_sparse_mqa_logits_impl(
     const bool use_unaligned_ks, const bool is_paged) {
     constexpr int kNumThreads = kNumWarpsPerCTAPPU0015 * 32;
     constexpr uint32_t kQStages = 1, kKVStages = 3;
-    const uint32_t num_slots = get_num_sparse_slots();
-    // Mirrors `deep_gemm_mqa_common::get_smem_config` for the frozen sparse tile
-    // (block_qh=64, block_kv=128, warp_qh=32); pinned by static_assert
+    const bool use_q4 = should_use_fp4_q4(use_unaligned_ks, seq_len_q, is_paged, seq_len_kv, num_max_sparse_blocks, sparse_block_kv);
+    const uint32_t num_slots = get_num_sparse_slots(use_q4);
+    const int block_q = use_q4 ? static_cast<int>(kBlockQFP4) : static_cast<int>(kBlockQ);
     const deep_gemm_mqa_common::MqaLogitsConfig config{
-        .block_q = 2, .block_qh = 64, .block_kv = 128, .warp_qh = 32,
-        .warp_kv = kSplitKV * kBlockQ / kNumWarpsPerCTAPPU0015,
+        .block_q = block_q, .block_qh = block_q * 32, .block_kv = 128, .warp_qh = 32,
+        .warp_kv = static_cast<int>(kSplitKV * block_q / kNumWarpsPerCTAPPU0015),
         .num_q_stages = kQStages, .num_kv_stages = kKVStages};
     const int smem_size = deep_gemm_mqa_common::get_smem_config(config, 64, 1, 2, true);
     const auto kernel_name = "attention_sparse_mqa_logits_fp4";
@@ -303,7 +313,7 @@ static void launch_fp4_sparse_mqa_logits_impl(
     const uint32_t page_stride = is_paged ? static_cast<uint32_t>(kv_cache.stride(0)) : 0;
 
     auto args = typename SparseMqaLogitsFP4Runtime::Args{
-        .launch_info = {kernel_name, num_slots, sparse_block_kv, is_paged, page_kv, kNumThreads, smem_size},
+        .launch_info = {kernel_name, num_slots, sparse_block_kv, is_paged, use_q4, page_kv, kNumThreads, smem_size},
         .launch_args = {dim3(static_cast<int>(num_slots), 1, 1), dim3(kNumThreads, 1, 1), smem_size},
         .kernel_params = {reinterpret_cast<const uint8_t*>(q.data_ptr()),
                           reinterpret_cast<const uint32_t*>(q_sf.data_ptr()),

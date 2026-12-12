@@ -14,17 +14,25 @@ inline constexpr uint32_t kNumHeads = 32;
 inline constexpr uint32_t kHeadDim = 128;
 // Two paired Q tokens share one merged KV-block list (merge-path union in the metadata kernel)
 inline constexpr uint32_t kBlockQ = 2;
+inline constexpr uint32_t kBlockQFP4 = 4;
 inline constexpr uint32_t kNumSparseSlotBits = 16;
 inline constexpr uint32_t kInvalidSparseSlot = (1u << kNumSparseSlotBits) - 1;
+inline constexpr uint32_t kNumSparseSlotBitsQ4 = 8;
+inline constexpr uint32_t kInvalidSparseSlotQ4 = 0xFFu;
+inline constexpr uint32_t kQTokenBaseMaskQ4 = 0x0FFFFFFFu;
+inline constexpr uint32_t kNumQTokensShiftQ4 = 28u;
 // One KV split is one 128-token KV tile of the sparse main kernel (BLOCK_KV = 128).
 inline constexpr uint32_t kSplitKV = 128;
 // Main-kernel grid slots per CU budget. These are scheduling targets, not
 // guarantees of simultaneous residency; INT8 and FP4 have different resource costs.
 inline constexpr uint32_t kNumTbPerCuPPU0010 = 4;
 inline constexpr uint32_t kNumTbPerCuPPU0015 = 7;
+inline constexpr uint32_t kNumTbPerCuPPU0015Q4 = 6;
 // The PPU0015 FP4 tile uses eight warps per CTA.
 inline constexpr uint32_t kNumWarpsPerCTAPPU0015 = 8;
 inline constexpr uint32_t kContiguousFlag = 0x80000000u;
+inline constexpr uint32_t kHalf0ContiguousFlag = 0x40000000u;
+inline constexpr uint32_t kHalf1ContiguousFlag = 0x20000000u;
 
 // Metadata buffer layout (all little-endian u32 words), produced by the metadata kernel:
 //   [0, 16)                       MetadataHeader
