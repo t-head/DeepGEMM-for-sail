@@ -278,6 +278,32 @@ struct MegaMoEMxfp4Kernel {
                     if(blocks==1){m_block=0;n_block=id%cols;}
                     else sched::MegaMoETileOrder<cols,Ranks,2>::get_block_idx(blocks,id-first*cols,m_block,n_block);
                     return true;
+#if defined(DG_MEGAMOE_PREFILL_L2_DYNAMIC_TAIL)
+                } else if constexpr (Handoff && Groups == 48 && Ranks == 8 && N == 5120 && K == 1152) {
+                    // These Flash shapes usually take about 36 or 61 waves.
+                    // Keep the static prefix for W2 locality and balance the
+                    // last few waves across CTAs with different short tails.
+                    static_assert(DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS == 2 && sizeof(MS) + 8 <= 256 * 1024);
+#if defined(DG_MEGAMOE_PREFILL_L2_GROUP_THREE)
+                    constexpr uint32_t fixed_waves = 55;
+#else
+                    constexpr uint32_t fixed_waves = 29;
+#endif
+                    auto* slots = reinterpret_cast<uint32_t*>(smem_buf + sizeof(MS));
+                    const uint32_t wave = i_ticket++;
+                    uint32_t id = wave * gridDim.x + blockIdx.x;
+                    if (wave >= fixed_waves)
+                        id = fixed_waves * gridDim.x + reinterpret_cast<volatile uint32_t*>(slots)[wave & 1];
+                    if (!sched::fetch_scatter_work<2>(scheduler, id, m_block, n_block))
+                        return false;
+
+                    // Dense FP8 has retired. Alternate two tickets past the MMA
+                    // slots so a fast warp cannot overwrite the current ticket.
+                    // The mainloop barrier publishes the next one before use.
+                    if (wave + 1 >= fixed_waves)
+                        sched::MegaMoEWorkQueue{&signals->l2_ticket, slots + ((wave + 1) & 1)}.claim(tid);
+                    return true;
+#endif
                 } else return scheduler.fetch_next_work(m_block,n_block);
             };
             constexpr bool preload_routes=Handoff && Groups==48 && Ranks==8 && K==1152 && N==5120;

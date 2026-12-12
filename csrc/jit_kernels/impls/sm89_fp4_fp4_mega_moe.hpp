@@ -158,11 +158,15 @@ static_assert(SharedKernel::SharedStorageSize <= {});
         const bool group_three = pack_columns == 2 &&
             int64_t(a.tokens) * a.topk >= 2 * info.block_m * info.num_groups &&
             get_env<int>("DG_MEGAMOE_PREFILL_L2_GROUP_THREE", 0) != 0;
+        // Keep early W2 panels together. For the measured 39-CTA Flash
+        // launch only, let early finishers pick up work in the last waves.
+        const bool dynamic_tail = pack_columns == 2 && a.tokens >= 2048 && info.num_sms == 39 &&
+            get_env<int>("DG_MEGAMOE_PREFILL_L2_DYNAMIC_TAIL", 0) != 0;
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
         return fmt::format(R"(
-{}{}{}{}{}#define DG_MEGAMOE_HAS_SHARED {}
+{}{}{}{}{}{}#define DG_MEGAMOE_HAS_SHARED {}
 #define DG_MEGAMOE_PREFILL_L1_TRIM_M {}
 #define DG_MEGAMOE_PREFILL_L1_WARP_QUANT {}
 #define DG_MEGAMOE_PREFILL_L1_LOOKAHEAD {}
@@ -189,6 +193,7 @@ static void __instantiate_kernel() {{
             pack_columns == 2 ? "#define DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS 2\n" :
             pack_columns == 1 ? "#define DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS 1\n" : "",
             group_three ? "#define DG_MEGAMOE_PREFILL_L2_GROUP_THREE 1\n" : "",
+            dynamic_tail ? "#define DG_MEGAMOE_PREFILL_L2_DYNAMIC_TAIL 1\n" : "",
             static_cast<int>(a.shared_n > 0), static_cast<int>(trim_l1), static_cast<int>(warp_quant),
             lookahead >= 1 && lookahead <= 3 ? lookahead : 0,
             static_cast<int>(!kIsLinear1), static_cast<int>(!kIsLinear1),
