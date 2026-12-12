@@ -284,6 +284,7 @@ struct BatchGemmPolicy {
     bool single_loader = false;
     bool single_m_tile = false;
     int stripe_rows = 0;
+    bool compact_params = false;
     bool m_first = false;
     int short_m = 0;
     bool short_only = false;
@@ -709,7 +710,7 @@ __global__ void {13}(
 ) {{
   extern __shared__ char smem[];
 #if {31}
-  // Column stripes only need the five pointers, the A view and the actual row count.
+  // Only A has dynamic strides for this einsum layout.
   LaunchParams params{{}};
   params.mainloop.ptr_A = a;
   params.mainloop.dA = GemmKernel::StrideA{{lda, Int<1>{{}}, head_stride}};
@@ -720,6 +721,7 @@ __global__ void {13}(
   params.mainloop.stride_scale_A = {{NUM_GROUPS, 1}};
   params.mainloop.stride_scale_B = {{1, SHAPE_N}};
   params.epilogue.ptr_D = d;
+  params.epilogue.dD = GemmKernel::StrideD{{int64_t(NUM_GROUPS) * SHAPE_N, Int<1>{{}}, int64_t(SHAPE_N)}};
   params.scheduler.shape_m = m;
 #endif
   GemmKernel op;
@@ -767,11 +769,11 @@ __global__ void {13}(
                                                       args.policy.stripe_rows ? args.launch_args.grid_dim.x : 0u) :
                            args.policy.short_m ? fmt::format(".template operator()<{}, {}>",
                                                           args.policy.short_m, args.policy.short_only) : "",
-                           static_cast<int>(args.policy.stripe_rows > 0));
+                           static_cast<int>(args.policy.compact_params));
     }
 
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle configs, Args args) {
-        if (args.policy.stripe_rows > 0) {
+        if (args.policy.compact_params) {
             auto& p = args.kernel_params.no_tsm;
             auto& main = p.collective_mainloop_params;
             DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, main.ptr_A, main.ptr_B, main.ptr_scale_A,

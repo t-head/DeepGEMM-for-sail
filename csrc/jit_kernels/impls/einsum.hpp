@@ -425,9 +425,10 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     // In a single wave, split the head/column range across the available CTAs.
     // A head boundary consumes another BM rows of shared memory for the second A.
     int stripe_rows = 0;
-    if (tune_bf16_einsum && m > 0 && m <= 128 && n > 0 && n % 256 == 0 && k % 128 == 0 && !c.has_value() &&
-        b.is_contiguous() && d.stride(0) == n && d.stride(1) == groups * n &&
-        sfa.stride(0) == 1 && sfa.stride(1) == groups && sfb.is_contiguous()) {
+    const bool compact_params = tune_bf16_einsum && !c.has_value() && b.is_contiguous() &&
+        d.stride(0) == n && d.stride(1) == int64_t(groups) * n &&
+        sfa.stride(0) == 1 && sfa.stride(1) == groups && sfb.is_contiguous();
+    if (compact_params && m > 0 && m <= 128 && n > 0 && n % 256 == 0 && k % 128 == 0) {
         const auto full = m < 32 ? get_ppu1v5_fp8_einsum_bf16_config(32, n, k, groups, num_sms) : selected_config;
         const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = full;
         const auto slots = get_grid_shape(sms).x;
@@ -555,6 +556,7 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         .single_loader = prefer_single_aiu_loader(block_m, block_n) || wide_b || stripe_rows != 0,
         .single_m_tile = tune_bf16_einsum && m_tiles == 1 && groups * n_tiles <= grid.x,
         .stripe_rows = stripe_rows,
+        .compact_params = compact_params,
         // Traverse M first when several M tiles can reuse each B tile.
         .m_first = fp8 && !kPerTokenOutput && is_ppu1v5_device() && n_tiles > 1 &&
                    m_tiles >= 2 * n_tiles && compact_m,

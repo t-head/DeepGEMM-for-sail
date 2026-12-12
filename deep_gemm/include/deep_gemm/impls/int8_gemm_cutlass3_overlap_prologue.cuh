@@ -654,6 +654,13 @@ CUTLASS_PRAGMA_UNROLL
     auto run = [&](auto partial) {
       auto step = [&](auto k_block) { process_kblock_iterations(k_block, partial); };
       for_each(make_int_sequence<K_BLOCK_MAX>{}, step);
+      // Keep the scale copy out of the steady-state loop for split M tiles.
+      if constexpr (TrimTail && !ShortOnly) {
+        CUTLASS_PRAGMA_NO_UNROLL
+        while (k_tile_count > 0) {
+          for_each(make_int_sequence<K_BLOCK_MAX>{}, step);
+        }
+      }
       CUTLASS_PRAGMA_NO_UNROLL
       while (k_tile_count > -DispatchPolicy::Stages) {
         for_each(make_int_sequence<K_BLOCK_MAX>{}, step);
