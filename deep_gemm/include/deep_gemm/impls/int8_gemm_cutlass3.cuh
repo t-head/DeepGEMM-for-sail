@@ -998,6 +998,7 @@ struct CollectiveMma<
   /// Perform a collective-scoped matrix multiply-accumulate
   template <
     bool SplitLoads = SplitAIU,
+    bool StreamB = false,
     class Stripe = std::nullptr_t,
     class... Ts,
     class FrgTensorD,
@@ -1103,12 +1104,28 @@ struct CollectiveMma<
     auto issue = [&](int stage) {
       if constexpr (Striped)
         stripe.issue(stage, *k_tile_iter, DispatchPolicy::Stages);
-      else
+      else if constexpr (StreamB) {
+        if (warp_idx == 0)
+          copy(gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,stage));
+        if (warp_idx == int(SplitLoads)) {
+          auto src = tBgB(_,_,_,*k_tile_iter);
+          auto dst = tBsB(_,_,_,stage);
+          const auto& desc = gmem_tiled_copy_B.desc_;
+          // Alternate streaming and cached reads until the last two pipeline windows.
+          if (k_tile_count > 2 * DispatchPolicy::Stages && ((blockIdx.x + int(*k_tile_iter)) & 1))
+            deep_gemm::load_batch_fp8<CTA_N, true>(deep_gemm::arch::smem_ptr_to_uint(dst.data().get()),
+                src.data().ptr_.get(), desc.stride_w, get<0>(src.data().coord_),
+                desc.dim_h, desc.dim_w, get<1>(src.data().coord_));
+          else
+            copy(gmem_tiled_copy_B, src, dst);
+        }
+      } else {
         copy_aiu<SplitLoads>(
           gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,stage),
           gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,stage),
           warp_idx
         );
+      }
     };
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
@@ -1761,7 +1778,11 @@ public:
       }
 
       if constexpr (TileScheduler::GEMM_TYPE == GemmType::Batched) {
-        collective_mma.template operator()<!SingleLoader>(
+        // A single M tile reads each weight once. Stream B for near-square tiles.
+        constexpr int bm = size<0>(TileShape{}), bn = size<1>(TileShape{}), bk = size<2>(TileShape{});
+        constexpr bool stream_b = SingleMTile && bk == 128 && bn == 2 * bk && 4 * bm >= 3 * bn && bm <= bn &&
+            N % bn == 0 && K % bk == 0 && K / bk > 2 * DispatchPolicy::Stages;
+        collective_mma.template operator()<!SingleLoader, stream_b>(
             accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count, residue_mnk, thread_idx, warp_idx, smem_buf);
       } else {
         collective_mma(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
