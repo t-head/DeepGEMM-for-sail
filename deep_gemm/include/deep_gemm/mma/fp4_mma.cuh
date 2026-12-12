@@ -758,7 +758,12 @@ struct CollectiveMmaScaleFp4
     int base_offset_sfa = 0;
     int base_offset_sfb = 0;
     cal_ldmat_offset(base_offset_sfa, SmemLayoutSFA{}, lane_idx, warp_m_idx, Int<warp_iter_num_sfa>{}, Int<warp_iter_stride_sfa>{});
+#if DG_MEGAMOE_PREFILL_L1_WARP_QUANT
+    // Match the four consecutive 16-column B fragments owned by this warp.
+    cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx * 4, Int<4>{}, Int<16>{});
+#else
     cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
+#endif
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
       // Wait until our first prefetched tile is loaded in

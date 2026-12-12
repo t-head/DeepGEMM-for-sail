@@ -210,6 +210,65 @@ public:
     constexpr int BlockNAct = BlockN / 2; // Row length for silu_and_mul
 
     // constexpr int act_layout_stride_thread_n = 1;
+#if DG_MEGAMOE_PREFILL_L1_WARP_QUANT
+    // Requires contiguous 64-column N ownership in the L1 MMA and SFB loads.
+    // One quartet of lanes now covers one complete 32-value MXFP4 group.
+    static_assert(!IsNBoundary && BlockM == 256 && BlockN == 256 && kOutElemsPerByte == 4);
+    static_assert(WARP_ON_M == 4 && WARP_ON_N == 4 && WARP_ITER_M_NUM == 4 && WARP_ITER_N_NUM == 4);
+    static_assert(decltype(size<1>(shape<0>(accumulators)))::value == 2 &&
+                  decltype(size<2>(shape<0>(accumulators)))::value == 2);
+    const int c = lane_idx & 3;
+    const int valid = get<0>(residue_mnk);
+    auto* sf = params.ptr_SFD + m_coord * 256 + (n_coord * 2 + warp_n_idx / 2) * int64_t(params.shape_m);
+    cute::for_each(make_int_sequence<4>{}, [&](auto im) {
+      cute::for_each(make_int_sequence<2>{}, [&](auto mm) {
+        const int first_row = 64 * im + 16 * warp_m_idx + 8 * mm;
+        if (first_row >= valid) return;  // uniform; predicate only stores for partial rows
+        const int row = first_row + lane_idx / 4;
+        float v[8], g[8], up[8], sig[8];
+        cute::for_each(make_int_sequence<4>{}, [&](auto in) {
+          cute::for_each(make_int_sequence<2>{}, [&](auto mn) {
+            const auto& pair = *reinterpret_cast<const FragmentAccumulator*>(
+                accumulators(make_coord(_, mm, mn), im, in).data());
+            const int i = 2 * in + mn;
+            g[i] = ActivationOp::prepare_gate(pair[0], params.activation);
+            sig[i] = ActivationOp::sigmoid(g[i], params.activation);
+            up[i] = pair[1];
+          });
+        });
+        uint32_t pks[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          auto s = ActivationOp::gate_times_sigmoid(g[j], sig[j], params.activation);
+          v[j] = ActivationOp::multiply_up(s, up[j], params.activation);
+          pks[j] = __float_as_uint(fabsf(v[j]));
+        }
+        uint32_t peak = max(max(max(pks[0],pks[1]),max(pks[2],pks[3])),
+                            max(max(pks[4],pks[5]),max(pks[6],pks[7])));
+        peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
+        peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
+        const uint32_t bits = deep_gemm::epilogue::quant::mxfp4_scale_bits(peak);
+        const float inv = deep_gemm::epilogue::quant::mxfp4_inverse(bits);
+        uint32_t p = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+          p |= uint32_t(deep_gemm::epilogue::quant::fp4_pair(v[2*j+1] * inv, v[2*j] * inv)) << (8*j);
+
+        // Transpose four lanes of four bytes. Each byte still holds two
+        // values four columns apart, so deinterleave the nibbles locally.
+        uint32_t q = __byte_perm(p, __shfl_xor_sync(0xffffffffu, p, 1), (c & 1) ? 0x3715u : 0x6240u);
+        const uint32_t swap = (q ^ (q >> 4)) & 0x00f000f0u;
+        q ^= swap ^ (swap << 4);
+        const uint32_t u = __byte_perm(q, __shfl_xor_sync(0xffffffffu, q, 2), (c & 2) ? 0x3726u : 0x5140u);
+        if (row < valid) {
+          reinterpret_cast<uint32_t*>(gD_ptr + row * (N / 4) + warp_n_idx * 16)[c] = u;
+          if (c == 0)
+            reinterpret_cast<uint8_t*>(sf + row)[warp_n_idx & 1] = uint8_t(bits >> 23);
+        }
+      });
+    });
+    return;
+#endif
     constexpr int act_layout_stride_mma_n = 4;  // across 4 threads T0/T1/T2/T3
     constexpr int act_layout_stride_warp_n = 8; // 8 values in each warp row
     constexpr int act_layout_stride_warp_iter_n = WARP_ON_N * act_layout_stride_warp_n; // across tiled_mma_m
