@@ -275,6 +275,37 @@ static auto make_linear2_args(
         .scatter_buffer = scatter_buffer, .replica_weights = replicas};
 }
 
+struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime> {
+    struct Args {
+        const char* kernel_name;
+        LaunchArgs launch_args;
+        GemmRuntime<MegaMoEPhaseKind::Linear1, 8>::Args up;
+        GemmRuntime<MegaMoEPhaseKind::Linear2, 8>::Args down;
+    };
+
+    static std::string generate_impl(const Args& a) {
+        const auto& t = a.up.launch_info;
+        const auto r = select_reduce_config(a.down.tokens, a.down.launch_info.n,
+                                            a.launch_args.block_dim.x, t.num_sms);
+        return fmt::format(R"(
+#define DG_MEGAMOE_OWNER_MODE 1
+#define DG_MEGAMOE_FP4_DECODE 1
+#include <deep_gemm/impls/sm89_fp4_mega_moe_decode.cuh>
+static void __instantiate_kernel() {{
+    auto ptr = &deep_gemm::sm89_fp4_mega_moe_decode<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
+}}
+)", t.block_m, t.block_n, t.block_k, t.warp_m, t.warp_n, t.num_stages,
+            t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads);
+    }
+
+    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& a) {
+        const auto& d = a.down;
+        MegaMoEReduceParams reduce{d.reduce_ids, d.reduce_weights, d.reduce_output, d.tokens};
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.up.mainloop, a.up.epilogue, a.up.scheduler,
+                                           d.mainloop, d.epilogue, d.signals, d.scatter_buffer, reduce));
+    }
+};
+
 static void sm89_fp4_fp4_mega_moe(
     const torch::Tensor& y,
     const torch::Tensor& l1_weights, const torch::Tensor& l2_weights,
@@ -320,6 +351,27 @@ static void sm89_fp4_fp4_mega_moe(
         l2_args.topk = num_topk;
         l2_args.split_sync = split_sync;
 
+        if constexpr (Ranks == 8) {
+            if (get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) && !split_sync && hidden == 5120 &&
+                intermediate_hidden == 2304 && num_experts_per_rank == 48 && num_topk == 6 &&
+                activation == GatedActivation::SwiGLU && std::isfinite(activation_clamp) && fast_math &&
+                !l1_replicas.weights && !l2_replicas.weights && is_bf16x8_aligned(y.data_ptr()) &&
+                !l2_args.launch_info.wide_offsets && num_max_tokens_per_rank >= 16 &&
+                num_tokens > 0 && num_tokens <= 256 && l1_config.num_sms == 39) {
+                const auto tile = get_fp4_decode_config(num_tokens, l1_config.num_sms);
+                scheduler.num_copy_blocks = tile.copy_blocks;
+                auto up = make_linear1_args<8, GatedActivation::SwiGLU>(
+                    l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
+                    compact_m, num_topk, scheduler, signals, activation_clamp, tile, fast_math);
+                // launch_mega_moe_kernel multiplies this base grid by measured occupancy.
+                up.launch_args.grid_dim.x = tile.num_sms;
+                const MegaMoEGemmProfile profile{"fp4", num_experts_per_rank, static_cast<int>(scheduler.shape_m),
+                                                  up.launch_info.n, up.launch_info.k, expected_m, tile};
+                launch_mega_moe_kernel<Fp4DecodeRuntime, false, -1>(
+                    {"sm89_fp4_mega_moe_decode", up.launch_args, up, l2_args}, profile);
+                return;
+            }
+        }
         launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
                               l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
                               l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync);

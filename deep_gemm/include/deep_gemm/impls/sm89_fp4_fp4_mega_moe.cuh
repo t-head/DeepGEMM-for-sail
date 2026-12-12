@@ -236,6 +236,16 @@ struct MegaMoEMxfp4Kernel {
                     Epilogue epilogue{output, shared.epilogue};
                     if constexpr (kIsLinear1) {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                        // Publish this N tile only after every lane has committed data and scales.
+                        __threadfence();
+                        __syncthreads();
+                        if (tid == 0) {
+                            auto* done = reinterpret_cast<uint32_t*>(scheduler_params.grouped_layout)
+                                         - 1 - scheduler.curr_global_block_m_idx;
+                            tix::atomic_add_rel(done, 1);
+                        }
+#endif
                     } else if constexpr (WarpPipeline) {
                         epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {

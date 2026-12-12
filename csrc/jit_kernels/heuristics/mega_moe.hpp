@@ -245,6 +245,21 @@ static MegaMoEL1Config get_l1_config(
     return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
 }
 
+// M890P EP8 decode uses the same M tile and CTA size for the two projections.
+// K is in packed bytes. Both projections overlay their shared storage.
+static MegaMoEL1Config get_fp4_decode_config(int tokens, int num_sms) {
+    const bool small = tokens <= 128;
+    const int bm = small ? 32 : 64, stages = small ? 2 : 3;
+    const int bn = 256, bk = 64, wm = 32, wn = 64;
+    const int up = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        stages, bm, bn, wm, wn, bk, 4608, false, true));
+    const int down = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        stages, bm, bn, wm, wn, bk, 5120, false, false));
+    const int scatter = 2 * (bm / wm) * 16 * bn * static_cast<int>(sizeof(float));
+    return {{num_sms, bm, bn, bk, wm, wn, stages, std::max({up, down, scatter})},
+            small ? 6 : 4, aligned_copy_ktpf(2560, bk)};
+}
+
 static MegaMoEL2Config get_l2_config(
     int shape_m, int expected_m, int n, int k, int num_experts_per_rank, int num_sms) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(

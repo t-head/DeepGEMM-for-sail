@@ -182,10 +182,19 @@ __device__ __forceinline__ void prepare_stage1_metadata(
         expert_base[e] = entry.w;
         if (e + 1 == NumLocalExperts)
             expert_base[NumLocalExperts] = entry.w + entry.y;
-        for (uint32_t mb = 0; mb < expert_m_blocks[e]; ++mb)
+        for (uint32_t mb = 0; mb < expert_m_blocks[e]; ++mb) {
             reinterpret_cast<uint4*>(copy_grouped_layout + 4)[entry.z + mb] = entry;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+            // EP8, 48 local experts, Top-6 and BM >= 32. Even at full capacity
+            // the BM16 table has room for a completion word per used tile.
+            masked_m[-1 - int(entry.z + mb)] = 0;
+#endif
+        }
     }
 
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    if (threadIdx.x == 0) copy_grouped_layout[3] = 0;  // GEMM2 queue
+#endif
     // FP4 compute CTAs consume a shared tile queue; INT8 traverses expert rows.
     if constexpr (ReshapeSfa)
         if (threadIdx.x == 0) copy_grouped_layout[1] = 0;

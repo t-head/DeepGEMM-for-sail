@@ -256,6 +256,9 @@ struct CollectiveMmaScaleFp4
   // store params to const scale tensor in mainloop
   // avoid modify kernel file for fp4
   Params params_;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+  const uint8_t* weight_tile;
+#endif
 
   // Copy descriptors are initialized on device rather than passed through Params.
   // put gmem_tiled_copy here and copy desc in kernel to simplify rtc usage
@@ -392,6 +395,10 @@ struct CollectiveMmaScaleFp4
   static CUTLASS_DEVICE auto compute_tile(Params const& params, ProblemShape const& problem,
       BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem) {
     CollectiveMmaScaleFp4 mma(params, problem);
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    mma.weight_tile = reinterpret_cast<const uint8_t*>(params.ptr_B)
+        + int64_t(get<1>(coord)) * size<1>(TileShape{}) * get<2>(problem);
+#endif
     auto inputs = mma.load_init(problem, coord, params);
     auto const& a = get<0>(inputs);
     auto const& b = get<1>(inputs);
@@ -484,11 +491,26 @@ struct CollectiveMmaScaleFp4
     Tensor tSFBsSFB = gmem_thr_copy_SFB.partition_D(sSFB);
 
     auto copy_to_tsm = [&](int k_pipe_write, int k_idx, int warp_idx) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+      // Stream each expert's weights once. Preserve the activation and scale cache policies.
+      if (warp_idx == 1) {
+        constexpr int bn = size<1>(TileShape{}), bk = size<2>(TileShape{});
+        static_assert(bk == 64 && bn == 256);
+        auto* dst = raw_pointer_cast(tBsB(_,_,_,k_pipe_write).data());
+        asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b8 "
+                     "[%0], [%1], {%2,%3,%4}, {%5,%3,%4}, {%6,%7}, {%8,%9,%9}, %4;"
+                     :: "r"(dst), "l"(weight_tile), "r"(K), "r"(bn), "r"(1), "r"(bk),
+                        "l"(uint64_t(K)), "l"(uint64_t(K) * bn), "r"(k_idx * bk), "r"(0));
+      }
+      if (warp_idx == 0)
+        copy(gmem_tiled_copy_A, tAgA(_,_,_,k_idx), tAsA(_,_,_,k_pipe_write));
+#else
       copy_aiu<SplitAIU>(
         gmem_tiled_copy_A, tAgA(_,_,_,k_idx), tAsA(_,_,_,k_pipe_write),
         gmem_tiled_copy_B, tBgB(_,_,_,k_idx), tBsB(_,_,_,k_pipe_write),
         warp_idx
       );
+#endif
       if (warp_idx == AIU_SFA_WARP) {
         copy(gmem_tiled_copy_SFA, tSFAgSFA(_,_,_,k_idx), tSFAsSFA(_,_,_,k_pipe_write));
       }

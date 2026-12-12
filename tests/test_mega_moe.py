@@ -1061,6 +1061,77 @@ def test_mega_moe(case, fast_math, mega_moe_group):
                   fast_math=fast_math)
 
 
+@torch.inference_mode()
+def test_fp4_mega_moe_decode_graph(mega_moe_group, monkeypatch):
+    """Replay one EP8 decode graph per shape against the two-stage implementation."""
+    model = next(c for c in CASES if c.name == "deepseek_v41_flash")
+    case = replace(model, worlds=(8,), routing="random", tokens=(32, 128, 192, 256))
+    case.require_world()
+    rng = torch.Generator(device="cuda").manual_seed(20261212 + dist.get_rank())
+    local = case.experts // mega_moe_group.size()
+    w1, w2, _ = _transform_weights(
+        _make_weights(local, 2 * case.intermediate, case.hidden, .5, rng),
+        _make_weights(local, case.hidden, case.intermediate, .125, rng), case.activation)
+    buffer = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, case.topk,
+                                  case.hidden, case.intermediate, mma_type=case.mma_type)
+    monkeypatch.setenv("DG_MEGAMOE_SPLIT_SYNC", "0")
+    try:
+        for tokens in case.tokens:
+            def random_inputs():
+                return (torch.randn(tokens, case.hidden, device="cuda", dtype=torch.bfloat16, generator=rng) * .5,
+                        _make_routes(case, tokens, rng),
+                        torch.rand(tokens, case.topk, device="cuda", generator=rng).softmax(-1))
+
+            original = random_inputs()
+            x, ids, weights = (t.clone() for t in original)
+            y = torch.empty_like(x)
+            inputs = dict(original=original,
+                          invalid=(original[0], torch.full_like(ids, -1), torch.zeros_like(weights)),
+                          rank0=(original[0], torch.arange(case.topk, device="cuda").expand_as(ids), original[2]),
+                          random=random_inputs())
+
+            def prepare(values):
+                x.copy_(values[0])
+                ids.copy_(values[1])
+                weights.copy_(values[2])
+                y.fill_(float("nan"))
+                torch.cuda.synchronize()
+                dist.barrier()
+
+            def forward():
+                _pre_dispatch(x, ids, weights, buffer)
+                deep_gemm.fp4_fp4_mega_moe(y, w1, w2, buffer, activation=case.activation,
+                                           activation_clamp=case.clamp, fast_math=True)
+                return y
+
+            # Collect all references first. Eager calls between replays could refresh stale slots.
+            monkeypatch.setenv("DG_MEGAMOE_FP4_DECODE", "0")
+            _compile_kernels(forward)
+            expected = {}
+            for label, values in inputs.items():
+                prepare(values)
+                expected[label] = forward().clone()
+            inputs["restored"], expected["restored"] = original, expected["original"]
+
+            monkeypatch.setenv("DG_MEGAMOE_FP4_DECODE", "1")
+            _compile_kernels(forward)
+            prepare(original)
+            graph, result = _capture_pipeline(forward)
+            for label, values in inputs.items():
+                prepare(values)
+                graph.replay()
+                torch.cuda.synchronize()
+                dist.barrier()
+                bad = (result != expected[label]) | ~result.isfinite()
+                if label == "invalid":
+                    bad |= result != 0
+                count = bad.sum()
+                dist.all_reduce(count)
+                assert count.item() == 0, (tokens, label, "mismatches", count.item())
+    finally:
+        buffer.destroy()
+
+
 @pytest.mark.parametrize("linear_beta", [0.25, None], ids=["capped", "uncapped"])
 def test_mega_moe_situ_softcap(linear_beta, mega_moe_group):
     smoke = next(c for c in CASES if c.name == "smoke_situ")
