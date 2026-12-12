@@ -283,6 +283,7 @@ __global__ void {10}(
 struct BatchGemmPolicy {
     bool single_loader = false;
     bool single_m_tile = false;
+    int stripe_rows = 0;
     bool m_first = false;
 };
 
@@ -739,8 +740,10 @@ __global__ void {13}(
                            share_rows, stripe_rows,
                            kPerTokenOutput ? args.epilogue_class->get_epilogue_operator_type() : "", register_rows, compact_row_groups ? 64 : 128,
                            small_row_subgroups, args.policy.m_first,
-                           kIsBatchGemm ? fmt::format(".template operator()<{}, {}>",
-                                                      args.policy.single_m_tile, args.policy.single_loader) : "");
+                           kIsBatchGemm ? fmt::format(".template operator()<{}, {}, {}, {}, {}>",
+                                                      args.policy.single_m_tile, args.policy.single_loader,
+                                                      args.policy.stripe_rows, args.policy.stripe_rows > 0 && tokens < info.block_m,
+                                                      args.policy.stripe_rows ? args.launch_args.grid_dim.x : 0u) : "");
     }
 
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle configs, Args args) {

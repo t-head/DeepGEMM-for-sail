@@ -27,6 +27,7 @@
 #include <deep_gemm/epilogue/mega_moe_l2_epilogue.cuh>
 #include <deep_gemm/comm/barrier.cuh>
 #include <deep_gemm/common/batch_gemm_args.cuh>
+#include <deep_gemm/impls/batch_column_stripe.cuh>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/tix/utils.cuh>
 
@@ -997,6 +998,7 @@ struct CollectiveMma<
   /// Perform a collective-scoped matrix multiply-accumulate
   template <
     bool SplitLoads = SplitAIU,
+    class Stripe = std::nullptr_t,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
@@ -1013,7 +1015,8 @@ struct CollectiveMma<
       int thread_idx,
       int warp_idx,
       char *smem_buf,
-      uint32_t* queue_counter = nullptr, uint32_t* queue_ticket = nullptr) {
+      uint32_t* queue_counter = nullptr, uint32_t* queue_ticket = nullptr, Stripe stripe = nullptr) {
+    constexpr bool Striped = !std::is_same_v<Stripe, std::nullptr_t>;
     using namespace cute;
 
     static_assert(is_rmem<FrgTensorD>::value, "D tensor must be rmem resident.");
@@ -1097,15 +1100,21 @@ struct CollectiveMma<
     };
 
     // Start async loads for all pipes but the last
+    auto issue = [&](int stage) {
+      if constexpr (Striped)
+        stripe.issue(stage, *k_tile_iter);
+      else
+        copy_aiu<SplitLoads>(
+          gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,stage),
+          gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,stage),
+          warp_idx
+        );
+    };
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (k_tile_count > 0) {
         wait_for_copy();
-        copy_aiu<SplitLoads>(
-          gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
-          gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
-          warp_idx
-        );
+        issue(k_pipe);
       }
       cp_async_fence();
       --k_tile_count;
@@ -1187,14 +1196,21 @@ struct CollectiveMma<
     auto K_ATOM_PER_COPY = size<2>(tCrA) / size<2>(tCrA_copy_view);
 
     // PREFETCH register pipeline
+    auto read_ab = [&](auto step) {
+      if constexpr (Striped) {
+        stripe.read(tCrA, tCrB, step, smem_pipe_read);
+      } else {
+        copy(smem_tiled_copy_A, tCsA_p(_,_,step), tCrA_copy_view(_,_,step));
+        copy(smem_tiled_copy_B, tCsB_p(_,_,step), tCrB_copy_view(_,_,step));
+      }
+    };
     if (K_BLOCK_MAX > 1) {
       // Wait until our first prefetched tile is loaded in
       cp_async_wait<DispatchPolicy::Stages-1>();
       __syncthreads();
 
       // Prefetch the first rmem from the first k-tile
-      copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
-      copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
+      read_ab(Int<0>{});
     }
 
     auto process_kblock_iterations = [&](int k_block) {
@@ -1206,8 +1222,7 @@ struct CollectiveMma<
 
       // Load A, B shmem->regs for k_block+1
       auto k_block_next = (k_block + Int<1>{}) % K_BLOCK_MAX;  // static
-      copy(smem_tiled_copy_A, tCsA_p(_,_,k_block_next), tCrA_copy_view(_,_,k_block_next));
-      copy(smem_tiled_copy_B, tCsB_p(_,_,k_block_next), tCrB_copy_view(_,_,k_block_next));
+      read_ab(k_block_next);
 
 CUTLASS_PRAGMA_UNROLL
       for (int k_loop = 0; k_loop < K_ATOM_PER_COPY; k_loop++) {
@@ -1229,12 +1244,8 @@ CUTLASS_PRAGMA_UNROLL
 
         if (k_tile_count > 0) {
           wait_for_copy();
-          copy_aiu<SplitLoads>(
-            gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,smem_pipe_write),
-            gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,smem_pipe_write),
-            warp_idx
-          );
-        } else if (scaleCopySendDone == false) {
+          issue(smem_pipe_write);
+        } else if (!Striped && !scaleCopySendDone) {
           copy_if(gmem_tiled_copy_scaleA, tSpSA, tSgSA(_,_,_,0), tSsSA(_,_,_,0));
           copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_,_,_,0), tSsSB(_,_,_,0));
           scaleCopySendDone = true;
@@ -1275,6 +1286,11 @@ CUTLASS_PRAGMA_UNROLL
     //   print("    tSsSA="); print(tSsSA); print('\n');
     //   print_tensor(tSsSA);
     // }
+    if constexpr (Striped) {
+      cute::copy(mma_acc, accum);
+      __syncthreads();
+      return;
+    }
     copy(smem_tiled_copy_ScaleA, tCsSA_p(_,_,Int<0>{}), tCrSA_copy_view(_,_,Int<0>{}));
     copy(smem_tiled_copy_ScaleB, tCsSB_p(_,Int<0>{},_), tCrSB_copy_view(_,Int<0>{},_));
 
@@ -1516,7 +1532,7 @@ public:
     return dim3(MaxThreadsPerBlock, 1, 1);
   }
 
-  template <bool SingleMTile = false, bool SingleLoader = false>
+  template <bool SingleMTile = false, bool SingleLoader = false, int StripeRows = 0, bool PartialM = false, unsigned FullGrid = 0>
   CUTLASS_DEVICE
   void
   operator()(Params const& params, char* smem_buf) {
@@ -1559,7 +1575,11 @@ public:
     uint32_t m_block_idx, n_block_idx;
     constexpr uint32_t L = 1;
     auto next_tile = [&] {
-      if constexpr (SingleMTile) {
+      if constexpr (StripeRows > 0) {
+        static_assert(SingleMTile && SingleLoader);
+        deep_scheduler.curr_group_idx = m_block_idx = n_block_idx = 0;
+        return true;
+      } else if constexpr (SingleMTile) {
         static_assert(TileScheduler::GEMM_TYPE == GemmType::Batched);
         constexpr int tiles_n = (N + TileScheduler::BLOCK_N - 1) / TileScheduler::BLOCK_N;
         const bool spaced = gridDim.x > TileScheduler::kNumGroups * tiles_n;
@@ -1640,6 +1660,81 @@ public:
       clear(accumulators);
       auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gA));
       int  k_tile_count = size<2>(gA);
+
+      if constexpr (StripeRows > 0) {
+        constexpr int groups = TileScheduler::kNumGroups;
+        constexpr int bm = size<0>(TileShape{});
+        constexpr int wm = size<1>(accumulators) * 16, wn = size<2>(accumulators) * 16;
+        using Stripe = deep_gemm::BatchColumnStripe<N, K, groups, bm, wm, wn, ElementA, FullGrid, PartialM, StripeRows>;
+        static_assert(size<1>(TileShape{}) == Stripe::BN && size<2>(TileShape{}) == Stripe::BK);
+        const int first = Stripe::edge(blockIdx.x);
+        const int width = Stripe::edge(blockIdx.x + 1) - first;
+        const auto head_stride = get<2>(params.mainloop.dA);
+        const int rows = PartialM ? int(M) : bm;
+        const Stripe stripe{first, width, warp_idx, rows, deep_gemm::arch::smem_ptr_to_uint(smem_buf),
+                            ptr_A + first / N * head_stride, ptr_B + int64_t(first) * K,
+                            get<0>(params.mainloop.dA), head_stride};
+
+        // Each m16n16 accumulator fragment owns two rows and two column pairs per lane.
+        constexpr int m_fragments = (wm < StripeRows ? wm : StripeRows) / 16;
+        const int lane = threadIdx.x % 32;
+        const int row0 = warp_idx % Stripe::WarpsM * wm + lane / 4;
+        const int col = first + (stripe.begin() < width ? stripe.begin() : 0);
+        const int avail = stripe.available();
+        float sa[m_fragments][2], sb[wn / 16][4];
+        CUTLASS_PRAGMA_UNROLL
+        for (int t = 0; t < m_fragments; ++t) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int p = 0; p < 2; ++p) {
+            const int row = min(row0 + 16 * t + 8 * p, rows - 1);
+            sa[t][p] = params.mainloop.ptr_scale_A[row * groups + col / N];
+          }
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int t = 0; t < wn / 16; ++t) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int p = 0; p < 2; ++p) {
+            if (t >= 2 && avail < wn) continue;
+            const int offset = col + t * 16 + lane % 4 * 2 + 8 * p;
+            if constexpr (bm == 32 && PartialM) {
+              sb[t][2 * p] = params.mainloop.ptr_scale_B[offset];
+              sb[t][2 * p + 1] = params.mainloop.ptr_scale_B[offset + 1];
+            } else {
+              const auto pair = *reinterpret_cast<const float2*>(params.mainloop.ptr_scale_B + offset);
+              sb[t][2 * p] = pair.x;
+              sb[t][2 * p + 1] = pair.y;
+            }
+          }
+        }
+        collective_mma.template operator()<false>(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
+            residue_mnk, thread_idx, warp_idx, smem_buf, nullptr, nullptr, stripe);
+
+        // Test each output row once, then store its column pairs together.
+        if (avail <= 0) return;
+        CUTLASS_PRAGMA_UNROLL
+        for (int m = 0; m < m_fragments; ++m) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int r = 0; r < 2; ++r) {
+            const int row = row0 + 16 * m + 8 * r;
+            if (row >= rows) continue;
+            const float scale = sa[m][r];
+            CUTLASS_PRAGMA_UNROLL
+            for (int n = 0; n < wn / 16; ++n) {
+              if (n >= 2 && avail < wn) continue;
+              CUTLASS_PRAGMA_UNROLL
+              for (int p = 0; p < 2; ++p) {
+                const int offset = col + 16 * n + lane % 4 * 2 + 8 * p;
+                const int i = r * 2 + p * 4;
+                cutlass::Array<ElementD, 2> v;
+                v[0] = ElementD(accumulators(i, m, n) * scale * sb[n][2 * p]);
+                v[1] = ElementD(accumulators(i + 1, m, n) * scale * sb[n][2 * p + 1]);
+                *reinterpret_cast<decltype(v)*>(params.epilogue.ptr_D + row * groups * N + offset) = v;
+              }
+            }
+          }
+        }
+        return;
+      }
 
       if constexpr (TileScheduler::GEMM_TYPE == GemmType::Batched) {
         collective_mma.template operator()<!SingleLoader>(

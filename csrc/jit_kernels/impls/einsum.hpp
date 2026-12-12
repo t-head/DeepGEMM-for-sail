@@ -422,6 +422,34 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
             m, n, k, groups, num_sms, GemmType::Batched);
     }
 
+    // In a single wave, split the head/column range across the available CTAs.
+    // A head boundary consumes another BM rows of shared memory for the second A.
+    int stripe_rows = 0;
+    if (tune_bf16_einsum && m > 0 && m <= 128 && n > 0 && n % 256 == 0 && k % 128 == 0 && !c.has_value() &&
+        b.is_contiguous() && d.stride(0) == n && d.stride(1) == groups * n &&
+        sfa.stride(0) == 1 && sfa.stride(1) == groups && sfb.is_contiguous() &&
+        reinterpret_cast<uintptr_t>(d.data_ptr()) % alignof(uint32_t) == 0) {
+        const auto full = m < 32 ? get_ppu1v5_fp8_einsum_bf16_config(32, n, k, groups, num_sms) : selected_config;
+        const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = full;
+        const auto slots = get_grid_shape(sms).x;
+        const auto tiles = int64_t(groups) * (n / bn);
+        const bool narrow = bm == 32 && wm == bm && wn == 32;
+        const bool wide = bm >= 64 && bm <= 128 && bm % 32 == 0 && wm % 16 == 0 && wn == 64;
+        const int rows = ceil_div<int>(m, 16) * 16;
+        const bool aligned_sfb = (narrow && m < bm) || reinterpret_cast<uintptr_t>(sfb.data_ptr()) % alignof(float2) == 0;
+        const bool vector_a = narrow || (wm > 32 && rows < bm);
+        const bool aligned_a = reinterpret_cast<uintptr_t>(a.data_ptr()) % 16 == 0 &&
+                               a.stride(0) % 16 == 0 && a.stride(1) % 16 == 0 &&
+                               a.stride(1) <= (INT32_MAX - k) / (bm - 1);
+        if ((narrow || wide) && aligned_sfb && (!vector_a || aligned_a) &&
+            bn == 256 && bk == 128 && m <= bm && k / bk >= stages &&
+            tiles < slots && slots <= tiles + groups - 1 &&
+            int64_t(groups) * (n + bm) <= int64_t(slots) * (narrow ? bn - bm : bn)) {
+            selected_config = full;
+            stripe_rows = rows;
+        }
+    }
+
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = selected_config;
     const bool register_rows = kPerTokenOutput && !configs &&
         is_ppu1v5_device() && expr == "bhr,hdr->bhd" &&
@@ -521,8 +549,9 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     // One warp can issue both loads when B dominates and M spans one warp.
     const bool wide_b = fp8 && !register_rows && block_m == warp_m && block_n >= 8 * block_m;
     const BatchGemmPolicy policy{
-        .single_loader = prefer_single_aiu_loader(block_m, block_n) || wide_b,
+        .single_loader = prefer_single_aiu_loader(block_m, block_n) || wide_b || stripe_rows != 0,
         .single_m_tile = tune_bf16_einsum && m_tiles == 1 && groups * n_tiles <= grid.x,
+        .stripe_rows = stripe_rows,
         // Traverse M first when several M tiles can reuse each B tile.
         .m_first = fp8 && !kPerTokenOutput && is_ppu1v5_device() && n_tiles > 1 &&
                    m_tiles >= 2 * n_tiles && m_tiles <= 2LL * grid.x,
@@ -552,7 +581,7 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         const unsigned tiles = groups * n_tiles;
         // Leave a free CTA slot between heads only when all tiles still fit in one wave.
         const unsigned spaced = tiles + groups - 1;
-        args.launch_args.grid_dim.x = spaced <= grid.x ? spaced : tiles;
+        args.launch_args.grid_dim.x = stripe_rows ? grid.x : (spaced <= grid.x ? spaced : tiles);
     }
     if (register_rows) {
         const int row_tiles = groups * (n / block_n);
