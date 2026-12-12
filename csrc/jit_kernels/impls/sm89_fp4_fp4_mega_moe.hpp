@@ -299,6 +299,15 @@ static void launch_linear1(
                 args.launch_info.k == 2560 && !replicas.weights &&
                 get_env<int>("DG_MEGAMOE_PREFILL_L1_SINGLE_STRIPE", 0) != 0)
                 args.launch_info.k_tiles_per_flag = args.launch_info.k / config.block_k;
+            // Keep the routed CTA geometry. BK64 halves the two-stage shared
+            // FP8 allocation and restores 4 (BM32) or 3 (BM64) resident CTAs.
+            if (Ranks == 8 && num_experts_per_rank == 48 && num_topk == 6 &&
+                args.shared_n == 4608 && args.shared_k == 5120 && num_tokens <= 512 &&
+                (config.block_m == 32 || config.block_m == 64) && config.block_n == 256 &&
+                config.block_k == 64 && config.num_stages == 3 &&
+                config.warp_m == 32 && config.warp_n == 64 && !replicas.weights &&
+                get_env<int>("DG_MEGAMOE_DECODE_L1_COMPACT", 0) != 0)
+                args.compact_shared = true;
             const int shared_bk = args.compact_shared ? 64 : 128;
             const int shared_stages = native_shared_l1 ? 4 : 2;
             args.launch_args.smem_size = std::max(args.launch_args.smem_size,
