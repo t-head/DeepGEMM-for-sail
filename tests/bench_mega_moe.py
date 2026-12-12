@@ -342,13 +342,20 @@ def _profile_shared_stages(pipeline, *, serial=False):
         kernels = sorted((event for event in json.loads(trace.read_text())["traceEvents"]
                           if event.get("cat", "").lower() == "kernel"), key=lambda e: e["ts"])
 
-    routed = ("mega_moe_pre_dispatch", "sm89_fp4_fp4_mega_moe_l1", "sm89_fp4_fp4_mega_moe_l2")
+    split = any("mega_moe_dispatch_sync" in event["name"] for event in kernels)
+    stage1_kernels = ("mega_moe_pre_dispatch",)
+    if split:
+        stage1_kernels += ("mega_moe_dispatch_sync",)
+    stage1_kernels += ("sm89_fp4_fp4_mega_moe_l1",)
+    routed = stage1_kernels + ("sm89_fp4_fp4_mega_moe_l2",)
+    if split:
+        routed += ("mega_moe_scatter_sync", "sm89_fp4_fp4_mega_moe_reduce")
     if serial:
         expected = ("per_token_quant_fp8", "fp8_dense_gemm", "_and_mul_quant_fp8",
                     "fp8_dense_gemm", *routed, "vectorized_elementwise_kernel")
-        stage1 = (0, 1, 2, 4, 5)
+        stage1 = (0, 1, 2, *range(4, 4 + len(stage1_kernels)))
     else:
-        expected, stage1 = routed, (0, 1)
+        expected, stage1 = routed, range(len(stage1_kernels))
     forwards = []
     for i, kernel in enumerate(kernels):
         if expected[0] not in kernel["name"]:
