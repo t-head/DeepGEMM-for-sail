@@ -128,7 +128,11 @@ static_assert(SharedKernel::SharedStorageSize <= {});
             get_env<int>("DG_MEGAMOE_PREFILL_L1_WARP_QUANT", 0) != 0;
         // Level 1 fetches a ticket early. Level 2 also fills the three free
         // operand slots before the current tile's register-only quantization.
-        const int lookahead = warp_quant ? get_env<int>("DG_MEGAMOE_PREFILL_L1_LOOKAHEAD", 0) : 0;
+        // Level 3 reuses readiness across the K loop only when a single
+        // publication covers the entire input row. Keep striped waits otherwise.
+        int lookahead = warp_quant ? get_env<int>("DG_MEGAMOE_PREFILL_L1_LOOKAHEAD", 0) : 0;
+        if (lookahead == 3 && info.k_tiles_per_flag != info.k / info.block_k)
+            lookahead = 2;
         // Restrict the 64x256 scatter layout to the profiled shared FP8 launch.
         // Every peer publishes its own scratch layout, even with uneven token counts.
         const bool can_pack = !kIsLinear1 && !a.split_sync && !a.replica_weights.weights &&
@@ -166,7 +170,7 @@ static void __instantiate_kernel() {{
 )", pack_columns == 2 ? "#define DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS 2\n" :
             pack_columns == 1 ? "#define DG_MEGAMOE_PREFILL_L2_PACK_COLUMNS 1\n" : "",
             static_cast<int>(a.shared_n > 0), static_cast<int>(trim_l1), static_cast<int>(warp_quant),
-            lookahead == 1 || lookahead == 2 ? lookahead : 0,
+            lookahead >= 1 && lookahead <= 3 ? lookahead : 0,
             static_cast<int>(!kIsLinear1), static_cast<int>(!kIsLinear1),
             static_cast<int>(a.split_sync),
             static_cast<int>(!kIsLinear1 && get_env<int>("DG_MEGAMOE_SCATTER_PRECOMPUTE_ADDR", 0) != 0),

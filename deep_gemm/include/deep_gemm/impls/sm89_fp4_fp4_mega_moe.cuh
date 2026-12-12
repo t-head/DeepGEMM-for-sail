@@ -201,7 +201,8 @@ struct MegaMoEMxfp4Kernel {
                 sched::MegaMoEWorkQueue{counter, tickets + turn}.claim(tid);
                 return true;
             };
-#if DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 2
+#if DG_MEGAMOE_PREFILL_L1_LOOKAHEAD >= 2
+            static_assert(DG_MEGAMOE_PREFILL_L1_LOOKAHEAD != 3 || KTilesPerFlag == Mainloop::SfaTotalKTiles);
             more = next_l1();
 #endif
 #endif
@@ -310,7 +311,7 @@ struct MegaMoEMxfp4Kernel {
                 #pragma clang loop licm(disable)
                 while (true) {
                     if constexpr (kIsLinear1) {
-#if DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 2
+#if DG_MEGAMOE_PREFILL_L1_LOOKAHEAD >= 2
                         if (!more) break;
 #elif DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 1
                         if (!next_l1()) break;
@@ -374,7 +375,7 @@ struct MegaMoEMxfp4Kernel {
                     if constexpr (kIsLinear1) {
                         output.ptr_D += scheduler.curr_offset_c();
                         output.ptr_SFD += scheduler.curr_offset_c_scales();
-#if DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 2
+#if DG_MEGAMOE_PREFILL_L1_LOOKAHEAD >= 2
                         // Save the current output offsets before advancing the scheduler.
                         // The register epilogue leaves all three MMA slots untouched.
                         static_assert(Stages == 3 && KTilesPerFlag >= Stages && Mainloop::SfaPartition1KTile >= Stages);

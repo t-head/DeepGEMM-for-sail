@@ -604,8 +604,28 @@ struct CollectiveMmaScaleFp4
     uint32_t ks_cur_stripe = 0;
     int sfa_next_bnd = SfaPartition0KTile;
     uint32_t sfa_cur_partition = 0;
+#if DG_MEGAMOE_PREFILL_L1_LOOKAHEAD == 3
+    // One publication covers all 20 A tiles. The prefetch producers have
+    // already acquired A and partition zero on every tile except the first.
+    // Check the remaining SFA generations in parallel, before the K loop.
+    constexpr bool ready_once = SfaScaleBlocks > 0;
+    if constexpr (ready_once) {
+      static_assert(SfaTotalKTiles == 20 && SfaPartition1KTile >= DispatchPolicy::Stages);
+      if (!warmed && warp_idx == 0)
+        deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1u);
+      if (warp_idx == AIU_SFA_WARP) {
+        if (lane_idx < deep_gemm::FusedSfaPartitionLayout::kNumPartitions && (!warmed || lane_idx != 0)) {
+          while (deep_gemm::tix::ld_ready_flag_uncached(
+                     params_.sfa_ready_flags + lane_idx) != params_.generation) {}
+        }
+        __syncwarp();
+      }
+    }
+#else
+    constexpr bool ready_once = false;
+#endif
     auto wait_stripe = [&]() {
-      if constexpr (SfaScaleBlocks > 0) {
+      if constexpr (SfaScaleBlocks > 0 && !ready_once) {
         volatile uint32_t* ks_flags = params_.copy_ready_flags;
         const int ks_ktpf = static_cast<int>(params_.copy_k_tiles_per_flag);
         const uint32_t ks_generation = params_.generation;
