@@ -237,8 +237,8 @@ struct MegaMoEMxfp4Kernel {
                     if constexpr (kIsLinear1) {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
 #if defined(DG_MEGAMOE_FP4_DECODE)
-                        // Publish this N tile only after every lane has committed data and scales.
-                        __threadfence();
+                        // Join all data and scale writers before the leader's GPU-scope
+                        // release. The consumer acquires the final count before its CTA barrier.
                         __syncthreads();
                         if (tid == 0) {
                             auto* done = reinterpret_cast<uint32_t*>(scheduler_params.grouped_layout)
