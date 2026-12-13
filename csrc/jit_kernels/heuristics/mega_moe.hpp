@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include "adaptive_tile_selector.hpp"
 #include "common_fp4.hpp"
 #include <deep_gemm/layout/dispatch_layout.cuh>
 #include <deep_gemm/epilogue/gated_activation.cuh>
@@ -174,6 +175,17 @@ static std::optional<CopyTile> select_copy_tile(
     return std::nullopt;
 }
 
+// Estimate register pressure before JIT. The launch uses compiled occupancy.
+static int l1_cta_slots(const MegaMoEPhaseConfig& tile) {
+    const auto prop = device_runtime->get_prop();
+    const int warps = (tile.block_m / tile.warp_m) * (tile.block_n / tile.warp_n);
+    int resident = std::min<int>(prop->maxThreadsPerMultiProcessor / (32 * warps),
+                                 prop->sharedMemPerMultiprocessor / tile.smem_size);
+    while (resident > 1 && !deep_gemm_adaptive::tile_spill_ok(tile.warp_m, tile.warp_n, warps * resident))
+        --resident;
+    return tile.num_sms * resident;
+}
+
 static int select_l1_copy_blocks(
     int expected_m, int n, int k, int num_experts_per_rank, const MegaMoEPhaseConfig& config,
     int k_tiles_per_flag, std::optional<int> split_copy_warps = std::nullopt) {
@@ -222,7 +234,8 @@ static int select_l1_copy_blocks(
 }
 
 static MegaMoEL1Config get_l1_config(
-    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m,
+    bool split_sync) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 32));
@@ -241,8 +254,33 @@ static MegaMoEL1Config get_l1_config(
             config = candidate;
         }
     }
-    const int k_tiles_per_flag = aligned_copy_ktpf(k, config.block_k);
-    return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
+
+    const int bm = config.block_m, bn = config.block_n, bk = config.block_k;
+    int ktpf = aligned_copy_ktpf(k, bk);
+    const int copies = select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, ktpf);
+
+    // Keep the copy budget. Spread a short tile over eight warps and prefetch one more K tile.
+    constexpr int warps = 8;
+    const int wn = bn * (bm / config.warp_m) / warps;
+    if (!split_sync && !record && config.num_stages == 3 && k / bk >= 4 &&
+        wn >= 16 && wn <= 64 && wn % 16 == 0 && wn < config.warp_n && bn % wn == 0 && expected_m <= bm) {
+        auto deep = config;
+        deep.warp_n = wn;
+        deep.num_stages = 4;
+        deep.smem_size = std::max(config.smem_size, std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            deep.num_stages, bm, bn, deep.warp_m, wn, bk, n, false, false)));
+
+        // Charge the extra shared memory only when it does not add a compute wave.
+        const int64_t tasks = int64_t(num_experts_per_rank) * ceil_div(n, bn);
+        const int slots = l1_cta_slots(config), next = l1_cta_slots(deep);
+        if (next && slots && tasks > slots && ceil_div<int64_t>(tasks, next) <= ceil_div<int64_t>(tasks, slots)) {
+            config = deep;
+            // A single publication avoids a short K tail for at most 32 bulk loads per warp.
+            if (ceil_div(expected_m, warps) * ceil_div(k, 512) <= 32)
+                ktpf = aligned_copy_ktpf(k, bk, std::max(16, k / bk));
+        }
+    }
+    return {config, copies, ktpf};
 }
 
 static MegaMoEL2Config get_l2_config(
@@ -267,11 +305,11 @@ static MegaMoEL2Config get_l2_config(
 
 static MegaMoEConfig get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
-    int hidden, int intermediate_hidden, int expected_m, int num_sms) {
+    int hidden, int intermediate_hidden, int expected_m, int num_sms, bool split_sync) {
     return {
         get_l1_config(expected_m * num_experts_per_rank,
             intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
-            num_sms, num_ranks, expected_m),
+            num_sms, num_ranks, expected_m, split_sync),
         get_l2_config(num_ranks * num_max_tokens_per_rank, expected_m,
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms)
