@@ -179,8 +179,8 @@ static std::optional<CopyTile> select_copy_tile(
 static int l1_cta_slots(const MegaMoEPhaseConfig& tile) {
     const auto prop = device_runtime->get_prop();
     const int warps = (tile.block_m / tile.warp_m) * (tile.block_n / tile.warp_n);
-    int resident = std::min<int>(prop->maxThreadsPerMultiProcessor / (32 * warps),
-                                 prop->sharedMemPerMultiprocessor / tile.smem_size);
+    int resident = std::min({8, prop->maxThreadsPerMultiProcessor / (32 * warps),
+                             int(prop->sharedMemPerMultiprocessor / tile.smem_size)});
     while (resident > 1 && !deep_gemm_adaptive::tile_spill_ok(tile.warp_m, tile.warp_n, warps * resident))
         --resident;
     return tile.num_sms * resident;
@@ -244,6 +244,7 @@ static MegaMoEL1Config get_l1_config(
         expert_metadata_smem_bytes(num_experts_per_rank, num_ranks));
     DG_HOST_ASSERT(fused_tile_fits(config, num_ranks, num_experts_per_rank));
 
+    // MegaMoE owns its FP4 tile overrides. Only retune the generic selection below.
     const auto record = select_copy_tile(n, k, num_experts_per_rank, num_ranks, expected_m, config);
     if (record) {
         const auto& t = *record;
@@ -270,7 +271,7 @@ static MegaMoEL1Config get_l1_config(
         deep.smem_size = std::max(config.smem_size, std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
             deep.num_stages, bm, bn, deep.warp_m, wn, bk, n, false, false)));
 
-        // Charge the extra shared memory only when it does not add a compute wave.
+        // Keep single-wave workloads on the base tile and never add a compute wave.
         const int64_t tasks = int64_t(num_experts_per_rank) * ceil_div(n, bn);
         const int slots = l1_cta_slots(config), next = l1_cta_slots(deep);
         const auto waves = slots ? ceil_div<int64_t>(tasks, slots) : 0;
@@ -282,8 +283,9 @@ static MegaMoEL1Config get_l1_config(
         const bool low_split_risk = slack * slack >= 9LL * expected_m;
         if (waves > 1 && tasks <= waves * next && (narrower || (needs_returning_ctas && low_split_risk))) {
             config = deep;
-            // A single publication avoids a short K tail for at most 32 bulk loads per warp.
-            if (narrower && ceil_div(expected_m, warps) * ceil_div(k, 512) <= 32)
+            // A full row must fit the 16-load bulk window. Budget 32 loads per warp at the expected M.
+            const int chunks = ceil_div(k, 512);
+            if (narrower && chunks <= 16 && ceil_div(expected_m, warps) * chunks <= 32)
                 ktpf = aligned_copy_ktpf(k, bk, std::max(16, k / bk));
         }
     }
