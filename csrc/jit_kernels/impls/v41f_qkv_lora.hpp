@@ -29,6 +29,7 @@ public:
     }
 
     static std::string generate_impl(const Args& args) {
+        const auto [threads, use_fp32_rows] = compile_key(args);
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu_v41f_qkv_lora.cuh>
 static_assert(sizeof(deep_gemm::experimental::V41fQkvRowsArgs) == {});
@@ -36,7 +37,7 @@ extern "C" __global__ __launch_bounds__({})
 void ppu_v41f_qkv_rows(deep_gemm::experimental::V41fQkvRowsArgs args) {{
     deep_gemm::experimental::v41f_qkv_rows<{}>(args);
 }}
-)", sizeof(V41fQkvRowsArgs), args.launch_args.block_dim.x, args.use_fp32_rows);
+)", sizeof(V41fQkvRowsArgs), threads, use_fp32_rows);
     }
 
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, const Args& args) {
@@ -99,16 +100,19 @@ public:
     };
 
     static auto compile_key(const Args& args) {
-        const auto& [num_sms, bm, bn, bk, wm, wn, wk, stages, s2, smem] = args.plan.tile;
+        using Pipeline = V41fProjectionSchedule::Pipeline;
+        const auto& [bm, bn, bk, wm, wn, stages] = args.plan.tile;
         const auto& schedule = args.plan.schedule;
-        return std::make_tuple(args.n, args.k, bm, bn, bk, wm, wn, stages, s2,
-                               schedule.m_blocks_per_group, schedule.prefetch_next_tile,
-                               schedule.fuse_scale_store, schedule.packed_scale_multiply, args.use_fp32_rows);
+        return std::make_tuple(args.n, args.k, bm, bn, bk, wm, wn, stages, schedule.m_blocks_per_group,
+                               args.plan.dense_s2, schedule.pipeline != Pipeline::Standard,
+                               schedule.pipeline == Pipeline::PrefetchAndFuseScaleStore,
+                               schedule.packed_scale_multiply, args.launch_args.block_dim.x, args.launch_args.smem_size,
+                               Cooperative && args.use_fp32_rows);
     }
 
     static std::string generate_impl(const Args& args) {
-        const auto& [num_sms, bm, bn, bk, wm, wn, wk, stages, s2, smem] = args.plan.tile;
-        const auto& schedule = args.plan.schedule;
+        const auto [n, k, bm, bn, bk, wm, wn, stages, groups, s2, prefetch, fuse_scale_store,
+                    packed_scale_multiply, threads, smem, use_fp32_rows] = compile_key(args);
         auto code = fmt::format(R"(
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/impls/ppu_v41f_qkv_projection.cuh>
@@ -118,9 +122,8 @@ using Projection = V41fProjection<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
 static_assert(sizeof(V41fProjectionArgs) == {});
 static_assert(Projection::MaxThreadsPerBlock == {});
 static_assert(Projection::SharedStorageSize <= {});
-)", args.n, args.k, bm, bn, bk, wm, wn, stages, schedule.m_blocks_per_group, s2,
-    schedule.prefetch_next_tile, schedule.fuse_scale_store, schedule.packed_scale_multiply,
-    sizeof(V41fProjectionArgs), args.launch_args.block_dim.x, args.launch_args.smem_size);
+)", n, k, bm, bn, bk, wm, wn, stages, groups, s2, prefetch, fuse_scale_store, packed_scale_multiply,
+    sizeof(V41fProjectionArgs), threads, smem);
         if constexpr (Cooperative) {
             return code + fmt::format(R"(
 #include <cooperative_groups.h>
@@ -136,7 +139,7 @@ void ppu_v41f_projection_rows(V41fProjectionArgs projection, V41fQkvRowsArgs row
          row < rows.m; row += gridDim.x * rows_per_cta)
         v41f_qkv_row<{}>(rows, row);
 }}
-)", sizeof(V41fQkvRowsArgs), args.use_fp32_rows);
+)", sizeof(V41fQkvRowsArgs), use_fp32_rows);
         } else {
             const auto& hw = PpuHwParams::instance();
             return code + fmt::format(R"(
@@ -148,7 +151,7 @@ void ppu_v41f_projection(V41fProjectionArgs projection) {{
     extern __shared__ char smem[];
     Projection::run(projection, smem);
 }}
-)", bm, bn, bk, wm, wn, wk, hw.tsm_per_cu, hw.max_threads_per_cta,
+)", bm, bn, bk, wm, wn, bk, hw.tsm_per_cu, hw.max_threads_per_cta,
     hw.max_warps_per_cu, hw.total_vreg_per_cu);
         }
     }
@@ -177,12 +180,11 @@ inline void launch_v41f_projection(
         const ScaledTensor& input, const ScaledTensor& weight, const torch::Tensor& output,
         const V41fProjectionPlan& plan, const V41fQkvRowsArgs& rows = {}, bool use_fp32_rows = false) {
     using Runtime = V41fProjectionRuntime<Cooperative>;
-    const auto& [num_sms, bm, bn, bk, wm, wn, wk, stages, s2, smem_config] = plan.tile;
-    DG_HOST_ASSERT(wk == bk);
-    const int threads = (bm / wm) * (bn / wn) * 32;
-    const int smem = std::get<0>(smem_config);
+    const auto& tile = plan.tile;
+    const int threads = (tile.m / tile.warp_m) * (tile.n / tile.warp_n) * 32;
+    const int smem = plan.smem;
     typename Runtime::Args args{
-        {dim3(num_sms), dim3(threads), smem},
+        {dim3(plan.num_sms), dim3(threads), smem},
         {input.first.data_ptr(), weight.first.data_ptr(), input.second.data_ptr<float>(),
          weight.second.data_ptr<float>(), output.data_ptr(), static_cast<int32_t>(input.first.size(0))},
         rows, plan, static_cast<int>(output.size(1)), static_cast<int>(input.first.size(1)), use_fp32_rows,
@@ -226,12 +228,11 @@ inline HgtxRangeGuard profile_v41f_qkv_lora(int m, int n, const torch::Tensor& c
 }
 
 inline void log_v41f_projection(const char* name, const V41fProjectionPlan& plan) {
-    const auto& [num_sms, block_m, block_n, block_k, warp_m, warp_n, warp_k,
-                 stages, dense_s2, smem_config] = plan.tile;
+    const auto& [block_m, block_n, block_k, warp_m, warp_n, stages] = plan.tile;
     printf("[V41fQkvLora] %s ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], "
            "num_stages:%d, SMSIZE:%d, num_sms:%d, dense_s2:%d\n",
-           name, block_m, block_n, block_k, warp_m, warp_n, warp_k,
-           stages, std::get<0>(smem_config), num_sms, dense_s2);
+           name, block_m, block_n, block_k, warp_m, warp_n, block_k,
+           stages, plan.smem, plan.num_sms, plan.dense_s2);
 }
 
 inline void run_v41f_qkv_lora(

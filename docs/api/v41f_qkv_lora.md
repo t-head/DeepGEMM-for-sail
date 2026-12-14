@@ -134,6 +134,10 @@ With cooperative launch and 39 configured tensor CUs, both plans fuse
 QKV-A and row processing into one kernel for `129 <= M <= 320` or
 `385 <= M <= 511`. Compiled occupancy sizes the cooperative grid.
 The two GEMMs specialize their N and K at compilation.
+At `M=192, N=32768` on 39 configured tensor CUs, the tuned Q-B tile uses
+a 48-by-64 warp tile and three pipeline stages.
+At `M=224` on 39 configured tensor CUs, the default Q-B plan uses the
+224-row tile selected by the general heuristic for either supported N.
 
 Set `DG_V41F_QKV_LORA_GENERAL=1` to disable tuned tile overrides and dense
 shape-to-tile lookup tables. For Q-B above 128 tokens, the general heuristic
