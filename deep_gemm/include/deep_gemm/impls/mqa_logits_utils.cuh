@@ -541,7 +541,7 @@ __forceinline__ __device__ void warp_interleave_end(int warp_group_id, int threa
     }
 }
 
-// TC02 BF16 head reduction shared by wide FP4 DSA (kRounds=4, kPairs=1) and Q4 sparse MQA (kRounds=2, kPairs=1/2).
+// TC02 BF16 head reduction used by wide compressed FP4 DSA (kRounds=4, kPairs=1).
 template <int kRounds, int kPairs = 1>
 __forceinline__ __device__ void tc02_reduce_bf16(
         const uint32_t (&cvt)[kPairs][4 * kRounds], const uint32_t (&tc_w)[2 * kRounds],

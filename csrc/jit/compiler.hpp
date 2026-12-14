@@ -160,6 +160,10 @@ public:
         return get_ppu_arch() == AC_PPU0015 && name == "bf16_gemm_rs" ? "-ppu-pref-mma-reuse=true" : "";
     }
 
+    static bool is_fp4_mqa_wide_dsa(const std::string& name) {
+        return name == "attention_mqa_logits_fp4_dsa";
+    }
+
     std::shared_ptr<KernelRuntime> build(const std::string& name, const std::string& code) const {
         auto kernel_signature = fmt::format("{}$${}$${}$${}", name, signature, flags, code);
         // Include the applied fused BF16 policy so older cubins cannot bypass it.
@@ -305,7 +309,7 @@ public:
                 } else if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty()) {
                     per_kernel_flags += " -Xllvm " + option;
                 }
-            } else if (name == "attention_mqa_logits_fp4_dsa") {
+            } else if (is_fp4_mqa_wide_dsa(name)) {
                 // Wide compressed FP4 DSA mixes FP4 MMA and TC02 BF16 MMA; omit
                 // -ppu-adjust-tsm-valu-war, -ppu-pref-mma-reuse, and -ppu-force-vregrr.
                 per_kernel_flags += " -Xllvm -ppu-blksync-nb-schedule-boundary=true"
@@ -440,7 +444,7 @@ public:
                     });
                     if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty())
                         opts_insert({"--ppu-tuning-options=" + option});
-                } else if (name == "attention_mqa_logits_fp4_dsa") {
+                } else if (is_fp4_mqa_wide_dsa(name)) {
                     opts_insert({
                         "--ppu-tuning-options=-ppu-blksync-nb-schedule-boundary=true",
                         "--ppu-tuning-options=-ppu-simt-branch=false",

@@ -381,19 +381,15 @@ may have non-overlapping padding. Logical page indices are bounded by
 the upstream sparse API. All-zero context lengths are allowed, but the
 table must still have positive column capacity; `[Q,0]` is rejected.
 Empty windows do not read page-table entries.
-`indices[q]` is a request ID used for query grouping, not a row index into a
+`indices[q]` is a request ID used for query pairing, not a row index into a
 request-level page table: expand the page table to one row per flattened Q.
 
-Adjacent queries in the same contiguous request-ID run may be grouped together
-for KV reuse (up to 2 or 4 queries per group depending on architecture and
-shape). All queries within the same contiguous request-ID run must share an
-**identical logical-to-physical page mapping** for every logical page accessed
-by that run: metadata resolves each group's merged blocks using the group's
-first query's page-table row. Request IDs may recur in separate runs such as
-`0,1,0`; non-consecutive occurrences of the same ID are treated as separate
-runs, and grouping never crosses run boundaries. Multiple speculative queries
-per request must be flattened into Q rows; the compute Q tensor still has
-`next_n=1`.
+Adjacent queries in the same contiguous request-ID run are paired. Paired
+queries must have the **same logical-to-physical page mapping**: metadata
+resolves their merged blocks using the first query's page-table row.
+Request IDs may recur in separate runs such as `0,1,0`; pairing does not
+cross those run boundaries. Multiple speculative queries per request must
+be flattened into Q rows; the compute Q tensor still has `next_n=1`.
 
 Paged block IDs are request-local logical block numbers. For each Q, the
 valid block count is `min(C,ceil_div(context_lens[q],B))`. Context lengths

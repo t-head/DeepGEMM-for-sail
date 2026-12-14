@@ -27,7 +27,8 @@ template <typename ElementQK, typename ElementAcc, typename ElementLogits, typen
           bool kIsCompressedLogits = false,
           uint32_t kScaleMode = deep_gemm::kScaleModeWeights,
           int kMBlockGroup = 1,
-          bool kQOwnerEpilogue = false, bool kBalanceOutputTiles = false>
+          bool kQOwnerEpilogue = false, bool kBalanceOutputTiles = false,
+          bool kIsWideDSA = false>
 class PPUMqaLogitsFP4 {
 public:
     static_assert(cute::is_same_v<ElementQK, uint8_t>, "FP4 MQA logits requires uint8_t ElementQK");
@@ -58,8 +59,14 @@ public:
     static constexpr int InstN = 16;
     static constexpr int MmaIterM = WARP_M / InstM;
     static constexpr int MmaIterN = WARP_N / InstN;
-    static constexpr bool kWideBF16DSA = (BLOCK_N == 512) && kIsCompressedLogits && (kNumHeads == 32 || kNumHeads == 64) &&
-        kScaleMode == deep_gemm::kScaleModeWeights && cute::is_same_v<ElementWeights, __ppu_bfloat16>;
+    static constexpr bool kWideBF16DSA = kIsWideDSA;
+    static_assert(!kWideBF16DSA ||
+                  (BLOCK_N == 512 && BLOCK_M == 128 && WARP_N == 64 && WARP_M == 64 &&
+                   kNumQStages == 1 && kNumKVStages >= 4 && (kNumKVStages % 2 == 0) &&
+                   kIsCompressedLogits && (kNumHeads == 32 || kNumHeads == 64) &&
+                   kScaleMode == deep_gemm::kScaleModeWeights &&
+                   cute::is_same_v<ElementWeights, __ppu_bfloat16>),
+                  "Wide FP4 DSA requires 512x128 compressed BF16-weighted H32/H64 config with even >=4 KV stages");
     // Assign adjacent 16-row slices to different warps. Each MMA
     // round then covers a contiguous prefix of the remaining KV rows.
     static constexpr bool InterleaveM = !kWideBF16DSA && kIsCompressedLogits && (kNumHeads == 32 || kNumHeads == 64) &&

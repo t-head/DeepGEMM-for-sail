@@ -31,6 +31,7 @@ struct MqaLogitsConfig {
     int m_block_group = 0;
     bool q_owner_epilogue = false;
     bool balance_output_tiles = false;
+    bool wide_dsa = false;
     // KV tasks per Q block for OutputTiles, or the target Y dimension for QKVTiles.
     int kv_partitions = 1;
     MqaLogitsSchedule schedule = MqaLogitsSchedule::PersistentQ;
@@ -476,12 +477,13 @@ static MqaLogitsConfig get_best_configs(torch::ScalarType qk_dtype, int seq_len_
         config.warp_kv = 64;
         config.num_q_stages = 1;
         const int kv_span = std::min(seq_len_k, max_seqlen_k);
-        const bool wide_dsa = is_compressed && kv_span >= 8192;
-        config.block_qh = wide_dsa ? 512 : 256;
+        config.wide_dsa = is_compressed && kv_span >= 8192 &&
+                          logits_dtype == torch::kBFloat16 && (num_heads == 32 || num_heads == 64);
+        config.block_qh = config.wide_dsa ? 512 : 256;
         config.block_q = config.block_qh / num_heads;
-        config.block_kv = wide_dsa ? 128 : 256;
-        config.num_kv_stages = wide_dsa ? 8 : 3;
-        if (wide_dsa) {
+        config.block_kv = config.wide_dsa ? 128 : 256;
+        config.num_kv_stages = config.wide_dsa ? 8 : 3;
+        if (config.wide_dsa) {
             config.kv_partitions = std::max(1, ceil_div(kv_span, config.block_kv));
             config.schedule = MqaLogitsSchedule::QKVGrid;
         }
