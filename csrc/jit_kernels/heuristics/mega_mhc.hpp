@@ -298,7 +298,9 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         if (100 * fine_waves * ceil_div(80, splits) <
             98 * pair_waves * ceil_div(160, splits)) task_splits = 1;
     }
-    const bool fn_bf16 = single && shifted && iterations == 20 && !compact_k && h == 5120 && t >= 2048;
+    const bool extended_shifted_prefill = t > 32768 && t <= 65536;
+    const bool fn_bf16 = (single || extended_shifted_prefill) && shifted && iterations == 20 &&
+                         !compact_k && h == 5120 && t >= 2048;
     if (fn_bf16) {
         constexpr int kPrefillTileM = 32;
         const int pf_groups = ceil_div(t, kPrefillTileM);
