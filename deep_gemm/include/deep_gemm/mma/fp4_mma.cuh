@@ -388,9 +388,9 @@ struct CollectiveMmaScaleFp4
   }
 
   // Compute one scheduled FP4 tile. The caller owns traversal and the epilogue.
-  template <class ProblemShape, class BlockCoord, class Fragment>
+  template <bool TrimFlashTail = false, bool PrefetchOnly = false, class ProblemShape, class BlockCoord, class Fragment>
   static CUTLASS_DEVICE auto compute_tile(Params const& params, ProblemShape const& problem,
-      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem) {
+      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem, int warmed = 0) {
     CollectiveMmaScaleFp4 mma(params, problem);
     auto inputs = mma.load_init(problem, coord, params);
     auto const& a = get<0>(inputs);
@@ -399,14 +399,30 @@ struct CollectiveMmaScaleFp4
         static_cast<uint32_t>(get<0>(problem)) - size<0>(a) * get<0>(coord),
         get<1>(problem) - size<0>(b) * get<1>(coord),
         get<2>(problem) - size<1>(a) * size<2>(a));
-    clear(accumulators);
-    mma(accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
-        size<2>(a), residue, thread_idx, smem);
+    if constexpr (!PrefetchOnly)
+      clear(accumulators);
+    auto run = [&](auto active_m) {
+      mma.template operator()<decltype(active_m)::value, PrefetchOnly>(
+          accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
+          size<2>(a), residue, thread_idx, smem, warmed);
+    };
+    if constexpr (TrimFlashTail) {
+      static_assert(SfaScaleBlocks == 80 && size<0>(TileShape{}) == 256 && size<1>(TileShape{}) == 256 &&
+                    size<2>(TileShape{}) == 128 && decltype(size<1>(accumulators))::value == 4);
+      // M is interleaved across warps. Only skip entire 64-row bands.
+      const unsigned left = get<0>(residue);
+      if (left <= 64) run(Int<1>{});
+      else if (left <= 128) run(Int<2>{});
+      else if (left <= 192) run(Int<3>{});
+      else run(Int<4>{});
+    } else {
+      run(Int<4>{});
+    }
     return residue;
   }
 
   /// Perform a collective-scoped matrix multiply-accumulate
-  template <
+  template <int ActiveM = 4, bool PrefetchOnly = false,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
@@ -421,7 +437,7 @@ struct CollectiveMmaScaleFp4
       KTileIterator k_tile_iter, int k_tile_count,
       ResidueMNK residue_mnk,
       int thread_idx,
-      char *smem_buf)
+      char *smem_buf, int warmed = 0)
   {
     using namespace cute;
 
@@ -497,6 +513,18 @@ struct CollectiveMmaScaleFp4
       }
     };
 
+    if constexpr (PrefetchOnly) {
+      // The caller acquired A and SFA partition zero. Reuse the regular
+      // producer mapping without touching the live accumulators or draining loads.
+      static_assert(DispatchPolicy::Stages == 3 && SfaPartition1KTile >= DispatchPolicy::Stages);
+      CUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < DispatchPolicy::Stages; ++i) {
+        copy_to_tsm(i, i, warp_idx);
+        cp_async_fence();
+      }
+      return;
+    }
+
     // Before issuing the async load of K tile t, wait until the copy CTA has
     // published stripe floor(t / KTilesPerFlag) into the local buffer.
     int ks_loaded_k = 0;
@@ -504,8 +532,28 @@ struct CollectiveMmaScaleFp4
     uint32_t ks_cur_stripe = 0;
     int sfa_next_bnd = SfaPartition0KTile;
     uint32_t sfa_cur_partition = 0;
+#if DG_MEGAMOE_ROUTED_L1_PREFILL
+    // One publication covers all 20 A tiles. The prefetch producers have
+    // already acquired A and partition zero on every tile except the first.
+    // Check the remaining SFA generations in parallel, before the K loop.
+    constexpr bool ready_once = SfaScaleBlocks > 0;
+    if constexpr (ready_once) {
+      static_assert(SfaTotalKTiles == 20 && SfaPartition1KTile >= DispatchPolicy::Stages);
+      if (!warmed && warp_idx == 0)
+        deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1u);
+      if (warp_idx == AIU_SFA_WARP) {
+        if (lane_idx < deep_gemm::FusedSfaPartitionLayout::kNumPartitions && (!warmed || lane_idx != 0)) {
+          while (deep_gemm::tix::ld_ready_flag_uncached(
+                     params_.sfa_ready_flags + lane_idx) != params_.generation) {}
+        }
+        __syncwarp();
+      }
+    }
+#else
+    constexpr bool ready_once = false;
+#endif
     auto wait_stripe = [&]() {
-      if constexpr (SfaScaleBlocks > 0) {
+      if constexpr (SfaScaleBlocks > 0 && !ready_once) {
         volatile uint32_t* ks_flags = params_.copy_ready_flags;
         const int ks_ktpf = static_cast<int>(params_.copy_k_tiles_per_flag);
         const uint32_t ks_generation = params_.generation;
@@ -567,10 +615,10 @@ struct CollectiveMmaScaleFp4
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (k_tile_count > 0){
         wait_stripe();
-        copy_to_tsm(k_pipe, *k_tile_iter, warp_idx);
+        if (k_pipe >= warmed) copy_to_tsm(k_pipe, *k_tile_iter, warp_idx);
         advance_k_tile();
       }
-      cp_async_fence();
+      if (k_pipe >= warmed) cp_async_fence();
       --k_tile_count;
     }
 
@@ -658,7 +706,12 @@ struct CollectiveMmaScaleFp4
     int base_offset_sfa = 0;
     int base_offset_sfb = 0;
     cal_ldmat_offset(base_offset_sfa, SmemLayoutSFA{}, lane_idx, warp_m_idx, Int<warp_iter_num_sfa>{}, Int<warp_iter_stride_sfa>{});
+#if DG_MEGAMOE_ROUTED_L1_PREFILL
+    // Match the four consecutive 16-column B fragments owned by this warp.
+    cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx * 4, Int<4>{}, Int<16>{});
+#else
     cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
+#endif
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
       // Wait until our first prefetched tile is loaded in
@@ -692,7 +745,27 @@ struct CollectiveMmaScaleFp4
       // Transform before compute
       cute::transform(tCrA(_,_,k_block), TransformA{});
       cute::transform(tCrB(_,_,k_block), TransformB{});
-      cute::gemm(tiled_mma, accum, tCrA(_,_,k_block), tCrSFA(_,_,k_block), tCrB(_,_,k_block), tCrSFB(_,_,k_block), src_accum);
+      if constexpr (ActiveM < 4) {
+        static_assert(decltype(size<1>(tCrA))::value == 4 && decltype(size<1>(tCrSFA))::value == 1);
+        auto scale = make_tensor<uint32_t>(Int<4>{});
+        constexpr int sN = decltype(size<1>(tCrB))::value / decltype(size<1>(tCrSFB))::value;
+        CUTLASS_PRAGMA_UNROLL
+        for (int nn = 0; nn < size<1>(tCrB); ++nn) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int mi = 0; mi < ActiveM; ++mi) {
+            const int mm = (nn & 1) ? ActiveM - 1 - mi : mi;
+            auto a = tCrA(_, mm, k_block);
+            auto b = tCrB(_, nn, k_block);
+            auto c = src_accum(_, mm, nn);
+            auto result = accum(_, mm, nn);
+            scale[0] = tCrSFA(0, 0, k_block);
+            scale[1] = tCrSFB(0, nn / sN, k_block);
+            scale[2] = mm;
+            scale[3] = nn % sN;
+            cute::mma_unpack(tiled_mma, result, a, b, c, scale);
+          }
+        }
+      } else cute::gemm(tiled_mma, accum, tCrA(_,_,k_block), tCrSFA(_,_,k_block), tCrB(_,_,k_block), tCrSFB(_,_,k_block), src_accum);
       if constexpr (k_block == K_BLOCK_MAX - 2) {
         // Commit the smem for smem_pipe_read
         cp_async_wait<DispatchPolicy::Stages-2>();

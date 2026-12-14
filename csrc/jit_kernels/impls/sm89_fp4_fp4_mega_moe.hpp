@@ -73,6 +73,7 @@ public:
         void* reduce_output = nullptr;
         int tokens = 0, topk = 0;
         bool split_sync = false;
+        bool routed_prefill = false;
     };
 
     static std::string generate_impl(const Args& a) {
@@ -87,6 +88,7 @@ public:
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
+#define DG_MEGAMOE_ROUTED_L1_PREFILL {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
 using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
 using Kernel = Builder::Kernel;
@@ -97,7 +99,7 @@ static_assert(sizeof(Kernel::SchedulerParams) == {}, "MegaMoE scheduler size dif
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}>);
 }}
-)", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync),
+)", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync), static_cast<int>(a.routed_prefill),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
             info.copy_blocks, info.k_tiles_per_flag, info.topk,
@@ -230,6 +232,17 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         args.split_sync = split_sync;
+        auto& info = args.launch_info;
+        if (Ranks == 8 && num_experts_per_rank == 48 && num_topk == 6 && scheduler.num_source_tokens >= 1024 &&
+            !split_sync && !replicas.weights && kind == GatedActivation::SwiGLU && info.n == 4608 && info.k == 2560 &&
+            info.block_m == 256 && info.block_n == 256 && info.block_k == 128 &&
+            info.warp_m == 64 && info.warp_n == 64 && info.num_stages == 3 &&
+            get_env<int>("DG_MEGAMOE_ROUTED_L1_PREFILL", 0) != 0) {
+            args.routed_prefill = true;
+            // Publish packed A once per M block. SFA keeps its partition flags.
+            info.k_tiles_per_flag = info.k / info.block_k;
+            args.launch_args.smem_size += 2 * sizeof(uint32_t);
+        }
         launch_gemm<Runtime>(args, expected_m);
     };
 
