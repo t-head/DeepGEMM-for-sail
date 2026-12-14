@@ -20,7 +20,6 @@
 #include "cute/arch/mma.hpp"
 #include "../heuristics/common_bf16.hpp"
 #include "../heuristics/bf16_memory_policy.hpp"
-#include "../heuristics/bf16_batch_invariant.hpp"
 #include "../heuristics/bf16_buffered_output.hpp"
 // #include "../heuristics/gemm_search_space.hpp"
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
@@ -757,7 +756,7 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
 
 // 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
-template <typename ElementOutput, bool WithC = false, bool BatchInvariant = false>
+template <typename ElementOutput, bool WithC = false>
 static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, const torch::Tensor& out, const int& m,
                            const int& n, const int& k, std::optional<ConfigTuple> configs = std::nullopt,
                            const ElementOutput* source = nullptr) {
@@ -768,7 +767,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     // when the caller restricts the CU budget.
     const bool limited_n1 = n == 1 && is_ppu1v5_device() &&
                             num_sms < device_runtime->get_prop()->multiProcessorCount;
-    if constexpr (!WithC && !BatchInvariant) {
+    if constexpr (!WithC) {
         if (n == 1 && !configs.has_value() && is_ppu1v5_device() && !limited_n1 &&
             gemv_dense_bf16(rhs, lhs, out, 1, m, k, true))
             return;
@@ -779,14 +778,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
 
     Config cfg;
     bool use_memory_policies = false;
-    if constexpr (BatchInvariant) {
-        static_assert(!WithC && std::is_same_v<ElementOutput, cutlass::bfloat16_t>);
-        auto [ns, bm, bn, bk, wm, wn, wk, stages] =
-            deep_gemm_bf16_common::select_batch_invariant_tile(m, n, k, num_sms);
-        cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, wk, stages,
-            deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk));
-        use_memory_policies = memory_policies_enabled();
-    } else if (configs.has_value()) {
+    if (configs.has_value()) {
         // Explicit config path: unpack the 8-element public tuple and force warp_k = block_k;
         // adaptive selection is not re-evaluated here.
         auto [ns, bm, bn, bk, wm, wn, nst, _sc] = *configs;
@@ -836,7 +828,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         using CuteRuntime = DenseBF16GemmCuteFreeRuntimeT<ElementOutput, WithC>;
         // Dense GEMV fast path (m == 1 or 2): SIMT avoids the tile path's BM=16
         // padding (15/16 lane waste at m==1, 14/16 at m==2). Explicit configs force tile.
-        if constexpr (!WithC && !BatchInvariant) {
+        if constexpr (!WithC) {
             if ((m == 1 || m == 2) && !configs.has_value() && !limited_n1 &&
                 gemv_dense_bf16(lhs, rhs, out, m, n, k))
                 return;
@@ -903,7 +895,9 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         }
 
         // --- CuteFree path (default) ---
-        // Batch-invariant calls always have exactly one K partition.
+        // warp_k comes from the adaptive tile selector (std::get<6> of
+        // adaptive_cfg); WarpOnK (block_k / warp_k) is gated inside
+        // get_warp_k (memory-bound region only + env/guard checks).
         const int warps_k = block_k / warp_k;
         dim3 const block_cute_free = (block_m / warp_m) * (block_n / warp_n) * warps_k * 32;
         int smem_cute_free = SMSIZE;
@@ -968,8 +962,6 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         DgProfParam dg_prof_params;
         if (deep_gemm::profiling_enabled()) {
             dg_prof_params.set_params(kGemmType, false, std::string("bf16"), kNumGroups, m, n, k, 0, nullptr, stream);
-            if constexpr (BatchInvariant)
-                dg_prof_params.add_params("batch_invariant", 1);
         }
         {
             auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
