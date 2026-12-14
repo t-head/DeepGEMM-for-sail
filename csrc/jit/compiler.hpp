@@ -309,22 +309,17 @@ public:
                 } else if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty()) {
                     per_kernel_flags += " -Xllvm " + option;
                 }
-            } else if (is_fp4_mqa_wide_dsa(name)) {
-                // Wide compressed FP4 DSA mixes FP4 MMA and TC02 BF16 MMA; omit
-                // -ppu-adjust-tsm-valu-war, -ppu-pref-mma-reuse, and -ppu-force-vregrr.
-                per_kernel_flags += " -Xllvm -ppu-blksync-nb-schedule-boundary=true"
-                                    " -Xllvm -ppu-simt-branch=false"
-                                    " -Xllvm -ppu-reassign-subregs=true"
-                                    " -Xllvm -ppu-pref-fma-reuse=true";
             } else {
+                const bool is_wide_dsa = is_fp4_mqa_wide_dsa(name);
                 per_kernel_flags += " -Xllvm -ppu-blksync-nb-schedule-boundary=true"
-                                    " -Xllvm -ppu-simt-branch=false"
-                                    " -Xllvm -ppu-adjust-tsm-valu-war=13";
+                                    " -Xllvm -ppu-simt-branch=false";
+                if (!is_wide_dsa)
+                    per_kernel_flags += " -Xllvm -ppu-adjust-tsm-valu-war=13";
                 if (!is_blockwise_scatter)
                     per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true";
                 per_kernel_flags += " -Xllvm -ppu-pref-fma-reuse=true";
                 // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                if (name != "attention_mqa_logits_fp4")
+                if (name != "attention_mqa_logits_fp4" && !is_wide_dsa)
                     per_kernel_flags += " -Xllvm -ppu-pref-mma-reuse=true";
             }
             if (name == "attention_mqa_logits_fp4" || name == "attention_sparse_mqa_logits_fp4" ||
@@ -444,24 +439,19 @@ public:
                     });
                     if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty())
                         opts_insert({"--ppu-tuning-options=" + option});
-                } else if (is_fp4_mqa_wide_dsa(name)) {
-                    opts_insert({
-                        "--ppu-tuning-options=-ppu-blksync-nb-schedule-boundary=true",
-                        "--ppu-tuning-options=-ppu-simt-branch=false",
-                        "--ppu-tuning-options=-ppu-reassign-subregs=true",
-                        "--ppu-tuning-options=-ppu-pref-fma-reuse=true",
-                    });
                 } else {
+                    const bool is_wide_dsa = is_fp4_mqa_wide_dsa(name);
                     opts_insert({
                         "--ppu-tuning-options=-ppu-blksync-nb-schedule-boundary=true",
                         "--ppu-tuning-options=-ppu-simt-branch=false",
-                        "--ppu-tuning-options=-ppu-adjust-tsm-valu-war=13",
                     });
+                    if (!is_wide_dsa)
+                        opts_insert({"--ppu-tuning-options=-ppu-adjust-tsm-valu-war=13"});
                     if (!is_blockwise_scatter)
                         opts_insert({"--ppu-tuning-options=-ppu-reassign-subregs=true"});
                     opts_insert({"--ppu-tuning-options=-ppu-pref-fma-reuse=true"});
                     // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                    if (name != "attention_mqa_logits_fp4")
+                    if (name != "attention_mqa_logits_fp4" && !is_wide_dsa)
                         opts_insert({"--ppu-tuning-options=-ppu-pref-mma-reuse=true"});
                 }
                 if (name == "attention_mqa_logits_fp4") {

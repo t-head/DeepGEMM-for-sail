@@ -211,13 +211,13 @@ static void launch_mqa_logits(const std::string& include_header, const std::stri
             printf("q_owner_epilogue:%d, balance_output_tiles:%d\n",
                    config.q_owner_epilogue, config.balance_output_tiles);
             printf("m_block_group:%d, schedule:%s, warp_interleaving:%d\n", config.m_block_group,
-                   config.m_block_group == 0 ? "coarse" : "grouped", num_threads == 512);
+                   config.m_block_group == 0 ? "coarse" : "grouped", num_threads == 512 && !config.wide_dsa);
             printf("kNumHeads:%d, kHeadDim:%d(packed), BLOCK_QH:%d, BLOCK_KV:%d\n", num_heads, head_dim,
                    config.block_qh, config.block_kv);
             printf("ThreadblockShape[%d, %d], WarpShape[%d, %d], kNumQStages:%d, kNumKVStages:%d\n", config.block_kv,
                    config.block_qh, config.warp_kv, config.warp_qh, config.num_q_stages, config.num_kv_stages);
             printf("num_sms:%d, max_blocks_per_cu:%d, threadblock_count:%d, num_threads:%d\n", num_sms, blocks_per_cu,
-                   static_cast<int>(args.launch_args.grid_dim.x), num_threads);
+                   static_cast<int>(args.launch_args.grid_dim.x * args.launch_args.grid_dim.y), num_threads);
         } else {
             printf("[mqa_logits:]\n");
             printf("kNumHeads:%d, kHeadDim:%d, seq_len_q:%u, seq_len_k:%u, stride_k:%llu\n", num_heads, head_dim,
