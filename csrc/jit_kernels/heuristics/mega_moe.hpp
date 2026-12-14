@@ -259,11 +259,11 @@ static MegaMoEL1Config get_l1_config(
     int ktpf = aligned_copy_ktpf(k, bk);
     const int copies = select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, ktpf);
 
-    // Keep the copy budget. Spread a short tile over eight warps and prefetch one more K tile.
-    constexpr int warps = 8;
+    // Try one warp per WE and an extra pipeline stage at the same copy budget.
+    constexpr int warps = deep_gemm_adaptive::WE_PER_CU;
     const int wn = bn * (bm / config.warp_m) / warps;
     if (!split_sync && !record && config.num_stages == 3 && k / bk >= 4 &&
-        wn >= 16 && wn <= 64 && wn % 16 == 0 && wn < config.warp_n && bn % wn == 0 && expected_m <= bm) {
+        wn >= 16 && wn <= 64 && wn % 16 == 0 && wn <= config.warp_n && bn % wn == 0 && expected_m <= bm) {
         auto deep = config;
         deep.warp_n = wn;
         deep.num_stages = 4;
@@ -273,10 +273,17 @@ static MegaMoEL1Config get_l1_config(
         // Charge the extra shared memory only when it does not add a compute wave.
         const int64_t tasks = int64_t(num_experts_per_rank) * ceil_div(n, bn);
         const int slots = l1_cta_slots(config), next = l1_cta_slots(deep);
-        if (next && slots && tasks > slots && ceil_div<int64_t>(tasks, next) <= ceil_div<int64_t>(tasks, slots)) {
+        const auto waves = slots ? ceil_div<int64_t>(tasks, slots) : 0;
+        const bool narrower = wn < config.warp_n;
+        const bool needs_returning_ctas = tasks > waves * (slots - copies);
+        // A split at any expert adds tasks. Leave three standard deviations of
+        // headroom per expert, using sqrt(expected_m) for uniform top-k routing.
+        const int64_t slack = bm - expected_m;
+        const bool low_split_risk = slack * slack >= 9LL * expected_m;
+        if (waves > 1 && tasks <= waves * next && (narrower || (needs_returning_ctas && low_split_risk))) {
             config = deep;
             // A single publication avoids a short K tail for at most 32 bulk loads per warp.
-            if (ceil_div(expected_m, warps) * ceil_div(k, 512) <= 32)
+            if (narrower && ceil_div(expected_m, warps) * ceil_div(k, 512) <= 32)
                 ktpf = aligned_copy_ktpf(k, bk, std::max(16, k / bk));
         }
     }
