@@ -60,7 +60,7 @@ public:
     static constexpr int kPipelineSlots = 3;
     static constexpr int kReadyBarrier = 4;
     static constexpr int kFreeBarrier = kReadyBarrier + kPipelineSlots;
-    using SharedElement = std::conditional_t<kWarpPipeline, ElementD, ElementAccumulator>;
+    using SharedElement = std::conditional_t<kWarpPipeline || kRoutedPrefill, ElementD, ElementAccumulator>;
     static_assert(!kWarpPipeline ||
                   (cute::size<0>(SmemLayout{}) == 32 && cute::size<1>(SmemLayout{}) == 256),
                   "warp pipeline uses complete 32x256 BF16 subtiles");
@@ -110,7 +110,7 @@ public:
             cute::Tensor<FrgEngine, FrgLayout> const& accumulators,
             TiledMma tiled_mma, ResidueMNK, int thread_idx, char* smem,
             uint32_t expert, uint32_t offset_m,
-            layout::SymBuffer<kWorldSize> const& scatter_buffer) {
+            layout::SymBuffer<kWorldSize> const& scatter_buffer, uint64_t route = 0) {
         static_assert(!kWarpPipeline, "use produce/consume for warp pipeline");
         using namespace cute;
 
@@ -119,10 +119,18 @@ public:
         (void)k_coord;
         (void)l_coord;
 
-        SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem);
-        constexpr int kSmemStageElements = cute::cosize_v<SmemLayout>;
-        Tensor shared_accumulator = make_tensor(
-            make_smem_ptr(storage.accumulator.data()), SmemLayout{});
+        // In routed prefill the two slabs sit three slab widths apart.
+        constexpr int kSlabBytes = cute::cosize_v<SmemLayout> * sizeof(SharedElement);
+        constexpr int kStrideBytes = kRoutedPrefill ? 3 * kSlabBytes : kSlabBytes;
+        auto slab = [&](int stage) {
+            return make_tensor(make_smem_ptr(reinterpret_cast<SharedElement*>(smem + stage * kStrideBytes)),
+                               SmemLayout{});
+        };
+        auto sync_slab = []() {
+            if constexpr (kRoutedPrefill) __ppu_barrier_sync_nocnt(0, 1);
+            else __syncthreads();
+        };
+        Tensor shared_accumulator = slab(0);
 
         auto tiled_r2s = make_tiled_copy_C(CopyAtomR2S{}, tiled_mma);
         auto thread_r2s = tiled_r2s.get_thread_slice(thread_idx);
@@ -141,50 +149,71 @@ public:
         const uint32_t block_row = offset_m + tile_row;
         const uint32_t valid_rows = get<0>(problem_shape_mnkl);
 
-        CUTLASS_PRAGMA_UNROLL
-        for (int step_m = 0; step_m < size<2>(divided_identity); ++step_m) {
-            const uint32_t subtile_m_begin = tile_row + step_m * kSmemM;
-            if (subtile_m_begin >= valid_rows) {
-                break;
-            }
-
+        // Keep both orders compile-time constant. A dynamic fragment index
+        // forces the compiler to materialize the entire accumulator on the stack.
+        auto scatter_rows = [&](auto mask) {
             CUTLASS_PRAGMA_UNROLL
-            for (int step_n = 0; step_n < size<3>(divided_identity); ++step_n) {
-                const int smem_stage =
-                    (step_m * int(size<3>(divided_identity)) + step_n) & 1;
-                Tensor shared_accumulator_stage = make_tensor(
-                    make_smem_ptr(storage.accumulator.data() +
-                                  smem_stage * kSmemStageElements),
-                    SmemLayout{});
-                Tensor shared_r2s =
-                    thread_r2s.partition_D(shared_accumulator_stage);
-                const uint32_t n_base =
-                    n_coord * get<1>(block_shape_mnk) + step_n * kSmemN;
+            for (int seq = 0; seq < size<2>(divided_identity); ++seq) {
+                const int step_m = seq ^ decltype(mask)::value;
+                const uint32_t subtile_m_begin = tile_row + step_m * kSmemM;
+                if (subtile_m_begin >= valid_rows) {
+                    break;
+                }
 
                 CUTLASS_PRAGMA_UNROLL
-                for (int pipe_m = 0; pipe_m < size<1>(shared_r2s); ++pipe_m) {
+                for (int step_n = 0; step_n < size<3>(divided_identity); ++step_n) {
+                    const int smem_stage =
+                        (seq * int(size<3>(divided_identity)) + step_n) & 1;
+                    Tensor shared_accumulator_stage = slab(smem_stage);
+                    Tensor shared_r2s =
+                        thread_r2s.partition_D(shared_accumulator_stage);
+                    const uint32_t n_base =
+                        n_coord * get<1>(block_shape_mnk) + step_n * kSmemN;
+
                     CUTLASS_PRAGMA_UNROLL
-                    for (int pipe_n = 0; pipe_n < size<2>(shared_r2s); ++pipe_n) {
-                        const int mma_m =
-                            step_m * size<1>(shared_r2s) + pipe_m;
-                        const int mma_n =
-                            step_n * size<2>(shared_r2s) + pipe_n;
-                        copy(tiled_r2s,
-                             register_accumulator(_, mma_m, mma_n),
-                             shared_r2s(_, pipe_m, pipe_n));
+                    for (int pipe_m = 0; pipe_m < size<1>(shared_r2s); ++pipe_m) {
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int pipe_n = 0; pipe_n < size<2>(shared_r2s); ++pipe_n) {
+                            const int mma_m =
+                                step_m * size<1>(shared_r2s) + pipe_m;
+                            const int mma_n =
+                                step_n * size<2>(shared_r2s) + pipe_n;
+                            if constexpr (kRoutedPrefill) {
+                                auto fragment = register_accumulator(_, mma_m, mma_n);
+                                auto converted = make_tensor<ElementD>(shape(fragment));
+                                cutlass::NumericConverter<ElementD, ElementAccumulator,
+                                    cutlass::FloatRoundStyle::round_to_nearest> convert;
+                                CUTLASS_PRAGMA_UNROLL
+                                for (int i = 0; i < size(fragment); ++i)
+                                    converted(i) = convert(fragment(i));
+                                copy(converted, shared_r2s(_, pipe_m, pipe_n));
+                            } else {
+                                copy(tiled_r2s,
+                                     register_accumulator(_, mma_m, mma_n),
+                                     shared_r2s(_, pipe_m, pipe_n));
+                            }
+                        }
                     }
+                    sync_slab();
+
+                    scatter_subtile<kNumThreads>(shared_accumulator_stage, N,
+                        thread_idx, block_row + step_m * kSmemM, subtile_m_begin,
+                        valid_rows, n_base, scatter_buffer, route);
                 }
-                __syncthreads();
-
-                scatter_subtile<kNumThreads>(shared_accumulator_stage, N,
-                    thread_idx, block_row + step_m * kSmemM, subtile_m_begin,
-                    valid_rows, n_base, scatter_buffer);
-
             }
+        };
+        if constexpr (kRoutedPrefill) {
+            // Start alternate CTAs halfway through full tiles. Tail rows must stay in order.
+            if (valid_rows - tile_row >= 4 * kSmemM && (blockIdx.x & 1))
+                scatter_rows(Int<2>{});
+            else
+                scatter_rows(Int<0>{});
+        } else {
+            scatter_rows(Int<0>{});
         }
         // Alternating buffers remove subtile read/write hazards, but the next
         // persistent GEMM tile still reuses this storage for its mainloop.
-        __syncthreads();
+        sync_slab();
     }
 
     template <class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
@@ -271,19 +300,6 @@ public:
         auto [m_coord, n_coord, k_coord, l_coord] = block_coord_mnkl;
         const uint32_t tile_row = m_coord * get<0>(block_shape_mnk);
         const uint32_t valid_rows = get<0>(problem_shape_mnkl);
-        // Warp w scatters rows w + 8*i. Resolve one address per lane while
-        // the compute warps run MMA. Zero marks a tail row, bit zero marks a peer.
-        uint64_t route = 0;
-        if constexpr (kRoutedPrefill) {
-            static_assert(kWarpPipeline && size<0>(BlockShape{}) == 128 && size<1>(BlockShape{}) == 256);
-            const uint32_t row = thread_idx / 32 + (thread_idx % 32) * 8;
-            if (row < 128 && tile_row + row < valid_rows) {
-                const auto src = params_.src_info[offset_m + tile_row + row];
-                const uint64_t slot = uint64_t(src.topk_idx) * params_.token_capacity + src.token_idx;
-                auto* dst = scatter_buffer.map(scatter_buffer.template get_base_ptr<__ppu_bfloat16*>(), src.rank_idx);
-                route = reinterpret_cast<uint64_t>(dst + slot * N + n_coord * 256) | (src.rank_idx != scatter_buffer.rank_idx);
-            }
-        }
         SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem);
         CUTLASS_PRAGMA_UNROLL
         for (int step_m = 0; step_m < get<0>(BlockShape{}) / kSmemM; ++step_m) {
@@ -298,7 +314,7 @@ public:
                         smem_stage * cosize_v<SmemLayout>), SmemLayout{});
                 const uint32_t n_base = n_coord * get<1>(block_shape_mnk) + step_n * kSmemN;
                 scatter_subtile<scatter_pipeline::kScatterThreads>(shared_accumulator_stage, N, thread_idx,
-                    offset_m + subtile_m_begin, subtile_m_begin, valid_rows, n_base, scatter_buffer, route);
+                    offset_m + subtile_m_begin, subtile_m_begin, valid_rows, n_base, scatter_buffer);
                 // Free releases only local shared reuse. The final system fence
                 // and owner notification still publish remote data to reduce.
                 __ppu_barrier_arrive(kFreeBarrier + smem_stage, scatter_pipeline::kCtaThreads, 0);
@@ -325,13 +341,13 @@ private:
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
         if constexpr (kRoutedPrefill) {
-            static_assert(kSmemM == 32 && kSmemN == 256 && kNumThreads == 256);
+            static_assert(kSmemN == 256 && kRowsPerSubtile == 4);
             uint4 data[kRowsPerSubtile];
             CUTLASS_PRAGMA_UNROLL
             for (int i = 0; i < kRowsPerSubtile; ++i)
                 data[i] = *reinterpret_cast<const uint4*>(&shared_accumulator_stage(row_lane + i * kRowsPerIteration, column));
             // The bulk store supplies the lane displacement. Broadcast the row base.
-            const unsigned first = (subtile_m_begin % 128) / kRowsPerIteration;
+            const unsigned first = (subtile_m_begin % (4 * kSmemM)) / kRowsPerIteration;
             CUTLASS_PRAGMA_UNROLL
             for (int i = 0; i < kRowsPerSubtile; ++i) {
                 const auto lo = __shfl_sync(0xffffffffu, uint32_t(route), first + i);
@@ -344,7 +360,13 @@ private:
             }
             return;
         }
-        auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + n_base;
+        auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>();
+#if DG_MEGAMOE_BLOCKED_SCATTER
+        constexpr int kFlashTopK = 6;
+        local_tile_base += (n_base / 256) * kFlashTopK * 256 + n_base % 256;
+#else
+        local_tile_base += n_base;
+#endif
         layout::TokenSrcMetadata metadata[kRowsPerSubtile];
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < kRowsPerSubtile; ++i) {
@@ -374,6 +396,11 @@ private:
                 if (row < kSmemM && expert_row < valid_rows) {
                     __ppu_bfloat16* destination = scatter_buffer.map(
                         local_tile_base, destination_rank);
+#if DG_MEGAMOE_BLOCKED_SCATTER
+                    // A shorter rank can still send to prefill peers. Use the
+                    // same [token, panel, slot, column] layout for these rows.
+                    destination += uint64_t(token_info.token_idx) * kFlashTopK * N + token_info.topk_idx * 256;
+#else
                     if constexpr (kWideScatterOffset) {
                         destination +=
                             (static_cast<uint64_t>(token_info.topk_idx) *
@@ -385,14 +412,14 @@ private:
                                  params_.token_capacity +
                              token_info.token_idx) * N;
                     }
-
+#endif
                     const auto* source = &shared_accumulator_stage(row, column);
                     if constexpr (kVector == 8) {
                         union {
                             __ppu_bfloat162 bf16[4];
                             int4 packed;
                         } value;
-                        if constexpr (kWarpPipeline) {
+                        if constexpr (kWarpPipeline || kRoutedPrefill) {
                             value.packed = *reinterpret_cast<const int4*>(source);
                         } else {
                             const float4 low = reinterpret_cast<const float4*>(source)[0];
@@ -492,7 +519,12 @@ __device__ __forceinline__ void moe_reduce_token(
                 if (slots[index] < 0) continue;
             }
             inputs[index] = moe_reduce_load<kPaired128>(
+#if DG_MEGAMOE_BLOCKED_SCATTER
+                input + int64_t(token) * kTopK * kHidden + ((column / 256) * kTopK + index) * 256 + column % 256,
+                wide_slots[index]);
+#else
                 input + slots[index] * kHidden + column, wide_slots[index]);
+#endif
         }
         float accumulator[kVector] = {0.0f};
         #pragma unroll

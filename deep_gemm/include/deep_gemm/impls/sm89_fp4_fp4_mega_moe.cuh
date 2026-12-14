@@ -80,7 +80,7 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline>;
+        WarpPipeline, DG_MEGAMOE_ROUTED_L2_PREFILL>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -178,6 +178,37 @@ struct MegaMoEMxfp4Kernel {
             };
             bool more = next_l1();
             int warmed = 0;
+#elif DG_MEGAMOE_ROUTED_L2_PREFILL
+            // The first two A/B stages and their scales stay live during scatter.
+            // A2 and B2 start the two non-contiguous BF16 scratch buffers.
+            using MS = typename Mainloop::SharedStorage;
+            constexpr int slab = sizeof(typename Epilogue::SharedStorage) / 2;
+            static_assert(!kIsLinear1 && !WarpPipeline && !HasReplicas && !DG_MEGAMOE_SPLIT_SYNC);
+            static_assert(BN == 256 && WM == 64 && WN == 64 && K >= 2 * BK &&
+                          ((BM == 256 && BK == 128 && Stages == 3) || (BM == 128 && BK == 64 && Stages == 4)));
+            static_assert(offsetof(MS, smem_b) == Stages * BM * BK && offsetof(MS, smem_sfa) >= Stages * (BM + BN) * BK);
+            static_assert(slab <= (Stages - 2) * BM * BK && slab <= (Stages - 2) * BN * BK);
+            static_assert(2 * BM * BK + 3 * slab == offsetof(MS, smem_b) + 2 * BN * BK);
+            epilogue_smem = smem_buf + 2 * BM * BK;
+            constexpr int kFlashTopK = 6;  // Host gate. L2 scheduler TopK is a placeholder.
+            uint64_t future_route = 0;
+            auto next_l2 = [&]() {
+                if (!scheduler.fetch_next_work(m_block, n_block)) return false;
+                // Lane i owns the address for row warp + i * warps.
+                constexpr int warps = MaxThreadsPerBlock / 32;
+                const uint32_t row = tid / 32 + (tid % 32) * warps;
+                const uint32_t m_row = m_block * BM + row;
+                future_route = 0;
+                if (row < BM && m_row < scheduler.curr_problem_m()) {
+                    const auto* routes = reinterpret_cast<const uint64_t*>(epilogue_params.src_info);
+                    const auto* base = scatter_buffer->template get_base_ptr<__ppu_bfloat16*>();
+                    future_route = __ldg(routes + scheduler.curr_offset_m() + m_row) +
+                                   reinterpret_cast<uint64_t>(base + uint64_t(n_block) * BN * kFlashTopK);
+                }
+                return true;
+            };
+            bool more = next_l2();
+            int warmed = 0;
 #endif
 
             // Hoist L1 staging pointers out of the LICM-disabled tile loop.
@@ -228,16 +259,16 @@ struct MegaMoEMxfp4Kernel {
             } else {
                 #pragma clang loop licm(disable)
                 while (true) {
-                    if constexpr (kIsLinear1) {
-#if DG_MEGAMOE_ROUTED_L1_PREFILL
-                        if (!more) break;
+#if DG_MEGAMOE_ROUTED_L1_PREFILL || DG_MEGAMOE_ROUTED_L2_PREFILL
+                    if (!more) break;
 #else
+                    if constexpr (kIsLinear1) {
                         if (!scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
                             break;
-#endif
                     } else if (!scheduler.fetch_next_work(m_block, n_block)) {
                         break;
                     }
+#endif
                     const uint32_t m = scheduler.curr_problem_m();
                     const auto shape = ProblemShape{m, n, k, 1};
                     const auto coord = make_coord(m_block, n_block, _, 0);
@@ -267,12 +298,14 @@ struct MegaMoEMxfp4Kernel {
                         tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
                     }
 
+                    uint64_t route = 0;
+#if DG_MEGAMOE_ROUTED_L2_PREFILL
+                    route = future_route;
+#endif
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
-#if DG_MEGAMOE_ROUTED_L1_PREFILL
+#if DG_MEGAMOE_ROUTED_L1_PREFILL || DG_MEGAMOE_ROUTED_L2_PREFILL
                     auto residue = Mainloop::template compute_tile<true>(tile, shape, coord, accum, tid, smem_buf, warmed);
-#elif DG_MEGAMOE_ROUTED_L2_PREFILL
-                    auto residue = Mainloop::template compute_tile<true>(tile, shape, coord, accum, tid, smem_buf);
 #else
                     auto residue = Mainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf);
 #endif
@@ -313,9 +346,25 @@ struct MegaMoEMxfp4Kernel {
                     } else if constexpr (WarpPipeline) {
                         epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
+                        const uint32_t expert = scheduler.problem_index(), offset = scheduler.curr_offset_m();
+#if DG_MEGAMOE_ROUTED_L2_PREFILL
+                        // Keep this tile's scatter coordinates while issuing the next two K loads.
+                        more = next_l2();
+                        if (more) {
+                            auto ahead = tile;
+                            const uint32_t rows = scheduler.curr_problem_m();
+                            ahead.problem_shape = {rows, n, k};
+                            ahead.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
+                            ahead.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
+                            ahead.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
+                            ahead.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
+                            Mainloop::template compute_tile<false, true>(ahead, ProblemShape{rows, n, k, 1},
+                                make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
+                            warmed = 2;
+                        }
+#endif
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
-                            static_cast<uint32_t>(scheduler.problem_index()),
-                            static_cast<uint32_t>(scheduler.curr_offset_m()), *scatter_buffer);
+                            expert, offset, *scatter_buffer, route);
                     }
                 }
 
@@ -329,7 +378,7 @@ struct MegaMoEMxfp4Kernel {
 
             if constexpr (WarpPipeline) __syncthreads();
             if constexpr (!kIsLinear1) {
-                comm::scatter_release<Ranks>(*signals, *scatter_buffer,
+                comm::scatter_release<Ranks, DG_MEGAMOE_ROUTED_L2_PREFILL>(*signals, *scatter_buffer,
                     gridDim.x, blockIdx.x, threadIdx.x, generation, BN == 256);
             }
         }

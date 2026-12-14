@@ -653,6 +653,15 @@ example uses MXFP4 (W4A4). Both `mma_type="fp4xfp4"` and
 name `fp4xfp4`; either spelling can be used for pre-dispatch, including with
 a workspace created using the other spelling.
 
+For Flash EP8 W4A4 (384 experts, TopK 6, hidden 5120, intermediate 2304),
+set `DG_MEGAMOE_ROUTED_L2_PREFILL=1` on **every rank** to enable the fused
+prefill scatter path. It defaults to off and works independently of
+`DG_MEGAMOE_ROUTED_L1_PREFILL`. With capacity at least 1024, all ranks use
+the same panel-major scatter layout, including ranks with shorter inputs.
+Ranks with at least 1024 tokens also prefetch two K tiles and use compute
+warps for scatter. Split synchronization and replica weights keep the
+original path.
+
 Enqueue pre-dispatch and compute for each MegaMoE invocation on the same stream.
 Concurrent MegaMoE invocations on different streams on the same device are
 unsupported, even with separate symmetric workspaces. When switching streams,

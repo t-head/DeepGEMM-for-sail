@@ -69,7 +69,8 @@ template <
   class SmemLayoutAtomSFB_,
   deep_gemm::FP4DynamicTileId kDynamicTileId = deep_gemm::FP4DynamicTileId::Disabled,
   uint32_t SfaScaleBlocks_ = 0,
-  bool WarpSpecialized_ = false>
+  bool WarpSpecialized_ = false,
+  bool RoutedL2Prefill = false>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -89,6 +90,8 @@ struct CollectiveMmaScaleFp4
       static_assert(CUTE_STATIC_V(size(TiledMma{})) == 256,
                     "scatter pipeline needs eight compute warps");
       __ppu_barrier_sync(3, 256);
+    } else if constexpr (RoutedL2Prefill) {
+      __ppu_barrier_sync_nocnt(0, 1);
     } else {
       __syncthreads();
     }
@@ -215,7 +218,7 @@ struct CollectiveMmaScaleFp4
   // Ordinary GEMMs retain their original single-producer 256x256 policy.
   static constexpr bool SplitAIU =
       (warp_on_m * warp_on_n) > 1 &&
-      (SfaScaleBlocks > 0 || size<0>(TileShape{}) != 256 ||
+      (RoutedL2Prefill || SfaScaleBlocks > 0 || size<0>(TileShape{}) != 256 ||
        size<1>(TileShape{}) != 256);
   static constexpr int AIU_SFA_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 2) ? 2 : 0;
   static constexpr int AIU_SFB_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 3) ? 3 : 0;
@@ -407,10 +410,10 @@ struct CollectiveMmaScaleFp4
           size<2>(a), residue, thread_idx, smem, warmed);
     };
     if constexpr (TrimFlashTail) {
-      static_assert(((SfaScaleBlocks == 80 && size<0>(TileShape{}) == 256) ||
-                     (WarpSpecialized_ && size<0>(TileShape{}) == 128)) && size<1>(TileShape{}) == 256 &&
-                    size<2>(TileShape{}) == 128 && decltype(size<1>(accumulators))::value == 4);
-      // Each interleaved MMA band spans 64 rows in L1 and 32 in L2.
+      static_assert(((SfaScaleBlocks == 80 && size<0>(TileShape{}) == 256 && size<2>(TileShape{}) == 128) ||
+                     (RoutedL2Prefill && (size<0>(TileShape{}) == 128 || size<0>(TileShape{}) == 256))) &&
+                    size<1>(TileShape{}) == 256 && decltype(size<1>(accumulators))::value == 4);
+      // M is interleaved across warps. Only skip complete MMA bands.
       constexpr int band = size<0>(TileShape{}) / 4;
       const unsigned left = get<0>(residue);
       if (left <= band) run(Int<1>{});
@@ -516,11 +519,12 @@ struct CollectiveMmaScaleFp4
     };
 
     if constexpr (PrefetchOnly) {
-      // The caller acquired A and SFA partition zero. Reuse the regular
-      // producer mapping without touching the live accumulators or draining loads.
-      static_assert(DispatchPolicy::Stages == 3 && SfaPartition1KTile >= DispatchPolicy::Stages);
+      // L1 has acquired A and SFA partition zero. L2 reserves the remaining
+      // A/B slots for scatter. Neither path may clear the live accumulator.
+      constexpr int depth = RoutedL2Prefill ? 2 : DispatchPolicy::Stages;
+      static_assert(RoutedL2Prefill || (DispatchPolicy::Stages == 3 && SfaPartition1KTile >= depth));
       CUTLASS_PRAGMA_UNROLL
-      for (int i = 0; i < DispatchPolicy::Stages; ++i) {
+      for (int i = 0; i < depth; ++i) {
         copy_to_tsm(i, i, warp_idx);
         cp_async_fence();
       }

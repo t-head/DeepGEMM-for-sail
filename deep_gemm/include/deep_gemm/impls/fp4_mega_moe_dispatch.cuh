@@ -30,7 +30,7 @@ __device__ __forceinline__ void reshape_sfa(
     uint16_t* __restrict__ local_sfa_buf,
     uint32_t* smem_rank_prefix,
     layout::TokenSrcMetadata* __restrict__ src_info,
-    uint32_t capacity,
+    uint32_t capacity, const layout::SymBuffer<>& peers,
     uint32_t row_begin = 0,
     uint32_t row_count = 0xffffffffu)
 {
@@ -101,8 +101,18 @@ __device__ __forceinline__ void reshape_sfa(
                  row < row_end; row += kWarpThreads * kRowGroups) {
                 const auto source = mega_moe_common::load_route_source<NumRanks, TopK>(
                     token_base, smem_rank_prefix, expert_local, row, capacity);
-                if (partition_idx == 0 && vector_warp == 0)
+                if (partition_idx == 0 && vector_warp == 0) {
+#if DG_MEGAMOE_PREPARE_SCATTER
+                    // Reuse the 12-byte metadata allocation as packed 8-byte displacements.
+                    // The low bit tags remote stores. GEMM2 adds its 256-column panel.
+                    const uint64_t element = uint64_t(source.token_idx) * TopK * Hidden + source.topk_idx * 256;
+                    const uint64_t delta = uint64_t(peers.offsets[source.rank_idx]) + element * sizeof(uint16_t);
+                    reinterpret_cast<uint64_t*>(src_info)[compact_base_m + row] =
+                        delta | uint64_t(source.rank_idx != peers.rank_idx);
+#else
                     src_info[compact_base_m + row] = source;
+#endif
+                }
                 const uint32_t scale_row = source.rank_idx * capacity + source.token_idx;
                 const uint16_t* src = staging + uint64_t(scale_row) * kScaleBlocks;
                 for (uint32_t vec_k = partition_begin + vector_warp;
@@ -158,7 +168,8 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads, true>(
                         buffers.staging_scales[1].data<uint16_t>(signals),
                         token_topk, sched.expert_rank_prefix,
-                        entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, capacity, row_begin, BlockM);
+                        entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, capacity,
+                        sched.sym_buffer, row_begin, BlockM);
                     __ppu_threadfence_uncache();
                     __syncthreads();
                     if (threadIdx.x == 0) {
@@ -183,7 +194,8 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads>(
                         buffers.staging_scales[1].data<uint16_t>(signals),
                         token_topk, sched.expert_rank_prefix,
-                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info, capacity);
+                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info, capacity,
+                        sched.sym_buffer);
 
                     __ppu_threadfence_uncache();
                     __syncthreads();

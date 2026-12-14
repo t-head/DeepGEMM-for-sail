@@ -74,6 +74,7 @@ public:
         int tokens = 0, topk = 0;
         bool split_sync = false;
         bool routed_prefill = false;
+        bool blocked_scatter = false, prepare_scatter = false;
     };
 
     static std::string generate_impl(const Args& a) {
@@ -90,6 +91,8 @@ public:
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #define DG_MEGAMOE_ROUTED_L1_PREFILL {}
 #define DG_MEGAMOE_ROUTED_L2_PREFILL {}
+#define DG_MEGAMOE_BLOCKED_SCATTER {}
+#define DG_MEGAMOE_PREPARE_SCATTER {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
 using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
 using Kernel = Builder::Kernel;
@@ -102,6 +105,7 @@ static void __instantiate_kernel() {{
 }}
 )", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync),
             static_cast<int>(kIsLinear1 && a.routed_prefill), static_cast<int>(!kIsLinear1 && a.routed_prefill),
+            static_cast<int>(a.blocked_scatter), static_cast<int>(a.prepare_scatter),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
             info.copy_blocks, info.k_tiles_per_flag, info.topk,
@@ -219,7 +223,7 @@ static void launch_linear1(
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     uint8_t* l2_acts, uint16_t* l2_acts_sf, int compact_m, int num_topk,
     const sched::MegaMoESchedulerArguments& scheduler, layout::MegaMoESignals* signals,
-    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync) {
+    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync, bool prepare_scatter) {
     auto launch = [&](auto activation_tag) {
         constexpr auto kind = decltype(activation_tag)::value;
         using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks, kind>;
@@ -234,6 +238,7 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         args.split_sync = split_sync;
+        args.prepare_scatter = prepare_scatter;
         auto& info = args.launch_info;
         if (Ranks == 8 && num_experts_per_rank == 48 && num_topk == 6 && scheduler.num_source_tokens >= 1024 &&
             !split_sync && !replicas.weights && kind == GatedActivation::SwiGLU && info.n == 4608 && info.k == 2560 &&
@@ -268,7 +273,7 @@ static auto make_linear2_args(
     bool routed_prefill) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
-    const bool warp_pipeline = config.block_m == 256 && config.block_n == 256;
+    const bool warp_pipeline = !routed_prefill && config.block_m == 256 && config.block_n == 256;
     if (warp_pipeline) {
         config.block_m = 128;
         config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
@@ -326,15 +331,27 @@ static void sm89_fp4_fp4_mega_moe(
         using Linear2Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
         auto scatter_buffer = layout::SymBuffer<Ranks>(sym_buffer_ptrs, rank_idx);
         scatter_buffer.base += mega_buffer.scatter_storage.offset;
-        // Select the existing 128x256 compute/scatter pipeline after the tile remap.
-        const bool routed_l2_prefill = Ranks == 8 && num_experts_per_rank == 48 && num_topk == 6 &&
-            num_tokens >= 1024 && hidden == 5120 && intermediate_hidden == 2304 && !split_sync &&
-            !l2_replicas.weights && l2_config.block_m == 256 && l2_config.block_n == 256 &&
-            l2_config.block_k == 128 && l2_config.warp_m == 64 && l2_config.warp_n == 64 &&
-            l2_config.num_stages == 3 && get_env<int>("DG_MEGAMOE_ROUTED_L2_PREFILL", 0) != 0;
+        // The symmetric scatter layout must agree even when ranks have different
+        // token counts. Only the local compute tile depends on expected_m.
+        const bool blocked_scatter = Ranks == 8 && num_experts_per_rank == 48 && num_topk == 6 &&
+            num_max_tokens_per_rank >= 1024 && hidden == 5120 && intermediate_hidden == 2304 &&
+            !split_sync && !l2_replicas.weights && get_env<int>("DG_MEGAMOE_ROUTED_L2_PREFILL", 0) != 0;
+        const bool routed_l2_prefill = blocked_scatter && num_tokens >= 1024;
+        auto tile = l2_config;
+        if (routed_l2_prefill) {
+            const bool small_k = expected_m >= 256;
+            tile.block_m = small_k ? 128 : 256;
+            tile.block_n = 256;
+            tile.block_k = small_k ? 64 : 128;
+            tile.warp_m = tile.warp_n = 64;
+            tile.num_stages = small_k ? 4 : 3;
+            tile.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+                tile.num_stages, tile.block_m, tile.block_n, tile.warp_m, tile.warp_n, tile.block_k, hidden, false, false));
+        }
         auto l2_args = make_linear2_args<Ranks>(
             l2_acts, l2_acts_sf, compact_m, l2_weights, l2_weights_sf, l2_replicas, num_experts_per_rank,
-            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, l2_config, routed_l2_prefill);
+            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, tile, routed_l2_prefill);
+        l2_args.blocked_scatter = blocked_scatter;
         l2_args.reduce_ids = mega_buffer.topk_idx.data<int64_t>(base);
         l2_args.reduce_weights = mega_buffer.topk_weights.data<float>(base);
         l2_args.reduce_output = y.data_ptr();
@@ -344,7 +361,7 @@ static void sm89_fp4_fp4_mega_moe(
 
         launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
                               l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
-                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync);
+                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync, routed_l2_prefill);
         if (split_sync) {
             launch_gemm<Linear2Runtime>(l2_args, expected_m);
             launch_scatter_sync(num_ranks, signals);
