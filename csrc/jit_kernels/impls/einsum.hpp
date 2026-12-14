@@ -1,6 +1,7 @@
 #pragma once
 
 #include <torch/python.h>
+#include <algorithm>
 #include <cstdint>
 #include <hggc_fp8.h>
 #include "cute/tensor.hpp"
@@ -247,19 +248,39 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     INT8BatchGemmCutlass3Runtime::GemmKernelParams params =
         INT8BatchGemmCutlass3Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
+    const int64_t total_batch_tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n) * groups;
+    bool use_overlap = false;
+    if (is_ppu1v5_device() && (n % block_n == 0) && k > block_k * num_stages &&
+        grid.x > 0 && block.x > 0 && total_batch_tiles > grid.x) {
+        const auto prop = device_runtime->get_prop();
+        // Use a hardware upper bound before JIT. Registers and other limits
+        // can only reduce the active CTAs below this bound.
+        int64_t resident_ctas_upper_bound = int64_t(prop->maxThreadsPerMultiProcessor) / block.x;
+        if (SMSIZE > 0) {
+            resident_ctas_upper_bound = std::min<int64_t>(
+                resident_ctas_upper_bound, prop->sharedMemPerMultiprocessor / SMSIZE);
+        }
+        // The overlap schedule needs a successor tile for at least one CTA.
+        use_overlap = resident_ctas_upper_bound > 0 &&
+                      total_batch_tiles > int64_t(grid.x) * resident_ctas_upper_bound;
+    }
     auto args = INT8BatchGemmCutlass3Runtime::Args{
         .launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
-                        "Batched", "Default", kernel_name, false},
+                        "Batched", use_overlap ? "OverlapPrologue" : "Default", kernel_name, false},
         .launch_args = {grid, block, SMSIZE},
         .kernel_params = params,
         .type_info = type_info};
 
-    const auto& code = INT8BatchGemmCutlass3Runtime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
-    const auto& kernel = runtime->kernel;
+    const auto& runtime = compiler->build(kernel_name, INT8BatchGemmCutlass3Runtime::generate(args));
     int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    // Actual occupancy sizes only the grid of the already selected kernel.
+    const auto result = hgOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks_per_cu, runtime->kernel, block.x, SMSIZE);
+    if (result != HGGC_SUCCESS || blocks_per_cu <= 0) {
+        throw std::runtime_error("Failed to get max active blocks per multiprocessor");
+    }
+    const auto& kernel = runtime->kernel;
+    args.launch_args.grid_dim.x = grid.x * blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
