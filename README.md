@@ -137,6 +137,24 @@ with contiguous BF16 inputs. On 810E and 890P, `out` supports BF16 or FP32.
 and partial outputs; tiled paths require `K>=64`, `K%32=0` and aligned inputs.
 N=1 GEMV requires `K%8=0` and 16-byte-aligned inputs.
 
+For batch-invariant BF16 NT on ZW-M890P, opt in per call:
+
+```python
+from deep_gemm import batch_invariant
+
+if batch_invariant.supports_nt_shape(n, k):
+    batch_invariant.bf16_gemm_nt(a, b, out)
+```
+
+Use contiguous BF16 `a[M,K]`, `b[N,K]` and a disjoint preallocated BF16
+`out[M,N]` on the current device. The shape predicate checks only N and K
+(positive multiples of eight within the dense index limits). M=0 is a no-op.
+Invalid tensors and unsupported shapes raise an error. This entry has no C
+or explicit configuration argument. It uses tiled GEMM even for M=1,2 and
+keeps a single K partition per output while adapting the output tile and
+pipeline to the workload. It does not change ordinary NT dispatch or global
+determinism settings.
+
 Use `deep_gemm.bf16_gemm_nt(a, b, d, c=c)` for optional accumulation.
 C must match D's shape, dtype and device; C/D must be disjoint or exactly aliased
 with identical strides. The product and C are added in FP32 before output conversion.

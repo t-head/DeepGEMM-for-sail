@@ -95,12 +95,9 @@ static int check_k_grouped_args(const std::optional<std::vector<int>>& ks_cpu,
     return sum_k_if_ks_cpu_missing;
 }
 
-void bf16_gemm_nt(const torch::Tensor& a,
-                  const torch::Tensor& b,
-                  const torch::Tensor& d,
-                  const std::optional<torch::Tensor>& c,
-                  const std::string& compiled_dims,
-                  std::optional<ConfigTuple> configs = std::nullopt) {
+static void bf16_gemm_nt_impl(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
+                              const std::optional<torch::Tensor>& c, std::optional<ConfigTuple> configs,
+                              bool batch_invariant) {
     TORCH_CHECK(a.dim() == 2 && b.dim() == 2 && d.dim() == 2, "BF16 dense GEMM requires rank-2 tensors");
     // Host tile/grid calculations add up to 511 before division in int32.
     for (auto size : {a.size(0), a.size(1), b.size(0), b.size(1), d.size(0), d.size(1)})
@@ -136,6 +133,16 @@ void bf16_gemm_nt(const torch::Tensor& a,
         TORCH_CHECK(c->data_ptr() == d.data_ptr() || is_contiguous_output_disjoint(d, *c),
                     "BF16 GEMM C/D must be disjoint or exactly aliased");
     }
+    if (batch_invariant) {
+        TORCH_CHECK(is_ppu1v5_device() && std::strcmp(device_runtime->get_prop()->name, "ZW-M890P") == 0,
+                    "Batch-invariant NT requires ZW-M890P");
+        TORCH_CHECK(d.scalar_type() == torch::kBFloat16 &&
+                    deep_gemm_bf16_common::supports_batch_invariant_nt_shape(n, k),
+                    "Batch-invariant NT requires BF16 output and positive N and K divisible by 8");
+        if (m != 0)
+            bf16_gemm_impl<cutlass::bfloat16_t, false, true>(a, b, d, m, n, k);
+        return;
+    }
     if (m == 0 || n == 0) return;
     if (k == 0) {
         bf16_gemm_empty(d, c);
@@ -147,6 +154,16 @@ void bf16_gemm_nt(const torch::Tensor& a,
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
+}
+
+void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
+                  const std::optional<torch::Tensor>& c, const std::string& compiled_dims,
+                  std::optional<ConfigTuple> configs = std::nullopt) {
+    bf16_gemm_nt_impl(a, b, d, c, configs, false);
+}
+
+static void bf16_gemm_nt_batch_invariant(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
+    bf16_gemm_nt_impl(a, b, d, std::nullopt, std::nullopt, true);
 }
 
 void gemm_fp32_fp32_fp32_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
@@ -2159,6 +2176,10 @@ static void register_apis(pybind11::module_& m) {
           py::arg("a"), py::arg("b"), py::arg("d"));
     m.def("bf16_gemm_nt", &bf16_gemm_nt, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
+    m.def("bf16_gemm_nt_batch_invariant", &bf16_gemm_nt_batch_invariant,
+          py::arg("a"), py::arg("b"), py::arg("out"));
+    m.def("supports_batch_invariant_nt_shape", &deep_gemm_bf16_common::supports_batch_invariant_nt_shape,
+          py::arg("n"), py::arg("k"));
     m.def("bf16_gemm_nn", &bf16_gemm_nn, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
     m.def("bf16_gemm_tn", &bf16_gemm_tn, py::arg("a"), py::arg("b"), py::arg("d"),

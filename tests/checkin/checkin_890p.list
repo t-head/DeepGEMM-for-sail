@@ -33,6 +33,11 @@ DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1,configs:[20,64,64,64,16,16,2]
 
 # --- DenseGemm / bf16 ---
+# Batch-invariant NT: small-M GEMV, warp-K reduction and a new N/K with tails.
+DenseGemm,data_type:bf16,m:1,n:2048,k:1024,batch_invariant:1,device:m890p
+DenseGemm,data_type:bf16,m:2,n:2048,k:1024,batch_invariant:1,device:m890p
+DenseGemm,data_type:bf16,m:128,n:2048,k:2048,batch_invariant:1,device:m890p,graph_replay:1
+DenseGemm,data_type:bf16,m:161,n:1544,k:1032,batch_invariant:1,device:m890p
 # Qualified full-CU buffered output plans, including the 144-row M tail.
 DenseGemm,data_type:bf16,m:27280,n:14336,k:3072
 DenseGemm,data_type:bf16,m:27280,n:3072,k:14336
