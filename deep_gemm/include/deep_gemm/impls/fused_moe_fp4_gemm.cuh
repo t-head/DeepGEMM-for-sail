@@ -242,16 +242,16 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
         if constexpr (!kAligned) {
           // k tail is data-dependent on k_idx, so this path must stay predicated.
           bool token_mask = row_valid[idx] && k_valid;
-          asm volatile(".reg .pred p; ppu.cmpp.ne.b32 p, %2, 0; @p ppu.cp.async.cg.shared.global [%0], [%1], 2;" : : "r"(dst_ptr), "l"(src_ptr), "r"(token_mask));
+          asm volatile(".reg .pred p; ppu.cmpp.ne.b32 p, %2, 0; @p ppu.cp.async.ca.shared.global [%0], [%1], 2;" : : "r"(dst_ptr), "l"(src_ptr), "r"(token_mask));
         } else if constexpr (kSfaHasTail) {
           // src is clamped in-bounds per block; only tail threads (tid_m past BLOCK_M) must skip the
           // smem write. The guard is token/k-independent.
           bool m_in_range = tid_m < ScaleMsPerTile;
-          asm volatile(".reg .pred p; ppu.cmpp.ne.b32 p, %2, 0; @p ppu.cp.async.cg.shared.global [%0], [%1], 2;" : : "r"(dst_ptr), "l"(src_ptr), "r"(m_in_range));
+          asm volatile(".reg .pred p; ppu.cmpp.ne.b32 p, %2, 0; @p ppu.cp.async.ca.shared.global [%0], [%1], 2;" : : "r"(dst_ptr), "l"(src_ptr), "r"(m_in_range));
         } else {
           // Aligned, no tail: every (clamped) row is safe to read and write -> unconditional copy,
           // no emask on the async engine.
-          asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 2;" : : "r"(dst_ptr), "l"(src_ptr));
+          asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], 2;" : : "r"(dst_ptr), "l"(src_ptr));
         }
       }
     };
