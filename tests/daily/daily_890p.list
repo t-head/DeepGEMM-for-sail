@@ -1,6 +1,7 @@
 python ./tests/test_core.py
 python ./tests/test_fp4_core.py
 python ./tests/test_fp8_core.py
+python -P -m pytest ./tests/test_fp8_cute_free_restricted_sm.py -q
 python ./tests/test_attention.py
 python -m pytest ./tests/test_v41f_qkv_lora.py -q
 python -m pytest ./tests/test_v41f_wv_o_proj.py -q

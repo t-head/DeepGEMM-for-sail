@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cutlass/bfloat16.h>
+#include <cutlass/float8.h>
 #include <deep_gemm/cute_free/arch/ppu_common.cuh>
 
 namespace deep_gemm {
@@ -68,10 +69,10 @@ __device__ __forceinline__ void aiu_bulk_tensor_load_bf16(
 ///                  sets row_stride and swzl_mode (128B mode 0 / 64B mode 1).
 ///   - SwapLboSbo : false for A, true for B to match the MMA register order.
 ///   - Trans      : true for physically [K,M] or [K,N] operands.
-template <int SWZL_W, bool SwapLboSbo, bool Trans = false>
-__device__ __forceinline__ void tsm_ldmatrix_swzl_bf16(
+template <typename Element, int SWZL_W, bool SwapLboSbo, bool Trans = false>
+__device__ __forceinline__ void tsm_ldmatrix_swzl(
     int tsm_add, uint32_t (&frag)[4]) {
-  static constexpr int kElemBytes = (int)sizeof(cutlass::bfloat16_t);
+  static constexpr int kElemBytes = (int)sizeof(Element);
   static constexpr int row_stride = 8 * SWZL_W * kElemBytes / 16;
   // .trans handles each 8x8 matrix. Reverse the two submatrix strides as well.
   static constexpr int lbo = (SwapLboSbo != Trans) ? row_stride : 1;
@@ -90,6 +91,41 @@ __device__ __forceinline__ void tsm_ldmatrix_swzl_bf16(
     : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
     : "l"(tsm_add), "r"(lbo), "r"(sbo), "r"(swzl_mode)
   );
+}
+
+template <int SWZL_W, bool SwapLboSbo, bool Trans = false>
+__device__ __forceinline__ void tsm_ldmatrix_swzl_bf16(
+    int tsm_add, uint32_t (&frag)[4]) {
+  tsm_ldmatrix_swzl<cutlass::bfloat16_t, SWZL_W, SwapLboSbo, Trans>(tsm_add, frag);
+}
+
+/// AIU DMA bulk-tensor load for 8-bit FP8 (E4M3): global -> shared (swizzled, zero-padded).
+/// Supports distinct logical width `cols` and row stride `ld` (elements) so strided
+/// batched layouts (e.g. einsum `bhr` with `ld = G * K`, `cols = K`) work natively.
+template <int CUBE_H, int CUBE_W, int Policy = 1>
+__device__ __forceinline__ void aiu_bulk_tensor_load_fp8(
+    cutlass::float_e4m3_t* smem_dst, cutlass::float_e4m3_t const* gmem_base,
+    int rows, int cols, int64_t ld, int row_offset, int col_offset) {
+  static_assert(Policy == 1 || Policy == 3, "Unsupported FP8 AIU cache policy");
+  static_assert(CUBE_W == 64 || CUBE_W == 128, "Unsupported FP8 AIU swizzle width");
+  uint32_t s = smem_ptr_to_uint(smem_dst);
+  uint64_t tensor_stride_w = static_cast<uint64_t>(ld);
+  uint64_t tensor_stride_n = tensor_stride_w * static_cast<uint64_t>(rows);
+  static constexpr int swzl_mode = (CUBE_W == 128) ? 0 : 1;
+#define DG_AIU_FP8_LOAD_ASM(CACHE_MOD)                                                        \
+  asm volatile(                                                                               \
+      "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile" CACHE_MOD                          \
+      ".LLC::128B.padz.swzl.b8 [%0], [%1], {%2, %3, %4}, {%5, %6, %7}, "                      \
+      "{%8, %9}, {%10, %11, %12}, %13;\n"                                                     \
+      :: "r"(s), "l"(gmem_base), "r"(cols), "r"(rows), "r"(1),                                \
+         "r"(CUBE_W), "r"(CUBE_H), "r"(1), "l"(tensor_stride_w), "l"(tensor_stride_n),        \
+         "r"(col_offset), "r"(row_offset), "r"(0), "r"(swzl_mode))
+  if constexpr (Policy == 1) {
+    DG_AIU_FP8_LOAD_ASM("");
+  } else {
+    DG_AIU_FP8_LOAD_ASM(".rt");
+  }
+#undef DG_AIU_FP8_LOAD_ASM
 }
 
 } // namespace arch

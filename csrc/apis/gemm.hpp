@@ -302,7 +302,7 @@ void int8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     if (early_return(m, n, k, d, c)) return;
     const auto arch_major = device_runtime->get_arch_major();
     if (arch_major == 8) {
-        int8_gemm(a.first, a.second, b.first, b.second, d, m, n, k, configs);
+        int8_gemm(a.first, a.second, b.first, b.second, d, m, n, k, configs, c.has_value());
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }

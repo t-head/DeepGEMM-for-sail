@@ -20,7 +20,7 @@ def run_worker(kind, phase, cache):
                    stderr=subprocess.STDOUT, check=True)
 
 
-@pytest.mark.parametrize('kind', ['bf16', 'fp8-channel', 'fp8-block'])
+@pytest.mark.parametrize('kind', ['bf16', 'fp8-channel', 'fp8-channel-cute-free', 'fp8-einsum-cute-free', 'fp8-block'])
 @pytest.mark.parametrize('cache_state', ['empty', 'disk'])
 def test_cold_graph_capture(kind, cache_state, tmp_path):
     cache = tmp_path / 'jit'
@@ -45,13 +45,20 @@ def worker(kind, phase):
         return {str(path.relative_to(cache)) for path in cache.rglob('kernel.hgbin')}
 
     def inputs(shape, seed):
-        m, n, k = shape
         generator = torch.Generator().manual_seed(seed)
+        if kind == 'fp8-einsum-cute-free':
+            h, b, d, r = shape
+            a = torch.randn((b, h, r), generator=generator).bfloat16()
+            w = torch.randn((h, d, r), generator=generator).bfloat16()
+            aq, sa = per_custom_dims_cast_to_fp8(a, (0, 1), keep_scale_dim=True)
+            wq, sw = per_custom_dims_cast_to_fp8(w, (0, 1), keep_scale_dim=True)
+            return (aq, wq, sa, sw), torch.einsum('bhr,hdr->bhd', aq.float() * sa, wq.float() * sw)
+        m, n, k = shape
         a = torch.randn((m, k), generator=generator).bfloat16()
         b = torch.randn((n, k), generator=generator).bfloat16()
         if kind == 'bf16':
             tensors, reference = (a, b), a.float() @ b.float().T
-        elif kind == 'fp8-channel':
+        elif kind in ('fp8-channel', 'fp8-channel-cute-free'):
             aq, sa = per_custom_dims_cast_to_fp8(a, (0,), keep_scale_dim=True)
             bq, sb = per_custom_dims_cast_to_fp8(b, (0,), keep_scale_dim=True)
             tensors, reference = (aq, bq, sa, sb), (aq.float() * sa) @ (bq.float() * sb).T
@@ -66,6 +73,8 @@ def worker(kind, phase):
     def launch(tensors, out):
         if kind == 'bf16':
             dg.bf16_gemm_nt(*tensors, out)
+        elif kind == 'fp8-einsum-cute-free':
+            dg.fp8_einsum('bhr,hdr->bhd', (tensors[0], tensors[2]), (tensors[1], tensors[3]), out)
         else:
             dg.fp8_gemm_nt((tensors[0], tensors[2]), (tensors[1], tensors[3]), out)
 
@@ -77,10 +86,15 @@ def worker(kind, phase):
         assert diff < .001, diff
         return diff
 
-    target_shape = (128, 256, 256)
+    if kind == 'fp8-channel-cute-free':
+        target_shape, out_shape = (32, 256, 512), (32, 256)
+    elif kind == 'fp8-einsum-cute-free':
+        target_shape, out_shape = (8, 32, 128, 512), (32, 8, 128)
+    else:
+        target_shape, out_shape = (128, 256, 256), (128, 256)
     target_cpu, reference = inputs(target_shape, 185)
     target = [tensor.to('cuda') for tensor in target_cpu]
-    out = torch.empty(target_shape[:2], dtype=torch.bfloat16, device='cuda')
+    out = torch.empty(out_shape, dtype=torch.bfloat16, device='cuda')
     if phase == 'seed':
         assert not binaries()
         launch(target, out)
@@ -110,7 +124,11 @@ def worker(kind, phase):
         launch(target, out)
     after = binaries()
     if phase == 'empty':
-        assert after - before, 'Target must first compile inside capture'
+        new_bins = after - before
+        assert new_bins, 'Target must first compile inside capture'
+        if kind in ('fp8-channel-cute-free', 'fp8-einsum-cute-free') and torch.cuda.get_device_capability(0) == (8, 9):
+            expected = 'batch_fp8_dense_gemm_cute_free' if kind == 'fp8-einsum-cute-free' else 'fp8_dense_gemm_cute_free'
+            assert any(expected in (cache / Path(b).parent / 'kernel.cu').read_text() for b in new_bins), new_bins
     else:
         assert after == before, 'Target must load the pre-existing disk cache'
 

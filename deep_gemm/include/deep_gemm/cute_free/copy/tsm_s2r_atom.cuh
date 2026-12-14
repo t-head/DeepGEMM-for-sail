@@ -1,8 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <type_traits>
 #include <cutlass/bfloat16.h>
+#include <cutlass/float8.h>
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
 #include <deep_gemm/cute_free/arch/ppu_tc01_copy.cuh>
 #else
@@ -37,7 +37,7 @@ struct TsmS2RAtom {
   static constexpr int kWidth = Trans ? CUBE_H : BLOCK_K;
   static constexpr int kSwzlBytes = (kWidth * kElemBytes > 128) ? 128 : kWidth * kElemBytes;
   static constexpr int kSwzlW     = kSwzlBytes / kElemBytes;
-  static constexpr int kMmaK      = 16;
+  static constexpr int kMmaK      = 32 / kElemBytes;
   // Element offset (16B units) to jump one sub-tile within a stage.
   static constexpr int kRowStride16B = kSwzlBytes / 16;
   static constexpr int kSubTileStride16B = (Trans ? BLOCK_K : CUBE_H) * kRowStride16B;
@@ -74,10 +74,11 @@ struct TsmS2RAtom {
 #else
   static __device__ __forceinline__ void load(
       int tsm_add_base, int k_step, uint32_t (&frag)[4]) {
-    static_assert(cutlass::platform::is_same_v<Element, cutlass::bfloat16_t>,
-                  "TsmS2RAtom: only bf16 is supported by the arch layer today");
+    static_assert(cutlass::platform::is_same_v<Element, cutlass::bfloat16_t> ||
+                  cutlass::platform::is_same_v<Element, cutlass::float_e4m3_t>,
+                  "TsmS2RAtom: only bf16 and fp8_e4m3 are supported by the arch layer");
     int tsm_add = tsm_add_base + k_offset(k_step * kMmaK);
-    arch::tsm_ldmatrix_swzl_bf16<kSwzlW, SwapLboSbo, Trans>(tsm_add, frag);
+    arch::tsm_ldmatrix_swzl<Element, kSwzlW, SwapLboSbo, Trans>(tsm_add, frag);
   }
 #endif
 };

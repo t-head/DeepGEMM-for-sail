@@ -1,7 +1,8 @@
 #pragma once
 
-#include <type_traits>
+#include <cstdint>
 #include <cutlass/bfloat16.h>
+#include <cutlass/float8.h>
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
 #include <deep_gemm/cute_free/arch/ppu_tc01_copy.cuh>
 #else
@@ -46,7 +47,7 @@ struct AiuG2SAtom {
       Element* smem_dst, Element const* gmem_base,
       int rows, int ld, int row_offset, int col_offset) {
     static_assert(cutlass::platform::is_same_v<Element, cutlass::bfloat16_t>,
-                  "AiuG2SAtom: only bf16 is supported by the arch layer today");
+                  "AiuG2SAtom: 6-arg load is for bf16; pass cols + ld for fp8");
     #pragma unroll
     for (int j = 0; j < kInstNum; ++j) {
       arch::aiu_bulk_tensor_load_bf16<CubeH, kSwzlW, Policy>(
@@ -54,6 +55,22 @@ struct AiuG2SAtom {
           row_offset, col_offset + j * kSwzlW);
     }
   }
+
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ != 100
+  /// Strided FP8 G2S load supporting distinct logical width `cols` and row stride `ld`.
+  static __device__ __forceinline__ void load(
+      Element* smem_dst, Element const* gmem_base,
+      int rows, int cols, int64_t ld, int row_offset, int col_offset) {
+    static_assert(cutlass::platform::is_same_v<Element, cutlass::float_e4m3_t>,
+                  "AiuG2SAtom: 7-arg strided load is for fp8_e4m3");
+    #pragma unroll
+    for (int j = 0; j < kInstNum; ++j) {
+      arch::aiu_bulk_tensor_load_fp8<CubeH, kSwzlW, Policy>(
+          smem_dst + j * CubeH * kSwzlW, gmem_base, rows, cols, ld,
+          row_offset, col_offset + j * kSwzlW);
+    }
+  }
+#endif
 };
 
 } // namespace copy
