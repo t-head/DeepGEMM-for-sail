@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include "adaptive_tile_selector.hpp"
 #include "common_fp4.hpp"
 #include <deep_gemm/layout/dispatch_layout.cuh>
 #include <deep_gemm/epilogue/gated_activation.cuh>
@@ -222,6 +223,10 @@ static int aligned_copy_ktpf(int k, int bk, int min_k_tiles = 16) {
     return ceil_div(minimum, alignment) * alignment;
 }
 
+struct MegaMoEL1GemmConfig {
+    MegaMoEPhaseConfig base, tile;
+};
+
 struct MegaMoEL1CopyConfig {
     int num_blocks, k_tiles_per_flag;
 };
@@ -233,7 +238,45 @@ static MegaMoEL1CopyConfig select_l1_copy_config(
     return {blocks, ktpf};
 }
 
-static MegaMoEPhaseConfig select_l1_gemm_config(
+// Estimate how many CTAs can run at once. After JIT we can query the actual occupancy.
+static int l1_cta_slots(const hggcDeviceProp& prop, const MegaMoEPhaseConfig& tile) {
+    const int warps = tile.num_warps();
+    int resident = std::min({8, prop.maxThreadsPerMultiProcessor / (32 * warps),
+                             int(prop.sharedMemPerMultiprocessor / tile.smem_size)});
+    while (resident > 1 && !deep_gemm_adaptive::tile_spill_ok(tile.warp_m, tile.warp_n, warps * resident))
+        --resident;
+    return tile.num_sms * resident;
+}
+
+static MegaMoEPhaseConfig tune_l1_pipeline(
+    const MegaMoEPhaseConfig& base, int n, int groups, int expected_m) {
+    // Spread the same CTA tile over one warp per engine without widening WarpN.
+    if (base.num_warps() > deep_gemm_adaptive::WE_PER_CU) return base;
+
+    const int bm = base.block_m, bn = base.block_n;
+    const int wn = bn * (bm / base.warp_m) / deep_gemm_adaptive::WE_PER_CU;
+    if (wn < 16) return base;
+
+    const auto prop = device_runtime->get_prop();
+    const int base_slots = l1_cta_slots(*prop, base);
+    if (!base_slots) return base;
+
+    const int64_t tasks = int64_t(groups) * ceil_div(expected_m, bm) * ceil_div(n, bn);
+    const auto waves = ceil_div<int64_t>(tasks, base_slots);
+
+    auto candidate = base;
+    candidate.warp_n = wn;
+    ++candidate.num_stages;
+    const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        candidate.num_stages, bm, bn, base.warp_m, wn, base.block_k, n, false, false));
+    candidate.smem_size = std::max(base.smem_size, smem);
+
+    // Keep the extra prefetch stage only if the work still fits in the same number of waves.
+    const int candidate_slots = l1_cta_slots(*prop, candidate);
+    return candidate_slots * waves >= tasks ? candidate : base;
+}
+
+static MegaMoEL1GemmConfig select_l1_gemm_config(
     int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
     auto base = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
@@ -253,14 +296,17 @@ static MegaMoEPhaseConfig select_l1_gemm_config(
             base = candidate;
         }
     }
-    return base;
+
+    // Keep using the original tile to size the copy grid, even if GEMM uses a deeper pipeline.
+    const auto tile = record ? base : tune_l1_pipeline(base, n, num_experts_per_rank, expected_m);
+    return {base, tile};
 }
 
 static MegaMoEL1Config get_l1_config(
     int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
     const auto gemm = select_l1_gemm_config(shape_m, n, k, num_experts_per_rank, num_sms, num_ranks, expected_m);
-    const auto copy = select_l1_copy_config(gemm, n, k, num_experts_per_rank, expected_m);
-    return {gemm, copy.num_blocks, copy.k_tiles_per_flag};
+    const auto copy = select_l1_copy_config(gemm.base, n, k, num_experts_per_rank, expected_m);
+    return {gemm.tile, copy.num_blocks, copy.k_tiles_per_flag};
 }
 
 static MegaMoEL2Config get_l2_config(
