@@ -422,8 +422,25 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
           store_bf16=True, mode='shifted'):
     inputs, outputs, duplicates = make_case(
         tokens, hidden, seed, num_sinkhorn_iters, sf_layout, shared_sf_block_m, store_bf16, mode)
+    idx = None
+    if check_accuracy and tokens > 32768:
+        rows = (
+            *range(0, 32), *range(32760, 32784), *range(52424, 52440),
+            *(range(100000, 100032) if tokens > 100032 else ()),
+            *range(tokens - 33, tokens), *duplicates,
+        )
+        idx = torch.tensor(sorted(r for r in set(rows) if 0 <= r < tokens), device='cuda', dtype=torch.long)
+
+    def slice_rows(mapping):
+        if idx is None:
+            return mapping
+        return {
+            k: (v[idx].contiguous() if isinstance(v, torch.Tensor) and v.dim() >= 1 and v.size(0) == tokens else v)
+            for k, v in mapping.items()
+        }
+
     reference_inputs = {k: v for k, v in inputs.items() if k != 'shared_sf_block_m'}
-    expected = mhc_reference(**reference_inputs, sf_layout=sf_layout) if check_accuracy else None
+    expected = mhc_reference(**slice_rows(reference_inputs), sf_layout=sf_layout) if check_accuracy else None
     deep_gemm.mega_mhc(**inputs, **outputs)
     torch.cuda.synchronize()
     if not check_accuracy:
@@ -434,38 +451,57 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
         if benchmark:
             benchmark_case(inputs, outputs)
         return
-    actual = logical_outputs(outputs, shared_sf_block_m)
+    if idx is not None:
+        assert torch.isfinite(outputs['new_residual']).all()
+        if outputs.get('y_bf16') is not None:
+            assert torch.isfinite(outputs['y_bf16']).all()
+    actual_full = logical_outputs(outputs, shared_sf_block_m)
+    actual = slice_rows(actual_full)
     result = check_correctness(actual, expected, (mode, sf_layout, tokens, hidden))
     if sf_layout in ('token', 'token_fp4') and store_bf16:
-        fp8, sf = fp8_reference(outputs['y_bf16'], per_token=True)
-        fp8_diff = (outputs['y_fp8'].view(torch.uint8).int() - fp8.view(torch.uint8).int()).abs()
+        fp8, sf = fp8_reference(actual['y_bf16'], per_token=True)
+        fp8_diff = (actual['y_fp8'].view(torch.uint8).int() - fp8.view(torch.uint8).int()).abs()
         assert int(fp8_diff.max().item()) <= 1, f'Per-token FP8 max ULP diff {int(fp8_diff.max().item())}'
-        assert float(calc_diff(outputs['y_fp8'], fp8)) < 1e-6, 'Per-token FP8 rounding'
-        assert_bitwise_equal(outputs['y_token_sf'], sf, 'Per-token scale')
+        assert float(calc_diff(actual['y_fp8'], fp8)) < 1e-6, 'Per-token FP8 rounding'
+        assert_bitwise_equal(actual['y_token_sf'], sf, 'Per-token scale')
     if sf_layout in ('fp4', 'token_fp4'):
         if store_bf16:
-            fp4, fp4_sf = mxfp4_reference(outputs['y_bf16'])
+            fp4, fp4_sf = mxfp4_reference(actual['y_bf16'])
         else:
             ref_out = dict(outputs, y_bf16=torch.empty_like(inputs['x']))
             deep_gemm.mega_mhc(**inputs, **ref_out)
-            fp4, fp4_sf = mxfp4_reference(ref_out['y_bf16'])
-        assert_bitwise_equal(outputs['y_fp4'], fp4, 'MXFP4 packed values')
-        assert_bitwise_equal(outputs['y_fp4_sf'], fp4_sf, 'MXFP4 UE8M0 scales')
+            ref_y = ref_out['y_bf16'] if idx is None else ref_out['y_bf16'][idx].contiguous()
+            fp4, fp4_sf = mxfp4_reference(ref_y)
+            del ref_out, ref_y
+        assert_bitwise_equal(actual['y_fp4'], fp4, 'MXFP4 packed values')
+        assert_bitwise_equal(actual['y_fp4_sf'], fp4_sf, 'MXFP4 UE8M0 scales')
         fp4_u16_out = dict(outputs, y_fp4_sf=torch.empty((tokens, hidden // 64), dtype=torch.uint16, device='cuda'))
         deep_gemm.mega_mhc(**inputs, **fp4_u16_out)
-        assert_bitwise_equal(fp4_u16_out['y_fp4_sf'].view(torch.uint8), fp4_sf, 'MXFP4 uint16 scales')
+        u16_sf = fp4_u16_out['y_fp4_sf'].view(torch.uint8)
+        if idx is not None:
+            u16_sf = u16_sf[idx].contiguous()
+        assert_bitwise_equal(u16_sf, fp4_sf, 'MXFP4 uint16 scales')
+        del fp4_u16_out, u16_sf
     saved = {name: value.clone() for name, value in actual.items()}
-    for _ in range(repeats):
+    for _ in range(min(repeats, 1) if idx is not None else repeats):
         deep_gemm.mega_mhc(**inputs, **outputs)
-        for name, value in logical_outputs(outputs, shared_sf_block_m).items():
+        for name, value in slice_rows(logical_outputs(outputs, shared_sf_block_m)).items():
             assert_bitwise_equal(value, saved[name], f'Deterministic invocation: {name}')
-    for name, value in logical_outputs(outputs, shared_sf_block_m).items():
+    for name, value in actual_full.items():
         for token_idx in duplicates:
             assert_bitwise_equal(value[token_idx], value[0], f'{name}, token={token_idx}')
     if sf_layout != 'bf16' and store_bf16:
         quant_only = {k: v for k, v in outputs.items() if k != 'y_bf16'}
+        for k, v in quant_only.items():
+            if isinstance(v, torch.Tensor):
+                if k == 'y_shared_sf':
+                    v.as_strided((v.stride(1), v.size(1)), v.stride()).zero_()
+                elif v.dtype == torch.float8_e4m3fn:
+                    v.view(torch.uint8).zero_()
+                else:
+                    v.zero_()
         deep_gemm.mega_mhc(**inputs, **quant_only)
-        for name, value in logical_outputs(quant_only, shared_sf_block_m).items():
+        for name, value in slice_rows(logical_outputs(quant_only, shared_sf_block_m)).items():
             assert_bitwise_equal(value, saved[name], f'Quant-only ({sf_layout}): {name}')
     print(json.dumps(dict(
         tokens=tokens, hidden=hidden, shifted=mode == 'shifted',
@@ -474,6 +510,9 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
     )), flush=True)
     if benchmark:
         benchmark_case(inputs, outputs)
+    if idx is not None:
+        del inputs, outputs, actual_full, actual, saved, expected
+        torch.cuda.empty_cache()
     return result
 
 
@@ -522,15 +561,21 @@ def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
     layouts = (sf_layout,) if sf_layout else supported_layouts
     if mode in (None, 'shifted'):
         for layout in layouts:
-            for tokens in (1, 64, 65, 153, 200, 512, 520, 529, 624, 1016, 1024, 1025, 1248,
-                           3834, 4095, 4096, 5334, 8192, 8193, 9984, 10321, 32768):
+            shifted_tokens = (1, 64, 65, 153, 200, 512, 520, 529, 624, 1016, 1024, 1025, 1248,
+                              3834, 4095, 4096, 5334, 8192, 8193, 9984, 10321, 32768)
+            if arch != (8, 0):
+                shifted_tokens += (65536, 65537) + ((131072,) if layout == 'token_fp4' else ())
+            for tokens in shifted_tokens:
                 check(tokens, benchmark=benchmark, sf_layout=layout, store_bf16=store_bf16)
     if mode in (None, 'normal') and arch in ((8, 0), (8, 9)):
         if sf_layout in (None, 'bf16'):
             check_graph(mode='normal')
         for layout in layouts:
             for hidden in (4096, 7168):
-                for tokens in (1, 64, 65, 200, 624, 1024, 1025, 4096, 8192, 32768):
+                normal_tokens = (1, 64, 65, 200, 624, 1024, 1025, 4096, 8192, 32768)
+                if arch != (8, 0):
+                    normal_tokens += (65536, 65537)
+                for tokens in normal_tokens:
                     check(tokens, hidden, benchmark=benchmark,
                           sf_layout=layout, store_bf16=store_bf16, mode='normal')
 
