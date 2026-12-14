@@ -460,8 +460,7 @@ public:
                     if (name != "attention_mqa_logits_fp4")
                         opts_insert({"--ppu-tuning-options=-ppu-pref-mma-reuse=true"});
                 }
-                if (name == "attention_mqa_logits_fp4" || name == "attention_sparse_mqa_logits_fp4" ||
-                    name == "attention_paged_mqa_logits_fp4_grouped") {
+                if (name == "attention_mqa_logits_fp4") {
                     opts_insert({"--ppu-tuning-options=-ppu-force-vregrr=true"});
                 }
                 if (name.find("w4a16") != std::string::npos || name.find("w4a8_nvfp4") != std::string::npos) {
