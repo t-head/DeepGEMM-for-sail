@@ -22,6 +22,7 @@ CPP_SOURCE = r'''
 #include "jit_kernels/impls/bf16xfp32_gemm.hpp"
 #include "jit_kernels/impls/fp4_gemm.hpp"
 #include "jit_kernels/impls/fp8_gemm.hpp"
+#include "jit_kernels/impls/fp8_dense_cute_free_runtime.hpp"
 
 #include <stdexcept>
 #include <vector>
@@ -339,6 +340,78 @@ int int8_checks() {
     return count;
 }
 
+template <bool kIsBatched>
+int fp8_cute_free_checks() {
+    using Runtime = DenseFP8CuteFreeRuntimeT<kIsBatched>;
+    typename Runtime::Args args{};
+    auto& info = args.launch_info;
+    info.block_m = 128; info.block_n = 128; info.block_k = 64;
+    info.warp_m = 32; info.warp_n = 64;
+    info.num_stages = 4; info.b_cache_policy = 3;
+    info.nonpersistent = true; info.is_aligned_n = true; info.min_occ = 1;
+    args.launch_args = {dim3(144), dim3(128), 32768};
+    args.kernel_params.M = 32; args.kernel_params.N = 4608; args.kernel_params.K = 5120;
+    args.kernel_params.G = kIsBatched ? 8 : 1;
+
+    int count = tile_checks<Runtime>(args);
+#define CHECK_FP8_CF(field, value) \
+    count += check_change<Runtime>(args, [](auto& a) { a.launch_info.field = value; }, #field)
+    CHECK_FP8_CF(b_cache_policy, 1);
+    CHECK_FP8_CF(nonpersistent, false);
+    CHECK_FP8_CF(is_aligned_n, false);
+    CHECK_FP8_CF(min_occ, 4);
+#undef CHECK_FP8_CF
+    count += check_change<Runtime>(args, [](auto& a) {
+        a.launch_info.grid_x = 30; a.launch_info.smem_bytes = 65536;
+        a.launch_args = {dim3(30), dim3(256), 65536};
+        a.kernel_params.M = 24; a.kernel_params.N = 4609; a.kernel_params.K = 2304; a.kernel_params.G = 16;
+        a.kernel_params.stride_d_m = 4609; a.kernel_params.stride_d_g = 4609;
+        a.kernel_params.ptr_A = reinterpret_cast<const void*>(uintptr_t(0x1000));
+        a.kernel_params.ptr_B = reinterpret_cast<const void*>(uintptr_t(0x2000));
+        a.kernel_params.ptr_D = reinterpret_cast<void*>(uintptr_t(0x3002));
+    }, "runtime dims, strides, addresses and launch args", false);
+    const auto src = Runtime::generate_impl(args);
+    if (src.find(kIsBatched ? "true, true>;" : "true, false>;") == std::string::npos)
+        throw std::runtime_error("unexpected kIsBatched template instantiation in FP8 CuteFree codegen");
+    if (src.find(kIsBatched ? "void batch_fp8_dense_gemm_cute_free(" : "void fp8_dense_gemm_cute_free(") == std::string::npos)
+        throw std::runtime_error("FP8 CuteFree kernel name must preserve gemm naming convention");
+    ++count;
+
+    // Verify policy host-side boundaries, clamped-stage 1-wave budgeting, tail-safe odd-N fallback,
+    // and restricted-SM persistent fallback.
+    if (deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(0, 4608, 5120, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 5120, 39, 0) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 192, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(256, 4608, 5120, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 32768, 1280, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 8192, 4096, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 4096, 1280, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(256, 1024, 4096, 8, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(32, 1 << 24, 128, 1 << 16, 39, 39))
+        throw std::runtime_error("FP8 CuteFree policy accepted out-of-scope shape");
+    if (!deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 4097, 1280, 39, 39) ||
+        !deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 4096, 1280, 39, 39, true) ||
+        !deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 32769, 1280, 39, 39) ||
+        !deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 5120, 2304, 39, 39) ||
+        !deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(150, 129, 256, 8, 39, 39) ||
+        !deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(193, 257, 4096, 8, 39, 39))
+        throw std::runtime_error("FP8 CuteFree tail-safe/in-scope policy rejected valid shape");
+    auto narrow = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 1792, 5120, 39, 39);
+    if (!narrow || narrow->block_n != 32 || narrow->block_k != 256 || narrow->num_stages != 5 || !narrow->nonpersistent)
+        throw std::runtime_error("FP8 CuteFree narrow-N long-K dispatch mismatch");
+    auto clamped = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 8192, 512, 39, 39);
+    if (!clamped || clamped->block_n != 32 || clamped->num_stages != 4 || !clamped->nonpersistent)
+        throw std::runtime_error("FP8 CuteFree try_1wave failed to budget clamped stages");
+    auto restricted = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 5120, 6, 39);
+    auto restricted_wide = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 32768, 1280, 6, 39);
+    auto full_sm = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 5120, 39, 39);
+    if (!restricted || restricted->nonpersistent || restricted->b_cache_policy != 3 ||
+        !restricted_wide || restricted_wide->nonpersistent ||
+        !full_sm || !full_sm->nonpersistent || full_sm->b_cache_policy != 3)
+        throw std::runtime_error("FP8 CuteFree restricted/full-SM dispatch mismatch");
+    return count + 1;
+}
+
 int fp8_checks() {
     using Runtime = FP8GemmRuntime;
     auto args = dense_args<Runtime>();
@@ -529,6 +602,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         return sources;
     });
     m.def("int8_and_fp8_channel", int8_checks);
+    m.def("fp8_cute_free", [] { return fp8_cute_free_checks<false>() + fp8_cute_free_checks<true>(); });
     m.def("fp8_block", fp8_checks);
     m.def("fp4", fp4_checks);
     m.def("gemv", gemv_checks);
@@ -636,6 +710,9 @@ static_assert(!std::is_same_v<deep_gemm::config_0::Kernel, deep_gemm::config_11:
 
     def test_int8_and_fp8_channel(self):
         self.assertGreater(self.native.int8_and_fp8_channel(), 0)
+
+    def test_fp8_cute_free_dense_and_batched(self):
+        self.assertGreater(self.native.fp8_cute_free(), 0)
 
     def test_fp8_block(self):
         self.assertGreater(self.native.fp8_block(), 0)

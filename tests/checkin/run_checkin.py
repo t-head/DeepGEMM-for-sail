@@ -26,6 +26,9 @@ BF16XFP32_CHECKIN = (
     '-P -m pytest -q -s --disable-warnings -x tests/test_gemm_bf16xfp32.py '
     '-k "signature or replay_parser or replay_requires_metadata or automatic_registration or rejects_invalid_inputs or rejects_zero_dimensions or 810e_even_n"'
 )
+FP8_CUTE_FREE_CHECKIN = (
+    '-P -m pytest -q -s --disable-warnings -x tests/test_fp8_cute_free_restricted_sm.py'
+)
 SCRIPT_SUITES = {
     'ZW-810E': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py -k bf16',
@@ -35,6 +38,7 @@ SCRIPT_SUITES = {
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py',
         '-P -m pytest -q -s --disable-warnings -x tests/test_core.py::test_bf16_dense_launches',
         BF16XFP32_CHECKIN,
+        FP8_CUTE_FREE_CHECKIN,
     ],
     'ZW-M890P-MegaMoE': [
         '-m pytest -q -s --disable-warnings -x -k smoke tests/test_mega_moe.py',
