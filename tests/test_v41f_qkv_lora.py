@@ -49,15 +49,16 @@ def require_m890():
 
 
 @pytest.mark.parametrize("n", [32768, 36864])
-@pytest.mark.parametrize("m", [7, 32, 33, 64, 129])
+@pytest.mark.parametrize("m", [7, 32, 33, 64, 129, 192, 224])
 def test_v41f_qkv_lora(n, m):
     require_m890()
-    run_case(m, n, check_replay=m in (32, 129))
+    run_case(m, n, check_replay=m in (32, 129, 192, 224))
 
 
 def test_v41f_qkv_lora_general(monkeypatch):
     require_m890()
     monkeypatch.setenv("DG_V41F_QKV_LORA_GENERAL", "1")
+    run_case(192, 32768, check_replay=True)
     run_case(320, 36864, check_replay=True)
 
 
