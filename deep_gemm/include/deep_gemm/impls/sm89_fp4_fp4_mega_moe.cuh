@@ -92,7 +92,7 @@ struct MegaMoEMxfp4Kernel {
         StrideCD, StrideCD, Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
-        Ranks, WideScatterOffset, WarpPipeline>;
+        Ranks, WideScatterOffset, WarpPipeline, 0, DG_MEGAMOE_ROUTED_L2_PREFILL>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::SM89MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
@@ -271,6 +271,8 @@ struct MegaMoEMxfp4Kernel {
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
 #if DG_MEGAMOE_ROUTED_L1_PREFILL
                     auto residue = Mainloop::template compute_tile<true>(tile, shape, coord, accum, tid, smem_buf, warmed);
+#elif DG_MEGAMOE_ROUTED_L2_PREFILL
+                    auto residue = Mainloop::template compute_tile<true>(tile, shape, coord, accum, tid, smem_buf);
 #else
                     auto residue = Mainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf);
 #endif

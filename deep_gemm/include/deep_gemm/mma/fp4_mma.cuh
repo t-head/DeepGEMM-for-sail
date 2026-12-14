@@ -407,13 +407,15 @@ struct CollectiveMmaScaleFp4
           size<2>(a), residue, thread_idx, smem, warmed);
     };
     if constexpr (TrimFlashTail) {
-      static_assert(SfaScaleBlocks == 80 && size<0>(TileShape{}) == 256 && size<1>(TileShape{}) == 256 &&
+      static_assert(((SfaScaleBlocks == 80 && size<0>(TileShape{}) == 256) ||
+                     (WarpSpecialized_ && size<0>(TileShape{}) == 128)) && size<1>(TileShape{}) == 256 &&
                     size<2>(TileShape{}) == 128 && decltype(size<1>(accumulators))::value == 4);
-      // M is interleaved across warps. Only skip entire 64-row bands.
+      // Each interleaved MMA band spans 64 rows in L1 and 32 in L2.
+      constexpr int band = size<0>(TileShape{}) / 4;
       const unsigned left = get<0>(residue);
-      if (left <= 64) run(Int<1>{});
-      else if (left <= 128) run(Int<2>{});
-      else if (left <= 192) run(Int<3>{});
+      if (left <= band) run(Int<1>{});
+      else if (left <= 2 * band) run(Int<2>{});
+      else if (left <= 3 * band) run(Int<3>{});
       else run(Int<4>{});
     } else {
       run(Int<4>{});

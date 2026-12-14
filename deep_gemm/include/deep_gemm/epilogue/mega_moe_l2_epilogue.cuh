@@ -42,7 +42,8 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    int kScatterWaitKiB = 0>
+    int kScatterWaitKiB = 0,
+    bool kRoutedPrefill = false>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -270,6 +271,19 @@ public:
         auto [m_coord, n_coord, k_coord, l_coord] = block_coord_mnkl;
         const uint32_t tile_row = m_coord * get<0>(block_shape_mnk);
         const uint32_t valid_rows = get<0>(problem_shape_mnkl);
+        // Warp w scatters rows w + 8*i. Resolve one address per lane while
+        // the compute warps run MMA. Zero marks a tail row, bit zero marks a peer.
+        uint64_t route = 0;
+        if constexpr (kRoutedPrefill) {
+            static_assert(kWarpPipeline && size<0>(BlockShape{}) == 128 && size<1>(BlockShape{}) == 256);
+            const uint32_t row = thread_idx / 32 + (thread_idx % 32) * 8;
+            if (row < 128 && tile_row + row < valid_rows) {
+                const auto src = params_.src_info[offset_m + tile_row + row];
+                const uint64_t slot = uint64_t(src.topk_idx) * params_.token_capacity + src.token_idx;
+                auto* dst = scatter_buffer.map(scatter_buffer.template get_base_ptr<__ppu_bfloat16*>(), src.rank_idx);
+                route = reinterpret_cast<uint64_t>(dst + slot * N + n_coord * 256) | (src.rank_idx != scatter_buffer.rank_idx);
+            }
+        }
         SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem);
         CUTLASS_PRAGMA_UNROLL
         for (int step_m = 0; step_m < get<0>(BlockShape{}) / kSmemM; ++step_m) {
@@ -284,7 +298,7 @@ public:
                         smem_stage * cosize_v<SmemLayout>), SmemLayout{});
                 const uint32_t n_base = n_coord * get<1>(block_shape_mnk) + step_n * kSmemN;
                 scatter_subtile<scatter_pipeline::kScatterThreads>(shared_accumulator_stage, N, thread_idx,
-                    offset_m + subtile_m_begin, subtile_m_begin, valid_rows, n_base, scatter_buffer);
+                    offset_m + subtile_m_begin, subtile_m_begin, valid_rows, n_base, scatter_buffer, route);
                 // Free releases only local shared reuse. The final system fence
                 // and owner notification still publish remote data to reduce.
                 __ppu_barrier_arrive(kFreeBarrier + smem_stage, scatter_pipeline::kCtaThreads, 0);
@@ -299,7 +313,7 @@ private:
     CUTLASS_DEVICE void scatter_subtile(SharedTensor shared_accumulator_stage,
             int N, int thread_idx, uint32_t global_row, uint32_t subtile_m_begin,
             uint32_t valid_rows, uint32_t n_base,
-            layout::SymBuffer<kWorldSize> const& scatter_buffer) {
+            layout::SymBuffer<kWorldSize> const& scatter_buffer, uint64_t route = 0) {
         using namespace cute;
         constexpr int kSmemM = size<0>(SmemLayout{});
         constexpr int kSmemN = size<1>(SmemLayout{});
@@ -310,6 +324,26 @@ private:
         static_assert(kRowsPerSubtile % 2 == 0 && (kVector == 4 || kVector == 8));
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
+        if constexpr (kRoutedPrefill) {
+            static_assert(kSmemM == 32 && kSmemN == 256 && kNumThreads == 256);
+            uint4 data[kRowsPerSubtile];
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < kRowsPerSubtile; ++i)
+                data[i] = *reinterpret_cast<const uint4*>(&shared_accumulator_stage(row_lane + i * kRowsPerIteration, column));
+            // The bulk store supplies the lane displacement. Broadcast the row base.
+            const unsigned first = (subtile_m_begin % 128) / kRowsPerIteration;
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < kRowsPerSubtile; ++i) {
+                const auto lo = __shfl_sync(0xffffffffu, uint32_t(route), first + i);
+                const auto hi = __shfl_sync(0xffffffffu, uint32_t(route >> 32), first + i);
+                const uint64_t addr = (uint64_t(__ppu_read_firstlane(hi)) << 32) | __ppu_read_firstlane(lo);
+                if (!addr) continue;
+                auto* dst = reinterpret_cast<__ppu_bfloat16*>(addr & ~uint64_t(1));
+                if (addr & 1) __ppu_remote_store_bulk_ncp_b32x4(dst, data[i]);
+                else __ppu_global_stbl_bulk_b32x4(dst, data[i]);
+            }
+            return;
+        }
         auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + n_base;
         layout::TokenSrcMetadata metadata[kRowsPerSubtile];
         CUTLASS_PRAGMA_UNROLL

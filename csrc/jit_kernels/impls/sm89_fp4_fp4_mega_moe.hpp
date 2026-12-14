@@ -89,6 +89,7 @@ public:
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #define DG_MEGAMOE_ROUTED_L1_PREFILL {}
+#define DG_MEGAMOE_ROUTED_L2_PREFILL {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
 using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
 using Kernel = Builder::Kernel;
@@ -99,7 +100,8 @@ static_assert(sizeof(Kernel::SchedulerParams) == {}, "MegaMoE scheduler size dif
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}>);
 }}
-)", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync), static_cast<int>(a.routed_prefill),
+)", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync),
+            static_cast<int>(kIsLinear1 && a.routed_prefill), static_cast<int>(!kIsLinear1 && a.routed_prefill),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
             info.copy_blocks, info.k_tiles_per_flag, info.topk,
@@ -262,7 +264,8 @@ static auto make_linear2_args(
     const torch::Tensor& l2_weights, const torch::Tensor& l2_weights_sf,
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     int32_t* masked_m, const layout::TokenSrcMetadata* src_info, const layout::SymBuffer<Ranks>& scatter_buffer,
-    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, MegaMoEL2Config config) {
+    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, MegaMoEL2Config config,
+    bool routed_prefill) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
     const bool warp_pipeline = config.block_m == 256 && config.block_n == 256;
@@ -285,7 +288,7 @@ static auto make_linear2_args(
         .epilogue = {.src_info = src_info, .masked_m = masked_m,
                      .token_capacity = static_cast<uint32_t>(num_max_tokens_per_rank)},
         .scheduler = TileSchedulerArguments(m, masked_m), .signals = signals,
-        .scatter_buffer = scatter_buffer, .replica_weights = replicas};
+        .scatter_buffer = scatter_buffer, .replica_weights = replicas, .routed_prefill = routed_prefill};
 }
 
 static void sm89_fp4_fp4_mega_moe(
@@ -323,9 +326,15 @@ static void sm89_fp4_fp4_mega_moe(
         using Linear2Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
         auto scatter_buffer = layout::SymBuffer<Ranks>(sym_buffer_ptrs, rank_idx);
         scatter_buffer.base += mega_buffer.scatter_storage.offset;
+        // Select the existing 128x256 compute/scatter pipeline after the tile remap.
+        const bool routed_l2_prefill = Ranks == 8 && num_experts_per_rank == 48 && num_topk == 6 &&
+            num_tokens >= 1024 && hidden == 5120 && intermediate_hidden == 2304 && !split_sync &&
+            !l2_replicas.weights && l2_config.block_m == 256 && l2_config.block_n == 256 &&
+            l2_config.block_k == 128 && l2_config.warp_m == 64 && l2_config.warp_n == 64 &&
+            l2_config.num_stages == 3 && get_env<int>("DG_MEGAMOE_ROUTED_L2_PREFILL", 0) != 0;
         auto l2_args = make_linear2_args<Ranks>(
             l2_acts, l2_acts_sf, compact_m, l2_weights, l2_weights_sf, l2_replicas, num_experts_per_rank,
-            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, l2_config);
+            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, l2_config, routed_l2_prefill);
         l2_args.reduce_ids = mega_buffer.topk_idx.data<int64_t>(base);
         l2_args.reduce_weights = mega_buffer.topk_weights.data<float>(base);
         l2_args.reduce_output = y.data_ptr();
