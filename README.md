@@ -137,24 +137,6 @@ with contiguous BF16 inputs. On 810E and 890P, `out` supports BF16 or FP32.
 and partial outputs; tiled paths require `K>=64`, `K%32=0` and aligned inputs.
 N=1 GEMV requires `K%8=0` and 16-byte-aligned inputs.
 
-For batch-invariant BF16 NT on ZW-M890P, opt in per call:
-
-```python
-from deep_gemm import batch_invariant
-
-if batch_invariant.supports_nt_shape(n, k):
-    batch_invariant.bf16_gemm_nt(a, b, out)
-```
-
-Use contiguous BF16 `a[M,K]`, `b[N,K]` and a disjoint preallocated BF16
-`out[M,N]` on the current device. The shape predicate checks only N and K
-(positive multiples of eight within the dense index limits). M=0 is a no-op.
-Invalid tensors and unsupported shapes raise an error. This entry has no C
-or explicit configuration argument. It uses tiled GEMM even for M=1,2 and
-keeps a single K partition per output while adapting the output tile and
-pipeline to the workload. It does not change ordinary NT dispatch or global
-determinism settings.
-
 Use `deep_gemm.bf16_gemm_nt(a, b, d, c=c)` for optional accumulation.
 C must match D's shape, dtype and device; C/D must be disjoint or exactly aliased
 with identical strides. The product and C are added in FP32 before output conversion.
@@ -165,6 +147,28 @@ Empty outputs are no-ops; K=0 writes C or zero. Compile-only mode preserves C/D.
 Explicit/LUT tiles require a 16-byte-aligned product output and N divisible by
 8 (BF16) or 4 (FP32); with C, this applies to the internal FP32 product.
 Unsupported inputs/configurations raise host errors; see [810E checkin cases](tests/checkin/checkin_810e.list).
+
+On M890, `deep_gemm.batch_invariant.bf16_gemm_nt` produces bitwise identical
+outputs for the same input rows and weights across batch sizes.
+
+```python
+from deep_gemm import batch_invariant
+
+n, k = b.shape
+if batch_invariant.supports_nt_shape(n, k):
+    batch_invariant.bf16_gemm_nt(a, b, out)
+```
+
+Use contiguous BF16 `a[M,K]`, `b[N,K]` and `out[M,N]` on the current device.
+Preallocate `out` so it does not overlap either input.
+`supports_nt_shape` checks only N and K. Both must be positive multiples of 8
+within the dense index limits. The GEMM raises an error for invalid tensors
+or unsupported shapes. `M=0` is a no-op.
+
+This entry uses tiled GEMM even for `M=1` and `M=2`. It adapts the output tile
+and pipeline while keeping one K partition per output.
+The API accepts neither `c` nor `configs`. Calling it leaves ordinary NT
+dispatch and global determinism settings unchanged.
 
 BF16 x FP32 dense GEMM: `deep_gemm.gemm_bf16xfp32(x, w_high, w_low,
 scale, use_fp32_output=False)` computes `x @ (w_high + scale * w_low).T`

@@ -16,8 +16,9 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
-- Opt-in `deep_gemm.batch_invariant.bf16_gemm_nt` for contiguous BF16 NT on
-  ZW-M890P with adaptive output tiling and one K partition per output.
+- **Batch-invariant BF16 NT on M890** adds
+  `deep_gemm.batch_invariant.bf16_gemm_nt` for contiguous BF16 tensors.
+  It adapts the output tile while keeping one K partition per output.
 
 - **DeepSeek V4.1-Flash projections on M890**
 

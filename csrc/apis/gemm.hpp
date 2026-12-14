@@ -135,7 +135,7 @@ static void bf16_gemm_nt_impl(const torch::Tensor& a, const torch::Tensor& b, co
     }
     if (batch_invariant) {
         TORCH_CHECK(is_ppu1v5_device() && std::strcmp(device_runtime->get_prop()->name, "ZW-M890P") == 0,
-                    "Batch-invariant NT requires ZW-M890P");
+                    "Batch-invariant BF16 NT is supported only on M890");
         TORCH_CHECK(d.scalar_type() == torch::kBFloat16 &&
                     deep_gemm_bf16_common::supports_batch_invariant_nt_shape(n, k),
                     "Batch-invariant NT requires BF16 output and positive N and K divisible by 8");
