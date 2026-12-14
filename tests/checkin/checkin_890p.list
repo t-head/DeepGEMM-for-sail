@@ -591,6 +591,7 @@ SparseMqaLogits,data_type:fp4,seq_len_q:9,seq_len_kv:639,num_heads:32,head_dim:1
 SparseMqaLogits,data_type:fp4,seq_len_q:512,seq_len_kv:1024,num_heads:32,head_dim:128,sparse_block_kv:16,num_max_sparse_blocks:256,use_unaligned_ks:0,check_metadata:1
 SparseMqaLogits,data_type:fp4,seq_len_q:9,seq_len_kv:639,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,use_unaligned_ks:1,check_metadata:1
 SparseMqaLogits,data_type:fp4,seq_len_q:2,seq_len_kv:0,num_heads:32,head_dim:128,sparse_block_kv:16,num_max_sparse_blocks:4,use_unaligned_ks:0,check_metadata:1
+SparseMqaLogits,data_type:fp4,seq_len_q:259,seq_len_kv:10240,num_heads:32,head_dim:128,sparse_block_kv:16,num_max_sparse_blocks:512,use_unaligned_ks:0,check_metadata:1
 
 # ============ PagedSparseMqaLogits ============
 
@@ -598,6 +599,7 @@ SparseMqaLogits,data_type:fp4,seq_len_q:2,seq_len_kv:0,num_heads:32,head_dim:128
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:1,seq_len_kv:0,sparse_block_kv:8,num_max_sparse_blocks:4,check_metadata:1
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:313,seq_len_kv:1023,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,check_metadata:1
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:512,seq_len_kv:65536,num_heads:32,head_dim:128,sparse_block_kv:16,num_max_sparse_blocks:128,check_metadata:1
+PagedSparseMqaLogits,data_type:fp4,seq_len_q:512,seq_len_kv:10240,num_heads:32,head_dim:128,sparse_block_kv:16,num_max_sparse_blocks:512,page_kv:64,check_metadata:1
 
 # ============ Preprocess ============
 

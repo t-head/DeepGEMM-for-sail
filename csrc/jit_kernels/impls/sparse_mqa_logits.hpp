@@ -32,14 +32,14 @@ namespace sparse_mqa_logits {
 
 // Schedule table columns: one slot per CTA in the sparse main-kernel grid.
 // Select by architecture because packed FP4 and true INT8 both use torch.int8.
-// Enable Q4 (4 queries/split) on PPU1.5 MXFP4 for large decode batches and dense-prefix prefill windows.
+// Enable Q4 (4 queries/split) on PPU1.5 MXFP4 using only arguments guaranteed
+// identical between metadata generation and compute (independent of KV pool length).
 inline bool should_use_fp4_q4(bool use_unaligned_ks, uint32_t num_q_tokens, bool is_paged,
-                              uint32_t num_kv_tokens, uint32_t num_max_sparse_blocks, uint32_t sparse_block_kv) {
+                              uint32_t num_max_sparse_blocks) {
     if (use_unaligned_ks || num_max_sparse_blocks < 512u || num_max_sparse_blocks > 4096u) return false;
     const auto [arch_major, arch_minor] = device_runtime->get_arch_pair();
     if (arch_major != 8 || arch_minor != 9) return false;
-    if (is_paged) return num_q_tokens >= 512u;
-    return num_q_tokens >= 256u && static_cast<uint64_t>(num_kv_tokens) <= 2ull * num_max_sparse_blocks * sparse_block_kv;
+    return num_q_tokens >= (is_paged ? 512u : 256u);
 }
 
 inline int get_num_sparse_slots(bool use_q4 = false) {
@@ -187,7 +187,7 @@ static void launch_sparse_mqa_logits_metadata(const torch::Tensor& metadata, tor
                                               const uint32_t block_table_width = 0,
                                               const uint32_t block_table_stride = 0,
                                               const uint32_t* indices_ptr = nullptr) {
-    const bool use_q4 = should_use_fp4_q4(use_unaligned_ks, num_q_tokens, is_paged, num_kv_tokens, num_max_sparse_blocks, sparse_block_kv);
+    const bool use_q4 = should_use_fp4_q4(use_unaligned_ks, num_q_tokens, is_paged, num_max_sparse_blocks);
     const int num_slots = get_num_sparse_slots(use_q4);
     const uint32_t num_max_blocks_cap = get_num_sparse_blocks_bucket(num_max_sparse_blocks);
     const uint32_t kNumThreads = use_q4 ? (num_max_blocks_cap > 2048u ? 1024u : 512u) : 256u;
@@ -300,7 +300,7 @@ static void launch_fp4_sparse_mqa_logits_impl(
     const bool use_unaligned_ks, const bool is_paged) {
     constexpr int kNumThreads = kNumWarpsPerCTAPPU0015 * 32;
     constexpr uint32_t kQStages = 1, kKVStages = 3;
-    const bool use_q4 = should_use_fp4_q4(use_unaligned_ks, seq_len_q, is_paged, seq_len_kv, num_max_sparse_blocks, sparse_block_kv);
+    const bool use_q4 = should_use_fp4_q4(use_unaligned_ks, seq_len_q, is_paged, num_max_sparse_blocks);
     const uint32_t num_slots = get_num_sparse_slots(use_q4);
     const int block_q = use_q4 ? static_cast<int>(kBlockQFP4) : static_cast<int>(kBlockQ);
     const deep_gemm_mqa_common::MqaLogitsConfig config{

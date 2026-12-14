@@ -3609,16 +3609,35 @@ def ref_sparse_mqa_logits(q: torch.Tensor, kv_gathered: torch.Tensor, weights: t
 # Layout mirrors deep_gemm/include/deep_gemm/impls/sparse_mqa_logits_layout.cuh
 SPARSE_SPLIT_KV = 128
 SPARSE_INVALID_SLOT = 0xFFFF
+SPARSE_INVALID_SLOT_Q4 = 0xFF
 SPARSE_CONTIGUOUS_FLAG = 0x80000000
-# KVBlockInfo slot fields are raw 16-bit offsets (no present bit; the present bit only exists in
-# the metadata kernel's shared-memory merge packing, which is never written out)
+SPARSE_HALF0_CONTIGUOUS_FLAG = 0x40000000
+SPARSE_HALF1_CONTIGUOUS_FLAG = 0x20000000
+SPARSE_FLAGS_MASK_Q4 = SPARSE_CONTIGUOUS_FLAG | SPARSE_HALF0_CONTIGUOUS_FLAG | SPARSE_HALF1_CONTIGUOUS_FLAG
+SPARSE_Q_TOKEN_BASE_MASK_Q4 = 0x0FFFFFFF
+SPARSE_NUM_Q_TOKENS_SHIFT_Q4 = 28
+# KVBlockInfo slot fields are raw offsets (16-bit for Q2, 8-bit for Q4; the present bit only
+# exists in the metadata kernel's shared-memory merge packing, which is never written out)
 SPARSE_SLOT_MASK = 0xFFFF
 
 
-def decode_sparse_metadata(metadata: torch.Tensor, sparse_block_kv: int) -> dict:
-    """Decode the metadata buffer produced by the sparse metadata kernel (contiguous layout)."""
+def should_use_fp4_sparse_q4(use_unaligned_ks: bool, num_q_tokens: int, is_paged: bool,
+                             num_max_sparse_blocks: int) -> bool:
+    if use_unaligned_ks or num_max_sparse_blocks < 512 or num_max_sparse_blocks > 4096:
+        return False
+    if get_arch_version() != 89:
+        return False
+    return num_q_tokens >= (512 if is_paged else 256)
+
+
+def _get_sparse_num_slots(use_q4: bool = False) -> int:
     # One schedule column per launched persistent CTA; this is not measured residency.
-    num_slots = deep_gemm.get_num_sms() * (4 if get_arch_version() == 80 else 7)
+    return deep_gemm.get_num_sms() * (4 if get_arch_version() == 80 else (6 if use_q4 else 7))
+
+
+def decode_sparse_metadata(metadata: torch.Tensor, sparse_block_kv: int, use_q4: bool = False) -> dict:
+    """Decode the metadata buffer produced by the sparse metadata kernel (Q2 or Q4)."""
+    num_slots = _get_sparse_num_slots(use_q4)
     words = metadata.view(torch.int32).cpu().numpy()
     num_kv_splits, num_waves, use_unaligned_ks = int(words[0]), int(words[1]), int(words[2])
     blocks_per_split = SPARSE_SPLIT_KV // sparse_block_kv
@@ -3628,26 +3647,127 @@ def decode_sparse_metadata(metadata: torch.Tensor, sparse_block_kv: int) -> dict
         base = 4 + split_idx * split_words
         packed_num = int(words[base + 1]) & 0xFFFFFFFF  # int32 -> unsigned before flag mask
         blocks = []
-        for block_idx in range(blocks_per_split):
-            w0, w1 = int(words[base + 4 + block_idx * 2]), int(words[base + 5 + block_idx * 2])
-            blocks.append((w0, w1 & SPARSE_SLOT_MASK, (w1 >> 16) & SPARSE_SLOT_MASK))
-        splits.append(dict(q_token_base=int(words[base]), num_kv_blocks=packed_num & ~SPARSE_CONTIGUOUS_FLAG,
-                           is_contiguous=bool(packed_num & SPARSE_CONTIGUOUS_FLAG),
-                           q0_slot_base=int(words[base + 2]), q1_slot_base=int(words[base + 3]),
-                           blocks=blocks))
+        if use_q4:
+            w0 = int(words[base]) & 0xFFFFFFFF
+            w2 = int(words[base + 2]) & 0xFFFFFFFF
+            w3 = int(words[base + 3]) & 0xFFFFFFFF
+            for block_idx in range(blocks_per_split):
+                bw0 = int(words[base + 4 + block_idx * 2]) & 0xFFFFFFFF
+                bw1 = int(words[base + 5 + block_idx * 2]) & 0xFFFFFFFF
+                blocks.append((bw0, bw1 & 0xFF, (bw1 >> 8) & 0xFF, (bw1 >> 16) & 0xFF, bw1 >> 24))
+            splits.append(dict(
+                q_token_base=w0 & SPARSE_Q_TOKEN_BASE_MASK_Q4,
+                num_q_tokens=w0 >> SPARSE_NUM_Q_TOKENS_SHIFT_Q4,
+                num_kv_blocks=packed_num & ~SPARSE_FLAGS_MASK_Q4,
+                is_contiguous=bool(packed_num & SPARSE_CONTIGUOUS_FLAG),
+                is_half0_contiguous=bool(packed_num & SPARSE_HALF0_CONTIGUOUS_FLAG),
+                is_half1_contiguous=bool(packed_num & SPARSE_HALF1_CONTIGUOUS_FLAG),
+                slot_bases=(w2 & 0xFFFF, w2 >> 16, w3 & 0xFFFF, w3 >> 16),
+                blocks=blocks,
+            ))
+        else:
+            for block_idx in range(blocks_per_split):
+                w0, w1 = int(words[base + 4 + block_idx * 2]), int(words[base + 5 + block_idx * 2])
+                blocks.append((w0, w1 & SPARSE_SLOT_MASK, (w1 >> 16) & SPARSE_SLOT_MASK))
+            splits.append(dict(q_token_base=int(words[base]), num_kv_blocks=packed_num & ~SPARSE_CONTIGUOUS_FLAG,
+                               is_contiguous=bool(packed_num & SPARSE_CONTIGUOUS_FLAG),
+                               q0_slot_base=int(words[base + 2]), q1_slot_base=int(words[base + 3]),
+                               blocks=blocks))
     schedule_base = 4 + num_kv_splits * split_words
     schedule = [tuple(int(words[schedule_base + e * 4 + i]) for i in range(4))
                 for e in range(num_waves * num_slots)]
     return dict(num_kv_splits=num_kv_splits, num_waves=num_waves, use_unaligned_ks=use_unaligned_ks,
-                splits=splits, schedule=schedule)
+                use_q4=use_q4, splits=splits, schedule=schedule)
+
+
+def _build_q4_group_splits(q_token_base: int, num_q_tokens: int, rows: list, sparse_block_kv: int,
+                           is_paged: bool = False, page_kv: int = 0, bt_row=None) -> list:
+    blocks_per_split = SPARSE_SPLIT_KV // sparse_block_kv
+    half_b = blocks_per_split // 2
+    half_ok = (not is_paged) or (page_kv >= SPARSE_SPLIT_KV // 2)
+    blocks_per_page = (page_kv // sparse_block_kv) if is_paged else 1
+    ptrs = [0, 0, 0, 0]
+    lens = [len(r) for r in rows]
+    merged = []
+    while any(ptrs[k] < lens[k] for k in range(4)):
+        vals = [rows[k][ptrs[k]] if ptrs[k] < lens[k] else (1 << 32) - 1 for k in range(4)]
+        mv = min(vals)
+        pres = [vals[k] == mv for k in range(4)]
+        merged.append((mv, tuple(ptrs), tuple(pres)))
+        for k in range(4):
+            if pres[k]:
+                ptrs[k] += 1
+
+    def is_contig_run(ids):
+        if not ids or ids != list(range(ids[0], ids[0] + len(ids))):
+            return False
+        return (not is_paged) or all(x // blocks_per_page == ids[0] // blocks_per_page for x in ids)
+
+    splits = []
+    for split_offset in range(ceil_div(len(merged), blocks_per_split)):
+        chunk = merged[split_offset * blocks_per_split:(split_offset + 1) * blocks_per_split]
+        nb = len(chunk)
+        logical_ids = [b[0] for b in chunk]
+        is_contig = (nb == blocks_per_split) and is_contig_run(logical_ids)
+        is_h0 = half_ok and (not is_contig) and nb >= half_b and is_contig_run(logical_ids[:half_b])
+        is_h1 = half_ok and (not is_contig) and nb == blocks_per_split and is_contig_run(logical_ids[half_b:])
+        slot_bases = chunk[0][1]
+        block_records = []
+        for logical, p4, pres in chunk:
+            if is_paged:
+                physical = int(bt_row[logical // blocks_per_page]) * blocks_per_page + (logical % blocks_per_page)
+            else:
+                physical = logical * sparse_block_kv
+            offs = tuple((p4[k] - slot_bases[k]) if pres[k] else SPARSE_INVALID_SLOT_Q4 for k in range(4))
+            block_records.append((physical, *offs))
+        block_records += [(0, SPARSE_INVALID_SLOT_Q4, SPARSE_INVALID_SLOT_Q4,
+                           SPARSE_INVALID_SLOT_Q4, SPARSE_INVALID_SLOT_Q4)] * (blocks_per_split - nb)
+        splits.append(dict(
+            q_token_base=q_token_base, num_q_tokens=num_q_tokens, num_kv_blocks=nb,
+            is_contiguous=is_contig, is_half0_contiguous=is_h0, is_half1_contiguous=is_h1,
+            slot_bases=slot_bases, blocks=block_records,
+        ))
+    return splits
+
+
+def _compare_sparse_splits(got_splits: list, ref_splits: list, use_q4: bool) -> None:
+    if use_q4:
+        key = lambda s: (s['q_token_base'], tuple(b[0] for b in s['blocks']), s['num_kv_blocks'])
+        fields = ('q_token_base', 'num_q_tokens', 'num_kv_blocks',
+                  'is_contiguous', 'is_half0_contiguous', 'is_half1_contiguous')
+    else:
+        key = lambda s: (s['q_token_base'], s['q0_slot_base'], s['q1_slot_base'])
+        fields = ('q_token_base', 'num_kv_blocks', 'is_contiguous', 'q0_slot_base', 'q1_slot_base')
+    got = sorted(got_splits, key=key)
+    want = sorted(ref_splits, key=key)
+    for g, w in zip(got, want):
+        for field in fields:
+            if g[field] != w[field]:
+                print(f"ERROR: metadata split field {field} mismatch at {key(g)}: {g[field]} vs {w[field]}")
+                exit(1)
+        if g['blocks'] != w['blocks']:
+            for i, (gb, wb) in enumerate(zip(g['blocks'], w['blocks'])):
+                if gb != wb:
+                    print(f"ERROR: metadata block {i} mismatch at split {key(g)}: {gb} vs {wb}")
+                    exit(1)
+            print("ERROR: metadata blocks mismatch (no differing block found?!)")
+            exit(1)
+        if use_q4:
+            for k in range(4):
+                if any(b[1 + k] != SPARSE_INVALID_SLOT_Q4 for b in w['blocks']):
+                    if g['slot_bases'][k] != w['slot_bases'][k]:
+                        print(f"ERROR: metadata slot_bases[{k}] mismatch at {key(g)}: "
+                              f"{g['slot_bases'][k]} vs {w['slot_bases'][k]}")
+                        exit(1)
+
 
 def ref_sparse_metadata(sparse_indices: torch.Tensor, num_blocks_per_q: list, context_starts: torch.Tensor,
                         context_ends: torch.Tensor, num_kv_tokens: int, sparse_block_kv: int,
-                        num_max_sparse_blocks: int, use_unaligned_ks: bool) -> dict:
-    """Python reference for the contiguous sparse metadata kernel: per Q block merge the paired
-    tokens' scaled index rows (dedup), chunk into KV splits, and reproduce slot bases / offsets /
-    physical block ids / contiguous flags. Split *reservation order* is nondeterministic in the
-    kernel (atomic), so callers compare via canonical sorting; the schedule is validated
+                        num_max_sparse_blocks: int, use_unaligned_ks: bool, use_q4: bool = False) -> dict:
+    """Python reference for the contiguous sparse metadata kernel (Q2 or Q4): per Q block merge
+    the grouped tokens' scaled index rows (dedup), chunk into KV splits, and reproduce slot bases /
+    offsets / physical block ids / contiguous flags. Split *reservation order* is nondeterministic
+    in the kernel (atomic), so callers compare via canonical sorting; the schedule is validated
     structurally rather than exactly."""
     blocks_per_split = SPARSE_SPLIT_KV // sparse_block_kv
     indices = sparse_indices.cpu().numpy()
@@ -3655,6 +3775,22 @@ def ref_sparse_metadata(sparse_indices: torch.Tensor, num_blocks_per_q: list, co
     ends = context_ends.cpu().numpy().tolist()
     num_q_tokens = len(num_blocks_per_q)
     splits = []
+    if use_q4:
+        assert not use_unaligned_ks, "Q4 sparse metadata requires aligned ks"
+        for q_token_base in range(0, num_q_tokens, 4):
+            nq = min(4, num_q_tokens - q_token_base)
+            rows = []
+            for q_offset in range(4):
+                q_idx = q_token_base + q_offset
+                if q_idx >= num_q_tokens:
+                    rows.append([])
+                    continue
+                ks = min(starts[q_idx], num_kv_tokens)
+                ke = max(ks, min(ends[q_idx], num_kv_tokens))
+                num_kv_blocks = min(num_max_sparse_blocks, ceil_div(ke - ks, sparse_block_kv))
+                rows.append([int(indices[q_idx, slot]) for slot in range(num_kv_blocks)])
+            splits.extend(_build_q4_group_splits(q_token_base, nq, rows, sparse_block_kv, is_paged=False))
+        return dict(num_kv_splits=len(splits), splits=splits, use_unaligned_ks=0, use_q4=True)
     # Upstream semantics (sm100_sparse_mqa_logits_metadata.cuh): the merge runs in the *logical*
     # space (raw block ids when ks is grid-aligned; raw*sparse_block_kv + ks%sparse_block_kv when
     # unaligned), and physical = logical * (1 if unaligned else sparse_block_kv) — scaled exactly
@@ -3705,34 +3841,21 @@ def ref_sparse_metadata(sparse_indices: torch.Tensor, num_blocks_per_q: list, co
                                is_contiguous=is_contiguous, q0_slot_base=q0_slot_base,
                                q1_slot_base=q1_slot_base if q_token_base + 1 < num_q_tokens else SPARSE_INVALID_SLOT,
                                blocks=block_records))
-    return dict(num_kv_splits=len(splits), splits=splits, use_unaligned_ks=int(use_unaligned_ks))
+    return dict(num_kv_splits=len(splits), splits=splits, use_unaligned_ks=int(use_unaligned_ks), use_q4=False)
 
-def verify_sparse_metadata(decoded: dict, ref: dict, total_q_tokens: int) -> None:
-    """Compare the kernel's decoded metadata against the Python reference. Split reservation order
-    is nondeterministic, so split lists are canonically sorted by (q_token_base, q0_slot_base,
-    q1_slot_base); the schedule is validated structurally (exact tiling, slot evenness, Q-block cuts)."""
-    num_slots = deep_gemm.get_num_sms() * (4 if get_arch_version() == 80 else 7)
+def verify_sparse_metadata(decoded: dict, ref: dict, total_q_tokens: int, use_q4: bool = None) -> None:
+    """Compare the kernel's decoded metadata against the Python reference (Q2 or Q4)."""
+    if use_q4 is None:
+        use_q4 = bool(decoded.get('use_q4', False))
+    block_q = 4 if use_q4 else 2
+    num_slots = _get_sparse_num_slots(use_q4)
     if decoded['num_kv_splits'] != ref['num_kv_splits']:
         print(f"ERROR: metadata num_kv_splits mismatch: {decoded['num_kv_splits']} vs {ref['num_kv_splits']}")
         exit(1)
     if decoded['use_unaligned_ks'] != ref['use_unaligned_ks']:
         print("ERROR: metadata use_unaligned_ks mismatch")
         exit(1)
-    key = lambda s: (s['q_token_base'], s['q0_slot_base'], s['q1_slot_base'])
-    got = sorted(decoded['splits'], key=key)
-    want = sorted(ref['splits'], key=key)
-    for g, w in zip(got, want):
-        for field in ('q_token_base', 'num_kv_blocks', 'is_contiguous', 'q0_slot_base', 'q1_slot_base'):
-            if g[field] != w[field]:
-                print(f"ERROR: metadata split field {field} mismatch at {key(g)}: {g[field]} vs {w[field]}")
-                exit(1)
-        if g['blocks'] != w['blocks']:
-            for i, (gb, wb) in enumerate(zip(g['blocks'], w['blocks'])):
-                if gb != wb:
-                    print(f"ERROR: metadata block {i} mismatch at split {key(g)}: {gb} vs {wb}")
-                    exit(1)
-            print("ERROR: metadata blocks mismatch (no differing block found?!)")
-            exit(1)
+    _compare_sparse_splits(decoded['splits'], ref['splits'], use_q4)
     # Schedule: non-empty entries tile [0, num_kv_splits) in slot-major order, cut at Q-block bounds
     total = ref['num_kv_splits']
     num_waves = decoded['num_waves']
@@ -3753,8 +3876,8 @@ def verify_sparse_metadata(decoded: dict, ref: dict, total_q_tokens: int) -> Non
                decoded['splits'][end - 1]['q_token_base'] != q_token_base:
                 print(f"ERROR: schedule entry ({begin},{end}) crosses Q-block boundary (q_token_base={q_token_base})")
                 exit(1)
-            if num_q_tokens != min(2, total_q_tokens - q_token_base):
-                print(f"ERROR: schedule entry ({begin},{end}) num_q_tokens={num_q_tokens} inconsistent with pair at {q_token_base}")
+            if num_q_tokens != min(block_q, total_q_tokens - q_token_base):
+                print(f"ERROR: schedule entry ({begin},{end}) num_q_tokens={num_q_tokens} inconsistent with group at {q_token_base}")
                 exit(1)
     covered.sort()
     expect_begin = 0
@@ -3770,14 +3893,14 @@ def verify_sparse_metadata(decoded: dict, ref: dict, total_q_tokens: int) -> Non
 def ref_paged_sparse_metadata(sparse_indices: torch.Tensor, num_blocks_per_q: list,
                               context_lens: torch.Tensor, block_table: torch.Tensor,
                               request_ids: torch.Tensor, page_kv: int, sparse_block_kv: int,
-                              num_max_sparse_blocks: int) -> dict:
-    """Python reference for the paged sparse metadata kernel. Differences vs contiguous:
-    KV window = [0, context_lens[q]) per token (logical values are raw block ids), Q blocks pair
-    only tokens of the same request (from the request start), and physical =
+                              num_max_sparse_blocks: int, use_q4: bool = False) -> dict:
+    """Python reference for the paged sparse metadata kernel (Q2 or Q4). Differences vs contiguous:
+    KV window = [0, context_lens[q]) per token (logical values are raw block ids), Q blocks group
+    only consecutive tokens of the same request (from the request start), and physical =
     block_table[q_token_base][logical // blocks_per_page] * blocks_per_page + logical % blocks_per_page.
     Mark a split contiguous only if every logical block is consecutive and belongs to one
-    logical page, including partial splits. Check the full logical sequence independently
-    of the kernel's endpoint proof; aliased physical endpoints alone prove nothing.
+    logical page. Check the full logical sequence independently of the kernel's endpoint proof;
+    aliased physical endpoints alone prove nothing.
     Split reservation order is nondeterministic (atomic); callers compare via canonical sorting."""
     blocks_per_split = SPARSE_SPLIT_KV // sparse_block_kv
     blocks_per_page = page_kv // sparse_block_kv
@@ -3786,6 +3909,28 @@ def ref_paged_sparse_metadata(sparse_indices: torch.Tensor, num_blocks_per_q: li
     bt = block_table.cpu().numpy()
     req = request_ids.cpu().numpy().tolist()
     num_q_tokens = len(num_blocks_per_q)
+    if use_q4:
+        splits = []
+        t = 0
+        while t < num_q_tokens:
+            run_end = t + 1
+            while run_end < num_q_tokens and req[run_end] == req[t]:
+                run_end += 1
+            for q_token_base in range(t, run_end, 4):
+                nq = min(4, run_end - q_token_base)
+                rows = []
+                for q_offset in range(4):
+                    if q_offset >= nq:
+                        rows.append([])
+                        continue
+                    q_idx = q_token_base + q_offset
+                    num_kv_blocks = min(num_max_sparse_blocks, ceil_div(lens[q_idx], sparse_block_kv))
+                    rows.append([int(indices[q_idx, slot]) for slot in range(num_kv_blocks)])
+                splits.extend(_build_q4_group_splits(
+                    q_token_base, nq, rows, sparse_block_kv,
+                    is_paged=True, page_kv=page_kv, bt_row=bt[q_token_base]))
+            t = run_end
+        return dict(num_kv_splits=len(splits), splits=splits, use_unaligned_ks=0, use_q4=True)
     # Per-token pairing: base t pairs with t+1 iff t is request-aligned and t+1 is the same request
     paired = [False] * num_q_tokens
     q_token_bases = []
@@ -3841,57 +3986,49 @@ def ref_paged_sparse_metadata(sparse_indices: torch.Tensor, num_blocks_per_q: li
                                is_contiguous=is_contiguous, q0_slot_base=q0_slot_base,
                                q1_slot_base=q1_slot_base if paired[q_token_base] else SPARSE_INVALID_SLOT,
                                blocks=block_records))
-    return dict(num_kv_splits=len(splits), splits=splits, use_unaligned_ks=0)
+    return dict(num_kv_splits=len(splits), splits=splits, use_unaligned_ks=0, use_q4=False)
 
 def verify_paged_sparse_metadata(decoded: dict, ref: dict, total_q_tokens: int,
-                                 request_ids: torch.Tensor) -> None:
-    """Check split contents, request-local pairing and exact schedule coverage.
+                                 request_ids: torch.Tensor, use_q4: bool = None) -> None:
+    """Check split contents, request-local grouping and exact schedule coverage (Q2 or Q4).
 
     Validate semantics without prescribing the per-slot load-balancing policy.
     """
-    num_slots = deep_gemm.get_num_sms() * (4 if get_arch_version() == 80 else 7)
+    if use_q4 is None:
+        use_q4 = bool(decoded.get('use_q4', False))
+    block_q = 4 if use_q4 else 2
+    num_slots = _get_sparse_num_slots(use_q4)
     if decoded['num_kv_splits'] != ref['num_kv_splits']:
         print(f"ERROR: metadata num_kv_splits mismatch: {decoded['num_kv_splits']} vs {ref['num_kv_splits']}")
         exit(1)
-    key = lambda s: (s['q_token_base'], s['q0_slot_base'], s['q1_slot_base'])
-    got = sorted(decoded['splits'], key=key)
-    want = sorted(ref['splits'], key=key)
-    for g, w in zip(got, want):
-        for field in ('q_token_base', 'num_kv_blocks', 'is_contiguous', 'q0_slot_base', 'q1_slot_base'):
-            if g[field] != w[field]:
-                print(f"ERROR: metadata split field {field} mismatch at {key(g)}: {g[field]} vs {w[field]}")
-                exit(1)
-        if g['blocks'] != w['blocks']:
-            for i, (gb, wb) in enumerate(zip(g['blocks'], w['blocks'])):
-                if gb != wb:
-                    print(f"ERROR: metadata block {i} mismatch at split {key(g)}: {gb} vs {wb}")
-                    exit(1)
-            print("ERROR: metadata blocks mismatch (no differing block found?!)")
-            exit(1)
+    _compare_sparse_splits(decoded['splits'], ref['splits'], use_q4)
     # The paged schedule must tile the split space exactly.
     # Schedule entries carry *kernel* split indices, so Q-block ranges come from the decoded
     # splits in kernel order (one base's range is contiguous — a CTA reserves it atomically).
     req = request_ids.cpu().numpy().tolist()
-    run_begins, run_begin = [], 0
-    for index in range(total_q_tokens):
-        if index == 0 or req[index - 1] != req[index]:
-            run_begin = index
-        run_begins.append(run_begin)
-    base_ranges, base_pairing = {}, {}
+    run_begins, run_ends = [0] * total_q_tokens, [0] * total_q_tokens
+    t = 0
+    while t < total_q_tokens:
+        end = t + 1
+        while end < total_q_tokens and req[end] == req[t]:
+            end += 1
+        for idx in range(t, end):
+            run_begins[idx] = t
+            run_ends[idx] = end
+        t = end
+    base_ranges, base_grouping = {}, {}
     for idx, s in enumerate(decoded['splits']):
         b = s['q_token_base']
-        assert 0 <= b < total_q_tokens and (b - run_begins[b]) % 2 == 0
-        expected_pairing = 2 if (b + 1 < total_q_tokens and req[b + 1] == req[b]) else 1
-        header_pairing = 1 + int(s['q1_slot_base'] != SPARSE_INVALID_SLOT)
-        # A paired Q1 with context=0 still has valid_q=2. Conversely, an
-        # unpaired Q0 followed by a different request must keep valid_q=1.
-        assert header_pairing == expected_pairing, (b, header_pairing, expected_pairing)
+        assert 0 <= b < total_q_tokens and (b - run_begins[b]) % block_q == 0
+        expected_grouping = min(block_q, run_ends[b] - b)
+        header_grouping = s['num_q_tokens'] if use_q4 else (1 + int(s['q1_slot_base'] != SPARSE_INVALID_SLOT))
+        assert header_grouping == expected_grouping, (b, header_grouping, expected_grouping)
         if b not in base_ranges:
             base_ranges[b] = [idx, idx + 1]
-            base_pairing[b] = header_pairing
+            base_grouping[b] = header_grouping
         else:
-            assert base_ranges[b][1] == idx, f'Q pair {b} has noncontiguous split reservation'
-            assert base_pairing[b] == header_pairing
+            assert base_ranges[b][1] == idx, f'Q group {b} has noncontiguous split reservation'
+            assert base_grouping[b] == header_grouping
             base_ranges[b][1] = idx + 1
     total = ref['num_kv_splits']
     num_waves = decoded['num_waves']
@@ -3910,9 +4047,9 @@ def verify_paged_sparse_metadata(decoded: dict, ref: dict, total_q_tokens: int,
             if not (lo <= begin < end <= hi):
                 print(f"ERROR: schedule entry ({begin},{end}) escapes Q block range [{lo},{hi})")
                 exit(1)
-            if num_q_tokens != base_pairing[q_token_base]:
+            if num_q_tokens != base_grouping[q_token_base]:
                 print(f"ERROR: schedule entry at base {q_token_base} num_q_tokens={num_q_tokens} "
-                      f"vs expected {base_pairing[q_token_base]}")
+                      f"vs expected {base_grouping[q_token_base]}")
                 exit(1)
     covered.sort()
     expect_begin = 0
@@ -4067,11 +4204,12 @@ def test_sparse_mqa_logits(args) -> None:
             context_lens=context_lens, block_table=block_table, indices=request_ids, page_kv=page_kv,
             sparse_kv_block_indices=sparse_indices, qk_dtype=torch.int8, sparse_block_kv=sparse_block_kv)
         if args.get('check_metadata', 0) and get_acc_check():
-            decoded = decode_sparse_metadata(metadata, sparse_block_kv)
+            use_q4 = (not is_int8) and should_use_fp4_sparse_q4(False, seq_len_q, True, num_max_sparse_blocks)
+            decoded = decode_sparse_metadata(metadata, sparse_block_kv, use_q4=use_q4)
             ref_meta = ref_paged_sparse_metadata(
                 sparse_indices, num_blocks_per_q, context_lens, block_table, request_ids, page_kv,
-                sparse_block_kv, num_max_sparse_blocks)
-            verify_paged_sparse_metadata(decoded, ref_meta, seq_len_q, request_ids)
+                sparse_block_kv, num_max_sparse_blocks, use_q4=use_q4)
+            verify_paged_sparse_metadata(decoded, ref_meta, seq_len_q, request_ids, use_q4=use_q4)
             print("Metadata check passed")
         sparse_kernel = deep_gemm.int8_paged_sparse_mqa_logits if is_int8 else deep_gemm.fp8_fp4_paged_sparse_mqa_logits
         sparse_logits = sparse_kernel(
@@ -4183,11 +4321,12 @@ def test_sparse_mqa_logits(args) -> None:
         sparse_block_kv=sparse_block_kv, use_unaligned_ks=use_unaligned_ks)
     if args.get('check_metadata', 0) and get_acc_check():
         # Decode the kernel's metadata and verify against the Python reference
-        decoded = decode_sparse_metadata(metadata, sparse_block_kv)
+        use_q4 = (not is_int8) and should_use_fp4_sparse_q4(use_unaligned_ks, seq_len_q, False, num_max_sparse_blocks)
+        decoded = decode_sparse_metadata(metadata, sparse_block_kv, use_q4=use_q4)
         ref_meta = ref_sparse_metadata(
             sparse_indices, num_blocks_per_q, context_starts, context_ends, int(num_kv_tokens),
-            sparse_block_kv, num_max_sparse_blocks, use_unaligned_ks)
-        verify_sparse_metadata(decoded, ref_meta, seq_len_q)
+            sparse_block_kv, num_max_sparse_blocks, use_unaligned_ks, use_q4=use_q4)
+        verify_sparse_metadata(decoded, ref_meta, seq_len_q, use_q4=use_q4)
         num_contiguous = sum(s["is_contiguous"] for s in decoded["splits"])
         print(f"Contiguous splits: {num_contiguous}/{decoded['num_kv_splits']}")
         print("Metadata check passed")

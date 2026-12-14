@@ -584,8 +584,7 @@ torch::Tensor get_sparse_mqa_logits_metadata(const torch::Tensor& cu_seq_len_k_s
     const int num_max_sparse_blocks = static_cast<int>(sparse_kv_block_indices.size(1));
     const bool use_q4 = sparse_mqa_logits::should_use_fp4_q4(
         use_unaligned_ks, static_cast<uint32_t>(num_q_tokens), /*is_paged=*/false,
-        static_cast<uint32_t>(num_kv_tokens), static_cast<uint32_t>(num_max_sparse_blocks),
-        static_cast<uint32_t>(sparse_block_kv));
+        static_cast<uint32_t>(num_max_sparse_blocks));
     const int64_t num_metadata_bytes = sparse_mqa_logits::get_num_sparse_metadata_bytes(
         num_q_tokens, num_max_sparse_blocks, sparse_block_kv, sparse_mqa_logits::get_num_sparse_slots(use_q4));
     auto metadata = torch::empty({num_metadata_bytes},
@@ -659,9 +658,11 @@ static void check_int8_sparse_mqa_metadata(const torch::Tensor& metadata, int nu
 
 // Paged counterpart: KV windows are [0, context_lens[q]) per token; the physical location of a
 // selected logical block resolves through `block_table` (one row per Q token). `indices[q]` is
-// the request id of token q — Q blocks (kBlockQ = 2) only pair tokens of the same request. No
-// unaligned-ks support (pages are whole sparse blocks by construction). Paired tokens must
-// share the same page mapping; the merge resolves their blocks using the first token's row.
+// the request id of token q — Q blocks only group consecutive tokens of the same request (the
+// same ID recurring in a non-consecutive position starts a separate run). No unaligned-ks support
+// (pages are whole sparse blocks by construction). All queries within the same contiguous
+// request-ID run must share an identical logical-to-physical page mapping for every logical page
+// accessed by that run; the merge resolves each group's blocks using its first token's row.
 torch::Tensor get_paged_sparse_mqa_logits_metadata(const torch::Tensor& context_lens,
                                                    const torch::Tensor& block_table,
                                                    const torch::Tensor& indices, int page_kv,
@@ -696,7 +697,7 @@ torch::Tensor get_paged_sparse_mqa_logits_metadata(const torch::Tensor& context_
     const int num_max_sparse_blocks = static_cast<int>(sparse_kv_block_indices.size(1));
     const bool use_q4 = sparse_mqa_logits::should_use_fp4_q4(
         /*use_unaligned_ks=*/false, static_cast<uint32_t>(num_q_tokens), /*is_paged=*/true,
-        0u, static_cast<uint32_t>(num_max_sparse_blocks), static_cast<uint32_t>(sparse_block_kv));
+        static_cast<uint32_t>(num_max_sparse_blocks));
     const int num_slots = sparse_mqa_logits::get_num_sparse_slots(use_q4);
     TORCH_CHECK(num_slots > 0, "sparse metadata requires a positive schedule slot count");
     const int64_t num_metadata_bytes = sparse_mqa_logits::get_num_sparse_metadata_bytes(
