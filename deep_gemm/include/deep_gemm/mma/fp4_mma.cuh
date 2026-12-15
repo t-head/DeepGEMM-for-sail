@@ -388,7 +388,7 @@ struct CollectiveMmaScaleFp4
   }
 
   // Compute one scheduled FP4 tile. The caller owns traversal and the epilogue.
-  template <class ProblemShape, class BlockCoord, class Fragment>
+  template <int StripeK = 0, class ProblemShape, class BlockCoord, class Fragment>
   static CUTLASS_DEVICE auto compute_tile(Params const& params, ProblemShape const& problem,
       BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem) {
     CollectiveMmaScaleFp4 mma(params, problem);
@@ -407,18 +407,15 @@ struct CollectiveMmaScaleFp4
       // bands so every warp follows the same pipeline and barrier schedule.
       static_assert(decltype(size<1>(accumulators))::value == 4);
       auto run = [&](auto active_m) {
-        mma.template operator()<decltype(active_m)::value>(
+        mma.template operator()<decltype(active_m)::value, StripeK>(
             accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
             size<2>(a), residue, thread_idx, smem);
       };
       const unsigned left = get<0>(residue);
-      if (left <= 128) {
-        if (left <= 64) run(Int<1>{});
-        else run(Int<2>{});
-      } else {
-        if (left <= 192) run(Int<3>{});
-        else run(Int<4>{});
-      }
+      if (left > 192) run(Int<4>{});
+      else if (left > 128) run(Int<3>{});
+      else if (left > 64) run(Int<2>{});
+      else run(Int<1>{});
       return residue;
     }
 #endif
@@ -428,7 +425,7 @@ struct CollectiveMmaScaleFp4
   }
 
   /// Perform a collective-scoped matrix multiply-accumulate
-  template <int ActiveM = 4,
+  template <int ActiveM = 4, int StripeK = 0,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
@@ -526,8 +523,23 @@ struct CollectiveMmaScaleFp4
     uint32_t ks_cur_stripe = 0;
     int sfa_next_bnd = SfaPartition0KTile;
     uint32_t sfa_cur_partition = 0;
+    // Poll SFA partitions in parallel. A still needs a separate wait
+    // at every stripe boundary because copy CTAs publish it in pieces.
+    if constexpr (StripeK > 0) {
+      if (warp_idx == AIU_SFA_WARP) {
+        if (lane_idx < deep_gemm::FusedSfaPartitionLayout::kNumPartitions) {
+          while (deep_gemm::tix::ld_ready_flag_uncached(
+                     params_.sfa_ready_flags + lane_idx) != params_.generation) {}
+        }
+        __syncwarp();
+      }
+    }
     auto wait_stripe = [&]() {
-      if constexpr (SfaScaleBlocks > 0) {
+      if constexpr (StripeK > 0) {
+        if (warp_idx == 0 && ks_loaded_k % StripeK == 0)
+          deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation,
+                                            ks_loaded_k / StripeK + 1);
+      } else if constexpr (SfaScaleBlocks > 0) {
         volatile uint32_t* ks_flags = params_.copy_ready_flags;
         const int ks_ktpf = static_cast<int>(params_.copy_k_tiles_per_flag);
         const uint32_t ks_generation = params_.generation;

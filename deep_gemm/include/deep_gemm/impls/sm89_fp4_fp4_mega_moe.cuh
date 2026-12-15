@@ -236,7 +236,15 @@ struct MegaMoEMxfp4Kernel {
 
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
+#if DG_MEGAMOE_L1_REGISTER_QUANT
+                    constexpr int stripe_k = kIsLinear1 && BM == 256 && BN == 256 && BK == 128 &&
+                        WM == 64 && WN == 64 && Stages == 3 && KTilesPerFlag >= Stages &&
+                        Mainloop::SfaPartition1KTile >= Stages ? KTilesPerFlag : 0;
+                    auto residue = Mainloop::template compute_tile<stripe_k>(
+                        tile, shape, coord, accum, tid, smem_buf);
+#else
                     auto residue = Mainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf);
+#endif
                     auto output = epilogue_params;
                     if constexpr (kIsLinear1) {
                         output.ptr_D += scheduler.curr_offset_c();
