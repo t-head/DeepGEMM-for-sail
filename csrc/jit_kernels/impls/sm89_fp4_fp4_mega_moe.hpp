@@ -358,7 +358,7 @@ static void sm89_fp4_fp4_mega_moe(
                 activation == GatedActivation::SwiGLU && std::isfinite(activation_clamp) && fast_math &&
                 !l1_replicas.weights && !l2_replicas.weights && is_bf16x8_aligned(y.data_ptr()) &&
                 !l2_args.launch_info.wide_offsets && num_max_tokens_per_rank >= 16 &&
-                num_tokens > 0 && num_tokens <= 256 && l1_config.num_sms == 39 &&
+                num_tokens > 0 && num_tokens <= 384 && l1_config.num_sms == 39 &&
                 l1_config.block_m == l2_config.block_m &&
                 (l1_config.block_m == 32 || l1_config.block_m == 64)) {
                 // Keep GEMM2's native BN128 for short batches and split the scatter tail into smaller jobs.

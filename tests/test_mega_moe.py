@@ -1065,7 +1065,7 @@ def test_mega_moe(case, fast_math, mega_moe_group):
 def test_fp4_mega_moe_decode_graph(mega_moe_group, monkeypatch):
     """Replay one EP8 decode graph per shape against the two-stage implementation."""
     model = next(c for c in CASES if c.name == "deepseek_v41_flash")
-    case = replace(model, worlds=(8,), routing="random", tokens=(32, 128, 192, 256))
+    case = replace(model, worlds=(8,), routing="random", tokens=(32, 128, 192, 256, 384))
     case.require_world()
     rng = torch.Generator(device="cuda").manual_seed(20261212 + dist.get_rank())
     local = case.experts // mega_moe_group.size()
