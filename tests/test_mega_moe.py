@@ -23,6 +23,7 @@ from datetime import timedelta
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -755,7 +756,13 @@ def _check_mega_moe(case, source, requested, pipeline, reference, *, check=True,
 # End-to-end correctness driver: setup -> public complete call -> reference.
 
 
-@pytest.fixture(params=[CASES[0], INT8_CASES[0]], ids=lambda case: case.precision)
+# Keep parametrization on the tests. Pytest 9.1 rejects overriding fixture params
+# with the indirect cases for FP4 aliases and workspace dimensions below.
+_smoke_precisions = pytest.mark.parametrize(
+    "mega_moe_smoke", [CASES[0], INT8_CASES[0]], indirect=True, ids=lambda case: case.precision)
+
+
+@pytest.fixture
 def mega_moe_smoke(mega_moe_group, request):
     """One small public pipeline shared by API and state-reuse regressions."""
     case = replace(request.param, tokens=(33,))
@@ -799,6 +806,7 @@ def mega_moe_smoke(mega_moe_group, request):
         buffer.destroy()
 
 
+@_smoke_precisions
 def test_mega_moe_smoke_api(mega_moe_smoke, mega_moe_group):
     sample = mega_moe_smoke
     _check_workspace_options(sample.case, mega_moe_group)
@@ -841,6 +849,7 @@ def test_mega_moe_fp4_mma_aliases(mega_moe_smoke, mega_moe_group, mma_type, fact
         buffer.destroy()
 
 
+@_smoke_precisions
 def test_mega_moe_smoke_stateful(mega_moe_smoke):
     sample = mega_moe_smoke
     if dist.get_world_size() < 2:
@@ -854,6 +863,7 @@ def test_mega_moe_smoke_stateful(mega_moe_smoke):
                     routing_ids=sample.ids, routing_weights=sample.weights, verbose=False)
 
 
+@_smoke_precisions
 def test_mega_moe_smoke_workspace(mega_moe_smoke, mega_moe_group):
     """One allocation/registration; base aliases preserve bytes and protocol state."""
     import torch.distributed._symmetric_memory as symm_mem
@@ -937,6 +947,7 @@ def test_mega_moe_smoke_workspace_dimensions(mega_moe_smoke, mega_moe_group):
         base.destroy()
 
 
+@_smoke_precisions
 def test_mega_moe_smoke_clamp(mega_moe_smoke):
     """Zero clamps to zero; None and +inf have identical no-clamp semantics."""
     sample = mega_moe_smoke
@@ -957,6 +968,7 @@ def test_mega_moe_smoke_clamp(mega_moe_smoke):
     assert torch.count_nonzero(outputs[0.0]) == 0
 
 
+@_smoke_precisions
 def test_mega_moe_smoke_nan_slots(mega_moe_smoke):
     """Produce NaN slots through a public call, then mask them on reuse/replay."""
     sample = mega_moe_smoke
@@ -1047,6 +1059,28 @@ def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=Fal
     finally:
         sym_buffer.destroy()
     return reports
+
+
+@pytest.fixture(scope="module")
+def int8_a2_binary(tmp_path_factory):
+    device = int(os.getenv("LOCAL_RANK", "0"))
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(device) != (8, 0):
+        pytest.skip("INT8 MegaMoE A2 requires SM80")
+    root = Path(__file__).resolve().parents[1]
+    hgcc = (os.environ.get("DG_JIT_HGCC_COMPILER") or os.environ.get("DG_HGCC_COMPILER")
+            or Path(deep_gemm.PPU_HOME) / "bin/hgcc")
+    binary = tmp_path_factory.mktemp("int8_a2") / "check"
+    subprocess.run([hgcc, "-std=c++17", "-O3", "-arch=ppu_10",
+                    "-I" + str(root / "deep_gemm/include"),
+                    "-I" + str(root / "third-party/actlize_v1.0.0/include"),
+                    str(root / "tests/mega_moe_int8_a2.cu"), "-o", str(binary)], check=True)
+    return binary, device
+
+
+@pytest.mark.parametrize("mode", ["cta", "warp"])
+def test_mega_moe_smoke_int8_a2_rounding(int8_a2_binary, mode):
+    binary, device = int8_a2_binary
+    subprocess.run([binary, str(device), mode], check=True)
 
 
 @pytest.mark.parametrize("case,fast_math", [
