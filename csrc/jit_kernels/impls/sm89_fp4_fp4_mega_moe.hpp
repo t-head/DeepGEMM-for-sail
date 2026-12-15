@@ -73,7 +73,34 @@ public:
         void* reduce_output = nullptr;
         int tokens = 0, topk = 0;
         bool split_sync = false;
+        bool register_quant = false;
     };
+
+    static bool configure_register_quant(Args& a) {
+        if constexpr (!kIsLinear1 || Activation != GatedActivation::SwiGLU)
+            return false;
+        auto& info = a.launch_info;
+        if (a.split_sync || a.replica_weights.weights)
+            return false;
+
+        // No partial N tiles. Two BN64 tiles share one 16-bit scale word.
+        if (info.n % 128 != 0 || info.n % info.block_n != 0)
+            return false;
+        // A complete MXFP4 group requires 64 gate/up columns per warp.
+        // For BN64, split the two warps along M instead of N. CTA size is unchanged.
+        if (info.block_m == 32 && info.block_n == 64 && info.block_k == 128 &&
+            info.warp_m == 32 && info.warp_n == 32 && info.num_stages == 2) {
+            info.warp_m = 16;
+            info.warp_n = 64;
+            return true;
+        }
+        if (info.block_n != 256 || info.warp_n != 64 || info.num_stages != 3)
+            return false;
+        if (info.block_k == 64)
+            return ((info.block_m == 32 || info.block_m == 64) && info.warp_m == 32) ||
+                   (info.block_m == 128 && info.warp_m == 64);
+        return info.block_m == 256 && info.block_k == 128 && info.warp_m == 64;
+    }
 
     static std::string generate_impl(const Args& a) {
         const auto& info = a.launch_info;
@@ -87,6 +114,7 @@ public:
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
+#define DG_MEGAMOE_L1_REGISTER_QUANT {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
 using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
 using Kernel = Builder::Kernel;
@@ -97,7 +125,7 @@ static_assert(sizeof(Kernel::SchedulerParams) == {}, "MegaMoE scheduler size dif
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}>);
 }}
-)", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync),
+)", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync), static_cast<int>(a.register_quant),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
             info.copy_blocks, info.k_tiles_per_flag, info.topk,
@@ -230,6 +258,7 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         args.split_sync = split_sync;
+        args.register_quant = Runtime::configure_register_quant(args);
         launch_gemm<Runtime>(args, expected_m);
     };
 
