@@ -20,7 +20,7 @@ def run_worker(kind, phase, cache):
                    stderr=subprocess.STDOUT, check=True)
 
 
-@pytest.mark.parametrize('kind', ['bf16', 'fp8-channel', 'fp8-channel-cute-free', 'fp8-einsum-cute-free', 'fp8-block'])
+@pytest.mark.parametrize('kind', ['bf16', 'fp8-channel', 'fp8-channel-cute-free', 'fp8-einsum-cute-free', 'fp8-channel-tail-splitk', 'fp8-block'])
 @pytest.mark.parametrize('cache_state', ['empty', 'disk'])
 def test_cold_graph_capture(kind, cache_state, tmp_path):
     cache = tmp_path / 'jit'
@@ -58,7 +58,7 @@ def worker(kind, phase):
         b = torch.randn((n, k), generator=generator).bfloat16()
         if kind == 'bf16':
             tensors, reference = (a, b), a.float() @ b.float().T
-        elif kind in ('fp8-channel', 'fp8-channel-cute-free'):
+        elif kind in ('fp8-channel', 'fp8-channel-cute-free', 'fp8-channel-tail-splitk'):
             aq, sa = per_custom_dims_cast_to_fp8(a, (0,), keep_scale_dim=True)
             bq, sb = per_custom_dims_cast_to_fp8(b, (0,), keep_scale_dim=True)
             tensors, reference = (aq, bq, sa, sb), (aq.float() * sa) @ (bq.float() * sb).T
@@ -90,6 +90,8 @@ def worker(kind, phase):
         target_shape, out_shape = (32, 256, 512), (32, 256)
     elif kind == 'fp8-einsum-cute-free':
         target_shape, out_shape = (8, 32, 128, 512), (32, 8, 128)
+    elif kind == 'fp8-channel-tail-splitk':
+        target_shape, out_shape = (512, 5120, 8192), (512, 5120)
     else:
         target_shape, out_shape = (128, 256, 256), (128, 256)
     target_cpu, reference = inputs(target_shape, 185)
@@ -101,6 +103,8 @@ def worker(kind, phase):
         torch.cuda.synchronize()
         check(out.cpu(), reference)
         assert binaries()
+        if kind == 'fp8-channel-tail-splitk' and torch.cuda.get_device_capability(0) == (8, 9):
+            assert len(binaries()) >= 2, f'Expected main GEMM + fixup kernels, got {binaries()}'
         manifest.write_text(json.dumps(sorted(binaries())))
         return
 
@@ -129,6 +133,9 @@ def worker(kind, phase):
         if kind in ('fp8-channel-cute-free', 'fp8-einsum-cute-free') and torch.cuda.get_device_capability(0) == (8, 9):
             expected = 'ppu0015_batch_fp8_dense_gemm_cute_free' if kind == 'fp8-einsum-cute-free' else 'ppu0015_fp8_dense_gemm_cute_free'
             assert any(expected in (cache / Path(b).parent / 'kernel.cu').read_text() for b in new_bins), new_bins
+        elif kind == 'fp8-channel-tail-splitk' and torch.cuda.get_device_capability(0) == (8, 9):
+            sources = [(cache / Path(b).parent / 'kernel.cu').read_text() for b in new_bins]
+            assert len(new_bins) >= 2 and any('ppu0015_fp8_dense_gemm_streamk' in s for s in sources) and any('ppu0015_fp8_dense_streamk_fixup' in s for s in sources), new_bins
     else:
         assert after == before, 'Target must load the pre-existing disk cache'
 
