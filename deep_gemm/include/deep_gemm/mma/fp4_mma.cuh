@@ -400,13 +400,35 @@ struct CollectiveMmaScaleFp4
         get<1>(problem) - size<0>(b) * get<1>(coord),
         get<2>(problem) - size<1>(a) * size<2>(a));
     clear(accumulators);
+#if DG_MEGAMOE_L1_REGISTER_QUANT
+    if constexpr (size<0>(TileShape{}) == 256 && size<1>(TileShape{}) == 256 &&
+                  size<2>(TileShape{}) == 128) {
+      // Four M warps interleave 16 rows each. Drop only entire 64-row
+      // bands so every warp follows the same pipeline and barrier schedule.
+      static_assert(decltype(size<1>(accumulators))::value == 4);
+      auto run = [&](auto active_m) {
+        mma.template operator()<decltype(active_m)::value>(
+            accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
+            size<2>(a), residue, thread_idx, smem);
+      };
+      const unsigned left = get<0>(residue);
+      if (left <= 128) {
+        if (left <= 64) run(Int<1>{});
+        else run(Int<2>{});
+      } else {
+        if (left <= 192) run(Int<3>{});
+        else run(Int<4>{});
+      }
+      return residue;
+    }
+#endif
     mma(accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
         size<2>(a), residue, thread_idx, smem);
     return residue;
   }
 
   /// Perform a collective-scoped matrix multiply-accumulate
-  template <
+  template <int ActiveM = 4,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
@@ -697,7 +719,27 @@ struct CollectiveMmaScaleFp4
       // Transform before compute
       cute::transform(tCrA(_,_,k_block), TransformA{});
       cute::transform(tCrB(_,_,k_block), TransformB{});
-      cute::gemm(tiled_mma, accum, tCrA(_,_,k_block), tCrSFA(_,_,k_block), tCrB(_,_,k_block), tCrSFB(_,_,k_block), src_accum);
+      if constexpr (ActiveM < 4) {
+        static_assert(decltype(size<1>(tCrA))::value == 4 && decltype(size<1>(tCrSFA))::value == 1);
+        auto scale = make_tensor<uint32_t>(Int<4>{});
+        constexpr int sN = decltype(size<1>(tCrB))::value / decltype(size<1>(tCrSFB))::value;
+        CUTLASS_PRAGMA_UNROLL
+        for (int nn = 0; nn < size<1>(tCrB); ++nn) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int mi = 0; mi < ActiveM; ++mi) {
+            const int mm = (nn & 1) ? ActiveM - 1 - mi : mi;
+            auto a = tCrA(_, mm, k_block);
+            auto b = tCrB(_, nn, k_block);
+            auto c = src_accum(_, mm, nn);
+            auto result = accum(_, mm, nn);
+            scale[0] = tCrSFA(0, 0, k_block);
+            scale[1] = tCrSFB(0, nn / sN, k_block);
+            scale[2] = mm;
+            scale[3] = nn % sN;
+            cute::mma_unpack(tiled_mma, result, a, b, c, scale);
+          }
+        }
+      } else cute::gemm(tiled_mma, accum, tCrA(_,_,k_block), tCrSFA(_,_,k_block), tCrB(_,_,k_block), tCrSFB(_,_,k_block), src_accum);
       if constexpr (k_block == K_BLOCK_MAX - 2) {
         // Commit the smem for smem_pipe_read
         cp_async_wait<DispatchPolicy::Stages-2>();
