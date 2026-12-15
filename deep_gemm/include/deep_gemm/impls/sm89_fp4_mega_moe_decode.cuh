@@ -8,13 +8,12 @@ namespace deep_gemm {
 // after quantization. GEMM2 can consume earlier experts while later tiles drain.
 template <int UpN, int UpK, int DownN, int DownK, int Groups, int Ranks, int TopK,
           int BM, int BN, int BK, int WM, int WN, int Stages, int Copies, int Stripe,
-          int Smem, int Parts, int Reducers, bool NarrowDown,
+          int Smem, int Parts, int Reducers, int DownBN, int DownWN, int DownStages, Stage1RoutePolicy Routes,
           class Up = MegaMoEMxfp4Kernel<UpN, UpK, BM, BN, BK, WM, WN, Groups, Stages, Ranks,
                                        MegaMoEPhaseKind::Linear1, Copies, Stripe, TopK, true, false, false,
-                                       GatedActivation::SwiGLU, true, true, false,
-                                       NarrowDown ? Stage1RoutePolicy::PerPeer : Stage1RoutePolicy::PerToken>,
-          class Down = MegaMoEMxfp4Kernel<DownN, DownK, BM, NarrowDown ? 128 : BN, BK, WM,
-                                         NarrowDown ? 32 : WN, Groups, NarrowDown ? 3 : Stages, Ranks,
+                                       GatedActivation::SwiGLU, true, true, false, Routes>,
+          class Down = MegaMoEMxfp4Kernel<DownN, DownK, BM, DownBN, BK, WM,
+                                         DownWN, Groups, DownStages, Ranks,
                                          MegaMoEPhaseKind::Linear2>>
 __global__ __launch_bounds__((BM / WM) * (BN / WN) * 32, 1)
 void sm89_fp4_mega_moe_decode(
@@ -33,12 +32,11 @@ void sm89_fp4_mega_moe_decode(
 
     const int tid = threadIdx.x;
     static_assert(Up::Kernel::MaxThreadsPerBlock == Down::Kernel::MaxThreadsPerBlock);
-    constexpr uint32_t down_bn = cute::size<1>(Tile{});
     using Scheduler = typename Down::Scheduler;
     const TileSchedulerArguments params{scheduler.shape_m, scheduler.grouped_layout};
     Scheduler state{params};
     sched::IndexedMegaMoEBlocks metadata{scheduler.copy_grouped_layout,
-                                         static_cast<uint32_t>(scheduler.copy_grouped_layout[0])};
+                                         static_cast<uint32_t>(scheduler.copy_grouped_layout[MegaMoEBlockTable::kBlockCount])};
     const sched::MegaMoEWorkQueue queue{scheduler.decode_queue(), reinterpret_cast<uint32_t*>(scratch)};
     #pragma clang loop licm(disable)
     while (true) {
@@ -73,7 +71,7 @@ void sm89_fp4_mega_moe_decode(
         typename Down::Epilogue ep{scatter, *reinterpret_cast<typename Down::Epilogue::SharedStorage*>(scratch)};
         ep(shape, Tile{}, coord, acc, mma, residue, tid, scratch, state.problem_index(), state.curr_offset_m(), peers);
     }
-    comm::scatter_release<Ranks>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, down_bn == 256);
+    comm::scatter_release<Ranks>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, DownBN == 256);
     comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation, reinterpret_cast<uint32_t*>(scratch));
     mega_moe_reduce<typename Down::Kernel, Ranks, TopK, DownN, Groups, Parts, Reducers, true>(
         peers, scheduler.shape_m / Ranks, reduce, *reinterpret_cast<const uint64_t*>(scratch));

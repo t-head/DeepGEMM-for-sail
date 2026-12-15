@@ -80,7 +80,7 @@ struct SM80MegaMoEScheduler {
         num_aligned_m_blocks = math::ceil_div(params_.shape_m, BLOCK_M);
         if constexpr (kIsFusedDispatch) {
             // Reuse the block-granular metadata already produced for copy CTAs.
-            num_aligned_m_blocks = params_.copy_grouped_layout[0];
+            num_aligned_m_blocks = params_.copy_grouped_layout[MegaMoEBlockTable::kBlockCount];
             num_blocks = num_aligned_m_blocks * kNumNBlocks;
         }
     }
@@ -94,7 +94,7 @@ struct SM80MegaMoEScheduler {
                 return false;
             }
             const uint32_t global_m = next_block_idx / kNumNBlocks;
-            const uint4 entry = (reinterpret_cast<const uint4*>(params.copy_grouped_layout) + 1)[global_m];
+            const uint4 entry = reinterpret_cast<const uint4*>(params.copy_grouped_layout + MegaMoEBlockTable::kHeaderWords)[global_m];
             curr_group_idx = entry.x;
             curr_group_m = entry.y;
             curr_cumsum_m = entry.w;

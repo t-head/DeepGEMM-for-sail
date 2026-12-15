@@ -130,7 +130,7 @@ struct MegaMoEMxfp4Kernel {
                 // Copy CTAs join the GEMM1 queue after finishing their own blocks.
                 if (blockIdx.x < CopyBlocks) {
                     mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK>(
-                        scheduler_params, scheduler_params.copy_grouped_layout[0], smem_buf, generation, capacity,
+                        scheduler_params, scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kBlockCount], smem_buf, generation, capacity,
                         [](uint32_t, bool) {});
                 }
                 __ppu_prefetch_KSD((void*)scheduler_params.copy_grouped_layout);

@@ -163,8 +163,8 @@ __device__ __forceinline__ void prepare_stage1_metadata(
             // Share rows only when a K partition exceeds twice the ideal work per CTA.
             share_rows = ReshapeSfa && multiple_m_blocks &&
                 uint64_t(max_rows) * num_compute_ctas > uint64_t(2) * kSfaPartitions * row_prefix;
-            copy_grouped_layout[0] = block_prefix;
-            if constexpr (ReshapeSfa) copy_grouped_layout[2] = share_rows;
+            copy_grouped_layout[MegaMoEBlockTable::kBlockCount] = block_prefix;
+            if constexpr (ReshapeSfa) copy_grouped_layout[MegaMoEBlockTable::kShareRows] = share_rows;
         }
     }
     __syncthreads();
@@ -183,7 +183,7 @@ __device__ __forceinline__ void prepare_stage1_metadata(
         if (e + 1 == NumLocalExperts)
             expert_base[NumLocalExperts] = entry.w + entry.y;
         for (uint32_t mb = 0; mb < expert_m_blocks[e]; ++mb) {
-            reinterpret_cast<uint4*>(copy_grouped_layout + 4)[entry.z + mb] = entry;
+            reinterpret_cast<uint4*>(copy_grouped_layout + MegaMoEBlockTable::kHeaderWords)[entry.z + mb] = entry;
 #if defined(DG_MEGAMOE_FP4_DECODE)
             *sched.decode_completion(entry.z + mb) = 0;
 #endif
@@ -197,9 +197,9 @@ __device__ __forceinline__ void prepare_stage1_metadata(
     if constexpr (ReshapeSfa) {
 #if defined(DG_MEGAMOE_FP4_DECODE)
         // Each compute CTA owns its first ticket. Copy CTAs join the remaining queue.
-        if (threadIdx.x == 0) copy_grouped_layout[1] = num_compute_ctas;
+        if (threadIdx.x == 0) copy_grouped_layout[MegaMoEBlockTable::kUpQueue] = num_compute_ctas;
 #else
-        if (threadIdx.x == 0) copy_grouped_layout[1] = 0;
+        if (threadIdx.x == 0) copy_grouped_layout[MegaMoEBlockTable::kUpQueue] = 0;
 #endif
     }
     // Route slots and scales are ready only after all sources signal dispatch_arrivals.

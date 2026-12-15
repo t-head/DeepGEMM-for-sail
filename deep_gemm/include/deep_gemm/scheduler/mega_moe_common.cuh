@@ -47,7 +47,7 @@ struct MegaMoESchedulerArgumentsT {
     // The indexed table grows forward after its four-word header. Decode
     // completion counters grow backward from the per-expert row counts.
     CUTLASS_HOST_DEVICE uint32_t* decode_queue() const {
-        return reinterpret_cast<uint32_t*>(copy_grouped_layout + 3);
+        return reinterpret_cast<uint32_t*>(copy_grouped_layout + MegaMoEBlockTable::kDownQueue);
     }
     CUTLASS_HOST_DEVICE uint32_t* decode_completion(uint32_t block) const {
         return reinterpret_cast<uint32_t*>(grouped_layout) - 1 - block;

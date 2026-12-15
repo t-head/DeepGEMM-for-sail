@@ -33,7 +33,7 @@ struct IndexedMegaMoEBlocks {
     template <class State>
     CUTLASS_DEVICE bool get_block(uint32_t block, State&, uint4& entry) const {
         if (block >= num_m_blocks) return false;
-        entry = (reinterpret_cast<const uint4*>(layout) + 1)[block];
+        entry = reinterpret_cast<const uint4*>(layout + MegaMoEBlockTable::kHeaderWords)[block];
         return true;
     }
 #endif
@@ -248,7 +248,7 @@ struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
         num_aligned_m_blocks = math::ceil_div(params_.shape_m, BLOCK_M);
         if constexpr (kIsFusedDispatch) {
             // Reuse the block-granular metadata already produced for copy CTAs.
-            num_aligned_m_blocks = params_.copy_grouped_layout[0];
+            num_aligned_m_blocks = params_.copy_grouped_layout[MegaMoEBlockTable::kBlockCount];
             num_blocks = num_aligned_m_blocks * kNumNBlocks;
         }
     }
@@ -274,7 +274,7 @@ struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
                 // Finish the previous tile before reusing GEMM shared storage for a ticket.
                 __syncthreads();
                 const MegaMoEWorkQueue queue{
-                    reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
+                    reinterpret_cast<uint32_t*>(params.copy_grouped_layout + MegaMoEBlockTable::kUpQueue), ticket_storage};
                 queue.claim(threadIdx.x);
                 __syncthreads();
                 next_block_idx = *reinterpret_cast<volatile uint32_t*>(ticket_storage);

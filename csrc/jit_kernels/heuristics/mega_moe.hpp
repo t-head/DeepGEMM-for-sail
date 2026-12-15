@@ -256,23 +256,35 @@ static bool supports_fp4_decode(const MegaMoEConfig& config, int hidden, int int
            bm == config.l2.block_m && (bm == 32 || bm == 64);
 }
 
-// M890P EP8 decode uses the same M tile and CTA size for the two projections.
-// K is in packed bytes. Both projections overlay their shared storage.
-static MegaMoEL1Config get_fp4_decode_config(const MegaMoEL1Config& base, int packed_k, bool narrow_down) {
-    const int bm = base.block_m;
-    const bool small = bm == 32;
-    const int stages = small ? 2 : 3;
-    const int bn = 256, bk = 64, wm = 32, wn = 64;
-    // Packed K bytes and one uint16_t scale per 32 bytes. Decode streams
-    // contiguous scale panels without padding. The two mainloops alias.
-    const auto mainloop_bytes = [=](int width, int depth) {
-        return depth * (bm + width) * (bk + bk / 32 * static_cast<int>(sizeof(uint16_t)));
+static int fp4_scatter_bytes(const MegaMoEPhaseConfig& tile) {
+    return 2 * (tile.block_m / tile.warp_m) * 16 * tile.block_n * static_cast<int>(sizeof(float));
+}
+
+// Both projections share BM, BK, WM and a CTA. Keep the tuned dispatch
+// policy explicit so changing the down projection does not change routing.
+static std::pair<MegaMoEConfig, Stage1RoutePolicy> get_fp4_decode_config(
+    const MegaMoEConfig& base, int packed_k) {
+    struct Tuning {
+        int up_stages, down_bn, down_wn, down_stages, copies;
+        Stage1RoutePolicy routes;
     };
-    const int down_bn = narrow_down ? 128 : bn;
-    const int scatter = 2 * (bm / wm) * 16 * down_bn * static_cast<int>(sizeof(float));
-    const int smem = std::max({mainloop_bytes(bn, stages), mainloop_bytes(down_bn, narrow_down ? 3 : stages), scatter});
-    const int copies = narrow_down ? 8 : (small ? 6 : 4);
-    return {{base.num_sms, bm, bn, bk, wm, wn, stages, smem}, copies, aligned_copy_ktpf(packed_k, bk)};
+    const int bm = base.l1.block_m, sms = base.l1.num_sms;
+    const auto tuning = bm == 64 ? Tuning{3, 256, 64, 3, 4, Stage1RoutePolicy::PerToken}
+        : base.l2.block_n == 128 ? Tuning{2, 128, 32, 3, 8, Stage1RoutePolicy::PerPeer}
+                                 : Tuning{2, 256, 64, 2, 6, Stage1RoutePolicy::PerToken};
+    constexpr int bk = 64, wm = 32;
+    MegaMoEL1Config up{{sms, bm, 256, bk, wm, 64, tuning.up_stages, 0},
+                       tuning.copies, aligned_copy_ktpf(packed_k, bk)};
+    MegaMoEL2Config down{{sms, bm, tuning.down_bn, bk, wm, tuning.down_wn, tuning.down_stages, 0}};
+    // Decode streams scale panels without padding. The two mainloops alias.
+    const auto mainloop_bytes = [](const MegaMoEPhaseConfig& tile) {
+        const int scales = tile.block_k / kFp4PackedBytesPerScale;
+        return tile.num_stages * (tile.block_m + tile.block_n) *
+               (tile.block_k + scales * static_cast<int>(sizeof(uint16_t)));
+    };
+    down.smem_size = std::max(mainloop_bytes(down), fp4_scatter_bytes(down));
+    up.smem_size = std::max(mainloop_bytes(up), down.smem_size);
+    return {{up, down}, tuning.routes};
 }
 
 static MegaMoEL2Config get_l2_config(
@@ -290,8 +302,7 @@ static MegaMoEL2Config get_l2_config(
             config.block_k, n, false, false));
     DG_HOST_ASSERT(config.block_n == 128 || config.block_n == 256);
     // Scatter needs two accumulator tiles in addition to the mainloop resource contract.
-    config.smem_size = std::max(config.smem_size, 2 * (config.block_m / config.warp_m) *
-                                16 * config.block_n * static_cast<int>(sizeof(float)));
+    config.smem_size = std::max(config.smem_size, fp4_scatter_bytes(config));
     return {config};
 }
 

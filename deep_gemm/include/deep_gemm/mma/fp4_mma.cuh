@@ -127,9 +127,9 @@ struct CollectiveMmaScaleFp4
   using SmemLayoutB = decltype(tile_to_shape(
       SmemLayoutAtomB{},
       make_shape(shape<1>(TileShape{}), shape<2>(TileShape{}), Int<DispatchPolicy::Stages>{})));
-  static constexpr int BlockKSF = size<2>(TileShape{}) / 32;  // must ensure BlockK is divisible by 32
+  static constexpr int BlockKSF = size<2>(TileShape{}) / deep_gemm::kFp4PackedBytesPerScale;
   static_assert(SfaScaleBlocks_ == 0 ||
-                size<2>(TileShape{}) % 32 == 0,
+                size<2>(TileShape{}) % deep_gemm::kFp4PackedBytesPerScale == 0,
                 "SFA tiles require BLOCK_K divisible by 32");
   static constexpr uint32_t SfaScaleBlocks = SfaScaleBlocks_;
   static_assert(SfaScaleBlocks == 0 ||
@@ -208,10 +208,13 @@ struct CollectiveMmaScaleFp4
   // Keep the native [K/32, N] weight scale order in shared memory. The
   // nested 64-column coordinate is also used by cal_ldmat_offset().
   static constexpr int SfbColumns = size<1>(TileShape{});
+  static constexpr int SfbPanelColumns = 64;
+  static constexpr int SfbPanels = SfbColumns / SfbPanelColumns;
+  static_assert(sizeof(ElementSFB) == sizeof(uint16_t));
   static_assert(SfbColumns == 128 || SfbColumns == 256);
   static constexpr auto smem_layout_sfb = make_layout(
-      make_shape(make_shape(Int<64>{}, Int<SfbColumns / 64>{}), Int<BlockKSF>{}, Int<DispatchPolicy::Stages>{}),
-      make_stride(make_stride(Int<1>{}, Int<64>{}), Int<SfbColumns>{}, Int<SfbColumns * BlockKSF>{}));
+      make_shape(make_shape(Int<SfbPanelColumns>{}, Int<SfbPanels>{}), Int<BlockKSF>{}, Int<DispatchPolicy::Stages>{}),
+      make_stride(make_stride(Int<1>{}, Int<SfbPanelColumns>{}), Int<SfbColumns>{}, Int<SfbColumns * BlockKSF>{}));
 #else
   static constexpr int SwizzlePaddingSFB = deduce_smem_swizzle_padding_sf(shape<1>(TileShape{}));
   static constexpr auto smem_layout_sfb = deduce_smem_layout_sf(SmemLayoutSFB_{}, Int<SwizzlePaddingSFB>{});
@@ -290,7 +293,7 @@ struct CollectiveMmaScaleFp4
     auto M = get<0>(problem_shape_MNK);
     auto N = get<1>(problem_shape_MNK);
     auto K = get<2>(problem_shape_MNK);
-    auto SFK = cute::ceil_div(K, Int<32>{});
+    auto SFK = cute::ceil_div(K, Int<deep_gemm::kFp4PackedBytesPerScale>{});
 
     using TilerA = typename GmemTiledCopyA::Tiler_MN;
     using TilerB = typename GmemTiledCopyB::Tiler_MN;
@@ -407,7 +410,7 @@ struct CollectiveMmaScaleFp4
       BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem) {
     CollectiveMmaScaleFp4 mma(params, problem);
 #if defined(DG_MEGAMOE_FP4_DECODE)
-    mma.weight_sf_panel = static_cast<int>(get<1>(coord)) * (SfbColumns / 64);
+    mma.weight_sf_panel = static_cast<int>(get<1>(coord)) * SfbPanels;
     mma.weight_tile = reinterpret_cast<const uint8_t*>(params.ptr_B)
         + int64_t(get<1>(coord)) * size<1>(TileShape{}) * get<2>(problem);
 #endif
@@ -532,8 +535,9 @@ struct CollectiveMmaScaleFp4
         auto* dst = storage.smem_sfb.data() + k_pipe_write * SfbColumns * BlockKSF;
         asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.padz.linear.b16 "
                      "[%0], [%1], {%2,%3,%4}, {%2,%5,%6}, {%7,%8}, {%9,%10,%11}, %9;"
-                     :: "r"(dst), "l"(params_.ptr_scale_B), "r"(64), "r"(N / 64), "r"(K / 32),
-                        "r"(SfbColumns / 64), "r"(BlockKSF), "l"(uint64_t(128)), "l"(uint64_t(N) * 2),
+                     :: "r"(dst), "l"(params_.ptr_scale_B), "r"(SfbPanelColumns), "r"(N / SfbPanelColumns),
+                        "r"(K / deep_gemm::kFp4PackedBytesPerScale), "r"(SfbPanels), "r"(BlockKSF),
+                        "l"(uint64_t(SfbPanelColumns) * sizeof(ElementSFB)), "l"(uint64_t(N) * sizeof(ElementSFB)),
                         "r"(0), "r"(weight_sf_panel), "r"(k_idx * BlockKSF) : "memory");
 #else
         copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_idx), tSFBsSFB(_,_,_,k_pipe_write));

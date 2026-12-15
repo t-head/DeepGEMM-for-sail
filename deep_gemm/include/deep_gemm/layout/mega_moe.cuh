@@ -99,7 +99,7 @@ struct MegaMoEBufferLayout {
     __host__ __device__ constexpr bool fits_decode_metadata(int bm) const {
         // Each expert may have one partial block. Each used block needs
         // a uint4 entry and one completion word in the BM16 table.
-        return (compact / bm + groups) * 5 <= blocks * 4;
+        return MegaMoEBlockTable::fits_decode(blocks, compact / bm + groups);
     }
 
     __host__ __device__
@@ -108,7 +108,7 @@ struct MegaMoEBufferLayout {
         groups = experts / ranks;
         int64_t owner = int64_t(ranks) * capacity;
         compact = max_local_routed_rows(owner, topk, groups);
-        blocks = groups * ((owner + 15) / 16);
+        blocks = groups * ((owner + kTokenAlignment - 1) / kTokenAlignment);
         bytes = sizeof(MegaMoESignals);
         dispatch_retire = {offsetof(MegaMoESignals, dispatch_retire), sizeof(MegaMoESignals::dispatch_retire)};
         preprocess_ready = {offsetof(MegaMoESignals, preprocess_ready), sizeof(MegaMoESignals::preprocess_ready)};
@@ -132,7 +132,7 @@ struct MegaMoEBufferLayout {
         dispatch_data = allocate(int64_t(capacity) * Storage::row_bytes(hidden), 16);
         expert_base = allocate((groups + 1) * sizeof(int32_t));
         expert_rank_prefix = allocate(groups * ranks * sizeof(int32_t));
-        grouped_layout = allocate(((1 + blocks) * 4 + groups) * sizeof(int32_t));
+        grouped_layout = allocate((MegaMoEBlockTable::words(blocks) + groups) * sizeof(int32_t));
         local_data = allocate(compact * Storage::row_bytes(hidden));
         const auto sfa_rows = Int8 ? compact : FusedSfaPartitionLayout::row_offset(compact, groups);
         local_sfa = allocate(sfa_rows * Storage::scale_bytes(hidden));
