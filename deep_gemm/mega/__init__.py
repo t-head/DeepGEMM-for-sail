@@ -373,8 +373,8 @@ def int8_int8_mega_moe(
     GEMM1 accumulates INT32 and dequantizes to FP32. Gate/up inputs and
     activation arithmetic remain FP32. The final activation is rounded once
     to BF16 scratch, then converted to FP32 for whole-row INT8 quantization.
-    There is no gate/up or SiLU intermediate BF16 rounding. Quantization truncates
-    as before; GEMM2 keeps its BF16 scatter and weighted combine semantics.
+    INT8 quantization rounds to the nearest integer with ties to even.
+    GEMM2 keeps its BF16 scatter and weighted combine semantics.
     Supports swiglu, swiglu_step, situ and swiglu_oai using FP4's activation formulas.
     Both modes use native PPU sigmoid/tanh instructions. For SiTU divisions,
     fast_math=True uses reciprocal multiplication; False uses regular FP32 division.

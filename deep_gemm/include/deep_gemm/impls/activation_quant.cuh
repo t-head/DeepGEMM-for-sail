@@ -142,7 +142,7 @@ __device__ void activation_tiled(const ActivationParams& p) {
 
 namespace deep_gemm {
 // FP32 activations are rounded once when stored to the BF16 scratch.
-// Quantize each complete row with truncation; input dispatch uses nearest-even.
+// Round each scaled activation to nearest-even, matching input dispatch.
 template <int Intermediate, int Threads = 256, bool WarpRows = false>
 __device__ __forceinline__ void int8_quant_activated(
         const __ppu_bfloat16* input, int8_t* output, float* scales, const uint32_t* rows) {
@@ -186,7 +186,7 @@ __device__ __forceinline__ void int8_quant_activated(
             #pragma unroll
             for (int j = 0; j < Vector; ++j) {
                 const float quantized = values[i * Vector + j] / scale;
-                target[j] = static_cast<int8_t>(fminf(127.0f, fmaxf(-128.0f, quantized)));
+                target[j] = static_cast<int8_t>(__float2int_rn(fminf(127.0f, fmaxf(-128.0f, quantized))));
             }
             if constexpr (WarpRows) *reinterpret_cast<uint2*>(output + offset) = packed;
         }
