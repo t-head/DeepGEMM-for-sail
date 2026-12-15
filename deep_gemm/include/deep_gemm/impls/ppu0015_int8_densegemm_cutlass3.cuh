@@ -27,9 +27,12 @@
 
 #include <cute/ppu_util.hpp>
 
+#include <hggc_bf16.h>
 #include <ppu_include.hpp>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/common/utils_cutlass3.cuh>
 #include <deep_gemm/common/types.cuh>
+#include <deep_gemm/common/batch_gemm_args.cuh>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/epilogue/warp_on_k_reduction.cuh>
 
@@ -600,6 +603,147 @@ CUTLASS_PRAGMA_UNROLL
     // }
 
   }
+
+  template <class... Ts>
+  CUTLASS_DEVICE auto
+  partition_g2s(cute::tuple<Ts...> const& load_inputs, int thread_idx, char* smem_buf) {
+    SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem_buf);
+    Tensor sA = make_tensor(make_smem_ptr(storage.smem_a.data()), SmemLayoutA{});
+    Tensor sB = make_tensor(make_smem_ptr(storage.smem_b.data()), SmemLayoutB{});
+    auto thr_A = gmem_tiled_copy_A.get_slice(thread_idx);
+    auto thr_B = gmem_tiled_copy_B.get_slice(thread_idx);
+    return cute::make_tuple(
+        sA, sB,
+        thr_A.partition_S(get<0>(load_inputs)), thr_A.partition_D(sA),
+        thr_B.partition_S(get<1>(load_inputs)), thr_B.partition_D(sB));
+  }
+
+  /// Issue stage 0..kPreloadStages-1 AIU G2S loads starting at k_tile_begin so they
+  /// overlap with the previous tile's dequantize + NoTsm epilogue.
+  template <int kPreloadStages = 1, class... Ts>
+  CUTLASS_DEVICE void
+  issue_prologue_stages(
+      cute::tuple<Ts...> const& load_inputs,
+      int k_tile_count,
+      int thread_idx,
+      char* smem_buf,
+      int k_tile_begin = 0) {
+    static_assert(kPreloadStages >= 1 && kPreloadStages <= DispatchPolicy::Stages);
+    int warp_idx = canonical_warp_idx_sync();
+    auto [sA, sB, tAgA, tAsA, tBgB, tBsB] = partition_g2s(load_inputs, thread_idx, smem_buf);
+    (void)sA; (void)sB;
+    CUTLASS_PRAGMA_UNROLL
+    for (int p = 0; p < kPreloadStages; ++p) {
+      if (p < k_tile_count) {
+        copy_aiu<SplitAIU>(
+          gmem_tiled_copy_A, tAgA(_,_,_,k_tile_begin + p), tAsA(_,_,_,p),
+          gmem_tiled_copy_B, tBgB(_,_,_,k_tile_begin + p), tBsB(_,_,_,p),
+          warp_idx);
+      }
+      cp_async_fence();
+    }
+  }
+
+  /// Overlap mainloop for FP8 (ElementAccumulator == float, no SMEM scale staging):
+  /// stages 0..kPreloadStages-1 were issued by issue_prologue_stages().
+  /// Kept separate from operator() so baseline ov:0 kernels retain 0-diff ISA.
+  template <int kPreloadStages, class... Ts, class FrgTensorD, class KTileIterator>
+  CUTLASS_DEVICE void
+  run_overlap(
+      FrgTensorD& accum,
+      cute::tuple<Ts...> const& load_inputs,
+      KTileIterator k_tile_iter, int k_tile_count,
+      int thread_idx,
+      char* smem_buf) {
+    static_assert(cute::is_same_v<ElementAccumulator, typename FrgTensorD::value_type>,
+                  "Overlap mainloop expects in-place float accumulator (FP8)");
+    int warp_idx = canonical_warp_idx_sync();
+    auto [sA, sB, tAgA, tAsA, tBgB, tBsB] = partition_g2s(load_inputs, thread_idx, smem_buf);
+
+    CUTLASS_PRAGMA_UNROLL
+    for (int p = 0; p < kPreloadStages; ++p) { --k_tile_count; ++k_tile_iter; }
+    CUTLASS_PRAGMA_UNROLL
+    for (int k_pipe = kPreloadStages; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
+      if (k_tile_count > 0) {
+        copy_aiu<SplitAIU>(
+          gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
+          gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
+          warp_idx);
+      }
+      cp_async_fence();
+      --k_tile_count;
+      ++k_tile_iter;
+    }
+
+    TiledMma tiled_mma;
+    auto thr_mma = tiled_mma.get_thread_slice(thread_idx);
+    Tensor tCrA = thr_mma.partition_fragment_A(sA(_,_,0));
+    Tensor tCrB = thr_mma.partition_fragment_B(sB(_,_,0));
+    auto smem_copy_A = make_tiled_copy_A(SmemCopyAtomA{}, tiled_mma);
+    auto smem_copy_B = make_tiled_copy_B(SmemCopyAtomB{}, tiled_mma);
+    Tensor tCsA = smem_copy_A.get_thread_slice(warp_idx * 32).partition_S(make_mix_tensor_like(sA));
+    Tensor tCsB = smem_copy_B.get_thread_slice(warp_idx * 32).partition_S(make_mix_tensor_like(sB));
+    Tensor tCrA_view = smem_copy_A.get_thread_slice(warp_idx * 32).retile_D(tCrA);
+    Tensor tCrB_view = smem_copy_B.get_thread_slice(warp_idx * 32).retile_D(tCrB);
+
+    int pipe = 0;
+    Tensor tCsA_p = tCsA(_,_,_,0);
+    Tensor tCsB_p = tCsB(_,_,_,0);
+    auto K_BLOCK_MAX = size<2>(tCrA_view);
+    auto K_ATOM_PER_COPY = size<2>(tCrA) / K_BLOCK_MAX;
+
+    if (K_BLOCK_MAX > 1) {
+      cp_async_wait<DispatchPolicy::Stages - 1>();
+      __syncthreads();
+      copy(smem_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_view(_,_,Int<0>{}));
+      copy(smem_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_view(_,_,Int<0>{}));
+    }
+
+    auto step_kblock = [&](int k_block) {
+      if (k_block == K_BLOCK_MAX - 1) {
+        if constexpr (DenseS2Opt && DispatchPolicy::Stages == 2) {
+          cp_async_wait<1>();
+          __syncthreads();
+        }
+        tCsA_p = tCsA(_,_,_,pipe);
+        tCsB_p = tCsB(_,_,_,pipe);
+      }
+      auto k_next = (k_block + Int<1>{}) % K_BLOCK_MAX;
+      copy(smem_copy_A, tCsA_p(_,_,k_next), tCrA_view(_,_,k_next));
+      copy(smem_copy_B, tCsB_p(_,_,k_next), tCrB_view(_,_,k_next));
+      CUTLASS_PRAGMA_UNROLL
+      for (int k_loop = 0; k_loop < K_ATOM_PER_COPY; ++k_loop) {
+        auto atom_idx = k_block * K_ATOM_PER_COPY + k_loop;
+        cute::transform(tCrA(_,_,atom_idx), TransformA{});
+        cute::transform(tCrB(_,_,atom_idx), TransformB{});
+        cute::gemm(tiled_mma, accum, tCrA(_,_,atom_idx), tCrB(_,_,atom_idx), accum);
+      }
+      if (k_block == K_BLOCK_MAX - 2) {
+        if constexpr (!DenseS2Opt || DispatchPolicy::Stages > 2) {
+          cp_async_wait<DispatchPolicy::Stages - 2>();
+        }
+        __syncthreads();
+        if (k_tile_count > 0) {
+          copy_aiu<SplitAIU>(
+            gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,pipe),
+            gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,pipe),
+            warp_idx);
+        }
+        cp_async_fence();
+        --k_tile_count;
+        ++k_tile_iter;
+        pipe = (pipe + 1 == DispatchPolicy::Stages) ? 0 : (pipe + 1);
+      }
+    };
+
+    for_each(make_int_sequence<K_BLOCK_MAX>{}, step_kblock);
+    CUTLASS_PRAGMA_NO_UNROLL
+    while (k_tile_count > -DispatchPolicy::Stages) {
+      for_each(make_int_sequence<K_BLOCK_MAX>{}, step_kblock);
+    }
+    cp_async_wait<0>();
+    __syncthreads();
+  }
 };
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -617,7 +761,9 @@ template <
   class ProblemShape_,
   class CollectiveMainloop_,
   class CollectiveEpilogue_,
-  class TileScheduler_
+  class TileScheduler_,
+  bool kOverlapPrologue = false,
+  bool kStreamK = false
 >
 class DenseGemmKernel {
 public:
@@ -638,7 +784,10 @@ public:
   using ElementAccumulator = typename CollectiveMainloop::ElementAccumulator;
   using ClusterShape = typename DispatchPolicy::ClusterShape;
   using MainloopArguments = typename CollectiveMainloop::Arguments;
-  using MainloopParams = typename CollectiveMainloop::Params;
+  using MainloopParams = cute::conditional_t<
+      TileScheduler_::GEMM_TYPE == deep_gemm::GemmType::Batched,
+      deep_gemm::BatchGemmMainloopArguments<typename CollectiveMainloop::Params>,
+      typename CollectiveMainloop::Params>;
 
   // Epilogue derived types
   using CollectiveEpilogue = CollectiveEpilogue_;
@@ -775,6 +924,206 @@ public:
 
     uint32_t m_block_idx, n_block_idx;
     constexpr uint32_t L = 1;
+    constexpr bool kIsBatched = (TileScheduler::GEMM_TYPE == deep_gemm::GemmType::Batched);
+    constexpr bool kCanOverlapNoTsmEpilogue =
+        kOverlapPrologue && (WarpOnK == 1) && (sizeof(typename CollectiveEpilogue::SharedStorage) <= 16);
+    static_assert(!kStreamK || kCanOverlapNoTsmEpilogue,
+                  "TailSplitK requires kOverlapPrologue, WarpOnK == 1, and NoTsm epilogue");
+    static_assert(!kIsBatched || kCanOverlapNoTsmEpilogue,
+                  "Batched DenseGemmKernel requires kOverlapPrologue, WarpOnK == 1, and NoTsm epilogue");
+
+    if constexpr (kCanOverlapNoTsmEpilogue) {
+      const uint32_t M = deep_scheduler.curr_problem_m();
+      auto problem_shape_MNKL = ProblemShape{M, N, K, L};
+      // M, N, K and A/B strides are loop-invariant across all persistent tiles/batches.
+      CollectiveMainloop collective_mma(params.mainloop, take<0, 3>(problem_shape_MNKL));
+      TiledMma tiled_mma;
+      auto thr_mma = tiled_mma.get_thread_slice(thread_idx);
+      constexpr int kPreloadStages = (DispatchPolicy::Stages >= 3) ? 2 : 1;
+      constexpr int kBlkM = CUTE_STATIC_V(get<0>(TileShape{}));
+      constexpr int kBlkN = CUTE_STATIC_V(get<1>(TileShape{}));
+      constexpr uint32_t kBlkK = CUTE_STATIC_V(get<2>(TileShape{}));
+      auto cD = make_identity_tensor(make_shape(Int<kBlkM>{}, Int<kBlkN>{}));
+      Tensor tCcD = thr_mma.partition_C(cD);
+
+      struct TileMeta {
+        uint32_t mb = 0, nb = 0;
+        int32_t batch = 0;
+      };
+      auto decode_tile = [&](uint32_t linear_idx) {
+        TileMeta t;
+        t.batch = deep_scheduler.decode_tile_idx(linear_idx, t.mb, t.nb);
+        return t;
+      };
+      auto make_tile_load_inputs = [&](TileMeta const& t) {
+        int64_t offset_a = 0, offset_b = 0;
+        if constexpr (kIsBatched) {
+          offset_a = int64_t(t.batch) * get<2>(params.mainloop.dA);
+          offset_b = int64_t(t.batch) * get<2>(params.mainloop.dB);
+        }
+        const ElementA* ptr_A = reinterpret_cast<const ElementA*>(params.mainloop.ptr_A) + offset_a;
+        const ElementB* ptr_B = reinterpret_cast<const ElementB*>(params.mainloop.ptr_B) + offset_b;
+        auto blk_coord = make_coord(t.mb, t.nb, _, 0);
+        Tensor mA_mkl = make_tensor(make_gmem_ptr(ptr_A), make_shape(M, K, L), params.mainloop.dA);
+        Tensor gA = local_tile(make_mix_tensor_like(mA_mkl(_, _, 0)), TileShape{}, take<0, 3>(blk_coord), Step<_1, X, _1>{});
+        Tensor mB_nkl = make_tensor(make_gmem_ptr(ptr_B), make_shape(N, K, L), params.mainloop.dB);
+        Tensor gB = local_tile(make_mix_tensor_like(mB_nkl(_, _, 0)), TileShape{}, take<0, 3>(blk_coord), Step<X, _1, _1>{});
+        return cute::make_tuple(gA, gB);
+      };
+      auto compute_tile_mma = [&](auto const& tile_inputs, int k_begin, int k_count) {
+        Tensor acc = make_fragment_like<ElementCompute>(
+            partition_fragment_C(tiled_mma, take<0, 2>(blk_shape)));
+        clear(acc);
+        collective_mma.template run_overlap<kPreloadStages>(
+            acc, tile_inputs, cute::make_coord_iterator(k_begin, shape<2>(get<0>(tile_inputs))),
+            k_count, thread_idx, smem_buf);
+        return acc;
+      };
+      auto dequant_and_epilogue = [&](auto& accumulators, TileMeta const& t, auto const& tile_inputs) {
+        static_assert(CUTE_STATIC_V(size<0>(shape<0>(tCcD))) == 2,
+                      "Overlap epilogue requires 2-element MMA N vector");
+        constexpr int kMmaM = CUTE_STATIC_V(size<1>(shape<0>(tCcD)));
+        constexpr int kMmaN = CUTE_STATIC_V(size<2>(shape<0>(tCcD)));
+        constexpr int kWM = CUTE_STATIC_V(size<1>(accumulators));
+        constexpr int kWN = CUTE_STATIC_V(size<2>(accumulators));
+        const int base_m = int(t.mb) * kBlkM;
+        const int base_n = int(t.nb) * kBlkN;
+
+        const float* sfa_base = params.mainloop.ptr_scale_A;
+        const float* sfb_base = params.mainloop.ptr_scale_B;
+        int64_t sfa_row_stride = 1, sfb_row_stride = 1;
+        if constexpr (kIsBatched) {
+          sfa_row_stride = get<0>(params.mainloop.stride_scale_A);
+          sfb_row_stride = get<0>(params.mainloop.stride_scale_B);
+          sfa_base += int64_t(t.batch) * get<1>(params.mainloop.stride_scale_A);
+          sfb_base += int64_t(t.batch) * get<1>(params.mainloop.stride_scale_B);
+        }
+
+        float sb_cache[kWN][kMmaN][2];
+        CUTLASS_PRAGMA_UNROLL
+        for (int wn = 0; wn < kWN; ++wn) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int mma_n = 0; mma_n < kMmaN; ++mma_n) {
+            int gn0 = base_n + int(get<1>(tCcD(make_coord(Int<0>{}, Int<0>{}, mma_n), Int<0>{}, wn)));
+            int gn1 = base_n + int(get<1>(tCcD(make_coord(Int<1>{}, Int<0>{}, mma_n), Int<0>{}, wn)));
+            sb_cache[wn][mma_n][0] = (gn0 < int(N)) ? __ldg(sfb_base + int64_t(gn0) * sfb_row_stride) : 0.0f;
+            sb_cache[wn][mma_n][1] = (gn1 < int(N)) ? __ldg(sfb_base + int64_t(gn1) * sfb_row_stride) : 0.0f;
+          }
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int wm = 0; wm < kWM; ++wm) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int mma_m = 0; mma_m < kMmaM; ++mma_m) {
+            int gm = base_m + int(get<0>(tCcD(make_coord(Int<0>{}, mma_m, Int<0>{}), wm, Int<0>{})));
+            float sa = (gm < int(M)) ? __ldg(sfa_base + int64_t(gm) * sfa_row_stride) : 0.0f;
+            CUTLASS_PRAGMA_UNROLL
+            for (int wn = 0; wn < kWN; ++wn) {
+              CUTLASS_PRAGMA_UNROLL
+              for (int mma_n = 0; mma_n < kMmaN; ++mma_n) {
+                auto& acc0 = accumulators(make_coord(Int<0>{}, mma_m, mma_n), wm, wn);
+                auto& acc1 = accumulators(make_coord(Int<1>{}, mma_m, mma_n), wm, wn);
+                acc0 = (acc0 * sa) * sb_cache[wn][mma_n][0];
+                acc1 = (acc1 * sa) * sb_cache[wn][mma_n][1];
+              }
+            }
+          }
+        }
+
+        Tensor gA = get<0>(tile_inputs);
+        Tensor gB = get<1>(tile_inputs);
+        auto residue_mnk = make_tuple(M - size<0>(gA) * t.mb, N - size<0>(gB) * t.nb, K - size<1>(gA) * size<2>(gA));
+        auto blk_coord_mnkl = make_coord(t.mb, t.nb, _, 0);
+        auto run_epi = [&](auto const& epi_params) {
+          CollectiveEpilogue epilogue{epi_params, shared_storage.tensors.epilogue};
+          epilogue(problem_shape_MNKL, blk_shape, blk_coord_mnkl, accumulators,
+                   tiled_mma, residue_mnk, thread_idx, (char*)&shared_storage.tensors.epilogue);
+        };
+        if constexpr (kIsBatched) {
+          auto epi_local = params.epilogue;
+          if (epi_local.ptr_C) epi_local.ptr_C += int64_t(t.batch) * cute::get<2>(epi_local.dC);
+          epi_local.ptr_D += int64_t(t.batch) * cute::get<2>(epi_local.dD);
+          run_epi(epi_local);
+        } else {
+          run_epi(params.epilogue);
+        }
+      };
+
+      const uint32_t num_ctas = gridDim.x;
+      const uint32_t total_tiles = deep_scheduler.total_blocks;
+      uint32_t full_tiles = total_tiles;
+      bool has_tail = false;
+      uint32_t tail_r_idx = 0u, tail_k_begin = 0u;
+      int tail_k_count = 0;
+      if constexpr (kStreamK) {
+        const uint32_t k_tiles_sk = K / kBlkK;
+        full_tiles = (total_tiles / num_ctas) * num_ctas;
+        const uint32_t tail_tiles = total_tiles - full_tiles;
+        const uint32_t split_k = deep_gemm::tail_splitk_factor(
+            tail_tiles, num_ctas, k_tiles_sk, uint32_t(DispatchPolicy::Stages));
+        has_tail = (split_k >= 2u && blockIdx.x < tail_tiles * split_k);
+        if (has_tail) {
+          tail_r_idx = blockIdx.x / split_k;
+          const uint32_t tail_s_idx = blockIdx.x - tail_r_idx * split_k;
+          tail_k_begin = (tail_s_idx * k_tiles_sk) / split_k;
+          tail_k_count = int(((tail_s_idx + 1u) * k_tiles_sk) / split_k - tail_k_begin);
+        }
+      }
+
+      // Tail-Only Split-K guarantees full_waves >= 1 (full_tiles >= num_ctas), so every CTA
+      // has at least one full tile before any Phase 2 tail split.
+      uint32_t tile_idx = blockIdx.x;
+      if (tile_idx < full_tiles) {
+        TileMeta curr = decode_tile(tile_idx);
+        auto load_inputs = make_tile_load_inputs(curr);
+        const int full_k_tiles = int(size<2>(get<0>(load_inputs)));
+        collective_mma.template issue_prologue_stages<kPreloadStages>(
+            load_inputs, full_k_tiles, thread_idx, smem_buf, 0);
+
+        // Phase 1: Full waves in data-parallel order (all waves when !kStreamK).
+        while (tile_idx < full_tiles) {
+          auto acc = compute_tile_mma(load_inputs, 0, full_k_tiles);
+
+          const uint32_t next_tile = tile_idx + num_ctas;
+          TileMeta next = curr;
+          auto next_inputs = load_inputs;
+          if (next_tile < full_tiles) {
+            next = decode_tile(next_tile);
+            next_inputs = make_tile_load_inputs(next);
+            collective_mma.template issue_prologue_stages<kPreloadStages>(
+                next_inputs, full_k_tiles, thread_idx, smem_buf, 0);
+          } else if constexpr (kStreamK) {
+            if (has_tail) {
+              next = decode_tile(full_tiles + tail_r_idx);
+              next_inputs = make_tile_load_inputs(next);
+              collective_mma.template issue_prologue_stages<kPreloadStages>(
+                  next_inputs, tail_k_count, thread_idx, smem_buf, int(tail_k_begin));
+            }
+          }
+
+          dequant_and_epilogue(acc, curr, load_inputs);
+          tile_idx = next_tile;
+          curr = next;
+          load_inputs = next_inputs;
+        }
+
+        // Phase 2: Split-K tail wave (tail_tiles * split_k <= num_ctas CTAs write FP32 partials).
+        if constexpr (kStreamK) {
+          if (has_tail) {
+            auto acc = compute_tile_mma(load_inputs, int(tail_k_begin), tail_k_count);
+            float* dst_ptr = reinterpret_cast<float*>(params.workspace) + int64_t(blockIdx.x) * int64_t(kBlkM * kBlkN);
+            Tensor mPart = make_tensor(make_gmem_ptr(dst_ptr), make_shape(Int<kBlkM>{}, Int<kBlkN>{}),
+                                       make_stride(Int<kBlkN>{}, Int<1>{}));
+            Tensor tCgP = thr_mma.partition_C(mPart);
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < cute::size(acc); i += 2) {
+              *reinterpret_cast<float2*>(&tCgP(i)) = make_float2(acc(i), acc(i + 1));
+            }
+          }
+        }
+      }
+      return;
+    }
+
     while (deep_scheduler.fetch_next_work(m_block_idx, n_block_idx)) {
 
       auto m_coord = m_block_idx;
@@ -865,5 +1214,131 @@ public:
 };
 
 } // namespace cutlass::gemm::kernel
+
+namespace deep_gemm {
+
+// High-occupancy deterministic Tail-Split-K fixup kernel: reduces `split_k` FP32 partials in
+// strictly ascending K order, applies PTPC scale_A * scale_B, and writes vectorized BF16 output D.
+// `kGridStride = false` keeps the full-SM path loop-free; `kGridStride = true` caps gridDim.x to
+// the restricted-SM CU budget.
+template <int BLOCK_M, int BLOCK_N, bool kIsBatched, bool kGridStride = false, uint32_t kSwizzleGroup = 2u>
+__device__ void streamk_fixup_device(
+    const float* __restrict__ partials,
+    const float* __restrict__ scale_a,
+    const float* __restrict__ scale_b,
+    cutlass::bfloat16_t* __restrict__ out_d,
+    uint32_t M, uint32_t N,
+    uint32_t num_groups, uint32_t num_ctas, uint32_t split_k,
+    int64_t stride_d_m, int64_t stride_d_b,
+    int64_t stride_sa_m, int64_t stride_sa_b,
+    int64_t stride_sb_n, int64_t stride_sb_b) {
+    static_assert(BLOCK_M % 8 == 0 && BLOCK_N % 8 == 0, "TailSplitK fixup requires BLOCK_M, BLOCK_N % 8 == 0");
+    static_assert(kSwizzleGroup > 0u, "kSwizzleGroup must be positive");
+    constexpr uint32_t kRowsPerCta = 8u;
+    constexpr uint32_t kRowChunks = uint32_t(BLOCK_M) / kRowsPerCta;
+    constexpr int kTileElems = BLOCK_M * BLOCK_N;
+    constexpr int kVec8PerRow = BLOCK_N / 8;
+    constexpr int kTotalVec8 = int(kRowsPerCta) * kVec8PerRow;
+
+    const DenseGemmTileSchedulerParams sched_params(M, N, 0u, nullptr, num_groups);
+    DenseGemmScheduler<BLOCK_M, BLOCK_N, kSwizzleGroup, 0, kIsBatched> sched(sched_params);
+    const uint32_t total_tiles = sched.total_blocks;
+    const uint32_t full_tiles = (total_tiles / num_ctas) * num_ctas;
+    const uint32_t tail_tiles = total_tiles - full_tiles;
+    const uint32_t total_chunks = tail_tiles * kRowChunks;
+    if constexpr (!kGridStride) {
+        if (split_k < 2u || blockIdx.x >= total_chunks) return;
+    } else {
+        if (split_k < 2u || total_chunks == 0u) return;
+    }
+
+    __shared__ float s_sa[kRowsPerCta];
+    __shared__ float s_sb[BLOCK_N];
+    const bool aligned16 = ((stride_d_m & 7) == 0) && ((stride_d_b & 7) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(out_d) & 15u) == 0u);
+
+    auto run_chunk = [&](uint32_t chunk_idx) {
+        const uint32_t r_idx = chunk_idx / kRowChunks;
+        const uint32_t row_chunk = chunk_idx - r_idx * kRowChunks;
+        const uint32_t row_base = row_chunk * kRowsPerCta;
+
+        uint32_t m_blk = 0u, n_blk = 0u;
+        const uint32_t g_idx = uint32_t(sched.decode_tile_idx(full_tiles + r_idx, m_blk, n_blk));
+        const uint32_t m_base = m_blk * uint32_t(BLOCK_M) + row_base;
+        const uint32_t n_base = n_blk * uint32_t(BLOCK_N);
+
+        const float* sa_g = scale_a + (kIsBatched ? int64_t(g_idx) * stride_sa_b : 0);
+        const float* sb_g = scale_b + (kIsBatched ? int64_t(g_idx) * stride_sb_b : 0);
+        if (threadIdx.x < kRowsPerCta) {
+            const uint32_t gm = m_base + threadIdx.x;
+            s_sa[threadIdx.x] = (gm < M) ? sa_g[int64_t(gm) * stride_sa_m] : 0.0f;
+        }
+        for (int j = int(threadIdx.x); j < BLOCK_N; j += int(blockDim.x)) {
+            const uint32_t gn = n_base + uint32_t(j);
+            s_sb[j] = (gn < N) ? sb_g[int64_t(gn) * stride_sb_n] : 0.0f;
+        }
+        __syncthreads();
+
+        const float* base_part = partials + int64_t(r_idx * split_k) * kTileElems + int64_t(row_base) * BLOCK_N;
+        cutlass::bfloat16_t* d_g = out_d + (kIsBatched ? int64_t(g_idx) * stride_d_b : 0);
+        const bool full_in_bounds = aligned16 && (m_base + kRowsPerCta <= M) && (n_base + uint32_t(BLOCK_N) <= N);
+
+        for (int v = int(threadIdx.x); v < kTotalVec8; v += int(blockDim.x)) {
+            const int lr = v / kVec8PerRow;
+            const int rn = (v - lr * kVec8PerRow) * 8;
+            const uint32_t gm = m_base + uint32_t(lr);
+            const uint32_t gn = n_base + uint32_t(rn);
+            if (!full_in_bounds && (gm >= M || gn >= N)) continue;
+
+            const float* p_row = base_part + lr * BLOCK_N + rn;
+            float4 s0 = *reinterpret_cast<const float4*>(p_row);
+            float4 s1 = *reinterpret_cast<const float4*>(p_row + 4);
+            for (uint32_t s = 1u; s < split_k; ++s) {
+                const float* ps = p_row + int64_t(s) * kTileElems;
+                const float4 a0 = *reinterpret_cast<const float4*>(ps);
+                const float4 a1 = *reinterpret_cast<const float4*>(ps + 4);
+                s0.x += a0.x; s0.y += a0.y; s0.z += a0.z; s0.w += a0.w;
+                s1.x += a1.x; s1.y += a1.y; s1.z += a1.z; s1.w += a1.w;
+            }
+            const float sa = s_sa[lr];
+            const float4 sb0 = *reinterpret_cast<const float4*>(s_sb + rn);
+            const float4 sb1 = *reinterpret_cast<const float4*>(s_sb + rn + 4);
+            const float v0 = (s0.x * sa) * sb0.x;
+            const float v1 = (s0.y * sa) * sb0.y;
+            const float v2 = (s0.z * sa) * sb0.z;
+            const float v3 = (s0.w * sa) * sb0.w;
+            const float v4 = (s1.x * sa) * sb1.x;
+            const float v5 = (s1.y * sa) * sb1.y;
+            const float v6 = (s1.z * sa) * sb1.z;
+            const float v7 = (s1.w * sa) * sb1.w;
+            cutlass::bfloat16_t* dst = d_g + int64_t(gm) * stride_d_m + int64_t(gn);
+            if (full_in_bounds || (aligned16 && gn + 8u <= N)) {
+                uint4 packed;
+                auto* bf2 = reinterpret_cast<__ppu_bfloat162*>(&packed);
+                bf2[0] = DG_FLOATS2BF162_RN(v0, v1);
+                bf2[1] = DG_FLOATS2BF162_RN(v2, v3);
+                bf2[2] = DG_FLOATS2BF162_RN(v4, v5);
+                bf2[3] = DG_FLOATS2BF162_RN(v6, v7);
+                *reinterpret_cast<uint4*>(dst) = packed;
+            } else {
+                const float vals[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+                for (uint32_t j = 0; j < 8u && gn + j < N; ++j) {
+                    dst[j] = cutlass::bfloat16_t(vals[j]);
+                }
+            }
+        }
+    };
+
+    if constexpr (kGridStride) {
+        for (uint32_t chunk_idx = blockIdx.x; chunk_idx < total_chunks; chunk_idx += gridDim.x) {
+            if (chunk_idx != blockIdx.x) __syncthreads();
+            run_chunk(chunk_idx);
+        }
+    } else {
+        run_chunk(blockIdx.x);
+    }
+}
+
+} // namespace deep_gemm
 
 #pragma clang diagnostic pop

@@ -29,6 +29,9 @@ BF16XFP32_CHECKIN = (
 FP8_CUTE_FREE_CHECKIN = (
     '-P -m pytest -q -s --disable-warnings -x tests/test_fp8_cute_free_restricted_sm.py'
 )
+FP8_CUTLASS3_LARGE_M_CHECKIN = (
+    '-P -m pytest -q -s --disable-warnings -x tests/test_fp8_cutlass3_large_m.py'
+)
 SCRIPT_SUITES = {
     'ZW-810E': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py -k bf16',
@@ -46,6 +49,7 @@ SCRIPT_SUITES = {
          'tests/test_bf16_buffered_output.py::test_buffered_general_shapes[4097-4352-4096]'),
         BF16XFP32_CHECKIN,
         FP8_CUTE_FREE_CHECKIN,
+        FP8_CUTLASS3_LARGE_M_CHECKIN,
     ],
     'ZW-M890P-MegaMoE': [
         '-m pytest -q -s --disable-warnings -x -k smoke tests/test_mega_moe.py',

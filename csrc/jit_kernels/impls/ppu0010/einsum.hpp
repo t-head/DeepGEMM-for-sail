@@ -191,6 +191,22 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = selected_config;
     auto SMSIZE = std::get<0>(smem_config);
     uint32_t kNumGroups = groups;
+    torch::Dtype dtype = a.dtype().toScalarType();
+
+    if (is_ppu1v5_device() && !configs.has_value() && dtype == torch::kFloat8_e4m3fn &&
+        !c.has_value() && d.stride(2) == 1 && m >= 512) {
+        const auto tail_splitk = get_dense_tail_splitk(
+            dtype, m, n, k, groups, block_m, block_n, block_k,
+            /*warp_k=*/block_k, num_stages, int(SMSIZE), num_sms_new);
+        if (tail_splitk.second >= 2u) {
+            launch_dense_cutlass3_ppu1v5<true>(
+                a, sfa, b, sfb, d, groups, m, n, k,
+                num_sms_new, block_m, block_n, block_k, warp_m, warp_n, /*warp_k=*/block_k,
+                num_stages, /*dense_s2_opt=*/false, int(SMSIZE), /*has_explicit_configs=*/false,
+                expr, tail_splitk);
+            return;
+        }
+    }
 
     using StrideA = cute::Stride<int64_t, cute::Int<1>, int64_t>;
     using StrideB = cute::Stride<int64_t, cute::Int<1>, int64_t>;
@@ -199,7 +215,6 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     auto stride_B = StrideB{b.stride(1), cute::Int<1>{}, b.stride(0)};
     auto stride_D = StrideA{d.stride(1), cute::Int<1>{}, d.stride(0)};
 
-    torch::Dtype dtype = a.dtype().toScalarType();
     const void* converted_input_a = nullptr;
     const void* converted_input_b = nullptr;
     cutlass::bfloat16_t* converted_output =
