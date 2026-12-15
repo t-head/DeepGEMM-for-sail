@@ -450,6 +450,27 @@ def test_mega_gate_scoring_modes() -> None:
 
 @test_filter(lambda: get_arch_major() >= 8)
 @torch.no_grad()
+def test_mega_gate_sigmoid_bn288() -> None:
+    inputs = make_inputs(4097, 4096, 288, with_mask=True, with_physical_map=False)
+    inputs['x'].random_(-4, 5)
+    inputs['weight'].random_(-4, 5).mul_(1 / 256)
+    inputs['mask'][-2] = False
+    inputs['mask'][-1] = True
+    # On the final partial tile, experts 286 and 287 tie for the last slot.
+    inputs['x'][-1].zero_()
+    inputs['bias'].zero_()
+    inputs['bias'][279:286] = 1.0
+    inputs['bias'][286:] = 0.125
+
+    outputs = make_outputs(inputs, num_topk=8)
+    ids, _ = run_mega_gate(inputs, outputs, num_topk=8, scoring_func='sigmoid')
+    check_topk_weights(inputs, outputs, run_reference_gemm(inputs), inputs['mask'],
+                       num_topk=8, scoring_func='sigmoid')
+    assert torch.equal(ids[-1].sort().values, torch.arange(279, 287, device='cuda'))
+
+
+@test_filter(lambda: get_arch_major() >= 8)
+@torch.no_grad()
 def test_mega_gate_sigmoid_routing_controls() -> None:
     inputs = make_inputs(2, 6144, 132, with_physical_map=False)
     x, weight = inputs['x'], inputs['weight']
@@ -643,6 +664,7 @@ def test_mega_gate_sigmoid_infinite_logits() -> None:
 
 
 if __name__ == '__main__':
+    test_mega_gate_sigmoid_bn288()
     test_mega_gate_sigmoid_routing_controls()
     test_mega_gate_softmax_routing_controls()
     test_mega_gate_sigmoid_infinite_logits()
