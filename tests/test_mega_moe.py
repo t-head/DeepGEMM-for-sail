@@ -224,8 +224,8 @@ def _reference_mega_moe(case, source, ids, weights, l1_weights_raw, l2_weights_r
                         num_tokens, checked, *, quantization_aware=True, projection_dtype=torch.float32):
     """Independent distributed MoE reference with format-specific quantization.
 
-    INT8 retains FP32 projection/activation arithmetic, stores BF16 results and truncates the
-    post-activation values; input dispatch uses nearest-even quantization.
+    INT8 uses FP32 projection and activation arithmetic, then stores the result in BF16.
+    Input dispatch and post-activation quantization both round to nearest-even.
     The optional FP4 diagnostic omits activation quantization.
     """
     c = case
@@ -255,7 +255,7 @@ def _reference_mega_moe(case, source, ids, weights, l1_weights_raw, l2_weights_r
                           * input_scales[src, tok, None] * l1_weights_sf[expert])
             activated = _reference_activation(projection, c).bfloat16().float()
             scales = activated.abs().amax(-1).clamp_min(1e-10) / 127
-            q = (activated / scales[:, None]).clamp(-128, 127).to(torch.int8)
+            q = (activated / scales[:, None]).clamp(-128, 127).round().to(torch.int8)
             y = (q.float() @ l2_weights[expert].float().t()) * scales[:, None] * l2_weights_sf[expert]
         else:
             projection = x[src, tok] @ _dequantize_mxfp4(l1_weights[expert], l1_weights_sf[expert]).t()

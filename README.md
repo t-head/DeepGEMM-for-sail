@@ -794,8 +794,8 @@ The SM80 INT8 path uses per-token activation scales and
 per-channel weight scales. GEMM1 dequantization and all supported activations
 use FP32 without gate/up or SiLU intermediate BF16 rounding. The final activation
 is rounded once to BF16 scratch before GEMM2 input quantization.
-Post-activation INT8 quantization still truncates; GEMM2 retains BF16 scatter
-and weighted combine. The activation workspace stores BF16 values.
+Post-activation INT8 quantization rounds to the nearest integer with ties to even,
+matching input dispatch. GEMM2 retains BF16 scatter and weighted combine.
 This intentionally differs from Legacy's intermediate BF16 rounding; correctness
 is checked against the arithmetic described above.
 
