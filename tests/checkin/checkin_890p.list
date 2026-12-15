@@ -517,6 +517,9 @@ MqaLogits,data_type:fp8,seq_len_q:8192,seq_len_kv:8192,num_heads:64,head_dim:128
 MqaLogits,data_type:fp4,seq_len_q:8192,seq_len_kv:8192,num_heads:64,head_dim:128
 MqaLogits,data_type:fp4,seq_len_q:2048,seq_len_kv:4096,num_heads:32,head_dim:128
 MqaLogits,data_type:fp4,seq_len_q:1024,seq_len_kv:8192,num_heads:64,head_dim:128
+# Wide 512x128 compressed FP4 DSA path (max_seqlen_k >= 8192) with Q/KV tails.
+MqaLogits,data_type:fp4,seq_len_q:257,seq_len_kv:8712,num_heads:32,head_dim:128
+MqaLogits,data_type:fp4,seq_len_q:257,seq_len_kv:8712,num_heads:64,head_dim:128
 
 # ============ PagedMqaLogits ============
 
