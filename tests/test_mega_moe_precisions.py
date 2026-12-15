@@ -473,6 +473,15 @@ def test_mega_moe_channelwise_worklist_reuse(mega_moe_group):
         run_case(case, mega_moe_group, replicas=replicas)
 
 
+def test_mega_moe_blockwise_scatter_reuse(mega_moe_group):
+    # Four stages force BF16 scatter to reuse mainloop storage. Revisit the
+    # same pool with partial tiles, an empty rank and changed routes on replay.
+    case = MegaMoECase("blockwise_scatter_reuse", 512, 512, 4 * mega_moe_group.size(), 2, 513,
+                       tokens=(513, 33, 257, 0, 1), precision="fp8_blockwise", routing="skewed",
+                       reference_tokens=513, worlds=DISTRIBUTED_WORLDS)
+    run_case(case, mega_moe_group)
+
+
 def test_mega_moe_w4a16_complete_tiles(mega_moe_group):
     # H=768 cannot use a 512-column scatter tile. The narrow GEMM1 must also
     # select complete gate/up tiles rather than inherit ordinary GEMM tails.
