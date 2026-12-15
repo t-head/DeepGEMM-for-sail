@@ -245,9 +245,20 @@ static MegaMoEL1Config get_l1_config(
     return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
 }
 
+// Keep the fast path limited to the M890P and model configuration benchmarked
+// for decode. Other shapes and CU budgets retain the two-stage implementation.
+static constexpr int kFp4DecodeRanks = 8;
+static bool supports_fp4_decode(const MegaMoEConfig& config, int hidden, int intermediate,
+                                int groups, int topk, int tokens) {
+    const int bm = config.l1.block_m;
+    return config.l1.num_sms == 39 && hidden == 5120 && intermediate == 2304 &&
+           groups == 48 && topk == 6 && tokens > 0 && tokens <= 384 &&
+           bm == config.l2.block_m && (bm == 32 || bm == 64);
+}
+
 // M890P EP8 decode uses the same M tile and CTA size for the two projections.
 // K is in packed bytes. Both projections overlay their shared storage.
-static MegaMoEL1Config get_fp4_decode_config(const MegaMoEL1Config& base, bool narrow_down) {
+static MegaMoEL1Config get_fp4_decode_config(const MegaMoEL1Config& base, int packed_k, bool narrow_down) {
     const int bm = base.block_m;
     const bool small = bm == 32;
     const int stages = small ? 2 : 3;
@@ -261,7 +272,7 @@ static MegaMoEL1Config get_fp4_decode_config(const MegaMoEL1Config& base, bool n
     const int scatter = 2 * (bm / wm) * 16 * down_bn * static_cast<int>(sizeof(float));
     const int smem = std::max({mainloop_bytes(bn, stages), mainloop_bytes(down_bn, narrow_down ? 3 : stages), scatter});
     const int copies = narrow_down ? 8 : (small ? 6 : 4);
-    return {{base.num_sms, bm, bn, bk, wm, wn, stages, smem}, copies, aligned_copy_ktpf(2560, bk)};
+    return {{base.num_sms, bm, bn, bk, wm, wn, stages, smem}, copies, aligned_copy_ktpf(packed_k, bk)};
 }
 
 static MegaMoEL2Config get_l2_config(

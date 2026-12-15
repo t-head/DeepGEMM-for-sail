@@ -241,8 +241,7 @@ struct MegaMoEMxfp4Kernel {
                         // release. The consumer acquires the final count before its CTA barrier.
                         __syncthreads();
                         if (tid == 0) {
-                            auto* done = reinterpret_cast<uint32_t*>(scheduler_params.grouped_layout)
-                                         - 1 - scheduler.curr_global_block_m_idx;
+                            auto* done = scheduler_params.decode_completion(scheduler.curr_global_block_m_idx);
                             tix::atomic_add_rel(done, 1);
                         }
 #endif

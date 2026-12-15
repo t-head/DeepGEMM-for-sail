@@ -96,6 +96,12 @@ struct MegaMoEBufferLayout {
     MegaMoEStaging staging;
     int64_t bytes = 0, groups = 0, compact = 0, blocks = 0;
 
+    __host__ __device__ constexpr bool fits_decode_metadata(int bm) const {
+        // Each expert may have one partial block. Each used block needs
+        // a uint4 entry and one completion word in the BM16 table.
+        return (compact / bm + groups) * 5 <= blocks * 4;
+    }
+
     __host__ __device__
     constexpr MegaMoEBufferLayout(int ranks, int experts, int capacity, int topk, int hidden, int intermediate,
                                  MegaMoEStaging staging_capacity = {}) {

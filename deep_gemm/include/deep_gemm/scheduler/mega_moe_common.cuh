@@ -44,6 +44,15 @@ struct MegaMoESchedulerArgumentsT {
     int32_t* cumulative_local_expert_recv_stats = nullptr;
     uint32_t num_source_tokens = 0;
 
+    // The indexed table grows forward after its four-word header. Decode
+    // completion counters grow backward from the per-expert row counts.
+    CUTLASS_HOST_DEVICE uint32_t* decode_queue() const {
+        return reinterpret_cast<uint32_t*>(copy_grouped_layout + 3);
+    }
+    CUTLASS_HOST_DEVICE uint32_t* decode_completion(uint32_t block) const {
+        return reinterpret_cast<uint32_t*>(grouped_layout) - 1 - block;
+    }
+
     CUTLASS_HOST_DEVICE
     MegaMoESchedulerArgumentsT(uint32_t shape_m = 0, int* grouped_layout_ptr = nullptr)
         : grouped_layout(grouped_layout_ptr), shape_m(shape_m) {}
