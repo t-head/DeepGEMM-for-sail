@@ -173,7 +173,7 @@ static void __instantiate_kernel() {{
             if constexpr (kIsBlockwise) {
                 return fmt::format(R"(
 #include <deep_gemm/impls/sm89_fp8_fp8_mega_moe_blockwise.cuh>
-using Builder = deep_gemm::MegaMoEFp8BlockwiseGemm2Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
+using Builder = deep_gemm::MegaMoEFp8BlockwiseGemm2Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}>;
 using Kernel = typename Builder::Kernel;
 static_assert(Builder::shared_memory_bytes() == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::Params) == {}, "scatter Params ABI mismatch");
@@ -190,7 +190,7 @@ static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_fp8_blockwise_mega_moe_l2<Builder>);
 }}
 )",
-                    c.n, c.k, c.num_groups, c.num_master_groups, c.num_stages, c.block_m, c.scratch_rows,
+                    c.n, c.k, c.num_groups, c.num_master_groups, c.num_stages, c.block_m,
                     c.num_ranks, c.num_threads, c.smem_size, c.smem_size, sizeof(Params), alignof(Params),
                     sizeof(Params{}.mainloop), sizeof(Params{}.epilogue), offsetof(Params, mainloop),
                     offsetof(Params, epilogue), offsetof(Params, hw_info), offsetof(Params, scheduler),
