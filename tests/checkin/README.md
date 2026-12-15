@@ -55,7 +55,9 @@ For masked GEMM, the `test_m_grouped_gemm_masked->test_func:` log line contains 
 ## MegaMoE and MegaGate
 
 The single-device suite runs the public smoke tests for SwiGLU, SwiGLU-Step,
-SwiGLU-OAI and SiTU, including invalid inputs and workspace reuse. It also runs the MegaGate
+SwiGLU-OAI and SiTU, including invalid inputs and workspace reuse. FP8 blockwise cases cover
+partial-warp activation, GEMM2 shared-memory reuse at three and four stages,
+and route changes during graph replay. The suite also runs the MegaGate
 scoring-mode, infinite-logit, and API-contract tests on the same M890P runner.
 
 ```bash
