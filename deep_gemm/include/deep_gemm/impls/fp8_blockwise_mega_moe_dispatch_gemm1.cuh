@@ -49,7 +49,7 @@ template <int kN, int kNumThreads, bool kClamp, GatedActivation Activation, clas
 __device__ __forceinline__ void swiglu_quant_epilogue(
         Accum& accum, const Coordinates& coords, uint8_t* output, float* scales,
         int pool_rows, int valid_rows, int n_block, int thread, char* smem,
-        float swiglu_limit, float activation_alpha, float situ_beta, float situ_linear_beta, int writable_rows) {
+        float swiglu_limit, float activation_alpha, float situ_beta, float situ_linear_beta) {
     using namespace cute;
     // Match the BF16 clamp boundary used by the other FP8 activation backends.
     if constexpr (kClamp)
@@ -81,38 +81,45 @@ __device__ __forceinline__ void swiglu_quant_epilogue(
         }
     }
     __syncthreads();
-    const int lane = thread % 8;
-    for (int row = thread / 8; row < writable_rows; row += kNumThreads / 8) {
-        float values[16];
+    // GEMM2 skips padded rows, but the scale stride still spans the physical pool.
+    // A partial warp may own fewer than four rows. Only shuffle within one row.
+    constexpr int kLanesPerRow = 8;
+    constexpr int kValuesPerLane = 128 / kLanesPerRow;
+    const int lane = thread % kLanesPerRow;
+    const int column = lane * kValuesPerLane;
+    const uint32_t row_mask = ((1u << kLanesPerRow) - 1u) << (thread % 32 - lane);
+    for (int row = thread / kLanesPerRow; row < valid_rows; row += kNumThreads / kLanesPerRow) {
+        const float* gate = tile + row * kStride + column;
+        const float* up = gate + 128;
+        float values[kValuesPerLane];
         float amax = 1e-10f;
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < 8; ++i) {
-            float2 activated = make_float2(0.0f, 0.0f);
-            if (row < valid_rows) {
-                float2 g = *reinterpret_cast<const float2*>(
-                    tile + row * kStride + lane * 16 + i * 2);
-                float2 u = *reinterpret_cast<const float2*>(
-                    tile + row * kStride + 128 + lane * 16 + i * 2);
-                activated = make_float2(
-                    routed_gated_activation<Activation, bool(DG_MOE_FAST_MATH)>(
-                        g.x, u.x, kClamp ? swiglu_limit : -1.0f, activation_alpha, situ_beta, situ_linear_beta),
-                    routed_gated_activation<Activation, bool(DG_MOE_FAST_MATH)>(
-                        g.y, u.y, kClamp ? swiglu_limit : -1.0f, activation_alpha, situ_beta, situ_linear_beta));
-            }
+        for (int i = 0; i < kValuesPerLane / 2; ++i) {
+            const float2 g = reinterpret_cast<const float2*>(gate)[i];
+            const float2 u = reinterpret_cast<const float2*>(up)[i];
+            const float2 activated = make_float2(
+                routed_gated_activation<Activation, bool(DG_MOE_FAST_MATH)>(
+                    g.x, u.x, kClamp ? swiglu_limit : -1.0f, activation_alpha, situ_beta, situ_linear_beta),
+                routed_gated_activation<Activation, bool(DG_MOE_FAST_MATH)>(
+                    g.y, u.y, kClamp ? swiglu_limit : -1.0f, activation_alpha, situ_beta, situ_linear_beta));
             values[2 * i] = activated.x;
             values[2 * i + 1] = activated.y;
             amax = fmaxf(amax, fmaxf(fabsf(activated.x), fabsf(activated.y)));
         }
-        amax = epilogue::quant::warp_amax<8>(amax);
+#if defined(__HGGCCC_RTC__)
+        // HGRTC 2.2 needs the eight lanes of each live row converged before the masked reduction.
+        __syncwarp(row_mask);
+#endif
+        amax = epilogue::quant::warp_amax<kLanesPerRow>(amax, row_mask);
         const auto quant_scale = epilogue::quant::fp8_block_scale<bool(DG_MOE_FAST_MATH)>(amax);
         if (lane == 0)
             scales[int64_t(n_block) * pool_rows + row] = quant_scale.scale;
-        __align__(16) uint16_t packed[8];
+        __align__(16) uint16_t packed[kValuesPerLane / 2];
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < kValuesPerLane / 2; ++i)
             packed[i] = epilogue::quant::fp8_pair(values[2 * i] * quant_scale.inverse,
                                                 values[2 * i + 1] * quant_scale.inverse);
-        *reinterpret_cast<uint4*>(output + int64_t(row) * (kN / 2) + n_block * 128 + lane * 16) =
+        *reinterpret_cast<uint4*>(output + int64_t(row) * (kN / 2) + n_block * 128 + column) =
             *reinterpret_cast<uint4*>(packed);
     }
     __syncthreads();
@@ -122,7 +129,7 @@ template <int kN, int kK, bool kClamp, GatedActivation Activation = GatedActivat
 __device__ __forceinline__ void gemm1_block(
         const uint8_t* a, const float* sa, const uint8_t* b, const float* sb,
         uint8_t* output, float* output_scales, int pool_rows, int valid_rows, int n_block,
-        int thread, char* smem, float swiglu_limit, float activation_alpha, float situ_beta, float situ_linear_beta, int writable_rows) {
+        int thread, char* smem, float swiglu_limit, float activation_alpha, float situ_beta, float situ_linear_beta) {
     using namespace cute;
     using G = Gemm1<kN, kK, kComputeM>;
     using Mainloop = typename G::CollectiveMainloop;
@@ -153,7 +160,8 @@ __device__ __forceinline__ void gemm1_block(
     auto t_coord = mma.get_thread_slice(thread).partition_C(c_tile);
     static_assert(kComputeM * 258 * sizeof(float) <= sizeof(typename Mainloop::SharedStorage));
     swiglu_quant_epilogue<kN, G::kNumThreads, kClamp, Activation>(accum, t_coord, output,
-        output_scales, pool_rows, valid_rows, n_block, thread, smem, swiglu_limit, activation_alpha, situ_beta, situ_linear_beta, writable_rows);
+        output_scales, pool_rows, valid_rows, n_block, thread, smem, swiglu_limit,
+        activation_alpha, situ_beta, situ_linear_beta);
 }
 
 template <uint32_t kRanks, uint32_t kCTAs, uint32_t kExperts,
@@ -267,7 +275,6 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
         #pragma clang loop licm(disable)
         while (scheduler.select_work<kComputeM, kNBlocks>(work, m, n, metadata)) {
             const uint32_t expert = scheduler.curr_group_idx, rows = scheduler.curr_group_m;
-            const uint32_t dispatch_blocks = math::ceil_div(rows, kBlockM);
             const uint32_t local_begin = m * kComputeM;
             const uint32_t valid = mega_moe::detail::umin(kComputeM, rows - local_begin);
             const uint32_t base = scheduler.curr_cumsum_m + local_begin;
@@ -284,8 +291,6 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
                     scale_base = s1_replicas;
                 }
             }
-            const uint32_t writable = local_begin + kComputeM >= rows
-                ? dispatch_blocks * kBlockM - local_begin : kComputeM;
             auto* tile_output = output + uint64_t(base) * (kN / 2);
             gemm1_block<kN, kHidden, kClamp, Activation, kComputeM>(
                 pool + uint64_t(base) * kHidden, pool_scales + base,
@@ -293,7 +298,7 @@ CUTLASS_DEVICE void dispatch_gemm1_kernel_device(
                 scale_base + uint64_t(weight_expert) * (kN / 128) * kScales,
                 tile_output, output_scales + base,
                 ws.num_max_pool_tokens, valid, n, thread, reinterpret_cast<char*>(smem),
-                swiglu_limit, activation_alpha, situ_beta, situ_linear_beta, writable);
+                swiglu_limit, activation_alpha, situ_beta, situ_linear_beta);
             if (++work == batch_end) {
                 queue.prime(thread, kWorkBatch);
                 work = queue.current();

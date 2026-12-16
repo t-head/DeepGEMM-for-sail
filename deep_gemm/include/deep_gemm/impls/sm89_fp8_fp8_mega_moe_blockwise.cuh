@@ -56,12 +56,12 @@ __global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm8
         (const uint8_t*)weight_replicas, scale_replicas, Builder::routing_bytes);
 }
 
-template <int N, int K, int GROUPS, int MASTER_GROUPS, int NUM_STAGES, int BLOCK_M, int SCRATCH_ROWS,
+template <int N, int K, int GROUPS, int MASTER_GROUPS, int NUM_STAGES, int BLOCK_M,
           int NUM_RANKS, int NUM_THREADS, int SMEM_SIZE>
 struct MegaMoEFp8BlockwiseGemm2Kernel {
     using Family =
         deep_gemm::mega_moe::fp8_blockwise::Gemm2Scatter<N, K, GROUPS, MASTER_GROUPS, NUM_STAGES,
-                                                         BLOCK_M, SCRATCH_ROWS, NUM_RANKS>;
+                                                         BLOCK_M, NUM_RANKS>;
     using Kernel = typename Family::Kernel;
     static_assert(Family::kNumThreads == NUM_THREADS, "blockwise scatter launch must match its MMA tile");
     static_assert(Kernel::SharedStorageSize == SMEM_SIZE,
