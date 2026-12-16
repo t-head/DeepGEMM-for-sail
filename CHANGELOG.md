@@ -6,6 +6,13 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ## unreleased
 
+### Added
+
+- **M890 NVFP4 W4A8 MegaMoE**: adds complete routed execution with native K16 scales,
+  blockwise FP8 activation/weight scales, and caller-selected fused or per-call
+  full-weight decoding. Reuses FP8 blockwise transport and supports separate
+  master/replica banks and Graph replay.
+
 ## 1.1.0+v1.2.0
 
 ### Changed
