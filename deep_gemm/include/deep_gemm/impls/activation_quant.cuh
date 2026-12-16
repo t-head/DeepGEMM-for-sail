@@ -4,6 +4,7 @@
 #include <cutlass/bfloat16.h>
 #include <cutlass/float8.h>
 #include <math.h>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/impls/activation_arguments.hpp>
 #include <deep_gemm/tix/cp_async.cuh>
 #include <deep_gemm/tix/utils.cuh>
@@ -91,8 +92,8 @@ __device__ void activation_tiled(const ActivationParams& p) {
         alignas(16) cutlass::bfloat16_t gate[8], up[8];
         activation_load_eight<N, VectorLoads>(static_cast<const cutlass::bfloat16_t*>(p.input), row, col, gate, up);
         if constexpr (Clamp && !Situ) {
-            const auto hi = __float2bfloat162_rn(p.limit);
-            const auto lo = __float2bfloat162_rn(-p.limit);
+            const auto hi = DG_FLOAT2BF162_RN(p.limit);
+            const auto lo = DG_FLOAT2BF162_RN(-p.limit);
             auto* gp = reinterpret_cast<__ppu_bfloat162*>(gate);
             auto* upv = reinterpret_cast<__ppu_bfloat162*>(up);
             #pragma unroll
@@ -165,7 +166,7 @@ __device__ __forceinline__ void int8_quant_activated(
             const auto* source = WarpRows ? reinterpret_cast<const __ppu_bfloat16*>(&packed) : input + offset;
             #pragma unroll
             for (int j = 0; j < Vector; ++j) {
-                values[i * Vector + j] = __bfloat162float(source[j]);
+                values[i * Vector + j] = DG_BF162FLOAT(source[j]);
                 amax = fmaxf(amax, fabsf(values[i * Vector + j]));
             }
         }
@@ -299,8 +300,8 @@ __device__ void run(const cutlass::bfloat16_t* input, void* output, uint8_t* sca
             } else {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    gate_smem[stage][tid][i] = col+i < N ? row[col+i] : __float2bfloat16_rn(0);
-                    up_smem[stage][tid][i] = col+i < N ? row[N+col+i] : __float2bfloat16_rn(0);
+                    gate_smem[stage][tid][i] = col+i < N ? row[col+i] : DG_FLOAT2BF16_RN(0);
+                    up_smem[stage][tid][i] = col+i < N ? row[N+col+i] : DG_FLOAT2BF16_RN(0);
                 }
             }
         }
@@ -325,15 +326,15 @@ __device__ void run(const cutlass::bfloat16_t* input, void* output, uint8_t* sca
         for (int i = 0; i < 4; ++i) {
             auto gate = gates[i], up = ups[i];
             if constexpr (Clamp && !Situ) {
-                const auto hi = __float2bfloat162_rn(limit);
-                const auto lo = __float2bfloat162_rn(-limit);
+                const auto hi = DG_FLOAT2BF162_RN(limit);
+                const auto lo = DG_FLOAT2BF162_RN(-limit);
                 if constexpr (!Step) gate = __hmin2(gate,hi);
                 up = __hmin2(__hmax2(up,lo),hi);
             }
-            const float g0 = __bfloat162float(__low2bfloat16(gate));
-            const float g1 = __bfloat162float(__high2bfloat16(gate));
-            const float u0 = __bfloat162float(__low2bfloat16(up));
-            const float u1 = __bfloat162float(__high2bfloat16(up));
+            const float g0 = DG_BF162FLOAT(DG_LOW2BF16(gate));
+            const float g1 = DG_BF162FLOAT(DG_HIGH2BF16(gate));
+            const float u0 = DG_BF162FLOAT(DG_LOW2BF16(up));
+            const float u1 = DG_BF162FLOAT(DG_HIGH2BF16(up));
             if constexpr (Situ) {
                 fp32[2*i] = situ_and_mul_value(g0,u0,beta,linear_beta);
                 fp32[2*i+1] = situ_and_mul_value(g1,u1,beta,linear_beta);

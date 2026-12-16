@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/tix/cvt.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/utils.cuh>
@@ -583,7 +584,7 @@ public:
                                                                 reinterpret_cast<__ppu_bfloat162&>(pb));
                         const uint32_t recv = __shfl_xor_sync(0xffffffffu, reinterpret_cast<const uint32_t&>(partial), 1);
                         const __ppu_bfloat162 total2 = __hadd2(partial, reinterpret_cast<const __ppu_bfloat162&>(recv));
-                        const __ppu_bfloat16 total = r_mine ? __high2bfloat16(total2) : __low2bfloat16(total2);
+                        const __ppu_bfloat16 total = r_mine ? DG_HIGH2BF16(total2) : DG_LOW2BF16(total2);
                         const uint32_t token = warp_q_idx * WARP_Q + 2 * t + lane_in_quad / 2;
                         if (token < kNextN) {
                             auto kv_offset = (q_idx * kNextN + token) * params.logits_stride + kv_idx * BLOCK_KV;
@@ -628,8 +629,8 @@ public:
 
                 // Store into the global memory
                 auto kv_offset = (q_idx * kNextN + warp_q_idx) * params.logits_stride + kv_idx * BLOCK_KV;
-                params.logits[kv_offset + warp_offset + mma_offset + v_0_offset] = __low2bfloat16(packed);
-                params.logits[kv_offset + warp_offset + mma_offset + v_1_offset] = __high2bfloat16(packed);
+                params.logits[kv_offset + warp_offset + mma_offset + v_0_offset] = DG_LOW2BF16(packed);
+                params.logits[kv_offset + warp_offset + mma_offset + v_1_offset] = DG_HIGH2BF16(packed);
             }
         }
     };

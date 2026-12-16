@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/epilogue/activation_quant_ops.cuh>
 #include <deep_gemm/impls/mega_moe_io.cuh>
 
@@ -37,7 +38,7 @@ CUTLASS_DEVICE void warp_quantize_bf16_row_cached(
         for (int i = 0; i < kVec / 2; ++i) {
             const __ppu_bfloat162 pair = src2[i];
             cached[(elem / (32 * kVec)) * (kVec / 2) + i] = pair;
-            const float2 value = __bfloat1622float2(pair);
+            const float2 value = DG_BF1622FLOAT2(pair);
             local_amax = fmaxf(
                 local_amax, fmaxf(fabsf(value.x), fabsf(value.y)));
         }
@@ -58,7 +59,7 @@ CUTLASS_DEVICE void warp_quantize_bf16_row_cached(
         auto* packed2 = reinterpret_cast<uint16_t*>(&packed);
         #pragma unroll
         for (int i = 0; i < kVec / 2; ++i) {
-            const float2 value = __bfloat1622float2(
+            const float2 value = DG_BF1622FLOAT2(
                 cached[(elem / (32 * kVec)) * (kVec / 2) + i]);
             const float value0 = value.x * scale_inv;
             const float value1 = value.y * scale_inv;
