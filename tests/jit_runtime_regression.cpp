@@ -65,13 +65,43 @@ static void check_timeout() {
     assert(!fs::exists("late"));
 }
 
+static void check_compiler_options() {
+    using Options = deep_gemm::Jit::CompilerOptions;
+    const Options defaults{.use_hgrtc = true, .with_line_info = true, .ptxas_verbose = true,
+                           .cpp_standard = 17, .tuning_flags = {"-ppu-simt-branch=false"}};
+    const auto online = defaults.override_with({.ptxas_verbose = false});
+    const auto rtc_flags = online.get_flags();
+    assert(online.use_hgrtc.value() && !online.ptxas_verbose.value());
+    assert(std::ranges::find(rtc_flags, "--generate-line-info") != rtc_flags.end());
+    assert(rtc_flags.back() == "--ppu-tuning-options=-ppu-simt-branch=false");
+    const auto offline = online.override_with({.use_hgrtc = false, .with_line_info = false, .cpp_standard = 20});
+    const auto flags = offline.get_flags();
+    assert(flags.front() == "-std=c++20");
+    assert(std::ranges::find(flags, "-lineinfo") == flags.end());
+    assert(flags.back() == "-ppu-simt-branch=false");
+    assert(defaults.ptxas_verbose.value() && defaults.cpp_standard.value() == 17);
+}
+
+static void check_launch_options() {
+    using Options = deep_gemm::Jit::LaunchOptions;
+    const Options defaults{dim3(7), dim3(128), 1024, nullptr, true, nullptr};
+    const auto inherited = defaults.override_with({.block_dim = dim3(32)});
+    assert(inherited.grid_dim->x == 7 && inherited.block_dim->x == 32);
+    assert(inherited.stream.has_value() && inherited.cooperative.value());
+    const auto cleared = defaults.override_with({.num_smem_bytes = 0, .cooperative = false});
+    assert(cleared.num_smem_bytes == 0 && !cleared.cooperative.value());
+    assert(cleared.completion_event.has_value() && !cleared.completion_event.value());
+}
+
 static void check_contexts() {
     using namespace deep_gemm;
     DJ_HG(hgInit(0));
-    assert(hggcFree(nullptr) == hggcSuccess);
+    // No tensors or LazyInit yet. A standalone runtime must establish a context.
+    Jit standalone(deep_jit::Config(fs::current_path(), "DG"));
     HGcontext a = nullptr, b = nullptr;
     HGdevice device;
     DJ_HG(hgCtxGetCurrent(&a));
+    assert(a != nullptr);
     DJ_HG(hgCtxGetDevice(&device));
     init_jit(fs::current_path().string());
     const auto compile = [] {
@@ -105,5 +135,7 @@ int main() {
     check_cache_race();
     check_precompiler();
     check_timeout();
+    check_compiler_options();
+    check_launch_options();
     check_contexts();
 }

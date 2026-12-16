@@ -127,6 +127,7 @@ public:
         return DiskCache(paths);
     }
 
+    template <class Backend = void>
     [[nodiscard]] DiskCacheEntry entry(const std::string& tag, const std::string& digest, size_t first_root = 0) const {
         const auto is_valid_char = [](const char& c) {
             return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
@@ -145,6 +146,8 @@ public:
                 const bool hit = run_in_iothread([path] {
                     const auto marker = path / kCommitFileName;
                     if (not std::filesystem::exists(marker)) return false;
+                    if constexpr (requires { Backend::validate_artifacts(path); })
+                        Backend::validate_artifacts(path);
                     try_update_mtime(marker);
                     return true;
                 });

@@ -44,7 +44,7 @@ static_assert(offsetof(Linear1EpilogueArguments<GatedActivation::SwiGLU>, activa
 static constexpr char kReduceKernelName[] = "sm89_fp4_fp4_mega_moe_reduce";
 
 template <MegaMoEPhaseKind Stage, int Ranks, GatedActivation Activation = GatedActivation::SwiGLU>
-class GemmRuntime final : public LaunchRuntime<GemmRuntime<Stage, Ranks, Activation>> {
+class GemmRuntime final {
 public:
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -63,7 +63,7 @@ public:
     struct Args {
         const char* kernel_name;
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         FP4GemmRuntime::MainLoopArguments mainloop{};
         std::conditional_t<kIsLinear1, Linear1EpilogueArguments<Activation>, ScatterEpilogueParams> epilogue{};
         std::conditional_t<kIsLinear1, sched::MegaMoESchedulerArguments, TileSchedulerArguments> scheduler{};
@@ -77,12 +77,12 @@ public:
         bool split_sync = false;
     };
 
-    static std::string generate_impl(const Args& a) {
+    static std::string generate(const Args& a) {
         const auto& info = a.launch_info;
         mega::ReduceConfig reduce;
         if constexpr (!kIsLinear1)
             reduce = mega::select_reduce_config(
-                a.tokens, info.n, static_cast<int>(a.launch_args.block_dim.x), info.num_sms);
+                a.tokens, info.n, static_cast<int>(a.launch_args.block_dim->x), info.num_sms);
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
@@ -108,13 +108,12 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
             a.replica_weights.weights != nullptr, static_cast<int>(info.routes),
-            a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
+            a.launch_args.num_smem_bytes.value_or(0), sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& a, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = a.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& a) {
+        auto options = a.launch_args;
         if constexpr (kIsLinear1) {
             jit->launch(kernel, options, a.mainloop, a.epilogue, a.scheduler,
                                                 a.signals, a.replica_weights);
@@ -150,23 +149,23 @@ template <typename Runtime>
 static void launch_gemm(typename Runtime::Args& args, int expected_m) {
     const auto& info = args.launch_info;
     const auto name = args.kernel_name;
-    const auto runtime = jit->compile(name, Runtime::generate(args), compiler_options(name));
-    if (!runtime) return;
-    const int blocks = get_kernel_occupancy(runtime, args.launch_args.block_dim.x, args.launch_args.smem_size);
-    args.launch_args.grid_dim.x = info.num_sms * blocks;
+    const auto kernel = jit->compile(name, Runtime::generate(args), compiler_options(name));
+    if (!kernel) return;
+    const int blocks = get_kernel_occupancy(kernel, args.launch_args.block_dim->x, args.launch_args.num_smem_bytes.value_or(0));
+    args.launch_args.grid_dim->x = info.num_sms * blocks;
     if constexpr (Runtime::kIsLinear1) {
         if (args.split_sync)
             launch_dispatch_prepare<false>({
                 info.k * 2, info.n / 2, info.block_m, info.num_groups, Runtime::kRanks,
                 info.topk, info.routes, args.launch_args, args.scheduler,
-                args.launch_args.grid_dim.x - info.copy_blocks});
+                args.launch_args.grid_dim->x - info.copy_blocks});
     }
     const MegaMoEGemmProfile profile{
         "fp4", info.num_groups, cute::get<0>(args.mainloop.problem_shape), info.n, info.k, expected_m,
         {info.num_sms, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n,
-         info.num_stages, args.launch_args.smem_size}};
-    launch_profiled<Runtime>(runtime, args, profile);
-    log_gemm(runtime, name, args.launch_args, profile, blocks);
+         info.num_stages, args.launch_args.num_smem_bytes.value_or(0)}};
+    launch_profiled<Runtime>(kernel, args, profile);
+    log_gemm(kernel, name, args.launch_args, profile, blocks);
 }
 
 template <int Ranks, GatedActivation Activation>

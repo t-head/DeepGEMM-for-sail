@@ -20,7 +20,7 @@
 
 namespace deep_gemm {
 
-class Bf16KGroupedNopadRuntime final : public LaunchRuntime<Bf16KGroupedNopadRuntime> {
+class Bf16KGroupedNopadRuntime final {
 public:
     static constexpr const char* kKernelName = "bf16_k_grouped_gemm_nopad";
 
@@ -39,7 +39,7 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         KGroupedNopadGemmArgs kernel_params;
     };
 
@@ -50,7 +50,7 @@ public:
                                l.separate_c, l.one_tile, l.virtual_tail, l.packed_planes, l.rolling_c);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/impls/k_grouped_bf16_nopad_gemm.cuh>
@@ -103,12 +103,6 @@ __global__ void {}(const KGroupedNopadGemmArgs args) {{
             args.launch_info.packed_planes,
             args.launch_info.rolling_c,
             kKernelName);
-    }
-
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -213,17 +207,16 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
         }
     };
 
-    const auto runtime = compile_cached<Bf16KGroupedNopadRuntime>(
-        Bf16KGroupedNopadRuntime::kKernelName, args);
-    if (!runtime) return;
+    const auto kernel = jit->compile_cached<Bf16KGroupedNopadRuntime>(Bf16KGroupedNopadRuntime::kKernelName, args, CompilerTuning{});
+    if (!kernel) return;
 
     int blocks_per_cu = 1;
     if (!one_tile) {
-        blocks_per_cu = runtime->max_active_blocks(block_size, smem_size);
+        blocks_per_cu = kernel->max_active_blocks(block_size, smem_size);
         DG_HOST_ASSERT(blocks_per_cu > 0 and "K-grouped tile exceeds the device's launch resources");
     }
     const int64_t grid = static_cast<int64_t>(num_sms) * blocks_per_cu;
-    args.launch_args.grid_dim.x = one_tile ? tiles : std::min(grid, tiles);
+    args.launch_args.grid_dim->x = one_tile ? tiles : std::min(grid, tiles);
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -233,18 +226,18 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        Bf16KGroupedNopadRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     const char* p_env_params = std::getenv("show_log");
     if (p_env_params && std::isdigit(static_cast<unsigned char>(*p_env_params))) {
-        const auto resources = runtime->resources();
+        const auto resources = kernel->resources();
 
         std::printf("[%s_BF16:]\n", GemmTypeS[static_cast<int>(GemmType::KGroupedNopad)]);
         std::printf("groups:%d, m:%d, n:%d, k_capacity:%d, separate_c:%d\n",
                     num_groups, m, n, k_capacity, separate_c);
         std::printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%u, threads:%d\n",
-                    num_sms, blocks_per_cu, args.launch_args.grid_dim.x, block_size);
+                    num_sms, blocks_per_cu, args.launch_args.grid_dim->x, block_size);
         std::printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n",
                     block_m, block_n, block_k, warp_m, warp_n, block_k, num_stages);
         std::printf("dynamic_smem_bytes:%d, vreg:%d, local_size_bytes:%d\n", smem_size, resources.registers, resources.local_bytes);

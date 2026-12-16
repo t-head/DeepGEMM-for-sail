@@ -1,8 +1,8 @@
-#include <deep_jit/backend/ppu/backend.hpp>
+#include <deep_jit/backend/hggc/backend.hpp>
 #include <cstdio>
 
 int main() {
-    deep_jit::Runtime<deep_jit::PPU> jit(deep_jit::Config(std::filesystem::current_path(), "TEST"));
+    deep_jit::Runtime<deep_jit::HGGC> jit(deep_jit::Config(std::filesystem::current_path(), "TEST"));
     const auto source = R"(
 extern "C" __global__ void store_int(int* out, int value) {
     out[0] = value;
@@ -10,7 +10,7 @@ extern "C" __global__ void store_int(int* out, int value) {
 )";
     auto kernel = jit.compile("store_int", source);
     if (!kernel || kernel != jit.compile("store_int", source)) return 1;
-#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
+#if HGGCRT_VERSION >= 12080 && defined(DJ_JIT_USE_RUNTIME_API)
     std::printf("PPU loader %s\n", kernel->runtime_kernel ? "runtime" : "driver fallback");
 #else
     std::puts("PPU loader driver");

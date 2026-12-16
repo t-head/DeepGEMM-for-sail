@@ -1,5 +1,7 @@
 #pragma once
 
+#include <compare>
+
 #include <cctype>
 #include <cstdint>
 #include <limits>
@@ -67,7 +69,7 @@ static int64_t get_num_sparse_metadata_bytes(const int num_q_tokens, const int n
 
 // ---------------------------------------------------------------- metadata kernel
 
-class SparseMqaLogitsMetadataRuntime final : public LaunchRuntime<SparseMqaLogitsMetadataRuntime> {
+class SparseMqaLogitsMetadataRuntime final {
 public:
     struct KernelArguments {
         uint32_t num_q_tokens, num_kv_tokens;
@@ -92,11 +94,11 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         KernelArguments kernel_args;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/scheduler/sparse_mqa_logits_metadata.cuh>
@@ -131,10 +133,8 @@ __global__ void {}(
             args.launch_info.kernel_name);
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options,
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        jit->launch(kernel, args.launch_args,
             args.kernel_args.num_q_tokens, args.kernel_args.num_kv_tokens,
             args.kernel_args.cu_seq_len_k_start, args.kernel_args.cu_seq_len_k_end,
             args.kernel_args.context_lens, args.kernel_args.block_table,
@@ -155,7 +155,7 @@ static torch::Tensor& get_sparse_workspace(const torch::TensorOptions& options, 
     const auto stream = at::cuda::getCurrentCUDAStream();
     DG_HOST_ASSERT(options.device() == stream.device());
     static std::map<std::pair<JitContext, c10::StreamId>, torch::Tensor> workspaces;
-    auto& workspace = workspaces[{deep_jit::ppu::current_context_key(), stream.id()}];
+    auto& workspace = workspaces[{deep_jit::hggc::current_context_key(), stream.id()}];
     if (not workspace.defined()) {
         DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
                        "Warm up sparse MQA metadata on this device/stream before graph capture");
@@ -206,9 +206,9 @@ static void launch_sparse_mqa_logits_metadata(const torch::Tensor& metadata, tor
                         reinterpret_cast<uint8_t*>(workspace.data_ptr())},
     };
     const auto& code = SparseMqaLogitsMetadataRuntime::generate(args);
-    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
-    if (!runtime) return;
-    SparseMqaLogitsMetadataRuntime::launch(runtime, args);
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name, {.interleave = true}));
+    if (!kernel) return;
+    SparseMqaLogitsMetadataRuntime::launch(kernel, args);
 }
 
 // ---------------------------------------------------------------- main kernel
@@ -230,7 +230,7 @@ struct SparseMqaLogitsFP4Arguments {
     uint32_t logits_stride;
 };
 
-class SparseMqaLogitsFP4Runtime final : public LaunchRuntime<SparseMqaLogitsFP4Runtime> {
+class SparseMqaLogitsFP4Runtime final {
 public:
     struct LaunchInfo {
         std::string kernel_name;
@@ -238,15 +238,20 @@ public:
         bool is_paged;
         uint32_t page_kv;
         int num_threads, smem_size;
+
+        auto operator<=>(const LaunchInfo&) const = default;
     };
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         SparseMqaLogitsFP4Arguments kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    // Only LaunchInfo contributes to the generated source. Keep device pointers out of the key.
+    static LaunchInfo compile_key(const Args& args) { return args.launch_info; }
+
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/impls/fp4_sparse_mqa_logits.cuh>
@@ -274,12 +279,6 @@ __global__ void {}(
             args.launch_info.sparse_block_kv, args.launch_info.num_slots,
             args.launch_info.is_paged ? "true" : "false", args.launch_info.page_kv,
             args.launch_info.smem_size, args.launch_info.num_threads, args.launch_info.kernel_name);
-    }
-
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -320,19 +319,19 @@ static void launch_fp4_sparse_mqa_logits_impl(
                           logits.data_ptr(),
                           logits_stride},
     };
-    const auto& code = SparseMqaLogitsFP4Runtime::generate(args);
-    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
-    if (!runtime) return;
+    const auto kernel = jit->compile_cached<SparseMqaLogitsFP4Runtime>(
+        kernel_name, args, CompilerTuning{.interleave = true, .offline_vregrr = true});
+    if (!kernel) return;
 
     // Reported before the launch, as the dense `launch_mqa_logits` does, so the configuration is
     // on screen even when the launch itself fails
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int num_regs = 0, local_size = 0;
-        hgFuncGetAttribute(&num_regs, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel);
-        hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel);
+        lazy_hgFuncGetAttribute(&num_regs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
         int max_blocks_per_cu = 0;
-        max_blocks_per_cu = runtime->max_active_blocks(kNumThreads, smem_size);
+        max_blocks_per_cu = kernel->max_active_blocks(kNumThreads, smem_size);
 
         constexpr int kNumHeads = 32;      // sparse layout constant
         constexpr int kHeadDimPacked = 64; // 128 / 2 packed fp4
@@ -360,7 +359,7 @@ static void launch_fp4_sparse_mqa_logits_impl(
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        SparseMqaLogitsFP4Runtime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 }
 
@@ -401,7 +400,7 @@ struct SparseMqaLogitsINT8Arguments {
     uint32_t kv_page_stride_bytes;
 };
 
-class SparseMqaLogitsINT8Runtime final : public LaunchRuntime<SparseMqaLogitsINT8Runtime> {
+class SparseMqaLogitsINT8Runtime final {
 public:
     struct LaunchInfo {
         std::string kernel_name;
@@ -413,11 +412,11 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         SparseMqaLogitsINT8Arguments kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/impls/int8_sparse_mqa_logits.cuh>
@@ -444,12 +443,6 @@ void {}(typename AttnKernel::Params params) {{
             args.launch_info.is_paged ? "true" : "false", args.launch_info.page_kv,
             args.launch_info.smem_size, args.launch_info.num_threads,
             sizeof(SparseMqaLogitsINT8Arguments), args.launch_info.kernel_name);
-    }
-
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -480,15 +473,15 @@ static void launch_int8_sparse_mqa_logits_impl(
                           is_paged ? kv_cache.data_ptr<uint8_t>() : nullptr, page_stride},
     };
     const auto& code = SparseMqaLogitsINT8Runtime::generate(args);
-    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
-    if (!runtime) return;
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name, {.interleave = true}));
+    if (!kernel) return;
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int num_regs = 0, local_size = 0, max_blocks_per_cu = 0;
-        hgFuncGetAttribute(&num_regs, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel);
-        hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel);
-        max_blocks_per_cu = runtime->max_active_blocks(kNumThreads, smem_size);
+        lazy_hgFuncGetAttribute(&num_regs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
+        max_blocks_per_cu = kernel->max_active_blocks(kNumThreads, smem_size);
         printf("[sparse_mqa_logits_int8:]\n");
         printf("kNumHeads:32, kHeadDim:128, BLOCK_QH:%d", config.block_qh);
         if (is_paged)
@@ -515,7 +508,7 @@ static void launch_int8_sparse_mqa_logits_impl(
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        SparseMqaLogitsINT8Runtime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 }
 

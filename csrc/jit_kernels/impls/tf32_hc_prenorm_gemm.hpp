@@ -21,7 +21,7 @@
 using namespace deep_gemm_tf32_common;
 namespace deep_gemm {
 
-class Tf32HcPrenormGemmRuntime final : public LaunchRuntime<Tf32HcPrenormGemmRuntime> {
+class Tf32HcPrenormGemmRuntime final {
 public:
     struct LaunchInfo {
         uint32_t shape_n, shape_k;
@@ -48,11 +48,11 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         KernelArguments kernel_args;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/impls/tf32_hc_prenorm_gemm.cuh>
@@ -101,20 +101,18 @@ __global__ void {}(
             args.launch_info.fast_bf16_to_tf32, args.launch_info.kernel_variant, args.launch_info.kernel_name);
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_args.rhs, args.kernel_args.out,
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        jit->launch(kernel, args.launch_args, args.kernel_args.rhs, args.kernel_args.out,
                                     args.kernel_args.sqr_sum, args.kernel_args.lhs,
                                     args.kernel_args.num_tokens,
                                     args.kernel_args.ws, args.kernel_args.ws_s, args.kernel_args.counter);
     }
 };
 
-class Tf32HcRoundBRuntime final : public LaunchRuntime<Tf32HcRoundBRuntime> {
+class Tf32HcRoundBRuntime final {
 public:
-    struct Args { LaunchArgs launch_args; float* src; float* dst; uint32_t count; };
-    static std::string generate_impl(const Args&) {
+    struct Args { Jit::LaunchOptions launch_args; float* src; float* dst; uint32_t count; };
+    static std::string generate(const Args&) {
         return R"(
 #include <deep_gemm/impls/tf32_hc_prenorm_gemm.cuh>
 extern "C" __global__ void tf32_hc_round_b(const float* src, float* dst, uint32_t count) {
@@ -126,10 +124,8 @@ extern "C" __global__ void tf32_hc_round_b(const float* src, float* dst, uint32_
 }
 )";
     }
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.src, args.dst, args.count);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        jit->launch(kernel, args.launch_args, args.src, args.dst, args.count);
     }
 };
 
@@ -174,7 +170,7 @@ static void tf32_hc_prenorm_gemm(const torch::Tensor& lhs, const torch::Tensor& 
         std::unique_lock<std::mutex> lock(tf32_scratch_mutex, std::defer_lock);
         if (c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
             lock.lock();
-            auto& cache = tf32_scratch[deep_jit::ppu::current_context_key()];
+            auto& cache = tf32_scratch[deep_jit::hggc::current_context_key()];
             const auto stream = reinterpret_cast<uintptr_t>(current_stream());
             const auto it = std::find_if(cache.begin(), cache.end(),
                                          [&](const auto& entry) { return entry.first == stream; });
@@ -221,7 +217,7 @@ static void tf32_hc_prenorm_gemm(const torch::Tensor& lhs, const torch::Tensor& 
     };
 
     const auto& code = Tf32HcPrenormGemmRuntime::generate(args);
-    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name));
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -233,12 +229,12 @@ static void tf32_hc_prenorm_gemm(const torch::Tensor& lhs, const torch::Tensor& 
         if (kernel_variant & 1024u) {
             Tf32HcRoundBRuntime::Args pack_args{{dim3(ceil_div(n * k, 256)), dim3(256), 0}, rhs.data_ptr<float>(), rounded_b.data_ptr<float>(), uint32_t(n * k)};
             const auto& pack_code = Tf32HcRoundBRuntime::generate(pack_args);
-            const auto& pack_runtime = jit->compile("tf32_hc_round_b", pack_code, compiler_options("tf32_hc_round_b"));
+            const auto& pack_kernel = jit->compile("tf32_hc_round_b", pack_code, compiler_options("tf32_hc_round_b"));
             std::lock_guard<std::mutex> lock(tf32_round_b_submit_mutex);
-            Tf32HcRoundBRuntime::launch(pack_runtime, pack_args);
-            Tf32HcPrenormGemmRuntime::launch(runtime, args);
+            Tf32HcRoundBRuntime::launch(pack_kernel, pack_args);
+            Tf32HcPrenormGemmRuntime::launch(kernel, args);
         } else {
-            Tf32HcPrenormGemmRuntime::launch(runtime, args);
+            Tf32HcPrenormGemmRuntime::launch(kernel, args);
         }
     }
 

@@ -11,7 +11,7 @@ namespace deep_gemm::v41f_projection {
 
 struct ProjectionArgs {
     ProjectionPlan plan;
-    LaunchArgs launch_args;
+    Jit::LaunchOptions launch_args;
     int m;
     const void* x;
     const float* x_scale;
@@ -25,7 +25,7 @@ struct ProjectionArgs {
     void* y;
 };
 
-class Runtime final : public LaunchRuntime<Runtime> {
+class Runtime final {
 public:
     using Args = ProjectionArgs;
 
@@ -44,7 +44,7 @@ public:
             p.o_schedule == OSchedule::SplitRows, rows));
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return std::apply([](auto... config) {
             return fmt::format(R"(
 #include <deep_gemm/impls/v41f_wv_o_proj.cuh>
@@ -60,14 +60,13 @@ void v41f_wv_o_proj(int m, const void* x, const float* x_scale,
         }, compile_key(args));
     }
 
-    static int resident_blocks_per_cu(const CompiledKernel& kernel, const LaunchArgs& args) {
-        kernel->set_shared_memory(args.smem_size);
-        return kernel->max_active_blocks(args.block_dim.x, args.smem_size);
+    static int resident_blocks_per_cu(const CompiledKernel& kernel, const Jit::LaunchOptions& args) {
+        kernel->set_shared_memory(args.num_smem_bytes.value_or(0));
+        return kernel->max_active_blocks(args.block_dim->x, args.num_smem_bytes.value_or(0));
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         options.cooperative = true;
         jit->launch(kernel, options, args.m, args.x, args.x_scale,
             args.wv_weight, args.wv_scale, args.o_weight, args.o_scale,
@@ -76,7 +75,7 @@ void v41f_wv_o_proj(int m, const void* x, const float* x_scale,
 };
 
 inline void launch_projection(ProjectionArgs& args, int cus) {
-    const auto kernel = compile_cached<Runtime>("v41f_wv_o_proj", args);
+    const auto kernel = jit->compile_cached<Runtime>("v41f_wv_o_proj", args, CompilerTuning{.offline_reuse = true, .offline_boundary = true});
     if (!kernel) return;
     const int resident = Runtime::resident_blocks_per_cu(kernel, args.launch_args);
     TORCH_CHECK(resident > 0, "v41f_wv_o_proj: cooperative grid has no resident blocks");
@@ -92,7 +91,7 @@ inline void launch_projection(ProjectionArgs& args, int cus) {
                    "row_groups={}/{} prefetch_mask={} split_tail={}/{} row_fringe={} "
                    "balanced_o={} O_wide=[{}x{} warp={}x{} at_end={}] grouped_o_columns={} quant_row_threads={} packed_amax={} register_wv={} overlap_rows={} extra_wv_weight_stage={} stagger_o={} prefetch_register_o={} split_o_rows={}\n",
                    args.m, plan.tuned ? "tuned" : "general", tile(plan.wv), tile(plan.o),
-                   args.launch_args.grid_dim.x, plan.threads, plan.smem, resident, cus,
+                   args.launch_args.grid_dim->x, plan.threads, plan.smem, resident, cus,
                    plan.wv_group_rows, plan.o_group_rows, plan.prefetch_mask,
                    plan.split_wv_tail, plan.split_o_tail, plan.row_fringe, plan.o_wide.n != 0,
                    plan.o_wide.block_m != 0 ? plan.o_wide.block_m : plan.o.m,

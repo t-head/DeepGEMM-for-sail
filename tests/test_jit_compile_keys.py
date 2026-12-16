@@ -34,7 +34,7 @@ int check_change(const typename Runtime::Args& base, Change change,
                  const char* field, bool changes_source = true) {
     auto other = base;
     change(other);
-    const bool same_source = Runtime::generate_impl(base) == Runtime::generate_impl(other);
+    const bool same_source = Runtime::generate(base) == Runtime::generate(other);
     const bool same_key = Runtime::compile_key(base) == Runtime::compile_key(other);
     if (same_source == changes_source || same_key == changes_source)
         throw std::runtime_error(std::string(field) + ": expected " +
@@ -53,7 +53,7 @@ typename Runtime::Args dense_args() {
     return args;
 }
 
-// Shared fields still exercise each runtime's own compile_key and generate_impl.
+// Shared fields still exercise each runtime's own compile_key and generate.
 template <typename Runtime>
 int tile_checks(const typename Runtime::Args& args) {
     int count = 0;
@@ -129,7 +129,7 @@ int bf16_checks() {
         const std::string output = std::is_same_v<Output, float> ? "float" : "cutlass::bfloat16_t";
         const std::string tail = "GemmTypeTag, " + output + ", 1, false" +
             (WithC ? (prefetch ? ", true, true" : ", true") : "") + ">;";
-        if (Runtime::generate_impl(args).find(tail) == std::string::npos)
+        if (Runtime::generate(args).find(tail) == std::string::npos)
             throw std::runtime_error("Unexpected dense BF16 output/with-C/prefetch template arguments");
         ++count;
     }
@@ -171,13 +171,13 @@ int dual_b_checks() {
         a.kernel_params.low_scale = 0.5f; a.kernel_params.lda = 8192;
         a.kernel_params.ptr_A = reinterpret_cast<const cutlass::bfloat16_t*>(uintptr_t(0x1000));
         a.kernel_params.ptr_D = reinterpret_cast<Output*>(uintptr_t(0x2000));
-        a.launch_args.grid_dim = dim3(20); a.launch_args.smem_size = 65536;
+        a.launch_args.grid_dim = dim3(20); a.launch_args.num_smem_bytes = 65536;
     }, "dynamic dimensions, scale, strides, addresses and launch", false);
     args.launch_info.static_router = true;
     count += check_change<Runtime>(args, [](auto& a) { a.kernel_params.M += 1; }, "static M");
     count += check_change<Runtime>(args, [](auto& a) { a.kernel_params.N += 128; }, "static N");
     count += check_change<Runtime>(args, [](auto& a) { a.kernel_params.K += 64; }, "static K");
-    const auto source = Runtime::generate_impl(args);
+    const auto source = Runtime::generate(args);
     for (const char* fixed : {
         "using Pipeline = dual_b::PipelinePolicy<0, 0, 0, 0>;",
         "using Policy = dual_b::KernelPolicy<Pipeline, 0, 0, 0, 256, 384, 7168, 1, 1, 0, 0>;",
@@ -295,7 +295,7 @@ int dual_b_lut_checks(std::vector<std::string>* sources = nullptr) {
                 cfg->has(OneTile),cfg->k_order};
             args.kernel_params.M = key.m; args.kernel_params.N = key.n; args.kernel_params.K = key.k;
             if (sources) args.launch_info.kernel_name += std::to_string(sources->size());
-            const auto source = Runtime::generate_impl(args);
+            const auto source = Runtime::generate(args);
             const auto pipeline = fmt::format("dual_b::PipelinePolicy<{}, {}, {}, {}>",
                 int(cfg->has(EarlyG2S)), int(cfg->has(MmaS2ROverlap)),
                 int(cfg->has(StaticStages)), cfg->has(PackedStore) ? cfg->k_order : 0);
@@ -368,7 +368,7 @@ int fp4_checks() {
     info.num_groups = 1; info.n = 512; info.k = 512; info.n_expand = 1;
     info.gemm_type = "Normal"; info.kernel_name = "test_fp4";
     info.kernel_strategy = "Default";
-    args.launch_args.smem_size = 32768;
+    args.launch_args.num_smem_bytes = 32768;
     int count = tile_checks<Runtime>(args);
 #define CHECK_FP4(field, value) \
     count += check_change<Runtime>(args, [](auto& a) { a.launch_info.field = value; }, #field)
@@ -384,7 +384,7 @@ int fp4_checks() {
     CHECK_FP4(apply_swiglu_limit, true);
     CHECK_FP4(swizzle_b, true);
 #undef CHECK_FP4
-    count += check_change<Runtime>(args, [](auto& a) { a.launch_args.smem_size += 1024; }, "smem static_assert");
+    count += check_change<Runtime>(args, [](auto& a) { a.launch_args.num_smem_bytes.value() += 1024; }, "smem static_assert");
     count += check_change<Runtime>(args, [](auto& a) {
         a.launch_args.grid_dim = dim3(19, 1, 1);
         a.launch_args.block_dim = dim3(256, 1, 1);
@@ -428,7 +428,7 @@ int gemv_checks() {
     return count;
 }
 
-// The 810E runtimes use generated source as their JIT cache key.
+// Verify 810E code generation and the TSM shortcut key independently.
 void bf16_notsm_810e_checks() {
     using Element = cutlass::bfloat16_t;
     using Standard = BF16GemmCutlass3RuntimeT<Element>;
@@ -459,17 +459,17 @@ void bf16_notsm_810e_checks() {
     alignas(16) Element storage[4];
     auto args = make_args(storage);
     auto& output = args.kernel_params.with_tsm.collective_epilogue_params;
-    const auto standard = Standard::generate_impl(args);
+    const auto standard = Standard::generate(args);
     expect_epilogue(standard, notsm(false, true, true, true));
     output.ptr_D = storage + 2;
-    if (standard != Standard::generate_impl(args))
+    if (standard != Standard::generate(args))
         throw std::runtime_error("Aligned output addresses must share a JIT key");
     output.ptr_D = storage + 1;
-    expect_epilogue(Standard::generate_impl(args), notsm(false, true, true, false));
+    expect_epilogue(Standard::generate(args), notsm(false, true, true, false));
     output.ptr_D = storage;
     for (auto* stride : {&cute::get<0>(output.stride_D), &cute::get<2>(output.stride_D)}) {
         ++*stride;
-        expect_epilogue(Standard::generate_impl(args), notsm(false, true, true, false));
+        expect_epilogue(Standard::generate(args), notsm(false, true, true, false));
         --*stride;
     }
 
@@ -480,8 +480,26 @@ void bf16_notsm_810e_checks() {
         params.problem_shape = {m, n, k, 1};
         params.collective_epilogue_params.stride_D = {n, cute::Int<1>{}, int64_t(m) * n};
         custom.launch_args.grid_dim = dim3(ceil_div(n, 128), ceil_div(m, 64));
-        return Custom::generate_impl(custom);
+        return Custom::generate(custom);
     };
+    custom_source(64, 512, 128);
+    check_change<Custom>(custom, [](auto& a) {
+        a.kernel_params.with_tsm.problem_shape = {64, 640, 256, 1};
+    }, "equivalent N/K", false);
+    check_change<Custom>(custom, [](auto& a) { a.tileOrder = 1; }, "tile order");
+    check_change<Custom>(custom, [](auto& a) { a.peelFirstK = true; }, "peel first K");
+    check_change<Custom>(custom, [](auto& a) { a.unrollK = true; }, "unrolled K");
+    check_change<Custom>(custom, [](auto& a) { a.narrowNTail = true; }, "narrow N");
+    check_change<Custom>(custom, [](auto& a) { a.launch_args.num_smem_bytes = 8192; }, "storage");
+    check_change<Custom>(custom, [](auto& a) { --a.kernel_params.with_tsm.hw_info.cu_count; }, "CU budget");
+    check_change<Custom>(custom, [&](auto& a) {
+        a.kernel_params.with_tsm.collective_epilogue_params.ptr_D = storage + 1;
+    }, "output alignment");
+    check_change<Custom>(custom, [](auto& a) { a.launch_info.num_stages = 3; }, "stage count");
+    custom_source(127, 512, 128);
+    check_change<Custom>(custom, [](auto& a) {
+        a.launch_args.grid_dim = dim3(get_tensor_cu_count_810e());
+    }, "M tail grid coverage");
     if (custom_source(64, 512, 128) != custom_source(64, 640, 256))
         throw std::runtime_error("Equivalent custom N/K must share a JIT key");
     expect_epilogue(custom_source(127, 520, 128), notsm(false, false, false, true));
@@ -493,18 +511,24 @@ void bf16_notsm_810e_checks() {
     SplitK::Args split{make_args(partials)};
     // Eight BK32 tiles split three ways give the shortest partition two tiles (K=64).
     split.kernel_params.with_tsm.problem_shape = {64, 512, 256, 3};
-    expect_epilogue(SplitK::generate_impl(split), notsm(false, false, true, true));
+    check_change<SplitK>(split, [](auto& a) {
+        cute::get<3>(a.kernel_params.with_tsm.problem_shape) = 2;
+    }, "split count");
+    check_change<SplitK>(split, [](auto& a) {
+        cute::get<2>(a.kernel_params.with_tsm.problem_shape) = 288;
+    }, "minimum split K");
+    expect_epilogue(SplitK::generate(split), notsm(false, false, true, true));
     cute::get<2>(split.kernel_params.with_tsm.problem_shape) = 288;
-    expect_epilogue(SplitK::generate_impl(split), notsm(false, true, true, true));
+    expect_epilogue(SplitK::generate(split), notsm(false, true, true, true));
 
-    expect_epilogue(Direct::generate_impl(args), "CollectiveEpilogue_withTsm");
+    expect_epilogue(Direct::generate(args), "CollectiveEpilogue_withTsm");
     args.launch_info.gemm_type = "MGroupedContiguous";
-    expect_epilogue(Standard::generate_impl(args), "CollectiveEpilogue_withTsm");
+    expect_epilogue(Standard::generate(args), "CollectiveEpilogue_withTsm");
     args.launch_info.gemm_type = "Normal";
     args.launch_info.with_c = true;
     args.kernel_params = {.no_tsm = {}};
     args.kernel_params.no_tsm.problem_shape = {64, 512, 128, 1};
-    expect_epilogue(Standard::generate_impl(args), "GroupedBf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm, GroupedCStage, SHAPE_N>");
+    expect_epilogue(Standard::generate(args), "GroupedBf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm, GroupedCStage, SHAPE_N>");
 }
 } // namespace
 

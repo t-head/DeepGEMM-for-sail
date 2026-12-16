@@ -9,8 +9,8 @@ The migration follows [DeepGEMM 66081d4](https://github.com/deepseek-ai/DeepGEMM
 | `csrc/apis/config.hpp` and `csrc/python_api.cpp` | Initialize from the package path and optional SDK root, bind the runtime and preserve public configuration controls |
 | `csrc/runtime/jit.hpp` | Select a lazy DeepJIT runtime by PPU device and HGGC context ID. Compatible contexts share disk artifacts only. |
 | `csrc/runtime/runtime.hpp` | Manage compute budgets and acBLASLt resources |
-| `csrc/jit_kernels/impls/compiler_options.hpp` | Select per-operator tuning flags and optional specialization keys |
-| `third-party/deep_jit/include/deep_jit/backend/ppu` | Compile with HGCC or HGRTC, load HGBIN, manage kernel lifetime, launch attributes and streams |
+| `csrc/jit_kernels/impls/compiler_options.hpp` | Translate operator-selected tuning settings into ordered compiler flags |
+| `third-party/deep_jit/include/deep_jit/backend/hggc` | Compile with HGCC or HGRTC, load HGBIN, manage kernel lifetime, launch attributes and streams |
 | DeepJIT common headers | Parse includes, compute cache keys, manage memory and disk caches, schedule precompilation |
 
 ## Calling conventions
@@ -21,30 +21,32 @@ and hgobjdump without changing process environment variables. An explicit compil
 (`DG_JIT_HGCC_COMPILER` or `DG_HGCC_COMPILER`) still takes precedence for HGCC.
 Calling `_C.init(root)` again restores automatic SDK discovery for new runtime instances.
 An in-flight compile keeps its runtime alive while the GIL is released. Reinitialization
-changes subsequent lookups. A synchronous compile can finish on the previous runtime.
+invalidates W4A8 layout kernels, prepared plans and graph readiness for subsequent calls. Warm up again on the capture stream after reinitialization. A synchronous compile can finish on the previous runtime.
 
-Sail operators keep both source generation entry points. Implement `generate_impl(args)` as before. The inherited `generate(args)` forwards to it without prepending an include hash, since DeepJIT tracks header dependencies.
+Each operator defines `generate(args)` directly. Out-of-tree C++ generators that used `generate_impl` should rename that method. Python operator signatures are unchanged. DeepJIT hashes included headers and caches the resulting kernels.
 
-A simple operator uses `compile_and_launch`. Operators whose grid depends on residency compile first, query the compiled function and then call `Op::launch`. Prepared multi-kernel plans retain shared kernel handles. Always pass fresh tensor arguments and stream information at launch.
+Set the grid, block and shared memory with `Jit::LaunchOptions`. Each unset field inherits the runtime default. If no stream is selected, launch uses the current stream. DeepJIT checks compile-only mode before launching. Operators still guard host work that consumes results or prepares graph capture.
 
 ```cpp
-const auto kernel = jit->compile(tag, generate(args), compiler_options(tag));
-if (is_compile_only()) return;
-jit->launch(kernel, args.launch_args.options(), args.kernel_params);
+const auto owner = jit.get();
+const auto kernel = owner->compile(tag, Op::generate(args), CompilerTuning{}(*owner, tag));
+owner->launch(kernel, args.launch_args, args.kernel_params);
 ```
+
+The standalone HGGC backend uses `DJ_JIT_USE_RUNTIME_API`. Sail accepts the existing `DG_JIT_USE_RUNTIME_API` build flag and maps it at the integration boundary. Both names select the same optional loader.
 
 A dry run can return a null kernel. Check this before any resource query. Dry runs only compile variants reached without loading a function. For occupancy-driven fallback selection use synchronous warmup on the target device.
 
 ## Cache and warmup
 
 - The default cache root is `~/.dj`. Override it with `DG_JIT_CACHE_DIR`. The old Sail cache format is left untouched.
-- A committed entry contains `kernel.cu`, `kernel.hgbin`, `entry`, `meta.json` and `.committed` under `cache/<tag>.<digest>/`. The entry symbol is resolved before publishing the directory.
+- A committed entry contains `kernel.cu`, `kernel.hgbin`, `entry`, `meta.json` and `.committed` under `cache/<tag>.<digest>/`. The entry symbol is resolved before publishing the directory. A hit requires a nonempty binary and entry file, including in async precompilation. Missing artifacts trigger cache failover or an error.
 - The signature covers the checked-out ACTLIZE revision, compiler versions, effective compiler and target flags, generated source and transitive `deep_gemm/` headers. If ACTLIZE has no Git metadata, the build hashes its `include/` and `tools/` trees. Rebuild after switching ACTLIZE revisions and restart after editing headers.
 - For cache failover, provide colon-separated roots in `DG_JIT_CACHE_DIR`. `DJ_FS_TIMEOUT_MS` bounds each cache I/O task (default 10000 ms). A timed-out task can finish in the background while the caller tries the next root.
 - `DG_JIT_USE_HGRTC=1` selects HGRTC. MegaMHC uses HGCC. PPU1.5 compressed FP8 H8 MQA logits also use HGCC because SDK 2.2 HGRTC produced incorrect values for both 64- and 128-wide heads. `DG_JIT_DISABLE_PCH=1` disables HGRTC precompiled headers.
 - `deep_gemm.set_compile_mode(1)` compiles and loads synchronously while skipping JIT launches. Restore mode 0 before inference. A nonempty `HGGC_WARM_UP` also suppresses JIT launches, including the string `0`.
 - `DG_JIT_DRY_RUN=1 DG_JIT_COMPILE_THREADS=4` schedules asynchronous compilation. Use a separate worker process and let it exit normally. Check the logs and published artifacts before serving.
-- Operators with tested compile keys use `compile_cached<Op>(tag, args)` to skip source regeneration on a repeated specialization. This index stores weak kernel references and resets on a runtime change. `DG_JIT_DISABLE_SHORTCUT_CACHE=1` or `DG_JIT_DEBUG=1` bypasses it while keeping DeepJIT caches enabled.
+- Operators with tested compile keys use `jit->compile_cached<Op>(tag, args, CompilerTuning{})` to skip source regeneration on a repeated specialization. This index stores weak kernel references and resets on a runtime change. `DG_JIT_DISABLE_SHORTCUT_CACHE=1` or `DG_JIT_DEBUG=1` bypasses it while keeping DeepJIT caches enabled.
 
 ## Measuring asynchronous precompilation
 

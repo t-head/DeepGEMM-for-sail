@@ -183,6 +183,74 @@ def test_disk_hits_and_compiler_separation(tmp_path):
     assert any(v[-1] == 'HGRTC' for v in both.values())
 
 
+@pytest.mark.parametrize('missing', ['kernel.hgbin', 'entry'])
+def test_incomplete_precompile_cache(tmp_path, missing):
+    primary, fallback = tmp_path / 'primary', tmp_path / 'fallback'
+    first = run(primary, 'DG_JIT_DRY_RUN')
+    entry = primary / 'cache' / next(iter(first))
+    (entry / missing).unlink()
+    env = worker_env(os.pathsep.join(map(str, (primary, fallback))))
+    env.update(DG_JIT_DRY_RUN='1', DG_JIT_COMPILE_THREADS='2')
+    subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker'],
+                   env=env, check=True, timeout=180)
+    assert (entry / '.committed').exists()
+    replacement = fallback / 'cache' / entry.name
+    assert (replacement / '.committed').exists()
+    assert (replacement / missing).stat().st_size
+
+
+def test_w4a8_reinit(tmp_path):
+    import torch
+
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip('W4A8 requires PPU1.5')
+    subprocess.run([sys.executable, str(Path(__file__).resolve()), '--w4a8-reinit'],
+                   env=worker_env(tmp_path / 'first'), check=True, timeout=240)
+
+
+def w4a8_reinit_worker():
+    import deep_gemm as dg
+    import test_w4a8 as w4
+    import torch
+
+    torch.manual_seed(378)
+    # 128 groups require the separate computeBlockInfoKernel layout kernel.
+    problems = [w4._w4a8_nopad_problem([1] * 128, 256, 768),
+                w4._w4a8_nopad_problem([1024], 4096, 1024)]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    first = Path(os.environ['DG_JIT_CACHE_DIR'])
+    expected = set()
+    for root in (first, first.parent / 'second'):
+        if root != first:
+            os.environ['DG_JIT_CACHE_DIR'] = str(root)
+            dg._C.init(str(Path(dg.__file__).parent))
+        for _, _, out, call, reference, *_ in problems:
+            if root != first:
+                with pytest.raises(RuntimeError, match='must be warmed outside graph capture'):
+                    with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
+                        call()
+            with torch.cuda.stream(stream):
+                out.zero_()
+                call()
+            stream.synchronize()
+            assert w4.calc_diff(out, reference()) < .003
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                call()
+            out.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert w4.calc_diff(out, reference()) < .003
+        artifacts = {p.parent.name for p in (root / 'cache').glob('*/.committed')}
+        for tag in ('computeBlockInfoKernel', 'm_grouped_gemm_w4fa8_mma', 'fp8_grouped_deep_gemm_w4a8_streamed_core'):
+            assert any(name.startswith(tag + '.') for name in artifacts)
+        if root == first:
+            expected = artifacts
+        else:
+            assert expected <= artifacts
+
+
 def test_precompile_then_launch(tmp_path):
     prepared = run(tmp_path, 'DG_JIT_DRY_RUN')
     assert run(tmp_path) == prepared
@@ -277,6 +345,9 @@ def test_device_switch():
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--w4a8-reinit']:
+        w4a8_reinit_worker()
+        sys.exit(0)
     if sys.argv[1:] == ['--reinit']:
         reinit_worker()
         sys.exit(0)

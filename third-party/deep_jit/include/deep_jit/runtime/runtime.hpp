@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -64,6 +66,15 @@ public:
         }
     }
 
+    static void set_compile_mode(int mode) { compile_mode.store(mode); }
+    static int get_compile_mode() { return compile_mode.load(); }
+    bool is_compile_only() const {
+        if (is_precompiling() || get_compile_mode() == 1) return true;
+        if constexpr (requires { Backend::is_warming_up(); })
+            return Backend::is_warming_up();
+        return false;
+    }
+
     bool is_precompiling() const { return precompiler != nullptr; }
 
     std::shared_ptr<Kernel> compile(const std::string& name, const std::string& source, const CompilerOptions& override_options = {}) {
@@ -80,6 +91,30 @@ public:
         });
     }
 
+    // Only operators with a complete, stable specialization key opt in.
+    // Source generation and per-operator flags are both lazy on a hit.
+    template <class Op, class Args, class MakeOptions>
+    std::shared_ptr<Kernel> compile_cached(const std::string& name, const Args& args, MakeOptions make_options) {
+        const auto build = [&] { return compile(name, Op::generate(args), make_options(*this, name)); };
+        if (is_precompiling() || env.get<bool>("JIT_DISABLE_SHORTCUT_CACHE", false) ||
+            env.get<bool>("JIT_DEBUG", false))
+            return build();
+
+        using Key = std::pair<std::string, decltype(Op::compile_key(args))>;
+        static thread_local std::map<Key, std::weak_ptr<Kernel>> cache;
+        static thread_local uint64_t previous = 0;
+        if (previous != instance_id) {
+            cache.clear();
+            previous = instance_id;
+        }
+        Key key{name, Op::compile_key(args)};
+        if (auto it = cache.find(key); it != cache.end())
+            if (auto kernel = it->second.lock()) return kernel;
+        auto kernel = build();
+        cache.insert_or_assign(std::move(key), kernel);
+        return kernel;
+    }
+
     std::filesystem::path compile_without_load(const std::string& name, const std::string& source, const CompilerOptions& override_options = {}) {
         const auto options = default_compiler_options.override_with(override_options);
         return compile_impl<false>(name, source, cache_key(source, options), options);
@@ -92,8 +127,7 @@ public:
 
     template <typename... Args>
     void launch(const std::shared_ptr<Kernel>& kernel, const LaunchOptions& override_options, const Args&... args) {
-        if (precompiler)
-            return;
+        if (is_compile_only()) return;
         DJ_HOST_ASSERT(kernel != nullptr, "kernel must not be null");
         kernel->launch(default_launch_options.override_with(override_options), args...);
     }
@@ -107,6 +141,9 @@ public:
     }
 
 private:
+    inline static std::atomic<int> compile_mode{0};
+    inline static std::atomic<uint64_t> next_id{0};
+    const uint64_t instance_id = ++next_id;
     std::unique_ptr<Precompiler> precompiler;
 
     template <bool load>
@@ -115,7 +152,7 @@ private:
         [[maybe_unused]] GilScopedRelease gil_release;
         size_t first_root = 0;
         for (;;) {
-            auto entry = disk_cache.entry(name, key, first_root);
+            auto entry = disk_cache.entry<Backend>(name, key, first_root);
             try {
                 if (not entry.hit) {
                     backend.compile(source, entry.path, env, config, options);

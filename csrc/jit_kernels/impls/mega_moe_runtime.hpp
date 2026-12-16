@@ -15,16 +15,16 @@
 
 namespace deep_gemm::mega {
 
-class MegaMoESyncRuntime final : public LaunchRuntime<MegaMoESyncRuntime> {
+class MegaMoESyncRuntime final {
 public:
     static constexpr const char* kName = "mega_moe_scatter_sync";
     struct Args {
         int num_ranks;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         layout::MegaMoESignals* signals;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/mega_moe_sync.cuh>
 static void __instantiate_kernel() {{
@@ -35,9 +35,7 @@ static void __instantiate_kernel() {{
 
     static void compile_and_launch(const std::string& tag, const Args& args) {
         const auto kernel = jit->compile(tag, generate(args), compiler_options(tag));
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options();
-        jit->launch(kernel, options, args.signals);
+        jit->launch(kernel, args.launch_args, args.signals);
     }
 };
 
@@ -65,8 +63,8 @@ struct KernelResources {
     int stack_bytes;
 };
 
-static KernelResources get_kernel_resources(const CompiledKernel& runtime) {
-    const auto resources = runtime->resources();
+static KernelResources get_kernel_resources(const CompiledKernel& kernel) {
+    const auto resources = kernel->resources();
     return {resources.registers, resources.local_bytes};
 }
 
@@ -102,29 +100,29 @@ inline layout::SymBuffer<> make_sym_buffer(const torch::Tensor& buffer,
     return transport;
 }
 
-inline int get_kernel_occupancy(const CompiledKernel& runtime,
+inline int get_kernel_occupancy(const CompiledKernel& kernel,
                                 int threads, int dynamic_smem = 0) {
     // Occupancy must use the same dynamic shared-memory limit as launch.
-    runtime->set_shared_memory(dynamic_smem);
-    const int blocks = runtime->max_active_blocks(threads, dynamic_smem);
+    kernel->set_shared_memory(dynamic_smem);
+    const int blocks = kernel->max_active_blocks(threads, dynamic_smem);
     DG_HOST_ASSERT(blocks > 0);
     return blocks;
 }
 
 template <bool Int8>
-class MegaMoEDispatchPrepareRuntime final : public LaunchRuntime<MegaMoEDispatchPrepareRuntime<Int8>> {
+class MegaMoEDispatchPrepareRuntime final {
 public:
     static constexpr const char* kName = "mega_moe_dispatch_sync";
     using SchedulerArguments = sched::MegaMoESchedulerArgumentsT<std::conditional_t<Int8, float, uint16_t>>;
     struct Args {
         int hidden, intermediate, block_m, groups, ranks, topk;
         Stage1RoutePolicy routes;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         SchedulerArguments scheduler;
         uint32_t num_compute_ctas;
     };
 
-    static std::string generate_impl(const Args& a) {
+    static std::string generate(const Args& a) {
         return fmt::format(R"(
 #include <deep_gemm/impls/mega_moe_dispatch.cuh>
 using Kernel = deep_gemm::MegaMoEDispatchPrepare<{},{},{},{},{},{},{},{},{},static_cast<deep_gemm::Stage1RoutePolicy>({})>;
@@ -135,33 +133,31 @@ extern "C" __global__ __launch_bounds__({}) void mega_moe_dispatch_sync(
     Kernel::run(scheduler, smem, num_compute_ctas);
 }}
 )", Int8, a.hidden, a.intermediate, a.block_m, a.groups, a.ranks, a.topk,
-            a.launch_args.block_dim.x, a.launch_args.smem_size, static_cast<int>(a.routes),
-            sizeof(a.scheduler), a.launch_args.block_dim.x);
+            a.launch_args.block_dim->x, a.launch_args.num_smem_bytes.value_or(0), static_cast<int>(a.routes),
+            sizeof(a.scheduler), a.launch_args.block_dim->x);
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& a, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = a.launch_args.options(stream);
-        jit->launch(kernel, options, a.scheduler, a.num_compute_ctas);
+    static void launch(const CompiledKernel& kernel, const Args& a) {
+        jit->launch(kernel, a.launch_args, a.scheduler, a.num_compute_ctas);
     }
 };
 
 template <bool Int8>
 static void launch_dispatch_prepare(typename MegaMoEDispatchPrepareRuntime<Int8>::Args args) {
     using Runtime = MegaMoEDispatchPrepareRuntime<Int8>;
-    args.launch_args.smem_size = std::max(args.launch_args.smem_size,
+    args.launch_args.num_smem_bytes = std::max(args.launch_args.num_smem_bytes.value_or(0),
         expert_metadata_smem_bytes(args.groups, args.ranks));
-    const auto runtime = jit->compile(Runtime::kName, Runtime::generate(args), compiler_options(Runtime::kName));
-    Runtime::launch(runtime, args);
+    const auto kernel = jit->compile(Runtime::kName, Runtime::generate(args), compiler_options(Runtime::kName));
+    Runtime::launch(kernel, args);
 }
 
 template <bool Int8>
-class MegaMoEPreDispatchRuntime final : public LaunchRuntime<MegaMoEPreDispatchRuntime<Int8>> {
+class MegaMoEPreDispatchRuntime final {
 public:
     static constexpr const char* kName = "mega_moe_pre_dispatch";
     struct Args {
         int hidden, num_topk, num_experts;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         const void* hidden_states;
         const torch::Tensor& topk_idx;
         const float* topk_weights;
@@ -172,7 +168,7 @@ public:
         uint32_t num_tokens, capacity;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/mega_moe_pre_dispatch.cuh>
 using TopkIdx = {};
@@ -180,13 +176,11 @@ static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_pre_dispatch<{}, {}, {}, {}, TopkIdx, {}, {}>);
 }}
 )", args.topk_idx.scalar_type() == torch::kInt32 ? "int32_t" : "int64_t", Int8,
-    args.hidden, args.num_topk, args.num_experts, is_bf16x8_aligned(args.hidden_states), args.launch_args.block_dim.x);
+    args.hidden, args.num_topk, args.num_experts, is_bf16x8_aligned(args.hidden_states), args.launch_args.block_dim->x);
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.hidden_states, args.topk_idx.data_ptr(),
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        jit->launch(kernel, args.launch_args, args.hidden_states, args.topk_idx.data_ptr(),
                                             args.topk_weights, args.data, args.scales, args.ids, args.weights,
                                             args.num_tokens, args.capacity);
     }
@@ -204,11 +198,11 @@ static void mega_moe_pre_dispatch_impl(
         {dim3(1), dim3(threads), 0}, hidden_states.data_ptr(), topk_idx, topk_weights.data_ptr<float>(),
         data.data_ptr(), scales.data_ptr(), ids.data_ptr<int64_t>(), weights.data_ptr<float>(),
         static_cast<uint32_t>(hidden_states.size(0)), static_cast<uint32_t>(data.size(0))};
-    const auto runtime = jit->compile(Runtime::kName, Runtime::generate(args), compiler_options(Runtime::kName));
+    const auto kernel = jit->compile(Runtime::kName, Runtime::generate(args), compiler_options(Runtime::kName));
     constexpr uint32_t padding_routes_per_cta = 1024;
-    args.launch_args.grid_dim.x = args.num_tokens +
+    args.launch_args.grid_dim->x = args.num_tokens +
         ceil_div((args.capacity - args.num_tokens) * num_topk, padding_routes_per_cta);
-    Runtime::launch(runtime, args);
+    Runtime::launch(kernel, args);
 }
 
 template <class Scale, class BufferLayout>
@@ -247,10 +241,10 @@ inline MegaMoEGemmProfile gemm_profile(const char* data_type, int rows, int expe
 }
 
 template <typename Runtime>
-inline void launch_profiled(const CompiledKernel& runtime,
+inline void launch_profiled(const CompiledKernel& kernel,
                             const typename Runtime::Args& args, const MegaMoEGemmProfile& info) {
     if (!info.data_type) {
-        Runtime::launch(runtime, args);
+        Runtime::launch(kernel, args);
         return;
     }
     DgProfParam profile;
@@ -260,20 +254,20 @@ inline void launch_profiled(const CompiledKernel& runtime,
         profile.add_params("stage", args.kernel_name);
     }
     auto profiling_guard = deep_gemm::show_gemm_ut(profile);
-    Runtime::launch(runtime, args);
+    Runtime::launch(kernel, args);
 }
 
-inline void log_gemm(const CompiledKernel& runtime, const char* name,
-                     const LaunchArgs& launch, const MegaMoEGemmProfile& info, int blocks_per_sm) {
+inline void log_gemm(const CompiledKernel& kernel, const char* name,
+                     const Jit::LaunchOptions& launch, const MegaMoEGemmProfile& info, int blocks_per_sm) {
     if (!info.data_type || !get_env<int>("show_log", 0))
         return;
-    const auto [registers, stack_bytes] = get_kernel_resources(runtime);
+    const auto [registers, stack_bytes] = get_kernel_resources(kernel);
     const auto& tile = info.tile;
     printf("[%s] groups:%d problem:[%d,%d,%d] num_sms:%d blocks_per_sm:%d grid:%u\n"
            "tile:[%d,%d,%d] warp:[%d,%d] stages:%d smem:%d vreg:%d stack:%d\n",
         name, info.groups, info.m, info.n, info.k, tile.num_sms,
-        blocks_per_sm, launch.grid_dim.x, tile.block_m, tile.block_n, tile.block_k,
-        tile.warp_m, tile.warp_n, tile.num_stages, launch.smem_size, registers, stack_bytes);
+        blocks_per_sm, launch.grid_dim->x, tile.block_m, tile.block_n, tile.block_k,
+        tile.warp_m, tile.warp_n, tile.num_stages, launch.num_smem_bytes.value_or(0), registers, stack_bytes);
 }
 
 // Cooperative kernels compile their grid size into the barrier protocol.
@@ -281,27 +275,29 @@ inline void log_gemm(const CompiledKernel& runtime, const char* name,
 // OccupancyLimit is zero for a fixed grid and negative for uncapped occupancy.
 template <typename Runtime, bool Cooperative = false, int OccupancyLimit = 0>
 inline void launch_mega_moe_kernel(typename Runtime::Args args, const MegaMoEGemmProfile& info = {}) {
-    TORCH_CHECK(args.launch_args.grid_dim.x > 0 && args.launch_args.block_dim.x > 0 &&
-                    args.launch_args.block_dim.x <= 1024,
+    TORCH_CHECK(args.launch_args.grid_dim->x > 0 && args.launch_args.block_dim->x > 0 &&
+                    args.launch_args.block_dim->x <= 1024,
                 "invalid MegaMoE launch geometry");
-    TORCH_CHECK(args.launch_args.smem_size >= 0 && args.launch_args.smem_size <= 256 * 1024,
+    TORCH_CHECK(args.launch_args.num_smem_bytes.value_or(0) >= 0 && args.launch_args.num_smem_bytes.value_or(0) <= 256 * 1024,
                 "MegaMoE kernel exceeds shared-memory capacity");
     for (;;) {
-        const auto runtime = jit->compile(args.kernel_name, Runtime::generate(args), compiler_options(args.kernel_name));
-        if (!runtime) return;
-        const int occupancy = get_kernel_occupancy(runtime, args.launch_args.block_dim.x, args.launch_args.smem_size);
+        CompilerTuning tuning;
+        if constexpr (requires { Runtime::tuning; }) tuning = Runtime::tuning;
+        const auto kernel = jit->compile(args.kernel_name, Runtime::generate(args), compiler_options(args.kernel_name, tuning));
+        if (!kernel) return;
+        const int occupancy = get_kernel_occupancy(kernel, args.launch_args.block_dim->x, args.launch_args.num_smem_bytes.value_or(0));
         if constexpr (Cooperative) {
             const int resident = deep_gemm::runtime->get_prop()->multiProcessorCount * occupancy;
-            if (args.launch_args.grid_dim.x > static_cast<unsigned>(resident)) {
-                args.launch_args.grid_dim.x = resident;
+            if (args.launch_args.grid_dim->x > static_cast<unsigned>(resident)) {
+                args.launch_args.grid_dim->x = resident;
                 args.launch_info.num_ctas = resident;
                 continue;
             }
         } else if constexpr (OccupancyLimit != 0) {
-            args.launch_args.grid_dim.x *= OccupancyLimit < 0 ? occupancy : std::min(OccupancyLimit, occupancy);
+            args.launch_args.grid_dim->x *= OccupancyLimit < 0 ? occupancy : std::min(OccupancyLimit, occupancy);
         }
-        launch_profiled<Runtime>(runtime, args, info);
-        log_gemm(runtime, args.kernel_name, args.launch_args, info, occupancy);
+        launch_profiled<Runtime>(kernel, args, info);
+        log_gemm(kernel, args.kernel_name, args.launch_args, info, occupancy);
         return;
     }
 }

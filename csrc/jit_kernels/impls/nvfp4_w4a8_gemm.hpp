@@ -47,15 +47,15 @@ struct Routing {
 };
 
 template <typename Scheduler>
-class Runtime final : public LaunchRuntime<Runtime<Scheduler>> {
+class Runtime final {
 public:
     struct Args {
         LaunchInfo info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         Arguments<Scheduler> kernel_params;
     };
 
-    // Keep this key in sync with the inputs formatted by generate_impl.
+    // Keep this key in sync with the inputs formatted by generate.
     static auto compile_key(const Args& args) {
         const auto& i = args.info;
         const auto& c = i.tile;
@@ -66,7 +66,7 @@ public:
             i.smem, i.threads, i.name);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto& i = args.info;
         const auto& c = i.tile;
         return fmt::format(R"(
@@ -93,18 +93,13 @@ void {}(Kernel::Params params) {{
             sizeof(Arguments<Scheduler>), offsetof(Arguments<Scheduler>, scheduler),
             offsetof(Arguments<Scheduler>, ptr_a_scale), offsetof(Arguments<Scheduler>, ptr_b_scale), i.name);
     }
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
-    }
 };
 
 template <typename Scheduler>
 static void launch(const LaunchInfo& info, const Arguments<Scheduler>& params) {
     using R = Runtime<Scheduler>;
     typename R::Args args{info, {dim3(info.tile.num_sms), dim3(info.threads), info.smem}, params};
-    const auto compiled = compile_cached<R>(info.name, args);
+    const auto compiled = jit->compile_cached<R>(info.name, args, CompilerTuning{.sort_copy = true});
     if (!compiled) return;
     int device;
     DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&device));
@@ -122,7 +117,7 @@ static void launch(const LaunchInfo& info, const Arguments<Scheduler>& params) {
     const int occupancy = it->second;
     args.launch_args.grid_dim = dim3(info.tile.num_sms < 20 ? info.tile.num_sms
         : info.tile.num_sms * std::min(8, occupancy));
-    R::launch(compiled, args);
+    jit->launch(compiled, args.launch_args, args.kernel_params);
 }
 
 static void run(GemmType type, int expected_m, const torch::Tensor& a,

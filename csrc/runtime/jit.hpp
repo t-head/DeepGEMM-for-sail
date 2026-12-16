@@ -1,9 +1,11 @@
 #pragma once
 
-#include <atomic>
 #include <filesystem>
 #include <mutex>
-#include <deep_jit/backend/ppu/backend.hpp>
+#if defined(DG_JIT_USE_RUNTIME_API) && !defined(DJ_JIT_USE_RUNTIME_API)
+#define DJ_JIT_USE_RUNTIME_API
+#endif
+#include <deep_jit/backend/hggc/backend.hpp>
 
 #ifndef DG_ACTLIZE_REV
 #define DG_ACTLIZE_REV unknown
@@ -12,9 +14,9 @@
 
 namespace deep_gemm {
 
-using Jit = deep_jit::Runtime<deep_jit::PPU>;
+using Jit = deep_jit::Runtime<deep_jit::HGGC>;
 using CompiledKernel = std::shared_ptr<Jit::Kernel>;
-using JitContext = deep_jit::ppu::ContextKey;
+using JitContext = deep_jit::hggc::ContextKey;
 using LazyJit = deep_jit::LazyInit<Jit, JitContext>;
 inline LazyJit jit(nullptr);
 
@@ -29,7 +31,7 @@ inline void init_jit(const std::string& library_root_path, std::filesystem::path
     jit = LazyJit([config, sdk] {
         if (!sdk.empty()) return std::make_shared<Jit>(config, sdk);
         return std::make_shared<Jit>(config);
-    }, deep_jit::ppu::current_context_key);
+    }, deep_jit::hggc::current_context_key);
 }
 
 // The submitter may need to reacquire the GIL after a cold compilation.
@@ -45,37 +47,16 @@ inline std::unique_lock<std::mutex> lock_for_submission(std::mutex& mutex) {
 
 #undef DG_ACTLIZE_STRING
 
-inline std::atomic<int> compile_mode{0};
-inline void set_compile_mode(int mode) { compile_mode.store(mode); }
-inline int get_compile_mode() { return compile_mode.load(); }
+inline void set_compile_mode(int mode) { Jit::set_compile_mode(mode); }
+inline int get_compile_mode() { return Jit::get_compile_mode(); }
 
-inline bool is_compile_only() {
-    const char* warm = std::getenv("HGGC_WARM_UP");
-    return get_compile_mode() == 1 || (warm && *warm) || jit->is_precompiling();
-}
+// Only needed for host-side work that depends on results of a launch.
+inline bool is_compile_only() { return jit->is_compile_only(); }
 
-using deep_jit::ppu::driver::lazy_hgFuncGetAttribute;
-using deep_jit::ppu::driver::lazy_hgFuncSetAttribute;
+using deep_jit::hggc::driver::lazy_hgFuncGetAttribute;
+using deep_jit::hggc::driver::lazy_hgFuncSetAttribute;
 #if HGGC_VERSION >= 12010
-using deep_jit::ppu::driver::lazy_hgTensorMapEncodeTiled;
+using deep_jit::hggc::driver::lazy_hgTensorMapEncodeTiled;
 #endif
-
-// Preserve Sail's generate / generate_impl API. DeepJIT hashes the includes.
-template <typename Derived>
-struct LaunchRuntime {
-    template <typename Args>
-    static std::string generate(const Args& args) {
-        return Derived::generate_impl(args);
-    }
-};
-
-struct LaunchArgs {
-    dim3 grid_dim, block_dim;
-    int smem_size;
-
-    Jit::LaunchOptions options(std::optional<hggcStream_t> stream = {}) const {
-        return {grid_dim, block_dim, smem_size, stream};
-    }
-};
 
 }  // namespace deep_gemm

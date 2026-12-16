@@ -9,17 +9,17 @@
 
 namespace deep_gemm {
 
-class FP32GemmRuntime final : public LaunchRuntime<FP32GemmRuntime> {
+class FP32GemmRuntime final {
 public:
     struct Params { const float* a; const float* b; float* d; int m, n, k; };
     struct Args {
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         Params params;
         int n_per_warp, block_warps;
         bool vectorized;
         int static_m, static_n, static_k, unroll;
     };
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/fp32_gemm.cuh>
 extern "C" __global__ void fp32_gemm(deep_gemm::FP32GemmParams p) {{
@@ -30,9 +30,7 @@ extern "C" __global__ void fp32_gemm(deep_gemm::FP32GemmParams p) {{
     }
     static void compile_and_launch(const std::string& tag, const Args& args) {
         const auto kernel = jit->compile(tag, generate(args), compiler_options(tag));
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options();
-        jit->launch(kernel, options, args.params);
+        jit->launch(kernel, args.launch_args, args.params);
     }
 };
 

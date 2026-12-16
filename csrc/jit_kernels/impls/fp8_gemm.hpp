@@ -27,7 +27,7 @@
 using namespace deep_gemm_fp8_common;
 namespace deep_gemm {
 
-class ComputeBlockInfoKernelRuntime final : public LaunchRuntime<ComputeBlockInfoKernelRuntime> {
+class ComputeBlockInfoKernelRuntime final {
 public:
     struct ComputeBlockInfoArguments {
         const uint32_t* grouped_layout;
@@ -37,10 +37,10 @@ public:
 
     struct Args {
         ComputeBlockInfoArguments launch_attr_args;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
     };
 
-    static std::string generate_impl(const int BlockM) {
+    static std::string generate(const int BlockM) {
         return fmt::format(
             R"(
 extern "C"
@@ -116,15 +116,13 @@ __global__ void computeBlockInfoKernel(
             BlockM);
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.launch_attr_args.grouped_layout,
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        jit->launch(kernel, args.launch_args, args.launch_attr_args.grouped_layout,
                                             args.launch_attr_args.num_groups, args.launch_attr_args.block_m_info);
     }
 };
 
-class FP8GemmRuntime final : public LaunchRuntime<FP8GemmRuntime> {
+class FP8GemmRuntime final {
 public:
     using ScaleGranularityShape = cute::Shape<cute::_1, cute::_128, cute::_128>;
     using ScaleConfig =
@@ -208,7 +206,7 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         GemmKernelParams kernel_params;
     };
 
@@ -234,7 +232,7 @@ public:
                 hw_info,   args.scheduler, workspace,         args.signal};
     }
 
-    // Keep this key in sync with the arguments formatted by generate_impl below.
+    // Keep this key in sync with the arguments formatted by generate below.
     // PpuHwParams is an immutable process singleton, as is the generated include hash.
     static auto compile_key(const Args& args) {
         const auto& info = args.launch_info;
@@ -243,10 +241,10 @@ public:
                                info.block_m, info.block_n, info.block_k, info.num_groups,
                                info.warp_m, info.warp_n, info.num_stages, info.gemm_type,
                                info.kernel_strategy, info.enable_sbo_overlap,
-                               info.kernel_name, args.launch_args.smem_size);
+                               info.kernel_name, args.launch_args.num_smem_bytes.value_or(0));
     }
 
-    static std::string generate_impl(const Args& args, const char* header = "deep_gemm/impls/fp8_gemm.cuh",
+    static std::string generate(const Args& args, const char* header = "deep_gemm/impls/fp8_gemm.cuh",
                                      const char* kernel = "DeepGemmUniversal", const char* scale_n = "cute::_128") {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
@@ -400,13 +398,7 @@ __global__ void {12}(
             args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.num_stages, args.launch_info.gemm_type,
             args.launch_info.kernel_strategy, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_name,
             hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-            args.launch_args.smem_size, header, kernel, scale_n);
-    }
-
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
+            args.launch_args.num_smem_bytes.value_or(0), header, kernel, scale_n);
     }
 };
 
@@ -465,11 +457,10 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
                                      .launch_args = {grid, block, SMSIZE},
                                      .kernel_params = params};
 
-    const auto& runtime = compile_cached<FP8GemmRuntime>("fp8_deep_gemm", args);
-    if (!runtime) return;
-    const auto& kernel = runtime->kernel;
-    const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const auto& kernel = jit->compile_cached<FP8GemmRuntime>("fp8_deep_gemm", args, CompilerTuning{.interleave = true});
+    if (!kernel) return;
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
         dg_prof_params.set_params(GemmType::Normal, false, std::string("fp8"), kNumGroups, m, n, k, 0, nullptr,
@@ -477,19 +468,19 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP8GemmRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[DenseGemm_FP8:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-               args.launch_args.grid_dim.x);
+               args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n, block_k,
                warp_m, warp_n, block_k, num_stages);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n", int(SMSIZE), int(numRegs), int(localSize));

@@ -108,7 +108,7 @@ inline PackedStride packed_stride(int m_rows, int cols) {
 }
 
 template <MegaMoEPhaseKind Stage, Precision Quantization>
-class FP8MegaMoEGemmRuntime final : public LaunchRuntime<FP8MegaMoEGemmRuntime<Stage, Quantization>> {
+class FP8MegaMoEGemmRuntime final {
 public:
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -124,12 +124,14 @@ public:
     struct Args {
         const char* kernel_name;
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         Params kernel_params{};
         uint64_t routing_bytes = 0;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static constexpr CompilerTuning tuning{.interleave = kIsBlockwise, .reassign = kIsLinear1};
+
+    static std::string generate(const Args& args) {
         const auto& c = args.launch_info;
         if constexpr (kIsLinear1) {
             const auto& dispatch = c.dispatch;
@@ -153,7 +155,7 @@ static void __instantiate_kernel() {{
                     inputs.gemm2_metadata, dispatch.pull_ctas, int(args.kernel_params.activation_clamp >= 0),
                     c.master_experts, int(c.activation), c.metadata.block_m, dispatch.nmtpr, c.num_ctas, dispatch.num_experts,
                     dispatch.num_ranks, dispatch.num_topk, dispatch.token_bytes,
-                    args.routing_bytes, args.launch_args.smem_size);
+                    args.routing_bytes, args.launch_args.num_smem_bytes.value_or(0));
             } else {
                 return fmt::format(R"(
 #define DG_MOE_FAST_MATH {}
@@ -169,7 +171,7 @@ static void __instantiate_kernel() {{
                     dispatch.pull_group_size, c.metadata.block_m, c.metadata.valid_rows, dispatch.block_m, tile.block_k,
                     tile.block_n, c.n, tile.num_stages, tile.warp_m, tile.warp_n, dispatch.nmtpr,
                     c.num_ctas, dispatch.num_experts, dispatch.num_experts_per_rank, dispatch.num_ranks, dispatch.num_topk, dispatch.pull_ctas,
-                    dispatch.token_bytes, args.routing_bytes, args.launch_args.smem_size);
+                    dispatch.token_bytes, args.routing_bytes, args.launch_args.num_smem_bytes.value_or(0));
             }
         } else {
             if constexpr (kIsBlockwise) {
@@ -226,9 +228,8 @@ static void __instantiate_kernel() {{
         }
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         if constexpr (kIsLinear1) {
             const auto& p = args.kernel_params;
             if constexpr (kIsBlockwise) {
@@ -242,7 +243,7 @@ static void __instantiate_kernel() {{
             }
         } else {
             auto params = args.kernel_params;
-            params.hw_info = {0, static_cast<int>(args.launch_args.grid_dim.x)};
+            params.hw_info = {0, static_cast<int>(args.launch_args.grid_dim->x)};
             jit->launch(kernel, options, params);
         }
     }

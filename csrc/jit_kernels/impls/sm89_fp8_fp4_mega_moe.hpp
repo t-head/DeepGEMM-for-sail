@@ -46,7 +46,7 @@ struct FP8FP4Linear2Params {
 };
 
 template <MegaMoEPhaseKind Stage, GatedActivation Activation = GatedActivation::SwiGLU>
-class FP8FP4MegaMoEGemmRuntime final : public LaunchRuntime<FP8FP4MegaMoEGemmRuntime<Stage, Activation>> {
+class FP8FP4MegaMoEGemmRuntime final {
 public:
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -57,14 +57,14 @@ public:
     struct Args {
         const char* kernel_name;
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         Params kernel_params{};
         uint64_t routing_bytes = 0;
         int fused_topk = 0;
         ReduceConfig reduce_config{};
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto& c = args.launch_info;
         if constexpr (kIsLinear1) {
             const auto& dispatch = c.dispatch;
@@ -95,7 +95,7 @@ static void __instantiate_kernel() {{
                 inputs.input_scales, inputs.dispatched_tokens, inputs.dispatched_scales, inputs.gemm2_metadata,
                 dispatch.nmtpr, args.routing_bytes, c.work_batch, int(c.batch_decode),
                 c.batch_decode ? std::max(1, c.num_ctas / tile.num_sms) : 1,
-                args.launch_args.smem_size);
+                args.launch_args.num_smem_bytes.value_or(0));
         } else {
             const char* a_load = "Bulk";
             if (c.a_load == w4fa8::ALoadPolicy::Ring2)
@@ -114,14 +114,13 @@ static void __instantiate_kernel() {{
                 c.n, c.k, c.block_m, c.block_n, c.warp_m, c.warp_n, c.num_groups, c.num_stages,
                 c.fragment == w4fa8::FragmentPolicy::FullK ? "FullK" : "RollingK32",
                 a_load, c.num_threads, c.num_ranks,
-                args.launch_args.smem_size, args.fused_topk,
+                args.launch_args.num_smem_bytes.value_or(0), args.fused_topk,
                 args.reduce_config.column_splits, args.reduce_config.group_threads);
         }
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         const auto& p = args.kernel_params;
         if constexpr (kIsLinear1) {
             jit->launch(kernel, options,
@@ -204,17 +203,17 @@ inline void fp8_fp4_mega_moe_impl(
         auto args = make_fp8_fp4_linear1_args<kind>(
             l1_weights, l1_weights_replicas, base, buffer, sym_buffer, num_tokens,
             activation_clamp, activation_alpha, situ_beta, situ_linear_beta, config);
-        const auto runtime = jit->compile(args.kernel_name, Runtime::generate(args), compiler_options(args.kernel_name));
-        if (!runtime) return;
-        const int occupancy = get_kernel_occupancy(runtime, args.launch_args.block_dim.x, args.launch_args.smem_size);
+        const auto kernel = jit->compile(args.kernel_name, Runtime::generate(args), compiler_options(args.kernel_name));
+        if (!kernel) return;
+        const int occupancy = get_kernel_occupancy(kernel, args.launch_args.block_dim->x, args.launch_args.num_smem_bytes.value_or(0));
         const auto resident = static_cast<unsigned>(deep_gemm::runtime->get_prop()->multiProcessorCount * occupancy);
         // The dispatch barriers count gridDim.x, so the same binary can use any resident grid.
-        args.launch_args.grid_dim.x = std::min(args.launch_args.grid_dim.x, resident);
-        TORCH_CHECK(args.launch_args.grid_dim.x > static_cast<unsigned>(config.dispatch.pull_ctas),
+        args.launch_args.grid_dim->x = std::min(args.launch_args.grid_dim->x, resident);
+        TORCH_CHECK(args.launch_args.grid_dim->x > static_cast<unsigned>(config.dispatch.pull_ctas),
                     "W4A8 GEMM1 resident grid must leave at least one compute CTA after the pull CTAs");
         const auto profile = gemm_profile("w4fa8_mma", rows, configs.expected_m, config);
-        launch_profiled<Runtime>(runtime, args, profile);
-        log_gemm(runtime, args.kernel_name, args.launch_args, profile, occupancy);
+        launch_profiled<Runtime>(kernel, args, profile);
+        log_gemm(kernel, args.kernel_name, args.launch_args, profile, occupancy);
     };
     if (activation == GatedActivation::SiTU)
         launch_linear1(std::integral_constant<GatedActivation, GatedActivation::SiTU>{});

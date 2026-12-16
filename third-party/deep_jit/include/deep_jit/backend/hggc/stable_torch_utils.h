@@ -5,7 +5,7 @@
 #include <c10/cuda/CUDAStream.h>
 #endif
 
-namespace deep_jit::ppu {
+namespace deep_jit::hggc {
 
 inline hggcStream_t current_stream() {
 #if DJ_DISABLE_GIL
@@ -15,4 +15,4 @@ inline hggcStream_t current_stream() {
 #endif
 }
 
-}  // namespace deep_jit::ppu
+}  // namespace deep_jit::hggc

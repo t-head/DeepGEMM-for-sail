@@ -15,19 +15,19 @@ namespace deep_gemm::experimental {
 
 using ScaledTensor = std::pair<torch::Tensor, torch::Tensor>;
 
-class V41fQkvRowsRuntime final : public LaunchRuntime<V41fQkvRowsRuntime> {
+class V41fQkvRowsRuntime final {
 public:
     struct Args {
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         V41fQkvRowsArgs rows;
         bool use_fp32_rows;
     };
 
     static auto compile_key(const Args& args) {
-        return std::make_tuple(args.launch_args.block_dim.x, args.use_fp32_rows);
+        return std::make_tuple(args.launch_args.block_dim->x, args.use_fp32_rows);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto [threads, use_fp32_rows] = compile_key(args);
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu_v41f_qkv_lora.cuh>
@@ -37,12 +37,6 @@ void ppu_v41f_qkv_rows(deep_gemm::experimental::V41fQkvRowsArgs args) {{
     deep_gemm::experimental::v41f_qkv_rows<{}>(args);
 }}
 )", sizeof(V41fQkvRowsArgs), threads, use_fp32_rows);
-    }
-
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.rows);
     }
 };
 
@@ -61,10 +55,10 @@ inline V41fQkvRowsArgs make_v41f_qkv_rows_args(
             reciprocal};
 }
 
-inline void log_v41f_row_launch(const char* path, const CompiledKernel& kernel, const LaunchArgs& launch) {
+inline void log_v41f_row_launch(const char* path, const CompiledKernel& kernel, const Jit::LaunchOptions& launch) {
     const auto resources = kernel->resources();
     printf("[V41fQkvLora] %s grid:%u, threads:%u, SMSIZE:%d, vreg:%d, stack:%d\n",
-           path, launch.grid_dim.x, launch.block_dim.x, launch.smem_size, resources.registers, resources.local_bytes);
+           path, launch.grid_dim->x, launch.block_dim->x, launch.num_smem_bytes.value_or(0), resources.registers, resources.local_bytes);
 }
 
 inline void launch_v41f_qkv_rows(const V41fQkvRowsArgs& rows, bool use_fp32_rows) {
@@ -73,18 +67,18 @@ inline void launch_v41f_qkv_rows(const V41fQkvRowsArgs& rows, bool use_fp32_rows
     const V41fQkvRowsRuntime::Args args{
         {dim3(ceil_div<int64_t>(rows.m, kRowsPerCTA)), dim3(kThreads), 0}, rows, use_fp32_rows,
     };
-    const auto& runtime = compile_cached<V41fQkvRowsRuntime>("ppu_v41f_qkv_rows", args);
-    if (!runtime) return;
+    const auto& kernel = jit->compile_cached<V41fQkvRowsRuntime>("ppu_v41f_qkv_rows", args, CompilerTuning{});
+    if (!kernel) return;
     if (get_env<int>("show_log", 0))
-        log_v41f_row_launch("standalone rows", runtime, args.launch_args);
-    V41fQkvRowsRuntime::launch(runtime, args);
+        log_v41f_row_launch("standalone rows", kernel, args.launch_args);
+    jit->launch(kernel, args.launch_args, args.rows);
 }
 
 template <bool Cooperative>
-class V41fProjectionRuntime final : public LaunchRuntime<V41fProjectionRuntime<Cooperative>> {
+class V41fProjectionRuntime final {
 public:
     struct Args {
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         V41fProjectionArgs projection;
         V41fQkvRowsArgs rows;
         const V41fProjectionPlan& plan;
@@ -99,11 +93,11 @@ public:
         return std::make_tuple(args.n, args.k, bm, bn, bk, wm, wn, stages, schedule.m_blocks_per_group,
                                args.plan.dense_s2, schedule.pipeline != Pipeline::Standard,
                                schedule.pipeline == Pipeline::PrefetchAndFuseScaleStore,
-                               schedule.packed_scale_multiply, args.launch_args.block_dim.x, args.launch_args.smem_size,
+                               schedule.packed_scale_multiply, args.launch_args.block_dim->x, args.launch_args.num_smem_bytes.value_or(0),
                                Cooperative && args.use_fp32_rows);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto [n, k, bm, bn, bk, wm, wn, stages, groups, s2, prefetch, fuse_scale_store,
                     packed_scale_multiply, threads, smem, use_fp32_rows] = compile_key(args);
         auto code = fmt::format(R"(
@@ -149,9 +143,8 @@ void ppu_v41f_projection(V41fProjectionArgs projection) {{
         }
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         if constexpr (Cooperative) {
             options.cooperative = true;
             jit->launch(kernel, options, args.projection, args.rows);
@@ -176,19 +169,17 @@ inline void launch_v41f_projection(
         rows, plan, static_cast<int>(output.size(1)), static_cast<int>(input.first.size(1)), use_fp32_rows,
     };
     constexpr const char* name = Cooperative ? "ppu_v41f_projection_rows" : "ppu_v41f_projection";
-    const auto& runtime = compile_cached<Runtime>(name, args);
-    if (!runtime) return;
-    if (is_compile_only())
-        return;
+    const auto& kernel = jit->compile_cached<Runtime>(name, args, CompilerTuning{});
+    if (!kernel) return;
 
     // Occupancy must use the requested shared-memory limit on the first launch.
-    runtime->set_shared_memory(smem);
-    const int active = runtime->max_active_blocks(threads, smem);
+    kernel->set_shared_memory(smem);
+    const int active = kernel->max_active_blocks(threads, smem);
     TORCH_CHECK(active > 0, "v41f_qkv_lora projection has no resident blocks");
-    args.launch_args.grid_dim.x *= active;
+    args.launch_args.grid_dim->x *= active;
     if (get_env<int>("show_log", 0))
-        log_v41f_row_launch(name, runtime, args.launch_args);
-    Runtime::launch(runtime, args);
+        log_v41f_row_launch(name, kernel, args.launch_args);
+    Runtime::launch(kernel, args);
 }
 
 inline HgtxRangeGuard profile_v41f_qkv_lora(int m, int n, const torch::Tensor& cos_sin,

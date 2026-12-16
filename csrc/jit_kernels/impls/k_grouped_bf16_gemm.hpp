@@ -19,7 +19,7 @@
 
 namespace deep_gemm {
 
-class Bf16KGroupedRuntime final : public LaunchRuntime<Bf16KGroupedRuntime> {
+class Bf16KGroupedRuntime final {
 public:
     struct LaunchInfo {
         int shape_m, shape_n, num_groups;
@@ -32,11 +32,11 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         KGroupedGemmArgs kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/impls/k_grouped_bf16_gemm.cuh>
@@ -78,12 +78,6 @@ __global__ void {}(const KGroupedGemmArgs args) {{
             args.launch_info.kernel_name,
             args.launch_info.use_psum_layout ? "KGroupedContiguousWithPsumLayout" : "KGroupedContiguous");
     }
-
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
-    }
 };
 
 static void k_grouped_bf16_gemm_tn_contiguous_impl(
@@ -118,12 +112,12 @@ static void k_grouped_bf16_gemm_tn_contiguous_impl(
     };
 
     const auto& code = Bf16KGroupedRuntime::generate(args);
-    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
-    if (!runtime) return;
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    if (!kernel) return;
 
-    const int blocks_per_cu = runtime->max_active_blocks(block_size, smem_size);
+    const int blocks_per_cu = kernel->max_active_blocks(block_size, smem_size);
     DG_HOST_ASSERT(blocks_per_cu > 0 and "K-grouped tile exceeds the device's launch resources");
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -141,18 +135,18 @@ static void k_grouped_bf16_gemm_tn_contiguous_impl(
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        Bf16KGroupedRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     const char* p_env_params = std::getenv("show_log");
     if (p_env_params && std::isdigit(static_cast<unsigned char>(*p_env_params))) {
-        const auto resources = runtime->resources();
+        const auto resources = kernel->resources();
 
         std::printf("[KGroupedContiguous_BF16:]\n");
         std::printf("groups:%d, m:%d, n:%d, %s:%d, max_k_upper_bound:%d, use_psum_layout:%d\n",
                     num_groups, m, n, has_host_ks ? "sum_k" : "k_capacity", sum_k, max_k, use_psum_layout);
         std::printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%u, threads:%d\n",
-                    num_sms, blocks_per_cu, args.launch_args.grid_dim.x, block_size);
+                    num_sms, blocks_per_cu, args.launch_args.grid_dim->x, block_size);
         std::printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n",
                     block_m, block_n, block_k, warp_m, warp_n, block_k, num_stages);
         std::printf("dynamic_smem_bytes:%d, vreg:%d, local_size_bytes:%d\n", smem_size, resources.registers, resources.local_bytes);

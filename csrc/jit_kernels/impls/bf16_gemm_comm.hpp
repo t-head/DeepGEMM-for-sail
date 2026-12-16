@@ -10,7 +10,7 @@
 namespace deep_gemm::gemm_comm {
 enum class Bf16GemmRSPhase { Fused, PeerShard, LocalShard };
 
-template <class Native> class Bf16GemmRSRuntime final : public LaunchRuntime<Bf16GemmRSRuntime<Native>> {
+template <class Native> class Bf16GemmRSRuntime final {
   public:
     static constexpr const char* DataType = "bf16";
     static constexpr const char* QuantType = "non_quantized";
@@ -22,7 +22,7 @@ template <class Native> class Bf16GemmRSRuntime final : public LaunchRuntime<Bf1
     static auto compile_key(const Args &args) {
         if constexpr (std::is_same_v<Native, DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>>) {
             return std::make_tuple(Native::compile_key(args), args.m, args.n, args.k, args.rank, args.world, int(args.phase),
-                                   args.launch_args.smem_size, is_ppu1v5_device(), args.plan.shared_packets, args.plan.compact_min_m);
+                                   args.launch_args.num_smem_bytes.value_or(0), is_ppu1v5_device(), args.plan.shared_packets, args.plan.compact_min_m);
         } else {
             // The old-generation native BF16 runtime has no compile_key.
             const auto &i = args.launch_info;
@@ -31,20 +31,21 @@ template <class Native> class Bf16GemmRSRuntime final : public LaunchRuntime<Bf1
             return std::make_tuple(i.block_m, i.block_n, i.block_k, i.warp_m, i.warp_n, i.num_groups, i.num_stages,
                                    i.gemm_type, i.kernel_strategy, i.kernel_name, i.enable_sbo_overlap,
                                    cute::get<1>(shape), cute::get<2>(shape), args.m, args.n, args.k, args.rank,
-                                   args.world, args.launch_args.smem_size, is_ppu1v5_device(), args.plan.shared_packets, args.plan.compact_min_m);
+                                   args.world, args.launch_args.num_smem_bytes.value_or(0), is_ppu1v5_device(), args.plan.shared_packets, args.plan.compact_min_m);
         }
     }
 
-    static std::string generate_impl(const Args &args) {
+    static CompilerTuning tuning(const Args& args) { return {.prefer_mma = args.phase != Bf16GemmRSPhase::LocalShard}; }
+
+    static std::string generate(const Args &args) {
         const std::string phase = args.phase == Bf16GemmRSPhase::PeerShard ? "#define DG_BF16_RS_PEER_SHARD\n" :
             args.phase == Bf16GemmRSPhase::LocalShard ? "#define DG_BF16_RS_LOCAL_SHARD\n" : "";
         return phase + "#define DG_BF16_RS_SHARED_PACKETS " + std::to_string(args.plan.shared_packets) + "\n" +
                gemm_rs_defines(args, 0, args.plan.compact_min_m) +
-               Native::generate_impl(args, "deep_gemm/gemm_comm/bf16_gemm_comm.cuh", "gemm_comm::Bf16GemmRS");
+               Native::generate(args, "deep_gemm/gemm_comm/bf16_gemm_comm.cuh", "gemm_comm::Bf16GemmRS");
     }
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         options.cooperative = true;
         if constexpr (std::is_same_v<Native, DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>>) {
             const auto& p = args.kernel_params;
@@ -76,11 +77,11 @@ inline Bf16GemmRSLaunchPlan resolve_bf16_gemm_rs_launch(Bf16GemmRSCuteFreeRuntim
         local.phase = Bf16GemmRSPhase::LocalShard;
         local.launch_info.kernel_name = "bf16_gemm_rs_local_gemm";
         auto local_plan = resolve_gemm_rs_launch<Runtime>(std::move(local), tiles);
-        TORCH_CHECK(local_plan.args.launch_args.grid_dim.x > 0, "BF16 local GEMM cannot reside");
+        TORCH_CHECK(local_plan.args.launch_args.grid_dim->x > 0, "BF16 local GEMM cannot reside");
         return {resolve_gemm_rs_launch<Runtime>(std::move(producer), tiles), std::move(local_plan)};
     }
     auto launch = resolve_gemm_rs_launch<Runtime>(std::move(producer), tiles);
-    TORCH_CHECK(!launch.runtime || !launch.args.plan.nonpersistent || launch.args.launch_args.grid_dim.x == tiles,
+    TORCH_CHECK(!launch.kernel || !launch.args.plan.nonpersistent || launch.args.launch_args.grid_dim->x == tiles,
                 "BF16 GEMM/RS one-tile grid exceeds resident capacity");
     return {std::move(launch), std::nullopt};
 }

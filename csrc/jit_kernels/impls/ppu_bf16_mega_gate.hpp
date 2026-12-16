@@ -7,11 +7,11 @@
 
 namespace deep_gemm {
 
-class PPUMegaGateRuntime final : public LaunchRuntime<PPUMegaGateRuntime> {
+class PPUMegaGateRuntime final {
 public:
     struct Args {
         int hidden, aligned_experts, num_topk, num_split_k, block_experts, block_k, stages, warp_k;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         mega_gate_layout::KernelArgs kernel_args;
         bool cooperative = false;
         bool persistent = false;
@@ -22,7 +22,7 @@ public:
         bool round_logits_to_bf16 = false;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu_bf16_mega_gate.cuh>
 static_assert(sizeof(deep_gemm::mega_gate_layout::KernelArgs) == {}, "Mega Gate argument layout mismatch");
@@ -34,7 +34,7 @@ void ppu_bf16_mega_gate(deep_gemm::mega_gate_layout::KernelArgs args) {{
         static_cast<deep_gemm::mega_gate_layout::ScoreFunc>({}), {}
     >(args);
 }}
-)", sizeof(mega_gate_layout::KernelArgs), args.launch_args.block_dim.x, args.hidden, args.aligned_experts,
+)", sizeof(mega_gate_layout::KernelArgs), args.launch_args.block_dim->x, args.hidden, args.aligned_experts,
             args.num_split_k, args.num_topk, args.block_experts, args.block_k, args.stages, args.warp_k,
             args.block_tokens, args.warp_n, args.warp_m, args.cooperative, args.persistent,
             args.kernel_args.bias != nullptr, args.kernel_args.image_token_mask != nullptr,
@@ -44,16 +44,15 @@ void ppu_bf16_mega_gate(deep_gemm::mega_gate_layout::KernelArgs args) {{
             static_cast<int>(args.score), args.round_logits_to_bf16);
     }
 
-    static int resident_blocks_per_cu(const CompiledKernel& kernel, const LaunchArgs& args) {
+    static int resident_blocks_per_cu(const CompiledKernel& kernel, const Jit::LaunchOptions& args) {
         // Query the cooperative specialization itself: routing and warp layout
         // can change its register/shared-memory footprint.
-        kernel->set_shared_memory(args.smem_size);
-        return kernel->max_active_blocks(args.block_dim.x, args.smem_size);
+        kernel->set_shared_memory(args.num_smem_bytes.value_or(0));
+        return kernel->max_active_blocks(args.block_dim->x, args.num_smem_bytes.value_or(0));
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         options.cooperative = args.cooperative;
         jit->launch(kernel, options, args.kernel_args);
     }
@@ -130,7 +129,7 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
                           routing, tokens, hidden, experts, topk, use_shared_as_routed, num_shared_experts, scoring_func, true, round_logits_to_bf16);
         return;
     }
-    auto kernel = jit->compile("ppu_bf16_mega_gate", PPUMegaGateRuntime::generate(args), compiler_options("ppu_bf16_mega_gate"));
+    auto kernel = jit->compile("ppu_bf16_mega_gate", PPUMegaGateRuntime::generate(args), compiler_options("ppu_bf16_mega_gate", {.disable_simt = true}));
     if (!kernel) return;
     if (producers > 1) {
         const auto capacity_for_kernel = [&] {
@@ -141,7 +140,7 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
         int capacity = capacity_for_kernel();
         if (!args.persistent and launch_blocks > capacity) {
             args.persistent = true;
-            kernel = jit->compile("ppu_bf16_mega_gate", PPUMegaGateRuntime::generate(args), compiler_options("ppu_bf16_mega_gate"));
+            kernel = jit->compile("ppu_bf16_mega_gate", PPUMegaGateRuntime::generate(args), compiler_options("ppu_bf16_mega_gate", {.disable_simt = true}));
             capacity = capacity_for_kernel();
         }
         if (args.persistent) {
@@ -158,7 +157,7 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
                                  x.options().dtype(torch::kFloat));
     // Only resident groups need counters. The fused kernel initializes them
     // before a grid barrier, so every call and Graph replay starts safely.
-    auto barriers = torch::empty({args.persistent ? int64_t(args.launch_args.grid_dim.x) / producers : 0},
+    auto barriers = torch::empty({args.persistent ? int64_t(args.launch_args.grid_dim->x) / producers : 0},
                                  x.options().dtype(torch::kInt));
     args.kernel_args.scratch = scratch.data_ptr<float>();
     args.kernel_args.score_barriers = barriers.data_ptr<int>();

@@ -12,7 +12,7 @@
 
 namespace deep_gemm::mega {
 
-class BF16FP4MegaMoEPreDispatchRuntime final : public LaunchRuntime<BF16FP4MegaMoEPreDispatchRuntime> {
+class BF16FP4MegaMoEPreDispatchRuntime final {
 public:
     struct Params {
         void* hidden_states;
@@ -29,11 +29,13 @@ public:
     struct Args {
         const char* kernel_name;
         PreDispatchConfig launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         Params kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static constexpr CompilerTuning tuning{.sort_copy = true};
+
+    static std::string generate(const Args& args) {
         const auto& c = args.launch_info;
         return fmt::format(R"DGMEGA(#include <deep_gemm/impls/w4a16_mega_moe_pre_dispatch.cuh>
 using TopkIndex = {};
@@ -44,11 +46,9 @@ static void __instantiate_kernel() {{
             c.int32_indices ? "int32_t" : "int64_t", c.hidden, c.num_topk, c.block_threads);
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
         const auto& p = args.kernel_params;
-        jit->launch(kernel, options,
+        jit->launch(kernel, args.launch_args,
             p.hidden_states, p.topk_ids, p.topk_weights, p.staged_tokens,
             p.staged_topk_idx, p.staged_topk_weights, p.num_tokens, p.capacity, p.token_blocks,
             p.vector_size);
@@ -106,7 +106,7 @@ struct BF16FP4Linear2Params {
 };
 
 template <MegaMoEPhaseKind Stage>
-class BF16FP4MegaMoEGemmRuntime final : public LaunchRuntime<BF16FP4MegaMoEGemmRuntime<Stage>> {
+class BF16FP4MegaMoEGemmRuntime final {
 public:
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -117,12 +117,14 @@ public:
     struct Args {
         const char* kernel_name;
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         Params kernel_params{};
         uint64_t routing_bytes = 0;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static constexpr CompilerTuning tuning{.sort_copy = true};
+
+    static std::string generate(const Args& args) {
         const auto& info = args.launch_info;
         if constexpr (kIsLinear1) {
             const auto& dispatch = info.dispatch;
@@ -145,7 +147,7 @@ static void __instantiate_kernel() {{
                 dispatch.block_m, dispatch.num_topk, dispatch.nmtpr, dispatch.pull_ctas, dispatch.pull_group_size, dispatch.pull_slots,
                 inputs.dispatch.num_max_pool_tokens, inputs.input_tokens, inputs.topk_idx,
                 inputs.dispatched_tokens, inputs.gemm2_metadata, int(info.activation),
-                args.routing_bytes, args.launch_args.smem_size);
+                args.routing_bytes, args.launch_args.num_smem_bytes.value_or(0));
         } else {
             return fmt::format(R"(
 #include <deep_gemm/impls/sm89_bf16_fp4_mega_moe.cuh>
@@ -166,16 +168,15 @@ static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_bf16_fp4_mega_moe_l2<Builder>);
 }}
 )", info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n,
-                info.num_groups, info.num_stages, info.num_ranks, args.launch_args.smem_size,
+                info.num_groups, info.num_stages, info.num_ranks, args.launch_args.num_smem_bytes.value_or(0),
                 sizeof(Params), alignof(Params), offsetof(Params, ptr_b_replicas), offsetof(Params, ptr_d),
                 offsetof(Params, packed_src_info), offsetof(Params, sym_offsets), offsetof(Params, valid_m_rows),
                 offsetof(Params, rank_idx), offsetof(Params, num_max_tokens_per_rank), offsetof(Params, scheduler));
         }
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         const auto& p = args.kernel_params;
         if constexpr (kIsLinear1) {
             jit->launch(kernel, options,

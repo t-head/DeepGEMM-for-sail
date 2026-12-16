@@ -39,7 +39,7 @@ static bool is_810e_device() {
 // Keep the host stride type in sync with the generated device LayoutB.
 // Existing callers retain packed K-major B through the default specialization.
 template <typename ElementOutput, bool BIsMNMajor = false, bool ScalarNoC = false>
-class BF16GemmCutlass3RuntimeT final : public LaunchRuntime<BF16GemmCutlass3RuntimeT<ElementOutput, BIsMNMajor, ScalarNoC>> {
+class BF16GemmCutlass3RuntimeT final {
 public:
     using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
     using GemmProblemSize = cute::tuple<int32_t, int32_t, int32_t, int32_t>;
@@ -132,7 +132,7 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         GemmKernelParams kernel_params;
     };
 
@@ -180,7 +180,7 @@ public:
                        args.epilogueargs.callback.beta == (with_c ? 1.0f : 0.0f) &&
                        args.epilogueargs.callback.beta_ptr == nullptr);
 
-        // Keep the active Params layout in sync with generate_impl.
+        // Keep the active Params layout in sync with generate.
         // Initialize the selected union member directly to start its lifetime.
         if (with_c || is_ppu1v5_device()) {
             return KernelParams{.no_tsm = GemmKernelParamsT<EpilogueParamNoTsm>{
@@ -197,7 +197,7 @@ public:
         }
     }
 
-    static std::string generate_impl(const Args& args,
+    static std::string generate(const Args& args,
                                      const char* header = "deep_gemm/impls/bf16_gemm_cutlass3.cuh",
                                      const char* kernel = "cutlass::gemm::kernel::DeepGemmUniversal") {
         if (args.launch_info.with_c || is_ppu1v5_device()) {
@@ -381,18 +381,12 @@ __global__ void {12}(
             ScalarNoC ? "#include <deep_gemm/epilogue/bf16_scalar.cuh>\n" : "", header, kernel,
             info.stage_c ? "GroupedBf16CStage<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SHAPE_K>" : "void");
     }
-
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
-    }
 };
 
 using BF16GemmCutlass3Runtime = BF16GemmCutlass3RuntimeT<cutlass::bfloat16_t>;
 
 template <typename ElementOutput, bool WithC = false>
-class DenseBF16GemmCuteFreeRuntimeT final : public LaunchRuntime<DenseBF16GemmCuteFreeRuntimeT<ElementOutput, WithC>> {
+class DenseBF16GemmCuteFreeRuntimeT final {
 public:
     using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
     using GemmProblemSize = cute::tuple<int32_t, int32_t, int32_t, int32_t>;
@@ -471,7 +465,7 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         GemmKernelParams kernel_params;
     };
 
@@ -513,7 +507,7 @@ public:
             return key;
     }
 
-    static std::string generate_impl(const Args& args,
+    static std::string generate(const Args& args,
                                      const char* header = "deep_gemm/impls/bf16_gemm_cute_free.cuh",
                                      const char* kernel = "BF16GemmCuteFreeKernel") {
         const auto& info = args.launch_info;
@@ -555,12 +549,11 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
             info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
             WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "");
     }
-
 };
 
 // Only N/K/stages are compile-time; M stays runtime so varying prefill sizes
 // share one kernel per (N, K, stages).
-class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime> {
+class BF16BufferedOutputRuntime final {
 public:
     using Args = DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args;
     struct Params {
@@ -573,7 +566,7 @@ public:
         return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
             cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages);
     }
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/bf16_buffered_output.cuh>
 using Kernel = deep_gemm::BufferedBf16Kernel<{0}, {1}, {2}>;
@@ -596,7 +589,7 @@ __global__ void {3}(typename Kernel::Params params) {{
 // in deep_gemm/impls/gemv_dense.cuh -- the two PODs must stay field-for-field
 // identical (same convention as GemvRuntime::GemvtArgs vs gemvt.cuh), since the
 // kernel receives it by value.
-class DenseGemvRuntime final : public LaunchRuntime<DenseGemvRuntime> {
+class DenseGemvRuntime final {
 public:
     struct GemvDenseArgs {
         int N;
@@ -620,7 +613,7 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         GemvDenseArgs kernel_params;
     };
 
@@ -631,7 +624,7 @@ public:
                                info.staticK, info.pairLoad, info.persistent, info.staticK ? args.kernel_params.K : 0);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const bool is_m2 = args.launch_info.m == 2;
         const char* entry = is_m2 ? "gemv_dense_m2_kernel_impl" : "gemv_dense_kernel_impl";
         // m2 entry carries a trailing NPT template arg (1 or 2 W rows/thread); m1 has none.
@@ -668,12 +661,6 @@ void {}(const GemvDenseArgs args) {{
             args.launch_info.block_x, args.launch_info.block_y, args.launch_info.k_per_thread,
             npt_arg, args.launch_info.staticK ? "fixed_args" : "args",
             args.launch_info.persistent ? "__syncthreads(); }" : "");
-    }
-
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -726,9 +713,8 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
         .launch_args = {grid, block, 0},
         .kernel_params = params,
     };
-    const auto& runtime = compile_cached<DenseGemvRuntime>(kernel_name, args);
-    if (!runtime) return true;
-    const auto& kernel = runtime->kernel;
+    const auto& kernel = jit->compile_cached<DenseGemvRuntime>(kernel_name, args, CompilerTuning{});
+    if (!kernel) return true;
 
     static constexpr GemmType kGemmType = GemmType::Normal;
     DgProfParam dg_prof_params;
@@ -738,14 +724,14 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        DenseGemvRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[DenseGemm_BF16_GemV:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", 1, m, n, k);
@@ -904,7 +890,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         dim3 const block_cute_free = (block_m / warp_m) * (block_n / warp_n) * warps_k * 32;
         int smem_cute_free = SMSIZE;
 
-        // generate_impl only reads problem_shape (for IsAlignedN) + launch_info.
+        // generate only reads problem_shape (for IsAlignedN) + launch_info.
         const auto gemm_args = typename CuteRuntime::GemmArguments{
             .mode = cutlass::gemm::GemmUniversalMode::kGemm,
             .problem_shape = {m, n, k, 1},
@@ -944,10 +930,9 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             .kernel_params = params,
         };
 
-        auto runtime = compile_cached<CuteRuntime>(cute_free_kernel_name, args);
-        if (is_compile_only())
-            return;
-        auto kernel = runtime->kernel;
+        const auto owner = jit.get();
+        auto kernel = owner->compile_cached<CuteRuntime>(cute_free_kernel_name, args, CompilerTuning{.offline_mma = true});
+        if (!kernel) return;
 
         using CommonParams = deep_gemm::kernel::DenseGemmParams<cutlass::bfloat16_t, ElementOutput>;
         const CommonParams common{input_a, input_b, output, m, n, k, k, k, n, gemm_args.scheduler};
@@ -967,14 +952,14 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         }
         {
             auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-            jit->launch(runtime, {grid_cute_free, block_cute_free, smem_cute_free, stream}, hparams);
+            owner->launch(kernel, {grid_cute_free, block_cute_free, smem_cute_free, stream}, hparams);
         }
 
         char* pEnv_params = std::getenv("show_log");
         if (pEnv_params && isdigit(*pEnv_params)) {
             int numRegs = 0, localSize = 0;
-            hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-            hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+            lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+            lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
             printf("[DenseGemm_BF16_CuteFree:]\n");
             printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
@@ -1025,13 +1010,12 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             auto code = Runtime::generate(args);
             code += fmt::format("\nstatic_assert(deep_gemm::GemmKernel::SharedStorageSize <= {}, "
                                 "\"BF16 dense launch storage is too small\");\n", smem_size);
-            const auto& runtime = jit->compile("bf16_deep_gemm", code, compiler_options("bf16_deep_gemm"));
-            if (!runtime) return;
-            const auto& kernel = runtime->kernel;
-            const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block.x, smem_size);
-            args.launch_args.grid_dim.x *= blocks_per_cu;
+            const auto& kernel = jit->compile("bf16_deep_gemm", code, compiler_options("bf16_deep_gemm"));
+            if (!kernel) return;
+            const int blocks_per_cu = kernel->max_active_blocks(block.x, smem_size);
+            args.launch_args.grid_dim->x *= blocks_per_cu;
             if (args.launch_info.denseS2Opt && num_sms_new < get_tensor_cu_count_810e())
-                args.launch_args.grid_dim.x = num_sms_new;
+                args.launch_args.grid_dim->x = num_sms_new;
             DgProfParam dg_prof_params;
             if (deep_gemm::profiling_enabled()) {
                 dg_prof_params.set_params(kGemmType, false, std::string("bf16"), kNumGroups, m, n, k, 0, grouped_layout,
@@ -1039,19 +1023,19 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             }
             {
                 auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-                Runtime::launch(runtime, args);
+                jit->launch(kernel, args.launch_args, args.kernel_params);
             }
 
             char* pEnv_params = std::getenv("show_log");
             if (pEnv_params && isdigit(*pEnv_params)) {
                 int numRegs = 0, localSize = 0;
-                hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-                hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+                lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+                lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
                 printf("[DenseGemm_BF16:]\n");
                 printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
                 printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-                       args.launch_args.grid_dim.x);
+                       args.launch_args.grid_dim->x);
                 printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n, block_k,
                        warp_m, warp_n, block_k, num_stages);
                 printf("SMSIZE:%d, vreg:%d, stack:%d\n",smem_size, int(numRegs), int(localSize));
@@ -1077,8 +1061,8 @@ static void show_bf16_gemm_launch_810e(const Args& args, int m, int n, int k, in
     printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d], num_stages:%d\n",
            tile.block_m, tile.block_n, tile.block_k, tile.warp_m, tile.warp_n, tile.num_stages);
     printf("num_sms:%d, grid:[%u, %u, %u], block:[%u, %u, %u], SMSIZE:%d\n",
-           numSms, launch.grid_dim.x, launch.grid_dim.y, launch.grid_dim.z,
-           launch.block_dim.x, launch.block_dim.y, launch.block_dim.z, launch.smem_size);
+           numSms, launch.grid_dim->x, launch.grid_dim->y, launch.grid_dim->z,
+           launch.block_dim->x, launch.block_dim->y, launch.block_dim->z, launch.num_smem_bytes.value_or(0));
 }
 
 // N=1 is the transpose of a one-row GEMV, and the output has the same physical
@@ -1100,24 +1084,24 @@ static bool gemv_dense_bf16_810e(const torch::Tensor& a, const torch::Tensor& b,
         {dim3(ceil_div(m, by)), dim3(bx, by), 0},
         {m, k, b.data_ptr(), a.data_ptr(), d.data_ptr(), k}};
     if (is810e && deep_gemm::runtime->get_num_simt_sms() < deep_gemm::runtime->get_prop()->multiProcessorCount &&
-        args.launch_args.grid_dim.x > unsigned(deep_gemm::runtime->get_num_simt_sms())) {
+        args.launch_args.grid_dim->x > unsigned(deep_gemm::runtime->get_num_simt_sms())) {
         args.launch_info.persistent = true;
-        args.launch_args.grid_dim.x = deep_gemm::runtime->get_num_simt_sms();
+        args.launch_args.grid_dim->x = deep_gemm::runtime->get_num_simt_sms();
     }
     auto code = DenseGemvRuntime::generate(args);
-    auto runtime = jit->compile(name, code, compiler_options(name));
+    auto kernel = jit->compile(name, code, compiler_options(name));
     DgProfParam params;
     if (profiling_enabled())
         params.set_params(GemmType::Normal, false, fp32 ? "bf16_bf16_fp32" : "bf16",
                           1, m, 1, k, 0, nullptr, current_stream());
     auto profilingGuard = show_gemm_ut(params);
-    DenseGemvRuntime::launch(runtime, args);
+    jit->launch(kernel, args.launch_args, args.kernel_params);
     const char* show_log = std::getenv("show_log");
     if (show_log && isdigit(*show_log)) {
         printf("[DenseGemm_BF16_GemV:]\n");
         printf("group:1, problem:[%d, 1, %d], kernel:%s\n", m, k, name.c_str());
         printf("BlockX:%d, BlockY:%d, k_per_thread:%d, num_sms:%d, threadblock_count:%u\n",
-               bx, by, unroll, deep_gemm::runtime->get_num_simt_sms(), args.launch_args.grid_dim.x);
+               bx, by, unroll, deep_gemm::runtime->get_num_simt_sms(), args.launch_args.grid_dim->x);
     }
     return true;
 }
@@ -1130,11 +1114,11 @@ static void replace_bf16_gemm_source(std::string& code, const std::string& befor
 }
 
 template <typename Output>
-class BF16GemmDirectRuntime810ET final : public LaunchRuntime<BF16GemmDirectRuntime810ET<Output>> {
+class BF16GemmDirectRuntime810ET final {
 public:
     using Base = BF16GemmCutlass3RuntimeT<Output>;
     using Args = typename Base::Args;
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         // Direct stores its own output. The unused standard scheduler has fixed N/K for JIT reuse.
         const auto& params = args.kernel_params.with_tsm;
         auto code = Base::generate_source(args.launch_info, 128, 128, sizeof(params), "CollectiveEpilogue_withTsm");
@@ -1146,19 +1130,14 @@ public:
                 splits, args.kernel_params.with_tsm.hw_info.cu_count < get_tensor_cu_count_810e() ? "true" : "false"));
         return code;
     }
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
-    }
 };
 
 template <typename Output>
-class BF16GemmSplitKReduceRuntime810ET final : public LaunchRuntime<BF16GemmSplitKReduceRuntime810ET<Output>> {
+class BF16GemmSplitKReduceRuntime810ET final {
 public:
     struct Params { const float* partial; void* d; int64_t count; };
-    struct Args { LaunchArgs launch_args; Params params; int splits; };
-    static LaunchArgs launch_args(int64_t count) {
+    struct Args { Jit::LaunchOptions launch_args; Params params; int splits; };
+    static Jit::LaunchOptions launch_args(int64_t count) {
         const int sms = deep_gemm::runtime->get_num_simt_sms();
         TORCH_CHECK(sms > 0, "810E split-K reduction requires a positive CU budget");
         const auto prop = deep_gemm::runtime->get_prop();
@@ -1171,18 +1150,13 @@ public:
                     "810E split-K reduction exceeds grid.x limit");
         return {dim3(static_cast<unsigned int>(blocks)), dim3(threads), 0};
     }
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/bf16_gemm_cutlass3.cuh>
 extern "C" __global__ void bf16_gemm_split_k_reduce_810e(deep_gemm::BF16GemmSplitKReduceParams810E p) {{
     deep_gemm::bf16_gemm_split_k_reduce_impl_810e<{}, {}>(p);
 }}
 )", std::is_same_v<Output, float> ? "float" : "__ppu_bfloat16", args.splits);
-    }
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.params);
     }
 };
 
@@ -1230,8 +1204,8 @@ static void bf16_gemm_direct_810e(const torch::Tensor& a, const torch::Tensor& b
         args.launch_args.grid_dim = dim3(std::min<int64_t>(get_num_tensor_sms_810e(), tiles));
     }
     auto code = Runtime::generate(args);
-    auto runtime = jit->compile("bf16_gemm_direct_810e", code, compiler_options("bf16_gemm_direct_810e"));
-    Runtime::launch(runtime, args);
+    auto kernel = jit->compile("bf16_gemm_direct_810e", code, compiler_options("bf16_gemm_direct_810e"));
+    jit->launch(kernel, args.launch_args, args.kernel_params);
     show_bf16_gemm_launch_810e(args, m, n, k, get_num_tensor_sms_810e());
     if (splits > 1) {
         using Reduce = BF16GemmSplitKReduceRuntime810ET<Output>;
@@ -1240,8 +1214,8 @@ static void bf16_gemm_direct_810e(const torch::Tensor& a, const torch::Tensor& b
             Reduce::launch_args(count),
             {workspace.data_ptr<float>(), output, count}, splits};
         auto reduceCode = Reduce::generate(reduceArgs);
-        auto reduceRuntime = jit->compile("bf16_gemm_split_k_reduce_810e", reduceCode, compiler_options("bf16_gemm_split_k_reduce_810e"));
-        Reduce::launch(reduceRuntime, reduceArgs);
+        auto reduce_kernel = jit->compile("bf16_gemm_split_k_reduce_810e", reduceCode, compiler_options("bf16_gemm_split_k_reduce_810e"));
+        jit->launch(reduce_kernel, reduceArgs.launch_args, reduceArgs.params);
     }
 }
 
@@ -1257,7 +1231,7 @@ static void check_bf16_gemm_grid_810e(const dim3& grid) {
 }
 
 template <typename Output, bool SplitK>
-class BF16GemmTsmRuntime810ET final : public LaunchRuntime<BF16GemmTsmRuntime810ET<Output, SplitK>> {
+class BF16GemmTsmRuntime810ET final {
 public:
     using Base = BF16GemmCutlass3RuntimeT<Output>;
     // Host-only scheduling options stay outside device Params. Code generation
@@ -1268,16 +1242,35 @@ public:
         bool unrollK = false;
         bool narrowNTail = false;
     };
-    static std::string generate_impl(const Args& args) {
+    // Keep the effective epilogue (including output alignment and grid
+    // coverage) in the key. Equivalent N/K shapes share the same code.
+    static std::string epilogue(const Args& args) {
         const auto& params = args.kernel_params.with_tsm;
         const int k = cute::get<2>(params.problem_shape), bk = args.launch_info.block_k;
         const int splits = SplitK ? cute::get<3>(params.problem_shape) : 1;
         const int min_k = SplitK ? (k / bk / splits) * bk : k;
-        const auto grid = args.launch_args.grid_dim;
-        const bool grid_covers_tensor_cus = !SplitK && uint64_t(grid.x) * grid.y * grid.z >= get_tensor_cu_count_810e();
+        const auto grid = *args.launch_args.grid_dim;
+        const bool covers = !SplitK && uint64_t(grid.x) * grid.y * grid.z >= get_tensor_cu_count_810e();
+        return Base::get_evt_epilogue_type(args, min_k, covers);
+    }
+
+    static auto compile_key(const Args& args) {
+        const auto& info = args.launch_info;
+        const auto& params = args.kernel_params.with_tsm;
+        return std::make_tuple(info.block_m, info.block_n, info.block_k, info.num_groups,
+            info.warp_m, info.warp_n, info.num_stages, info.gemm_type, info.kernel_strategy,
+            info.enable_sbo_overlap, info.kernel_name, info.denseS2Opt, info.stage_c, epilogue(args),
+            args.tileOrder, args.peelFirstK, args.narrowNTail, args.launch_args.num_smem_bytes.value_or(0),
+            SplitK ? cute::get<3>(params.problem_shape) : 1, args.unrollK ? cute::get<2>(params.problem_shape) : 0,
+            params.hw_info.cu_count < get_tensor_cu_count_810e());
+    }
+
+    static std::string generate(const Args& args) {
+        const auto& params = args.kernel_params.with_tsm;
+        const int k = cute::get<2>(params.problem_shape), bk = args.launch_info.block_k;
+        const int splits = SplitK ? cute::get<3>(params.problem_shape) : 1;
         // Only the unused standard scheduler gets fixed N/K. The epilogue sees the real shape.
-        auto code = Base::generate_source(args.launch_info, 128, 128, sizeof(params),
-                                          Base::get_evt_epilogue_type(args, min_k, grid_covers_tensor_cus));
+        auto code = Base::generate_source(args.launch_info, 128, 128, sizeof(params), epilogue(args));
         auto kernelType = fmt::format("BF16GemmTsmKernel810E<{}, CollectiveEpilogue, {}, {}, {}, {}, {}>",
                                       fmt::format("deep_gemm::BF16GemmMainloop810E<CollectiveMainloop, {}, {}>",
                                                   args.peelFirstK ? "true" : "false",
@@ -1311,13 +1304,8 @@ extern "C")");
         }
         replace_bf16_gemm_source(code, "GemmKernel op;\n  op(params, smem);",
             fmt::format("static_assert(GemmKernel::SharedStorageSize <= {}, \"810E TSM launch storage is too small\");\n"
-                        "  {} op;\n  op(params, smem);", args.launch_args.smem_size, kernelType));
+                        "  {} op;\n  op(params, smem);", args.launch_args.num_smem_bytes.value_or(0), kernelType));
         return code;
-    }
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -1397,10 +1385,10 @@ static void bf16_gemm_tsm_impl_810e(const torch::Tensor& a, const torch::Tensor&
         const int64_t tiles = int64_t(ceil_div(m, bm)) * ceil_div(n, bn) * groups;
         args.launch_args.grid_dim = dim3(std::min<int64_t>(sms, tiles));
     }
-    check_bf16_gemm_grid_810e(args.launch_args.grid_dim);
-    auto code = Runtime::generate(args);
-    auto runtime = jit->compile(name, code, compiler_options(name));
-    Runtime::launch(runtime, args);
+    check_bf16_gemm_grid_810e(*args.launch_args.grid_dim);
+    const auto owner = jit.get();
+    auto kernel = owner->compile_cached<Runtime>(name, args, CompilerTuning{});
+    owner->launch(kernel, args.launch_args, args.kernel_params);
     show_bf16_gemm_launch_810e(args, m, n, k, sms);
 }
 
@@ -1442,8 +1430,8 @@ static void bf16_gemm_tsm_810e(const torch::Tensor& a, const torch::Tensor& b, c
     typename Reduce::Args args{Reduce::launch_args(count),
                               {partial.data_ptr<float>(), d.data_ptr(), count}, splits};
     auto code = Reduce::generate(args);
-    auto runtime = jit->compile("bf16_gemm_split_k_reduce_810e", code, compiler_options("bf16_gemm_split_k_reduce_810e"));
-    Reduce::launch(runtime, args);
+    auto kernel = jit->compile("bf16_gemm_split_k_reduce_810e", code, compiler_options("bf16_gemm_split_k_reduce_810e"));
+    jit->launch(kernel, args.launch_args, args.params);
 }
 
 template <typename Output>
@@ -1557,7 +1545,7 @@ static void bf16_gemm_810e(const torch::Tensor& a, const torch::Tensor& b, const
         bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs);
 }
 
-class BF16GemmEpilogueRuntime final : public LaunchRuntime<BF16GemmEpilogueRuntime> {
+class BF16GemmEpilogueRuntime final {
 public:
     struct Params {
         const float* product;
@@ -1565,8 +1553,8 @@ public:
         void* d;
         int64_t count, n, cStride;
     };
-    struct Args { LaunchArgs launch_args; Params params; bool fp32; };
-    static std::string generate_impl(const Args& args) {
+    struct Args { Jit::LaunchOptions launch_args; Params params; bool fp32; };
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/bf16_gemm_cutlass3.cuh>
 static_assert(sizeof(deep_gemm::BF16GemmEpilogueParams) == {});
@@ -1575,11 +1563,6 @@ extern "C" __global__ void bf16_gemm_epilogue(deep_gemm::BF16GemmEpilogueParams 
 }}
 )", sizeof(Params), args.fp32 ? "float" : "__ppu_bfloat16",
             args.params.product != nullptr, args.params.c != nullptr);
-    }
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.params);
     }
 };
 
@@ -1602,8 +1585,8 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
         {product, c ? c->data_ptr() : nullptr, d.data_ptr(), d.numel(), d.size(1), c ? c->stride(0) : 0},
         d.scalar_type() == torch::kFloat};
     const auto code = BF16GemmEpilogueRuntime::generate(args);
-    const auto runtime = jit->compile("bf16_gemm_epilogue", code, compiler_options("bf16_gemm_epilogue"));
-    BF16GemmEpilogueRuntime::launch(runtime, args);
+    const auto kernel = jit->compile("bf16_gemm_epilogue", code, compiler_options("bf16_gemm_epilogue"));
+    jit->launch(kernel, args.launch_args, args.params);
     if (get_env<int>("show_log"))
         printf("[DenseGemm_BF16_Epilogue:] num_sms:%d, threadblock_count:%d\n", sms, blocks);
     return true;
@@ -1634,8 +1617,9 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
     args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
         "bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
     args.kernel_params.problem_shape = {m,n,k,1};
-    auto runtime = compile_cached<Runtime>(args.launch_info.kernel_name, args);
-    if (is_compile_only()) return true;
+    const auto owner = jit.get();
+    auto kernel = owner->compile_cached<Runtime>(args.launch_info.kernel_name, args, CompilerTuning{.offline_mma = true});
+    if (!kernel) return true;
     const auto stream = current_stream();
     const int smem = stages * 512 * 64 * sizeof(cutlass::bfloat16_t);
     Runtime::Params params{reinterpret_cast<const cutlass::bfloat16_t*>(a.data_ptr()),
@@ -1646,12 +1630,12 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
     if (profiling_enabled()) profiling.set_params(GemmType::Normal,false,"bf16",1,m,n,k,0,nullptr,stream);
     {
         auto guard = show_gemm_ut(profiling);
-        jit->launch(runtime, {dim3(39), dim3(512), smem, stream}, params);
+        owner->launch(kernel, {dim3(39), dim3(512), smem, stream}, params);
     }
     if (const auto log = std::getenv("show_log"); log && isdigit(*log)) {
         int regs = 0, stack = 0;
-        hgFuncGetAttribute(&regs, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel);
-        hgFuncGetAttribute(&stack, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel);
+        lazy_hgFuncGetAttribute(&regs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&stack, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
         printf("[DenseGemm_BF16_Buffered:] problem:[%d,%d,%d], grid:39, threads:512\n",m,n,k);
         printf("ThreadblockShape[256,256,64], WarpShape[64,64,64], stages:%d, SMSIZE:%d, vreg:%d, stack:%d\n",
                stages,smem,regs,stack);

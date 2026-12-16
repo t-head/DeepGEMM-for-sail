@@ -20,31 +20,36 @@
 
 namespace deep_gemm {
 
-class MegaMhcRuntime final : public LaunchRuntime<MegaMhcRuntime> {
+class MegaMhcRuntime final {
 public:
     struct Args {
         MegaMhcConfig config;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         mhc::Args kernel_args;
         bool cooperative = false;
     };
 
-    static const char* kernel_name(const MegaMhcConfig& c) {
+    struct Variant {
+        const char* name;
+        bool reuse = false;
+    };
+
+    static Variant select_variant(const MegaMhcConfig& c) {
         if (c.tc01) {
-            if (c.phase == MegaMhcPhase::Pre) return "ppu_mega_mhc_tc01_pre";
-            if (c.phase == MegaMhcPhase::Finish) return "ppu_mega_mhc_tc01_finish";
-            return "ppu_mega_mhc_tc01";
+            if (c.phase == MegaMhcPhase::Pre) return {"ppu_mega_mhc_tc01_pre"};
+            if (c.phase == MegaMhcPhase::Finish) return {"ppu_mega_mhc_tc01_finish"};
+            return {"ppu_mega_mhc_tc01"};
         }
-        if (c.phase == MegaMhcPhase::FnBf16) return "ppu_mega_mhc_fn_bf16";
-        if (c.decode_k_warps > 0) return "ppu_mega_mhc_decode";
+        if (c.phase == MegaMhcPhase::FnBf16) return {"ppu_mega_mhc_fn_bf16"};
+        if (c.decode_k_warps > 0) return {"ppu_mega_mhc_decode"};
         if (c.fn_bf16 && c.single && c.shifted && !c.local && c.stream_chunk == 0) {
-            return c.phase == MegaMhcPhase::Finish ? "ppu_mega_mhc_prefill_finish" : "ppu_mega_mhc_prefill_main";
+            return {c.phase == MegaMhcPhase::Finish ? "ppu_mega_mhc_prefill_finish" : "ppu_mega_mhc_prefill_main"};
         }
-        if (!c.shifted) return "ppu_mega_mhc_normal";
-        return c.single ? "ppu_mega_mhc_single" : "ppu_mega_mhc";
+        if (!c.shifted) return {"ppu_mega_mhc_normal"};
+        return {c.single ? "ppu_mega_mhc_single" : "ppu_mega_mhc", c.single};
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto& c = args.config;
         if (c.tc01 && c.phase == MegaMhcPhase::Pre) return fmt::format(R"(
 #include <deep_gemm/impls/ppu_mega_mhc_tc01.cuh>
@@ -86,7 +91,7 @@ extern "C"
 __global__ __launch_bounds__({}) void {}(deep_gemm::mhc::Args args) {{
     deep_gemm::mhc::{}(args);
 }}
-)", args.launch_args.block_dim.x, kernel_name(c), spec);
+)", args.launch_args.block_dim->x, select_variant(c).name, spec);
         }
         if (c.fn_bf16 && c.single && c.shifted && !c.local && c.stream_chunk == 0) {
             if (c.phase == MegaMhcPhase::Finish) {
@@ -104,7 +109,7 @@ extern "C"
 __global__ __launch_bounds__({}, {}) void {}(deep_gemm::mhc::Args args) {{
     deep_gemm::mhc::{}(args);
 }}
-)", finish_threads, finish_min_blocks, kernel_name(c), spec);
+)", finish_threads, finish_min_blocks, select_variant(c).name, spec);
             }
             const auto spec = fmt::format(
                 "ppu_mega_mhc_prefill_main_device<{},{},{},{}>",
@@ -115,7 +120,7 @@ extern "C"
 __global__ __launch_bounds__(128, 8) void {}(deep_gemm::mhc::Args args) {{
     deep_gemm::mhc::{}(args);
 }}
-)", kernel_name(c), spec);
+)", select_variant(c).name, spec);
         }
         if (c.single && c.local && c.compact_k && c.shifted && c.tile_m == 64 && c.task_splits == 1 && !c.fn_bf16) {
             const auto spec = fmt::format(
@@ -128,7 +133,7 @@ extern "C"
 __global__ __launch_bounds__(128, 6) void {}(deep_gemm::mhc::Args args) {{
     deep_gemm::mhc::{}(args);
 }}
-)", kernel_name(c), spec);
+)", select_variant(c).name, spec);
         }
         std::string specialization;
         if (c.single) {
@@ -149,32 +154,31 @@ extern "C"
 __global__ __launch_bounds__({}{}) void {}(deep_gemm::mhc::Args args) {{
     deep_gemm::mhc::{}(args);
 }}
-)", args.launch_args.block_dim.x, force_compact_occ ? ", 12" : "", kernel_name(c), specialization);
+)", args.launch_args.block_dim->x, force_compact_occ ? ", 12" : "", select_variant(c).name, specialization);
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         options.cooperative = args.cooperative;
         jit->launch(kernel, options, args.kernel_args);
     }
 };
 
 struct PreparedMegaMhc {
-    CompiledKernel runtime;
+    CompiledKernel kernel;
     MegaMhcRuntime::Args args;
 };
 
 static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
                                        int physical_num_sms, bool cooperative_supported) {
-    auto name = MegaMhcRuntime::kernel_name(args.config);
-    auto runtime = jit->compile(name, MegaMhcRuntime::generate(args), compiler_options(name));
-    if (!runtime) return {nullptr, args};
+    auto [name, reuse] = MegaMhcRuntime::select_variant(args.config);
+    auto kernel = jit->compile(name, MegaMhcRuntime::generate(args), compiler_options(name, {.offline = true, .offline_reuse = reuse}));
+    if (!kernel) return {nullptr, args};
     if (args.config.single && args.config.phase == MegaMhcPhase::Main && cooperative_supported &&
         !(args.config.fn_bf16 && !args.config.local)) {
-        const int resident_blocks = runtime->max_active_blocks(args.launch_args.block_dim.x, 0);
+        const int resident_blocks = kernel->max_active_blocks(args.launch_args.block_dim->x, 0);
         args.cooperative = resident_blocks * physical_num_sms >=
-            args.launch_args.grid_dim.x * args.launch_args.grid_dim.y;
+            args.launch_args.grid_dim->x * args.launch_args.grid_dim->y;
     }
     if (args.config.local && !args.cooperative && args.config.phase == MegaMhcPhase::Main) {
         if (args.config.decode_k_warps > 0 || (args.config.compact_k && args.config.tile_m == 64)) {
@@ -184,26 +188,28 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
         }
         if (args.config.compact_k)
             args.config.splits = std::min(args.config.splits, args.config.hidden / 64);
-        const unsigned int total_blocks = args.launch_args.grid_dim.x * args.launch_args.grid_dim.y;
-        args.launch_args.grid_dim.y = 1;
+        const unsigned int total_blocks = args.launch_args.grid_dim->x * args.launch_args.grid_dim->y;
+        args.launch_args.grid_dim->y = 1;
         args.config.local = false;
         args.config.stream_chunk = 0;
         args.config.compact_k = false;
         args.config.per_group_barrier = false;
         args.config.vector_coefficients = args.kernel_args.tokens != 1248;
-        name = MegaMhcRuntime::kernel_name(args.config);
-        runtime = jit->compile(name, MegaMhcRuntime::generate(args), compiler_options(name));
-        const int fallback_resident_blocks = runtime->max_active_blocks(args.launch_args.block_dim.x, args.launch_args.smem_size);
+        const auto variant = MegaMhcRuntime::select_variant(args.config);
+        name = variant.name;
+        reuse = variant.reuse;
+        kernel = jit->compile(name, MegaMhcRuntime::generate(args), compiler_options(name, {.offline = true, .offline_reuse = reuse}));
+        const int fallback_resident_blocks = kernel->max_active_blocks(args.launch_args.block_dim->x, args.launch_args.num_smem_bytes.value_or(0));
         const unsigned int max_resident = std::min<unsigned int>(
             static_cast<unsigned int>(num_sms * 8),
             static_cast<unsigned int>(std::max(1, fallback_resident_blocks) * physical_num_sms));
-        args.launch_args.grid_dim.x = std::min<unsigned int>(total_blocks, max_resident);
+        args.launch_args.grid_dim->x = std::min<unsigned int>(total_blocks, max_resident);
     }
     if (get_env<int>("show_log", 0)) {
         const auto& c = args.config;
         const auto& launch = args.launch_args;
-        const auto [registers, stack_bytes, shared_bytes] = runtime->resources();
-        const int resident_blocks = runtime->max_active_blocks(launch.block_dim.x, launch.smem_size);
+        const auto [registers, stack_bytes, shared_bytes] = kernel->resources();
+        const int resident_blocks = kernel->max_active_blocks(launch.block_dim->x, launch.num_smem_bytes.value_or(0));
         const char* path = c.phase == MegaMhcPhase::Pre ? "prenorm" :
             c.phase == MegaMhcPhase::Finish ? "coefficient" :
             c.phase == MegaMhcPhase::FnBf16 ? "fn_bf16" :
@@ -213,7 +219,7 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
             fmt::format("tokens_per_cta:1, hidden_chunk:{}", c.tc01_pre_chunk) :
             c.phase == MegaMhcPhase::Finish ?
             fmt::format("tokens_per_cta:{}, coefficients:24",
-                        c.shifted ? (launch.block_dim.x >= 128 ? launch.block_dim.x / 32 : launch.block_dim.x / 16) : 1) :
+                        c.shifted ? (launch.block_dim->x >= 128 ? launch.block_dim->x / 32 : launch.block_dim->x / 16) : 1) :
             c.phase == MegaMhcPhase::FnBf16 ?
             fmt::format("elements:{}", 24 * 4 * c.hidden) :
             fmt::format("ThreadblockShape[{}, {}, {}]", c.single ? c.tile_m : 64, c.single ? 24 : 32, c.compact_k ? 32 : 64);
@@ -230,12 +236,12 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
                name, path, c.shifted ? "shifted" : "normal",
                c.hidden, c.iterations, args.kernel_args.tokens, 4 * c.hidden,
                tile.c_str(), c.splits, c.single ? c.task_splits : 1,
-               launch.grid_dim.x, launch.grid_dim.y, launch.grid_dim.z, launch.block_dim.x, num_sms, args.cooperative,
+               launch.grid_dim->x, launch.grid_dim->y, launch.grid_dim->z, launch.block_dim->x, num_sms, args.cooperative,
                out_desc.c_str(),
                c.store_fp8 ? (c.per_token_fp8 ? "token" : c.shared_sf_block_m > 0 ? "extra" : "col") : (c.store_fp4 ? "mxfp4" : "none"),
-               c.shared_sf_block_m, shared_bytes + launch.smem_size, registers, stack_bytes, resident_blocks);
+               c.shared_sf_block_m, shared_bytes + launch.num_smem_bytes.value_or(0), registers, stack_bytes, resident_blocks);
     }
-    return {runtime, args};
+    return {kernel, args};
 }
 
 static std::mutex mega_mhc_submit_mutex;
@@ -256,7 +262,7 @@ static bool use_phase_barrier(const MegaMhcConfig& c) {
 // replays sharing a capture stream must remain serialized on that stream.
 static int* mega_mhc_counters(int64_t count, int64_t base_reserve, int64_t phase_splits,
                               const torch::TensorOptions& options) {
-    const auto stream = std::make_pair(deep_jit::ppu::current_context_key(), at::cuda::getCurrentCUDAStream().id());
+    const auto stream = std::make_pair(deep_jit::hggc::current_context_key(), at::cuda::getCurrentCUDAStream().id());
     constexpr int64_t kMaxPhaseSplits = 256;
     constexpr int64_t kDefaultCap = 64;
     using Pools = std::map<std::pair<JitContext, c10::StreamId>, std::vector<torch::Tensor>>;
@@ -374,7 +380,7 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
     }
     auto profiling_guard = show_gemm_ut(dg_prof_params);
     for (int i = 0; i < num_kernels; ++i)
-        MegaMhcRuntime::launch(kernels[i].runtime, kernels[i].args);
+        MegaMhcRuntime::launch(kernels[i].kernel, kernels[i].args);
 }
 
 } // namespace deep_gemm

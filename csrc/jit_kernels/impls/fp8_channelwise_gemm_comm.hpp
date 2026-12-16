@@ -8,7 +8,7 @@
 
 namespace deep_gemm::gemm_comm {
 
-class Fp8ChannelwiseGemmRSRuntime final : public LaunchRuntime<Fp8ChannelwiseGemmRSRuntime> {
+class Fp8ChannelwiseGemmRSRuntime final {
   public:
     static constexpr const char* DataType = "fp8";
     static constexpr const char* QuantType = "channel";
@@ -20,19 +20,20 @@ class Fp8ChannelwiseGemmRSRuntime final : public LaunchRuntime<Fp8ChannelwiseGem
 
     static auto compile_key(const Args& args) {
         return std::make_tuple(Native::compile_key(args), args.m, args.n, args.k, args.rank, args.world,
-                               args.shared_packets, args.launch_args.smem_size, args.whole_owner_tiles);
+                               args.shared_packets, args.launch_args.num_smem_bytes.value_or(0), args.whole_owner_tiles);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static CompilerTuning tuning(const Args& args) { return {}; }
+
+    static std::string generate(const Args& args) {
         return gemm_rs_defines(args, args.shared_packets) +
                fmt::format("#define DG_GEMM_RS_WHOLE_OWNER_TILES {}\n", int(args.whole_owner_tiles)) +
-               Native::generate_impl(args, "deep_gemm/gemm_comm/fp8_channelwise_gemm_comm.cuh",
+               Native::generate(args, "deep_gemm/gemm_comm/fp8_channelwise_gemm_comm.cuh",
                                      "gemm_comm::Fp8ChannelwiseGemmRS", "GemmKernel::MinBlocksPerMultiprocessor");
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         options.cooperative = true;
         jit->launch(kernel, options, args.kernel_params);
     }

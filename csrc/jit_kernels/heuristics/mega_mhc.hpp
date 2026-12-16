@@ -31,10 +31,10 @@ struct MegaMhcConfig {
 
 struct MegaMhcPlan {
     MegaMhcConfig config;
-    LaunchArgs launch_args;
+    Jit::LaunchOptions launch_args;
     int num_sms;
     int64_t num_counters, num_partials;
-    LaunchArgs pre_launch{}, finish_launch{};
+    Jit::LaunchOptions pre_launch{}, finish_launch{};
 };
 
 static constexpr int kMegaMhcGeneralTileM = 64;
@@ -352,10 +352,10 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
             ? std::min(std::max(sms * 32, ceil_div(finish_tasks, 2)), finish_tasks)
             : std::min(sms * (use_32w_finish ? 32 : 16), finish_tasks);
         plan.finish_launch = use_256_triple_finish
-            ? LaunchArgs{dim3(triple_grid), dim3(256), 0}
+            ? Jit::LaunchOptions{dim3(triple_grid), dim3(256), 0}
             : (store_fp4 && !store_fp8)
-            ? LaunchArgs{dim3(fp4_only_grid), dim3(128), 0}
-            : LaunchArgs{dim3(finish_grid), dim3(use_32w_finish ? 128 : 64), 0};
+            ? Jit::LaunchOptions{dim3(fp4_only_grid), dim3(128), 0}
+            : Jit::LaunchOptions{dim3(finish_grid), dim3(use_32w_finish ? 128 : 64), 0};
         plan.num_sms = sms;
         plan.num_counters = 0;
         plan.num_partials = ceil_div<int64_t>(t, 64) * pf_splits * 64 * 26;

@@ -23,7 +23,7 @@
 using namespace deep_gemm_fp4_common;
 namespace deep_gemm {
 
-class FP4GemmRuntime final : public LaunchRuntime<FP4GemmRuntime> {
+class FP4GemmRuntime final {
 public:
     using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
     using GemmProblemSize = cute::tuple<int32_t, int32_t, int32_t, int32_t>;
@@ -54,7 +54,7 @@ public:
         cute::Stride<cute::Int<1>, int64_t, int64_t> stride_SFB;
     };
 
-    // One host parameter layout per device-side CollectiveEpilogue selected by generate_impl.
+    // One host parameter layout per device-side CollectiveEpilogue selected by generate.
     //
     //   device type                             condition                    Epilogue::Params
     //   CollectiveEpilogueWithTsm               hasBias || SHAPE_N % 2 != 0         96 B
@@ -197,11 +197,11 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         KernelParams kernel_params;
     };
 
-    // Keep this key in sync with generate_impl -> generate_code's default arguments.
+    // Keep this key in sync with generate -> generate_code's default arguments.
     // Shared memory is part of the generated static_assert; bias and epilogue
     // select distinct device parameter layouts. Tensor addresses remain per-call.
     static auto compile_key(const Args& args) {
@@ -210,10 +210,10 @@ public:
                                info.num_groups, info.warp_m, info.warp_n, info.num_stages,
                                info.gemm_type, info.enable_sbo_overlap, info.hasBias, info.n_expand,
                                info.epilogue_type, info.apply_swiglu_limit, info.kernel_strategy,
-                               info.swizzle_b, info.kernel_name, args.launch_args.smem_size);
+                               info.swizzle_b, info.kernel_name, args.launch_args.num_smem_bytes.value_or(0));
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         // The fused epilogue reuses the mainloop's shared storage,
         // so its activation tile must fit in what the kernel already reserves.
         // Emitted only for the fused variant instead of using `if constexpr` in the generated kernel:
@@ -425,7 +425,7 @@ static_assert(GemmKernel::SharedStorageSize == {},
 // epilogue reuses the mainloop's shared storage, so its activation tile has to fit inside
 // GemmKernel::SharedStorageSize. Nothing is emitted for the other epilogues -- naming
 // CollectiveEpilogueSiluAndMulPostQuant here would instantiate it for every variant (see
-// `fused_smem_guard` in generate_impl for why `if constexpr` cannot be used instead).
+// `fused_smem_guard` in generate for why `if constexpr` cannot be used instead).
 {}
 extern "C"
 __launch_bounds__(GemmKernel::MaxThreadsPerBlock, GemmKernel::MinBlocksPerMultiprocessor)
@@ -444,15 +444,9 @@ __global__ void {}(
             args.launch_info.enable_sbo_overlap, args.launch_info.hasBias, args.launch_info.n_expand,
             args.launch_info.epilogue_type, args.launch_info.apply_swiglu_limit,
             args.launch_info.kernel_strategy, args.launch_info.swizzle_b,
-            args.launch_args.smem_size,
+            args.launch_args.num_smem_bytes.value_or(0),
             fused_smem_guard,
             args.launch_info.kernel_name);
-    }
-
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -468,7 +462,7 @@ __global__ void {}(
 // DynamicTile supports both the Default epilogue and fused activation + post-quant variants,
 // so its host params union
 // carries both the NoTsm and fused layouts.
-class FP4DynamicTileRuntime final : public LaunchRuntime<FP4DynamicTileRuntime> {
+class FP4DynamicTileRuntime final {
 public:
     struct LaunchInfo {
         int n, k, num_groups;
@@ -486,11 +480,11 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         DynamicTileKernelParams kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/impls/fp4_gemm_cutlass3_dynamic.cuh>
@@ -547,14 +541,8 @@ __global__ void {}(
             args.launch_info.dynamic_tile_id, args.launch_info.gemm_type,
             args.launch_info.epilogue_type, args.launch_info.apply_swiglu_limit,
             args.launch_info.swizzle_b,
-            args.launch_args.smem_size,
+            args.launch_args.num_smem_bytes.value_or(0),
             args.launch_info.kernel_name);
-    }
-
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -632,7 +620,7 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
         cute::make_shape(m, n, k), ptr_A, stride_A, ptr_B, stride_B,
         ptr_scale_A, stride_SFA, ptr_scale_B, stride_SFB};
 
-    // Branch exactly like the device-side CollectiveEpilogue conditional in generate_impl:
+    // Branch exactly like the device-side CollectiveEpilogue conditional in generate:
     // the TSM fallback claims `hasBias || SHAPE_N % 2 != 0` first, everything else is the fast path.
     if (hasBias || n % 2 != 0) {
         auto& params = args.kernel_params.with_tsm;
@@ -673,12 +661,11 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
         params.signal = nullptr;
     }
 
-    const auto& runtime = compile_cached<FP4GemmRuntime>("fp4_deep_gemm", args);
-    if (!runtime) return;
-    const auto& kernel = runtime->kernel;
+    const auto& kernel = jit->compile_cached<FP4GemmRuntime>("fp4_deep_gemm", args, CompilerTuning{});
+    if (!kernel) return;
 
-    const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -687,19 +674,19 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP4GemmRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[DenseGemm_FP4:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-               args.launch_args.grid_dim.x);
+               args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d, hasBias:%d\n", block_m, block_n, block_k,
                warp_m, warp_n, block_k, num_stages, hasBias);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n", int(SMSIZE), int(numRegs), int(localSize));

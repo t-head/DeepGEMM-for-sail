@@ -9,7 +9,7 @@
 
 namespace deep_gemm::mega {
 
-class MegaMoECombineRuntime final : public LaunchRuntime<MegaMoECombineRuntime> {
+class MegaMoECombineRuntime final {
 public:
     struct LaunchInfo {
         int num_topk;
@@ -31,25 +31,23 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         KernelParams kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto& info = args.launch_info;
         return fmt::format(R"(
 #include <deep_gemm/impls/mega_moe_combine.cuh>
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe::detail::sm89_mega_moe_barrier_reduce<{}, {}, {}, {}>);
 }}
-)", info.num_topk, info.fp8, info.scaled, args.launch_args.block_dim.x);
+)", info.num_topk, info.fp8, info.scaled, args.launch_args.block_dim->x);
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
         auto& p = args.kernel_params;
-        jit->launch(kernel, options, p.combine_buffer, p.combine_scales,
+        jit->launch(kernel, args.launch_args, p.combine_buffer, p.combine_scales,
             p.topk_weights, p.topk_idx, p.y, p.num_tokens, p.hidden, p.num_max_tokens_per_rank, p.num_experts, p.scale_tiles,
             p.scale_block_n, p.shift, p.sym_buffer, p.rank_idx, p.num_ranks, p.signals);
     }
@@ -76,9 +74,9 @@ inline void combine_mega_moe(
     uint8_t* base, const layout::RoutedMoEBuffer& buffer, const DispatchConfig& config,
     const layout::SymBuffer<>& sym_buffer, const torch::Tensor& y, int rank_idx, int num_tokens) {
     auto args = make_mega_moe_combine_args(base, buffer, config, sym_buffer, y, rank_idx, num_tokens);
-    const auto runtime = jit->compile("ppu_mega_moe_barrier_reduce", MegaMoECombineRuntime::generate(args), compiler_options("ppu_mega_moe_barrier_reduce"));
+    const auto kernel = jit->compile("ppu_mega_moe_barrier_reduce", MegaMoECombineRuntime::generate(args), compiler_options("ppu_mega_moe_barrier_reduce"));
     reset_done(&args.kernel_params.signals->combine_done);
-    MegaMoECombineRuntime::launch(runtime, args);
+    MegaMoECombineRuntime::launch(kernel, args);
 }
 
 } // namespace deep_gemm::mega

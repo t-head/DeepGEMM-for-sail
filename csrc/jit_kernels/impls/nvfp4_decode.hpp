@@ -5,19 +5,19 @@
 
 namespace deep_gemm::nvfp4::detail {
 
-class Fp4DecodeRuntime final : public LaunchRuntime<Fp4DecodeRuntime> {
+class Fp4DecodeRuntime final {
 public:
     struct Args {
         const void* packed;
         const void* scales;
         void* output;
         uint32_t count;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
     };
 
     static std::tuple<> compile_key(const Args&) { return {}; }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/nvfp4_decode.cuh>
 extern "C" __global__ __launch_bounds__(128)
@@ -28,10 +28,8 @@ void dequantize_nvfp4_fp8(const uint2* packed, const uint8_t* scales, uint4* out
     }
 
     static void compile_and_launch(const std::string& tag, const Args& args) {
-        const auto kernel = compile_cached<Fp4DecodeRuntime>(tag, args);
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options();
-        jit->launch(kernel, options, args.packed, args.scales, args.output, args.count);
+        const auto kernel = jit->compile_cached<Fp4DecodeRuntime>(tag, args, CompilerTuning{});
+        jit->launch(kernel, args.launch_args, args.packed, args.scales, args.output, args.count);
     }
 };
 

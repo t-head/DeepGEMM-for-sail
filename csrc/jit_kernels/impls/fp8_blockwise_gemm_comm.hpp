@@ -9,7 +9,7 @@
 
 namespace deep_gemm::gemm_comm {
 
-class Fp8BlockwiseGemmRSRuntime final : public LaunchRuntime<Fp8BlockwiseGemmRSRuntime> {
+class Fp8BlockwiseGemmRSRuntime final {
   public:
     static constexpr const char* DataType = "fp8";
     static constexpr const char* QuantType = "block";
@@ -21,18 +21,19 @@ class Fp8BlockwiseGemmRSRuntime final : public LaunchRuntime<Fp8BlockwiseGemmRSR
                                at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static CompilerTuning tuning(const Args& args) { return {.interleave = true}; }
+
+    static std::string generate(const Args& args) {
         const bool refined_sfb = args.launch_info.block_n == 192;
         return gemm_rs_defines(args) +
                fmt::format("#define DG_GEMM_RS_REFINED_SFB {}\n", int(refined_sfb)) +
-               FP8GemmRuntime::generate_impl({args.launch_info, args.launch_args, args.kernel_params},
+               FP8GemmRuntime::generate({args.launch_info, args.launch_args, args.kernel_params},
                     "deep_gemm/gemm_comm/fp8_blockwise_gemm_comm.cuh", "gemm_comm::Fp8BlockwiseGemmRS",
                     refined_sfb ? "cute::Int<64>" : "cute::Int<128>");
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         options.cooperative = true;
         jit->launch(kernel, options, args.kernel_params);
     }

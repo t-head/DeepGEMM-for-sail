@@ -30,7 +30,7 @@ namespace deep_gemm {
 // =============================================================================
 // K0: single-block kernel (numel <= 16384)
 // =============================================================================
-class MoeAlignSingleBlockRuntime final : public LaunchRuntime<MoeAlignSingleBlockRuntime> {
+class MoeAlignSingleBlockRuntime final {
 public:
     struct KernelParams {
         const int32_t* topk_ids;
@@ -49,11 +49,11 @@ public:
     };
     struct Args {
         LaunchInfo   launch_info;
-        LaunchArgs   launch_args;
+        Jit::LaunchOptions   launch_args;
         KernelParams kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/impls/fused_gemm_util.cuh>
@@ -83,10 +83,8 @@ __global__ void {}(
             args.launch_info.block_size);
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
-        jit->launch(kernel, options,
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        jit->launch(kernel, args.launch_args,
             args.kernel_params.topk_ids,
             args.kernel_params.sorted_token_ids,
             args.kernel_params.m_rows,
@@ -104,7 +102,7 @@ __global__ void {}(
 // Each phase is generated and built on its own, so every HGBIN keeps a single
 // entry symbol and every phase keeps its own launch config.
 // =============================================================================
-class MoeAlignFallbackRuntime final : public LaunchRuntime<MoeAlignFallbackRuntime> {
+class MoeAlignFallbackRuntime final {
 public:
     enum class Phase { kCount, kReduce, kCumsum, kScatter };
 
@@ -130,7 +128,7 @@ public:
     struct Args {
         Phase        phase;
         LaunchInfo   launch_info;
-        LaunchArgs   launch_args;
+        Jit::LaunchOptions   launch_args;
         KernelParams kernel_params;
     };
 
@@ -145,7 +143,7 @@ public:
         DG_HOST_UNREACHABLE("Unknown moe_align phase");
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto& info = args.launch_info;
         switch (args.phase) {
         case Phase::kCount:
@@ -240,9 +238,8 @@ __global__ void moe_align_p4(
         DG_HOST_UNREACHABLE("Unknown moe_align phase");
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
-        if (is_compile_only()) return;
-        auto options = args.launch_args.options(stream);
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         auto& p = args.kernel_params;
         switch (args.phase) {
         case Phase::kCount:
@@ -419,8 +416,8 @@ static MoeAlignReturn moe_align_block_size_impl(
         };
 
         const auto& code    = MoeAlignSingleBlockRuntime::generate(args);
-        const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
-        MoeAlignSingleBlockRuntime::launch(runtime, args);
+        const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name));
+        MoeAlignSingleBlockRuntime::launch(kernel, args);
     } else {
         // Per-phase block widths, matching the reference launcher: BLOCK_SIZE is a template
         // constant driving index math, CUB width and static SMEM, so each phase keeps its own.
@@ -473,8 +470,8 @@ static MoeAlignReturn moe_align_block_size_impl(
         // ordered K1->K2->K3->K4 because they all go to the same stream.
         for (const auto& phase_args : phases) {
             const auto& code    = MoeAlignFallbackRuntime::generate(phase_args);
-            const auto& runtime = jit->compile(MoeAlignFallbackRuntime::symbol_name(phase_args.phase), code, compiler_options(MoeAlignFallbackRuntime::symbol_name(phase_args.phase)));
-            MoeAlignFallbackRuntime::launch(runtime, phase_args);
+            const auto& kernel = jit->compile(MoeAlignFallbackRuntime::symbol_name(phase_args.phase), code, compiler_options(MoeAlignFallbackRuntime::symbol_name(phase_args.phase)));
+            MoeAlignFallbackRuntime::launch(kernel, phase_args);
         }
     }
 
