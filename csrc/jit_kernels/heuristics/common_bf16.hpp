@@ -189,7 +189,7 @@ bool dense_gemv_select_configs(int m, int n, int k, const void* w, const void* x
         return false;
     // Below this launch overhead dominates; tile pins BN=16 and loses on tiny n
     // (n=12 k=7168: 9.60 vs GEMV 3.80 us, 2.5x). Env-tunable for A/B.
-    const bool is810e = std::string(device_runtime->get_prop()->name).find("ZW810E") != std::string::npos;
+    const bool is810e = std::string(deep_gemm::runtime->get_prop()->name).find("ZW810E") != std::string::npos;
     // Scalar GEMV stores cover even sub-vector outputs. Sending short K / N<8
     // to the vector epilogue would write beyond the logical output row.
     if (n < get_env<int>("DG_DENSE_GEMV_MIN_N", is810e ? 1 : 8) || k < 8)
@@ -294,7 +294,7 @@ inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, i
     // The measurements use this SKU with its full CU budget. Reduced budgets
     // and other devices retain the general selector's resource-aware choices.
     if (num_sms == 39) {
-        const auto prop = device_runtime->get_prop();
+        const auto prop = deep_gemm::runtime->get_prop();
         if (prop->major == 8 && prop->minor == 9 && prop->multiProcessorCount == 39 &&
             std::strcmp(prop->name, "ZW-M890P") == 0) {
             for (const auto& t : measured_tiles) {
@@ -331,7 +331,7 @@ ConfigResult get_best_configs(int m, int n, int k, int num_groups, int num_sms,
     }
     if (gemm_type == GemmType::Normal && m >= 4096 && n >= 4096 && k >= 4096 &&
         m % 64 == 0 && n % 64 == 0 && k % 64 == 0) {
-        const std::string device_name(device_runtime->get_prop()->name);
+        const std::string device_name(deep_gemm::runtime->get_prop()->name);
         if (device_name.find("ZW810") != std::string::npos) {
             auto [ns, bm, bn, bk, wm, wn, wk, stages, smem] =
                 get_gemm_best_configs_v2({m, n, k}, 2, num_sms);
@@ -590,7 +590,7 @@ inline int estimate_k_grouped_resident_ctas(const hggcDeviceProp& prop,
 // Compare persistent CTA work while keeping the baseline K pipeline.
 inline ConfigResult select_k_grouped_tiles(
         int m, int n, int sum_k, const std::vector<int>& ks, int num_sms, ConfigResult best) {
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     // Active groups have K > 0.
     const int active_group_count = static_cast<int>(std::count_if(ks.begin(), ks.end(), [](int k) { return k > 0; }));
     constexpr int warp_size = 32;
@@ -675,7 +675,7 @@ inline ConfigResult get_k_grouped_configs(int m, int n, int sum_k, int max_k,
         return baseline;
     auto config = select_k_grouped_tiles(m, n, sum_k, ks, num_sms, baseline);
 
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     auto& [sms, bm, bn, bk, wm, wn, stages, smem_config] = config;
     auto resident_ctas = [&](int candidate_stages) {
         const auto smem = gemm_smem_total_size(2, candidate_stages, bm, bn, bk);
@@ -734,7 +734,7 @@ inline ConfigResult get_k_grouped_device_configs(int m, int n, int num_groups, i
         sms = static_cast<int>(std::min<int64_t>(num_sms,
             ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn) * num_groups));
     }
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     const int stage2_resident_ctas = estimate_k_grouped_resident_ctas(*prop, bm, bn, bk, wm, wn, 2);
     stages = stage2_resident_ctas > 0 && estimate_k_grouped_resident_ctas(*prop, bm, bn, bk, wm, wn, 3) == stage2_resident_ctas ? 3 : 2;
     smem_config = {static_cast<int>(gemm_smem_total_size(2, stages, bm, bn, bk)), 128, 0};
@@ -772,7 +772,7 @@ get_gemm_best_configs_v2(const std::vector<int>& shape, int dtype, int num_sms) 
 }
 // Use the same Tensor topology as the runtime's budget validation and SIMT mapping.
 static int get_tensor_cu_count_810e() {
-    return device_runtime->get_tensor_cu_count();
+    return deep_gemm::runtime->get_tensor_cu_count();
 }
 
 static int get_num_tensor_sms_810e() {
@@ -1479,7 +1479,7 @@ static ConfigResult get_best_configs_810e(const BF16GemmConfig810E& tile) {
 static std::optional<ConfigResult> get_runtime_configs_bf16_810e(
     int m, int n, int k, std::optional<ConfigResult> configs) {
     if (configs || !m || !n || !k) return configs;
-    if (std::string(device_runtime->get_prop()->name).find("ZW810E") != std::string::npos) {
+    if (std::string(deep_gemm::runtime->get_prop()->name).find("ZW810E") != std::string::npos) {
         if (auto tile = deep_gemm_lut::get_runtime_config(
                 m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::BF16)) {
             auto [bm, bn, bk, wm, wn, stages] = *tile;
@@ -1514,7 +1514,7 @@ static void check_configs_810e(const std::optional<ConfigResult>& configs, int64
                 "BF16 config requires complete prologue K tiles (K>=64, K%32=0)");
     const int64_t threads = int64_t(bm / wm) * (bn / wn) * 32;
     const int64_t smem = get_smem_size_bf16_810e(bm, bn, bk, wm, stages);
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     TORCH_CHECK(threads <= prop->maxThreadsPerBlock && smem <= prop->sharedMemPerBlock,
                 "BF16 config exceeds device thread or shared-memory limits");
     // Match GemmOccModel's BF16/FP32 accumulator and double-buffered operands.

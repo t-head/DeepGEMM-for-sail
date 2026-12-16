@@ -1,4 +1,6 @@
+import hashlib
 import os
+from pathlib import Path
 import setuptools
 import shutil
 import subprocess
@@ -50,6 +52,7 @@ build_include_dirs = [path for path in (
     current_dir + '/third-party/actlize_v1.0.0/include',
     current_dir + '/third-party/actlize_v1.0.0/tools',
     current_dir + '/third-party/fmt/include',
+    current_dir + '/third-party/deep_jit/include',
     current_dir + '/third-party/actlize_v1.0.0/include/cute',
 ]
 
@@ -146,6 +149,26 @@ DEEPGEMM_VERSION = '1.1.0'  # DeepGEMM version
 RELEASE_VERSION = 'v1.2.0'  # Release version
 
 
+def get_actlize_revision(root):
+    # CI can replace this checkout without changing the parent's gitlink.
+    info = subprocess.run(['git', 'rev-parse', '--show-toplevel', 'HEAD'], cwd=root,
+                          capture_output=True, text=True)
+    if info.returncode == 0:
+        checkout, revision = info.stdout.splitlines()
+        if Path(checkout).resolve() == root.resolve():
+            return revision
+
+    # Source-only installations have no nested Git metadata. Never use the
+    # enclosing repository's HEAD as the identity of their headers.
+    digest = hashlib.sha256()
+    for directory in ('include', 'tools'):
+        for path in sorted((root / directory).rglob('*')):
+            if path.is_file():
+                digest.update(path.relative_to(root).as_posix().encode() + b'\0')
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def get_package_version(ppu_sdk_version):
     try:
         from setuptools_scm import Configuration
@@ -171,14 +194,17 @@ def get_package_version(ppu_sdk_version):
 
 
 if __name__ == '__main__':
-    extra_cxx_args = ["-O3", "-std=c++17", "-DUSE_HGGC"]
+    extra_cxx_args = ["-O3", "-std=c++20", "-DUSE_HGGC"]
     extra_hgcc_args = ["-O3", "-std=c++17", "--use_fast_math", "-DUSE_HGGC"]
 
     ppu_sdk_version = get_ppu_sdk_version()
     package_version = get_package_version(ppu_sdk_version)
+    # ACTLIZE is a separate submodule. Its headers are outside the deep_gemm/ parser prefix.
+    revision = get_actlize_revision(Path(current_dir) / 'third-party/actlize_v1.0.0')
+    extra_cxx_args.append(f'-DDG_ACTLIZE_REV={revision[:8]}')
     if ppu_sdk_version >= (2, 0, 0):
-        extra_cxx_args.append("-DDG_HGGC_SUPPORT_PCH=1")
-        extra_hgcc_args.append("-DDG_HGGC_SUPPORT_PCH=1")
+        extra_cxx_args.append("-DDJ_PPU_SUPPORT_PCH=1")
+        extra_hgcc_args.append("-DDJ_PPU_SUPPORT_PCH=1")
 
     ext_modules = []
     ext_modules.append(

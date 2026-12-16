@@ -7,9 +7,8 @@
 #include <cstdlib>
 #include <string>
 #include <torch/python.h>
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/utils.hpp"
@@ -106,8 +105,10 @@ __global__ void {}(const KGroupedNopadGemmArgs args) {{
             kKernelName);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -162,7 +163,7 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
     } else if (tune_in_place && full_tiles &&
                (wide_deep_pipeline || (large_output && long_k && !long_rectangle)) &&
                gemm_smem_total_size(2, kDeepStages, block_m, block_n, block_k) <=
-                   device_runtime->get_prop()->sharedMemPerBlockOptin) {
+                   deep_gemm::runtime->get_prop()->sharedMemPerBlockOptin) {
         num_stages = kDeepStages;
     }
     const bool tuned_s3 = tune_in_place && full_tiles && num_stages == 3 && is_ppu1v5_device();
@@ -212,19 +213,13 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
         }
     };
 
-    const auto runtime = compiler->build_cached<Bf16KGroupedNopadRuntime>(
+    const auto runtime = compile_cached<Bf16KGroupedNopadRuntime>(
         Bf16KGroupedNopadRuntime::kKernelName, args);
-    const auto& kernel = runtime->kernel;
+    if (!runtime) return;
 
     int blocks_per_cu = 1;
     if (!one_tile) {
-#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
-        DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_per_cu, kernel, block_size, smem_size));
-#else
-        DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks_per_cu, kernel, block_size, smem_size));
-#endif
+        blocks_per_cu = runtime->max_active_blocks(block_size, smem_size);
         DG_HOST_ASSERT(blocks_per_cu > 0 and "K-grouped tile exceeds the device's launch resources");
     }
     const int64_t grid = static_cast<int64_t>(num_sms) * blocks_per_cu;
@@ -243,16 +238,7 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
 
     const char* p_env_params = std::getenv("show_log");
     if (p_env_params && std::isdigit(static_cast<unsigned char>(*p_env_params))) {
-        int num_regs = 0, local_size = 0;
-#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
-        hggcFuncAttributes attributes;
-        DG_HGGC_RUNTIME_CHECK(hggcFuncGetAttributes(&attributes, kernel));
-        num_regs = attributes.numRegs;
-        local_size = static_cast<int>(attributes.localSizeBytes);
-#else
-        DG_HGGC_DRIVER_CHECK(lazy_hgFuncGetAttribute(&num_regs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel));
-        DG_HGGC_DRIVER_CHECK(lazy_hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel));
-#endif
+        const auto resources = runtime->resources();
 
         std::printf("[%s_BF16:]\n", GemmTypeS[static_cast<int>(GemmType::KGroupedNopad)]);
         std::printf("groups:%d, m:%d, n:%d, k_capacity:%d, separate_c:%d\n",
@@ -261,7 +247,7 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
                     num_sms, blocks_per_cu, args.launch_args.grid_dim.x, block_size);
         std::printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n",
                     block_m, block_n, block_k, warp_m, warp_n, block_k, num_stages);
-        std::printf("dynamic_smem_bytes:%d, vreg:%d, local_size_bytes:%d\n", smem_size, num_regs, local_size);
+        std::printf("dynamic_smem_bytes:%d, vreg:%d, local_size_bytes:%d\n", smem_size, resources.registers, resources.local_bytes);
     }
 }
 

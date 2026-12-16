@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cute/util/type_traits.hpp>
+
 #include <cstdint>
 #include <type_traits>
 
@@ -131,7 +133,7 @@ struct Mainloop {
     Element const* ptr_B;
     int M, N, K;
     int lda, ldb;
-    std::conditional_t<UseCPrefetchPipeline, CPrefetchParams, EmptyCPrefetchParams> c;
+    CUTE_STL_NAMESPACE::conditional_t<UseCPrefetchPipeline, CPrefetchParams, EmptyCPrefetchParams> c;
   };
 
   // Number of k_pairs: each pair does 2 consecutive k_steps, matching cutlass3's

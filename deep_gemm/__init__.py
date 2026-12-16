@@ -26,6 +26,7 @@ from ._C import (
     get_pdl,
     set_compile_mode,
     get_compile_mode,
+    get_jit,
 )
 
 # Layout utilities
@@ -151,10 +152,7 @@ from ._C import (
 
 from ._C import epilogue, experimental
 
-_C.init(
-    os.path.dirname(os.path.abspath(__file__)), # Library root directory path
-    PPU_HOME         # SDK root
-)
+_C.init(os.path.dirname(os.path.abspath(__file__)))
 
 
 # Unimplemented kernels are instead routed to a unified `unimplemented` function below.

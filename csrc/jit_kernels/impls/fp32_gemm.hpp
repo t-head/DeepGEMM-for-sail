@@ -3,9 +3,8 @@
 #include <torch/python.h>
 #include <cstdint>
 #include <limits>
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/math.hpp"
 
 namespace deep_gemm {
@@ -29,8 +28,11 @@ extern "C" __global__ void fp32_gemm(deep_gemm::FP32GemmParams p) {{
 )", args.n_per_warp, args.block_warps, args.vectorized ? "true" : "false",
             args.static_m, args.static_n, args.static_k, args.unroll);
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.params));
+    static void compile_and_launch(const std::string& tag, const Args& args) {
+        const auto kernel = jit->compile(tag, generate(args), compiler_options(tag));
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options();
+        jit->launch(kernel, options, args.params);
     }
 };
 
@@ -49,7 +51,7 @@ static void fp32_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
     const int64_t grid_x = ceil_div(warp_count, int64_t(warps));
     // Include padded warps in the bound on the device's signed linear index.
     TORCH_CHECK(grid_x * warps - 1 <= int_max, "FP32 GEMM padded warp index exceeds int32");
-    TORCH_CHECK(grid_x <= device_runtime->get_prop()->maxGridSize[0], "FP32 GEMM exceeds grid.x limit");
+    TORCH_CHECK(grid_x <= deep_gemm::runtime->get_prop()->maxGridSize[0], "FP32 GEMM exceeds grid.x limit");
     const int m = static_cast<int>(m64), n = static_cast<int>(n64), k = static_cast<int>(k64);
     const bool vectorized = k % 4 == 0 &&
         (reinterpret_cast<uintptr_t>(a.data_ptr()) & 15) == 0 &&
@@ -60,9 +62,7 @@ static void fp32_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         {dim3(static_cast<unsigned int>(grid_x)), dim3(warps * 32), 0},
         {a.data_ptr<float>(), b.data_ptr<float>(), d.data_ptr<float>(), m, n, k}, npw, warps, vectorized,
         specialize ? 36 : 0, specialize ? 32 : 0, specialize ? 4096 : 0, unroll};
-    auto code = FP32GemmRuntime::generate(args);
-    auto runtime = compiler->build("fp32_gemm", code);
-    FP32GemmRuntime::launch(runtime, args);
+    FP32GemmRuntime::compile_and_launch("fp32_gemm", args);
 }
 
 } // namespace deep_gemm

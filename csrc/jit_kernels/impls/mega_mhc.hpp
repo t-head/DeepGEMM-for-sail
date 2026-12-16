@@ -6,11 +6,10 @@
 #include <array>
 #include <cstdint>
 #include <mutex>
-#include <unordered_map>
+#include <map>
 #include <vector>
 
-#include "../../jit/compiler.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/utils.hpp"
 #include "../heuristics/mega_mhc.hpp"
@@ -153,43 +152,27 @@ __global__ __launch_bounds__({}{}) void {}(deep_gemm::mhc::Args args) {{
 )", args.launch_args.block_dim.x, force_compact_occ ? ", 12" : "", kernel_name(c), specialization);
     }
 
-    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, Args args) {
-        LaunchAttrHandle attr{};
-        if (args.cooperative) {
-#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
-            attr.id = hggcLaunchAttributeCooperative;
-            attr.val.cooperative = 1;
-#else
-            attr.id = HG_LAUNCH_ATTRIBUTE_COOPERATIVE;
-            attr.value.cooperative = 1;
-#endif
-            config.attrs = &attr;
-            config.numAttrs = 1;
-        }
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_args));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        options.cooperative = args.cooperative;
+        jit->launch(kernel, options, args.kernel_args);
     }
 };
 
 struct PreparedMegaMhc {
-    std::shared_ptr<KernelRuntime> runtime;
+    CompiledKernel runtime;
     MegaMhcRuntime::Args args;
 };
 
 static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
                                        int physical_num_sms, bool cooperative_supported) {
-    static auto mhc_compiler = LazyInit<HGCCCompiler>([]() { return std::make_shared<HGCCCompiler>(); });
     auto name = MegaMhcRuntime::kernel_name(args.config);
-    auto runtime = mhc_compiler->build(name, MegaMhcRuntime::generate(args));
+    auto runtime = jit->compile(name, MegaMhcRuntime::generate(args), compiler_options(name));
+    if (!runtime) return {nullptr, args};
     if (args.config.single && args.config.phase == MegaMhcPhase::Main && cooperative_supported &&
         !(args.config.fn_bf16 && !args.config.local)) {
-        int resident_blocks = 0;
-#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
-        DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
-            &resident_blocks, runtime->kernel, args.launch_args.block_dim.x, 0));
-#else
-        DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-            &resident_blocks, runtime->kernel, args.launch_args.block_dim.x, 0));
-#endif
+        const int resident_blocks = runtime->max_active_blocks(args.launch_args.block_dim.x, 0);
         args.cooperative = resident_blocks * physical_num_sms >=
             args.launch_args.grid_dim.x * args.launch_args.grid_dim.y;
     }
@@ -209,15 +192,8 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
         args.config.per_group_barrier = false;
         args.config.vector_coefficients = args.kernel_args.tokens != 1248;
         name = MegaMhcRuntime::kernel_name(args.config);
-        runtime = mhc_compiler->build(name, MegaMhcRuntime::generate(args));
-        int fallback_resident_blocks = 0;
-#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
-        DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
-            &fallback_resident_blocks, runtime->kernel, args.launch_args.block_dim.x, args.launch_args.smem_size));
-#else
-        DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-            &fallback_resident_blocks, runtime->kernel, args.launch_args.block_dim.x, args.launch_args.smem_size));
-#endif
+        runtime = jit->compile(name, MegaMhcRuntime::generate(args), compiler_options(name));
+        const int fallback_resident_blocks = runtime->max_active_blocks(args.launch_args.block_dim.x, args.launch_args.smem_size);
         const unsigned int max_resident = std::min<unsigned int>(
             static_cast<unsigned int>(num_sms * 8),
             static_cast<unsigned int>(std::max(1, fallback_resident_blocks) * physical_num_sms));
@@ -226,22 +202,8 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
     if (get_env<int>("show_log", 0)) {
         const auto& c = args.config;
         const auto& launch = args.launch_args;
-        int registers = 0, stack_bytes = 0, shared_bytes = 0, resident_blocks = 0;
-#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
-        hggcFuncAttributes attributes{};
-        DG_HGGC_RUNTIME_CHECK(hggcFuncGetAttributes(&attributes, runtime->kernel));
-        registers = attributes.numRegs;
-        stack_bytes = attributes.localSizeBytes;
-        shared_bytes = attributes.sharedSizeBytes;
-        DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
-            &resident_blocks, runtime->kernel, launch.block_dim.x, launch.smem_size));
-#else
-        DG_HGGC_DRIVER_CHECK(hgFuncGetAttribute(&registers, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel));
-        DG_HGGC_DRIVER_CHECK(hgFuncGetAttribute(&stack_bytes, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel));
-        DG_HGGC_DRIVER_CHECK(hgFuncGetAttribute(&shared_bytes, HG_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, runtime->kernel));
-        DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-            &resident_blocks, runtime->kernel, launch.block_dim.x, launch.smem_size));
-#endif
+        const auto [registers, stack_bytes, shared_bytes] = runtime->resources();
+        const int resident_blocks = runtime->max_active_blocks(launch.block_dim.x, launch.smem_size);
         const char* path = c.phase == MegaMhcPhase::Pre ? "prenorm" :
             c.phase == MegaMhcPhase::Finish ? "coefficient" :
             c.phase == MegaMhcPhase::FnBf16 ? "fn_bf16" :
@@ -294,11 +256,11 @@ static bool use_phase_barrier(const MegaMhcConfig& c) {
 // replays sharing a capture stream must remain serialized on that stream.
 static int* mega_mhc_counters(int64_t count, int64_t base_reserve, int64_t phase_splits,
                               const torch::TensorOptions& options) {
-    const auto stream = at::cuda::getCurrentCUDAStream();
+    const auto stream = std::make_pair(deep_jit::ppu::current_context_key(), at::cuda::getCurrentCUDAStream().id());
     constexpr int64_t kMaxPhaseSplits = 256;
     constexpr int64_t kDefaultCap = 64;
-    static std::unordered_map<c10::cuda::CUDAStream, std::vector<torch::Tensor>> counters;
-    static std::unordered_map<c10::cuda::CUDAStream, std::vector<torch::Tensor>> phase_pools;
+    using Pools = std::map<std::pair<JitContext, c10::StreamId>, std::vector<torch::Tensor>>;
+    static Pools counters, phase_pools;
 
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None;
     if (!capturing) {
@@ -333,7 +295,7 @@ static int* mega_mhc_counters(int64_t count, int64_t base_reserve, int64_t phase
 
 static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
                          const torch::TensorOptions& options) {
-    std::lock_guard<std::mutex> lock(mega_mhc_submit_mutex);
+    auto lock = lock_for_submission(mega_mhc_submit_mutex);
     const bool is_prefill_split = plan.config.fn_bf16 && plan.config.single && plan.config.shifted && !plan.config.local && plan.config.stream_chunk == 0;
     const int64_t partial_bytes = align<int64_t>(plan.num_partials * sizeof(float), 128);
     const int64_t output_bytes = kernel_args.y ? 0 :

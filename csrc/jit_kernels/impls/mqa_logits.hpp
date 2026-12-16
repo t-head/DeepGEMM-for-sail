@@ -6,9 +6,8 @@
 #include <limits>
 #include <string>
 
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/layout.hpp"
@@ -156,8 +155,10 @@ __global__ void {}(
             info.kernel_class, schedule_suffix, info.smem_size, info.num_threads, info.kernel_name);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -187,11 +188,15 @@ static void launch_mqa_logits(const std::string& include_header, const std::stri
     };
 
     const auto& code = Runtime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
+    // SDK 2.2 HGRTC miscompiles compressed FP8 H8 logits on PPU1.5 for both
+    // head dimensions. Keep the H64 and average-logit paths on the selected compiler.
+    const bool offline_h8 = jit->device.is_v15() && dtype_tag == "fp8" && num_heads == 8 &&
+                            is_compressed && !is_avg;
+    const auto runtime = jit->compile(kernel_name, code, compiler_options(kernel_name, offline_h8));
+    if (!runtime) return;
 
     // The selected output schedule determines the number of independent worker tasks.
-    int blocks_per_cu = 0;
-    hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, runtime->kernel, num_threads, smem_size);
+    const int blocks_per_cu = runtime->max_active_blocks(num_threads, smem_size);
     const uint64_t capacity = static_cast<uint64_t>(num_sms) * blocks_per_cu;
     const auto [grid_x, grid_y] = deep_gemm_mqa_common::get_mqa_logits_grid(
         config, kernel_params.seq_len_q, kernel_params.seq_len_k, capacity);

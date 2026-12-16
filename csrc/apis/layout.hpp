@@ -22,7 +22,7 @@ static torch::Tensor transform_sf_into_required_layout(
         const std::optional<bool>& is_sfa,
         const bool& disable_ue8m0_cast,
         const std::optional<torch::Tensor>& psum_layout = std::nullopt) {
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
 
     if (arch_major == 8)
         return sf.contiguous();

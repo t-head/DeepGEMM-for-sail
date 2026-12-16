@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compiler_options.hpp"
+
 #include <torch/extension.h>
 #include "mega_moe_runtime.hpp"
 #include <deep_gemm/layout/sym_buffer.cuh>
@@ -43,17 +45,18 @@ static void __instantiate_kernel() {{
 )", info.num_topk, info.fp8, info.scaled, args.launch_args.block_dim.x);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
         auto& p = args.kernel_params;
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, p.combine_buffer, p.combine_scales,
+        jit->launch(kernel, options, p.combine_buffer, p.combine_scales,
             p.topk_weights, p.topk_idx, p.y, p.num_tokens, p.hidden, p.num_max_tokens_per_rank, p.num_experts, p.scale_tiles,
-            p.scale_block_n, p.shift, p.sym_buffer, p.rank_idx, p.num_ranks, p.signals));
+            p.scale_block_n, p.shift, p.sym_buffer, p.rank_idx, p.num_ranks, p.signals);
     }
 };
 
 inline void reset_done(int32_t* barrier_done) {
-    if (get_compile_mode() == static_cast<int>(CompileMode::COMPILE_AND_RUN) &&
-        get_env<std::string>("HGGC_WARM_UP").empty())
+    if (!is_compile_only())
         DG_HGGC_RUNTIME_CHECK(hggcMemsetAsync(barrier_done, 0, sizeof(int32_t), current_stream()));
 }
 
@@ -73,7 +76,7 @@ inline void combine_mega_moe(
     uint8_t* base, const layout::RoutedMoEBuffer& buffer, const DispatchConfig& config,
     const layout::SymBuffer<>& sym_buffer, const torch::Tensor& y, int rank_idx, int num_tokens) {
     auto args = make_mega_moe_combine_args(base, buffer, config, sym_buffer, y, rank_idx, num_tokens);
-    const auto runtime = compiler->build("ppu_mega_moe_barrier_reduce", MegaMoECombineRuntime::generate(args));
+    const auto runtime = jit->compile("ppu_mega_moe_barrier_reduce", MegaMoECombineRuntime::generate(args), compiler_options("ppu_mega_moe_barrier_reduce"));
     reset_done(&args.kernel_params.signals->combine_done);
     MegaMoECombineRuntime::launch(runtime, args);
 }

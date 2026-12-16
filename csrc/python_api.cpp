@@ -1,5 +1,6 @@
 #include <pybind11/pybind11.h>
 #include <torch/python.h>
+#include <deep_jit/python_api.hpp>
 
 #include "apis/attention.hpp"
 #include "apis/activation.hpp"
@@ -12,7 +13,7 @@
 #include "apis/gemm.hpp"
 #include "apis/layout.hpp"
 #include "apis/mega_moe.hpp"
-#include "apis/runtime.hpp"
+#include "apis/config.hpp"
 #include "apis/gemm_comm.hpp"
 
 #ifndef TORCH_EXTENSION_NAME
@@ -22,6 +23,9 @@
 // ReSharper disable once CppParameterMayBeConstPtrOrRef
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "DeepGEMM C++ library";
+
+    deep_jit::register_python_api(m, deep_gemm::jit);
+    deep_gemm::config::register_apis(m);
 
     deep_gemm::epilogue_class::register_apis(m);
     deep_gemm::experimental::register_apis(m);
@@ -34,6 +38,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::gemm::register_apis(m);
     deep_gemm::layout::register_apis(m);
     deep_gemm::mega::register_apis(m);
-    deep_gemm::runtime::register_apis(m);
     deep_gemm::gemm_comm::register_apis(m);
 }

@@ -642,7 +642,7 @@ static int check_int8_sparse_mqa_inputs(const torch::Tensor& q, const torch::Ten
 // Uses the caller-selected current device. Capacity checks do not validate metadata contents.
 static void check_int8_sparse_mqa_metadata(const torch::Tensor& metadata, int num_q_tokens,
                                           int num_max_sparse_blocks, int sparse_block_kv, bool is_paged) {
-    const auto [arch_major, arch_minor] = device_runtime->get_arch_pair();
+    const auto [arch_major, arch_minor] = deep_gemm::runtime->get_arch_pair();
     TORCH_CHECK(arch_major == 8 and arch_minor == 0,
                 "INT8 sparse MQA requires PPU0010 (device capability 8.0)");
     const int num_slots = sparse_mqa_logits::get_num_sparse_slots();

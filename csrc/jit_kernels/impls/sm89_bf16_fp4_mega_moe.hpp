@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compiler_options.hpp"
+
 #include <cstddef>
 #include <type_traits>
 #include <deep_gemm/common/types.cuh>
@@ -42,12 +44,14 @@ static void __instantiate_kernel() {{
             c.int32_indices ? "int32_t" : "int64_t", c.hidden, c.num_topk, c.block_threads);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& args) {
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
         const auto& p = args.kernel_params;
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
+        jit->launch(kernel, options,
             p.hidden_states, p.topk_ids, p.topk_weights, p.staged_tokens,
             p.staged_topk_idx, p.staged_topk_weights, p.num_tokens, p.capacity, p.token_blocks,
-            p.vector_size));
+            p.vector_size);
     }
 };
 
@@ -169,14 +173,16 @@ static void __instantiate_kernel() {{
         }
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& args) {
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
         const auto& p = args.kernel_params;
         if constexpr (kIsLinear1) {
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
+            jit->launch(kernel, options,
                 p.sym_buffer, p.rank_idx, p.num_tokens, p.weights, p.scales, p.replicas, p.replica_scales,
-                p.master_experts, p.activated, p.activation[0], p.activation[1]));
+                p.master_experts, p.activated, p.activation[0], p.activation[1]);
         } else {
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, p));
+            jit->launch(kernel, options, p);
         }
     }
 };

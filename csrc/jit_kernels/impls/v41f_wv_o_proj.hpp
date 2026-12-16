@@ -4,8 +4,7 @@
 #include <torch/extension.h>
 #include <deep_gemm/common/profiling_interface.cuh>
 
-#include "../../jit/compiler.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
 #include "../heuristics/v41f_wv_o_proj.hpp"
 
 namespace deep_gemm::v41f_projection {
@@ -61,56 +60,25 @@ void v41f_wv_o_proj(int m, const void* x, const float* x_scale,
         }, compile_key(args));
     }
 
-    static int resident_blocks_per_cu(const KernelHandle& kernel, const LaunchArgs& args) {
-        int blocks = 0;
-#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
-        DG_HGGC_RUNTIME_CHECK(hggcFuncSetAttribute(
-            kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, args.smem_size));
-        DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks, kernel, args.block_dim.x, args.smem_size));
-#else
-        DG_HGGC_DRIVER_CHECK(lazy_hgFuncSetAttribute(
-            kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, args.smem_size));
-        DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks, kernel, args.block_dim.x, args.smem_size));
-#endif
-        return blocks;
+    static int resident_blocks_per_cu(const CompiledKernel& kernel, const LaunchArgs& args) {
+        kernel->set_shared_memory(args.smem_size);
+        return kernel->max_active_blocks(args.block_dim.x, args.smem_size);
     }
 
-    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, const Args& args) {
-        LaunchAttrHandle attr{};
-#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
-        attr.id = hggcLaunchAttributeCooperative;
-        attr.val.cooperative = 1;
-#else
-        attr.id = HG_LAUNCH_ATTRIBUTE_COOPERATIVE;
-        attr.value.cooperative = 1;
-#endif
-        config.attrs = &attr;
-        config.numAttrs = 1;
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.m, args.x, args.x_scale,
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        options.cooperative = true;
+        jit->launch(kernel, options, args.m, args.x, args.x_scale,
             args.wv_weight, args.wv_scale, args.o_weight, args.o_scale,
-            args.wv_workspace, args.mid_fp8, args.mid_scale, args.y));
+            args.wv_workspace, args.mid_fp8, args.mid_scale, args.y);
     }
 };
 
-inline const HGCCCompiler& projection_hgcc() {
-    // Scope the measured scheduling flags and their cache signature to this operator.
-    static const auto compiler = [] {
-        HGCCCompiler configured;
-        configured.flags +=
-            " -Xllvm -ppu-blksync-nb-schedule-boundary=true -Xllvm -ppu-adjust-tsm-valu-war=13"
-            " -Xllvm -ppu-reassign-subregs=true -Xllvm -ppu-pref-fma-reuse=true -Xllvm -ppu-pref-mma-reuse=true";
-        return configured;
-    }();
-    return compiler;
-}
-
 inline void launch_projection(ProjectionArgs& args, int cus) {
-    const auto kernel = get_env<int>("DG_JIT_USE_HGRTC", 0)
-        ? compiler->build_cached<Runtime>("v41f_wv_o_proj", args)
-        : projection_hgcc().build_cached<Runtime>("v41f_wv_o_proj", args);
-    const int resident = Runtime::resident_blocks_per_cu(kernel->kernel, args.launch_args);
+    const auto kernel = compile_cached<Runtime>("v41f_wv_o_proj", args);
+    if (!kernel) return;
+    const int resident = Runtime::resident_blocks_per_cu(kernel, args.launch_args);
     TORCH_CHECK(resident > 0, "v41f_wv_o_proj: cooperative grid has no resident blocks");
     const auto& plan = args.plan;
     // A cooperative grid must fit on the device without waiting for another CTA.

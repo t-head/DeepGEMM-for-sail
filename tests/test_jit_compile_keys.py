@@ -504,7 +504,7 @@ void bf16_notsm_810e_checks() {
     args.launch_info.with_c = true;
     args.kernel_params = {.no_tsm = {}};
     args.kernel_params.no_tsm.problem_shape = {64, 512, 128, 1};
-    expect_epilogue(Standard::generate_impl(args), "Bf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm>");
+    expect_epilogue(Standard::generate_impl(args), "GroupedBf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm, GroupedCStage, SHAPE_N>");
 }
 } // namespace
 
@@ -549,7 +549,8 @@ class CompileKeyTests(unittest.TestCase):
         actlize = root / 'third-party/actlize_v1.0.0'
         includes = [sdk / 'targets/x86_64-linux/include', sdk / 'targets/aarch64-linux/include',
                     sdk / 'include', sdk / 'include/cccl', root / 'csrc', root / 'deep_gemm/include',
-                    actlize, actlize / 'include', actlize / 'tools', root / 'third-party/fmt/include']
+                    actlize, actlize / 'include', actlize / 'tools', root / 'third-party/fmt/include',
+                    root / 'third-party/deep_jit/include']
         cls.sdk = sdk
         cls.device_includes = [root / 'deep_gemm/include', actlize / 'include', actlize / 'tools/util/include']
         library_dirs = [sdk / part for part in ('lib', 'lib64', 'lib64/stubs')]
@@ -557,7 +558,7 @@ class CompileKeyTests(unittest.TestCase):
             name='deep_gemm_compile_key_tests',
             cpp_sources=CPP_SOURCE,
             extra_include_paths=[str(path) for path in includes if path.is_dir()],
-            extra_cflags=['-O0', '-std=c++17', '-DUSE_HGGC'],
+            extra_cflags=['-O0', '-std=c++20', '-DUSE_HGGC'],
             extra_ldflags=[f'-L{path}' for path in library_dirs if path.is_dir()]
                           + ['-lhggc', '-lhggcrt1', '-lhgrtc', '-lacblasLt', '-lc10_cuda', '-ltorch_cuda'],
             with_cuda=False)

@@ -4,9 +4,8 @@
 #include <cstdint>
 #include <hggc_fp8.h>
 #include "cute/tensor.hpp"
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -277,8 +276,10 @@ __global__ void {10}(
                        header, kernel, min_blocks);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -673,8 +674,10 @@ __global__ void {13}(
                            with_tsm_epilogue, host_params_size, static_cast<int>(args.launch_info.a8w4_int8));
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -798,10 +801,10 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             .kernel_params = params,
             .type_info = type_info,
         };
-        const auto& runtime = compiler->build_cached<DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
+        const auto& runtime = compile_cached<DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
+        if (!runtime) return;
         const auto& kernel = runtime->kernel;
-        int blocks_per_cu = 0;
-        HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
+        const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block.x, SMSIZE);
         args.launch_args.grid_dim.x *= blocks_per_cu;
 
         DgProfParam dg_prof_params;
@@ -856,10 +859,10 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             .type_info = type_info,
         };
         const auto& code = INT8GemmCutlass3Runtime::generate(args);
-        const auto& runtime = compiler->build(kernel_name, code);
+        const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
+        if (!runtime) return;
         const auto& kernel = runtime->kernel;
-        int blocks_per_cu = 0;
-        HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
+        const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block.x, SMSIZE);
         args.launch_args.grid_dim.x *= blocks_per_cu;
 
         DgProfParam dg_prof_params;

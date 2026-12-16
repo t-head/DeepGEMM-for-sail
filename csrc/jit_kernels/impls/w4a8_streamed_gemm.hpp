@@ -1,4 +1,6 @@
 #pragma once
+
+#include "compiler_options.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -56,8 +58,10 @@ void w4a8_streamed_gather(deep_gemm::w4fa8_streamed::GatherParams p) {{
 )",
                            a.k, a.groups);
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args a) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.params));
+    static void launch(const CompiledKernel& kernel, const Args& a, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = a.launch_args.options(stream);
+        jit->launch(kernel, options, a.params);
     }
 };
 
@@ -119,11 +123,13 @@ void {}(deep_gemm::w4fa8_streamed::DecodeParams params{}) {{
                            kernel_name(a), gather_arg, fast ? "decode_fulln_rows32_body" : "decode_tile_body", a.n, a.k,
                            a.tile_n, a.groups, fast && a.skip_fence ? ", true" : "", gather_call(a));
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args a) {
+    static void launch(const CompiledKernel& kernel, const Args& a, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = a.launch_args.options(stream);
         if (a.fuse_gather)
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.params, a.gather));
+            jit->launch(kernel, options, a.params, a.gather);
         else
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.params));
+            jit->launch(kernel, options, a.params);
     }
 };
 
@@ -160,13 +166,15 @@ void fp8_grouped_deep_gemm_w4a8_streamed_core(Params params) {{
                            a.apply_inv_scale ? offsetof(ScaledCoreParams, epilogue) : offsetof(StreamedCoreParams, epilogue),
                            a.apply_inv_scale ? offsetof(ScaledCoreParams, scheduler) : offsetof(StreamedCoreParams, scheduler));
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args a) {
+    static void launch(const CompiledKernel& kernel, const Args& a, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = a.launch_args.options(stream);
         if (a.apply_inv_scale) {
             ScaledCoreParams p{a.params.mode, a.params.problem_shape, {a.params.mainloop, a.inv_scale},
                                a.params.epilogue, a.params.hw_info, a.params.scheduler, a.params.workspace, a.params.signal};
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, p));
+            jit->launch(kernel, options, p);
         } else {
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.params));
+            jit->launch(kernel, options, a.params);
         }
     }
 };
@@ -176,11 +184,11 @@ void fp8_grouped_deep_gemm_w4a8_streamed_core(Params params) {{
 struct StreamedKernels {
     StreamedDecodeRuntime::Args decode;
     StreamedCoreRuntime::Args core;
-    std::shared_ptr<KernelRuntime> decoder, gemm;
+    CompiledKernel decoder, gemm;
 };
 struct StreamedPreparedPlan {
     std::map<std::pair<int, int>, StreamedKernels> kernels;
-    std::shared_ptr<KernelRuntime> gather;
+    CompiledKernel gather;
     bool warmed = false;
 };
 
@@ -264,11 +272,11 @@ struct StreamedAsyncContext {
 };
 
 static std::shared_ptr<StreamedAsyncContext> streamed_async_context(int device, hggcStream_t caller, bool create) {
-    using Key = std::pair<int, uintptr_t>;
+    using Key = std::pair<JitContext, uintptr_t>;
     static std::mutex mutex;
     static std::map<Key, std::shared_ptr<StreamedAsyncContext>> contexts;
     std::lock_guard<std::mutex> lock(mutex);
-    const Key key{device, reinterpret_cast<uintptr_t>(caller)};
+    const Key key{deep_jit::ppu::current_context_key(), reinterpret_cast<uintptr_t>(caller)};
     auto found = contexts.find(key);
     if (found != contexts.end())
         return found->second;
@@ -282,10 +290,8 @@ static std::shared_ptr<StreamedAsyncContext> streamed_async_context(int device, 
 }
 
 template <typename Runtime, typename Args>
-static void launch_streamed_on(const std::shared_ptr<KernelRuntime>& runtime, const Args& args, hggcStream_t stream) {
-    const auto& launch = args.launch_args;
-    auto config = construct_launch_config(runtime->kernel, stream, launch.smem_size, launch.grid_dim, launch.block_dim);
-    Runtime::launch_impl(runtime->kernel, config, args);
+static void launch_streamed_on(const CompiledKernel& runtime, const Args& args, hggcStream_t stream) {
+    Runtime::launch(runtime, args, stream);
 }
 
 // Prepare every declared chunk/tail and numerical variant on the actual caller stream.
@@ -314,7 +320,7 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
     const bool chunk_gather = execution.gather == GatherPolicy::Chunk;
     // The entire event submission is atomic with respect to other host callers
     // using this caller stream; previously queued waits retain their event record.
-    std::lock_guard<std::mutex> lock(context->submit_mutex);
+    auto lock = lock_for_submission(context->submit_mutex);
     const StreamedAsyncContext::ShapeKey key{m, n, k, groups, num_sms, chunk, tile_n, ramp, allow_sparse, is_fused, inv_scale != 1.f, int(execution.gather), execution.decode_fence};
     // A captured call may only reuse resources and kernels warmed on this caller.
     auto prepared = context->prepared_plans.find(key);
@@ -339,20 +345,18 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
             pair.decode.fuse_gather = chunk_gather && is_fused;
             pair.core = {n, k, local_n, local_groups, {dim3(num_sms), dim3(threads), core_smem}, {}};
             pair.core.apply_inv_scale = inv_scale != 1.f;
-            pair.decoder = compiler->build(StreamedDecodeRuntime::kernel_name(pair.decode),
-                                           StreamedDecodeRuntime::generate(pair.decode));
+            pair.decoder = jit->compile(StreamedDecodeRuntime::kernel_name(pair.decode), StreamedDecodeRuntime::generate(pair.decode), compiler_options(StreamedDecodeRuntime::kernel_name(pair.decode)));
             pair.gemm =
-                compiler->build("fp8_grouped_deep_gemm_w4a8_streamed_core", StreamedCoreRuntime::generate(pair.core));
-            construct_launch_config(pair.gemm->kernel, context->compute, core_smem, pair.core.launch_args.grid_dim,
-                                    pair.core.launch_args.block_dim);
-            int blocks = 0;
-            DG_HGGC_UNIFIED_CHECK(
-                hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, pair.gemm->kernel, threads, core_smem));
+                jit->compile("fp8_grouped_deep_gemm_w4a8_streamed_core", StreamedCoreRuntime::generate(pair.core), compiler_options("fp8_grouped_deep_gemm_w4a8_streamed_core"));
+            if (!pair.gemm) continue;
+            pair.gemm->set_shared_memory(core_smem);
+            const int blocks = pair.gemm->max_active_blocks(threads, core_smem);
             DG_HOST_ASSERT(blocks > 0);
             pair.core.launch_args.grid_dim = dim3(num_sms * blocks);
         }
         if (is_fused && !chunk_gather)
-            next.gather = compiler->build("w4a8_streamed_gather", StreamedGatherRuntime::generate(gather_args));
+            next.gather = jit->compile("w4a8_streamed_gather", StreamedGatherRuntime::generate(gather_args), compiler_options("w4a8_streamed_gather"));
+        if (jit->is_precompiling()) return true;
         // Publish only a complete plan. Capture never enters a compiler or module loader.
         prepared = context->prepared_plans.emplace(key, std::move(next)).first;
     }

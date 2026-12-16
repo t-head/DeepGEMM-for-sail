@@ -5,9 +5,8 @@
 #include <cstring>
 #include <string>
 #include "cute/tensor.hpp"
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -450,8 +449,10 @@ __global__ void {}(
             args.launch_info.kernel_name);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -550,8 +551,10 @@ __global__ void {}(
             args.launch_info.kernel_name);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -670,11 +673,11 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
         params.signal = nullptr;
     }
 
-    const auto& runtime = compiler->build_cached<FP4GemmRuntime>("fp4_deep_gemm", args);
+    const auto& runtime = compile_cached<FP4GemmRuntime>("fp4_deep_gemm", args);
+    if (!runtime) return;
     const auto& kernel = runtime->kernel;
 
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
+    const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block.x, SMSIZE);
     args.launch_args.grid_dim.x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;

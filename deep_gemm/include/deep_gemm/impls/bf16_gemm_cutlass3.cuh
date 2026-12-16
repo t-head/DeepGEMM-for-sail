@@ -803,7 +803,7 @@ struct CollectiveMma<
     Tensor tBgB = gmem_thr_copy_B.partition_S(gB);                             // (BCPY,BCPY_N,BCPY_K,k)
     Tensor tBsB = gmem_thr_copy_B.partition_D(sB);                             // (BCPY,BCPY_N,BCPY_K,PIPE)
 
-    constexpr bool stage_c = !std::is_same_v<PrefetchC, decltype(nullptr)>;
+    constexpr bool stage_c = !CUTE_STL_NAMESPACE::is_same_v<PrefetchC, decltype(nullptr)>;
     // Commit one group per ring position, including slots unused by short K.
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
@@ -888,7 +888,7 @@ struct CollectiveMma<
     // Dense PPU 1.0 can issue the next DMA before waiting for the older
     // group. Other architectures and callers retain their original schedule.
     constexpr bool DelayS2Wait = DenseS2Opt && DispatchPolicy::Stages == 2 &&
-        std::is_same_v<ArchTag, cutlass::arch::PPU0010>;
+        CUTE_STL_NAMESPACE::is_same_v<ArchTag, cutlass::arch::PPU0010>;
     static_assert(!DelayS2Wait || decltype(K_BLOCK_MAX)::value > 1);
 
     enum class KTilePhase { Regular, SteadyAB, FinalC };
@@ -973,7 +973,7 @@ struct CollectiveMma<
 
     };
     if constexpr (StaticKTiles > 0) {
-      static_assert(PeelFirstK && std::is_same_v<ArchTag, cutlass::arch::PPU0010>);
+      static_assert(PeelFirstK && CUTE_STL_NAMESPACE::is_same_v<ArchTag, cutlass::arch::PPU0010>);
       static_assert(StaticKTiles >= DispatchPolicy::Stages && StaticKTiles <= 16);
       static_assert(!stage_c);  // C staging uses the PPU0015 collective.
       for_each(make_int_sequence<StaticKTiles>{}, [&](auto) { process_k_tile(cute::C<KTilePhase::Regular>{}); });
@@ -1018,7 +1018,7 @@ struct GroupedCPolicy {
 };
 
 template <class Epilogue>
-struct GroupedCPolicy<Epilogue, std::void_t<typename Epilogue::CStage>> {
+struct GroupedCPolicy<Epilogue, CUTE_STL_NAMESPACE::void_t<typename Epilogue::CStage>> {
   static constexpr bool with_c = true;
   using Stage = typename Epilogue::CStage;
 };
@@ -1098,7 +1098,7 @@ public:
   };
   using CPolicy = GroupedCPolicy<CollectiveEpilogue>;
   using CStage = typename CPolicy::Stage;
-  static constexpr bool kStageC = !std::is_void_v<CStage>;
+  static constexpr bool kStageC = !CUTE_STL_NAMESPACE::is_void_v<CStage>;
   static constexpr int SharedStorageSize = sizeof(SharedStorage);
 
   // Device side arguments
@@ -1558,7 +1558,7 @@ struct BF16GemmNarrowNTailKernel810E {
             const int row = mi * 128 + get<0>(coords(i)), col = get<1>(coords(i));
             if (row < m && col < tail)
                 p.epilogue.ptr_D[int64_t(row) * get<0>(p.epilogue.dD) + firstN + col] =
-                    static_cast<std::remove_pointer_t<decltype(p.epilogue.ptr_D)>>(accum(i));
+                    static_cast<CUTE_STL_NAMESPACE::remove_pointer_t<decltype(p.epilogue.ptr_D)>>(accum(i));
         }
     }
 };

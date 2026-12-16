@@ -4,7 +4,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDADataType.h>
 
-#include "../../jit/device_runtime.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/compatibility.hpp"
 
@@ -45,7 +45,7 @@ static void call_acblaslt_api(const acblasOperation_t& trans_a,
     DG_ACBLASLT_CHECK(acblasLtMatmulDescSetAttribute(desc, ACBLASLT_MATMUL_DESC_SCALE_TYPE, &scale_type, sizeof(scale_type)));
 
 #if DG_ACBLASLT_ADVANCED_FEATURES_COMPATIBLE
-    const int math_sms = device_runtime->get_num_sms();
+    const int math_sms = deep_gemm::runtime->get_num_sms();
     DG_ACBLASLT_CHECK(acblasLtMatmulDescSetAttribute(desc, ACBLASLT_MATMUL_DESC_SM_COUNT_TARGET, &math_sms, sizeof(math_sms)));
 #endif
 
@@ -56,8 +56,8 @@ static void call_acblaslt_api(const acblasOperation_t& trans_a,
 #endif
 
     // Get acBLASLt handle, workspace, and stream
-    const auto handle = device_runtime->get_acblaslt_handle();
-    const auto workspace = device_runtime->get_acblaslt_workspace();
+    const auto handle = deep_gemm::runtime->get_acblaslt_handle();
+    const auto workspace = deep_gemm::runtime->get_acblaslt_workspace();
     const auto workspace_bytes = workspace.nbytes();
     const auto stream = current_stream();
 

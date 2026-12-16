@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compiler_options.hpp"
+
 #include "fp4_gemm.hpp"
 #include "fp8_gemm.hpp"
 
@@ -141,7 +143,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
             .launch_args = {1, block_size, 0},
         };
         const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
-        const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
+        const auto& runtime_blockinfo = jit->compile("computeBlockInfoKernel", code_blockinfo, compiler_options("computeBlockInfoKernel"));
         ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
         layout_info = reinterpret_cast<int32_t*>(block_m_info.data_ptr<int32_t>());
     }
@@ -173,7 +175,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
                         enable_act_and_quant_fusing && swiglu_limit > 0.0f, swizzle_b};
     args.launch_args = {grid, block, SMSIZE};
 
-    // Branch exactly like the device-side CollectiveEpilogue conditional in generate_impl:
+    // Branch exactly like the device-side CollectiveEpilogue conditional in generate:
     //   hasBias || SHAPE_N % 2 != 0 ? WithTsm : (fused ? SiluAndMulPostQuant : NoTsm)
     // The TSM fallback is checked first so host and device can never disagree on the layout.
     if (hasBias || n % 2 != 0) {
@@ -237,11 +239,11 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
     }
 
     const auto& code = FP4GemmRuntime::generate(args);
-    const auto& runtime = compiler->build("fp4_grouped_deep_gemm_nopad", code);
+    const auto& runtime = jit->compile("fp4_grouped_deep_gemm_nopad", code, compiler_options("fp4_grouped_deep_gemm_nopad"));
+    if (!runtime) return;
     const auto& kernel = runtime->kernel;
 
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
+    const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block.x, SMSIZE);
     args.launch_args.grid_dim.x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
@@ -461,11 +463,11 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
         }
 
         const auto& code = FP4DynamicTileRuntime::generate(dyn_args);
-        const auto& runtime = compiler->build("fp4_grouped_deep_gemm_masked_dynamic_tile", code);
+        const auto& runtime = jit->compile("fp4_grouped_deep_gemm_masked_dynamic_tile", code, compiler_options("fp4_grouped_deep_gemm_masked_dynamic_tile"));
+        if (!runtime) return {block_m, ceil_div(n, block_n)};
         const auto& kernel = runtime->kernel;
 
-        int blocks_per_cu = 0;
-        HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, dyn_block.x, SMSIZE);
+        const int blocks_per_cu = Jit::Kernel::occupancy(kernel, dyn_block.x, SMSIZE);
         dyn_args.launch_args.grid_dim.x *= blocks_per_cu;
 
         DgProfParam dg_prof_params;
@@ -503,7 +505,7 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
                         enable_act_and_quant_fusing && swiglu_limit > 0.0f, swizzle_b};
     args.launch_args = {grid, block, SMSIZE};
 
-    // Branch exactly like the device-side CollectiveEpilogue conditional in generate_impl:
+    // Branch exactly like the device-side CollectiveEpilogue conditional in generate:
     //   hasBias || SHAPE_N % 2 != 0 ? WithTsm : (fused ? SiluAndMulPostQuant : NoTsm)
     // The TSM fallback is checked first so host and device can never disagree on the layout.
     if (hasBias || n % 2 != 0) {
@@ -567,11 +569,11 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
     }
 
     const auto& code = FP4GemmRuntime::generate(args);
-    const auto& runtime = compiler->build("fp4_grouped_deep_gemm_masked", code);
+    const auto& runtime = jit->compile("fp4_grouped_deep_gemm_masked", code, compiler_options("fp4_grouped_deep_gemm_masked"));
+    if (!runtime) return {block_m, ceil_div(n, block_n)};
     const auto& kernel = runtime->kernel;
 
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
+    const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block.x, SMSIZE);
     args.launch_args.grid_dim.x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;

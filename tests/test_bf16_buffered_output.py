@@ -207,10 +207,11 @@ def test_buffered_cache_order_independent(tmp_path):
         subprocess.run([sys.executable,str(Path(__file__).resolve()),'--cache-worker',order],
                        env=env,check=True)
         sources={x.parent.name:dict(sha256=hashlib.sha256(x.read_bytes()).hexdigest(),
-                                   includes=x.read_text().splitlines()[0])
-                 for x in (cache/'cache').glob('kernel.*/kernel.cu')}
+                                   includes=tuple(line for line in x.read_text().splitlines()
+                                                  if line.strip().startswith('#include')))
+                 for x in (cache/'cache').glob('*/kernel.cu') if (x.parent/'.committed').is_file()}
         assert len(sources)==2, sources
-        # A runtime caches its include hash once: the two different include
+        # The two different include
         # graphs must have independent hashes regardless of which call is first.
         assert len({x['includes'] for x in sources.values()})==2, sources
         manifests.append(sources)

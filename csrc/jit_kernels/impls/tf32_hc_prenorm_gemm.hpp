@@ -6,11 +6,11 @@
 #include <cctype>
 #include <cstdint>
 #include <mutex>
+#include <map>
 #include <unordered_map>
 #include <list>
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -101,11 +101,13 @@ __global__ void {}(
             args.launch_info.fast_bf16_to_tf32, args.launch_info.kernel_variant, args.launch_info.kernel_name);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_args.rhs, args.kernel_args.out,
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_args.rhs, args.kernel_args.out,
                                     args.kernel_args.sqr_sum, args.kernel_args.lhs,
                                     args.kernel_args.num_tokens,
-                                    args.kernel_args.ws, args.kernel_args.ws_s, args.kernel_args.counter));
+                                    args.kernel_args.ws, args.kernel_args.ws_s, args.kernel_args.counter);
     }
 };
 
@@ -124,8 +126,10 @@ extern "C" __global__ void tf32_hc_round_b(const float* src, float* dst, uint32_
 }
 )";
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.src, args.dst, args.count));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.src, args.dst, args.count);
     }
 };
 
@@ -141,7 +145,7 @@ static std::mutex tf32_round_b_submit_mutex;
 static std::mutex tf32_scratch_mutex;
 static constexpr size_t kTf32ScratchStreams = 16;
 using Tf32ScratchCache = std::list<std::pair<uintptr_t, Tf32ScratchBuffers>>;
-static std::unordered_map<int64_t, Tf32ScratchCache> tf32_scratch;
+static std::map<JitContext, Tf32ScratchCache> tf32_scratch;
 
 static int64_t round_up_pow2(const int64_t& x) {
     int64_t p = 1;
@@ -170,7 +174,7 @@ static void tf32_hc_prenorm_gemm(const torch::Tensor& lhs, const torch::Tensor& 
         std::unique_lock<std::mutex> lock(tf32_scratch_mutex, std::defer_lock);
         if (c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
             lock.lock();
-            auto& cache = tf32_scratch[lhs.get_device()];
+            auto& cache = tf32_scratch[deep_jit::ppu::current_context_key()];
             const auto stream = reinterpret_cast<uintptr_t>(current_stream());
             const auto it = std::find_if(cache.begin(), cache.end(),
                                          [&](const auto& entry) { return entry.first == stream; });
@@ -217,7 +221,7 @@ static void tf32_hc_prenorm_gemm(const torch::Tensor& lhs, const torch::Tensor& 
     };
 
     const auto& code = Tf32HcPrenormGemmRuntime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
+    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -229,7 +233,7 @@ static void tf32_hc_prenorm_gemm(const torch::Tensor& lhs, const torch::Tensor& 
         if (kernel_variant & 1024u) {
             Tf32HcRoundBRuntime::Args pack_args{{dim3(ceil_div(n * k, 256)), dim3(256), 0}, rhs.data_ptr<float>(), rounded_b.data_ptr<float>(), uint32_t(n * k)};
             const auto& pack_code = Tf32HcRoundBRuntime::generate(pack_args);
-            const auto& pack_runtime = compiler->build("tf32_hc_round_b", pack_code);
+            const auto& pack_runtime = jit->compile("tf32_hc_round_b", pack_code, compiler_options("tf32_hc_round_b"));
             std::lock_guard<std::mutex> lock(tf32_round_b_submit_mutex);
             Tf32HcRoundBRuntime::launch(pack_runtime, pack_args);
             Tf32HcPrenormGemmRuntime::launch(runtime, args);

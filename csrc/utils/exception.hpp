@@ -6,6 +6,7 @@
 #include <sstream>
 
 #include "compatibility.hpp"
+#include <deep_jit/backend/ppu/driver.hpp>
 
 namespace deep_gemm {
 
@@ -56,7 +57,7 @@ do { \
     if (e != HGGC_SUCCESS) { \
         std::stringstream ss; \
         const char *name, *info; \
-        lazy_hgGetErrorName(e, &name), lazy_hgGetErrorString(e, &info); \
+        deep_jit::ppu::driver::lazy_hgGetErrorName(e, &name), deep_jit::ppu::driver::lazy_hgGetErrorString(e, &info); \
         ss << static_cast<int>(e) << " (" << name << ", " << info << ")"; \
         throw DGException("HGGC driver", __FILE__, __LINE__, ss.str()); \
     } \

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compiler_options.hpp"
+
 #include "mega_moe_runtime.hpp"
 #include "../heuristics/mega_moe.hpp"
 
@@ -40,11 +42,13 @@ static void __instantiate_kernel() {{
             c.int32_indices ? "int32_t" : "int64_t", c.hidden, c.num_topk);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& args) {
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
         const auto& p = args.kernel_params;
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
+        jit->launch(kernel, options,
             p.hidden_states, p.topk_ids, p.topk_weights, p.staged_tokens,
-            p.staged_scales, p.staged_topk_idx, p.staged_topk_weights, p.num_tokens, p.capacity));
+            p.staged_scales, p.staged_topk_idx, p.staged_topk_weights, p.num_tokens, p.capacity);
     }
 };
 
@@ -99,11 +103,13 @@ static void __instantiate_kernel() {{
             c.int32_indices ? "int32_t" : "int64_t", c.hidden, c.num_topk);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& args) {
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
         const auto& p = args.kernel_params;
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
+        jit->launch(kernel, options,
             p.hidden_states, p.topk_ids, p.topk_weights, p.staged_tokens,
-            p.staged_scales, p.staged_topk_idx, p.staged_topk_weights, p.num_tokens, p.capacity));
+            p.staged_scales, p.staged_topk_idx, p.staged_topk_weights, p.num_tokens, p.capacity);
     }
 };
 
@@ -155,10 +161,12 @@ static void __instantiate_kernel() {{
 )DGMEGA",
             int(c.fast_math), c.groups, c.n, c.num_threads, c.metadata_offset);
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& args) {
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
         const auto& p = args.kernel_params;
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
-            p.sym_buffer_base, p.input, p.output, p.scales));
+        jit->launch(kernel, options,
+            p.sym_buffer_base, p.input, p.output, p.scales);
     }
 };
 
@@ -193,8 +201,11 @@ static void __instantiate_kernel() {
 )";
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.valid_rows, args.cumulative, args.groups));
+    static void compile_and_launch(const std::string& tag, const Args& args) {
+        const auto kernel = jit->compile(tag, generate(args), compiler_options(tag));
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options();
+        jit->launch(kernel, options, args.valid_rows, args.cumulative, args.groups);
     }
 };
 
@@ -206,8 +217,7 @@ inline void update_recv_stats(uint8_t* base, const layout::RoutedMoEBuffer& buff
     const MegaMoERecvStatsRuntime::Args args{
         {dim3(ceil_div(groups, 256)), dim3(256), 0}, meta.valid_rows,
         cumulative_local_expert_recv_stats->data_ptr<int32_t>(), groups};
-    const auto runtime = compiler->build("mega_moe_update_recv_stats", MegaMoERecvStatsRuntime::generate(args));
-    MegaMoERecvStatsRuntime::launch(runtime, args);
+    MegaMoERecvStatsRuntime::compile_and_launch("mega_moe_update_recv_stats", args);
 }
 
 } // namespace deep_gemm::mega

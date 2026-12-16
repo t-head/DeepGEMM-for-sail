@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cute/util/type_traits.hpp>
+
 // =============================================================================
 // BF16 x FP32 instance of the cute-free GEMM kernel.
 //
@@ -30,7 +32,7 @@ template <int BLOCK_M, int BLOCK_N, int BLOCK_K,
           bool IsAlignedN,
           typename GemmTypeTag, typename ElementOutput = cutlass::bfloat16_t,
           typename Policy = dual_b::KernelPolicy<>>
-using BF16xFp32GemmCuteFreeKernel = std::conditional_t<Policy::PackedN,
+using BF16xFp32GemmCuteFreeKernel = CUTE_STL_NAMESPACE::conditional_t<Policy::PackedN,
     kernel::PackedDualNRouterKernel<ElementOutput, BLOCK_M, BLOCK_N, BLOCK_K, STAGES, Policy>,
     kernel::GemmBf16xFp32Kernel<
     cutlass::bfloat16_t,

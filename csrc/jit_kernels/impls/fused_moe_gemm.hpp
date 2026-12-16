@@ -8,9 +8,8 @@
 #include <cstdint>
 #include <string>
 #include <torch/python.h>
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -88,8 +87,10 @@ __global__ void {}(const GemmArgs args) {{
             args.launch_info.kernel_name);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -148,13 +149,12 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_fused_impl(
 
     // Generate code and compile
     const auto& code = Bf16FusedMoeRuntime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
+    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    if (!runtime) return;
     const auto& kernel = runtime->kernel;
 
     // Query occupancy and set grid
-    int blocks_per_cu = 0;
-    DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_cu, kernel, block_size, smem_size));
+    const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block_size, smem_size);
     args.launch_args.grid_dim.x *= blocks_per_cu;
 
     // Profiling instrumentation
@@ -257,8 +257,10 @@ __global__ void {}(const QuantGemmArgs args) {{
             args.launch_info.kernel_name);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -331,8 +333,10 @@ __global__ void {}(const QuantGemmArgs args) {{
             args.launch_info.kernel_name);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -405,8 +409,10 @@ __global__ void {}(const Fp4QuantGemmArgs args) {{
             args.launch_info.apply_swiglu_limit);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -478,13 +484,12 @@ static void m_grouped_gemm_perchannel_nt_fused_impl(
 
     // Generate code and compile
     const auto& code = A8W8PerchannelFusedMoeRuntime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
+    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    if (!runtime) return;
     const auto& kernel = runtime->kernel;
 
     // Query occupancy and set grid
-    int blocks_per_cu = 0;
-    DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_cu, kernel, block_size, smem_size));
+    const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block_size, smem_size);
     args.launch_args.grid_dim.x *= blocks_per_cu;
 
     // Profiling instrumentation
@@ -576,12 +581,11 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     };
 
     const auto& code = Fp4FusedMoeRuntime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
+    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    if (!runtime) return;
     const auto& kernel = runtime->kernel;
 
-    int blocks_per_cu = 0;
-    DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_cu, kernel, block_size, smem_size));
+    const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block_size, smem_size);
     args.launch_args.grid_dim.x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
@@ -691,13 +695,12 @@ static void m_grouped_gemm_blkwise_nt_fused_impl(
 
     // Generate code and compile
     const auto& code = Fp8BlkwiseFusedMoeRuntime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
+    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    if (!runtime) return;
     const auto& kernel = runtime->kernel;
 
     // Query occupancy and set grid
-    int blocks_per_cu = 0;
-    DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_cu, kernel, block_size, smem_size));
+    const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block_size, smem_size);
     args.launch_args.grid_dim.x *= blocks_per_cu;
 
     // Profiling instrumentation

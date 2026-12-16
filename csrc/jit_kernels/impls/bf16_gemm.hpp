@@ -9,9 +9,8 @@
 #include <type_traits>
 #include <hggc_fp8.h>
 #include "cute/tensor.hpp"
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -33,7 +32,7 @@ using namespace deep_gemm_bf16_common;
 namespace deep_gemm {
 
 static bool is_810e_device() {
-    return std::string(device_runtime->get_prop()->name).find("ZW810E") != std::string::npos;
+    return std::string(deep_gemm::runtime->get_prop()->name).find("ZW810E") != std::string::npos;
 }
 
 // Output type and B layout are part of the generated source (and JIT cache key).
@@ -150,7 +149,7 @@ public:
         const bool m_tail = m % block_m != 0;
         // Use packed stores on an M tail when enough CTAs cover the device.
         const bool pack_m_tail = m_tail && full_n && (grid_covers_tensor_cus ||
-            (m <= block_m && n / block_n >= device_runtime->get_prop()->multiProcessorCount));
+            (m <= block_m && n / block_n >= deep_gemm::runtime->get_prop()->multiProcessorCount));
         // A uniform CTA guard avoids register spills under HGCC's short-K register cap.
         const bool full_m = !m_tail && min_k > 64;
         const auto& output = params.collective_epilogue_params;
@@ -383,8 +382,10 @@ __global__ void {12}(
             info.stage_c ? "GroupedBf16CStage<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SHAPE_K>" : "void");
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -527,7 +528,7 @@ public:
 
 namespace deep_gemm {{
 
-using GemmTypeTag = std::integral_constant<GemmType, GemmType::{0}>;
+using GemmTypeTag = CUTE_STL_NAMESPACE::integral_constant<GemmType, GemmType::{0}>;
 
 using Kernel = {17}<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}{18}>;
 
@@ -557,8 +558,6 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
 
 };
 
-// LaunchRuntime caches a single include hash per Derived runtime. Keep the
-// specialized include graph separate from the unchanged legacy BF16 runtime.
 // Only N/K/stages are compile-time; M stays runtime so varying prefill sizes
 // share one kernel per (N, K, stages).
 class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime> {
@@ -671,8 +670,10 @@ void {}(const GemvDenseArgs args) {{
             args.launch_info.persistent ? "__syncthreads(); }" : "");
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -689,7 +690,7 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
     if (!deep_gemm_bf16_common::dense_gemv_select_configs(m, n, k, rhs.data_ptr(), lhs.data_ptr(),
                                                           block_x, block_y, k_per_thread, npt, transposed_n1))
         return false;
-    const bool is810e = std::string(device_runtime->get_prop()->name).find("ZW810E") != std::string::npos;
+    const bool is810e = std::string(deep_gemm::runtime->get_prop()->name).find("ZW810E") != std::string::npos;
     const bool pairLoad = m == 1 && dense_gemv_pair_load(n, k, is810e);
     if (pairLoad) {
         block_x = 16;
@@ -707,9 +708,9 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
 
     dim3 block(block_x, block_y);
     dim3 grid(ceil_div(n, block_y * npt));
-    const bool persistent = is810e && device_runtime->get_num_simt_sms() < device_runtime->get_prop()->multiProcessorCount &&
-                            grid.x > unsigned(device_runtime->get_num_simt_sms());
-    if (persistent) grid.x = device_runtime->get_num_simt_sms();
+    const bool persistent = is810e && deep_gemm::runtime->get_num_simt_sms() < deep_gemm::runtime->get_prop()->multiProcessorCount &&
+                            grid.x > unsigned(deep_gemm::runtime->get_num_simt_sms());
+    if (persistent) grid.x = deep_gemm::runtime->get_num_simt_sms();
 
     // m == 2 -> dual-accumulator variant; npt == 2 walks two W rows/thread sharing
     // (x0, x1), each block owning block_y * npt rows. Names split so a trace shows npt.
@@ -725,7 +726,8 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
         .launch_args = {grid, block, 0},
         .kernel_params = params,
     };
-    const auto& runtime = compiler->build_cached<DenseGemvRuntime>(kernel_name, args);
+    const auto& runtime = compile_cached<DenseGemvRuntime>(kernel_name, args);
+    if (!runtime) return true;
     const auto& kernel = runtime->kernel;
 
     static constexpr GemmType kGemmType = GemmType::Normal;
@@ -766,7 +768,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     // A GEMV grid can occupy every CU, so use the persistent tile scheduler
     // when the caller restricts the CU budget.
     const bool limited_n1 = n == 1 && is_ppu1v5_device() &&
-                            num_sms < device_runtime->get_prop()->multiProcessorCount;
+                            num_sms < deep_gemm::runtime->get_prop()->multiProcessorCount;
     if constexpr (!WithC) {
         if (n == 1 && !configs.has_value() && is_ppu1v5_device() && !limited_n1 &&
             gemv_dense_bf16(rhs, lhs, out, 1, m, k, true))
@@ -864,7 +866,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         bool overlap_on = (waves > 3) && (k <= 2048);
         MemoryExecutionPolicy memory_policy;
         if (use_memory_policies) {
-            const auto prop = device_runtime->get_prop();
+            const auto prop = deep_gemm::runtime->get_prop();
             memory_policy = get_memory_execution_policy(m, n, block_m, block_n,
                 num_sms_new, blocks_per_cu, num_sms, prop->multiProcessorCount);
         }
@@ -942,7 +944,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             .kernel_params = params,
         };
 
-        auto runtime = compiler->build_cached<CuteRuntime>(cute_free_kernel_name, args);
+        auto runtime = compile_cached<CuteRuntime>(cute_free_kernel_name, args);
         if (is_compile_only())
             return;
         auto kernel = runtime->kernel;
@@ -957,7 +959,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         }();
 
         const auto& stream = current_stream();
-        auto config = construct_launch_config(kernel, stream, smem_cute_free, grid_cute_free, block_cute_free);
+
 
         DgProfParam dg_prof_params;
         if (deep_gemm::profiling_enabled()) {
@@ -965,7 +967,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         }
         {
             auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, hparams));
+            jit->launch(runtime, {grid_cute_free, block_cute_free, smem_cute_free, stream}, hparams);
         }
 
         char* pEnv_params = std::getenv("show_log");
@@ -1019,14 +1021,14 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             // Opt in only this dense PPU 1.0 caller; grouped runtimes keep
             // the default mainloop, including their separate overlap policies.
             args.launch_info.denseS2Opt =
-                std::string(device_runtime->get_prop()->name).find("ZW810E") != std::string::npos;
+                std::string(deep_gemm::runtime->get_prop()->name).find("ZW810E") != std::string::npos;
             auto code = Runtime::generate(args);
             code += fmt::format("\nstatic_assert(deep_gemm::GemmKernel::SharedStorageSize <= {}, "
                                 "\"BF16 dense launch storage is too small\");\n", smem_size);
-            const auto& runtime = compiler->build("bf16_deep_gemm", code);
+            const auto& runtime = jit->compile("bf16_deep_gemm", code, compiler_options("bf16_deep_gemm"));
+            if (!runtime) return;
             const auto& kernel = runtime->kernel;
-            int blocks_per_cu = 0;
-            HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, smem_size);
+            const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block.x, smem_size);
             args.launch_args.grid_dim.x *= blocks_per_cu;
             if (args.launch_info.denseS2Opt && num_sms_new < get_tensor_cu_count_810e())
                 args.launch_args.grid_dim.x = num_sms_new;
@@ -1087,7 +1089,7 @@ static bool gemv_dense_bf16_810e(const torch::Tensor& a, const torch::Tensor& b,
     TORCH_CHECK(k % 8 == 0 && (reinterpret_cast<uintptr_t>(a.data_ptr()) & 15) == 0 &&
                 (reinterpret_cast<uintptr_t>(b.data_ptr()) & 15) == 0,
                 "810E N=1 BF16 GEMV requires K divisible by 8 and 16-byte-aligned inputs");
-    const bool is810e = std::string(device_runtime->get_prop()->name).find("ZW810E") != std::string::npos;
+    const bool is810e = std::string(deep_gemm::runtime->get_prop()->name).find("ZW810E") != std::string::npos;
     int bx, by, unroll;
     bool pairLoad;
     dense_gemv_select_configs_810e(m, k, is810e, bx, by, unroll, pairLoad);
@@ -1097,13 +1099,13 @@ static bool gemv_dense_bf16_810e(const torch::Tensor& a, const torch::Tensor& b,
         {bx, by, unroll, 1, 1, name, fp32, is810e && k <= 1024, pairLoad},
         {dim3(ceil_div(m, by)), dim3(bx, by), 0},
         {m, k, b.data_ptr(), a.data_ptr(), d.data_ptr(), k}};
-    if (is810e && device_runtime->get_num_simt_sms() < device_runtime->get_prop()->multiProcessorCount &&
-        args.launch_args.grid_dim.x > unsigned(device_runtime->get_num_simt_sms())) {
+    if (is810e && deep_gemm::runtime->get_num_simt_sms() < deep_gemm::runtime->get_prop()->multiProcessorCount &&
+        args.launch_args.grid_dim.x > unsigned(deep_gemm::runtime->get_num_simt_sms())) {
         args.launch_info.persistent = true;
-        args.launch_args.grid_dim.x = device_runtime->get_num_simt_sms();
+        args.launch_args.grid_dim.x = deep_gemm::runtime->get_num_simt_sms();
     }
     auto code = DenseGemvRuntime::generate(args);
-    auto runtime = compiler->build(name, code);
+    auto runtime = jit->compile(name, code, compiler_options(name));
     DgProfParam params;
     if (profiling_enabled())
         params.set_params(GemmType::Normal, false, fp32 ? "bf16_bf16_fp32" : "bf16",
@@ -1115,7 +1117,7 @@ static bool gemv_dense_bf16_810e(const torch::Tensor& a, const torch::Tensor& b,
         printf("[DenseGemm_BF16_GemV:]\n");
         printf("group:1, problem:[%d, 1, %d], kernel:%s\n", m, k, name.c_str());
         printf("BlockX:%d, BlockY:%d, k_per_thread:%d, num_sms:%d, threadblock_count:%u\n",
-               bx, by, unroll, device_runtime->get_num_simt_sms(), args.launch_args.grid_dim.x);
+               bx, by, unroll, deep_gemm::runtime->get_num_simt_sms(), args.launch_args.grid_dim.x);
     }
     return true;
 }
@@ -1144,8 +1146,10 @@ public:
                 splits, args.kernel_params.with_tsm.hw_info.cu_count < get_tensor_cu_count_810e() ? "true" : "false"));
         return code;
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -1155,9 +1159,9 @@ public:
     struct Params { const float* partial; void* d; int64_t count; };
     struct Args { LaunchArgs launch_args; Params params; int splits; };
     static LaunchArgs launch_args(int64_t count) {
-        const int sms = device_runtime->get_num_simt_sms();
+        const int sms = deep_gemm::runtime->get_num_simt_sms();
         TORCH_CHECK(sms > 0, "810E split-K reduction requires a positive CU budget");
-        const auto prop = device_runtime->get_prop();
+        const auto prop = deep_gemm::runtime->get_prop();
         const bool bounded = sms < prop->multiProcessorCount;
         const int threads = bounded ? std::min(1024, prop->maxThreadsPerBlock) : 256;
         int64_t blocks = ceil_div(count, int64_t(threads));
@@ -1175,8 +1179,10 @@ extern "C" __global__ void bf16_gemm_split_k_reduce_810e(deep_gemm::BF16GemmSpli
 }}
 )", std::is_same_v<Output, float> ? "float" : "__ppu_bfloat16", args.splits);
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.params);
     }
 };
 
@@ -1192,8 +1198,8 @@ static void bf16_gemm_direct_810e(const torch::Tensor& a, const torch::Tensor& b
                 "810E BF16 requires 1<=splits<=64, K%BK=0, and at least stages BK tiles per split");
     const int threads = (bm / wm) * (bn / wn) * 32;
     const int smem = (bm + bn) * bk * 2 * stages;
-    TORCH_CHECK(threads <= device_runtime->get_prop()->maxThreadsPerBlock &&
-                smem <= device_runtime->get_prop()->sharedMemPerMultiprocessor,
+    TORCH_CHECK(threads <= deep_gemm::runtime->get_prop()->maxThreadsPerBlock &&
+                smem <= deep_gemm::runtime->get_prop()->sharedMemPerMultiprocessor,
                 "810E BF16 tile exceeds device resources");
     using Runtime = BF16GemmDirectRuntime810ET<Output>;
     using Base = typename Runtime::Base;
@@ -1224,7 +1230,7 @@ static void bf16_gemm_direct_810e(const torch::Tensor& a, const torch::Tensor& b
         args.launch_args.grid_dim = dim3(std::min<int64_t>(get_num_tensor_sms_810e(), tiles));
     }
     auto code = Runtime::generate(args);
-    auto runtime = compiler->build("bf16_gemm_direct_810e", code);
+    auto runtime = jit->compile("bf16_gemm_direct_810e", code, compiler_options("bf16_gemm_direct_810e"));
     Runtime::launch(runtime, args);
     show_bf16_gemm_launch_810e(args, m, n, k, get_num_tensor_sms_810e());
     if (splits > 1) {
@@ -1234,7 +1240,7 @@ static void bf16_gemm_direct_810e(const torch::Tensor& a, const torch::Tensor& b
             Reduce::launch_args(count),
             {workspace.data_ptr<float>(), output, count}, splits};
         auto reduceCode = Reduce::generate(reduceArgs);
-        auto reduceRuntime = compiler->build("bf16_gemm_split_k_reduce_810e", reduceCode);
+        auto reduceRuntime = jit->compile("bf16_gemm_split_k_reduce_810e", reduceCode, compiler_options("bf16_gemm_split_k_reduce_810e"));
         Reduce::launch(reduceRuntime, reduceArgs);
     }
 }
@@ -1242,7 +1248,7 @@ static void bf16_gemm_direct_810e(const torch::Tensor& a, const torch::Tensor& b
 // Validate the resolved grid, including reduced-budget persistent launches,
 // before generating or compiling a kernel.
 static void check_bf16_gemm_grid_810e(const dim3& grid) {
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     TORCH_CHECK(grid.x > 0 && grid.y > 0 && grid.z > 0 &&
                 grid.x <= uint64_t(prop->maxGridSize[0]) &&
                 grid.y <= uint64_t(prop->maxGridSize[1]) &&
@@ -1308,8 +1314,10 @@ extern "C")");
                         "  {} op;\n  op(params, smem);", args.launch_args.smem_size, kernelType));
         return code;
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -1327,7 +1335,7 @@ static void bf16_gemm_tsm_impl_810e(const torch::Tensor& a, const torch::Tensor&
     const int groups = SplitK ? splits : 1;
     TORCH_CHECK(!unrollK || (!SplitK && peelFirstK && k <= 512 && k % bk == 0 &&
                              k / bk >= stages && k / bk <= 16 && !is_ppu1v5_device() &&
-                             std::string(device_runtime->get_prop()->name).find("ZW810E") != std::string::npos),
+                             std::string(deep_gemm::runtime->get_prop()->name).find("ZW810E") != std::string::npos),
                 "Invalid dense K-loop count");
     const auto pow2 = [](int x) { return x > 0 && (x & (x - 1)) == 0; };
     // This mainloop advances its pipeline at K_BLOCK_MAX-2. BK16 has only
@@ -1357,8 +1365,8 @@ static void bf16_gemm_tsm_impl_810e(const torch::Tensor& a, const torch::Tensor&
                                  n % 128 > 0 && n % 128 <= 16 && !unrollK),
                 "Invalid 810E narrow N-tail launch");
     const int64_t smem = get_smem_size_bf16_810e(bm, bn, bk, wm, stages);
-    TORCH_CHECK(threads <= device_runtime->get_prop()->maxThreadsPerBlock &&
-                smem <= device_runtime->get_prop()->sharedMemPerMultiprocessor,
+    TORCH_CHECK(threads <= deep_gemm::runtime->get_prop()->maxThreadsPerBlock &&
+                smem <= deep_gemm::runtime->get_prop()->sharedMemPerMultiprocessor,
                 "810E TSM tile exceeds device resources");
     using Runtime = BF16GemmTsmRuntime810ET<Output, SplitK>;
     using Base = typename Runtime::Base;
@@ -1391,7 +1399,7 @@ static void bf16_gemm_tsm_impl_810e(const torch::Tensor& a, const torch::Tensor&
     }
     check_bf16_gemm_grid_810e(args.launch_args.grid_dim);
     auto code = Runtime::generate(args);
-    auto runtime = compiler->build(name, code);
+    auto runtime = jit->compile(name, code, compiler_options(name));
     Runtime::launch(runtime, args);
     show_bf16_gemm_launch_810e(args, m, n, k, sms);
 }
@@ -1434,7 +1442,7 @@ static void bf16_gemm_tsm_810e(const torch::Tensor& a, const torch::Tensor& b, c
     typename Reduce::Args args{Reduce::launch_args(count),
                               {partial.data_ptr<float>(), d.data_ptr(), count}, splits};
     auto code = Reduce::generate(args);
-    auto runtime = compiler->build("bf16_gemm_split_k_reduce_810e", code);
+    auto runtime = jit->compile("bf16_gemm_split_k_reduce_810e", code, compiler_options("bf16_gemm_split_k_reduce_810e"));
     Reduce::launch(runtime, args);
 }
 
@@ -1505,7 +1513,7 @@ static bool bf16_gemm_dispatch_810e(const torch::Tensor& a, const torch::Tensor&
     const auto gridFits = [&](const BF16GemmConfig810E& t, int64_t rows) {
         if (lowBudget) return true;  // A one-dimensional grid of at most sms CTAs.
         const int64_t mt = ceil_div(rows, int64_t(t.bm)), nt = ceil_div(b.size(0), int64_t(t.bn));
-        const auto prop = device_runtime->get_prop();
+        const auto prop = deep_gemm::runtime->get_prop();
         return (t.tileOrder == 1 ? mt : nt) <= prop->maxGridSize[0] &&
                (t.tileOrder == 1 ? nt : mt) <= prop->maxGridSize[1] &&
                t.splits <= prop->maxGridSize[2];
@@ -1568,15 +1576,17 @@ extern "C" __global__ void bf16_gemm_epilogue(deep_gemm::BF16GemmEpilogueParams 
 )", sizeof(Params), args.fp32 ? "float" : "__ppu_bfloat16",
             args.params.product != nullptr, args.params.c != nullptr);
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.params);
     }
 };
 
 static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional<torch::Tensor>& c,
                                        const torch::Tensor& d) {
-    const int sms = device_runtime->get_num_simt_sms();
-    const auto prop = device_runtime->get_prop();
+    const int sms = deep_gemm::runtime->get_num_simt_sms();
+    const auto prop = deep_gemm::runtime->get_prop();
     const bool limited = sms < prop->multiProcessorCount;
     // Fuse small 810E outputs to avoid separate add/cast launches at full budget.
     // Large unrestricted outputs retain ATen's vectorized memory path.
@@ -1592,7 +1602,7 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
         {product, c ? c->data_ptr() : nullptr, d.data_ptr(), d.numel(), d.size(1), c ? c->stride(0) : 0},
         d.scalar_type() == torch::kFloat};
     const auto code = BF16GemmEpilogueRuntime::generate(args);
-    const auto runtime = compiler->build("bf16_gemm_epilogue", code);
+    const auto runtime = jit->compile("bf16_gemm_epilogue", code, compiler_options("bf16_gemm_epilogue"));
     BF16GemmEpilogueRuntime::launch(runtime, args);
     if (get_env<int>("show_log"))
         printf("[DenseGemm_BF16_Epilogue:] num_sms:%d, threadblock_count:%d\n", sms, blocks);
@@ -1614,7 +1624,7 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
          reinterpret_cast<uintptr_t>(d.data_ptr())) % 16 != 0 ||
         !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
         return false;
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     const int stages = buffered_output_stages(m, n, k, get_num_tensor_sms_810e(),
         prop->multiProcessorCount, std::string(prop->name) == "ZW-M890P", true);
     if (!stages || deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
@@ -1624,11 +1634,10 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
     args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
         "bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
     args.kernel_params.problem_shape = {m,n,k,1};
-    auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
+    auto runtime = compile_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;
     const auto stream = current_stream();
     const int smem = stages * 512 * 64 * sizeof(cutlass::bfloat16_t);
-    auto config = construct_launch_config(runtime->kernel, stream, smem, dim3(39), dim3(512));
     Runtime::Params params{reinterpret_cast<const cutlass::bfloat16_t*>(a.data_ptr()),
         reinterpret_cast<const cutlass::bfloat16_t*>(b.data_ptr()),
         reinterpret_cast<cutlass::bfloat16_t*>(d.data_ptr()),m,n,k,k,k,n,
@@ -1637,7 +1646,7 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
     if (profiling_enabled()) profiling.set_params(GemmType::Normal,false,"bf16",1,m,n,k,0,nullptr,stream);
     {
         auto guard = show_gemm_ut(profiling);
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(runtime->kernel, config, params));
+        jit->launch(runtime, {dim3(39), dim3(512), smem, stream}, params);
     }
     if (const auto log = std::getenv("show_log"); log && isdigit(*log)) {
         int regs = 0, stack = 0;
@@ -1658,7 +1667,7 @@ static bool can_fuse_c(const torch::Tensor& a, const torch::Tensor& b,
                        const torch::Tensor& c, const torch::Tensor& d,
                        const std::optional<ConfigTuple>& configs) {
     if (configs || !is_ppu1v5_device() ||
-        device_runtime->get_num_simt_sms() != device_runtime->get_prop()->multiProcessorCount)
+        deep_gemm::runtime->get_num_simt_sms() != deep_gemm::runtime->get_prop()->multiProcessorCount)
         return false;
     // Keep GEMV dispatch and the general strided/misaligned epilogue intact.
     const auto pair_bytes = 2 * d.element_size();

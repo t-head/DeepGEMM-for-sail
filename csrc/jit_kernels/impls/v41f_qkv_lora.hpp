@@ -8,8 +8,7 @@
 #include <deep_gemm/common/profiling_interface.cuh>
 #include <deep_gemm/layout/v41f_qkv_lora.cuh>
 
-#include "../../jit/compiler.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
 #include "../heuristics/v41f_qkv_lora.hpp"
 
 namespace deep_gemm::experimental {
@@ -40,8 +39,10 @@ void ppu_v41f_qkv_rows(deep_gemm::experimental::V41fQkvRowsArgs args) {{
 )", sizeof(V41fQkvRowsArgs), threads, use_fp32_rows);
     }
 
-    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, const Args& args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.rows));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.rows);
     }
 };
 
@@ -60,19 +61,10 @@ inline V41fQkvRowsArgs make_v41f_qkv_rows_args(
             reciprocal};
 }
 
-inline void log_v41f_row_launch(const char* path, const KernelHandle& kernel, const LaunchArgs& launch) {
-    int registers = 0, stack_bytes = 0;
-#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
-    hggcFuncAttributes attributes{};
-    DG_HGGC_RUNTIME_CHECK(hggcFuncGetAttributes(&attributes, kernel));
-    registers = attributes.numRegs;
-    stack_bytes = attributes.localSizeBytes;
-#else
-    DG_HGGC_DRIVER_CHECK(hgFuncGetAttribute(&registers, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel));
-    DG_HGGC_DRIVER_CHECK(hgFuncGetAttribute(&stack_bytes, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel));
-#endif
+inline void log_v41f_row_launch(const char* path, const CompiledKernel& kernel, const LaunchArgs& launch) {
+    const auto resources = kernel->resources();
     printf("[V41fQkvLora] %s grid:%u, threads:%u, SMSIZE:%d, vreg:%d, stack:%d\n",
-           path, launch.grid_dim.x, launch.block_dim.x, launch.smem_size, registers, stack_bytes);
+           path, launch.grid_dim.x, launch.block_dim.x, launch.smem_size, resources.registers, resources.local_bytes);
 }
 
 inline void launch_v41f_qkv_rows(const V41fQkvRowsArgs& rows, bool use_fp32_rows) {
@@ -81,9 +73,10 @@ inline void launch_v41f_qkv_rows(const V41fQkvRowsArgs& rows, bool use_fp32_rows
     const V41fQkvRowsRuntime::Args args{
         {dim3(ceil_div<int64_t>(rows.m, kRowsPerCTA)), dim3(kThreads), 0}, rows, use_fp32_rows,
     };
-    const auto& runtime = compiler->build_cached<V41fQkvRowsRuntime>("ppu_v41f_qkv_rows", args);
+    const auto& runtime = compile_cached<V41fQkvRowsRuntime>("ppu_v41f_qkv_rows", args);
+    if (!runtime) return;
     if (get_env<int>("show_log", 0))
-        log_v41f_row_launch("standalone rows", runtime->kernel, args.launch_args);
+        log_v41f_row_launch("standalone rows", runtime, args.launch_args);
     V41fQkvRowsRuntime::launch(runtime, args);
 }
 
@@ -156,21 +149,14 @@ void ppu_v41f_projection(V41fProjectionArgs projection) {{
         }
     }
 
-    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, const Args& args) {
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
         if constexpr (Cooperative) {
-            LaunchAttrHandle attr{};
-#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
-            attr.id = hggcLaunchAttributeCooperative;
-            attr.val.cooperative = 1;
-#else
-            attr.id = HG_LAUNCH_ATTRIBUTE_COOPERATIVE;
-            attr.value.cooperative = 1;
-#endif
-            config.attrs = &attr;
-            config.numAttrs = 1;
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.projection, args.rows));
+            options.cooperative = true;
+            jit->launch(kernel, options, args.projection, args.rows);
         } else {
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.projection));
+            jit->launch(kernel, options, args.projection);
         }
     }
 };
@@ -190,25 +176,18 @@ inline void launch_v41f_projection(
         rows, plan, static_cast<int>(output.size(1)), static_cast<int>(input.first.size(1)), use_fp32_rows,
     };
     constexpr const char* name = Cooperative ? "ppu_v41f_projection_rows" : "ppu_v41f_projection";
-    const auto& runtime = compiler->build_cached<Runtime>(name, args);
+    const auto& runtime = compile_cached<Runtime>(name, args);
+    if (!runtime) return;
     if (is_compile_only())
         return;
 
     // Occupancy must use the requested shared-memory limit on the first launch.
-    int active = 0;
-#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
-    DG_HGGC_RUNTIME_CHECK(hggcFuncSetAttribute(
-        runtime->kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem));
-    DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, runtime->kernel, threads, smem));
-#else
-    DG_HGGC_DRIVER_CHECK(lazy_hgFuncSetAttribute(
-        runtime->kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
-    DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(&active, runtime->kernel, threads, smem));
-#endif
+    runtime->set_shared_memory(smem);
+    const int active = runtime->max_active_blocks(threads, smem);
     TORCH_CHECK(active > 0, "v41f_qkv_lora projection has no resident blocks");
     args.launch_args.grid_dim.x *= active;
     if (get_env<int>("show_log", 0))
-        log_v41f_row_launch(name, runtime->kernel, args.launch_args);
+        log_v41f_row_launch(name, runtime, args.launch_args);
     Runtime::launch(runtime, args);
 }
 

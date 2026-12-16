@@ -4,9 +4,8 @@
 #include <cstdint>
 #include <hggc_fp8.h>
 #include "cute/tensor.hpp"
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -118,12 +117,12 @@ static void fp8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
                                      .kernel_params = params};
 
     const auto& code = FP8GemmRuntime::generate(args);
-    const auto& runtime = compiler->build("batch_fp8_deep_gemm", code);
+    const auto& runtime = jit->compile("batch_fp8_deep_gemm", code, compiler_options("batch_fp8_deep_gemm"));
+    if (!runtime) return;
     const auto& kernel = runtime->kernel;
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
+    const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block.x, SMSIZE);
     args.launch_args.grid_dim.x *= blocks_per_cu;
-    if (result != HGGC_SUCCESS || blocks_per_cu == 0) {
+    if (blocks_per_cu == 0) {
         throw std::runtime_error("Failed to get max active blocks per multiprocessor");
     }
 
@@ -255,10 +254,10 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         .type_info = type_info};
 
     const auto& code = INT8BatchGemmCutlass3Runtime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
+    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    if (!runtime) return;
     const auto& kernel = runtime->kernel;
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
+    const int blocks_per_cu = Jit::Kernel::occupancy(kernel, block.x, SMSIZE);
     args.launch_args.grid_dim.x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;

@@ -141,7 +141,7 @@ public:
     ElementScale const* rhs_replica_scales{nullptr};
     uint32_t num_master_groups{0};
   };
-  using Arguments = std::conditional_t<kUseReplicaWeights, ExtendedArguments, StandardArguments>;
+  using Arguments = CUTE_STL_NAMESPACE::conditional_t<kUseReplicaWeights, ExtendedArguments, StandardArguments>;
 
   // Kernel entry point API
   struct StandardParams {
@@ -168,7 +168,7 @@ public:
     ElementScale const* rhs_replica_scales{nullptr};
     uint32_t num_master_groups{0};
   };
-  using Params = std::conditional_t<kUseReplicaWeights, ExtendedParams, StandardParams>;
+  using Params = CUTE_STL_NAMESPACE::conditional_t<kUseReplicaWeights, ExtendedParams, StandardParams>;
 
 
   // Convert to underlying arguments. In this case, a simple copy for the aliased type.

@@ -40,9 +40,9 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
     if (m == 0)
         return;
 
-    TORCH_CHECK(get_ppu_arch() == AC_PPU0015 && device_runtime->get_prop()->cooperativeLaunch,
+    TORCH_CHECK(get_ppu_arch() == AC_PPU0015 && deep_gemm::runtime->get_prop()->cooperativeLaunch,
                 "v41f_wv_o_proj requires a PPU1.5 device with cooperative launch");
-    const int cus = device_runtime->get_num_sms();
+    const int cus = deep_gemm::runtime->get_num_sms();
     const auto plan = v41f_projection::select_plan(
         static_cast<int>(m), cus, !get_env<int>("DG_V41F_WV_O_GENERAL", 0));
     v41f_projection::run_projection(plan, static_cast<int>(m), cus, x, wv_weight, o_weight, y);

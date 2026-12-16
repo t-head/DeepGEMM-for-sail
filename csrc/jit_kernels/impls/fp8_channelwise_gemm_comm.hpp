@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compiler_options.hpp"
+
 #include "int8_gemm.hpp"
 #include "gemm_comm.hpp"
 #include "../heuristics/common_fp8_channelwise_gemm_comm.hpp"
@@ -28,8 +30,11 @@ class Fp8ChannelwiseGemmRSRuntime final : public LaunchRuntime<Fp8ChannelwiseGem
                                      "gemm_comm::Fp8ChannelwiseGemmRS", "GemmKernel::MinBlocksPerMultiprocessor");
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        launch_cooperative_gemm_comm(kernel, config, args);
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        options.cooperative = true;
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 

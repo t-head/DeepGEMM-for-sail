@@ -37,7 +37,7 @@ inline void fp8_gemm_nt_reduce_scatter(const GemmRSFp8Operand& a, const GemmRSFp
     const bool channelwise = validate_gemm_rs_scales(a, b, shape);
     ctx.validate(shape, a.first);
     validate_gemm_rs_output_storage(out, {&a.first, &a.second, &b.first, &b.second, &ctx.state}, ctx.buffer);
-    TORCH_CHECK(ctx.world != 1 || device_runtime->get_arch_major() == 8, "unsupported architecture for FP8 GEMM/RS");
+    TORCH_CHECK(ctx.world != 1 || deep_gemm::runtime->get_arch_major() == 8, "unsupported architecture for FP8 GEMM/RS");
     if (channelwise)
         fp8_channelwise_gemm_rs(a, b, out, ctx.state, shape, ctx.rank, ctx.world, ctx.configs);
     else
@@ -49,7 +49,7 @@ inline void bf16_gemm_nt_reduce_scatter(const torch::Tensor& a, const torch::Ten
     const auto shape = validate_gemm_rs_operands(a, b, out, ctx.world, torch::kBFloat16);
     ctx.validate(shape, a);
     validate_gemm_rs_output_storage(out, {&a, &b, &ctx.state}, ctx.buffer);
-    if (ctx.world == 1 && device_runtime->get_arch_major() != 8)
+    if (ctx.world == 1 && deep_gemm::runtime->get_arch_major() != 8)
         DG_HOST_UNREACHABLE("Unsupported architecture");
     bf16_gemm_rs(a, b, out, ctx.state, shape, ctx.rank, ctx.world, ctx.configs);
 }

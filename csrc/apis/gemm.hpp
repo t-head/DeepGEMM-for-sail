@@ -141,7 +141,7 @@ void bf16_gemm_nt(const torch::Tensor& a,
         bf16_gemm_empty(d, c);
         return;
     }
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         bf16_gemm(a, b, d, m, n, k, configs, c);
     } else {
@@ -277,7 +277,7 @@ void int8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     TORCH_CHECK(b.first.is_contiguous(), "rhs must be contiguous");
     TORCH_CHECK(d.is_contiguous(), "out must be contiguous");
     if (early_return(m, n, k, d, c)) return;
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         int8_gemm(a.first, a.second, b.first, b.second, d, m, n, k, configs);
     } else {
@@ -312,7 +312,7 @@ void fp8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     const auto& [m_, n_] = get_shape<2>(d);
 
     if ((lhs_scales.sizes() == std::vector<int64_t>{m, 1}) && (rhs_scales.sizes() == std::vector<int64_t>{n, 1})) {
-        const auto arch_major = device_runtime->get_arch_major();
+        const auto arch_major = deep_gemm::runtime->get_arch_major();
         if (arch_major == 8) {
             return int8_gemm_nt(a, b, d, c, compiled_dims, configs);
         } else {
@@ -332,7 +332,7 @@ void fp8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     TORCH_CHECK(d.is_contiguous(), "out must be contiguous");
     TORCH_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous");
     if (early_return(m, n, k, d, c)) return;
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         fp8_gemm(a.first, a.second, b.first, b.second, d, m, n, k, configs);
     } else {
@@ -448,7 +448,7 @@ void fp4_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
         bias_tensor = torch::empty({0}, torch::TensorOptions().dtype(torch::kFloat32).device(lhs.device()));
     }
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         fp4_gemm(lhs, lhs_scales_t, rhs, rhs_scales_t, bias_tensor, d, m, n, k, configs);
     } else {
@@ -506,7 +506,7 @@ void m_grouped_int8_gemm_nt_contiguous(const std::pair<torch::Tensor, torch::Ten
         return;
     }
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         m_grouped_gemm_int8_int8_bf16_nt_contiguous_impl(lhs, lhs_scales, rhs, rhs_scales, d, m_indices, m, n, k,
                                                          num_groups, configs);
@@ -578,7 +578,7 @@ std::pair<int, int> m_grouped_int8_gemm_nt_masked(const std::pair<torch::Tensor,
         TORCH_CHECK(signal_tensor.scalar_type() == torch::kInt32, "signal must be int32");
     }
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         return m_grouped_gemm_int8_int8_bf16_nt_masked_impl(lhs, lhs_scales, rhs, rhs_scales, d, masked_m, m, n, k,
                                                             num_groups, expected_m, configs, max_block_n.value_or(256),
@@ -635,7 +635,7 @@ void m_grouped_int8_gemm_nt_nopad(const std::pair<torch::Tensor, torch::Tensor>&
         return;
     }
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         m_grouped_gemm_int8_int8_bf16_nt_nopad_impl(lhs, lhs_scales, rhs, rhs_scales, d, m_indices, m, n, k, num_groups,
                                                     m_rows, configs);
@@ -764,7 +764,7 @@ void m_grouped_fp8_gemm_nt_contiguous(const std::pair<torch::Tensor, torch::Tens
 
     if ((lhs_scales.sizes() == std::vector<int64_t>{m, 1}) &&
         (rhs_scales.sizes() == std::vector<int64_t>{num_groups, n, 1})) {
-        const auto arch_major = device_runtime->get_arch_major();
+        const auto arch_major = deep_gemm::runtime->get_arch_major();
         if (arch_major == 8) {
             return m_grouped_int8_gemm_nt_contiguous(a, b, d, m_indices,
                                                      std::nullopt, std::nullopt, std::nullopt,
@@ -804,7 +804,7 @@ void m_grouped_fp8_gemm_nt_contiguous(const std::pair<torch::Tensor, torch::Tens
         return;
     }
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         m_grouped_gemm_fp8_fp8_bf16_nt_contiguous_impl(lhs, lhs_scales, rhs, rhs_scales, d, m_indices, m, n, k, num_groups,
                                                        configs);
@@ -851,7 +851,7 @@ std::pair<int, int> m_grouped_fp8_gemm_nt_masked(const std::pair<torch::Tensor, 
 
     if ((lhs_scales.sizes() == std::vector<int64_t>{num_groups, m, 1}) &&
         (rhs_scales.sizes() == std::vector<int64_t>{num_groups, n, 1})) {
-        const auto arch_major = device_runtime->get_arch_major();
+        const auto arch_major = deep_gemm::runtime->get_arch_major();
         if (arch_major == 8) {
             return m_grouped_int8_gemm_nt_masked(a, b, d, masked_m, expected_m,
                                                  std::nullopt, std::nullopt, std::nullopt,
@@ -888,7 +888,7 @@ std::pair<int, int> m_grouped_fp8_gemm_nt_masked(const std::pair<torch::Tensor, 
         TORCH_CHECK(signal_tensor.scalar_type() == torch::kInt32, "signal must be int32");
     }
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         return m_grouped_gemm_fp8_fp8_bf16_nt_masked_impl(lhs, lhs_scales, rhs, rhs_scales, d, masked_m, m, n, k,
                                                           num_groups, expected_m, configs, max_block_n.value_or(256),
@@ -924,7 +924,7 @@ void m_grouped_fp8_gemm_nt_nopad(const std::pair<torch::Tensor, torch::Tensor>& 
 
     if ((lhs_scales.sizes() == std::vector<int64_t>{m, 1}) &&
         (rhs_scales.sizes() == std::vector<int64_t>{num_groups, n, 1})) {
-        const auto arch_major = device_runtime->get_arch_major();
+        const auto arch_major = deep_gemm::runtime->get_arch_major();
         if (arch_major == 8) {
             return m_grouped_int8_gemm_nt_nopad(a, b, d, m_indices, m_rows,
                                                 std::nullopt, std::nullopt, std::nullopt,
@@ -957,7 +957,7 @@ void m_grouped_fp8_gemm_nt_nopad(const std::pair<torch::Tensor, torch::Tensor>& 
         return;
     }
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         m_grouped_gemm_fp8_fp8_bf16_nt_nopad_impl(lhs, lhs_scales, rhs, rhs_scales, d, m_indices, m, n, k, num_groups,
                                                   m_rows, configs);
@@ -1156,7 +1156,7 @@ void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& lhs, const torch::Te
         return;
     }
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         const auto launch = [&]<bool ScalarNoC>() {
             if (b_is_mn_major) {
@@ -1221,7 +1221,7 @@ std::pair<int, int> m_grouped_bf16_gemm_nt_masked(const torch::Tensor& lhs, cons
 
     check_major_type_cd(out);
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         return m_grouped_gemm_bf16_bf16_bf16_nt_masked_impl(lhs, rhs, out, masked_m, m, n, k, num_groups, expected_m,
                                                             configs, max_block_n.value_or(256),
@@ -1258,7 +1258,7 @@ void m_grouped_bf16_gemm_nt_nopad(const torch::Tensor& lhs, const torch::Tensor&
         return;
     }
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(lhs, rhs, out, m_indices, m, n, k, num_groups, m_rows, configs);
     } else {
@@ -1362,7 +1362,7 @@ static void m_grouped_fp4_gemm_nt_nopad(const std::pair<torch::Tensor, torch::Te
         m_rows_tensor = torch::Tensor();  // undefined
     }
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(lhs, lhs_scales_t, rhs, rhs_scales_t, bias_tensor, d,
                                                     m_indices, m_rows_tensor, m, n, k, num_groups, configs,
@@ -1404,7 +1404,7 @@ void m_grouped_bf16_gemm_nt_fused(const torch::Tensor& lhs, const torch::Tensor&
     TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
     DG_HOST_ASSERT(num_token > 0 && m_sum % num_token == 0);
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         m_grouped_gemm_bf16_bf16_bf16_nt_fused_impl(
             lhs, rhs, out, m_rows, expert_ids_and_cumsum,
@@ -1448,7 +1448,7 @@ void m_grouped_fp8_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>& 
     DG_HOST_ASSERT(k % 16 == 0);
     DG_HOST_ASSERT(num_token > 0 && m_sum % num_token == 0);
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
 
     // Select per-channel quantization when each token and each expert output channel has one scale.
     if (lhs_scales.sizes() == std::vector<int64_t>{num_token, 1}
@@ -1519,7 +1519,7 @@ void m_grouped_int8_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>&
     DG_HOST_ASSERT(k % 16 == 0);
     DG_HOST_ASSERT(num_token > 0 && m_sum % num_token == 0);
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         m_grouped_gemm_perchannel_nt_fused_impl(
             lhs, lhs_scales, rhs, rhs_scales, out, m_rows,
@@ -1746,7 +1746,7 @@ static std::pair<int, int> m_grouped_fp4_gemm_nt_masked(const std::pair<torch::T
         TORCH_CHECK(signal_tensor.scalar_type() == torch::kInt32, "signal must be int32");
     }
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     std::pair<int, int> result;
     if (arch_major == 8) {
         result = m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(lhs, lhs_scales_t, rhs, rhs_scales_t, bias_tensor, d,

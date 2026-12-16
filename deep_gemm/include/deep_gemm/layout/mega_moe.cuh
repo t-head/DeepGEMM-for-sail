@@ -35,7 +35,7 @@ struct alignas(256) MegaMoESignals {
     alignas(256) uint32_t preprocess_ready[1 + kNumMaxExperts * FusedSfaPartitionLayout::kNumPartitions];
 };
 
-static_assert(offsetof(MegaMoESignals, dispatch_arrivals) == 128);
+static_assert(__builtin_offsetof(MegaMoESignals, dispatch_arrivals) == 128);
 static_assert(sizeof(MegaMoESignals) % 256 == 0);
 
 // Byte ranges only. Tensor dtype/shape/stride belong to the host API.

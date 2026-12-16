@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compiler_options.hpp"
+
 #include <cstring>
 #include "fp8_gemm.hpp"
 #include "gemm_comm.hpp"
@@ -28,8 +30,11 @@ class Fp8BlockwiseGemmRSRuntime final : public LaunchRuntime<Fp8BlockwiseGemmRSR
                     refined_sfb ? "cute::Int<64>" : "cute::Int<128>");
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        launch_cooperative_gemm_comm(kernel, config, args);
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        options.cooperative = true;
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 

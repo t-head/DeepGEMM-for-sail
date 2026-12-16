@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <initializer_list>
-#include "../../jit/kernel_runtime.hpp"
+#include "../../runtime/jit.hpp"
 #include "../../utils/math.hpp"
 
 namespace deep_gemm {

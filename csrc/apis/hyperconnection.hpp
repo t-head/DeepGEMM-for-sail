@@ -44,7 +44,7 @@ void tf32_hc_prenorm_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, con
     DG_HOST_ASSERT(get_major_type_ab(b) == MajorType::K);
     check_major_type_cd(d);
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 8) {
         tf32_hc_prenorm_gemm(a, b, d, sqr_sum, m, n, k);
     } else {

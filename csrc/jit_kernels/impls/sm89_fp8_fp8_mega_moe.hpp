@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compiler_options.hpp"
+
 #include <cstddef>
 #include <type_traits>
 #include <deep_gemm/common/types.cuh>
@@ -224,22 +226,24 @@ static void __instantiate_kernel() {{
         }
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& args) {
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
         if constexpr (kIsLinear1) {
             const auto& p = args.kernel_params;
             if constexpr (kIsBlockwise) {
-                DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
+                jit->launch(kernel, options,
                     p.sym_buffer, p.local_pool, p.rank_idx, p.num_tokens, p.weights, p.scales, p.output,
-                    p.output_scales, p.activation_clamp, p.activation_alpha, p.situ_beta, p.situ_linear_beta, p.replicas, p.replica_scales, p.block_info));
+                    p.output_scales, p.activation_clamp, p.activation_alpha, p.situ_beta, p.situ_linear_beta, p.replicas, p.replica_scales, p.block_info);
             } else {
-                DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
+                jit->launch(kernel, options,
                     p.sym_buffer, p.rank_idx, p.num_tokens, p.weights, p.scales, p.replicas, p.replica_scales,
-                    p.master_experts, p.output, p.activation_clamp, p.activation_alpha, p.situ_beta, p.situ_linear_beta, p.block_info));
+                    p.master_experts, p.output, p.activation_clamp, p.activation_alpha, p.situ_beta, p.situ_linear_beta, p.block_info);
             }
         } else {
             auto params = args.kernel_params;
             params.hw_info = {0, static_cast<int>(args.launch_args.grid_dim.x)};
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, params));
+            jit->launch(kernel, options, params);
         }
     }
 };

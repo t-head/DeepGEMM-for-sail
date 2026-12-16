@@ -9,9 +9,8 @@
 #include <type_traits>
 #include <vector>
 
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/layout.hpp"
@@ -77,12 +76,14 @@ __global__ void {}(
             grouped ? fmt::format(", {}", args.launch_info.group_q) : "", grouped ? ", indices" : "");
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
         const auto& p = args.kernel_args;
         if (args.launch_info.group_q)
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, p.batch_size, p.next_n, p.context_lens, p.schedule_metadata, p.indices));
+            jit->launch(kernel, options, p.batch_size, p.next_n, p.context_lens, p.schedule_metadata, p.indices);
         else
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, p.batch_size, p.next_n, p.context_lens, p.schedule_metadata));
+            jit->launch(kernel, options, p.batch_size, p.next_n, p.context_lens, p.schedule_metadata);
     }
 };
 
@@ -112,9 +113,11 @@ extern "C" __global__ void attention_paged_mqa_logits_metadata_varlen(
 }}
 )", args.block_q, args.split_kv, args.workers, args.singleton_cost_multiplier, args.shared_rows, args.num_cus);
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.nq, args.lengths,
-                                            args.indices, args.metadata, args.units, args.suffix));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.nq, args.lengths,
+                                            args.indices, args.metadata, args.units, args.suffix);
     }
 };
 
@@ -238,8 +241,10 @@ __global__ void {}(
             info.smem_size, info.num_threads, info.kernel_name);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -325,13 +330,14 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
     };
 
     const auto& code = Runtime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
+    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    if (!runtime) return;
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         const int num_sms = get_num_sms(), num_blocks = launch.grid_dim.x;
         int blocks_per_cu = 0;
-        hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, runtime->kernel, num_threads, smem_size);
+        blocks_per_cu = runtime->max_active_blocks(num_threads, smem_size);
         int num_regs = 0, local_size = 0;
         hgFuncGetAttribute(&num_regs, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel);
         hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel);
@@ -415,8 +421,7 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
             .units = shared_rows ? nullptr : scratch + metadata_words,
             .suffix = shared_rows ? nullptr : reinterpret_cast<uint64_t*>(scratch + suffix_offset),
         };
-        const auto& runtime = compiler->build("attention_paged_mqa_logits_metadata_varlen",
-                                              FP4VarlenMetadataRuntime::generate(args));
+        const auto& runtime = jit->compile("attention_paged_mqa_logits_metadata_varlen", FP4VarlenMetadataRuntime::generate(args), compiler_options("attention_paged_mqa_logits_metadata_varlen"));
         FP4VarlenMetadataRuntime::launch(runtime, args);
         return metadata;
     }
@@ -434,7 +439,7 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
                         grouped ? reinterpret_cast<const uint32_t*>(indices->data_ptr()) : nullptr},
     };
     const auto& code = PagedMqaLogitsMetadataRuntime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
+    const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
     PagedMqaLogitsMetadataRuntime::launch(runtime, args);
 
     return schedule_metadata;

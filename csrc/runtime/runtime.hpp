@@ -13,13 +13,14 @@
 #include <c10/cuda/CUDAStream.h>
 
 #include "../utils/exception.hpp"
-#include "../utils/lazy_init.hpp"
+#include "jit.hpp"
+#include "../utils/system.hpp"
 
 #define PYTORCH_SUPPORTS_GET_ACBLASLT_HANDLE (TORCH_VERSION_MAJOR > 2 or (TORCH_VERSION_MAJOR == 2 and TORCH_VERSION_MINOR >= 3))
 
 namespace deep_gemm {
 
-class DeviceRuntime {
+class Runtime {
     int tc_util = 0;
     bool enable_pdl = false;
     struct DeviceState {
@@ -92,7 +93,7 @@ public:
     bool use_pytorch_managed_acblaslt_handle;
     bool use_temp_acblaslt_workspace;
 
-    explicit DeviceRuntime() {
+    explicit Runtime() {
         // Whether to use PyTorch acBLASLt
         // By default, we don't use it,
         // as `at::cuda::getCurrentCUDABlasLtHandle` has large CPU overhead with some PyTorch versions
@@ -113,7 +114,7 @@ public:
             acblaslt_workspace = torch::empty({kAcblasLtWorkspaceSize}, dtype(torch::kByte).device(at::kCUDA));
     }
 
-    ~DeviceRuntime() noexcept(false) {
+    ~Runtime() noexcept(false) {
         if (not use_pytorch_managed_acblaslt_handle)
             DG_ACBLASLT_CHECK(acblasLtDestroy(acblaslt_handle));
     }
@@ -212,14 +213,8 @@ public:
     }
 };
 
-inline auto device_runtime = LazyInit<DeviceRuntime>([](){ return std::make_shared<DeviceRuntime>(); });
+inline auto runtime = deep_jit::LazyInit<Runtime>([](){ return std::make_shared<Runtime>(); });
 
-// The stream the caller (vLLM/SGLang) is currently on, as an HGGC handle. Torch hands it back
-// as `CUstream_st*` while HGGC takes `HGstream_st*` -- unrelated pointer types naming the same
-// object, so `reinterpret_cast` is the only well-formed conversion. Kept here instead of at every
-// launch site; after cudafy the two types coincide and the cast degenerates to a no-op.
-inline hggcStream_t current_stream() {
-    return reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
-}
+using deep_jit::ppu::current_stream;
 
 } // namespace deep_gemm

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cute/util/type_traits.hpp>
+
 #include <cstdint>
 #include <type_traits>
 
@@ -289,7 +291,7 @@ struct PackedDualNRouterKernel {
   using Mma = mma::Bf16MmaAtom;
   using S2RA = copy::TsmS2RAtom<Element, BLOCK_M, BLOCK_K, false>;
   using S2RB = copy::TsmS2RAtom<Element, BLOCK_N, BLOCK_K, true>;
-  static_assert(std::is_same_v<ElementOutput, float> || Policy::PackedStore,
+  static_assert(CUTE_STL_NAMESPACE::is_same_v<ElementOutput, float> || Policy::PackedStore,
                 "packed router requires FP32 output or validated BF16 packed stores");
   static_assert(BLOCK_K % 64 == 0 && STAGES >= 2, "packed router requires complete K tiles");
   static_assert(BLOCK_M % 16 == 0 && BLOCK_N % 16 == 0, "packed router uses complete physical MMA tiles");
@@ -450,7 +452,7 @@ struct PackedDualNRouterKernel {
         int col = no + warp_col * 8 + (lane % 4) * 2;
         if (split_id == 0 && row < p.M && col + 1 < p.N) {
           const int i = half * 2;
-          if constexpr (std::is_same_v<ElementOutput, float>) {
+          if constexpr (CUTE_STL_NAMESPACE::is_same_v<ElementOutput, float>) {
             *reinterpret_cast<float2*>(p.ptr_D + int64_t(row) * p.ldd + col) =
                 make_float2(acc[i] + p.low_scale * acc[i + 4],
                             acc[i + 1] + p.low_scale * acc[i + 5]);

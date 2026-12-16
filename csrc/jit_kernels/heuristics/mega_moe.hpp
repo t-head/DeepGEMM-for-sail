@@ -64,7 +64,7 @@ static constexpr int fp4_pre_dispatch_threads(int hidden) {
 static Stage1RoutePolicy select_stage1_routes(
     int tokens, int ranks, int topk, int scale_vectors, const MegaMoEL1Config& config,
     bool metadata_in_this_grid) {
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     const uint32_t sms = config.num_sms;
     DG_HOST_ASSERT(config.warp_m > 0 && config.warp_n > 0 && config.smem_size > 0);
     DG_HOST_ASSERT(config.block_m >= config.warp_m && config.block_n >= config.warp_n);
@@ -631,7 +631,7 @@ inline Gemm1Config w4a16_gemm1_config(Gemm1Config c, int n, int expected,
     const int smem = std::max(deep_gemm_w4a16_common::get_smem_config(mma, true, 1, 32),
                               c.dispatch.pull_slots * (c.dispatch.token_bytes + c.dispatch.sf_bytes));
     c.tile.smem_size = std::max(smem, c.dispatch.num_experts * 4);
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     // Match ordinary GEMM's eight-CTA occupancy cap. These resource bounds
     // avoid under-launching small tiles; compiled register use is checked later.
     const int resident = std::min({8, prop->maxThreadsPerMultiProcessor / c.num_threads,
@@ -728,7 +728,7 @@ inline w4fa8::NativeKernelConfig w4a8_gemm_config(int expected, int n, int k, in
         auto candidate = c;
         candidate.warp_n = 64;
         candidate.num_stages = 3;
-        const auto prop = device_runtime->get_prop();
+        const auto prop = deep_gemm::runtime->get_prop();
         constexpr int resident_ctas = 4;
         if (w4fa8::fits_strategy(candidate, k) &&
             w4fa8::get_num_threads(candidate) <= prop->maxThreadsPerMultiProcessor / resident_ctas &&
@@ -740,7 +740,7 @@ inline w4fa8::NativeKernelConfig w4a8_gemm_config(int expected, int n, int k, in
         int64_t(expected) * 4 >= int64_t(c.block_m) * 7 && expected <= 2 * c.block_m) {
         auto candidate = c;
         candidate.num_stages = 3;
-        const auto prop = device_runtime->get_prop();
+        const auto prop = deep_gemm::runtime->get_prop();
         const int smem = scatter ? w4a8_scatter_smem_size(candidate, k) : w4fa8::get_smem_size(candidate, k);
         if (w4fa8::fits_strategy(candidate, k) && smem <= prop->sharedMemPerMultiprocessor / 2 &&
             w4fa8::get_num_threads(candidate) <= prop->maxThreadsPerMultiProcessor / 2)
@@ -812,7 +812,7 @@ inline Gemm1Config w4a8_gemm1_config(Gemm1Config c, int n, int expected, const G
     const int hidden = c.dispatch.token_bytes;
     auto spec = w4a8_gemm_config(expected, n, hidden, c.dispatch.num_experts_per_rank,
                                 tuning.tile, /*scatter=*/false);
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     const auto storage = [&](const w4fa8::W4A8Config& tile) {
         const int64_t pull = int64_t(w4fa8::get_num_threads(tile) / 32) * hidden +
                              ceil_div(int64_t(c.dispatch.num_experts) * 4, int64_t(16)) * 16;

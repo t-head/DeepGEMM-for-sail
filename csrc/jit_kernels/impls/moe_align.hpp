@@ -10,9 +10,8 @@
 #include <variant>
 #include <torch/python.h>
 
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -84,8 +83,10 @@ __global__ void {}(
             args.launch_info.block_size);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options,
             args.kernel_params.topk_ids,
             args.kernel_params.sorted_token_ids,
             args.kernel_params.m_rows,
@@ -94,7 +95,7 @@ __global__ void {}(
             args.kernel_params.inv_perm,
             args.kernel_params.m_indices,
             args.kernel_params.numel,
-            args.kernel_params.s_total_ub));
+            args.kernel_params.s_total_ub);
     }
 };
 
@@ -239,25 +240,27 @@ __global__ void moe_align_p4(
         DG_HOST_UNREACHABLE("Unknown moe_align phase");
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
         auto& p = args.kernel_params;
         switch (args.phase) {
         case Phase::kCount:
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
-                p.topk_ids, p.sorted_token_ids, p.block_counts, p.m_indices, p.numel, p.s_total_ub));
+            jit->launch(kernel, options,
+                p.topk_ids, p.sorted_token_ids, p.block_counts, p.m_indices, p.numel, p.s_total_ub);
             break;
         case Phase::kReduce:
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
-                p.block_counts, p.expert_cursors, p.m_rows, p.num_groups, p.num_blocks));
+            jit->launch(kernel, options,
+                p.block_counts, p.expert_cursors, p.m_rows, p.num_groups, p.num_blocks);
             break;
         case Phase::kCumsum:
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
-                p.m_rows, p.expert_ids_and_cumsum, p.cumsum, p.aligned_num_m_blocks));
+            jit->launch(kernel, options,
+                p.m_rows, p.expert_ids_and_cumsum, p.cumsum, p.aligned_num_m_blocks);
             break;
         case Phase::kScatter:
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
+            jit->launch(kernel, options,
                 p.topk_ids, p.sorted_token_ids, p.inv_perm, p.m_indices,
-                p.cumsum, p.expert_cursors, p.numel, p.num_groups));
+                p.cumsum, p.expert_cursors, p.numel, p.num_groups);
             break;
         }
     }
@@ -416,7 +419,7 @@ static MoeAlignReturn moe_align_block_size_impl(
         };
 
         const auto& code    = MoeAlignSingleBlockRuntime::generate(args);
-        const auto& runtime = compiler->build(kernel_name, code);
+        const auto& runtime = jit->compile(kernel_name, code, compiler_options(kernel_name));
         MoeAlignSingleBlockRuntime::launch(runtime, args);
     } else {
         // Per-phase block widths, matching the reference launcher: BLOCK_SIZE is a template
@@ -470,7 +473,7 @@ static MoeAlignReturn moe_align_block_size_impl(
         // ordered K1->K2->K3->K4 because they all go to the same stream.
         for (const auto& phase_args : phases) {
             const auto& code    = MoeAlignFallbackRuntime::generate(phase_args);
-            const auto& runtime = compiler->build(MoeAlignFallbackRuntime::symbol_name(phase_args.phase), code);
+            const auto& runtime = jit->compile(MoeAlignFallbackRuntime::symbol_name(phase_args.phase), code, compiler_options(MoeAlignFallbackRuntime::symbol_name(phase_args.phase)));
             MoeAlignFallbackRuntime::launch(runtime, phase_args);
         }
     }

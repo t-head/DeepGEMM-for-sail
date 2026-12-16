@@ -12,9 +12,8 @@
 #include <set>
 #include <type_traits>
 
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -91,8 +90,10 @@ void m_grouped_gemm_w4fa8_mma(Kernel::Params params) {{
             kernel.a_load() == ALoadPolicy::Bulk ? "Bulk" : "Ring2",
             a.launch_args.smem_size, get_num_threads(c), sizeof(Arguments<Scheduler>));
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.params);
     }
 };
 
@@ -116,17 +117,17 @@ static DgProfParam make_profile(GemmType kind, int groups, int m, int n, int k, 
 // as every other native GEMM. Only compiled handles/resource counts are cached;
 // tensors, routing values and decoded weights are always per call.
 struct SpecializedKernel {
-    std::shared_ptr<KernelRuntime> runtime;
+    CompiledKernel runtime;
     int active_blocks;
 };
 
 template <class R>
 static std::optional<SpecializedKernel> lookup_native_kernel(const typename R::Args& args, bool capturing,
                                                             bool check_local = true) {
-    using Key = std::tuple<int, int, int, int, W4A8ConfigTuple, std::pair<int, int>>;
+    using Key = std::tuple<JitContext, int, int, int, W4A8ConfigTuple, std::pair<int, int>>;
     static std::mutex mutex;
     static std::map<Key, std::optional<SpecializedKernel>> kernels;
-    const Key key{args.device, args.n, args.k, args.groups, pack_config(args.config), args.cache_variant()};
+    const Key key{deep_jit::ppu::current_context_key(), args.n, args.k, args.groups, pack_config(args.config), args.cache_variant()};
     std::unique_lock<std::mutex> lock(mutex);
     if (const auto it = kernels.find(key); it != kernels.end())
         return it->second;
@@ -134,16 +135,14 @@ static std::optional<SpecializedKernel> lookup_native_kernel(const typename R::A
     if (capturing)
         return std::nullopt;
     lock.unlock();
-    const auto runtime = compiler->build(R::name(), R::generate(args));
-    construct_launch_config(runtime->kernel, current_stream(), args.launch_args.smem_size, args.launch_args.grid_dim,
-                            args.launch_args.block_dim);
+    const auto runtime = jit->compile(R::name(), R::generate(args), compiler_options(R::name()));
+    if (!runtime) return std::nullopt;
+    runtime->set_shared_memory(args.launch_args.smem_size);
     int local_bytes = 0;
-    DG_HGGC_UNIFIED_CHECK(hgFuncGetAttribute(&local_bytes, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel));
+    DG_HGGC_DRIVER_CHECK(hgFuncGetAttribute(&local_bytes, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel));
     std::optional<SpecializedKernel> prepared;
     if (!check_local || fits_compiled_strategy(local_bytes)) {
-        int blocks = 0;
-        DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks, runtime->kernel, args.launch_args.block_dim.x, args.launch_args.smem_size));
+        const int blocks = runtime->max_active_blocks(args.launch_args.block_dim.x, args.launch_args.smem_size);
         if (blocks > 0) prepared = SpecializedKernel{runtime, blocks};
     }
     lock.lock();
@@ -171,6 +170,7 @@ static void launch(const W4A8Config& c, int m, int n, int k, int groups, GemmTyp
     typename R::Args args{c, n, k, groups, kind, {dim3(c.num_sms), dim3(threads), smem}, params};
     DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&args.device));
     const auto prepared = lookup_native_kernel<R>(args, is_w4a8_capturing(), false);
+    if (jit->is_precompiling()) return;
     TORCH_CHECK(prepared.has_value(), "W4FA8 native plan must be warmed outside graph capture");
     const auto& runtime = prepared->runtime;
     const int blocks = prepared->active_blocks;
@@ -192,21 +192,20 @@ static torch::Tensor prepare_nopad_layout(const torch::Tensor& rows, int groups,
         .launch_attr_args = {reinterpret_cast<const uint32_t*>(rows.data_ptr<int32_t>()), static_cast<uint32_t>(groups),
                              reinterpret_cast<uint32_t*>(scratch.data_ptr<int32_t>())},
         .launch_args = {1, std::max(32, next_power_of_two(groups)), 0}};
-    using Key = std::pair<int, int>;
+    using Key = std::pair<JitContext, int>;
     static std::mutex mutex;
-    static std::map<Key, std::shared_ptr<KernelRuntime>> kernels;
-    int device = 0;
-    DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&device));
-    std::shared_ptr<KernelRuntime> runtime;
+    static std::map<Key, CompiledKernel> kernels;
+    const Key key{deep_jit::ppu::current_context_key(), c.block_m};
+    CompiledKernel runtime;
     {
         std::unique_lock<std::mutex> lock(mutex);
-        const Key key{device, c.block_m};
         const auto found = kernels.find(key);
         if (found != kernels.end()) runtime = found->second;
         else {
             TORCH_CHECK(!is_w4a8_capturing(), "W4FA8 nopad layout must be warmed outside graph capture");
             lock.unlock();
-            runtime = compiler->build("computeBlockInfoKernel", ComputeBlockInfoKernelRuntime::generate(c.block_m));
+            runtime = jit->compile("computeBlockInfoKernel", ComputeBlockInfoKernelRuntime::generate(c.block_m), compiler_options("computeBlockInfoKernel"));
+            if (!runtime) return scratch;
             lock.lock();
             runtime = kernels.emplace(key, runtime).first->second;
         }
@@ -263,6 +262,10 @@ static bool run_compact(const NativeKernelConfig& spec, int m, int n, int k, int
         kind,   {dim3(c.num_sms), dim3(get_num_threads(c)), get_smem_size(c, k)},
         params, device, spec};
     const auto prepared = lookup_native_kernel<R>(args, capturing);
+    if (jit->is_precompiling()) {
+        if (kind == GemmType::MGroupedNoPad) prepare_nopad_layout(rows, groups, m, c);
+        return true;
+    }
     if (!prepared)
         return false;
     torch::Tensor layout;
@@ -299,10 +302,10 @@ static void execute_plan(const ExecutionPlan& plan, const torch::Tensor& a, cons
         return;
     }
     const auto& kernel = std::get<NativeKernelConfig>(plan);
-    using ReadyKey = std::tuple<int, uintptr_t, int, int, int, int, int, W4A8ConfigTuple, FragmentPolicy, bool>;
+    using ReadyKey = std::tuple<JitContext, uintptr_t, int, int, int, int, int, W4A8ConfigTuple, FragmentPolicy, bool>;
     static std::mutex ready_mutex;
     static std::set<ReadyKey> ready;
-    const ReadyKey key{a.get_device(), reinterpret_cast<uintptr_t>(current_stream()), m, n, k, groups, int(kind), pack_config(kernel.tile), kernel.fragment, inv_scale != 1.f};
+    const ReadyKey key{deep_jit::ppu::current_context_key(), reinterpret_cast<uintptr_t>(current_stream()), m, n, k, groups, int(kind), pack_config(kernel.tile), kernel.fragment, inv_scale != 1.f};
     const bool capturing = is_w4a8_capturing();
     if (capturing) {
         std::lock_guard<std::mutex> lock(ready_mutex);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cute/util/type_traits.hpp>
+
 #include <cstdint>
 #include <type_traits>
 
@@ -41,7 +43,7 @@ namespace kernel {
 //                 wait schedule. Mirrors the cutlass3 DispatchPolicy's third
 //                 parameter (MainloopPPUAiuOpt<Stages, Schedule, DenseS2Opt>) so
 //                 both paths react to the same host decision.
-//   GemmTypeTag : std::integral_constant<GemmType, ...>
+//   GemmTypeTag : CUTE_STL_NAMESPACE::integral_constant<GemmType, ...>
 //
 // NOTE: SHAPE_N / SHAPE_K / NUM_GROUPS are deliberately NOT template parameters.
 // The DenseGemm path passes the problem shape at RUNTIME (params.scheduler holds
@@ -82,7 +84,7 @@ struct GemmKernel {
 
   // The bounds-checked N-tail store keeps its original C release schedule.
   static constexpr bool kReleaseCBeforeReuse = kCanStageC && !NonPersistent &&
-      std::is_same_v<ElementOutput, cutlass::bfloat16_t> && Epilogue::kIsAlignedN;
+      CUTE_STL_NAMESPACE::is_same_v<ElementOutput, cutlass::bfloat16_t> && Epilogue::kIsAlignedN;
 
   // Collective mainloop assembled from the injected copy / mma atoms.
   using Mainloop = mainloop::Mainloop<

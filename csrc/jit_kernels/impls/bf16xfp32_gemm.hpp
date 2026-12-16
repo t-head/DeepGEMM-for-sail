@@ -27,9 +27,8 @@
 #include <cmath>
 #include <type_traits>
 #include "cutlass/bfloat16.h"
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -102,7 +101,7 @@ public:
 
 namespace deep_gemm {{
 
-using GemmTypeTag = std::integral_constant<GemmType, GemmType::{0}>;
+using GemmTypeTag = CUTE_STL_NAMESPACE::integral_constant<GemmType, GemmType::{0}>;
 
 using Pipeline = dual_b::PipelinePolicy<{13}, {14}, {21}, {26}>;
 using Policy = dual_b::KernelPolicy<Pipeline, {15}, {16}, {17}, {18}, {19}, {20}, {22}, {23}, {24}, {25}>;
@@ -139,8 +138,10 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
             int(info.packed_store && info.one_tile), info.packed_store ? info.k_order : 0);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -418,7 +419,7 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
                    && (block_m / 16) * (block_n / 16) * decode_split_k <= 32));
 
     // Budget the full dual-B SMEM footprint while preserving stage pruning for explicit configs.
-    const int kSmemPerCU = static_cast<int>(device_runtime->get_prop()->sharedMemPerMultiprocessor);
+    const int kSmemPerCU = static_cast<int>(deep_gemm::runtime->get_prop()->sharedMemPerMultiprocessor);
     constexpr int kElemBytes = static_cast<int>(sizeof(cutlass::bfloat16_t));
     DG_HOST_ASSERT(block_m > 0 && block_n > 0 && block_k > 0
         && warp_m > 0 && warp_n > 0 && warp_k > 0);
@@ -491,7 +492,7 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
         .kernel_params = hparams,
     };
 
-    auto runtime = compiler->build_cached<Runtime>(kernel_name, args);
+    auto runtime = compile_cached<Runtime>(kernel_name, args);
     if (is_compile_only())
         return;
     auto kernel = runtime->kernel;

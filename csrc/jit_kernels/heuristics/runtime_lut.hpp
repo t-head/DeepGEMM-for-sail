@@ -16,7 +16,7 @@
 #include <vector>
 
 #include <deep_gemm/common/types.cuh>
-#include "../../jit/device_runtime.hpp"
+#include "../../runtime/runtime.hpp"
 
 namespace deep_gemm_lut {
 
@@ -200,7 +200,7 @@ inline std::filesystem::path resolve_runtime_lut_path(
         throw std::runtime_error("LUT path must be a directory: " + configured_path);
     }
 
-    static const std::string device_name(deep_gemm::device_runtime->get_prop()->name);
+    static const std::string device_name(deep_gemm::runtime->get_prop()->name);
     return path / get_runtime_lut_filename(device_name, kind, gemm_type);
 }
 

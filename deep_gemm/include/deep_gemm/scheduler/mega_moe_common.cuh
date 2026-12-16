@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <cute/config.hpp>
 #include <hggc_runtime.h>
 #include <deep_gemm/layout/mega_moe.cuh>
 
@@ -14,7 +15,7 @@ struct MegaMoEDispatchTraits {
 };
 
 template <class Scheduler>
-struct MegaMoEDispatchTraits<Scheduler, std::void_t<typename Scheduler::Dispatch>> {
+struct MegaMoEDispatchTraits<Scheduler, CUTE_STL_NAMESPACE::void_t<typename Scheduler::Dispatch>> {
     static constexpr bool kIsLinear1 = Scheduler::kIsFusedDispatch;
     using Type = typename Scheduler::Dispatch;
 };

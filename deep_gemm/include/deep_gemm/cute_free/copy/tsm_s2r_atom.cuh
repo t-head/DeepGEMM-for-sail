@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cute/config.hpp>
+
 #include <cstdint>
 #include <type_traits>
 #include <cutlass/bfloat16.h>
@@ -68,7 +70,7 @@ struct TsmS2RAtom {
 #else
   static __device__ __forceinline__ void load(
       int tsm_add_base, int k_step, uint32_t (&frag)[4]) {
-    static_assert(std::is_same<Element, cutlass::bfloat16_t>::value,
+    static_assert(CUTE_STL_NAMESPACE::is_same<Element, cutlass::bfloat16_t>::value,
                   "TsmS2RAtom: only bf16 is supported by the arch layer today");
     int k_global      = k_step * kMmaK;
     int cube_in_stage = k_global / kSwzlW;

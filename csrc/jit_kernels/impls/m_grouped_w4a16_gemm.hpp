@@ -7,9 +7,8 @@
 #include <optional>
 #include <string>
 
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -134,8 +133,10 @@ __global__ void {}(
             info.smem_size, info.num_threads, info.kernel_name);
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        jit->launch(kernel, options, args.kernel_params);
     }
 };
 
@@ -153,18 +154,16 @@ static void launch_w4a16_gemm(const W4A16LaunchInfo& info, W4A16Type w4a16_type,
     };
 
     const auto& code = Runtime::generate(args);
-    const auto& runtime = compiler->build(info.kernel_name, code);
+    const auto& runtime = jit->compile(info.kernel_name, code, compiler_options(info.kernel_name));
+    if (!runtime) return;
     const auto& kernel = runtime->kernel;
 
     // Persistent kernel: occupancy is capped at 8 blocks per CU, and the
     // grid is only widened on devices with at least 20 CUs.
     // NOTES: the occupancy query reports 0 once the dynamic shared memory passes the default 48 KiB cap,
-    // so raise the cap before querying occupancy. The
-    // config built here is only wanted for that side effect; `Runtime::launch` builds its own.
-    construct_launch_config(kernel, current_stream(), info.smem_size, args.launch_args.grid_dim,
-                            args.launch_args.block_dim);
-    int blocks_per_cu = 0;
-    hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, info.num_threads, info.smem_size);
+    // so raise the cap before querying occupancy.
+    runtime->set_shared_memory(info.smem_size);
+    const int blocks_per_cu = runtime->max_active_blocks(info.num_threads, info.smem_size);
     const int tb_per_sm = std::min(8, blocks_per_cu);
     const int threadblock_count = num_sms < 20 ? num_sms : num_sms * tb_per_sm;
     args.launch_args.grid_dim = dim3(threadblock_count, 1, 1);
@@ -325,7 +324,7 @@ static void m_grouped_gemm_w4a16_common(W4A16Type w4a16_type, GemmType gemm_type
             .launch_args = {1, block_size, 0},
         };
         const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(config.block_m);
-        const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
+        const auto& runtime_blockinfo = jit->compile("computeBlockInfoKernel", code_blockinfo, compiler_options("computeBlockInfoKernel"));
         ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
         layout_info = block_m_info.data_ptr<int32_t>();
     }

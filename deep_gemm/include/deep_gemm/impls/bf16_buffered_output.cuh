@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cute/util/type_traits.hpp>
+
 #include <deep_gemm/impls/bf16_gemm_cute_free.cuh>
 
 namespace deep_gemm {
@@ -168,9 +170,9 @@ struct BufferedBf16Epilogue {
 template <int N, int K, int Stages>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
-    std::integral_constant<GemmType, GemmType::Normal>> {
+    CUTE_STL_NAMESPACE::integral_constant<GemmType, GemmType::Normal>> {
   using Base = BF16GemmCuteFreeKernel<256, 256, 64, 64, 64, 64, Stages,
-      true, true, true, true, std::integral_constant<GemmType, GemmType::Normal>>;
+      true, true, true, true, CUTE_STL_NAMESPACE::integral_constant<GemmType, GemmType::Normal>>;
   using Element = cutlass::bfloat16_t;
   using Params = typename Base::Params;
   template <int WarpM>

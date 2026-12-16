@@ -3,8 +3,7 @@
 #include <map>
 #include <memory>
 #include <torch/python.h>
-#include "../../jit/kernel_runtime.hpp"
-#include "../../jit/compiler.hpp"
+#include "compiler_options.hpp"
 #include <deep_gemm/gemm_comm/reduce_scatter.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
 #include "../../utils/exception.hpp"
@@ -81,22 +80,6 @@ template <class NativeRuntime> struct Fp8GemmRSArgs {
     typename NativeRuntime::GemmKernelParams kernel_params;
     int m = 0, n = 0, k = 0, rank = 0, world = 1;
 };
-
-template <class Args>
-inline void launch_cooperative_gemm_comm(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& args) {
-    LaunchAttrHandle attr{};
-#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
-    attr.id = hggcLaunchAttributeCooperative;
-    attr.val.cooperative = 1;
-#else
-    attr.id = HG_LAUNCH_ATTRIBUTE_COOPERATIVE;
-    attr.value.cooperative = 1;
-#endif
-    auto cooperative = config;
-    cooperative.numAttrs = 1;
-    cooperative.attrs = &attr;
-    DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, cooperative, args.kernel_params));
-}
 
 inline void validate_gemm_rs_output_alignment(const torch::Tensor& out) {
     TORCH_CHECK(reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0,
@@ -192,21 +175,16 @@ template <class Args> inline std::string gemm_rs_defines(const Args& args, int s
 }
 
 // Query the admitted grid of the selected kernel after compilation.
-inline int get_gemm_comm_grid(const std::shared_ptr<KernelRuntime>& runtime, const LaunchArgs& args, int tiles) {
-    if (args.smem_size > 0)
-        DG_HGGC_DRIVER_CHECK(
-            lazy_hgFuncSetAttribute(runtime->kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, args.smem_size));
-    int blocks_per_cu = 0;
-    TORCH_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-                    &blocks_per_cu, runtime->kernel, args.block_dim.x, args.smem_size) == HGGC_SUCCESS,
-                "failed to inspect GEMM communication kernel occupancy");
+inline int get_gemm_comm_grid(const CompiledKernel& runtime, const LaunchArgs& args, int tiles) {
+    runtime->set_shared_memory(args.smem_size);
+    const int blocks_per_cu = runtime->max_active_blocks(args.block_dim.x, args.smem_size);
     return int(std::min<int64_t>(int64_t(args.grid_dim.x) * blocks_per_cu, tiles));
 }
 
 template <class Runtime>
 struct GemmCommLaunchPlan {
     typename Runtime::Args args;
-    std::shared_ptr<KernelRuntime> runtime;
+    CompiledKernel runtime;
     int num_sms;
 };
 
@@ -216,6 +194,7 @@ inline auto inspect_or_launch_gemm_rs(const GemmCommLaunchPlan<Runtime>& plan, b
                                       int shared_packets = 0, int warp_k = 0,
                                       const GemmCommLaunchPlan<Runtime>* local = nullptr) {
     const auto& [args, runtime, num_sms] = plan;
+    if (!runtime) return std::make_tuple(0, 0, 0, args.launch_args.smem_size);
     TORCH_CHECK(args.launch_args.grid_dim.x > 0, "GEMM/RS kernel cannot reside");
     const auto launch_kernels = [&] {
         Runtime::launch(runtime, args);
@@ -242,10 +221,9 @@ inline auto inspect_or_launch_gemm_rs(const GemmCommLaunchPlan<Runtime>& plan, b
     }
     const bool show_log = launch && get_env<int>("show_log", 0);
     if (!launch || show_log) {
-        TORCH_CHECK(hgFuncGetAttribute(&registers, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel) == HGGC_SUCCESS &&
-                        hgFuncGetAttribute(&local_bytes, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel) ==
-                            HGGC_SUCCESS,
-                    "failed to inspect GEMM/RS kernel resources");
+        const auto resources = runtime->resources();
+        registers = resources.registers;
+        local_bytes = resources.local_bytes;
     }
     if (show_log) {
         const auto& i = args.launch_info;
@@ -264,8 +242,8 @@ inline auto inspect_or_launch_gemm_rs(const GemmCommLaunchPlan<Runtime>& plan, b
 template <class Runtime>
 inline auto resolve_gemm_rs_launch(typename Runtime::Args args, int tiles) {
     const int num_sms = args.launch_args.grid_dim.x;
-    auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
-    args.launch_args.grid_dim.x = get_gemm_comm_grid(runtime, args.launch_args, tiles);
+    auto runtime = compile_cached<Runtime>(args.launch_info.kernel_name, args);
+    if (runtime) args.launch_args.grid_dim.x = get_gemm_comm_grid(runtime, args.launch_args, tiles);
     return GemmCommLaunchPlan<Runtime>{std::move(args), std::move(runtime), num_sms};
 }
 

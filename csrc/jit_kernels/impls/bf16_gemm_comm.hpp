@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compiler_options.hpp"
+
 #include "bf16_gemm.hpp"
 #include "gemm_comm.hpp"
 #include "../heuristics/common_bf16_gemm_comm.hpp"
@@ -40,16 +42,18 @@ template <class Native> class Bf16GemmRSRuntime final : public LaunchRuntime<Bf1
                gemm_rs_defines(args, 0, args.plan.compact_min_m) +
                Native::generate_impl(args, "deep_gemm/gemm_comm/bf16_gemm_comm.cuh", "gemm_comm::Bf16GemmRS");
     }
-    static void launch_impl(const KernelHandle &kernel, const LaunchConfigHandle &config, Args args) {
+    static void launch(const CompiledKernel& kernel, const Args& args, std::optional<hggcStream_t> stream = {}) {
+        if (is_compile_only()) return;
+        auto options = args.launch_args.options(stream);
+        options.cooperative = true;
         if constexpr (std::is_same_v<Native, DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>>) {
             const auto& p = args.kernel_params;
             // Shapes and contiguous strides are compiled into the fused kernel.
             const Bf16GemmRSParams params{p.collective_mainloop_params.ptr_A, p.collective_mainloop_params.ptr_B,
                                           p.collective_epilogue_params.ptr_D, p.workspace};
-            struct { Bf16GemmRSParams kernel_params; } launch{params};
-            launch_cooperative_gemm_comm(kernel, config, launch);
+            jit->launch(kernel, options, params);
         } else {
-            launch_cooperative_gemm_comm(kernel, config, args);
+            jit->launch(kernel, options, args.kernel_params);
         }
     }
 };
@@ -76,7 +80,7 @@ inline Bf16GemmRSLaunchPlan resolve_bf16_gemm_rs_launch(Bf16GemmRSCuteFreeRuntim
         return {resolve_gemm_rs_launch<Runtime>(std::move(producer), tiles), std::move(local_plan)};
     }
     auto launch = resolve_gemm_rs_launch<Runtime>(std::move(producer), tiles);
-    TORCH_CHECK(!launch.args.plan.nonpersistent || launch.args.launch_args.grid_dim.x == tiles,
+    TORCH_CHECK(!launch.runtime || !launch.args.plan.nonpersistent || launch.args.launch_args.grid_dim.x == tiles,
                 "BF16 GEMM/RS one-tile grid exceeds resident capacity");
     return {std::move(launch), std::nullopt};
 }

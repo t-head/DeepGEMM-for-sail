@@ -5,8 +5,10 @@
 #include <cutlass/cutlass.h>
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/math.cuh>
+#if !defined(__HGGCCC_RTC__)
 #include <iostream>
 #include <deep_gemm/common/profiling_interface.cuh>
+#endif
 
 #include <cutlass/gemm/dispatch_policy.hpp>
 #include <cutlass/numeric_types.h>
@@ -26,18 +28,24 @@
 #include <cutlass/gemm/gemm.h>
 #include <ppu_include.hpp>
 #include <cutlass/gemm/kernel/gemm_universal.hpp>
+#if !defined(__HGGCCC_RTC__)
 #include <cutlass/gemm/device/gemm_universal_adapter.h>
+#endif
 #include <cutlass/gemm/kernel/gemm_universal.hpp>
 #include <cutlass/trace.h>
 #include <cutlass/numeric_conversion.h>
+#if !defined(__HGGCCC_RTC__)
 #include <tools/util/include/cutlass/util/host_tensor.h>
 #include <tools/util/include/cutlass/util/packed_stride.hpp>
+#endif
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
 #include <deep_gemm/common/utils_cutlass3.cuh>
 #include <deep_gemm/layout/dispatch_layout.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/comm/barrier.cuh>
+#if !defined(__HGGCCC_RTC__)
 #include <math.h>
+#endif
 
 namespace cutlass::gemm::collective {
 using namespace cute;
@@ -248,7 +256,7 @@ struct CollectiveMmaScaleFp4
     volatile uint32_t* sfa_ready_flags = nullptr;
   };
 
-  using Arguments = std::conditional_t<(SfaScaleBlocks > 0),
+  using Arguments = CUTE_STL_NAMESPACE::conditional_t<(SfaScaleBlocks > 0),
                                        FusedDispatchArguments, ArgumentsBase>;
 
   // Device side kernel params
