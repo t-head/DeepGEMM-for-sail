@@ -99,6 +99,7 @@ public:
         uint32_t* metadata;
         uint32_t* units;
         uint64_t* suffix;
+        bool tune_windows;
     };
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
@@ -106,11 +107,12 @@ public:
 extern "C" __global__ void attention_paged_mqa_logits_metadata_varlen(
     uint32_t nq, const uint32_t* lengths, const uint32_t* indices,
     uint32_t* metadata, uint32_t* units, uint64_t* suffix) {{
-    deep_gemm::fp4_varlen_metadata<{}, {}, {}, {}, {}, {}>(nq, lengths, indices,
+    deep_gemm::fp4_varlen_metadata<{}, {}, {}, {}, {}, {}, {}>(nq, lengths, indices,
         reinterpret_cast<deep_gemm::FP4VarlenCTAStart*>(metadata),
         units, suffix);
 }}
-)", args.block_q, args.split_kv, args.workers, args.singleton_cost_multiplier, args.shared_rows, args.num_cus);
+)", args.block_q, args.split_kv, args.workers, args.singleton_cost_multiplier,
+            args.shared_rows, args.num_cus, args.tune_windows);
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.nq, args.lengths,
@@ -315,6 +317,11 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
     if (wide_table_offset)
         kernel_template_args += is_fp4 and not grouped ? ", false, uint64_t" : ", uint64_t";
 
+    if (config.tune_windows || config.prefetch_max_q_span) {
+        if (!wide_table_offset) kernel_template_args += ", uint32_t";
+        kernel_template_args += fmt::format(", {}, {}", config.tune_windows, config.prefetch_max_q_span);
+    }
+
     const auto& args = typename Runtime::Args{
         .launch_info = {include_header, kernel_class, element_qk, element_acc, element_logits, element_weights,
                         next_n, num_heads, head_dim, page_kv, tile.split_kv, block_kv, tile.warp_kv,
@@ -414,6 +421,7 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
             .metadata = reinterpret_cast<uint32_t*>(metadata.data_ptr()),
             .units = shared_rows ? nullptr : scratch + metadata_words,
             .suffix = shared_rows ? nullptr : reinterpret_cast<uint64_t*>(scratch + suffix_offset),
+            .tune_windows = config.sample_windows,
         };
         const auto& runtime = compiler->build("attention_paged_mqa_logits_metadata_varlen",
                                               FP4VarlenMetadataRuntime::generate(args));
@@ -469,7 +477,8 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
     const bool is_int8_avg = is_avg and not is_fp4 and qk_dtype == torch::kInt8;
     // Grouped dispatch follows indices, never the opaque metadata shape.
     const auto config = deep_gemm_mqa_common::get_paged_mqa_config(
-        next_n, page_kv, num_heads, head_dim, qk_dtype, is_fp4, indices.has_value());
+        next_n, page_kv, num_heads, head_dim, qk_dtype, is_fp4, indices.has_value(), batch_size, get_num_sms(),
+        num_kv_blocks, block_table.numel());
     const bool grouped = config.grouped;
     const auto& tile = config.tile;
     if (grouped) {
@@ -510,8 +519,8 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
     }
 
     const int smem_size = deep_gemm_mqa_common::get_paged_smem_config(
-        tile, config.block_n(), head_dim, static_cast<int>(q.element_size()), static_cast<int>(weights.element_size()),
-        is_fp4, grouped);
+        tile, config.block_n(), num_heads, head_dim, static_cast<int>(q.element_size()),
+        static_cast<int>(weights.element_size()), is_fp4, grouped);
     const int num_threads = deep_gemm_mqa_common::get_paged_num_threads(config.query_tiles, tile.split_kv, tile.warp_kv);
     const LaunchArgs launch{dim3(schedule_meta_size - 1), dim3(num_threads), smem_size};
     const auto& kernel_name = "attention_paged_mqa_logits_" + dtype_tag + (is_avg ? "_avg" : "");
