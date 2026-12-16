@@ -22,6 +22,7 @@
 #include "../jit_kernels/impls/fused_moe_gemm.hpp"
 #include "../jit_kernels/impls/k_grouped_bf16_gemm.hpp"
 #include "../jit_kernels/impls/k_grouped_bf16_nopad_gemm.hpp"
+#include "../jit_kernels/impls/bf16_compact_wgrad.hpp"
 #include "../jit_kernels/impls/moe_align.hpp"
 #include "../jit_kernels/impls/m_grouped_w4a16_gemm.hpp"
 #include "../jit_kernels/impls/m_grouped_w4a8_gemm.hpp"
@@ -1028,13 +1029,12 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
 
 static void k_grouped_bf16_gemm_tn_nopad(
     const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
-    const torch::Tensor& grouped_layout, const torch::Tensor& c) {
+    const torch::Tensor& grouped_layout, const std::optional<torch::Tensor>& c) {
     DG_HOST_ASSERT(a.is_cuda() and a.dim() == 2);
     DG_HOST_ASSERT(b.is_cuda() and b.dim() == 2);
     DG_HOST_ASSERT(d.is_cuda() and d.dim() == 3);
     DG_HOST_ASSERT(a.device() == b.device() and a.device() == d.device());
     DG_HOST_ASSERT(grouped_layout.device() == a.device());
-    DG_HOST_ASSERT(c.device() == d.device() and c.sizes() == d.sizes());
     constexpr auto max_size = std::numeric_limits<int>::max();
     DG_HOST_ASSERT(a.size(0) <= max_size && b.size(0) <= max_size &&
                    d.size(0) <= max_size && d.size(1) <= max_size && d.size(2) <= max_size);
@@ -1045,9 +1045,20 @@ static void k_grouped_bf16_gemm_tn_nopad(
     check_k_grouped_layout(grouped_layout, num_groups);
     TORCH_CHECK(m > 0 && n > 0 && m % 8 == 0 && n % 8 == 0,
                 "no-pad K requires positive M and N divisible by 8");
-    DG_HOST_ASSERT(a.is_contiguous() and b.is_contiguous() and c.is_contiguous() and d.is_contiguous());
+    DG_HOST_ASSERT(a.is_contiguous() and b.is_contiguous() and d.is_contiguous());
     DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16 and b.scalar_type() == torch::kBFloat16);
-    DG_HOST_ASSERT(c.scalar_type() == torch::kFloat and d.scalar_type() == torch::kFloat);
+    const bool bf16_overwrite = d.scalar_type() == torch::kBFloat16;
+    if (bf16_overwrite) {
+        TORCH_CHECK(!c, "no-pad K BF16 overwrite requires c=None");
+        TORCH_CHECK(m % 64 == 0 && n % 64 == 0 && d.numel() <= max_size,
+                    "no-pad K BF16 overwrite requires M and N divisible by 64 and a bounded output size");
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(d.data_ptr()) % 16 == 0,
+                    "no-pad K BF16 overwrite requires a 16-byte-aligned output");
+    } else {
+        TORCH_CHECK(c && c->scalar_type() == torch::kFloat && d.scalar_type() == torch::kFloat,
+                    "no-pad K FP32 accumulation requires FP32 c and d");
+        DG_HOST_ASSERT(c->device() == d.device() and c->sizes() == d.sizes() and c->is_contiguous());
+    }
     TORCH_CHECK((reinterpret_cast<uintptr_t>(a.data_ptr()) |
                  reinterpret_cast<uintptr_t>(b.data_ptr())) % 128 == 0,
                 "no-pad K requires 128-byte-aligned operands");
@@ -1061,7 +1072,7 @@ static void k_grouped_bf16_gemm_tn_nopad(
     };
     TORCH_CHECK(!overlaps_output(a) && !overlaps_output(b) && !overlaps_output(grouped_layout),
                 "no-pad K output must be disjoint from A, B and the prefix sums");
-    TORCH_CHECK(d.data_ptr() == c.data_ptr() || !overlaps_output(c),
+    TORCH_CHECK(!c || d.data_ptr() == c->data_ptr() || !overlaps_output(*c),
                 "no-pad K C and D must be disjoint or exactly aliased");
 
     const c10::DeviceGuard guard(a.device());
@@ -1071,13 +1082,19 @@ static void k_grouped_bf16_gemm_tn_nopad(
     const int k_capacity = std::min(a.size(0), b.size(0));
     // Zero capacity only consumes C and the device offsets.
     const bool resolve_operands = k_capacity > 0 && (a.is_neg() || b.is_neg());
-    if (resolve_operands || c.is_neg() || grouped_layout.is_neg()) {
-        k_grouped_bf16_gemm_tn_nopad_impl(
-            resolve_operands ? a.resolve_neg() : a, resolve_operands ? b.resolve_neg() : b,
-            c.resolve_neg(), d, m, n, k_capacity, grouped_layout.resolve_neg());
+    if (bf16_overwrite) {
+        k_grouped_bf16_overwrite_impl(resolve_operands ? a.resolve_neg() : a,
+                                     resolve_operands ? b.resolve_neg() : b, d,
+                                     grouped_layout.resolve_neg(), num_groups, m, n, k_capacity);
         return;
     }
-    k_grouped_bf16_gemm_tn_nopad_impl(a, b, c, d, m, n, k_capacity, grouped_layout);
+    if (resolve_operands || c->is_neg() || grouped_layout.is_neg()) {
+        k_grouped_bf16_gemm_tn_nopad_impl(
+            resolve_operands ? a.resolve_neg() : a, resolve_operands ? b.resolve_neg() : b,
+            c->resolve_neg(), d, m, n, k_capacity, grouped_layout.resolve_neg());
+        return;
+    }
+    k_grouped_bf16_gemm_tn_nopad_impl(a, b, *c, d, m, n, k_capacity, grouped_layout);
 }
 
 void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& lhs, const torch::Tensor& rhs,
@@ -2174,10 +2191,10 @@ static void register_apis(pybind11::module_& m) {
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "mn", py::arg("use_psum_layout") = false,
           py::arg("epilogue") = nullptr);
     m.def("k_grouped_bf16_gemm_tn_nopad", &k_grouped_bf16_gemm_tn_nopad,
-          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"), py::arg("c"),
-          "Accumulate unpadded K-grouped BF16 inputs into FP32 D on M890. "
+          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"), py::arg("c") = std::nullopt,
+          "Accumulate unpadded K-grouped BF16 inputs into FP32 D or write BF16 D with c=None on M890. "
           "grouped_layout is a contiguous device int32 tensor of exclusive group ends. "
-          "C may alias D exactly; empty groups preserve or copy C.");
+          "C may alias FP32 D exactly. BF16 overwrite requires M/N multiples of 64 and zeros empty groups.");
     m.def("m_grouped_bf16_gemm_nt_contiguous", &m_grouped_bf16_gemm_nt_contiguous, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("m_indices"), py::arg("compiled_dims") = "nk",
           py::arg("use_psum_layout") = false, py::arg("ensure_zero_padding") = true,
