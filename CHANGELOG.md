@@ -6,6 +6,16 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ## unreleased
 
+### Added
+
+- **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
+  BF16 or FP32 output and optional accumulation. 810E remains NT-only.
+
+### Fixed
+
+- Dense BF16 GEMM respects lazy negative inputs, rejects lazy negative
+  outputs and tracks writes to the output for PyTorch autograd.
+
 ## 1.1.0+v1.2.0
 
 ### Changed

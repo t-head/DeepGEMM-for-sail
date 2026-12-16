@@ -1425,48 +1425,89 @@ def dense_pipeline_inputs(a, b, pattern):
         lhs, rhs = torch.zeros(m, k), torch.zeros(n, k)
         lhs[:, 0], rhs[:, 0] = left, right
         scale = 1
-    lhs[:, -1] = rhs[:, -1] = 1 / 16
+    # Keep the last product exactly representable even at the largest partial
+    # sum (3 * scale). At K=131072 the FP32 spacing reaches 1/64.
+    tail = 1 / 16
+    while 3 * scale >= (1 << 24) * tail**2:
+        tail *= 2
+    lhs[:, -1] = rhs[:, -1] = tail
     a.copy_(lhs)
     b.copy_(rhs)
-    product = left[:, None] * right[None, :] * scale + 1 / 256
+    product = left[:, None] * right[None, :] * scale + tail**2
     bias = ((torch.arange(m)[:, None] % 11 - torch.arange(n)[None, :] % 13).float() / 32 + 1 / 256)
     if m and n > 1:
         bias[0, 1] = 1 + 1 / 4096  # FP32 C must not be rounded to BF16.
     return product.to(a.device), bias
 
 
-def check_dense_c_contract(a, b, out, initial_c, product):
+def check_dense_810e_layouts(a, b, out):
+    """Exercise the public entries directly so the case runner cannot skip the rejections."""
+    saved, version = out.clone(), out._version
+    for op, lhs, rhs in ((deep_gemm.bf16_gemm_nn, a, b.T),
+                         (deep_gemm.bf16_gemm_tn, a.T, b.T),
+                         (deep_gemm.bf16_gemm_tt, a.T, b)):
+        # The views become ordinary NT inputs after the wrapper transposes them.
+        for x, y in ((lhs, rhs), (lhs.contiguous(), rhs.contiguous())):
+            with np.testing.assert_raises_regex(RuntimeError, 'require PPU1.5'):
+                op(x, y, out)
+    # A contiguous [K,1] weight and its transpose both have strides (1,1).
+    with np.testing.assert_raises_regex(RuntimeError, 'require PPU1.5'):
+        deep_gemm.bf16_gemm_nn(a, b.new_empty((a.size(1), 1)), out.new_empty((a.size(0), 1)))
+    with np.testing.assert_raises_regex(RuntimeError, 'require PPU1.5'):
+        deep_gemm.bf16_gemm_nt(a.T.contiguous().T, b, out)
+    assert out._version == version
+    gemm_assert_exact(out, saved)
+
+
+def check_dense_contract(gemm, a, b, out, initial_c, product):
     """Exercise tensor metadata and mutation contracts through the public API."""
     def exact(actual, expected):
         gemm_assert_exact(actual.detach(), expected)
 
+    for lhs, rhs in ((torch._neg_view(a), b), (a, torch._neg_view(b))):
+        deep_gemm.bf16_gemm_nt(lhs, rhs, out)
+        exact(out, -product)
+    d = initial_c.clone()
+    deep_gemm.bf16_gemm_nt(a[:, :0], b[:, :0], d, c=torch._neg_view(d))
+    exact(d, -initial_c)
+    padded = a.new_empty((a.size(1), a.size(0) + 1))[:, :-1].T
+    with np.testing.assert_raises_regex(RuntimeError, 'packed transpose'):
+        deep_gemm.bf16_gemm_nt(padded, b, d)
+    with np.testing.assert_raises_regex(RuntimeError, 'lazy negative'):
+        gemm(torch._neg_view(d))
+    exact(d, -initial_c)
     c = torch._neg_view(initial_c.clone())
     assert c.is_neg()
-    deep_gemm.bf16_gemm_nt(a, b, out, c=c)
+    gemm(out, c=c)
     exact(out, product - initial_c.float())
+    deep_gemm.bf16_gemm_nn(a, b.T, d, c=d)
+    exact(d, out)
     with torch.enable_grad():
-        source = initial_c.clone().requires_grad_()
-        d = torch.empty_like(out)
-        deep_gemm.bf16_gemm_nt(a, b, d, c=source)
-        exact(d, product + initial_c.float())
-        d.sum().backward()
-        exact(source.grad, torch.ones_like(source))
-    d = torch.full_like(out, -3.)
-    x = torch.ones_like(d, requires_grad=True)
-    with torch.enable_grad(), torch.autograd.graph.allow_mutation_on_saved_tensors():
-        loss = (x * d).sum()
-        deep_gemm.bf16_gemm_nt(a, b, d, c=initial_c)
-        deep_gemm.bf16_gemm_nt(a, b, d, c=d)
-        loss.backward()
-        exact(x.grad, torch.full_like(x, -3.))
+        for budget in (0, 4):
+            source = initial_c.clone().requires_grad_()
+            d = torch.empty_like(out)
+            gemm_call_with_sms({'num_sms': budget}, lambda: gemm(d, c=source))
+            exact(d, product + initial_c.float())
+            d.sum().backward()
+            exact(source.grad, torch.ones_like(source))
+    for source in (None, initial_c):
+        d = torch.full_like(out, -3.)
+        x = torch.ones_like(d, requires_grad=True)
+        with torch.enable_grad(), torch.autograd.graph.allow_mutation_on_saved_tensors():
+            loss = (x * d).sum()
+            gemm(d, c=source)
+            gemm(d, c=d)
+            loss.backward()
+            exact(x.grad, torch.full_like(x, -3.))
     previous = deep_gemm.get_compile_mode()
     d = torch.full_like(out, -9.)
     c = initial_c.clone()
     versions = c._version, d._version
     try:
         deep_gemm.set_compile_mode(1)
-        deep_gemm.bf16_gemm_nt(a, b, d, c=c)
-        deep_gemm.bf16_gemm_nt(a, b, d, c=d)
+        gemm(d)
+        gemm(d, c=c)
+        gemm(d, c=d)
     finally:
         deep_gemm.set_compile_mode(previous)
     assert (c._version, d._version) == versions
@@ -1474,7 +1515,14 @@ def check_dense_c_contract(a, b, out, initial_c, product):
     exact(d, torch.full_like(d, -9.))
 
 
-def bench_dense_beta_pair(args, a, b, out, c, initial_c, product, check):
+def print_dense_performance(args, t):
+    m, n, k, d = args['m'], args['n'], args['k'], args['data_type']
+    print(f' > Performance (dtype={str(d)}, m={m:5}, n={n:5}, k={k:5}): {t * 1e6:4.0f} us | '
+          f'throughput: {2 * m * n * k / t / 1e12:4.0f} TFLOPS, '
+          f'{(m * k + k * n + m * n * 2) / 1e9 / t:4.0f} GB/s')
+
+
+def bench_dense_beta_pair(args, gemm, out, c, initial_c, product, check):
     """Time complete beta=0/1 API graphs, alternating order between samples.
 
     D resets and accuracy checks are outside the events. Aliased C accumulates
@@ -1487,7 +1535,7 @@ def bench_dense_beta_pair(args, a, b, out, c, initial_c, product, check):
     def reset():
         out.copy_(initial_c) if alias else out.fill_(float('nan'))
     def invoke(beta):
-        gemm_call_with_sms(args, lambda: deep_gemm.bf16_gemm_nt(a, b, out, c=c if beta else None))
+        gemm_call_with_sms(args, lambda: gemm(out, c=c if beta else None))
     def expected(beta, count):
         value = initial_c
         for _ in range(count if beta and alias else 1):
@@ -1535,6 +1583,9 @@ def bench_dense_beta_pair(args, a, b, out, c, initial_c, product, check):
 def test_dense_gemm_api(args):
     """One caselist case for BF16/FP32 accuracy, accumulation or CU budgets."""
     m, n, k, dtype = args['m'], args['n'], args['k'], args['data_type']
+    layout = args.get('layout', 'nt')
+    if layout not in ('nt', 'nn', 'tn', 'tt') or (dtype == torch.float32 and layout != 'nt'):
+        raise ValueError('Unsupported dense GEMM layout')
     accumulation = args.get('accumulate', 'none')
     pattern = args.get('pattern', 'random')
     expected_error = args.get('expect_error')
@@ -1545,8 +1596,9 @@ def test_dense_gemm_api(args):
         raise ValueError(f'Unsupported accumulate mode: {accumulation}')
     if args.get('with_bias'):
         raise ValueError('Dense API regression cases do not support bias')
-    if get_benchmark() and (fp32 or accumulation == 'none' or expected_error or args.get('configs')):
-        raise ValueError('Paired dense timing requires BF16 inputs, C and default configs')
+    if get_benchmark() and (fp32 or expected_error or args.get('configs') or
+                            (accumulation == 'none' and (layout == 'nt' or min(m, n, k) == 0))):
+        raise ValueError('Dense API timing requires supported BF16 inputs and default configs')
     if fp32:
         if accumulation != 'none' or pattern != 'random':
             raise ValueError('FP32 regression supports random inputs without C')
@@ -1560,18 +1612,21 @@ def test_dense_gemm_api(args):
     generator = torch.Generator().manual_seed(810)
     output_dtype = torch.float32 if fp32 or dtype == 'bf16_bf16_fp32' else torch.bfloat16
     operands = []
-    for rows, name in ((m, 'a'), (n, 'b')):
+    for rows, name, transposed in ((m, 'a', layout[0] == 't'), (n, 'b', layout[1] == 'n')):
         offset = args.get('offset_' + name, 0)
         if offset not in (0, 1):
             raise ValueError('Dense regression storage offsets must be 0 or 1 element')
         input_dtype = torch.float32 if fp32 else torch.bfloat16
-        tensor = torch.empty(rows * k + offset, device='cuda', dtype=input_dtype)[offset:].view(rows, k)
+        tensor = torch.empty(rows * k + offset, device='cuda', dtype=input_dtype)[offset:]
+        # Keep logical [M,K] and [N,K] views for the reference and graph updates.
+        physical = tensor.view(k, rows) if transposed else tensor.view(rows, k)
+        logical = physical.T if transposed else physical
         if not compiling and pattern not in ('rounding', 'pipeline'):
             values = (torch.randn((rows, k), generator=generator) / k ** 0.25 if fp32 and k
                       else gemm_exact_values((rows, k), generator))
-            tensor.copy_(values)
-        operands.append(tensor)
-    a, b = operands
+            logical.copy_(values)
+        operands.append((logical, physical))
+    (a, physical_a), (b, physical_b) = operands
     if fp32:
         if not compiling and m >= 2 and n >= 2 and k >= 2:
             # Keep random full-output coverage and plant independent A/B precision
@@ -1612,7 +1667,7 @@ def test_dense_gemm_api(args):
     if args.get('output_alias'):
         if args['output_alias'] != 'input' or not expected_error or n > k:
             raise ValueError('output_alias:input requires a rejection case with N<=K')
-        storage = a.view(-1)
+        storage = physical_a.view(-1)
         if compiling:
             storage.fill_(8.)
         out = storage[:m * n].view(m, n)
@@ -1657,11 +1712,13 @@ def test_dense_gemm_api(args):
         if fp32 or len(config) != 7:
             raise ValueError('BF16 configs must specify SMS/BM/BN/BK/WM/WN/stages')
         config = tuple(config) + (SMEM_CONFIG_UNUSED,)
+    if not fp32:
+        gemm = functools.partial(getattr(deep_gemm, 'bf16_gemm_' + layout), physical_a, physical_b)
     def invoke(c_tensor=c):
         if fp32:
             deep_gemm.gemm_fp32_fp32_fp32_nt(a, b, out)
         else:
-            deep_gemm.bf16_gemm_nt(a, b, out, c=c_tensor, configs=config)
+            gemm(out, c=c_tensor, configs=config)
 
     c_version = c._version if c is not None else None
     out_version = out._version
@@ -1671,12 +1728,31 @@ def test_dense_gemm_api(args):
         if not expected_error or expected_error not in str(error):
             raise
         gemm_assert_exact(storage, unchanged)
+        assert out._version == out_version
         if accumulation == 'separate':
             gemm_assert_exact(c, initial_c)
         print('Passed expected dense API rejection')
         return
     if expected_error:
         raise AssertionError('Dense GEMM accepted unsupported arguments')
+    if not fp32:
+        writes_d = m > 0 and n > 0 and (k > 0 or accumulation != 'alias')
+        version_increment = int(writes_d and not compiling)
+        assert out._version == out_version + version_increment
+        if args.get('check_contract'):
+            if args.get('device') == '810e':
+                check_dense_810e_layouts(a, b, out)
+            if check:
+                # Empty and size-one dimensions do not constrain contiguous strides.
+                single = a.new_empty_strided((1, 1), (2, 2))
+                deep_gemm.bf16_gemm_nt(single, b.new_empty((0, 1)), out.new_empty((1, 0)),
+                                       c=out.new_empty_strided((1, 0), (2, 1)))
+                a0, b0 = a.new_empty((0, 8)).T, b.new_empty((1, 0))
+                column = out.new_empty_strided((8, 1), (1, 2)).fill_(2)
+                d = out.new_zeros(column.shape)
+                for source, expected in ((column, column), (None, torch.zeros_like(d))):
+                    deep_gemm.bf16_gemm_nt(a0, b0, d, c=source)
+                    gemm_assert_exact(d, expected)
     if compiling:
         if c is not None and is_ppu1v5_device():
             gemm_call_with_sms(args, lambda: invoke(None))
@@ -1697,14 +1773,6 @@ def test_dense_gemm_api(args):
             if accumulation == 'separate':
                 gemm_assert_exact(c, initial_c)
             if c is not None and is_ppu1v5_device():
-                num_sms = args.get('num_sms', deep_gemm.get_num_sms())
-                full_sms = torch.cuda.get_device_properties(out.device).multi_processor_count
-                # Empty outputs and K=0 aliases do not write D. The bounded-CU
-                # epilogue writes D directly without bumping its version counter.
-                no_op = m == 0 or n == 0 or (k == 0 and accumulation == 'alias')
-                limited_sms = 0 < num_sms < full_sms  # 0 selects the automatic full budget.
-                version_increment = 0 if no_op or limited_sms else 1
-                assert out._version == out_version + version_increment
                 if accumulation == 'separate':
                     assert c._version == c_version
                 # Repeated independent C must ignore old D; alias rounds after
@@ -1768,9 +1836,14 @@ def test_dense_gemm_api(args):
                 if c_storage is not None:
                     gemm_assert_exact(c_storage, c_unchanged)
                 if args.get('check_contract'):
-                    check_dense_c_contract(a, b, out, initial_c, product)
-            if get_benchmark():
-                bench_dense_beta_pair(args, a, b, out, c, initial_c, product, check)
+                    check_dense_contract(gemm, a, b, out, initial_c, product)
+            if layout != 'nt':
+                # The logical NT views must give the same product without a layout conversion.
+                out.fill_(float('nan'))
+                gemm_call_with_sms(args, lambda: deep_gemm.bf16_gemm_nt(a, b, out, configs=config))
+                gemm_assert_exact(out, product)
+            if get_benchmark() and c is not None:
+                bench_dense_beta_pair(args, gemm, out, c, initial_c, product, check)
             if pattern == 'random' and min(m, n, k) > 0 and not args.get('c_broadcast'):
                 # Exact-value checks above isolate layout and rounding guards.
                 # Also retain normally distributed BF16 inputs, including low
@@ -1790,8 +1863,14 @@ def test_dense_gemm_api(args):
                 if accumulation == 'separate':
                     gemm_assert_exact(c, initial_c)
                 print(f'Passed normal BF16 accuracy: {diff=:.10f}')
-    if get_benchmark() and not check and not compiling:
-        bench_dense_beta_pair(args, a, b, out, c, initial_c, product, check)
+    if get_benchmark() and not compiling:
+        if c is None:
+            # A singleton dimension can reduce a transposed layout to GEMV.
+            times = bench_kineto(lambda: gemm_call_with_sms(args, invoke), ('gemm', 'gemv_dense'),
+                                suppress_kineto_output=True)
+            print_dense_performance(args, sum(times))
+        elif not check:
+            bench_dense_beta_pair(args, gemm, out, c, initial_c, product, check)
     print('Passed with acc_check' if check else 'Passed without acc_check')
 
 
@@ -1824,7 +1903,7 @@ def test_gemm(args) -> None:
     # Keep the ordinary dense harness; opt into the stronger API regression
     # checks for explicit configurations, budgets, boundaries or accumulation.
     api_check = d in (torch.bfloat16, 'bf16_bf16_fp32') and (
-        args.get('check_api') or min(m, n, k) == 0 or any(key in args for key in
+        args.get('layout', 'nt') != 'nt' or args.get('check_api') or min(m, n, k) == 0 or any(key in args for key in
         ('configs', 'num_sms', 'expect_error', 'offset_a', 'offset_b', 'offset_d', 'output_alias', 'c_stride')))
     if api_check or d == torch.float32 or args.get('accumulate', 'none') != 'none':
         return test_dense_gemm_api(args)
@@ -1900,9 +1979,7 @@ def test_gemm(args) -> None:
                 print("ERROR: Unsupported dtype, please check!")
                 exit(1)
         t = bench_kineto(test_func, 'gemm', suppress_kineto_output=True)
-        print(f' > Performance (dtype={str(d)}, m={m:5}, n={n:5}, k={k:5}): {t * 1e6:4.0f} us | '
-            f'throughput: {2 * m * n * k / t / 1e12:4.0f} TFLOPS, '
-            f'{(m * k + k * n + m * n * 2) / 1e9 / t:4.0f} GB/s')
+        print_dense_performance(args, t)
     return
 
 def _check_k_grouped_output(actual, expected):
