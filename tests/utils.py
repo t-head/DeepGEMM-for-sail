@@ -2191,6 +2191,28 @@ def _test_k_grouped_bf16(args, *, nopad):
         a[begin + logical:begin + physical].zero_()
         b[begin + logical:begin + physical].zero_()
         begin += physical
+    if args.get("bf16_output"):
+        if not nopad or separate_c or min(m, n) <= 0 or m % 64 or n % 64:
+            raise ValueError("BF16 overwrite requires KGroupedNopad, M/N divisible by 64 and c=None")
+        ends = torch.tensor(ks, device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        out = torch.empty((groups, m, n), device="cuda", dtype=torch.bfloat16)
+        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, out, ends)
+        if _acc_check:
+            ref_device = "cpu" if get_ref_backend() == "host" else "cuda"
+            saved_tf32 = torch.backends.cuda.matmul.allow_tf32
+            try:
+                torch.backends.cuda.matmul.allow_tf32 = False
+                expected = torch.stack([
+                    (left.float().T @ right.float()).bfloat16()
+                    for left, right in zip(a[:sum_k].to(ref_device).split(ks),
+                                           b[:sum_k].to(ref_device).split(ks), strict=True)
+                ])
+                assert torch.isfinite(out).all()
+                assert calc_diff(out.to(ref_device), expected) < 0.001
+            finally:
+                torch.backends.cuda.matmul.allow_tf32 = saved_tf32
+        return
+
     initial = torch.randn((groups, m, n), device="cuda", dtype=torch.float32)
     layout = torch.tensor(ks, device="cuda", dtype=torch.int32)
     if use_psum_layout:

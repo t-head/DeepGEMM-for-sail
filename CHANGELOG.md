@@ -28,6 +28,8 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
+- **M890 compact wgrad** adds BF16 overwrite output to `k_grouped_bf16_gemm_tn_nopad` for feature widths divisible by 64.
+
 - **DeepSeek V4.1-Flash projections on M890**
 
   - **QKV LoRA** adds `experimental.v41f_qkv_lora` for per-token FP8
