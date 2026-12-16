@@ -16,40 +16,46 @@ namespace copy {
 // =============================================================================
 // TsmS2RAtom: Shared -> Register copy atom backed by tc02 ldmatrix.swzl.
 //
-// Loads one 16x16 MMA operand fragment (4 registers) from swizzled shared
-// memory using hardware de-swizzle. When BLOCK_K exceeds one swizzle tile
-// (bf16: > 64 elems / 128B) the per-stage tile is stored as `kInstNum`
-// [CUBE_H x kSwzlW] sub-tiles along K (mirrors cutlass3 DefaultGemm_AIU_Operand
-// + PPU0015_TSM_LD_SWZL_DISPATCH). This atom maps a k_step to the right
-// sub-tile and computes the final tsm address.
-//
-//   Element    : data type (currently cutlass::bfloat16_t)
-//   CUBE_H     : tile height (BLOCK_M for A, BLOCK_N for B) -- sub-tile stride
-//   BLOCK_K    : tile K dimension
-//   SwapLboSbo : false for the A operand, true for the B operand. For B the
-//                lbo/sbo are swapped in hardware, which replaces the software
-//                frag[1]<->frag[2] swap (Cutlass3 Swap=true approach).
+// Load a 16x16 MMA operand fragment (4 registers per lane) with hardware
+// de-swizzling. AIU splits the contiguous dimension into sub-tiles of at
+// most 128 bytes (64 BF16 elements). CUBE_H is BLOCK_M for A or BLOCK_N for B.
+//   Trans=false: [CUBE_H, BLOCK_K] splits along K into [CUBE_H, kSwzlW].
+//   Trans=true:  [BLOCK_K, CUBE_H] splits along M/N into [BLOCK_K, kSwzlW].
+// This matches DefaultGemm_AIU_Operand and PPU0015_TSM_LD_SWZL_DISPATCH.
+// On TC02, SwapLboSbo selects B's register order via the hardware strides,
+// avoiding a software swap of frag[1] and frag[2]. Trans also reverses
+// those strides so both layouts present the same fragment order to MMA.
 // =============================================================================
 
-template <typename Element, int CUBE_H, int BLOCK_K, bool SwapLboSbo>
+template <typename Element, int CUBE_H, int BLOCK_K, bool SwapLboSbo, bool Trans = false>
 struct TsmS2RAtom {
-  static constexpr int kCubeH = CUBE_H;
-  static constexpr int kBlockK = BLOCK_K;
-  static constexpr bool kSwapLboSbo = SwapLboSbo;
+  static constexpr bool kTrans = Trans;
   using Traits = CopyElementTraits<Element>;
 
   // Swizzle-tile width (cutlass AiuContByteSize capped at 128B).
   static constexpr int kElemBytes = Traits::kSize;
-  static constexpr int kSwzlBytes = (BLOCK_K * kElemBytes > 128) ? 128 : BLOCK_K * kElemBytes;
+  static constexpr int kWidth = Trans ? CUBE_H : BLOCK_K;
+  static constexpr int kSwzlBytes = (kWidth * kElemBytes > 128) ? 128 : kWidth * kElemBytes;
   static constexpr int kSwzlW     = kSwzlBytes / kElemBytes;
-  static constexpr int kInstNum   = BLOCK_K / kSwzlW;
   static constexpr int kMmaK      = 16;
   // Element offset (16B units) to jump one sub-tile within a stage.
-  static constexpr int kSubTileStride16B = CUBE_H * kSwzlW * kElemBytes / 16;
+  static constexpr int kRowStride16B = kSwzlBytes / 16;
+  static constexpr int kSubTileStride16B = (Trans ? BLOCK_K : CUBE_H) * kRowStride16B;
+
+  // Transposed inputs store consecutive [BK, swizzle width] planes along M or N.
+  static __device__ __forceinline__ int mn_offset(int mn) {
+    if constexpr (Trans)
+      return (mn / kSwzlW) * kSubTileStride16B + (mn % kSwzlW) * kElemBytes / 16;
+    return mn * kRowStride16B;
+  }
+
+  static __device__ __forceinline__ int k_offset(int k) {
+    if constexpr (Trans) return k * kRowStride16B;
+    return (k / kSwzlW) * kSubTileStride16B + (k % kSwzlW) * kElemBytes / 16;
+  }
 
   /// Load one fragment for the given K-step into `frag`.
-  /// `tsm_add_base` addresses row coord_h inside sub-tile 0 of the stage
-  /// (16B units); this atom adds the sub-tile and within-tile K offsets.
+  /// The base already includes the warp's K origin and the fragment's M/N offset.
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
   static __device__ __forceinline__ void load(
       arch::TsmBase base, int k_step, uint32_t (&frag)[4]) {
@@ -68,15 +74,10 @@ struct TsmS2RAtom {
 #else
   static __device__ __forceinline__ void load(
       int tsm_add_base, int k_step, uint32_t (&frag)[4]) {
-    static_assert(std::is_same<Element, cutlass::bfloat16_t>::value,
+    static_assert(cutlass::platform::is_same_v<Element, cutlass::bfloat16_t>,
                   "TsmS2RAtom: only bf16 is supported by the arch layer today");
-    int k_global      = k_step * kMmaK;
-    int cube_in_stage = k_global / kSwzlW;
-    int within        = k_global % kSwzlW;
-    int tsm_add = tsm_add_base
-                + cube_in_stage * kSubTileStride16B
-                + within * kElemBytes / 16;
-    arch::tsm_ldmatrix_swzl_bf16<kSwzlW, SwapLboSbo>(tsm_add, frag);
+    int tsm_add = tsm_add_base + k_offset(k_step * kMmaK);
+    arch::tsm_ldmatrix_swzl_bf16<kSwzlW, SwapLboSbo, Trans>(tsm_add, frag);
   }
 #endif
 };

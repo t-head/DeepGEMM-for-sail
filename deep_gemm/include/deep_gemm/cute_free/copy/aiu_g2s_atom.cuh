@@ -20,8 +20,8 @@ namespace copy {
 // a different atom. The actual assembly is provided by deep_gemm::arch.
 //
 //   Element : data type (currently cutlass::bfloat16_t)
-//   CubeH   : tile height (BLOCK_M for A, BLOCK_N for B)
-//   CubeW   : tile width  (BLOCK_K)
+//   CubeH   : physical tile height
+//   CubeW   : contiguous width (BLOCK_K, or BLOCK_M/N for transposed loads)
 // =============================================================================
 
 template <typename Element, int CubeH, int CubeW, int Policy = 1>
@@ -31,8 +31,7 @@ struct AiuG2SAtom {
   using Traits = CopyElementTraits<Element>;
 
   // Swizzle-tile width (cutlass AiuContByteSize capped at 128B): a single AIU
-  // instruction can cover at most 128B in the channel (K) direction, so a wider
-  // CubeW (= BLOCK_K) is split into kInstNum sub-tiles along K.
+  // instruction covers at most 128B along the contiguous dimension.
   static constexpr int kElemBytes = Traits::kSize;
   static constexpr int kSwzlBytes = (CubeW * kElemBytes > 128) ? 128 : CubeW * kElemBytes;
   static constexpr int kSwzlW     = kSwzlBytes / kElemBytes;
@@ -40,13 +39,13 @@ struct AiuG2SAtom {
 
   /// Issue an asynchronous G2S copy of one CubeH x CubeW tile.
   /// Must be issued by a single warp; completion is observed via cp_async_wait.
-  /// Split into kInstNum [CubeH x kSwzlW] sub-tiles: sub-tile j reads gmem K at
+  /// Split into kInstNum [CubeH x kSwzlW] sub-tiles. Sub-tile j reads column
   /// col_offset + j*kSwzlW and writes smem at + j*CubeH*kSwzlW (matches the S2R
   /// sub-tile layout in TsmS2RAtom).
   static __device__ __forceinline__ void load(
       Element* smem_dst, Element const* gmem_base,
       int rows, int ld, int row_offset, int col_offset) {
-    static_assert(std::is_same<Element, cutlass::bfloat16_t>::value,
+    static_assert(cutlass::platform::is_same_v<Element, cutlass::bfloat16_t>,
                   "AiuG2SAtom: only bf16 is supported by the arch layer today");
     #pragma unroll
     for (int j = 0; j < kInstNum; ++j) {

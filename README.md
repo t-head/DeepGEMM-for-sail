@@ -92,7 +92,7 @@ Then, import `deep_gemm` in your Python project, and enjoy!
 
 #### Notices
 
-This library focuses on high-performance tensor cell kernels and related LLM computation primitives. GEMM-family interfaces only support the NT format (non-transposed LHS and transposed RHS), and expect contiguous inputs with scaling factors in the layout required by the corresponding quantization recipe (for example, the blockwise FP8 recipe expects a transposed LHS scaling factor). If the layout does not match, the interfaces will fix it up internally with a set of slow PyTorch operations. For transposition or other quantization casting operations, please implement or fuse them into prior kernels independently. While the library provides some simple PyTorch utility functions, these may result in slower performance, but our primary focus is on optimizing the core kernels themselves.
+This library focuses on high-performance tensor cell kernels and related LLM computation primitives. The default GEMM layout is NT (non-transposed LHS and transposed RHS). Dense BF16 on M890 also supports NN, TN and TT. Quantized GEMMs expect contiguous inputs with scaling factors in the layout required by the corresponding quantization recipe (for example, the blockwise FP8 recipe expects a transposed LHS scaling factor). If the layout does not match, the interfaces will fix it up internally with a set of slow PyTorch operations. For transposition or other quantization casting operations, please implement or fuse them into prior kernels independently. While the library provides some simple PyTorch utility functions, these may result in slower performance, but our primary focus is on optimizing the core kernels themselves.
 
 #### Data Precisions
 
@@ -108,19 +108,52 @@ This library focuses on high-performance tensor cell kernels and related LLM com
 
 To perform a basic non-grouped FP8 GEMM, call the `deep_gemm.gemm_fp8_fp8_bf16_nt` function. For more details, please refer to the function documentation.
 
-BF16 dense GEMM: `deep_gemm.bf16_gemm_nt(a, b, out)` computes `out = a @ b.T`
-with contiguous BF16 inputs. On 810E and 890P, `out` supports BF16 or FP32.
-890P supports odd and even N. On 810E, GEMV/Direct paths also cover narrow
-and partial outputs; tiled paths require `K>=64`, `K%32=0` and aligned inputs.
+Dense BF16 GEMMs write the caller's contiguous BF16 or FP32 output `d[M,N]`
+in place and return `None`. The table shows the logical BF16 input shapes.
+
+| Function | A | B | Product | Device |
+|---|---|---|---|---|
+| `bf16_gemm_nt` | `[M,K]` | `[N,K]` | `a @ b.T` | 810E, M890 |
+| `bf16_gemm_nn` | `[M,K]` | `[K,N]` | `a @ b` | M890 |
+| `bf16_gemm_tn` | `[K,M]` | `[K,N]` | `a.T @ b` | M890 |
+| `bf16_gemm_tt` | `[K,M]` | `[N,K]` | `a.T @ b.T` | M890 |
+
+As in [upstream DeepGEMM at 891d57b](https://github.com/deepseek-ai/DeepGEMM/blob/891d57b4db1071624b5c8fa0d1e51cb317fa709f/csrc/apis/gemm.hpp#L367-L425),
+NN, TN and TT pass transpose views to NT. For example, `bf16_gemm_tn(x, dy, d)`
+and `bf16_gemm_nt(x.T, dy.T, d)` compute the same weight gradient.
+On M890 each input may be contiguous or a transpose of a contiguous matrix.
+NT uses the strides to select the physical layout. The kernel reads it directly,
+including partial tiles. PPU AIU requires packed rows, so padded or broadcast
+input matrices are unsupported.
+
+The PPU extension accepts `compiled_dims` for compatibility (`"nk"` for NT/NN,
+`"mn"` for TN/TT). It does not specialize on this argument. An optional
+`configs` tuple follows it.
+
+810E supports only `bf16_gemm_nt` with contiguous inputs. NN, TN and TT
+raise a host error even when their inputs are transpose views.
+GEMV/Direct paths cover narrow and partial outputs. Tiled paths require
+`K>=64`, `K%32=0` and aligned inputs.
 N=1 GEMV requires `K%8=0` and 16-byte-aligned inputs.
 
-Use `deep_gemm.bf16_gemm_nt(a, b, d, c=c)` for optional accumulation.
-C must match D's shape, dtype and device; C/D must be disjoint or exactly aliased
-with identical strides. The product and C are added in FP32 before output conversion.
-All tensors must be on the current accelerator; D must not overlap A or B.
-Empty outputs are no-ops; K=0 writes C or zero. Compile-only mode preserves C/D.
+All four functions accept an optional `c`. For example, `deep_gemm.bf16_gemm_tn(a, b, d, c=d)`
+accumulates `a.T @ b` into D. Omit C to overwrite D.
+C must match D's shape, dtype and device. C and D must be disjoint or exactly
+aliased with identical strides. The product and C are added in FP32 before output
+conversion. All tensors must be on the current accelerator. D must not overlap
+A or B. Lazy negative views of A, B and C are resolved before use. D cannot
+be a lazy negative view. Empty outputs are no-ops. K=0 writes C or zero.
+Compile-only mode preserves C and D, including their PyTorch version counters.
 
-810E `configs` are `(num_sms, BM, BN, BK, WM, WN, stages, (0, 0, 0))`.
+Use `configs=(num_sms, BM, BN, BK, WM, WN, stages, (0, 0, 0))` to force a tile.
+On M890 the physical NN, TN and TT layouts use a heuristic and skip the NT tuning table.
+For these three layouts, explicit BM and BN must be at most 512 and divisible
+by WM and WN respectively. Both warp dimensions must be positive multiples
+of 16. BK and the contiguous tile widths (BM for TN/TT and BN for NN/TN)
+must be 32 or a multiple of 64, up to 512. Use 2–8 stages and stay within
+the configured CU count, thread and shared memory limits.
+
+On 810E, the following additional restrictions apply.
 Explicit/LUT tiles require a 16-byte-aligned product output and N divisible by
 8 (BF16) or 4 (FP32); with C, this applies to the internal FP32 product.
 Unsupported inputs/configurations raise host errors; see [810E checkin cases](tests/checkin/checkin_810e.list).
@@ -929,7 +962,8 @@ For API compatibility with the upstream DeepGEMM, some symbols are exported by `
 - FP8xFP4 M-grouped GEMMs: `m_grouped_fp8_fp4_gemm_nt_contiguous`, `m_grouped_fp8_fp4_gemm_nn_contiguous`, `m_grouped_fp8_fp4_gemm_nt_masked`
 - `fp8_gemm_nt_skip_head_mid`
 
-In addition, the dense GEMM kernels only implement the NT layout. The `nn` / `tn` / `tt` variants (`bf16_gemm_{nn,tn,tt}`, `fp8_gemm_{nn,tn,tt}`) are exposed for naming completeness but raise an error, because non-NT layouts are not supported for performance reasons. Use the `acblaslt_gemm_{nt, nn, tn, tt}` fallback if a non-NT layout is required.
+Dense FP8 GEMM supports only NT. The `fp8_gemm_{nn,tn,tt}` entry points raise
+an error. For dense BF16, see [supported layouts by device](#normal-dense-gemms-non-grouped).
 
 #### Utilities
 

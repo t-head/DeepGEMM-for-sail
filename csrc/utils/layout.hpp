@@ -40,8 +40,8 @@ static bool fp8_requires_k_major() {
 }
 
 // Tensor utils
-// D must be contiguous. Input can be contiguous or rank-2 with unit column
-// stride (padded/broadcast rows are allowed).
+// D must be contiguous. Input can be packed in either order or rank-2
+// with unit column stride (padded/broadcast rows are allowed).
 // Compare absolute addresses so separately imported DLPack storage is covered.
 static bool is_contiguous_output_disjoint(const torch::Tensor& d, const torch::Tensor& input) {
     if (!d.numel() || !input.numel() || d.device() != input.device()) return true;
@@ -49,7 +49,7 @@ static bool is_contiguous_output_disjoint(const torch::Tensor& d, const torch::T
     const uintptr_t db = reinterpret_cast<uintptr_t>(d.data_ptr());
     const uintptr_t ib = reinterpret_cast<uintptr_t>(input.data_ptr());
     const uint64_t limit = std::numeric_limits<uintptr_t>::max();
-    if (input.is_contiguous()) {
+    if (input.is_non_overlapping_and_dense()) {
         if (d.nbytes() > limit - db || input.nbytes() > limit - ib) return false;
         return db + d.nbytes() <= ib || ib + input.nbytes() <= db;
     }

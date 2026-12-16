@@ -102,6 +102,8 @@ int bf16_checks() {
     CHECK_BF16(overlap_prologue, true);
     CHECK_BF16(b_cache_policy, 3);
     CHECK_BF16(nonpersistent, true);
+    CHECK_BF16(layout.a_m_major, true);
+    CHECK_BF16(layout.b_n_major, true);
     CHECK_BF16(gemm_type, "MGroupedContiguous");
 #undef CHECK_BF16
     count += check_change<Runtime>(args, [](auto& a) {

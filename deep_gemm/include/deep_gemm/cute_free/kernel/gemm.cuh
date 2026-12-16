@@ -82,7 +82,7 @@ struct GemmKernel {
 
   // The bounds-checked N-tail store keeps its original C release schedule.
   static constexpr bool kReleaseCBeforeReuse = kCanStageC && !NonPersistent &&
-      std::is_same_v<ElementOutput, cutlass::bfloat16_t> && Epilogue::kIsAlignedN;
+      cutlass::platform::is_same_v<ElementOutput, cutlass::bfloat16_t> && Epilogue::kIsAlignedN;
 
   // Collective mainloop assembled from the injected copy / mma atoms.
   using Mainloop = mainloop::Mainloop<
