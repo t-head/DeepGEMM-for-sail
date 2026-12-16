@@ -2,6 +2,8 @@
 
 #include <type_traits>
 #include <deep_gemm/common/api_builtin.cuh>
+#include <cute/arch/copy.hpp>
+#include <cutlass/arch/barrier.h>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/utils.cuh>
 #include <deep_gemm/common/exception.cuh>
@@ -44,7 +46,8 @@ struct FP4PagedArguments {
 template <typename ElementQK, typename ElementAcc, typename ElementLogits, typename ElementWeights, uint32_t kNextN, uint32_t kNumHeads,
           uint32_t kHeadDim, uint32_t PAGE_KV, uint32_t SPLIT_KV, uint32_t BLOCK_KV, uint32_t WARP_KV,
           uint32_t kNumQStages, uint32_t kNumKVStages,
-          bool SPLIT_MBLOCK, uint32_t kScaleMode = deep_gemm::kScaleModeWeights, bool kGrouped = false, typename TableOffset = uint32_t>
+          bool SPLIT_MBLOCK, uint32_t kScaleMode = deep_gemm::kScaleModeWeights, bool kGrouped = false, typename TableOffset = uint32_t,
+          bool TuneWindows = false, uint32_t PrefetchMaxQSpan = 0>
 class PPUPagedMqaLogitsFP4 {
 public:
     static_assert(cute::is_same_v<ElementLogits, __ppu_bfloat16>, "FP4 paged MQA requires BF16 output");
@@ -56,6 +59,7 @@ public:
                   "FP4 paged MQA supports weighted or unity-scale AVG mode");
     // Grouped Q stage 0 caches scales; later stages read them from global memory.
     static constexpr uint32_t kSharedQScaleStages = kGrouped ? 1 : kNumQStages;
+    static constexpr bool kDirectGroupedWeights = kGrouped && kNumHeads == 32 && kNumQStages == 1;
     static_assert(!kGrouped || kNextN * kNumHeads == 128, "Invalid grouped Q geometry");
     static constexpr bool kIsAvg = kScaleMode == deep_gemm::kScaleModeUnity;
     static_assert(!kIsAvg || kNumHeads == 4 || kNumHeads == 8, "FP4 paged AVG requires 4 or 8 heads");
@@ -130,6 +134,26 @@ public:
     using SmemLayoutB =
         decltype(tile_to_shape(SmemLayoutAtomB{}, Shape<Int<BLOCK_N>, Int<BLOCK_K>, Int<kNumQStages>>{}));
 
+    // Packed K bytes precede page-local scales. P128 shares one 8704-byte
+    // page between the two 64-row math groups; P64 copies each 4352-byte page.
+    static constexpr bool kShortTile = kDirectGroupedWeights && SPLIT_MBLOCK && BLOCK_KV == 64 && WARP_KV == 64 &&
+        (PAGE_KV == 64 || PAGE_KV == 128) && (SPLIT_KV == PAGE_KV || SPLIT_KV == 128);
+    static constexpr bool kCombinedPageCopy = kShortTile && SPLIT_KV == 128 && (PAGE_KV == 128 || kNumKVStages == 4);
+    static constexpr bool kCombinedP128PageCopy = kCombinedPageCopy && PAGE_KV == 128;
+    static constexpr int kRawPageBytes = (kCombinedP128PageCopy ? PAGE_KV : BLOCK_M) * (BLOCK_K + sizeof(uint32_t));
+    static constexpr int kRawCopyRows = kRawPageBytes / BLOCK_K;
+    static_assert(!kCombinedP128PageCopy || (kRawPageBytes == 8704 && kRawPageBytes % 512 == 0));
+    using RawPageOperand = cutlass::gemm::config::DefaultGemm_AIU_Operand<
+        cutlass::arch::PPU0015, uint8_t, false, Int<kRawCopyRows>, Int<64>, false, 0, true>;
+    using TaskSmemLayoutA = cute::conditional_t<kCombinedPageCopy,
+        Layout<Shape<Int<BLOCK_M>, Int<BLOCK_K>, Int<kNumKVStages>, Int<kNumMathWarpGroups>>,
+               Stride<_1, Int<BLOCK_M>, Int<kRawPageBytes>,
+                      Int<kCombinedP128PageCopy ? BLOCK_M * BLOCK_K : kRawPageBytes * kNumKVStages>>>,
+        SmemLayoutA>;
+    using TaskSmemCopyAtomA = cute::conditional_t<kCombinedPageCopy,
+        Copy_Atom<PPU0015_TSM_LD_SWZL_SmemStageStride<ElementQK, BLOCK_M, BLOCK_K, false, false, kRawPageBytes>, ElementQK>,
+        SmemCopyAtomA>;
+
     // ===========================================================================
     // FP4 Scale (SFA/SFB) gmem tiled copy — async copy, no pre-rearrangement
     // ===========================================================================
@@ -171,7 +195,7 @@ public:
     MQA_DEFINE_FP4_S2R_LAYOUTS(WarpOnM, MmaIterM, kNumKVStages, BLOCK_M,
                                WarpOnN, MmaIterN, kNumQStages, BLOCK_N)
     // The scale copy packs four MMA-block selector slots per warp. Narrow
-    // AVG warps consume fewer slots; repeat their valid scales in the unused
+    // warps consume fewer slots; repeat their valid scales in the unused
     // slots instead of reading past the warp's scale rows (or the allocation).
     template <int WarpCount, int MmaIters, int Stages, int Rows>
     using AvgSFTransLayout = Layout<
@@ -185,20 +209,31 @@ public:
         Copy_Atom<UniversalCopy<WeightCopyAtomType>, ElementWeights>{},
         Layout<Shape<Shape<_4, Int<WarpOnN>>, _1>, Stride<Stride<_1, _4>, _1>>{}, Layout<Shape<_2, _1>>{}));
 
-    static_assert(kNumQStages <= 2 && kNumKVStages >= 3, "invalid pipeline stages");
+    static_assert(kNumQStages <= 2 && (kNumKVStages >= 3 ||
+                  (kNumKVStages == 2 && kShortTile)), "invalid pipeline stages");
 
     // Kernel level shared memory storage
-    struct SharedStorage {
+    struct SplitPages {
         cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutA>> smem_k;       // KV packed FP4
         cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutB>> smem_q;       // Q packed FP4
         cute::array_aligned<uint32_t, cute::cosize_v<SmemLayoutSFA>> smem_k_sf;   // KV e8m0 scales (uint32_t)
+    };
+    struct PackedPages {
+        cute::array_aligned<ElementQK, kRawPageBytes * kNumKVStages *
+                                      (kCombinedP128PageCopy ? 1 : kNumMathWarpGroups)> smem_k;
+        cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutB>> smem_q;
+    };
+    static_assert(!kCombinedPageCopy || sizeof(PackedPages) == sizeof(SplitPages));
+    static_assert(!kDirectGroupedWeights || (MmaIterN == 2 && WarpOnN == 4));
+    struct SharedStorage : cute::conditional_t<kCombinedPageCopy, PackedPages, SplitPages> {
         // Only the first grouped Q stage caches scales; later stages load
-        // them directly. The current H32/H64 shared-memory footprints allow
-        // at most five/three CTAs respectively; actual residency also depends
-        // on the other kernel resources.
+        // them directly.
         cute::array_aligned<uint32_t, kGrouped ? BLOCK_N * kSharedQScaleStages
                                              : cute::cosize_v<SmemLayoutSFB>> smem_q_sf;
-        cute::array_aligned<ElementWeights, cute::cosize_v<SmemLayoutWeight>> smem_weight;
+        // A 16-byte placeholder retains alignment. H32/SQ1 loads weights
+        // directly with the original paired copy layout and conversion.
+        cute::array_aligned<ElementWeights, kDirectGroupedWeights ? 16 / sizeof(ElementWeights)
+                                                                : cute::cosize_v<SmemLayoutWeight>> smem_weight;
     };
     static constexpr int SharedStorageSize = sizeof(SharedStorage);
 
@@ -214,6 +249,7 @@ public:
     GmemTiledCopySFA gmem_tiled_copy_SFA;
     GmemTiledCopySFB gmem_tiled_copy_SFB;
     GmemTiledCopyWeight gmem_tiled_copy_weight;
+    AiuDesc raw_page_desc;
     using StrideAB = Stride<Int<BLOCK_K>, _1>;
     using StrideSFA = Stride<Int<BLOCK_M>, _1>;
     using StrideSFB = Stride<Int<BLOCK_N>, _1>;
@@ -236,6 +272,8 @@ public:
             nullptr, 1, BLOCK_N, StrideSFB{});
         gmem_tiled_copy_weight.desc_.template init<ElementWeights, false, get<0>(TilerWeight{}), get<1>(TilerWeight{})>(
             nullptr, 1, BLOCK_N, StrideSFB{});
+        if constexpr (kCombinedPageCopy)
+            raw_page_desc.template init<uint8_t, false, kRawCopyRows, 64>(nullptr, kRawCopyRows, 64, Stride<_64, _1>{});
         if constexpr (kIsAvg) {
             // Pad an incomplete final query group to the MMA tile. AIU fills
             // the remaining Q heads and scale words with zero.
@@ -291,14 +329,20 @@ public:
         constexpr uint32_t kFixedQSpan = QSpan::value;
         constexpr bool kReuseRequest = ReuseKV::value;
         constexpr bool kTensorHeadReduction = kGrouped && SPLIT_MBLOCK;
-        constexpr bool kH32TensorEpilogue = kTensorHeadReduction && kNumHeads == 32;
+        constexpr bool kPreloadNextM = kTensorHeadReduction && !kDirectGroupedWeights;
         constexpr uint32_t kRequestValid0 = Valid0::value, kRequestValid1 = Valid1::value;
         constexpr bool kStaticRequest = kRequestValid0 != 0;
-        // A full single Q block stays read-only while each group streams its own KV.
+        // Repacked 1+4, 2+1 and 2+4 windows have no spare warp
+        // stealing slot 3. Issue and recycle their four pages in order.
+        constexpr bool kLinearSlots = TuneWindows && PrefetchMaxQSpan != 0 &&
+            (kRequestValid0 == 1 || kRequestValid0 == 2);
+        // The short P128 pipelines share a page and finish every step
+        // together, including the last read before the next task overwrites Q.
         constexpr bool kIndependentFullQGroups = kGrouped && kNumHeads == 32 &&
-            kFixedQSpan == kNextN && !kReuseRequest && !WarpInterleaving;
+            kFixedQSpan == kNextN && !kReuseRequest && !WarpInterleaving && !kCombinedP128PageCopy;
         // A singleton uses pairs of Q-axis warps for the two M halves. This
-        // needs two KV chunks per pipeline step, leaving a second shared stage.
+        // needs two KV chunks per step. A two-slot pipeline must finish
+        // reading both before it stages the next pair.
         constexpr bool FoldSingleQ = kGrouped && !kReuseRequest && kFixedQSpan == 1 &&
             kNextN == 4 && kNumHeads == 32 && WARP_M == 64 && SPLIT_MBLOCK;
         constexpr int StorageQSpan = FoldSingleQ ? 2 : kFixedQSpan;
@@ -334,7 +378,7 @@ public:
 
         // 4D KV smem: (BLOCK_M, BLOCK_K, kNumKVStages, kNumMathWarpGroups)
         // Slice by warp_group_idx to get this warp_group's 3D region: (BLOCK_M, BLOCK_K, kNumKVStages)
-        Tensor sA_full = make_tensor(make_smem_ptr(shared_storage.smem_k.data()), SmemLayoutA{}); // 4D
+        Tensor sA_full = make_tensor(make_smem_ptr(shared_storage.smem_k.data()), TaskSmemLayoutA{}); // 4D
         Tensor sA = sA_full(_, _, _, warp_group_idx); // 3D slice for this warp_group
         Tensor sB = make_tensor(make_smem_ptr(shared_storage.smem_q.data()), SmemLayoutB{}); // (BLK_N,BLK_K,PIPE)
         // Partition the copying of A and B tiles across the threads (use local_thread_idx for 128-thread group)
@@ -347,7 +391,13 @@ public:
 
         // 4D SFA smem: (_1, BLOCK_M, kNumKVStages, kNumMathWarpGroups)
         // Slice by warp_group_idx to get this warp_group's 3D region
-        Tensor sSFA_full = make_tensor(make_smem_ptr(shared_storage.smem_k_sf.data()), SmemLayoutSFA{}); // 4D
+        auto scale_base = [&]() {
+            if constexpr (kCombinedPageCopy)
+                return reinterpret_cast<uint32_t*>(shared_storage.smem_k.data() +
+                    (kCombinedP128PageCopy ? PAGE_KV : BLOCK_M) * BLOCK_K);
+            else return shared_storage.smem_k_sf.data();
+        }();
+        Tensor sSFA_full = make_tensor(make_smem_ptr(scale_base), SmemLayoutSFA{}); // 4D
         Tensor sSFA = sSFA_full(_, _, _, warp_group_idx); // 3D slice for this warp_group
         Tensor sSFB = make_tensor(make_smem_ptr(shared_storage.smem_q_sf.data()), SmemLayoutSFB{});
         Tensor sW = make_tensor(make_smem_ptr(shared_storage.smem_weight.data()), SmemLayoutWeight{});
@@ -381,7 +431,7 @@ public:
         CUTE_STATIC_ASSERT_V(size<1>(tCrB) == size<2>(accum));
         CUTE_STATIC_ASSERT_V(size<2>(tCrA) == size<2>(tCrB));
 
-        auto smem_tiled_copy_A = make_tiled_copy_A(SmemCopyAtomA{}, tiled_mma);
+        auto smem_tiled_copy_A = make_tiled_copy_A(TaskSmemCopyAtomA{}, tiled_mma);
         auto smem_thr_copy_A = smem_tiled_copy_A.get_thread_slice(local_warp_idx * 32);
         Tensor tCsA = smem_thr_copy_A.partition_S(make_mix_tensor_like(sA));
         Tensor tCrA_copy_view = smem_thr_copy_A.retile_D(tCrA);
@@ -396,10 +446,27 @@ public:
         CUTE_STATIC_ASSERT_V(size<2>(tCsB) == size<2>(tCrB_copy_view));
 
         // SFA s2r: recast smem as uint16_t, then apply transposed layout for MMA consumption
-        Tensor sSFAUint16 = recast<uint16_t>(sSFA);
-        using SFATransLayout = cute::conditional_t<kIsAvg,
-            AvgSFTransLayout<WarpOnM, MmaIterM, kNumKVStages, BLOCK_M>, sSFATransLayout>;
-        Tensor sSFATrans = make_tensor(sSFAUint16.data(), SFATransLayout{});
+        auto scale_tile = [&](int slot) {
+            if constexpr (kCombinedPageCopy) {
+                // The scale tail occupies four (P64) or eight (P128) rows.
+                // Swizzle the group offset too when two groups share a page.
+                constexpr int group_stride = kCombinedP128PageCopy ? BLOCK_M * 2 : kRawPageBytes / 2 * kNumKVStages;
+                using ScaleLayout = Layout<
+                    Shape<Shape<Int<WarpOnM>, Int<MmaIterM>>, Shape<_2, _8, _2>,
+                          Int<kNumKVStages>, Int<kNumMathWarpGroups>>,
+                    Stride<Stride<Int<MmaIterM * 32>, _32>, Stride<_16, _2, _1>,
+                           Int<kRawPageBytes / 2>, Int<group_stride>>>;
+                auto layout = composition(Swizzle<kCombinedP128PageCopy ? 2 : 1, 3, 3>{}, ScaleLayout{});
+                auto full = make_tensor(make_smem_ptr(reinterpret_cast<uint16_t*>(scale_base)), layout);
+                return full(_, _, _, slot);
+            } else {
+                using SFATransLayout = cute::conditional_t<kIsAvg,
+                    AvgSFTransLayout<WarpOnM, MmaIterM, kNumKVStages, BLOCK_M>, sSFATransLayout>;
+                auto sf = recast<uint16_t>(sSFA_full(_, _, _, slot));
+                return make_tensor(sf.data(), SFATransLayout{});
+            }
+        };
+        auto sSFATrans = scale_tile(warp_group_idx);
 
         SmemTiledCopySFA smem_tiled_copy_SFA;
         auto smem_thr_copy_SFA = smem_tiled_copy_SFA.get_slice(warp_m_idx * 32 + lane_idx);
@@ -446,7 +513,11 @@ public:
             else if constexpr (kGrouped) return kNextN / deep_gemm::fp4_varlen_q_span<kNextN>(first.valid_q);
             else return 1u;
         }();
-        const uint32_t pipeline_depth = kNumKVStages / request_pack;
+        // Keep two steps in flight on P128. A full Q tile consumes one
+        // page per step, while packed rows consume two and need all four slots.
+        constexpr bool kPagePair = kCombinedP128PageCopy && kFixedQSpan == 4 && !kReuseRequest;
+        constexpr int Stages = kPagePair ? 2 : kNumKVStages;
+        const uint32_t pipeline_depth = Stages / request_pack;
         auto next_q_idx = [&](QIndex q) {
             if constexpr (kGrouped) return scheduler.next_q(q);
             else return q + 1;
@@ -510,7 +581,8 @@ public:
             copy_aiu(gmem_tiled_copy_B, tBgB(_, _, _, 0), tBsB(_, _, _, smem_pipe_write_q), warp_idx);
             if constexpr (kGrouped) {
                 tWgW.data() = tWgW_base.data() + q_offset;
-                copy_aiu(gmem_tiled_copy_weight, tWgW(_, _, _, 0), tWsW(_, _, _, smem_pipe_write_q), warp_idx);
+                if constexpr (!kDirectGroupedWeights)
+                    copy_aiu(gmem_tiled_copy_weight, tWgW(_, _, _, 0), tWsW(_, _, _, smem_pipe_write_q), warp_idx);
                 if (smem_pipe_write_q == 0)
                     copy_aiu(gmem_tiled_copy_SFB, tSFBgSFB(_, _, _, 0), tSFBsSFB(_, _, _, 0), warp_idx);
             } else if constexpr (kIsAvg) {
@@ -545,6 +617,20 @@ public:
             }
         };
         const auto* request_table = params.block_table + first.table_row * params.block_table_stride;
+        // Warm the first line of each upcoming page from the last warp.
+        // Packed spans consume two pages per step. Reuse windows stream
+        // four at once. Neither path may follow a page past its KV split.
+        auto prefetch_pages = [&](uint32_t kv, auto count) {
+            constexpr uint32_t Pages = decltype(count)::value;
+            constexpr uint32_t Lookahead = kCombinedP128PageCopy ? 2 : Pages;
+            static_assert(Pages == 1 || Pages == 2 || Pages == 4);
+            const uint32_t next = kv + (Lookahead + (lane_idx & (Pages - 1))) * kNumMathWarpGroups;
+            if (thread_idx >= MaxThreadsPerBlock - Pages && next < kv_end) {
+                const uint32_t page = __ldg(request_table + next / kNumMathWarpGroups);
+                const auto* addr = params.ptr_k + uint64_t(page) * params.kv_cache_stride_bytes;
+                cute::prefetch(addr);
+            }
+        };
         auto load_kv_g2s = [&](QIndex q_key, uint32_t kv_idx) {
             const uint32_t q_idx = uint32_t(q_key);
             const uint32_t table_row = kGrouped ? issued_table_row : q_idx;
@@ -558,7 +644,16 @@ public:
                 local_warp_idx & (q_span * WarpOnM - 1) : local_warp_idx;
             auto target_k = gmem_thr_copy_A.partition_D(sA_full(_, _, _, kv_slot));
             auto target_sf = gmem_thr_copy_SFA.partition_D(sSFA_full(_, _, _, kv_slot));
-            if constexpr (PAGE_KV >= BLOCK_KV) {
+            if constexpr (kCombinedPageCopy) {
+                const uint32_t token = kv_idx * BLOCK_KV;
+                const uint32_t physical_page = __ldg(block_table + token / PAGE_KV);
+                if (issue_warp == 0 && lane_idx == 0 && (!kCombinedP128PageCopy || warp_group_idx == 0)) {
+                    auto* dst = shared_storage.smem_k.data() +
+                        (packed_write_stage + (kCombinedP128PageCopy ? 0 : kv_slot * kNumKVStages)) * kRawPageBytes;
+                    const auto* src = params.ptr_k + static_cast<uint64_t>(physical_page) * params.kv_cache_stride_bytes;
+                    RawPageOperand::CopyInst::copy(dst, src, raw_page_desc, 0, 0, 0);
+                }
+            } else if constexpr (PAGE_KV >= BLOCK_KV) {
                 if constexpr (kReuseRequest) {
                     if (local_warp_idx != 0 || lane_idx != 0) return;
                     issue_warp = 0;
@@ -640,7 +735,10 @@ public:
             copy(smem_tiled_copy_B, q_source(_, _, _, smem_pipe_read_q), tCrB_copy_view);
             if constexpr (kGrouped) {
                 if (smem_pipe_read_q == 0) {
-                    copy(smem_tiled_copy_SFB, sf_source(_, _, _, 0), tCrSFB_copy_view);
+                    // Unused selectors in the last Q lane can point beyond the scale tile.
+                    if (!kDirectGroupedWeights || q_lane != WarpOnN - 1 || (lane_idx & 3) < MmaIterN)
+                        copy(smem_tiled_copy_SFB, sf_source(_, _, _, 0), tCrSFB_copy_view);
+                    else clear(tCrSFB_copy_view);
                 } else {
                     auto ptr = reinterpret_cast<const uint16_t*>(params.q_sf + source_q * kNumHeads);
                     // Repeat unused MMA selectors within each query's scale rows.
@@ -655,7 +753,25 @@ public:
                 copy(smem_tiled_copy_SFB, sf_source(_, _, _, smem_pipe_read_q), tCrSFB_copy_view);
             }
             if constexpr (!kIsAvg) {
-                if constexpr (kGrouped) {
+                if constexpr (kDirectGroupedWeights) {
+                    auto w_copy = smem_tiled_copy_weights.get_slice(q_lane * 4 + lane_idx % 4);
+                    auto global = make_tensor(make_gmem_ptr(params.weights + source_q * kNumHeads), sWCopyLayout{});
+                    auto w_source = w_copy.partition_S(global);
+                    if (output_valid_cached) {
+                        auto source = w_source(_, _, _, 0);
+                        if ((reinterpret_cast<uintptr_t>(params.weights) & (sizeof(WeightCopyAtomType) - 1)) == 0) {
+                            copy(smem_tiled_copy_weights, source, tCrW_copy_view);
+                        } else {
+                            // Contiguous BF16 views may start at a two-byte offset.
+                            CUTE_STATIC_ASSERT_V(size(source) == size(tCrW_copy_view));
+                            for_each(make_int_sequence<size(source)>{}, [&](auto i) {
+                                tCrW_copy_view(i) = source(i);
+                            });
+                        }
+                    } else clear(tCrW_copy_view);
+                    deep_gemm::load_weights_from_copy_view<ElementWeights, ElementLogits>(
+                        tCrW_copy_view, weights, elem_weights);
+                } else if constexpr (kGrouped) {
                     deep_gemm::load_weights_from_smem_ld_shared<ElementWeights, ElementLogits, WARP_N>(
                         sW(_, _, smem_pipe_read_q), weights, lane_idx, q_lane);
                 } else {
@@ -693,12 +809,21 @@ public:
             if (scheduler.fetch_next_task(q_idx, kv_idx_base, num_kv)) {
                 if constexpr (!kReuseRequest) { if (load_q) load_q_g2s(q_idx); }
                 prepare_kv_task(q_idx);
-                uint32_t actual_kv = kv_idx_base + warp_group_idx;
-                if constexpr (kGrouped) {
-                    actual_kv += (warp_n_idx >> issued_q_shift) * kNumMathWarpGroups;
+                if constexpr (PrefetchMaxQSpan && !kReuseRequest && kFixedQSpan <= PrefetchMaxQSpan)
+                    prefetch_pages(kv_idx_base, Int<kNextN / StorageQSpan>{});
+                if constexpr (kCombinedP128PageCopy && kFixedQSpan == kNextN) {
+                    // With pack == 1, fetch_next_task already bounds the
+                    // first half by the request's KV end. The second half
+                    // shares this page and must not issue a separate load.
+                    static_assert(PAGE_KV == kNumMathWarpGroups * BLOCK_KV);
+                    if (warp_group_idx == 0) load_kv_g2s(q_idx, kv_idx_base);
+                } else {
+                    uint32_t actual_kv = kv_idx_base + warp_group_idx;
+                    if constexpr (kGrouped)
+                        actual_kv += (warp_n_idx >> issued_q_shift) * kNumMathWarpGroups;
+                    if (actual_kv < num_kv)
+                        load_kv_g2s(q_idx, actual_kv);
                 }
-                if (actual_kv < num_kv)
-                    load_kv_g2s(q_idx, actual_kv);
             }
             if constexpr (!kGrouped) kv_idx_array[smem_pipe_write_kv] = kv_idx_base;
             smem_pipe_write_kv = (smem_pipe_write_kv + 1) % (kGrouped ? pipeline_depth : kNumKVStages);
@@ -713,9 +838,19 @@ public:
         };
 
         auto load_kv_sfa_s2r_group = [&](int group) {
-            auto sf = recast<uint16_t>(sSFA_full(_, _, _, read_kv_slot_cached));
-            auto source = smem_thr_copy_SFA.partition_S(make_tensor(sf.data(), SFATransLayout{}));
-            deep_gemm::load_fp4_kv_scale_group<InstM / 2>(source, tCrSFA, group, kv_stage());
+            auto source = smem_thr_copy_SFA.partition_S(scale_tile(read_kv_slot_cached));
+            if constexpr (kCombinedP128PageCopy) {
+                // Logical rows eight tokens apart differ in byte bit 5.
+                // Swizzle2 may already set this bit on the second half-page;
+                // flipping it preserves the page-local SF address in both halves.
+                const auto* row = reinterpret_cast<const uint32_t*>(&source(0, group, 0, kv_stage()));
+                const uint32_t low = row[0];
+                const uint32_t high = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(row) ^ 32u);
+                tCrSFA(0, group, 0) = __byte_perm(low, high, 0x5410);
+                tCrSFA(0, group, 1) = __byte_perm(low, high, 0x7632);
+            } else {
+                deep_gemm::load_fp4_kv_scale_group<InstM / 2>(source, tCrSFA, group, kv_stage());
+            }
         };
 
         // Load all M blocks for one K half. The first half loads scales for both.
@@ -848,25 +983,32 @@ public:
             }
         };
 
+        constexpr bool kWideReduction = kDirectGroupedWeights || kNumHeads == 64;
+        // Outside the multi-window pipeline, let adjacent lanes store both
+        // columns. The vector reduction needs the original XOR-2 lane pairing.
+        constexpr bool kColumnFirst = kTensorHeadReduction && !TuneWindows;
         auto reduce_grouped_mblock = [&](auto m) {
             if constexpr (kTensorHeadReduction) {
                 using HeadMma = PPU0015_16x8x16_BF16BF16BF16BF16_TN;
                 uint32_t lo = 0, hi = 0;
-                for_each(make_int_sequence<size<2>(accum)>{}, [&](auto n) {
-                    // The FP4 accumulator layout matches operand A of this MMA.
-                    uint32_t scores[4];
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        scores[i] = deep_gemm::tix::cvt_rte_bf16x2_f32_relu(
-                            accum(2 * i + 1, m, n), accum(2 * i, m, n));
+                // H64 and single-stage H32 convert all head fragments before
+                // the first MMA. Keep the same BF16 accumulation order.
+                constexpr int kTransforms = kWideReduction ? 4 * size<2>(accum) : 4;
+                uint32_t scores[kTransforms];
+                if constexpr (kWideReduction) {
+                    deep_gemm::cvt_accum_to_bf16x2_buf<kTransforms>(accum, m, scores);
                     __ppu_sched_bound();
-                    const auto weight0 = column_weights[2 * n];
-                    const auto weight1 = column_weights[2 * n + 1];
-                    // Operand B replicates the head weights for each output column.
-                    HeadMma::fma(lo, hi, scores[0], scores[1], scores[2], scores[3],
-                                 weight0, weight1, lo, hi);
+                }
+                for_each(make_int_sequence<size<2>(accum)>{}, [&](auto n) {
+                    if constexpr (!kWideReduction) {
+                        deep_gemm::cvt_accum_to_bf16x2_buf<4>(accum, m, scores, n);
+                        __ppu_sched_bound();
+                    }
+                    const auto* a = scores + (kWideReduction ? 4 * n : 0);
+                    HeadMma::fma(lo, hi, a[0], a[1], a[2], a[3],
+                                 column_weights[2 * n], column_weights[2 * n + 1], lo, hi);
                 });
-                const uint32_t value = (lane_idx & 2) ? hi : lo;
+                const uint32_t value = (kColumnFirst ? r_mine : (lane_idx & 2)) ? hi : lo;
                 return DG_LOW2BF16(reinterpret_cast<const __ppu_bfloat162&>(value));
             } else {
                 constexpr int Transforms = 4 * size<2>(accum);
@@ -903,10 +1045,9 @@ public:
             }
             const uint32_t base_column = kv * BLOCK_KV + warp_offset;
             const bool full = base_column + WARP_M <= output_context_cached;
-            // Assign one M block to each lane parity. The tensor reduction
-            // already has the full sum, while the vector path needs XOR 2.
-            const auto partial = r_mine ? high : low;
-            const bool high_column = lane_idx & 2;
+            const bool second_m = kColumnFirst ? (lane_idx & 2) : r_mine;
+            const bool high_column = kColumnFirst ? r_mine : (lane_idx & 2);
+            const auto partial = second_m ? high : low;
             const auto value = [&]() {
                 if constexpr (kTensorHeadReduction) {
                     return partial;
@@ -917,9 +1058,10 @@ public:
                     return high_column ? DG_HIGH2BF16(packed) : DG_LOW2BF16(packed);
                 }
             }();
-            const uint32_t column = base_column + (2 * pair + r_mine) * InstM +
+            const uint32_t column = base_column + (2 * pair + second_m) * InstM +
                 (high_column ? v_1_offset : v_0_offset);
-            if constexpr (kTensorHeadReduction) {
+            if constexpr (kTensorHeadReduction && !kDirectGroupedWeights &&
+                          !(PrefetchMaxQSpan != 0 && TuneWindows && !kReuseRequest && kFixedQSpan == 4)) {
                 // Stream logits through L2 and keep out-of-context lanes masked.
                 const uint32_t bits = reinterpret_cast<const uint16_t&>(value);
                 const uintptr_t dst = reinterpret_cast<uintptr_t>(output_base_cached) + sizeof(ElementLogits) * uint64_t(column);
@@ -929,6 +1071,7 @@ public:
                              "@p ppu.st.global.cg.b16 [%0], %1; }\n"
                              :: "l"(dst), "r"(bits), "r"(column), "r"(limit) : "memory");
             } else {
+                if (!output_valid_cached) return;
                 if (full) output_base_cached[column] = value;
                 else if (column < output_context_cached) output_base_cached[column] = value;
             }
@@ -957,9 +1100,10 @@ public:
         }
         if constexpr (kReuseRequest) {
             issue_request_kv(kv_begin, 0);
-            issue_request_kv(kv_begin + 3 * kNumMathWarpGroups, 3);
+            if constexpr (!kLinearSlots) issue_request_kv(kv_begin + 3 * kNumMathWarpGroups, 3);
             issue_request_kv(kv_begin + kNumMathWarpGroups, 1);
             issue_request_kv(kv_begin + 2 * kNumMathWarpGroups, 2);
+            if constexpr (kLinearSlots) issue_request_kv(kv_begin + 3 * kNumMathWarpGroups, 3);
         } else {
             for (int i = 0; i < (pipeline_depth == 1 ? 1 : pipeline_depth - 1); i++)
                 load_next_qk_g2s(i == 0);
@@ -967,8 +1111,13 @@ public:
         if constexpr (kGrouped) kv_idx_base = kv_begin;
         else kv_idx_base = kv_idx_array[0];
         if constexpr (kGrouped) q_idx = only_q;
+        // Fixed two-tile windows can read the output row's own length.
+        // Keep the distributed lookup for a three-row trailing tile, whose
+        // spare warp changes rows as it consumes the cluster.
+        constexpr bool kDirectLength = TuneWindows && kStaticRequest &&
+            kRequestValid1 != 0 && kRequestValid1 != 3;
         uint32_t warp_context_lens = 0;
-        if constexpr (kReuseRequest && kNumHeads == 32) {
+        if constexpr (kReuseRequest && kNumHeads == 32 && !kDirectLength) {
             // Distribute the two Q blocks' context lengths across warp lanes.
             // Every warp may consume a different Q when remapping a partial block.
             const uint32_t index = lane_idx % (2 * kNextN);
@@ -980,7 +1129,7 @@ public:
         // wait AIU Q and first K
         if constexpr (kGrouped) {
             if constexpr (kFixedQSpan != 0) {
-                constexpr int Depth = kNumKVStages / (kNextN / StorageQSpan);
+                constexpr int Depth = Stages / (kNextN / StorageQSpan);
                 if constexpr (kReuseRequest) cp_async_wait<kNumKVStages - 2>();
                 else cp_async_wait<(Depth > 1 ? Depth - 2 : 0)>();
             } else cp_async_wait<0>();
@@ -1003,7 +1152,7 @@ public:
                 output_base_cached = params.logits + uint64_t(output_row_cached) * params.logits_stride;
                 kv_group_offset_cached = warp_group_idx + (kReuseRequest ? 0 : warp_n_idx >> q_shift) * kNumMathWarpGroups;
                 read_kv_slot_cached = warp_group_idx;
-                if constexpr (kReuseRequest && kNumHeads == 32) {
+                if constexpr (kReuseRequest && kNumHeads == 32 && !kDirectLength) {
                     const uint32_t lane = (q - only_q) * kNextN + q_lane;
                     output_context_cached = __shfl_sync(0xffffffffu, warp_context_lens, lane);
                 } else {
@@ -1056,12 +1205,14 @@ public:
                 constexpr int m_group = M_BLOCK / size<1>(tCrSFA);
                 constexpr int n_group = N_BLOCK / size<1>(tCrSFB);
                 constexpr bool ReusePackedSFA = M_BLOCK == 4 && size<1>(tCrSFA) == 1;
+                constexpr bool StaggerMPairs = kCombinedP128PageCopy && !kReuseRequest &&
+                    kFixedQSpan == 4 && !FoldSingleQ && kNumMathWarpGroups == 2 && M_BLOCK == 4;
                 if constexpr (ReusePackedSFA) load_kv_sfa_s2r_group(0);
-                for_each(make_int_sequence<FoldSingleQ ? 1 : M_BLOCK / 2>{}, [&](auto pair) {
+                auto compute_pair = [&](auto pair) {
                     auto compute_reduce_mblock = [&](auto m_block) {
                         clear(accum);
                         for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
-                            if constexpr (!kH32TensorEpilogue || (kReuseRequest ? m_block == 0 : m_block % 2 == 0))
+                            if constexpr (!kPreloadNextM || (kReuseRequest ? m_block == 0 : m_block % 2 == 0))
                                 load_kv_a_s2r_mblock(k_block, m_block);
                             if constexpr (!ReusePackedSFA && k_block == 0 && m_block % m_group == 0)
                                 load_kv_sfa_s2r_group(m_block / m_group);
@@ -1085,7 +1236,7 @@ public:
                             recycle_kv();
                         // Read the next M block's K operands before issuing
                         // the current block's BF16 head reduction.
-                        if constexpr (kH32TensorEpilogue && (kReuseRequest ? m_block + 1 < M_BLOCK : m_block % 2 == 0)) {
+                        if constexpr (kPreloadNextM && (kReuseRequest ? m_block + 1 < M_BLOCK : m_block % 2 == 0)) {
                             load_kv_a_s2r_mblock(0, m_block + 1);
                             load_kv_a_s2r_mblock(1, m_block + 1);
                         }
@@ -1107,7 +1258,19 @@ public:
                         const auto high = compute_reduce_mblock(Int<2 * pair + 1>{});
                         store_reduced_grouped_pair(actual_kv, pair, low, high);
                     }
-                });
+                };
+                // Stagger independent M pairs across the two groups sharing a page.
+                if constexpr (StaggerMPairs) {
+                    if (warp_group_idx & 1) {
+                        compute_pair(Int<1>{});
+                        compute_pair(Int<0>{});
+                    } else {
+                        compute_pair(Int<0>{});
+                        compute_pair(Int<1>{});
+                    }
+                } else {
+                    for_each(make_int_sequence<FoldSingleQ ? 1 : M_BLOCK / 2>{}, compute_pair);
+                }
             } else { // Interleaved mma and epilogue
                 constexpr int m_group = M_BLOCK / size<1>(tCrSFA);
                 constexpr int n_group = N_BLOCK / size<1>(tCrSFB);
@@ -1139,8 +1302,16 @@ public:
             if constexpr (kReuseRequest) clear(accum);
         };
 
+        // A full Q span streams one page per step, with two physical
+        // stages. Two steps wrap the ring and restore both stage indices.
         auto request_kv_sync = [&]() {
-            if constexpr ((kReuseRequest && kNumQStages == 2) || kIndependentFullQGroups) {
+            if constexpr (kCombinedP128PageCopy && !kPagePair) {
+                __syncthreads();
+            } else if constexpr (kCombinedP128PageCopy) {
+                // Both math groups share this page. AIU waits precede the
+                // ready barrier; recycling follows the final operand read.
+                __ppu_barrier_sync(6, MaxThreadsPerBlock, 0);
+            } else if constexpr ((kReuseRequest && kNumQStages == 2) || kIndependentFullQGroups) {
                 // Barrier IDs 6 and above are assigned per KV warp group.
                 constexpr uint32_t kFirstKvGroupBarrier = 6;
                 // Reuse ready waits explicitly for KV and recycle follows the last MMA.
@@ -1163,6 +1334,11 @@ public:
             const uint32_t source0 = first.source_q;
             uint32_t cluster = kv_begin, rotation = 0;
             while (cluster < kv_end) {
+                // A reuse window advances by a cluster, independent of its Q spans.
+                // A 2+4 window already has enough independent work to
+                // cover the next page loads without extra L2 hints.
+                if constexpr (PrefetchMaxQSpan != 0 && !(kLinearSlots && kRequestValid1 == 4 && kRequestValid0 == 2))
+                    prefetch_pages(cluster, Int<4>{});
                 auto process_q_block = [&](auto qi, auto valid_count, auto blocks) {
                     constexpr bool StaticCount = !std::is_integral_v<decltype(valid_count)>;
                     constexpr uint32_t StaticValid = [&]() {
@@ -1197,7 +1373,9 @@ public:
                         if (uint32_t(qi) == 0) {
                             if (!steal && pack >= 4) cp_async_wait<0>();
                             else if (!steal && pack == 2) {
-                                if (step == 0) cp_async_wait<1>();
+                                // The first step reads slots 0 and 1. In the
+                                // rotating plan slot 3 was issued between them.
+                                if (step == 0) cp_async_wait<kLinearSlots ? 2 : 1>();
                                 else cp_async_wait<0>();
                             } else {
                                 if (step == 0) cp_async_wait<2>();
@@ -1231,7 +1409,7 @@ public:
                                 const uint32_t first_free = steal ? step : step * pack;
                                 for_each_index(free_count, [&](auto i) {
                                     const uint32_t free = first_free + uint32_t(i);
-                                    issue_request_kv(cluster + (4 + ((free + 3) & 3)) * kNumMathWarpGroups,
+                                    issue_request_kv(cluster + (4 + (kLinearSlots ? free : ((free + 3) & 3))) * kNumMathWarpGroups,
                                         (free + rotation) & 3);
                                 });
                             }
@@ -1253,7 +1431,7 @@ public:
                         process_q_block(qi, group_desc(only_q + qi).valid_q, blocks);
                 }
                 cluster += 4 * kNumMathWarpGroups;
-                rotation = (rotation + 1) & 3;
+                if constexpr (!kLinearSlots) rotation = (rotation + 1) & 3;
             }
             cp_async_wait<0>();
             __syncthreads();
@@ -1291,7 +1469,7 @@ public:
             }
             if constexpr (kGrouped) {
                 if constexpr (kFixedQSpan != 0) {
-                    constexpr int Depth = kNumKVStages / (kNextN / StorageQSpan);
+                    constexpr int Depth = Stages / (kNextN / StorageQSpan);
                     cp_async_wait<(Depth > 1 ? Depth - 2 : 0)>();
                 } else cp_async_wait<0>();
             } else cp_async_wait<(kNumKVStages > 1 ? kNumKVStages - 2 : 0)>();
@@ -1312,6 +1490,11 @@ public:
         }
         while (!scheduler.is_last_task(q_idx, kv_idx_base)) {
             mainloop(cute::false_type{});
+            if constexpr (kPagePair) {
+                if (scheduler.is_last_task(q_idx, kv_idx_base))
+                    break;
+                mainloop(cute::false_type{});
+            }
         }
 
         deep_gemm::warp_interleave_end<WarpInterleaving>(warp_group_id, MaxThreadsPerBlock);
@@ -1327,17 +1510,22 @@ public:
 template <typename Q, typename Acc, typename Out, typename W, uint32_t BQ, uint32_t H,
           uint32_t D, uint32_t Page, uint32_t Split, uint32_t BK, uint32_t WK,
           uint32_t SQ, uint32_t SK, bool SplitM, uint32_t Scale,
-          uint32_t WorkersPerCU, typename TableOffset = uint32_t>
+          uint32_t WorkersPerCU, typename TableOffset = uint32_t,
+          bool TuneWindows = false, uint32_t PrefetchMaxQSpan = 0>
 class PPUGroupedPagedMqaLogitsFP4 {
     using Kernel = PPUPagedMqaLogitsFP4<Q, Acc, Out, W, BQ, H, D,
-        Page, Split, BK, WK, SQ, SK, SplitM, Scale, true, TableOffset>;
+        Page, Split, BK, WK, SQ, SK, SplitM, Scale, true, TableOffset, TuneWindows, PrefetchMaxQSpan>;
+    static_assert(!TuneWindows || (H == 32 && Page == 128 && BQ == 4 && SQ == 2 && SK == 4));
+    static_assert(PrefetchMaxQSpan == 0 ||
+                  (H == 32 && Page == 128 && BQ == 4 && Split == Page && BK == 64 &&
+                   (PrefetchMaxQSpan == 2 || PrefetchMaxQSpan == BQ)));
 public:
     using Params = typename Kernel::Params;
     static constexpr int SharedStorageSize = Kernel::SharedStorageSize;
     static constexpr int MaxThreadsPerBlock = Kernel::MaxThreadsPerBlock;
     static constexpr int MinBlocksPerMultiprocessor = WorkersPerCU;
     CUTLASS_DEVICE void operator()(Params const& p, char* smem) {
-        deep_gemm::FP4GroupedPagedScheduler<BQ, Split, BK, WorkersPerCU> scheduler{
+        deep_gemm::FP4GroupedPagedScheduler<BQ, Split, BK, WorkersPerCU, SQ> scheduler{
             reinterpret_cast<const deep_gemm::FP4VarlenCTAStart*>(p.schedule_meta),
             p.indices, p.context_lens, p.batch_size};
         Kernel op;
@@ -1365,8 +1553,26 @@ public:
                 }
                 const uint32_t blocks = count1 ? 2 : 1;
                 auto run_request = [&](auto valid0, auto valid1) {
-                    op.run_task(p, smem, 0, begin, end, blocks,
-                                Int<BQ>{}, cute::true_type{}, valid0, valid1, first, second);
+                    if constexpr (SQ == 1) {
+                        // The single-stage scheduler only supplies one Q block.
+                        static_assert(BQ == 4 && H == 32);
+                        run_single(first, begin, end);
+                    } else if constexpr (decltype(valid0)::value == 3 &&
+                                         ((TuneWindows && (PrefetchMaxQSpan != 0 || decltype(valid1)::value == 3)) ||
+                                          (!TuneWindows && Page == 128 && decltype(valid1)::value == 2))) {
+                        // Within a request, replace 3, 3+2 and 3+3 by 2+1,
+                        // 1+4 and 2+4 so each warp keeps a fixed Q lane.
+                        constexpr int total = 3 + decltype(valid1)::value;
+                        constexpr int right = total == 3 ? 1 : 4;
+                        first.valid_q = total - right;
+                        second.source_q = first.source_q + first.valid_q;
+                        second.valid_q = right;
+                        op.run_task(p, smem, 0, begin, end, 2, Int<BQ>{}, cute::true_type{},
+                                    Int<total - right>{}, Int<right>{}, first, second);
+                    } else {
+                        op.run_task(p, smem, 0, begin, end, blocks,
+                                    Int<BQ>{}, cute::true_type{}, valid0, valid1, first, second);
+                    }
                 };
                 if constexpr (BQ == 4) {
                     if (count0 == 3 && count1 == 0) run_request(Int<3>{}, Int<0>{});

@@ -124,12 +124,15 @@ struct PagedMqaConfig {
     PagedTile tile;
     int next_n, query_tiles, mma_heads;
     bool grouped, is_fp8_h8;
+    bool tune_windows = false;
+    int prefetch_max_q_span = 0;
 
     int block_n() const { return query_tiles * mma_heads; }
 };
 
 struct PagedMetadataConfig {
     int split_kv, num_workers, num_threads, smem_size, block_q;
+    bool sample_windows = false;
 };
 
 // Fixed M890 FP4 DSA grouped plan, resolved on the host and passed to JIT kernels.
@@ -144,8 +147,8 @@ struct FP4PagedVarlenConfig {
     static constexpr bool kSplitMBlock = true;
 
     // Keep eight math warps per CTA for both supported head counts: H32
-    // uses split128, H64 split256. Their shared storage fits five/three
-    // resident blocks respectively; the schedule uses the same block counts.
+    // uses split128, H64 split256. The default tiles fit five/three
+    // resident blocks respectively. The 39-CU H32 override below uses six.
     static constexpr uint32_t split_kv(uint32_t num_heads) {
         return kMathWarps * kWarpKV * num_heads / kQueryHeadRows;
     }
@@ -158,8 +161,27 @@ struct FP4PagedVarlenConfig {
     static constexpr uint32_t kSingletonCostMultiplier = 2;
 };
 
-static PagedTile get_fp4_varlen_tile(int num_heads) {
+static PagedTile get_fp4_varlen_tile(int num_heads, int page_kv, int rows, int num_sms) {
     using Config = FP4PagedVarlenConfig;
+    // The builder has no KV cache or page table. Pick one grid using only
+    // arguments shared by metadata and compute, including during graph replay.
+    if (num_sms == kM890PIndexerCUs && num_heads == 32) {
+        // The P128 single-stage plan is calibrated for power-of-two VERIFY
+        // grids from 8 to 1024 four-row requests. Six workers leave room
+        // for two in-flight pairs of KV pages.
+        // A singleton needs both pages per step to fill the math warps.
+        // Keep two Q stages for other P128 grids to reuse KV across query blocks.
+        if (page_kv == 128 && rows >= 32 && rows <= 4096 && (rows & (rows - 1)) == 0)
+            return {1, 4, 128, Config::kWarpKV, Config::kSplitMBlock, 6};
+        if (page_kv == 64) {
+            constexpr int workers = 6;
+            const bool single_tile = rows <= static_cast<int>(Config::kQueryHeadRows) / num_heads;
+            // A single query tile can split work at page granularity. Use the
+            // short pipeline for larger batches until the grid fills.
+            const int stages = single_tile || rows > workers * num_sms ? 4 : 2;
+            return {1, stages, single_tile ? page_kv : 2 * page_kv, Config::kWarpKV, Config::kSplitMBlock, workers};
+        }
+    }
     return {Config::kQStages, Config::kKVSlots, static_cast<int>(Config::split_kv(num_heads)), Config::kWarpKV,
             Config::kSplitMBlock, static_cast<int>(Config::blocks_per_cu(num_heads))};
 }
@@ -167,7 +189,7 @@ static PagedTile get_fp4_varlen_tile(int num_heads) {
 // Dynamic shared memory of the paged kernel, mirroring `PPUPagedMqaLogits::SharedStorage`.
 // NOTES: the M extent is `split_kv` (all math warp groups), not `block_kv` -- verified against
 // `SharedStorageSize`, and the generated code carries a `static_assert` to keep it honest.
-static int get_paged_smem_config(const PagedTile& tile, int block_n, int head_dim,
+static int get_paged_smem_config(const PagedTile& tile, int block_n, int num_heads, int head_dim,
                                  int qk_element_size, int weights_element_size, bool is_fp4, bool grouped = false) {
     const int block_m = tile.split_kv;
     const int smem_q = block_n * head_dim * tile.stage_q * qk_element_size;
@@ -175,7 +197,9 @@ static int get_paged_smem_config(const PagedTile& tile, int block_n, int head_di
     const int smem_k_scale = block_m * tile.stage_k * 4;
     // Grouped FP4 caches only Q stage 0 scales.
     const int smem_q_scale = is_fp4 ? block_n * (grouped ? 1 : tile.stage_q) * 4 : 0;
-    const int smem_weight = block_n * tile.stage_q * weights_element_size;
+    // Match kDirectGroupedWeights. H32 and H64 both use 128 query/head rows.
+    const int smem_weight = is_fp4 && grouped && num_heads == 32 && tile.stage_q == 1
+        ? 16 : block_n * tile.stage_q * weights_element_size;
     return smem_q + smem_k + smem_k_scale + smem_q_scale + smem_weight;
 }
 
@@ -231,7 +255,7 @@ static PagedTile get_paged_mqa_logits_tile(int query_tiles, int mma_heads, int h
                         if (num_threads == 512 and stage_q == 1)
                             continue;
                         const PagedTile tile{stage_q, stage_k, split_kv, warp_kv, split_mblock, 0};
-                        const int smem = get_paged_smem_config(tile, query_tiles * mma_heads, head_dim,
+                        const int smem = get_paged_smem_config(tile, query_tiles * mma_heads, mma_heads, head_dim,
                                                                datasize, weights_size, is_fp4);
                         const int tb_per_sm = calc_tb_per_sm(num_threads, vreg, smem);
                         if (tb_per_sm == 0)
@@ -277,7 +301,8 @@ static PagedTile get_paged_mqa_logits_tile(int query_tiles, int mma_heads, int h
 }
 
 static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_heads, int head_dim, torch::ScalarType qk_dtype,
-                                          bool is_fp4, bool has_indices) {
+                                          bool is_fp4, bool has_indices, int query_rows, int num_sms,
+                                          int64_t pool_pages = 0, int64_t table_entries = 0) {
     DG_HOST_ASSERT(page_kv == 32 or (page_kv > 0 and page_kv % 64 == 0));
     const bool is_fp8_h8 = qk_dtype == torch::kFloat8_e4m3fn and num_heads == 8;
     // H32/H64 FP8 and INT8 already have one block-table row per query.
@@ -292,7 +317,7 @@ static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_head
     const int query_tiles = ceil_div(next_n, mma_heads / num_heads);
     PagedTile tile;
     if (grouped and is_fp4) {
-        tile = get_fp4_varlen_tile(num_heads);
+        tile = get_fp4_varlen_tile(num_heads, page_kv, query_rows, num_sms);
     } else if (not is_fp4 and qk_dtype == torch::kInt8 and num_heads <= 8) {
         tile = get_int8_avg_paged_tile();
     } else if (is_fp8_h8 or (is_fp4 and num_heads == 8)) {
@@ -303,17 +328,37 @@ static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_head
     } else {
         tile = get_paged_mqa_logits_tile(query_tiles, mma_heads, head_dim, c10::elementSize(qk_dtype), is_fp4);
     }
-    return {tile, next_n, query_tiles, mma_heads, grouped, is_fp8_h8};
+    PagedMqaConfig config{tile, next_n, query_tiles, mma_heads, grouped, is_fp8_h8};
+    if (is_fp4 && grouped && num_heads == 32 && page_kv == 128 && num_sms == kM890PIndexerCUs) {
+        const int workers = num_sms * tile.tb_per_cu;
+        if (tile.stage_q == 1) {
+            if (query_rows > workers)
+                config.prefetch_max_q_span = next_n;
+        } else if (query_rows > 16) {
+            config.tune_windows = true;
+            // Only the scorer knows allocation sizes. These hints never affect the schedule.
+            // Small grids need page reuse. Full tiles amortize prefetch only on large pools.
+            constexpr int64_t kMinPoolPages = 32 * 1024;
+            constexpr int kFullSpanPagesPerWorker = 2048;
+            const int64_t tile_pages = next_n * pool_pages;
+            const bool reuse = tile_pages <= table_entries && table_entries <= 2 * tile_pages;
+            if (pool_pages >= kMinPoolPages && (query_rows > 128 || reuse || pool_pages >= 8 * kMinPoolPages))
+                config.prefetch_max_q_span = pool_pages >= workers * kFullSpanPagesPerWorker ? next_n : next_n / 2;
+        }
+    }
+    return config;
 }
 
 static PagedMetadataConfig get_paged_mqa_logits_metadata_config(
         int next_n, int page_kv, int num_heads, int head_dim, torch::ScalarType qk_dtype, int batch_size, int num_sms,
         bool is_fp4, bool has_indices) {
-    const auto config = get_paged_mqa_config(next_n, page_kv, num_heads, head_dim, qk_dtype, is_fp4, has_indices);
+    const auto config = get_paged_mqa_config(
+        next_n, page_kv, num_heads, head_dim, qk_dtype, is_fp4, has_indices, batch_size, num_sms);
     const int workers = num_sms * config.tile.tb_per_cu;
     const int block_q = config.grouped ? config.next_n : 0;
     if (config.grouped and is_fp4)
-        return {config.tile.split_kv, workers, 256, 0, block_q};
+        // Sampling live lengths pays off only on larger multi-window grids.
+        return {config.tile.split_kv, workers, 256, 0, block_q, config.tune_windows && batch_size > 128};
     int threads = std::min(batch_size, 1024);
     if (config.is_fp8_h8)
         // Let small batches emit worker_count+1 boundaries in parallel.

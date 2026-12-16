@@ -576,6 +576,9 @@ PagedMqaLogits,data_type:fp4,batch_size:8,next_n:1,num_heads:32,head_dim:128,is_
 PagedMqaLogits,data_type:fp4,batch_size:1,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0],context_lens:[0],page_kv:64,max_context_len:256
 PagedMqaLogits,data_type:fp4,batch_size:6,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,0,0,0],context_lens:[131072,131071,65537,0,131069,131073],page_kv:128,max_context_len:131584
 PagedMqaLogits,data_type:fp4,batch_size:7,next_n:1,num_heads:64,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,1,1,1,1],context_lens:[257,0,4097,128,129,63,4096],page_kv:64,max_context_len:4608
+# H32 single-tile P64 with mixed requests and full Q tiles on P128.
+PagedMqaLogits,data_type:fp4,batch_size:4,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,1,1,2],context_lens:[129,1,65,0],page_kv:64,max_context_len:256
+PagedMqaLogits,data_type:fp4,batch_size:32,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,6,6,6,6,7,7,7,7],context_lens:[65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536],page_kv:128,max_context_len:65536
 
 # ============ MqaAvgLogits ============
 
@@ -636,6 +639,9 @@ SparseMqaLogits,data_type:fp4,seq_len_q:2,seq_len_kv:0,num_heads:32,head_dim:128
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:1,seq_len_kv:0,sparse_block_kv:8,num_max_sparse_blocks:4,check_metadata:1
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:313,seq_len_kv:1023,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,check_metadata:1
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:512,seq_len_kv:65536,num_heads:32,head_dim:128,sparse_block_kv:16,num_max_sparse_blocks:128,check_metadata:1
+# P128 block-8 gathers with two and three KV stages on M890P.
+PagedSparseMqaLogits,data_type:fp4,seq_len_q:9,seq_len_kv:639,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,page_kv:128,check_metadata:1
+PagedSparseMqaLogits,data_type:fp4,seq_len_q:313,seq_len_kv:1023,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,page_kv:128,check_metadata:1
 
 # ============ Preprocess ============
 
