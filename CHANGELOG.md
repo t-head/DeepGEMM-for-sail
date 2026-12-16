@@ -10,6 +10,8 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 - **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
   BF16 or FP32 output and optional accumulation. 810E remains NT-only.
+- [MegaHC](docs/api/mega_hc.md) adds `mega_hc` and `pack_mega_hc_weights`
+  for Qwen four-branch BF16 decode and prefill on M890.
 
 ### Fixed
 

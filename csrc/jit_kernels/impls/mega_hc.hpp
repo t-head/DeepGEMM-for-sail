@@ -1,10 +1,14 @@
 #pragma once
 
+#if __has_include(<c10/cuda/CUDAEvent.h>)
+#include <c10/cuda/CUDAEvent.h>
+#else
 #include <ATen/cuda/CUDAEvent.h>
+#endif
+#include <deep_gemm/common/profiling_interface.cuh>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <array>
-#include <limits>
+#include <tuple>
 #include <map>
 #include <mutex>
 #include <string_view>
@@ -76,6 +80,19 @@ inline Step prepare(const char* name, const std::string& call, dim3 grid, int th
     static auto compiler = LazyInit<HGCCCompiler>([] { return std::make_shared<HGCCCompiler>(); });
     MegaHcRuntime::Kernel k{name, call, {grid, dim3(threads), 0}, coop};
     auto runtime = compiler->build(name, MegaHcRuntime::generate(k));
+    if (coop) {
+        // The grid waits on its own producers. Verify the selected kernel
+        // can make progress before its first launch, including graph capture.
+        int resident = 0;
+#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
+        DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
+            &resident, runtime->kernel, threads, 0));
+#else
+        DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
+            &resident, runtime->kernel, threads, 0));
+#endif
+        TORCH_CHECK(resident * kDecodeSms >= static_cast<int>(grid.x), "mega_hc: insufficient cooperative grid residency");
+    }
     return {runtime, k.launch_args, coop};
 }
 
@@ -88,24 +105,22 @@ struct Prepared {
 inline Prepared prepare_plan(const Plan& plan, int m, int h) {
     Prepared result{plan, {}};
     auto& steps = result.steps;
-    if (m <= kMaxDecodeRows) {
-        const int rows = decode_rows(m);
-        const int threads = plan.pipeline && rows == 16 ? 128 : rows * 4;
+    if (plan.decode()) {
+        const int rows = plan.rows;
+        const bool full_tile = rows == m && (plan.pipeline || rows == 128);
         steps.push_back(prepare("ppu_mega_hc_decode", fmt::format(
-            "decode<{},{},{},{},{},{}>(args)", h, rows, plan.splits, plan.stagger,
-            plan.pipeline, plan.pipeline && rows == m), kDecodeBlocks, threads, true));
+            "decode<{},{},{},{},{},{},{}>(args)", h, rows, plan.splits, plan.stagger,
+            plan.pipeline, full_tile, plan.cache_norm), kDecodeBlocks, plan.decode_threads(), true));
         return result;
     }
     const int n = h / 8 + 4;
+    const int branches = plan.norm_branches, threads = plan.norm_warps * 32;
+    const int groups = branches / plan.branches_per_group;
+    const auto norm_call = fmt::format("prefill_norm<{},{},{},{},{}>(args)", h, plan.norm_warps / groups,
+                                       groups, plan.branches_per_group, plan.cache_norm);
     for (auto [count, tile] : plan.chunks) {
-        if (h == 2048)
-            steps.push_back(prepare("ppu_mega_hc_norm", "norm_reuse(args)", count, 256));
-        else if (plan.norm_warps != 3)
-            steps.push_back(prepare("ppu_mega_hc_norm", fmt::format("norm_striped<{},1>(args)", plan.norm_warps),
-                                    4 * count, 32 * plan.norm_warps));
-        else
-            steps.push_back(prepare("ppu_mega_hc_norm", "norm_striped<3,2>(args)", 2 * count, 192));
-        const auto [bm, bn, wm, wn] = down_tile(h, tile, plan.chunks.size() > 1);
+        steps.push_back(prepare("ppu_mega_hc_norm", norm_call, 4 * count / branches, threads));
+        const auto [bm, bn, wm, wn] = down_tile(h, m, tile);
         steps.push_back(prepare("ppu_mega_hc_down", fmt::format(
             "split_down<{},{},{},{},{}>(args,{},{})", bm, bn, wm, wn, plan.splits > 1, n, 4 * h),
             dim3(ceil_div(count, bm), ceil_div(n, bn), plan.splits), (bm / wm) * (bn / wn) * 32));
@@ -113,16 +128,15 @@ inline Prepared prepare_plan(const Plan& plan, int m, int h) {
     steps.push_back(prepare("ppu_mega_hc_act", fmt::format("reduce_act<{}>(args)", n),
                             ceil_div(m * n / 4, 256), 256));
     const int bm = plan.up_rows;
-    steps.push_back(prepare("ppu_mega_hc_up_mix", fmt::format("prefill_up_mix<{},{},{},{}>(args)",
-                            h, bm, plan.stagger, m % bm != 0), ceil_div(m, bm) * (h / 32), 256));
+    steps.push_back(prepare("ppu_mega_hc_up_mix", fmt::format("prefill_up_mix<{},{},{},{},{}>(args)",
+                            h, bm, plan.stagger, m % bm != 0, plan.pair_up_rows),
+                            ceil_div(m, bm) * (h / 32), 256));
     return result;
 }
 
 inline void execute(const Prepared& p, Args a, int h) {
     a.splits = p.plan.splits;
-    if (a.m <= kMaxDecodeRows) {
-        // Keep separate generations for the two Split-K candidates.
-        if (a.splits != 12) ++a.state;
+    if (p.plan.decode()) {
         p.steps.front().run(a);
         return;
     }
@@ -167,112 +181,70 @@ inline void execute(const Prepared& p, Args a, int h) {
     p.steps[i].run(a);
 }
 
-inline Prepared tune(const std::vector<Plan>& plans, Args a, int h, int repeats) {
-    float best_time = std::numeric_limits<float>::max();
-    Prepared best{};
-    for (const auto& plan : plans) {
-        auto candidate = prepare_plan(plan, a.m, h);
-        // The first batch warms each candidate before the three timed batches.
-        using Event = at::cuda::CUDAEvent;
-        Event events[] = {Event(0), Event(0), Event(0), Event(0)};
-        for (auto& event : events) {
-            for (int i = 0; i < repeats; ++i) execute(candidate, a, h);
-            event.record();
-        }
-        events[3].synchronize();
-        std::array<float, 3> times;
-        for (int i = 0; i < 3; ++i) times[i] = events[i].elapsed_time(events[i + 1]);
-        std::sort(times.begin(), times.end());
-        if (times[1] < best_time) {
-            best_time = times[1];
-            best = std::move(candidate);
-        }
-    }
-    return best;
-}
-
-inline Prepared autotune(const std::vector<Plan>& plans, Args a, int h, int sms) {
-    // Time several launches for short batches to amortize event overhead.
-    const int repeats = a.m <= kMaxDecodeRows ? 8 : std::clamp(4096 / a.m, 2, 8);
-    auto best = tune(plans, a, h, repeats);
-    if (a.m > 128) {
-        auto finalists = up_variants(best.plan);
-        if (a.m % 256 == 0) add_mixed_plans(finalists, a.m, h, sms, best.plan.chunks);
-        best = tune(finalists, a, h, std::max(3, repeats));
-    }
-    if (a.m > kMaxDecodeRows && h == 2560)
-        best = tune(norm_variants(best.plan), a, h, repeats);
-    if (get_env<int>("show_log", 0)) {
-        fmt::print("MegaHC H={} M={} splits={} up_rows={} stagger={} pipeline={} norm_warps={} down:", h, a.m,
-                   best.plan.splits, best.plan.up_rows, best.plan.stagger, best.plan.pipeline, best.plan.norm_warps);
-        for (const auto& chunk : best.plan.chunks) fmt::print(" {}x{}", chunk.rows, chunk.tile);
-        fmt::print("\n");
-    }
-    return best;
-}
-
-inline void precompile(int m, int h, int sms) {
-    const auto plans = candidates(m, h, sms);
-    for (const auto& plan : plans) prepare_plan(plan, m, h);
-    if (m <= kMaxDecodeRows) return;
-    // Up and Norm kernels are independent of Down tile and split count.
-    const auto& base = plans.front();
-    if (m > 128)
-        for (const auto& plan : up_variants(base)) prepare_plan(plan, m, h);
-    if (h == 2560)
-        for (const auto& plan : norm_variants(base)) prepare_plan(plan, m, h);
-}
-
-inline torch::Tensor decode_state(c10::cuda::CUDAStream stream, const torch::TensorOptions& options, bool capture) {
-    static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> counters;
-    const auto it = counters.find(stream);
-    if (it != counters.end()) return it->second;
-
+inline torch::Tensor decode_state(c10::cuda::CUDAStream stream, const torch::TensorOptions& options,
+                                  int h, int splits, bool capture) {
     constexpr int words = sizeof(DecodeState) / sizeof(unsigned);
-    auto state = torch::zeros({2, words}, options.dtype(torch::kInt));
-    // Graph-private allocations cannot be reused by subsequent eager launches.
-    if (!capture) counters.emplace(stream, state);
+    const auto allocate = [&] { return torch::zeros({words}, options.dtype(torch::kInt)); };
+    // A replay can run concurrently with eager work on the capture stream.
+    if (capture) return allocate();
+
+    // As in MegaMHC, separate producer layouts. With fixed H and splits, every
+    // flag a reducer reads was written in the preceding launch, even at wrap.
+    using States = std::map<std::pair<int, int>, torch::Tensor>;
+    static std::unordered_map<c10::cuda::CUDAStream, States> counters;
+    auto& state = counters[stream][{h, splits}];
+    if (!state.defined()) state = allocate();
     return state;
 }
 
-inline void run(Args a, int h, const torch::TensorOptions& options) {
+inline void run_mega_hc(Args a, int h, const BF* decode_up, const BF* prefill_up,
+                        const torch::TensorOptions& options) {
+    TORCH_CHECK(!get_env<int>("DG_JIT_USE_HGRTC", 0), "mega_hc requires HGCC. Set DG_JIT_USE_HGRTC=0.");
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
-    static std::map<std::tuple<int, int, int>, Prepared> cache;
+    static std::map<std::tuple<int, int, int, int>, Prepared> cache;
     const auto stream = at::cuda::getCurrentCUDAStream();
-    const auto* prop = at::cuda::getCurrentDeviceProperties();
-    const int sms = prop->multiProcessorCount;
-    const int m = a.m, rank = h / 8;
-    const bool decode = m <= kMaxDecodeRows;
-    if (decode) DG_HOST_ASSERT(prop->cooperativeLaunch && sms == kDecodeSms);
-    if (is_compile_only()) return precompile(m, h, sms);
+    const int sms = device_runtime->get_num_simt_sms();
+    const int m = a.m;
+    const auto key = std::make_tuple(stream.device_index(), m, h, sms);
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        const auto plan = select_mega_hc_plan(m, h, sms);
+        if (plan.decode()) {
+            const auto prop = device_runtime->get_prop();
+            TORCH_CHECK(prop->cooperativeLaunch && prop->multiProcessorCount == kDecodeSms && sms == kDecodeSms,
+                        "mega_hc: cooperative decode requires the full 39-SM budget");
+        }
+        it = cache.emplace(key, prepare_plan(plan, m, h)).first;
+    }
+    const auto& prepared = it->second;
+    const auto& plan = prepared.plan;
+    if (get_env<int>("show_log", 0)) {
+        fmt::print("MegaHC H={} M={} sms={} splits={} stagger={} scratch_bytes={}",
+                   h, m, sms, plan.splits, plan.stagger, plan.scratch_floats * sizeof(float));
+        if (plan.decode()) {
+            fmt::print(" decode_rows={} threads={} pipeline={}", plan.rows, plan.decode_threads(), plan.pipeline);
+        } else {
+            fmt::print(" up_rows={} pair_up_rows={} norm_warps={} norm_branches={} down:",
+                       plan.up_rows, plan.pair_up_rows, plan.norm_warps, plan.norm_branches);
+            for (const auto& chunk : plan.chunks) fmt::print(" {}x{}", chunk.rows, chunk.tile);
+        }
+        fmt::print("\n");
+    }
+    if (is_compile_only()) return;
 
-    const bool capture = c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None;
     torch::Tensor state;
-    if (decode) {
-        state = decode_state(stream, options, capture);
+    if (plan.decode()) {
+        const bool capture = c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None;
+        state = decode_state(stream, options, h, plan.splits, capture);
         a.state = static_cast<DecodeState*>(state.data_ptr());
     }
 
-    const auto key = std::make_tuple(stream.device_index(), m, h);
-    const auto cached = cache.find(key);
-    const bool cold = cached == cache.end();
-    const auto plans = cold ? candidates(m, h, sms, !capture) : std::vector<Plan>{};
-    int splits = cold ? plans.front().splits : cached->second.plan.splits;
-    if (cold && !capture)
-        for (const auto& plan : plans) splits = std::max(splits, plan.splits);
-
-    // One allocation covers all FP32 split planes and the BF16 activation.
-    const int rows = decode ? decode_rows(m) : m;
-    const int plane_floats = splits > 1 ? splits * rows * (rank + 4) : 0;
-    auto scratch = torch::empty({plane_floats + m * rank / 2}, options.dtype(torch::kFloat));
+    a.up_weight = plan.decode() ? decode_up : prefill_up;
+    auto scratch = torch::empty({plan.scratch_floats}, options.dtype(torch::kFloat));
     a.partials = scratch.data_ptr<float>();
-    a.activation = reinterpret_cast<BF*>(a.partials + plane_floats);
-
-    if (!cold) return execute(cached->second, a, h);
-    if (capture) return execute(prepare_plan(plans.front(), m, h), a, h);
-    const auto result = cache.emplace(key, autotune(plans, a, h, sms));
-    execute(result.first->second, a, h);
+    a.activation = reinterpret_cast<BF*>(a.partials + plan.plane_floats);
+    execute(prepared, a, h);
 }
 
 } // namespace deep_gemm::hc

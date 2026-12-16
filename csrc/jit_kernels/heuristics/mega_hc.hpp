@@ -8,43 +8,52 @@
 namespace deep_gemm::hc {
 
 constexpr int kMaxDecodeRows = 64;
+constexpr int kMaxDecodeRows2560 = 128;
 
 inline int decode_rows(int m) {
-    return m <= 16 ? 16 : m <= 32 ? 32 : kMaxDecodeRows;
+    return m <= 16 ? 16 : m <= 32 ? 32 : m <= kMaxDecodeRows ? 64 : 128;
 }
 
 struct Chunk {
     int rows, tile;
-
-    bool operator==(const Chunk& other) const {
-        return rows == other.rows && tile == other.tile;
-    }
 };
 
 struct Plan {
     int splits;
     bool stagger;   // Start Up early in decode or stagger Mix loads in prefill.
-    bool pipeline;  // Extra decode pipeline stages on full or short tiles.
+    bool pipeline;  // Enable the decode pipeline and warp-per-row reduction when supported.
     std::vector<Chunk> chunks;  // Empty for cooperative decode.
     int up_rows = 256;
-    int norm_warps = 3;
+    bool pair_up_rows = false;
+    int branches_per_group = 1;  // Number of residual branches sharing an input load.
+    int norm_warps = 0;
+    int norm_branches = 0;
+    bool cache_norm = false;  // Use global-cache stores in Norm.
+    int rows = 0;  // Padded M for cooperative decode, actual M otherwise.
+    int plane_floats = 0;
+    int scratch_floats = 0;
+
+    bool decode() const { return chunks.empty(); }
+    int decode_threads() const { return pipeline && rows == 16 ? 128 : std::min(rows, 64) * 4; }
 };
 
 struct DownTile {
     int m, n, warp_m, warp_n;
 };
 
-inline DownTile down_tile(int h, int tile, bool overlap = false) {
+inline DownTile down_tile(int h, int m, int tile) {
     if (h == 2048) {
-        if (tile == 96) return {96, 288, 32, 96};
-        if (tile == 128 && overlap) return {128, 288, 32, 96};
+        if (tile == 96 || tile == 160) return {tile, 288, 32, 96};
+        // Short grids split N. Four or five row tiles cover all 260
+        // columns per CTA with four 80-column warps along N.
+        if (tile == 128 && m > 640) return {128, 288, 32, 96};
+        if (tile == 128 && m > 384) return {128, 320, 32, 80};
         if (tile == 128) return {128, 128, 32, 64};
-        if (tile == 160) return {160, 288, 32, 96};
         return {192, 288, 48, 48};
     }
     switch (tile) {
-        case 64: return {64, 336, 32, 48};
-        case 96: return {96, 336, 32, 48};
+        case 64:
+        case 96: return {tile, 336, 32, 48};
         case 128: return {128, 384, 32, 96};
         case 144: return {144, 336, 48, 48};
         case 192: return {192, 192, 48, 48};
@@ -52,177 +61,131 @@ inline DownTile down_tile(int h, int tile, bool overlap = false) {
     }
 }
 
-// Mix tile heights to fit the projection into full waves. Keep the short
-// normalization chunks first so the side stream can start Down sooner.
-inline void add_mixed_plans(std::vector<Plan>& plans, int m, int h, int sms,
-                            const std::vector<Chunk>& skip = {}) {
-    // Up tuning already includes the winning Down schedule.
-    const auto add = [&](std::vector<Chunk> chunks) {
-        if (chunks != skip) plans.push_back({1, true, false, std::move(chunks)});
-    };
-    if (h == 2560) {
-        const int tail = (sms / 2 * 192) / 256 * 256;
-        if (tail > 0 && m > tail && m <= tail + sms * 128) {
-            for (int tile : {192, 96})
-                add({{m - tail, 128}, {tail, tile}});
-        }
-        return;
-    }
-    constexpr int small = 160, large = 192;
-    const int waves = ceil_div(m, large * sms);
-    if (waves < 2) return;
-    const int wide = ceil_div(std::max(1, m - waves * small * sms), (large - small) * sms);
-    if (wide >= waves) return;
-    const int height = (waves - wide) * small + wide * large;
-    const int blocks = ceil_div(m, height);
-    const int slack = blocks * height - m;
-    std::vector<Chunk> chunks;
-    for (int i = 0; i < waves; ++i) {
-        int tile = i < waves - wide ? small : large;
-        chunks.push_back({tile * blocks, tile});
-    }
-    chunks.back().rows -= slack;
-    add(chunks);
-    // Balance the two Down grids when each fits in a single wave.
-    if (waves == 2) {
-        for (int a : {96, 128, 160}) {
-            for (int b : {96, 128, 160}) {
-                const int grid = ceil_div(m, a + b);
-                if (grid > sms || (a == small && b == small)) continue;
-                const int first = grid * a;
-                add({{first, a}, {m - first, b}});
-            }
-        }
-    }
-    // Try shorter grids at either end of a three-wave pipeline.
-    // The first Norm and the last Down have no work to overlap with.
-    if (waves == 3 && wide == 1) {
-        const int grid = ceil_div(m, 128 + 2 * small);
-        if (grid <= sms) {
-            const int mid = grid * small;
-            const int short_rows = m - 2 * mid;
-            add({{short_rows, 128}, {mid, small}, {mid, small}});
-            add({{mid, small}, {mid, small}, {short_rows, 128}});
-        }
-    }
-    if (wide >= 2 && blocks < sms) {
-        chunks[waves - 2].rows = (2 * blocks - sms) * large - slack;
-        chunks.back().rows = large * sms;
-        if (chunks[waves - 2].rows > 0) add(chunks);
-    }
-}
-
-// Compare Split-K choices for one Down tile. Each wave runs for the
-// longest K shard. A second resident CTA shares the same SM compute units.
-// Charge both the write and the reduction read of each FP32 plane.
-inline double split_cost(int m, int h, int sms, DownTile tile, int blocks, int splits) {
-    constexpr int kStep = 64;
-    constexpr double flops_per_byte = 64;  // Approximate weight of partial traffic on PPU15.
-    const int waves = ceil_div(blocks * splits, sms);
-    const int steps = ceil_div(4 * h / kStep, splits);
-    const double work = 2.0 * tile.m * tile.n * kStep * steps * waves * sms;
-    const double bytes = 2.0 * sizeof(float) * m * (h / 8 + 4) * splits;
-    return work + flops_per_byte * bytes;
-}
-
-inline std::vector<Plan> candidates(int m, int h, int sms, bool prune = false) {
-    std::vector<Plan> plans;
-    if (m <= kMaxDecodeRows) {
-        // Each split launches one CTA per 64 Down columns and one for Gate.
-        // For larger tiles, target two waves of producers alongside Up.
-        const int producers = h / 8 / 64 + 1;
-        const bool full = m == decode_rows(m);
-        const int upper = m <= 16 ? 16 : std::min(16, ceil_div(2 * sms, producers));
-        for (int sk : {12, upper}) {
-            plans.push_back({sk, false, false, {}});
-            plans.push_back({sk, true, false, {}});
-            if (m <= 16 || full) plans.push_back({sk, true, true, {}});
-            if (full) plans.push_back({sk, false, true, {}});
-        }
-        return plans;
-    }
-
-    const int up_rows = m <= 128 ? 128 : 256;
-    const auto add_tile = [&](int tile) {
-        const auto shape = down_tile(h, tile);
-        const int blocks = ceil_div(m, shape.m) * ceil_div(h / 8 + 4, shape.n);
-        const auto add = [&](int splits, int chunk) {
-            Plan p{splits, m % 256 == 0, false, {}, up_rows};
-            for (int i = 0; i < m; i += chunk)
-                p.chunks.push_back({std::min(m - i, chunk), tile});
-            plans.push_back(std::move(p));
-        };
-        // Consider both sides of a wave boundary and one extra wave.
-        if (blocks < sms) {
-            std::vector<int> choices;
-            const int full = std::min(16, sms / blocks);
-            for (int sk : {full, 1, ceil_div(sms, blocks), 2 * sms / blocks, full - 1}) {
-                if (sk > 0 && sk <= 16 && std::find(choices.begin(), choices.end(), sk) == choices.end())
-                    choices.push_back(sk);
-            }
-            // Prune only when a full wave fits at least three splits.
-            // Preserve the two lowest costs, close alternatives and timing order.
-            const auto cost = [&](int sk) { return split_cost(m, h, sms, shape, blocks, sk); };
-            for (int sk : choices) {
-                if (prune && m % up_rows == 0 && full >= 3) {
-                    const double score = cost(sk);
-                    const auto better = [&](int other) { return cost(other) * 1.05 < score; };
-                    if (std::count_if(choices.begin(), choices.end(), better) >= 2) continue;
-                }
-                add(sk, m);
-            }
-        } else {
-            add(1, m);
-            if (shape.n >= h / 8 + 4 && m > tile * sms) {
-                add(1, tile * sms);
-                const int half = ceil_div(m, 2 * tile) * tile;
-                if (half != tile * sms) add(1, half);
-            }
-        }
-    };
+// Two producer waves cover 13 K slices at H2560 and 16 at H2048.
+// On a partial 32-row tile the pipelined reducer assigns a warp per row.
+// Stagger supplies eight reducers so that four warps cover each group.
+inline Plan decode_plan(int m, int h, int sms) {
+    const int two_waves = std::min(16, ceil_div(2 * sms, h / 512 + 1));
     if (h == 2048) {
-        for (int tile : {160, 192, 128}) add_tile(tile);
+        // A full tile uses the 8-group reduction instead of 16 single-row groups.
+        if (m == 16) return {15, true, true, {}};
+        return {two_waves, m != 32, true, {}};
+    }
+    // Only the full 64-row tile uses the pipelined 12-split path above 32 rows.
+    if (m == kMaxDecodeRows) return {12, false, true, {}};
+    if (m > 32) return {two_waves, false, false, {}};
+    // Very short tiles can skip unused one-row reducers with 16 splits.
+    if (m <= 6) return {16, true, true, {}};
+    return {two_waves, m <= 12 || m > 16, true, {}};
+}
+
+// Minimize the longest K shard per wave, including the cost of writing and
+// re-reading all FP32 partials. Do not split a saturated Down grid.
+inline int down_splits(int m, int h, int sms, DownTile tile) {
+    const int blocks = ceil_div(m, tile.m) * ceil_div(h / 8 + 4, tile.n);
+    if (blocks >= sms) return 1;
+    constexpr int step = 64;
+    constexpr double flops_per_byte = 64;
+    const auto cost = [&](int sk) {
+        const int waves = ceil_div(blocks * sk, sms);
+        const int steps = ceil_div(4 * h / step, sk);
+        const double work = 2.0 * tile.m * tile.n * step * steps * waves * sms;
+        const double bytes = 2.0 * sizeof(float) * m * (h / 8 + 4) * sk;
+        return work + flops_per_byte * bytes;
+    };
+    int best = 1;
+    for (int sk = 2; sk <= std::min(16, 2 * sms / blocks); ++sk)
+        if (cost(sk) < cost(best)) best = sk;
+    return best;
+}
+
+// Full M890 grids can overlap the next chunk's Norm with the previous Down.
+// Balance the H2048 grids by mixing tile heights within the same wave count.
+inline std::vector<Chunk> prefill_chunks(int m, int h, int sms) {
+    if (h == 2560) {
+        if (m <= 160 * sms) {
+            // At the four-to-three split boundary, a narrower tile still
+            // fits three splits in a single wave (e.g. 12 * 3 CTAs at M1536).
+            const bool three_splits = 4 * ceil_div(m, 160) > sms && 3 * ceil_div(m, 128) <= sms;
+            const int tile = m <= 384 ? 64 : (m <= 768 || three_splits) ? 128 : 160;
+            return {{m, tile}};
+        }
+        // Launch a short leading Norm so its Down overlaps the next full wave.
+        std::vector<Chunk> chunks;
+        const int wave = 144 * sms;
+        const int first = (m - 1) % wave + 1;
+        if (first <= 96 * sms) chunks.push_back({first, 96});
+        for (int i = chunks.empty() ? 0 : first; i < m; i += wave)
+            chunks.push_back({std::min(wave, m - i), 144});
+        return chunks;
+    }
+    if (m <= 192 * sms) {
+        // Four or five 128-row tiles fit in a single wave with
+        // 9 or 7 K splits, respectively.
+        const int tile = m <= 640 ? 128 : m > 160 * sms ? 192 : 160;
+        return {{m, tile}};
+    }
+    const int waves = ceil_div(m, 192 * sms);
+    std::vector<int> tiles(waves, 160);
+    if (waves == 2 && m <= 224 * sms) {
+        tiles = {96, 128};
+    } else if (waves == 3 && m <= 448 * sms) {
+        tiles.front() = 128;
     } else {
-        for (int tile : {160, 144, 128, 64}) add_tile(tile);
+        const int wide = ceil_div(std::max(0, m - waves * 160 * sms), 32 * sms);
+        std::fill(tiles.end() - wide, tiles.end(), 192);
     }
-    // A short first Norm chunk starts the Down stream earlier. Size
-    // each grid for one wave and keep the full-width grids together.
-    if (h == 2560 && m > 160 * sms) {
-        const int waves = ceil_div(m, 144 * sms);
-        const int small = m - (waves - 1) * 144 * sms;
-        if (small <= 96 * sms) {
-            std::vector<Chunk> chunks(waves, {144 * sms, 144});
-            chunks.front() = {small, 96};
-            plans.push_back({1, m % 256 == 0, false, std::move(chunks)});
-        }
-        if (m <= 2 * 96 * sms) {
-            const int first = ceil_div(m, 2 * 96) * 96;
-            for (int tile : {96, 192})
-                plans.push_back({1, m % 256 == 0, false, {{first, 96}, {m - first, tile}}});
-        }
+    int height = 0;
+    for (int tile : tiles) height += tile;
+    const int blocks = ceil_div(m, height);
+    std::vector<Chunk> chunks;
+    for (int tile : tiles) {
+        const int count = std::min(m, tile * blocks);
+        if (count > 0) chunks.push_back({count, tile});
+        m -= count;
     }
-    add_mixed_plans(plans, m, h, sms);
-    return plans;
+    return chunks;
 }
 
-// Tune the independent Up and Norm choices after selecting the Down schedule.
-// Precompilation enumerates these same kernels without timing them.
-inline std::vector<Plan> up_variants(const Plan& base) {
-    std::vector<Plan> plans;
-    for (int rows : {128, 256}) {
-        for (bool stagger : {true, false}) {
-            auto& p = plans.emplace_back(base);
-            p.up_rows = rows;
-            p.stagger = stagger;
-        }
+inline Plan prefill_plan(int m, int h, int sms) {
+    // Small batches favor shorter Up tiles and fewer Norm warps. Use a
+    // single regular grid for reduced CU budgets, independent of capture.
+    auto chunks = sms == 39 ? prefill_chunks(m, h, sms) : std::vector<Chunk>{{m, 160}};
+    const int sk = chunks.size() > 1 ? 1 : down_splits(m, h, sms, down_tile(h, m, chunks[0].tile));
+    // At H2048 an odd number of 128-row tiles can avoid a half-empty
+    // last 256-row tile without changing the Down grid.
+    const bool short_tail = h == 2048 && sms == 39 && m <= 640 && ceil_div(m, 128) % 2 == 1;
+    const int up_rows = m <= 128 || (h == 2560 && m <= 512) || short_tail ? 128 : 256;
+    Plan plan{sk, h == 2560 || m > 128, false, std::move(chunks), up_rows};
+    if (h == 2048) {
+        // Adjacent Up CTAs can share a weight panel across the two row tiles.
+        plan.pair_up_rows = plan.chunks.front().tile == 128 && m > 384 && m <= 2 * up_rows;
+        // With a partial fifth Up tile, load Mix together in the last MMA step.
+        if (up_rows == 128 && m > 512 && m % up_rows != 0) plan.stagger = false;
+        plan.branches_per_group = 2;
+        plan.norm_warps = 8;
+        plan.norm_branches = 4;
+    } else {
+        const int warps_per_branch = m > 128 && m <= 256 ? 2 : m <= 1536 ? 4 : 3;
+        plan.norm_branches = warps_per_branch == 3 ? 2 : 1;
+        plan.norm_warps = warps_per_branch * plan.norm_branches;
     }
-    return plans;
+    return plan;
 }
 
-inline std::vector<Plan> norm_variants(const Plan& base) {
-    std::vector<Plan> plans{base};
-    for (int warps : {2, 4}) plans.emplace_back(base).norm_warps = warps;
-    return plans;
+inline Plan select_mega_hc_plan(int m, int h, int sms) {
+    // Keep staged execution available for reduced SM budgets above 64 rows.
+    const bool wide_decode = h == 2560 && sms == 39 && m <= kMaxDecodeRows2560;
+    auto plan = m <= kMaxDecodeRows || wide_decode ? decode_plan(m, h, sms) : prefill_plan(m, h, sms);
+    // On M890P, very short batches and large H2048 grids favor the original
+    // stores. Keep reduced-SM plans independent of full-device tuning.
+    plan.cache_norm = sms == 39 && m >= 44 && (h == 2560 || m <= 256);
+    plan.rows = plan.decode() ? decode_rows(m) : m;
+    const int rank = h / 8;
+    // An unsplit projection fits in y until Up starts.
+    if (plan.splits > 1) plan.plane_floats = plan.splits * plan.rows * (rank + 4);
+    plan.scratch_floats = plan.plane_floats + m * rank / 2;
+    return plan;
 }
 
 } // namespace deep_gemm::hc
