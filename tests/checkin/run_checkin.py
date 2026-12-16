@@ -45,6 +45,11 @@ SCRIPT_SUITES = {
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_partial_scores '
         'tests/test_mega_gate.py::test_mega_gate_api_contract',
     ],
+    'ZW-M890P-GemmAG': [
+        f'-m torch.distributed.run --standalone --nproc-per-node={tp} '
+        f'tests/test_all_gather_gemm.py --smoke --output results/gemm_ag_tp{tp}.json'
+        for tp in (2, 4, 8)
+    ],
     'ZW-M890P-GemmRS': [
         f'-m torch.distributed.run --standalone --nproc-per-node={tp} tests/test_gemm_comm.py --smoke'
         for tp in (1, 2, 4, 8)
@@ -75,19 +80,21 @@ def gemm_rs_smoke_cases(world, num_sms=None):
     return cases
 
 
-def gemm_rs_world(spec):
-    if not spec.startswith('GemmReduceScatter,'):
+def gemm_comm_world(spec):
+    if not spec.startswith(('GemmReduceScatter,', 'AllGatherGemm,')):
         return None
     match = re.search(r'(?:^|,)\s*tp:\s*(1|2|4|8)\s*(?:,|$)', spec)
-    if match is None:
-        raise ValueError('GEMM/RS cases require tp:1, 2, 4 or 8')
+    if match is None or (match[1] == '1' and spec.startswith('AllGatherGemm,')):
+        raise ValueError('GEMM communication requires tp:2, 4 or 8 (also tp:1 for ReduceScatter)')
     return int(match[1])
 
 
 def compile_cases(cases):
     expanded = []
     for spec in cases:
-        world = gemm_rs_world(spec)
+        if spec.startswith('AllGatherGemm,'):
+            continue  # Needs distributed compilation with live peer mappings.
+        world = gemm_comm_world(spec)
         if world is None:
             expanded.append(spec)
             continue
@@ -313,6 +320,41 @@ def run_case(index, spec, phase, log_dir, timeout, base_env=None):
 
 def execute(cases, workers, log_dir, timeout, phase='all', runner=run_case):
     results = []
+    # Share a process group across cases with the same operation and TP.
+    collectives = {}
+    local_cases = []
+    for spec in cases:
+        world = gemm_comm_world(spec)
+        if world is None:
+            local_cases.append(spec)
+            continue
+        op = spec.split(',', 1)[0]
+        if op == 'AllGatherGemm':
+            spec = re.sub(r',\s*rank:\s*\d+\s*(?=,|$)', '', spec)
+        collectives.setdefault((op, world), []).append(spec)
+
+    def run_collectives(stage):
+        for (op, world), specs in collectives.items():
+            ag = op == 'AllGatherGemm'
+            if stage == 'compile' and not ag:
+                continue  # RS can precompile each rank in the worker pool.
+            name = f'gemm-ag-tp{world}-{stage}' if ag else f'gemm-rs-tp{world}'
+            path = Path(log_dir).resolve() / f'{name}.list'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('\n'.join(dict.fromkeys(specs)) + '\n')
+            script = 'test_all_gather_gemm.py' if ag else 'test_gemm_comm.py'
+            command = (f'-m torch.distributed.run --standalone --nproc-per-node={world} '
+                       f'tests/{script} --caselist {shlex.quote(str(path))}')
+            if ag:
+                command += f' --output {shlex.quote(str(path.with_suffix(".json")))}'
+            if stage == 'compile':
+                command += ' --compile-only'
+            result = runner(len(results) + 1, command, 'script', log_dir, timeout)
+            results.append(result)
+            print(f'{op} {stage} TP{world}: {result.error or "OK"}', flush=True)
+            if result.error:
+                break
+
     if phase in ('all', 'compile'):
         phase_start = time.monotonic()
         compiler_workers = []
@@ -334,40 +376,25 @@ def execute(cases, workers, log_dir, timeout, phase='all', runner=run_case):
         finally:
             for worker in compiler_workers:
                 worker.close()
+        run_collectives('compile')
         print(f'Compile wall time: {time.monotonic() - phase_start:.3f}s', flush=True)
         if any(result.error for result in results):
             print('Compilation incomplete; accuracy phase was not started.', flush=True)
             return results
     if phase in ('all', 'run'):
         phase_start = time.monotonic()
-        collectives = {}
         previous = getattr(_worker_context, 'worker', None)
         worker = Worker('run', log_dir)
         _worker_context.worker = worker
         try:
-            for i, spec in enumerate(cases, 1):
-                world = gemm_rs_world(spec)
-                if world is not None:
-                    collectives.setdefault(world, []).append(spec)
-                    continue
+            for i, spec in enumerate(local_cases, 1):
                 result = runner(i, spec, 'run', log_dir, timeout)
                 results.append(result)
-                print(f'Accuracy [{i}/{len(cases)}]: {result.error or "OK"}', flush=True)
+                print(f'Accuracy [{i}/{len(local_cases)}]: {result.error or "OK"}', flush=True)
         finally:
             worker.close()
             _worker_context.worker = previous
-        # One process group per TP, sharing the warmed cache across all cases.
-        for world, specs in collectives.items():
-            path = Path(log_dir) / f'gemm-rs-tp{world}.list'
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('\n'.join(specs) + '\n')
-            command = (f'-m torch.distributed.run --standalone --nproc-per-node={world} '
-                       f'tests/test_gemm_comm.py --caselist {shlex.quote(str(path.resolve()))}')
-            result = runner(world, command, 'script', log_dir, timeout)
-            results.append(result)
-            print(f'GEMM/RS TP{world}: {result.error or "OK"}', flush=True)
-            if result.error:
-                break
+        run_collectives('run')
         print(f'Run wall time: {time.monotonic() - phase_start:.3f}s', flush=True)
     return results
 
@@ -430,9 +457,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.suite in SCRIPT_SUITES and args.suite not in SUITES:
         gemm_rs = args.suite == 'ZW-M890P-GemmRS'
-        if args.phase == 'compile' and not gemm_rs:
+        gemm_ag = args.suite == 'ZW-M890P-GemmAG'
+        if args.phase == 'compile' and not (gemm_rs or gemm_ag):
             parser.error('Script suites run compilation and correctness together; use --phase all or run')
         cases = SCRIPT_SUITES[args.suite]
+        if gemm_ag and args.phase == 'compile':
+            cases = [spec.replace('--smoke', '--smoke --compile-only').replace('gemm_ag_tp', 'gemm_ag_compile_tp')
+                     for spec in cases]
         if args.list:
             print('\n'.join(f'{i}: {sys.executable} {spec}' for i, spec in enumerate(cases, 1)))
             return 0
@@ -440,7 +471,7 @@ def main(argv=None):
         if gemm_rs and args.phase in ('all', 'compile'):
             warmup = [spec for tp in (2, 4, 8) for spec in gemm_rs_smoke_cases(tp)]
             results = execute(warmup, args.compile_workers, args.log_dir.resolve(), args.timeout, 'compile')
-        if args.phase != 'compile' and not any(result.error for result in results):
+        if (gemm_ag or args.phase != 'compile') and not any(result.error for result in results):
             results.extend(execute_scripts(cases, args.log_dir.resolve(), args.timeout))
         write_report(results, args.output_xml)
         return int(any(result.error for result in results))
