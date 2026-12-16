@@ -52,13 +52,28 @@ struct MegaMoEMxfp4Kernel {
         Arch, cutlass::float4_t, false, Int<BM>, Int<BK>, false>;
     using OperandB = cutlass::gemm::config::DefaultGemm_AIU_Operand<
         Arch, cutlass::float4_t, false, Int<BN>, Int<BK>, true>;
-    using OperandSFA = cutlass::gemm::config::DefaultGemm_AIU_Operand<
-        Arch, uint16_t, true, Int<(BM < 16 ? 16 : BM)>, Int<BK / 32>, true, 0, false>;
-    using OperandSFB = cutlass::gemm::config::DefaultGemm_AIU_Operand<
-        Arch, uint16_t, true, Int<(BN < 16 ? 16 : BN)>, Int<BK / 32>, true, 0, false>;
+
+    static constexpr int kScaleCols = BK / 32;
+    template <int Rows>
+    using PanelScale = cutlass::gemm::config::DefaultGemm_AIU_Operand<
+        Arch, uint16_t, true, Int<cute::max(Rows, 16)>, Int<kScaleCols>, true, 0, false>;
+
+    // Merge when the busier scale warp saves at least one AIU load per MMA K step.
+    static constexpr int kMaxPanelLoads = cute::max(PanelScale<BM>::InstNum, PanelScale<BN>::InstNum);
+    static constexpr bool kUseLinearScales = kIsLinear1 && kMaxPanelLoads > kScaleCols;
+
+    template <int Rows>
+    struct LinearScale {
+        using Load = PPU0015_AIU_LOAD<Int<Rows * kScaleCols * 16>, uint16_t, true, kScaleCols, Rows, false>;
+        using SmemLayoutAtom = Layout<Shape<Int<Rows>, Int<kScaleCols>>>;
+        using GmemTiledCopy = decltype(make_tiled_copy(
+            Copy_Atom<Load, uint16_t>{}, Layout<Shape<_1, _1>, cute::Stride<_1, _1>>{}, SmemLayoutAtom{}));
+    };
+
     using Mma = TiledMMA<MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>,
                          Layout<Shape<WarpOnM, WarpOnN, _1>>>;
-    using Mainloop = cutlass::gemm::collective::CollectiveMmaScaleFp4<
+    template <class OperandSFA, class OperandSFB>
+    using MainloopFor = cutlass::gemm::collective::CollectiveMmaScaleFp4<
         cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
         cutlass::float4_t, cutlass::detail::TagToStrideA_t<cutlass::layout::RowMajor>,
         cutlass::float4_t, cutlass::detail::TagToStrideB_t<cutlass::layout::ColumnMajor>, Mma,
@@ -73,6 +88,11 @@ struct MegaMoEMxfp4Kernel {
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
         WarpPipeline>;
+
+    template <int Rows>
+    using ScaleOperand = std::conditional_t<kUseLinearScales, LinearScale<Rows>, PanelScale<Rows>>;
+    using Mainloop = MainloopFor<ScaleOperand<BM>, ScaleOperand<BN>>;
+
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -102,6 +122,8 @@ struct MegaMoEMxfp4Kernel {
         union OverlaidStorage {
             typename Mainloop::SharedStorage mainloop;
             typename Epilogue::SharedStorage epilogue;
+            // Fused dispatch still uses the host's padded shared memory budget.
+            typename MainloopFor<PanelScale<BM>, PanelScale<BN>>::SharedStorage dispatch;
         };
         struct PipelineStorage {
             typename Mainloop::SharedStorage mainloop;
