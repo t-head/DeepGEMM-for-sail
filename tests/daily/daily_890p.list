@@ -13,6 +13,7 @@ python ./tests/test_einsum.py
 python ./tests/test_gemv_dense.py
 python ./tests/test_hyperconnection.py
 python ./tests/test_mega_mhc.py
+python ./tests/test_mega_hc.py
 python ./tests/test_w4a16.py
 python ./tests/test_w4a8.py
 python ./tests/tile_scan_with_test.py --format=GroupedNoPad,data_type:int8,groups:32,m:4096,n:4096,k:7168,em:128,distribution:uniform --thread_count=32

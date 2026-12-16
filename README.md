@@ -887,6 +887,14 @@ We provide a HyperConnection (HC) prenorm GEMM that fuses the prenorm square-sum
 
 For more information, please refer to the `tf32_hc_prenorm_gemm` function documentation.
 
+#### MegaHC for four-branch gated residuals (M890)
+
+`deep_gemm.mega_hc` updates and normalizes the residual, computes low-rank
+projections and gates, and mixes the four branches. Use
+`deep_gemm.pack_mega_hc_weights` once per layer. The runtime selects a
+cooperative decode or tiled prefill plan for the local token count.
+See the [API guide](docs/api/mega_hc.md) and [tests](tests/test_mega_hc.py).
+
 #### Mega-mHC for DeepSeek V4 and V4.1 (810E and M890)
 
 `deep_gemm.mega_mhc` fuses residual update, coefficient prediction, input
