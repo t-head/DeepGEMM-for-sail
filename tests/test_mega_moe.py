@@ -765,7 +765,13 @@ _smoke_precisions = pytest.mark.parametrize(
 @pytest.fixture
 def mega_moe_smoke(mega_moe_group, request):
     """One small public pipeline shared by API and state-reuse regressions."""
-    case = replace(request.param, tokens=(33,))
+    with _smoke_sample(mega_moe_group, request.param) as sample:
+        yield sample
+
+
+@contextmanager
+def _smoke_sample(mega_moe_group, case):
+    case = replace(case, tokens=(33,))
     case.require_world()
     rank, world = dist.get_rank(), dist.get_world_size()
     rng = torch.Generator(device="cuda").manual_seed(20261016 + rank)

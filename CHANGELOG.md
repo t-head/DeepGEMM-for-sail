@@ -16,6 +16,11 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 - Dense BF16 GEMM respects lazy negative inputs, rejects lazy negative
   outputs and tracks writes to the output for PyTorch autograd.
 
+### Changed
+
+- Sail now uses the PPU backend of [DeepJIT](docs/deepjit.md). Building the host extension requires C++20. The default JIT cache moves to `$HOME/.dj`. Existing JIT artifacts will be rebuilt on first use. Set `DG_JIT_CACHE_DIR` to select a cache location.
+- Added `deep_gemm.get_jit()` and asynchronous precompilation through `DG_JIT_DRY_RUN`. Synchronous `set_compile_mode(1)` and `HGGC_WARM_UP` remain available.
+
 ## 1.1.0+v1.2.0
 
 ### Changed

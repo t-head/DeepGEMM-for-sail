@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <hggc_runtime.h>
+#if !defined(__HGGCCC_RTC__)
 #include <math.h>
+#endif
 
 namespace deep_gemm {
 

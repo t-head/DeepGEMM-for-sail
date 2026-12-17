@@ -4,9 +4,8 @@
 #include <cstdint>
 #include <hggc_fp8.h>
 #include "cute/tensor.hpp"
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -26,7 +25,7 @@
 using namespace deep_gemm_int8;
 namespace deep_gemm {
 
-class DynamicTileRuntime final : public LaunchRuntime<DynamicTileRuntime> {
+class DynamicTileRuntime final {
 public:
     struct LinearCombinationArgs {
         float alpha = 1.0f;
@@ -75,12 +74,12 @@ public:
     struct Args {
         //   GemmArguments gemm_args;
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         GemmArguments kernel_params;
         std::string type_info;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/int8_gemm_cutlass3.cuh>
 namespace deep_gemm {{
@@ -132,13 +131,9 @@ __global__ void {}(
                            args.launch_info.num_stages, args.launch_info.gemm_type, args.launch_info.k_large_em,
                            args.type_info, args.launch_info.kernel_name);
     }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
-    }
 };
 
-class GemvRuntime final : public LaunchRuntime<GemvRuntime> {
+class GemvRuntime final {
 public:
     struct GemvtArgs {
         int N;
@@ -180,12 +175,12 @@ public:
     struct Args {
         //   GemmArguments gemm_args;
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         GemvtArgs kernel_params;
         std::string type_info;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         if (!args.launch_info.SmallK) {
             return fmt::format(R"(
 #include <deep_gemm/impls/gemvt.cuh>
@@ -242,22 +237,18 @@ void {}(const GemvtArgs args) {{
                                args.launch_info.src_type, args.launch_info.acc_type);
         }
     }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
-    }
 };
 
-class A8W4GemvRuntime final : public LaunchRuntime<A8W4GemvRuntime> {
+class A8W4GemvRuntime final {
 public:
     struct Args {
         deep_gemm_a8w4_common::A8W4GemvConfig config;
         std::string kernel_name;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         GemvRuntime::GemvtArgs kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/a8w4_int8_gemvt.cuh>
 namespace deep_gemm {{
@@ -271,10 +262,6 @@ void {}(const GemvtArgs args) {{
 )",
                            args.kernel_name, args.config.block_size, args.config.thread_per_n,
                            args.config.n_per_thread, args.config.num_unroll, args.config.swizzle_m);
-    }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
     }
 };
 
@@ -368,11 +355,10 @@ static void m_grouped_gemm_a8w8_per_channel_nt_contiguous_impl(
                                               .type_info = type_info};
 
     const auto& code = INT8GemmCutlass3Runtime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
-    const auto& kernel = runtime->kernel;
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name, {.interleave = dtype != torch::kInt8}));
+    if (!kernel) return;
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -381,19 +367,19 @@ static void m_grouped_gemm_a8w8_per_channel_nt_contiguous_impl(
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        INT8GemmCutlass3Runtime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[GroupedContiguous:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-               args.launch_args.grid_dim.x);
+               args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], expected_m:%d, WarpShape[%d, %d, %d], num_stages:%d\n", block_m,
                block_n, block_k, expected_m, warp_m, warp_n, block_k, num_stages);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n", int(SMSIZE), int(numRegs), int(localSize));
@@ -583,11 +569,10 @@ static std::pair<int, int> m_grouped_gemm_a8w8_per_channel_nt_masked_impl(
             .kernel_params = gemm_args,
             .type_info = type_info};
         const auto& code = DynamicTileRuntime::generate(args);
-        const auto& runtime = compiler->build(kernel_name, code);
-        const auto& kernel = runtime->kernel;
-        int blocks_per_cu = 0;
-        HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block_new.x, SMSIZE);
-        args.launch_args.grid_dim.x *= blocks_per_cu;
+        const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name, {.interleave = dtype != torch::kInt8}));
+        if (!kernel) return {block_m, ceil_div(n, block_n)};
+        const int blocks_per_cu = kernel->max_active_blocks(block_new.x, SMSIZE);
+        args.launch_args.grid_dim->x *= blocks_per_cu;
 
         DgProfParam dg_prof_params;
         if (deep_gemm::profiling_enabled()) {
@@ -597,7 +582,7 @@ static std::pair<int, int> m_grouped_gemm_a8w8_per_channel_nt_masked_impl(
         }
         {
             auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-            DynamicTileRuntime::launch(runtime, args);
+            jit->launch(kernel, args.launch_args, args.kernel_params);
         }
         return std::make_pair(block_m, ceil_div(n, block_n));
     }
@@ -630,11 +615,10 @@ static std::pair<int, int> m_grouped_gemm_a8w8_per_channel_nt_masked_impl(
                                               .type_info = type_info};
 
     const auto& code = INT8GemmCutlass3Runtime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
-    const auto& kernel = runtime->kernel;
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name, {.interleave = dtype != torch::kInt8}));
+    if (!kernel) return {block_m, ceil_div(n, block_n)};
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -644,18 +628,18 @@ static std::pair<int, int> m_grouped_gemm_a8w8_per_channel_nt_masked_impl(
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        INT8GemmCutlass3Runtime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
         printf("[GroupedMasked:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-               args.launch_args.grid_dim.x);
+               args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], expected_m:%d, WarpShape[%d, %d, %d], num_stages:%d\n", block_m,
                block_n, block_k, expected_m, warp_m, warp_n, block_k, num_stages);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n", int(SMSIZE), int(numRegs), int(localSize));
@@ -747,17 +731,18 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
                                           .launch_args = {grid, block, 0},
                                           .kernel_params = gemv_args};
         const auto& code = A8W4GemvRuntime::generate(args);
-        const auto& runtime = compiler->build(kernel_name, code);
+        const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name));
+        if (!kernel) return;
         {
             auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-            A8W4GemvRuntime::launch(runtime, args);
+            jit->launch(kernel, args.launch_args, args.kernel_params);
         }
 
         char* pEnv_params = std::getenv("show_log");
         if (pEnv_params && isdigit(*pEnv_params)) {
             int numRegs = 0, localSize = 0;
-            hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel);
-            hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel);
+            lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+            lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
             printf("[GemV-A8W4-INT8:]\n");
             printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
             printf("BlockSize:%d, NPerThread:%d, ThreadPerN:%d, NPerBlock:%d, NUM_UNROLL:%d, SWZL_SIZE_M:%d\n",
@@ -816,18 +801,18 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
                                           .launch_args = {grid, block, 0},
                                           .kernel_params = gemmv_args};
             const auto& code = GemvRuntime::generate(args);
-            const auto& runtime = compiler->build("batched_gemvt_kernel", code);
-            const auto& kernel = runtime->kernel;
+            const auto& kernel = jit->compile("batched_gemvt_kernel", code, compiler_options("batched_gemvt_kernel"));
+            if (!kernel) return;
             {
                 auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-                GemvRuntime::launch(runtime, args);
+                jit->launch(kernel, args.launch_args, args.kernel_params);
             }
 
             char* pEnv_params = std::getenv("show_log");
             if (pEnv_params && isdigit(*pEnv_params)) {
                 int numRegs = 0, localSize = 0;
-                hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-                hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+                lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+                lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
                 printf("[GemV-INT8:]\n");
                 printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
@@ -865,18 +850,18 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
                                           .kernel_params = gemmv_args};
 
             const auto& code = GemvRuntime::generate(args);
-            const auto& runtime = compiler->build("batched_gemvt_small_k_kernel", code);
-            const auto& kernel = runtime->kernel;
+            const auto& kernel = jit->compile("batched_gemvt_small_k_kernel", code, compiler_options("batched_gemvt_small_k_kernel"));
+            if (!kernel) return;
             {
                 auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-                GemvRuntime::launch(runtime, args);
+                jit->launch(kernel, args.launch_args, args.kernel_params);
             }
 
             char* pEnv_params = std::getenv("show_log");
             if (pEnv_params && isdigit(*pEnv_params)) {
                 int numRegs = 0, localSize = 0;
-                hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-                hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+                lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+                lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
                 printf("[GemV-INT8:]\n");
                 printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
@@ -987,8 +972,8 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
             .launch_args = {1, block_size, 0},
         };
         const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
-        const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        const auto& blockinfo_kernel = jit->compile("computeBlockInfoKernel", code_blockinfo, compiler_options("computeBlockInfoKernel"));
+        ComputeBlockInfoKernelRuntime::launch(blockinfo_kernel, compute_block_info_args);
         layout_info = block_m_info.data_ptr<int32_t>();
     }
 
@@ -1026,11 +1011,10 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
                                       .type_info = type_info};
 
     const auto& code = INT8GemmCutlass3Runtime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
-    const auto& kernel = runtime->kernel;
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name, {.interleave = dtype != torch::kInt8}));
+    if (!kernel) return;
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -1039,18 +1023,18 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        INT8GemmCutlass3Runtime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
         printf("[GroupedNoPad:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-               args.launch_args.grid_dim.x);
+               args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], expected_m:%d, WarpShape[%d, %d, %d], num_stages:%d\n", block_m,
                block_n, block_k, expected_m, warp_m, warp_n, block_k, num_stages);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n", int(SMSIZE), int(numRegs), int(localSize));

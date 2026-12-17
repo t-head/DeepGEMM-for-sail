@@ -1,4 +1,6 @@
 #pragma once
+
+#include "compiler_options.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -39,14 +41,14 @@ struct FusedInputs {
     torch::Tensor experts, tokens, aligned;
 };
 
-class StreamedGatherRuntime final : public LaunchRuntime<StreamedGatherRuntime> {
+class StreamedGatherRuntime final {
   public:
     struct Args {
         int k, groups;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         w4fa8_streamed::GatherParams params;
     };
-    static std::string generate_impl(const Args& a) {
+    static std::string generate(const Args& a) {
         return fmt::format(R"(
 #include <deep_gemm/impls/w4a8_streamed_gemm.cuh>
 extern "C" __global__ __launch_bounds__(256)
@@ -56,16 +58,13 @@ void w4a8_streamed_gather(deep_gemm::w4fa8_streamed::GatherParams p) {{
 )",
                            a.k, a.groups);
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args a) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.params));
-    }
 };
 
-class StreamedDecodeRuntime final : public LaunchRuntime<StreamedDecodeRuntime> {
+class StreamedDecodeRuntime final {
   public:
     struct Args {
         int n, k, tile_n, groups;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         w4fa8_streamed::DecodeParams params;
         bool skip_fence = false;
         bool empty_flat = false;
@@ -91,7 +90,7 @@ class StreamedDecodeRuntime final : public LaunchRuntime<StreamedDecodeRuntime> 
                    ? fmt::format("deep_gemm::w4fa8_streamed::gather_body<{}, deep_gemm::w4fa8_streamed::kBlockM, {}>(gather, params.group_start);", a.k, a.groups)
                    : "";
     }
-    static std::string generate_impl(const Args& a) {
+    static std::string generate(const Args& a) {
         const bool fast = full_n_fast(a);
         const std::string gather_arg = a.fuse_gather ? ", deep_gemm::w4fa8_streamed::GatherParams gather" : "";
         if (a.empty_flat)
@@ -119,24 +118,24 @@ void {}(deep_gemm::w4fa8_streamed::DecodeParams params{}) {{
                            kernel_name(a), gather_arg, fast ? "decode_fulln_rows32_body" : "decode_tile_body", a.n, a.k,
                            a.tile_n, a.groups, fast && a.skip_fence ? ", true" : "", gather_call(a));
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args a) {
+    static void launch(Jit& owner, const CompiledKernel& kernel, const Args& a) {
         if (a.fuse_gather)
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.params, a.gather));
+            owner.launch(kernel, a.launch_args, a.params, a.gather);
         else
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.params));
+            owner.launch(kernel, a.launch_args, a.params);
     }
 };
 
-class StreamedCoreRuntime final : public LaunchRuntime<StreamedCoreRuntime> {
+class StreamedCoreRuntime final {
   public:
     struct Args {
         int n, k, tile_n, groups;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         StreamedCoreParams params;
         bool apply_inv_scale = false;
         float inv_scale = 1.f;
     };
-    static std::string generate_impl(const Args& a) {
+    static std::string generate(const Args& a) {
         return fmt::format(R"(
 #include <deep_gemm/impls/w4a8_streamed_gemm.cuh>
 using Traits = deep_gemm::w4fa8_streamed::CoreTraits<{}, {}, {}, {}, deep_gemm::w4fa8_streamed::kBlockM, 256, 64, 64, 4, {}>;
@@ -160,13 +159,13 @@ void fp8_grouped_deep_gemm_w4a8_streamed_core(Params params) {{
                            a.apply_inv_scale ? offsetof(ScaledCoreParams, epilogue) : offsetof(StreamedCoreParams, epilogue),
                            a.apply_inv_scale ? offsetof(ScaledCoreParams, scheduler) : offsetof(StreamedCoreParams, scheduler));
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args a) {
+    static void launch(Jit& owner, const CompiledKernel& kernel, const Args& a) {
         if (a.apply_inv_scale) {
             ScaledCoreParams p{a.params.mode, a.params.problem_shape, {a.params.mainloop, a.inv_scale},
                                a.params.epilogue, a.params.hw_info, a.params.scheduler, a.params.workspace, a.params.signal};
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, p));
+            owner.launch(kernel, a.launch_args, p);
         } else {
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.params));
+            owner.launch(kernel, a.launch_args, a.params);
         }
     }
 };
@@ -176,11 +175,11 @@ void fp8_grouped_deep_gemm_w4a8_streamed_core(Params params) {{
 struct StreamedKernels {
     StreamedDecodeRuntime::Args decode;
     StreamedCoreRuntime::Args core;
-    std::shared_ptr<KernelRuntime> decoder, gemm;
+    CompiledKernel decoder, gemm;
 };
 struct StreamedPreparedPlan {
     std::map<std::pair<int, int>, StreamedKernels> kernels;
-    std::shared_ptr<KernelRuntime> gather;
+    CompiledKernel gather;
     bool warmed = false;
 };
 
@@ -197,13 +196,13 @@ static void log_streamed_config(const StreamedConfig& execution, int m, int n, i
         for (const auto& entry : prepared.kernels) {
             const auto& core = entry.second;
             int regs = 0, stack = 0;
-            hgFuncGetAttribute(&regs, HG_FUNC_ATTRIBUTE_NUM_REGS, core.gemm->kernel);
-            hgFuncGetAttribute(&stack, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, core.gemm->kernel);
+            lazy_hgFuncGetAttribute(&regs, HG_FUNC_ATTRIBUTE_NUM_REGS, core.gemm->kernel);
+            lazy_hgFuncGetAttribute(&stack, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, core.gemm->kernel);
             printf("[W4FA8 streamed core] group:%d n:%d block:[%d,%d,%d] warp:[%d,%d,%d] stages:%d "
                    "smem:%d vreg:%d stack:%d tb_per_sm:%u threads:%u\n",
                    entry.first.first, entry.first.second, c.block_m, c.block_n, c.block_k,
-                   c.warp_m, c.warp_n, c.warp_k, c.num_stages, core.core.launch_args.smem_size, regs, stack,
-                   core.core.launch_args.grid_dim.x / c.num_sms, core.core.launch_args.block_dim.x);
+                   c.warp_m, c.warp_n, c.warp_k, c.num_stages, core.core.launch_args.num_smem_bytes.value_or(0), regs, stack,
+                   core.core.launch_args.grid_dim->x / c.num_sms, core.core.launch_args.block_dim->x);
         }
     }
 }
@@ -216,6 +215,7 @@ struct StreamedAsyncContext {
     std::mutex submit_mutex;
     // Shape readiness is CPU metadata only; no decoded weights are retained.
     using ShapeKey = std::tuple<int, int, int, int, int, int, int, bool, bool, bool, bool, int, DecodeFencePolicy>;
+    std::weak_ptr<Jit> plan_owner;
     std::map<ShapeKey, StreamedPreparedPlan> prepared_plans;
 
     explicit StreamedAsyncContext(int device_) : device(device_) {}
@@ -264,11 +264,11 @@ struct StreamedAsyncContext {
 };
 
 static std::shared_ptr<StreamedAsyncContext> streamed_async_context(int device, hggcStream_t caller, bool create) {
-    using Key = std::pair<int, uintptr_t>;
+    using Key = std::pair<JitContext, uintptr_t>;
     static std::mutex mutex;
     static std::map<Key, std::shared_ptr<StreamedAsyncContext>> contexts;
     std::lock_guard<std::mutex> lock(mutex);
-    const Key key{device, reinterpret_cast<uintptr_t>(caller)};
+    const Key key{deep_jit::hggc::current_context_key(), reinterpret_cast<uintptr_t>(caller)};
     auto found = contexts.find(key);
     if (found != contexts.end())
         return found->second;
@@ -279,13 +279,6 @@ static std::shared_ptr<StreamedAsyncContext> streamed_async_context(int device, 
     context->initialize();
     contexts.emplace(key, context);
     return context;
-}
-
-template <typename Runtime, typename Args>
-static void launch_streamed_on(const std::shared_ptr<KernelRuntime>& runtime, const Args& args, hggcStream_t stream) {
-    const auto& launch = args.launch_args;
-    auto config = construct_launch_config(runtime->kernel, stream, launch.smem_size, launch.grid_dim, launch.block_dim);
-    Runtime::launch_impl(runtime->kernel, config, args);
 }
 
 // Prepare every declared chunk/tail and numerical variant on the actual caller stream.
@@ -314,7 +307,15 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
     const bool chunk_gather = execution.gather == GatherPolicy::Chunk;
     // The entire event submission is atomic with respect to other host callers
     // using this caller stream; previously queued waits retain their event record.
-    std::lock_guard<std::mutex> lock(context->submit_mutex);
+    auto lock = lock_for_submission(context->submit_mutex);
+    const auto owner = jit.get();
+    if (context->plan_owner.lock() != owner) {
+        // The streams/events belong to the context. Only kernels and their
+        // capture readiness belong to the previous JIT instance.
+        if (capturing) return false;
+        context->prepared_plans.clear();
+        context->plan_owner = owner;
+    }
     const StreamedAsyncContext::ShapeKey key{m, n, k, groups, num_sms, chunk, tile_n, ramp, allow_sparse, is_fused, inv_scale != 1.f, int(execution.gather), execution.decode_fence};
     // A captured call may only reuse resources and kernels warmed on this caller.
     auto prepared = context->prepared_plans.find(key);
@@ -339,24 +340,26 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
             pair.decode.fuse_gather = chunk_gather && is_fused;
             pair.core = {n, k, local_n, local_groups, {dim3(num_sms), dim3(threads), core_smem}, {}};
             pair.core.apply_inv_scale = inv_scale != 1.f;
-            pair.decoder = compiler->build(StreamedDecodeRuntime::kernel_name(pair.decode),
-                                           StreamedDecodeRuntime::generate(pair.decode));
-            pair.gemm =
-                compiler->build("fp8_grouped_deep_gemm_w4a8_streamed_core", StreamedCoreRuntime::generate(pair.core));
-            construct_launch_config(pair.gemm->kernel, context->compute, core_smem, pair.core.launch_args.grid_dim,
-                                    pair.core.launch_args.block_dim);
-            int blocks = 0;
-            DG_HGGC_UNIFIED_CHECK(
-                hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, pair.gemm->kernel, threads, core_smem));
+            const auto decoder = StreamedDecodeRuntime::kernel_name(pair.decode);
+            const bool fast = !pair.decode.empty_flat && StreamedDecodeRuntime::full_n_fast(pair.decode);
+            pair.decoder = owner->compile(decoder, StreamedDecodeRuntime::generate(pair.decode),
+                                          CompilerTuning{.interleave = fast}(*owner, decoder));
+            constexpr auto core = "fp8_grouped_deep_gemm_w4a8_streamed_core";
+            pair.gemm = owner->compile(core, StreamedCoreRuntime::generate(pair.core),
+                                       CompilerTuning{.interleave = true}(*owner, core));
+            if (!pair.gemm) continue;
+            pair.gemm->set_shared_memory(core_smem);
+            const int blocks = pair.gemm->max_active_blocks(threads, core_smem);
             DG_HOST_ASSERT(blocks > 0);
             pair.core.launch_args.grid_dim = dim3(num_sms * blocks);
         }
         if (is_fused && !chunk_gather)
-            next.gather = compiler->build("w4a8_streamed_gather", StreamedGatherRuntime::generate(gather_args));
+            next.gather = owner->compile("w4a8_streamed_gather", StreamedGatherRuntime::generate(gather_args), CompilerTuning{}(*owner, "w4a8_streamed_gather"));
+        if (owner->is_precompiling()) return true;
         // Publish only a complete plan. Capture never enters a compiler or module loader.
         prepared = context->prepared_plans.emplace(key, std::move(next)).first;
     }
-    if (is_compile_only()) return true;
+    if (owner->is_compile_only()) return true;
     const auto& kernels = prepared->second.kernels;
     const auto& gather_kernel = prepared->second.gather;
     log_streamed_config(execution, int(a.size(0)), n, k, groups, m, chunk, parts, prepared->second);
@@ -400,7 +403,8 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
                       int(a.size(0))};
             if (!chunk_gather) {
                 gather_args.params = gather;
-                launch_streamed_on<StreamedGatherRuntime>(gather_kernel, gather_args, caller);
+                gather_args.launch_args.stream = caller;
+                owner->launch(gather_kernel, gather_args.launch_args, gather_args.params);
             }
         }
         auto output = reinterpret_cast<cutlass::bfloat16_t*>(d.data_ptr());
@@ -424,7 +428,8 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
                            rows.data_ptr<int32_t>(),
                            group_start};
             args.gather = gather;
-            launch_streamed_on<StreamedDecodeRuntime>(pair.decoder, args, context->decode);
+            args.launch_args.stream = context->decode;
+            StreamedDecodeRuntime::launch(*owner, pair.decoder, args);
         };
         auto core = [&](int index) {
             const auto& work = plan[index];
@@ -443,7 +448,8 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
                            {uint32_t(m), rows.data_ptr<int32_t>() + group_start, range},
                            nullptr,
                            nullptr};
-            launch_streamed_on<StreamedCoreRuntime>(pair.gemm, args, context->compute);
+            args.launch_args.stream = context->compute;
+            StreamedCoreRuntime::launch(*owner, pair.gemm, args);
         };
 
         try {

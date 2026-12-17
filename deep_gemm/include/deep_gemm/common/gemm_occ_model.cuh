@@ -24,7 +24,9 @@
 //   - GemmOccModel evaluates the shared estimator at compile time. Runtime
 //     configuration selection calls estimate_gemm_occupancy with the same formulas.
 
+#if !defined(__HGGCCC_RTC__)
 #include <hggc_runtime_api.h>
+#endif
 
 #include <cute/config.hpp>
 #include <cute/numeric/integral_constant.hpp>
@@ -41,6 +43,7 @@ namespace deep_gemm {
 // PPU nodes are homogeneous (all devices same SKU) and these values are static
 // per SKU, so one process-wide query suffices.
 // ---------------------------------------------------------------------------
+#if !defined(__HGGCCC_RTC__)
 class PpuHwParams {
 public:
     int tsm_per_cu          = 0;
@@ -68,6 +71,7 @@ private:
         total_vreg_per_cu = regs / 32;
     }
 };
+#endif
 
 // Shared by runtime configuration selection and the constexpr launch-bounds wrapper.
 // Resource-infeasible runtime candidates return occ == 0.

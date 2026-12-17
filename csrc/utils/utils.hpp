@@ -5,25 +5,25 @@
 #include <hggc_runtime_api.h>
 #include "math.hpp"
 #include "system.hpp"
-#include "../jit/acarch.h"
-#include "../jit/device_runtime.hpp"
+#include "../utils/acarch.h"
+#include "../runtime/runtime.hpp"
 
 namespace deep_gemm {
 
-// The SM budget is owned by DeviceRuntime (jit/device_runtime.hpp) so that the pybind-exposed
+// The SM budget is owned by Runtime (runtime/runtime.hpp) so that the pybind-exposed
 // set_num_sms() actually drives the kernels. This free function is kept as a thin alias because
 // every GEMM impl calls get_num_sms() unqualified; it now routes to that single source of truth.
 int get_num_sms() {
-    return device_runtime->get_num_sms();
+    return deep_gemm::runtime->get_num_sms();
 }
 
 bool is_ppu1v5_device() {
-    const auto [major, minor] = device_runtime->get_arch_pair();
+    const auto [major, minor] = deep_gemm::runtime->get_arch_pair();
     return major == 8 and minor == 9;
 }
 
 static acArch_t get_ppu_arch() {
-    const auto [major, minor] = device_runtime->get_arch_pair();
+    const auto [major, minor] = deep_gemm::runtime->get_arch_pair();
     if (major == 8 and minor == 9) {
         return AC_PPU0015;
     } else if (major == 8 and minor == 0) {
@@ -34,7 +34,7 @@ static acArch_t get_ppu_arch() {
 }
 
 int get_sm_count() {
-    return device_runtime->get_prop()->multiProcessorCount;
+    return deep_gemm::runtime->get_prop()->multiProcessorCount;
 }
 
 std::unordered_map<std::string, int> get_extra_info(int m = 0, int n = 0, int k = 0, int dtype = 1,

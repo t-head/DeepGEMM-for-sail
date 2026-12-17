@@ -9,9 +9,8 @@
 #include <type_traits>
 #include <vector>
 
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/layout.hpp"
@@ -28,7 +27,7 @@ static constexpr int kPagedMqaBlockKV = 64;
 // ---------------------------------------------------------------- metadata
 
 // Builds the `schedule_metadata` table consumed by the paged kernel. A tiny single-block kernel.
-class PagedMqaLogitsMetadataRuntime final : public LaunchRuntime<PagedMqaLogitsMetadataRuntime> {
+class PagedMqaLogitsMetadataRuntime final {
 public:
     struct KernelArguments {
         uint32_t batch_size;
@@ -46,11 +45,11 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         KernelArguments kernel_args;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const bool grouped = args.launch_info.group_q != 0;
         return fmt::format(
             R"(
@@ -77,21 +76,22 @@ __global__ void {}(
             grouped ? fmt::format(", {}", args.launch_info.group_q) : "", grouped ? ", indices" : "");
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         const auto& p = args.kernel_args;
         if (args.launch_info.group_q)
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, p.batch_size, p.next_n, p.context_lens, p.schedule_metadata, p.indices));
+            jit->launch(kernel, options, p.batch_size, p.next_n, p.context_lens, p.schedule_metadata, p.indices);
         else
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, p.batch_size, p.next_n, p.context_lens, p.schedule_metadata));
+            jit->launch(kernel, options, p.batch_size, p.next_n, p.context_lens, p.schedule_metadata);
     }
 };
 
-class FP4VarlenMetadataRuntime final : public LaunchRuntime<FP4VarlenMetadataRuntime> {
+class FP4VarlenMetadataRuntime final {
 public:
     static constexpr int kSharedWorkspaceRows = 1024;
 
     struct Args {
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         int block_q, split_kv, workers, num_cus, singleton_cost_multiplier, shared_rows;
         uint32_t nq;
         const uint32_t* lengths;
@@ -100,7 +100,7 @@ public:
         uint32_t* units;
         uint64_t* suffix;
     };
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/scheduler/paged_mqa_logits_scheduler.cuh>
 extern "C" __global__ void attention_paged_mqa_logits_metadata_varlen(
@@ -112,9 +112,9 @@ extern "C" __global__ void attention_paged_mqa_logits_metadata_varlen(
 }}
 )", args.block_q, args.split_kv, args.workers, args.singleton_cost_multiplier, args.shared_rows, args.num_cus);
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.nq, args.lengths,
-                                            args.indices, args.metadata, args.units, args.suffix));
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        jit->launch(kernel, args.launch_args, args.nq, args.lengths,
+                                            args.indices, args.metadata, args.units, args.suffix);
     }
 };
 
@@ -166,7 +166,7 @@ struct PagedMqaLogitsFP4Arguments {
 // One runtime for both paged flavours; they share the full template parameter list
 // (SPLIT_MBLOCK is always false for non-FP4).
 template <typename ArgumentsT>
-class PagedMqaLogitsRuntime final : public LaunchRuntime<PagedMqaLogitsRuntime<ArgumentsT>> {
+class PagedMqaLogitsRuntime final {
 public:
     struct LaunchInfo {
         std::string include_header, kernel_class;
@@ -182,11 +182,11 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         ArgumentsT kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto& info = args.launch_info;
         return fmt::format(
             R"(
@@ -236,10 +236,6 @@ __global__ void {}(
             info.num_q_stages, info.num_kv_stages, info.split_mblock, info.scale_mode, info.kernel_class,
             info.kernel_template_args,
             info.smem_size, info.num_threads, info.kernel_name);
-    }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
     }
 };
 
@@ -295,7 +291,7 @@ static HgtxRangeGuard show_paged_varlen_ut(DgProfParam& params) {
 template <typename ArgumentsT>
 static void launch_paged_mqa_logits(const std::string& include_header, const std::string& kernel_class,
                                     const std::string& scale_mode, const deep_gemm_mqa_common::PagedMqaConfig& config,
-                                    const LaunchArgs& launch, const std::string& element_qk,
+                                    const Jit::LaunchOptions& launch, const std::string& element_qk,
                                     const std::string& element_acc, const std::string& element_logits,
                                     const std::string& element_weights, const std::string& dtype_tag,
                                     int num_heads, int head_dim, int page_kv, int block_kv, int max_context_len,
@@ -305,7 +301,7 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
     const bool is_fp4 = dtype_tag == "fp4";
     const auto& tile = config.tile;
     const bool grouped = config.grouped;
-    const int next_n = config.next_n, num_threads = launch.block_dim.x, smem_size = launch.smem_size;
+    const int next_n = config.next_n, num_threads = launch.block_dim->x, smem_size = launch.num_smem_bytes.value_or(0);
 
     std::string kernel_template_args;
     if (not is_fp4)
@@ -325,16 +321,17 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
     };
 
     const auto& code = Runtime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name, {.offline_vregrr = is_fp4 && grouped && !is_avg}));
+    if (!kernel) return;
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
-        const int num_sms = get_num_sms(), num_blocks = launch.grid_dim.x;
+        const int num_sms = get_num_sms(), num_blocks = launch.grid_dim->x;
         int blocks_per_cu = 0;
-        hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, runtime->kernel, num_threads, smem_size);
+        blocks_per_cu = kernel->max_active_blocks(num_threads, smem_size);
         int num_regs = 0, local_size = 0;
-        hgFuncGetAttribute(&num_regs, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel);
-        hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel);
+        lazy_hgFuncGetAttribute(&num_regs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[paged_mqa_logits%s:]\n", is_fp4 ? "_fp4" : "");
         printf("kNumHeads:%d, kHeadDim:%d%s, kNextN:%d, PAGE_KV:%d, SPLIT_KV:%d\n", num_heads, head_dim,
@@ -373,7 +370,7 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
     }
     {
         auto profiling_guard = grouped ? show_paged_varlen_ut(dg_prof_params) : deep_gemm::show_gemm_ut(dg_prof_params);
-        Runtime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 }
 
@@ -415,9 +412,8 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
             .units = shared_rows ? nullptr : scratch + metadata_words,
             .suffix = shared_rows ? nullptr : reinterpret_cast<uint64_t*>(scratch + suffix_offset),
         };
-        const auto& runtime = compiler->build("attention_paged_mqa_logits_metadata_varlen",
-                                              FP4VarlenMetadataRuntime::generate(args));
-        FP4VarlenMetadataRuntime::launch(runtime, args);
+        const auto& kernel = jit->compile("attention_paged_mqa_logits_metadata_varlen", FP4VarlenMetadataRuntime::generate(args), compiler_options("attention_paged_mqa_logits_metadata_varlen"));
+        FP4VarlenMetadataRuntime::launch(kernel, args);
         return metadata;
     }
     auto schedule_metadata = torch::empty(
@@ -434,8 +430,8 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
                         grouped ? reinterpret_cast<const uint32_t*>(indices->data_ptr()) : nullptr},
     };
     const auto& code = PagedMqaLogitsMetadataRuntime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
-    PagedMqaLogitsMetadataRuntime::launch(runtime, args);
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    PagedMqaLogitsMetadataRuntime::launch(kernel, args);
 
     return schedule_metadata;
 }
@@ -513,7 +509,7 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
         tile, config.block_n(), head_dim, static_cast<int>(q.element_size()), static_cast<int>(weights.element_size()),
         is_fp4, grouped);
     const int num_threads = deep_gemm_mqa_common::get_paged_num_threads(config.query_tiles, tile.split_kv, tile.warp_kv);
-    const LaunchArgs launch{dim3(schedule_meta_size - 1), dim3(num_threads), smem_size};
+    const Jit::LaunchOptions launch{dim3(schedule_meta_size - 1), dim3(num_threads), smem_size};
     const auto& kernel_name = "attention_paged_mqa_logits_" + dtype_tag + (is_avg ? "_avg" : "");
 
     const auto* context_lens_ptr = reinterpret_cast<const uint32_t*>(context_lens.data_ptr());

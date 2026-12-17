@@ -35,7 +35,9 @@
 #include <deep_gemm/impls/fp4_gemm_cutlass3_dynamic.cuh>
 #include <deep_gemm/mma/fp4_mma.cuh>
 #include <deep_gemm/epilogue/fp4_epilogue_silu_and_mul_post_quant.cuh>
+#if !defined(__HGGCCC_RTC__)
 #include <math.h>
+#endif
 
 using namespace cute;
 

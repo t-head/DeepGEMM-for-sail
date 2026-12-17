@@ -3,9 +3,8 @@
 #include <torch/python.h>
 #include <cstdint>
 #include "cute/tensor.hpp"
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -35,7 +34,7 @@ static Config get_grouped_bf16_with_c_config(int m, int n, int k, int num_sms,
     constexpr int bm = 256, wide_bn = 256, bk = 64;
     if (from_lut || !aligned_cd || n % 8 != 0 || k % 8 != 0 || m % bm != 0)
         return fallback;
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     if (prop->major != 8 || prop->minor != 9)
         return fallback;
 
@@ -71,18 +70,18 @@ static Config get_grouped_bf16_with_c_config(int m, int n, int k, int num_sms,
     return {num_sms, bm, bn, bk, 64, bn == 64 ? 32 : 64, stages, smem};
 }
 
-class ValidateCompactGroupEndsRuntime final : public LaunchRuntime<ValidateCompactGroupEndsRuntime> {
+class ValidateCompactGroupEndsRuntime final {
 public:
     struct Args {
         const int32_t* ends;
         int64_t groups;
         int64_t row_capacity;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
     };
 
     static std::tuple<> compile_key(const Args&) { return {}; }
 
-    static std::string generate_impl(const Args&) {
+    static std::string generate(const Args&) {
         return R"(
 #include <deep_gemm/common/exception.cuh>
 extern "C" __global__ void validate_compact_group_ends(const int32_t* ends, int64_t groups, int64_t row_capacity) {
@@ -96,8 +95,8 @@ extern "C" __global__ void validate_compact_group_ends(const int32_t* ends, int6
 )";
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.ends, args.groups, args.row_capacity));
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        jit->launch(kernel, args.launch_args, args.ends, args.groups, args.row_capacity);
     }
 };
 
@@ -106,8 +105,8 @@ static void validate_compact_group_ends(const torch::Tensor& ends, int64_t row_c
     const auto groups = ends.numel();
     ValidateCompactGroupEndsRuntime::Args args{ends.data_ptr<int32_t>(), groups, row_capacity,
         {dim3(ceil_div<int64_t>(groups, threads)), dim3(threads), 0}};
-    const auto runtime = compiler->build_cached<ValidateCompactGroupEndsRuntime>("validate_compact_group_ends", args);
-    ValidateCompactGroupEndsRuntime::launch(runtime, args);
+    const auto kernel = jit->compile_cached<ValidateCompactGroupEndsRuntime>("validate_compact_group_ends", args, CompilerTuning{});
+    ValidateCompactGroupEndsRuntime::launch(kernel, args);
 }
 
 template <bool BIsMNMajor, bool ScalarNoC>
@@ -160,7 +159,7 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(const torch::Tensor
                          block_m % 16 == 0 && block_n % 16 == 0 &&
                          reinterpret_cast<uintptr_t>(source) % 16 == 0 && n % 8 == 0 &&
                          reinterpret_cast<uintptr_t>(output) % 16 == 0 &&
-                         SMSIZE <= device_runtime->get_prop()->sharedMemPerBlockOptin;
+                         SMSIZE <= deep_gemm::runtime->get_prop()->sharedMemPerBlockOptin;
     const char* kernel_name = stage_c ? "bf16_grouped_deep_gemm_contiguous_stage_c" :
                               with_c  ? "bf16_grouped_deep_gemm_contiguous_add_c" :
                               ScalarNoC ? "bf16_grouped_deep_gemm_contiguous_scalar" :
@@ -195,15 +194,12 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(const torch::Tensor
         .launch_args = {grid, block, SMSIZE},
         .kernel_params = params};
     const auto& code = Runtime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
-    const auto& kernel = runtime->kernel;
-    int blocks_per_cu = 0;
-    if (SMSIZE > 0) {
-        DG_HGGC_DRIVER_CHECK(lazy_hgFuncSetAttribute(kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, SMSIZE));
-    }
-    DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE));
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    if (!kernel) return;
+    kernel->set_shared_memory(SMSIZE);
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
     DG_HOST_ASSERT(blocks_per_cu > 0);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -221,20 +217,20 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(const torch::Tensor
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        Runtime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[GroupedContiguous:]\n");
         printf("WithC:%d, StageC:%d\n", int(with_c), int(stage_c));
         printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-               args.launch_args.grid_dim.x);
+               args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], expected_m:%d, WarpShape[%d, %d, %d], num_stages:%d\n", block_m,
                block_n, block_k, expected_m, warp_m, warp_n, block_k, num_stages);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n",int(SMSIZE), int(numRegs), int(localSize));
@@ -311,11 +307,10 @@ static std::pair<int, int> m_grouped_gemm_bf16_bf16_bf16_nt_masked_impl(const to
                                               .launch_args = {grid, block, SMSIZE},
                                               .kernel_params = params};
     const auto& code = BF16GemmCutlass3Runtime::generate(args);
-    const auto& runtime = compiler->build("bf16_grouped_deep_gemm_masked", code);
-    const auto& kernel = runtime->kernel;
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const auto& kernel = jit->compile("bf16_grouped_deep_gemm_masked", code, compiler_options("bf16_grouped_deep_gemm_masked"));
+    if (!kernel) return {block_m, ceil_div(n, block_n)};
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -324,19 +319,19 @@ static std::pair<int, int> m_grouped_gemm_bf16_bf16_bf16_nt_masked_impl(const to
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        BF16GemmCutlass3Runtime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[GroupedMasked:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-               args.launch_args.grid_dim.x);
+               args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], expected_m:%d, WarpShape[%d, %d, %d], num_stages:%d\n", block_m,
                block_n, block_k, expected_m, warp_m, warp_n, block_k, num_stages);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n",int(SMSIZE), int(numRegs), int(localSize));
@@ -420,18 +415,18 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
                                           .launch_args = {grid, block, 0},
                                           .kernel_params = gemmv_args};
             const auto& code = GemvRuntime::generate(args);
-            const auto& runtime = compiler->build("batched_gemvt_kernel", code);
-            const auto& kernel = runtime->kernel;
+            const auto& kernel = jit->compile("batched_gemvt_kernel", code, compiler_options("batched_gemvt_kernel"));
+            if (!kernel) return;
             {
                 auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-                GemvRuntime::launch(runtime, args);
+                jit->launch(kernel, args.launch_args, args.kernel_params);
             }
 
             char* pEnv_params = std::getenv("show_log");
             if (pEnv_params && isdigit(*pEnv_params)) {
                 int numRegs = 0, localSize = 0;
-                hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-                hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+                lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+                lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
                 printf("[GemV-BF16:]\n");
                 printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
@@ -469,18 +464,18 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
                                   .launch_args = {grid_x * grid_y, block, 0},
                                   .kernel_params = gemmv_args};
             const auto& code = GemvRuntime::generate(args);
-            const auto& runtime = compiler->build("batched_gemvt_small_k_kernel", code);
-            const auto& kernel = runtime->kernel;
+            const auto& kernel = jit->compile("batched_gemvt_small_k_kernel", code, compiler_options("batched_gemvt_small_k_kernel"));
+            if (!kernel) return;
             {
                 auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-                GemvRuntime::launch(runtime, args);
+                jit->launch(kernel, args.launch_args, args.kernel_params);
             }
 
             char* pEnv_params = std::getenv("show_log");
             if (pEnv_params && isdigit(*pEnv_params)) {
                 int numRegs = 0, localSize = 0;
-                hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-                hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+                lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+                lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
                 printf("[GemV-BF16:]\n");
                 printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
@@ -564,8 +559,8 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
             .launch_args = {1, block_size, 0},
         };
         const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
-        const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        const auto& blockinfo_kernel = jit->compile("computeBlockInfoKernel", code_blockinfo, compiler_options("computeBlockInfoKernel"));
+        ComputeBlockInfoKernelRuntime::launch(blockinfo_kernel, compute_block_info_args);
         layout_info = reinterpret_cast<int32_t*>(block_m_info.data_ptr<int32_t>());
     }
     const auto gemm_args = BF16GemmCutlass3Runtime::GemmArguments{
@@ -592,11 +587,10 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
                                               .launch_args = {grid, block, SMSIZE},
                                               .kernel_params = params};
     const auto& code = BF16GemmCutlass3Runtime::generate(args);
-    const auto& runtime = compiler->build("bf16_grouped_deep_gemm_NoPad", code);
-    const auto& kernel = runtime->kernel;
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const auto& kernel = jit->compile("bf16_grouped_deep_gemm_NoPad", code, compiler_options("bf16_grouped_deep_gemm_NoPad"));
+    if (!kernel) return;
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -605,19 +599,19 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        BF16GemmCutlass3Runtime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[GroupedNoPad:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-               args.launch_args.grid_dim.x);
+               args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], expected_m:%d, WarpShape[%d, %d, %d], num_stages:%d\n", block_m,
                block_n, block_k, expected_m, warp_m, warp_n, block_k, num_stages);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n",int(SMSIZE), int(numRegs), int(localSize));

@@ -1,0 +1,168 @@
+#pragma once
+
+#include <string_view>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <acblasLt.h>
+#include <hggc_runtime_api.h>
+#include <torch/version.h>
+#include <torch/torch.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAStream.h>
+
+#include "../utils/exception.hpp"
+#include "jit.hpp"
+#include "../utils/system.hpp"
+
+#define PYTORCH_SUPPORTS_GET_ACBLASLT_HANDLE (TORCH_VERSION_MAJOR > 2 or (TORCH_VERSION_MAJOR == 2 and TORCH_VERSION_MINOR >= 3))
+
+namespace deep_gemm {
+
+class Runtime {
+    int tc_util = 0;
+    bool enable_pdl = false;
+    // Caller-selected budgets follow the device, independent of its contexts.
+    std::mutex budgets_mutex;
+    std::unordered_map<int, int> budgets;
+
+    int budget(const Jit::Device& device) {
+        const std::lock_guard lock(budgets_mutex);
+        const auto it = budgets.find(device.index);
+        return it == budgets.end() ? 0 : it->second;
+    }
+
+    static int default_sms(const Jit::Device& device) {
+        const std::string_view name(device.properties.name);
+        if (name.find("ZW810E") != name.npos) return device.get_tensor_cu_count();
+        if (name.find("ZW610E") != name.npos) return 20;
+        return device.get_num_sms();
+    }
+
+    // acBLASLt utils
+    static constexpr size_t kAcblasLtWorkspaceSize = 32 * 1024 * 1024;
+
+public:
+    acblasLtHandle_t acblaslt_handle = nullptr;
+    torch::Tensor acblaslt_workspace;
+    bool use_pytorch_managed_acblaslt_handle;
+    bool use_temp_acblaslt_workspace;
+
+    explicit Runtime() {
+        // Whether to use PyTorch acBLASLt
+        // By default, we don't use it,
+        // as `at::cuda::getCurrentCUDABlasLtHandle` has large CPU overhead with some PyTorch versions
+        use_pytorch_managed_acblaslt_handle = get_env<int>("DG_USE_PYTORCH_ACBLASLT_HANDLE", 0) > 0;
+#if not PYTORCH_SUPPORTS_GET_ACBLASLT_HANDLE
+        DG_HOST_ASSERT(not use_pytorch_managed_acblaslt_handle and "PyTorch does not support to get acBLASLt handle");
+#endif
+
+        // Whether to create workspace tensor on each call instead of holding one.
+        // Enabled by compute-sanitizer tests, which trigger runtime errors
+        // when the workspace tensor is destructed after driver shutdown.
+        use_temp_acblaslt_workspace = get_env<int>("DG_USE_TEMP_ACBLASLT_WORKSPACE", 0) > 0;
+
+        if (not use_pytorch_managed_acblaslt_handle)
+            DG_ACBLASLT_CHECK(acblasLtCreate(&acblaslt_handle));
+
+        if (not use_temp_acblaslt_workspace)
+            acblaslt_workspace = torch::empty({kAcblasLtWorkspaceSize}, dtype(torch::kByte).device(at::kCUDA));
+    }
+
+    ~Runtime() noexcept(false) {
+        if (not use_pytorch_managed_acblaslt_handle)
+            DG_ACBLASLT_CHECK(acblasLtDestroy(acblaslt_handle));
+    }
+
+    acblasLtHandle_t get_acblaslt_handle() const {
+#if PYTORCH_SUPPORTS_GET_ACBLASLT_HANDLE
+        if (use_pytorch_managed_acblaslt_handle)
+            return at::cuda::getCurrentCUDABlasLtHandle();
+#endif
+        return acblaslt_handle;
+    }
+
+    torch::Tensor get_acblaslt_workspace() const {
+        if (use_temp_acblaslt_workspace)
+            return torch::empty({kAcblasLtWorkspaceSize}, dtype(torch::kByte).device(at::kCUDA));
+        return acblaslt_workspace;
+    }
+
+    const hggcDeviceProp* get_prop() const {
+        return &Jit::Device{}.properties;
+    }
+
+    std::pair<int, int> get_arch_pair() {
+        const auto prop = get_prop();
+        return {prop->major, prop->minor};
+    }
+
+    std::string get_arch() {
+        const auto [major, minor] = get_arch_pair();
+        return std::to_string(major * 10 + minor);
+    }
+
+    int get_arch_major() {
+        return get_arch_pair().first;
+    }
+
+    int get_tensor_cu_count() const { return Jit::Device{}.get_tensor_cu_count(); }
+
+    void set_num_sms(int new_num_sms) {
+        const Jit::Device device;
+        DG_HOST_ASSERT(0 <= new_num_sms && new_num_sms <= device.get_num_sms());
+        const std::lock_guard lock(budgets_mutex);
+        budgets[device.index] = new_num_sms;
+    }
+
+    int get_num_sms() {
+        const Jit::Device device;
+        const int selected = budget(device);
+        return selected ? selected : default_sms(device);
+    }
+
+    int get_num_simt_sms() {
+        const Jit::Device device;
+        const int selected = budget(device);
+        if (std::string_view(device.properties.name).find("ZW810E") != std::string_view::npos) {
+            const int tensor_cus = device.get_tensor_cu_count();
+            if (selected && selected <= tensor_cus)
+                return device.get_num_sms() - tensor_cus + selected;
+        }
+        return selected ? selected : device.get_num_sms();
+    }
+
+    int get_l2_cache_size() {
+        return get_prop()->l2CacheSize;
+    }
+
+    void set_tc_util(const int& new_tc_util) {
+        DG_HOST_ASSERT(0 <= new_tc_util and new_tc_util <= 100);
+        tc_util = new_tc_util;
+    }
+
+    int get_tc_util() const {
+        return tc_util == 0 ? 100 : tc_util;
+    }
+
+    void set_pdl(const bool& new_enable_pdl) {
+        if (new_enable_pdl) {
+            static bool warned = false;
+            if (not warned) {
+                warned = true;
+                printf("\033[33mWarning: PDL is not supported on PPU 1.0/1.5, `set_pdl(True)` has no effect\033[0m\n");
+            }
+        }
+        enable_pdl = new_enable_pdl;
+    }
+
+    bool get_pdl() const {
+        return enable_pdl;
+    }
+};
+
+inline auto runtime = deep_jit::LazyInit<Runtime>([](){ return std::make_shared<Runtime>(); });
+
+using deep_jit::hggc::current_stream;
+
+} // namespace deep_gemm

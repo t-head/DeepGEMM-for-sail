@@ -2,7 +2,9 @@
 # Owners have the repository write or admin permission required by the checkin Human Review Gate.
 
 # RTC and JIT compilation.
-/csrc/jit/ @Yefeng-Li @Fang-Yuhang
+/csrc/runtime/ @Yefeng-Li @Fang-Yuhang
+/third-party/deep_jit/ @Yefeng-Li @Fang-Yuhang
+/csrc/jit_kernels/impls/compiler_options.hpp @Yefeng-Li @Fang-Yuhang
 
 # Dense GEMM, GEMV, and the shared CuTe-free kernel.
 /csrc/jit_kernels/impls/bf16*gemm* @fangshoujia @fendrew

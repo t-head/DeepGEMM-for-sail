@@ -12,7 +12,9 @@
 #include <deep_gemm/layout/mega_moe.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
+#if !defined(__HGGCCC_RTC__)
 #include <hggc.h>
+#endif
 #include <hggc_bf16.h>
 
 // Linear2 output: scatter expert results, then reduce TopK contributions after rank synchronization.
@@ -27,7 +29,7 @@ struct MegaMoEScatterTraits {
 };
 
 template <class Epilogue>
-struct MegaMoEScatterTraits<Epilogue, std::void_t<decltype(Epilogue::kWorldSize_)>> {
+struct MegaMoEScatterTraits<Epilogue, CUTE_STL_NAMESPACE::void_t<decltype(Epilogue::kWorldSize_)>> {
     static constexpr bool enabled = true;
     static constexpr bool warp_pipeline = Epilogue::kWarpPipeline;
     static constexpr int world_size = Epilogue::kWorldSize_;
@@ -60,7 +62,7 @@ public:
     static constexpr int kPipelineSlots = 3;
     static constexpr int kReadyBarrier = 4;
     static constexpr int kFreeBarrier = kReadyBarrier + kPipelineSlots;
-    using SharedElement = std::conditional_t<kWarpPipeline, ElementD, ElementAccumulator>;
+    using SharedElement = CUTE_STL_NAMESPACE::conditional_t<kWarpPipeline, ElementD, ElementAccumulator>;
     static_assert(!kWarpPipeline ||
                   (cute::size<0>(SmemLayout{}) == 32 && cute::size<1>(SmemLayout{}) == 256),
                   "warp pipeline uses complete 32x256 BF16 subtiles");
@@ -593,9 +595,9 @@ __device__ __forceinline__ void moe_reduce_dispatch(
     // The barrier sets unused bits to one. Mask them out so all-BN128 groups get zero.
     constexpr uint64_t kActiveRanks = UINT64_MAX >> (64 - kRanks);
     if (writer_mask == UINT64_MAX)
-        reduce(std::false_type{}, writer_mask);
+        reduce(CUTE_STL_NAMESPACE::false_type{}, writer_mask);
     else
-        reduce(std::true_type{}, writer_mask & kActiveRanks);
+        reduce(CUTE_STL_NAMESPACE::true_type{}, writer_mask & kActiveRanks);
 }
 
 }  // namespace deep_gemm

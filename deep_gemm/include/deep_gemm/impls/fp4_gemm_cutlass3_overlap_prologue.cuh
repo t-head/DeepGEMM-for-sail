@@ -42,7 +42,7 @@ public:
                 TileScheduler::GEMM_TYPE == GemmType::MGroupedMasked,
                 "FP4 OverlapPrologue supports NoPad and Masked only; Contiguous would read "
                 "grouped_layout out of bounds on the last tile.");
-  static_assert(std::is_empty<typename CollectiveEpilogue::SharedStorage>::value,
+  static_assert(CUTE_STL_NAMESPACE::is_empty<typename CollectiveEpilogue::SharedStorage>::value,
                 "FP4 OverlapPrologue requires an epilogue that does not use shared memory.");
   static_assert(!kHasBias,
                 "FP4 OverlapPrologue requires the no-bias path: bias selects the TSM epilogue, whose "

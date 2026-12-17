@@ -2,20 +2,16 @@
 #include <torch/python.h>
 #include <deep_gemm/layout/mega_gate.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
-#include "../../jit/compiler.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
 #include "../heuristics/mega_gate.hpp"
 
 namespace deep_gemm {
-#if !(HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API))
-DECL_LAZY_HGGC_DRIVER_FUNCTION(hgOccupancyMaxActiveBlocksPerMultiprocessor);
-#endif
 
-class PPUMegaGateRuntime final : public LaunchRuntime<PPUMegaGateRuntime> {
+class PPUMegaGateRuntime final {
 public:
     struct Args {
         int hidden, aligned_experts, num_topk, num_split_k, block_experts, block_k, stages, warp_k;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         mega_gate_layout::KernelArgs kernel_args;
         bool cooperative = false;
         bool persistent = false;
@@ -26,7 +22,7 @@ public:
         bool round_logits_to_bf16 = false;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu_bf16_mega_gate.cuh>
 static_assert(sizeof(deep_gemm::mega_gate_layout::KernelArgs) == {}, "Mega Gate argument layout mismatch");
@@ -38,7 +34,7 @@ void ppu_bf16_mega_gate(deep_gemm::mega_gate_layout::KernelArgs args) {{
         static_cast<deep_gemm::mega_gate_layout::ScoreFunc>({}), {}
     >(args);
 }}
-)", sizeof(mega_gate_layout::KernelArgs), args.launch_args.block_dim.x, args.hidden, args.aligned_experts,
+)", sizeof(mega_gate_layout::KernelArgs), args.launch_args.block_dim->x, args.hidden, args.aligned_experts,
             args.num_split_k, args.num_topk, args.block_experts, args.block_k, args.stages, args.warp_k,
             args.block_tokens, args.warp_n, args.warp_m, args.cooperative, args.persistent,
             args.kernel_args.bias != nullptr, args.kernel_args.image_token_mask != nullptr,
@@ -48,38 +44,17 @@ void ppu_bf16_mega_gate(deep_gemm::mega_gate_layout::KernelArgs args) {{
             static_cast<int>(args.score), args.round_logits_to_bf16);
     }
 
-    static int resident_blocks_per_cu(const KernelHandle& kernel, const LaunchArgs& args) {
+    static int resident_blocks_per_cu(const CompiledKernel& kernel, const Jit::LaunchOptions& args) {
         // Query the cooperative specialization itself: routing and warp layout
         // can change its register/shared-memory footprint.
-        int blocks = 0;
-#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
-        DG_HGGC_RUNTIME_CHECK(hggcFuncSetAttribute(
-            kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, args.smem_size));
-        DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks, kernel, args.block_dim.x, args.smem_size));
-#else
-        DG_HGGC_DRIVER_CHECK(lazy_hgFuncSetAttribute(
-            kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, args.smem_size));
-        DG_HGGC_DRIVER_CHECK(lazy_hgOccupancyMaxActiveBlocksPerMultiprocessor(
-            &blocks, kernel, args.block_dim.x, args.smem_size));
-#endif
-        return blocks;
+        kernel->set_shared_memory(args.num_smem_bytes.value_or(0));
+        return kernel->max_active_blocks(args.block_dim->x, args.num_smem_bytes.value_or(0));
     }
 
-    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, Args args) {
-        LaunchAttrHandle cooperative{};
-        if (args.cooperative) {
-#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
-            cooperative.id = hggcLaunchAttributeCooperative;
-            cooperative.val.cooperative = 1;
-#else
-            cooperative.id = HG_LAUNCH_ATTRIBUTE_COOPERATIVE;
-            cooperative.value.cooperative = 1;
-#endif
-            config.attrs = &cooperative;
-            config.numAttrs = 1;
-        }
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_args));
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
+        options.cooperative = args.cooperative;
+        jit->launch(kernel, options, args.kernel_args);
     }
 };
 
@@ -127,7 +102,7 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
         fix_routing_mask ? fix_routing_mask->data_ptr<bool>() : nullptr,
         force_random ? force_random->data_ptr<bool>() : nullptr,
         routing, nullptr, nullptr, uint32_t(tokens)};
-    const int sms = device_runtime->get_num_sms();
+    const int sms = deep_gemm::runtime->get_num_sms();
     const auto config = get_ppu_arch() == AC_PPU0010 && !single_producer
         ? mega_gate::get_sm80_mega_gate_config(tokens, hidden, experts, sms, topk, bias && !image_token_mask)
         : mega_gate::get_sm89_mega_gate_config(tokens, hidden, experts, sms, topk, single_producer,
@@ -135,7 +110,7 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
     const auto& [num_sms, m, n, k, wm, wn, stages, smem] = config.gemm;
     const int blocks = (tokens + m - 1) / m;
     const int padded_experts = config.aligned_experts, producers = config.producers;
-    const bool cooperative = producers > 1 and device_runtime->get_prop()->cooperativeLaunch;
+    const bool cooperative = producers > 1 and deep_gemm::runtime->get_prop()->cooperativeLaunch;
     const int launch_blocks = blocks * producers;
     PPUMegaGateRuntime::Args args{
         hidden, padded_experts, topk, config.num_split_k, n, k, stages, config.warp_k,
@@ -154,17 +129,18 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
                           routing, tokens, hidden, experts, topk, use_shared_as_routed, num_shared_experts, scoring_func, true, round_logits_to_bf16);
         return;
     }
-    auto kernel = compiler->build("ppu_bf16_mega_gate", PPUMegaGateRuntime::generate(args));
+    auto kernel = jit->compile("ppu_bf16_mega_gate", PPUMegaGateRuntime::generate(args), compiler_options("ppu_bf16_mega_gate", {.disable_simt = true}));
+    if (!kernel) return;
     if (producers > 1) {
         const auto capacity_for_kernel = [&] {
-            return PPUMegaGateRuntime::resident_blocks_per_cu(kernel->kernel, args.launch_args) * sms;
+            return PPUMegaGateRuntime::resident_blocks_per_cu(kernel, args.launch_args) * sms;
         };
         // Grid sync requires every producer to be resident. Respect the caller's
         // CU budget while allowing multiple CTAs per CU when resources permit.
         int capacity = capacity_for_kernel();
         if (!args.persistent and launch_blocks > capacity) {
             args.persistent = true;
-            kernel = compiler->build("ppu_bf16_mega_gate", PPUMegaGateRuntime::generate(args));
+            kernel = jit->compile("ppu_bf16_mega_gate", PPUMegaGateRuntime::generate(args), compiler_options("ppu_bf16_mega_gate", {.disable_simt = true}));
             capacity = capacity_for_kernel();
         }
         if (args.persistent) {
@@ -181,7 +157,7 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
                                  x.options().dtype(torch::kFloat));
     // Only resident groups need counters. The fused kernel initializes them
     // before a grid barrier, so every call and Graph replay starts safely.
-    auto barriers = torch::empty({args.persistent ? int64_t(args.launch_args.grid_dim.x) / producers : 0},
+    auto barriers = torch::empty({args.persistent ? int64_t(args.launch_args.grid_dim->x) / producers : 0},
                                  x.options().dtype(torch::kInt));
     args.kernel_args.scratch = scratch.data_ptr<float>();
     args.kernel_args.score_barriers = barriers.data_ptr<int>();

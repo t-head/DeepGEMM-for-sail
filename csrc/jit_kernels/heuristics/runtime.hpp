@@ -3,7 +3,7 @@
 #include <atomic>
 #include <optional>
 
-#include "../../jit/device_runtime.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/lazy_init.hpp"
 

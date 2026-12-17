@@ -1,4 +1,6 @@
 #pragma once
+
+#include "compiler_options.hpp"
 #include <c10/core/DeviceGuard.h>
 #include <limits>
 #include <map>
@@ -45,15 +47,15 @@ struct Routing {
 };
 
 template <typename Scheduler>
-class Runtime final : public LaunchRuntime<Runtime<Scheduler>> {
+class Runtime final {
 public:
     struct Args {
         LaunchInfo info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         Arguments<Scheduler> kernel_params;
     };
 
-    // Keep this key in sync with the inputs formatted by generate_impl.
+    // Keep this key in sync with the inputs formatted by generate.
     static auto compile_key(const Args& args) {
         const auto& i = args.info;
         const auto& c = i.tile;
@@ -64,7 +66,7 @@ public:
             i.smem, i.threads, i.name);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto& i = args.info;
         const auto& c = i.tile;
         return fmt::format(R"(
@@ -91,36 +93,31 @@ void {}(Kernel::Params params) {{
             sizeof(Arguments<Scheduler>), offsetof(Arguments<Scheduler>, scheduler),
             offsetof(Arguments<Scheduler>, ptr_a_scale), offsetof(Arguments<Scheduler>, ptr_b_scale), i.name);
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
-    }
 };
 
 template <typename Scheduler>
 static void launch(const LaunchInfo& info, const Arguments<Scheduler>& params) {
     using R = Runtime<Scheduler>;
     typename R::Args args{info, {dim3(info.tile.num_sms), dim3(info.threads), info.smem}, params};
-    const auto compiled = compiler->build_cached<R>(info.name, args);
+    const auto compiled = jit->compile_cached<R>(info.name, args, CompilerTuning{.sort_copy = true});
+    if (!compiled) return;
     int device;
     DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&device));
-    using OccupancyKey = std::tuple<int, const KernelRuntime*, int, int>;
+    using OccupancyKey = std::tuple<int, const Jit::Kernel*, int, int>;
     static thread_local std::map<OccupancyKey, int> occupancy_cache;
     const auto key = std::make_tuple(device, compiled.get(), info.threads, info.smem);
     auto it = occupancy_cache.find(key);
     if (it == occupancy_cache.end()) {
         // Raise the dynamic shared-memory limit before querying occupancy.
-        construct_launch_config(compiled->kernel, current_stream(), info.smem,
-                                args.launch_args.grid_dim, args.launch_args.block_dim);
-        int occupancy = 0;
-        DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-            &occupancy, compiled->kernel, info.threads, info.smem));
+        compiled->set_shared_memory(info.smem);
+        const int occupancy = compiled->max_active_blocks(info.threads, info.smem);
         TORCH_CHECK(occupancy > 0, "W4A8 tile exceeds device resources");
         it = occupancy_cache.emplace(key, occupancy).first;
     }
     const int occupancy = it->second;
     args.launch_args.grid_dim = dim3(info.tile.num_sms < 20 ? info.tile.num_sms
         : info.tile.num_sms * std::min(8, occupancy));
-    R::launch(compiled, args);
+    jit->launch(compiled, args.launch_args, args.kernel_params);
 }
 
 static void run(GemmType type, int expected_m, const torch::Tensor& a,
@@ -174,7 +171,7 @@ static void run(GemmType type, int expected_m, const torch::Tensor& a,
                     reinterpret_cast<uint32_t*>(scratch.data_ptr<int32_t>())},
                 .launch_args = {1, block_size, 0}};
             const auto& code = ComputeBlockInfoKernelRuntime::generate(c.block_m);
-            const auto& rt = compiler->build("computeBlockInfoKernel", code);
+            const auto& rt = jit->compile("computeBlockInfoKernel", code, compiler_options("computeBlockInfoKernel"));
             ComputeBlockInfoKernelRuntime::launch(rt,args);
             layout = scratch.data_ptr<int32_t>();
         }

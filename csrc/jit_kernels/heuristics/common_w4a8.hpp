@@ -1,7 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <string>
-#include "../../jit/device_runtime.hpp"
+#include "../../runtime/runtime.hpp"
 #include <deep_gemm/common/w4a8_arguments.cuh>
 #include <tuple>
 #include <vector>
@@ -93,7 +93,7 @@ static int get_smem_size(const W4A8Config& c, int k) {
 static bool supports_native_strategy() { return is_ppu1v5_device() && get_num_sms() > 0; }
 
 static bool fits_strategy(const W4A8Config& c, int k) {
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     return get_num_threads(c) <= prop->maxThreadsPerBlock &&
            get_smem_size(c, k) <= int(prop->sharedMemPerBlockOptin);
 }
@@ -198,7 +198,7 @@ inline constexpr int64_t kStreamedWeightBudget = 384LL * 1024 * 1024;
 // Keep at least one complete N256 core tile in each partial buffer. Expert
 // chunks can shrink before N is split; a single oversized expert uses N slices.
 static int streamed_tile_n(int n, int k, int groups) {
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     if (prop->maxThreadsPerBlock < 512 || prop->sharedMemPerBlockOptin < 256 * 1024 || groups < 1 || groups > 1024 ||
         n < 1024 || n % 64 || k < 1024 || k % 128)
         return 0;
@@ -326,7 +326,7 @@ static void check_streamed_config(const StreamedConfig& c, int m, int n, int k, 
     DG_HOST_ASSERT(groups >= 1 && groups <= 1024 && n >= 1024 && n % 64 == 0 && k >= 1024 && k % 128 == 0);
     DG_HOST_ASSERT(t.num_sms > 0 && t.num_sms <= get_num_sms());
     DG_HOST_ASSERT(pack_config(t) == W4A8ConfigTuple(t.num_sms, w4fa8_streamed::kBlockM, 256, 128, 64, 64, 128, 4, 1));
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     DG_HOST_ASSERT(prop->maxThreadsPerBlock >= 512 && prop->sharedMemPerBlockOptin >= 256 * 1024);
     DG_HOST_ASSERT(c.decode_n > 0 && c.decode_n <= n && (c.decode_n == n || c.decode_n % 256 == 0));
     DG_HOST_ASSERT(c.expert_chunk >= 1 && c.expert_chunk <= std::min(32, std::max(1, groups / 2)));
@@ -382,7 +382,7 @@ static void check_native_kernel(const NativeKernelConfig& spec, int n, int k, in
         DG_HOST_ASSERT(k >= 512 && k % 128 == 0 && c.num_stages == 2);
         DG_HOST_ASSERT(spec.fragment == FragmentPolicy::RollingK32);
     }
-    const auto prop = device_runtime->get_prop();
+    const auto prop = deep_gemm::runtime->get_prop();
     DG_HOST_ASSERT(get_num_threads(c) <= prop->maxThreadsPerBlock &&
                    get_smem_size(c, k) <= int(prop->sharedMemPerBlockOptin));
 }

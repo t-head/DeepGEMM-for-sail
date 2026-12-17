@@ -4,9 +4,8 @@
 #include <type_traits>
 #include <torch/extension.h>
 #include <deep_gemm/impls/activation_arguments.hpp>
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 
 namespace deep_gemm {
 // Masked wrappers use the same row implementation as dense wrappers. expected_m
@@ -29,7 +28,7 @@ struct ActivationLaunchArgs {
     bool reordered;
     ActivationMaskArgs mask;
     ActivationSoftcapArgs softcap;
-    LaunchArgs launch_args;
+    Jit::LaunchOptions launch_args;
     ActivationParams params;
     QuantMode mode = QuantMode::BF16;
 };
@@ -50,10 +49,10 @@ static const char* activation_mode_name(QuantMode mode) {
          : mode == QuantMode::MXFP8 ? "MXFP8" : "FP8_BLOCK";
 }
 
-class PPUActivationQuantRuntime final : public LaunchRuntime<PPUActivationQuantRuntime> {
+class PPUActivationQuantRuntime final {
 public:
     using Args = ActivationLaunchArgs;
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const char* mode = activation_mode_name(args.mode);
         const bool vector_loads = args.n % 256 == 0 && reinterpret_cast<uintptr_t>(args.params.input) % 16 == 0;
         return fmt::format(R"(
@@ -70,9 +69,10 @@ void {}(const void* input, void* output, void* scales, const int32_t* masked_m, 
             vector_loads ? "true" : "false", args.mask.route_masked ? "true" : "false",
             args.softcap.mode == ActivationMode::SILU_STEP ? "true" : "false");
     }
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+    static void compile_and_launch(const std::string& tag, const Args& args) {
+        const auto kernel = jit->compile(tag, generate(args), compiler_options(tag));
         auto& p = args.params;
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, p.input, p.output, p.scales, p.masked_m, p.rows_per_batch, p.row_slots, p.limit, p.weight_inv_scale, p.beta, p.linear_beta));
+        jit->launch(kernel, args.launch_args, p.input, p.output, p.scales, p.masked_m, p.rows_per_batch, p.row_slots, p.limit, p.weight_inv_scale, p.beta, p.linear_beta);
     }
 };
 namespace activation {
@@ -88,7 +88,7 @@ inline ActivationMaskArgs make_activation_mask(const torch::Tensor& input,
 }
 inline ActivationLaunchArgs make_activation_args(int n, const torch::Tensor& input,
         const torch::Tensor& output, void* scales, float limit, const ActivationMaskArgs& mask,
-        const ActivationSoftcapArgs& softcap, LaunchArgs launch, int rows_per_batch = 0,
+        const ActivationSoftcapArgs& softcap, Jit::LaunchOptions launch, int rows_per_batch = 0,
         float inverse = 1.0f) {
     ActivationParams params{input.data_ptr(), output.data_ptr(), scales, mask.masked_m,
         rows_per_batch ? rows_per_batch : mask.rows_per_batch,
@@ -124,15 +124,13 @@ static std::pair<torch::Tensor, torch::Tensor> run_activation_tiled(
         }
     }
     if (rows) {
-        LaunchArgs launch_args;
-        launch_args = LaunchArgs{dim3(blocks, slots), dim3(32), 0};
+        Jit::LaunchOptions launch_args;
+        launch_args = Jit::LaunchOptions{dim3(blocks, slots), dim3(32), 0};
         auto args = make_activation_args(n, input, output, FP8Block ? scales.data_ptr() : nullptr,
             limit, mask, softcap, launch_args, rows_per_batch);
         args.mode = FP8Block ? QuantMode::FP8_BLOCK : QuantMode::BF16;
         args.params.row_slots = slots;
-        const auto& runtime = compiler->build(activation_kernel_name(args),
-            PPUActivationQuantRuntime::generate(args));
-        PPUActivationQuantRuntime::launch(runtime, args);
+        PPUActivationQuantRuntime::compile_and_launch(activation_kernel_name(args), args);
     }
     return {output, scales};
 }
@@ -152,14 +150,12 @@ static std::pair<torch::Tensor, torch::Tensor> run_activation_fp8_channel(
     shape.back() = 1;
     auto scales = at::empty(shape, input.options().dtype(torch::kFloat32));
     if (rows) {
-        LaunchArgs launch_args;
-        launch_args = LaunchArgs{dim3(launch_rows(input, rows, mask)), dim3(activation_fp8_channel_threads(n)), 0};
+        Jit::LaunchOptions launch_args;
+        launch_args = Jit::LaunchOptions{dim3(launch_rows(input, rows, mask)), dim3(activation_fp8_channel_threads(n)), 0};
         auto args = make_activation_args(n, input, output, scales.data_ptr(), limit, mask, softcap,
             launch_args, 0, weight_inv_scale);
         args.mode = QuantMode::FP8_CHANNEL;
-        const auto& runtime = compiler->build(activation_kernel_name(args),
-            PPUActivationQuantRuntime::generate(args));
-        PPUActivationQuantRuntime::launch(runtime, args);
+        PPUActivationQuantRuntime::compile_and_launch(activation_kernel_name(args), args);
     }
     return {output, scales};
 }
@@ -192,16 +188,14 @@ static std::pair<torch::Tensor, torch::Tensor> run_activation_mx(
         scales = at::empty(shape, input.options().dtype(torch::kUInt8));
     }
     if (rows) {
-        LaunchArgs launch_args;
-        launch_args = LaunchArgs{dim3(blocks, slots), dim3(32), 0};
+        Jit::LaunchOptions launch_args;
+        launch_args = Jit::LaunchOptions{dim3(blocks, slots), dim3(32), 0};
         auto args = make_activation_args(n, input, output, scales.data_ptr(), limit, mask, softcap,
             launch_args, rows_per_batch);
         args.mode = FP4 ? QuantMode::MXFP4 : QuantMode::MXFP8;
         args.reordered = Reordered;
         args.params.row_slots = slots;
-        const auto& runtime = compiler->build(activation_kernel_name(args),
-            PPUActivationQuantRuntime::generate(args));
-        PPUActivationQuantRuntime::launch(runtime, args);
+        PPUActivationQuantRuntime::compile_and_launch(activation_kernel_name(args), args);
     }
     return {output, scales};
 }

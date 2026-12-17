@@ -145,7 +145,7 @@ bf16_mega_gate(const torch::Tensor& x,
     if (num_tokens == 0)
         return {topk_idx, topk_weights};
 
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     DG_HOST_ASSERT(arch_major == 8);
     const mega_gate_layout::RoutingArgs routing_args = {
         .to_physical_map = to_physical_map ? to_physical_map->data_ptr<int>() : nullptr,

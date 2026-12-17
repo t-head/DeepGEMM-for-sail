@@ -114,7 +114,7 @@ static BufferLayout get_mega_moe_layout(
                 int64_t(num_ranks) * capacity * topk <= INT32_MAX,
                 "MegaMoE dimensions exceed the protocol's indexing limits");
     if constexpr (int8) {
-        TORCH_CHECK(device_runtime->get_arch_pair() == std::make_pair(8, 0), "INT8 MegaMoE requires SM80");
+        TORCH_CHECK(deep_gemm::runtime->get_arch_pair() == std::make_pair(8, 0), "INT8 MegaMoE requires SM80");
     }
     if (staging_config == std::array<int, 3>{} ||
         staging_config == std::array<int, 3>{num_experts, capacity, hidden})
@@ -415,7 +415,7 @@ static void fp4_fp4_mega_moe(
     const int em = expected_expert_rows(num_tokens, num_topk, num_experts_per_rank_with_replicas,
                                         num_ranks, num_max_tokens_per_rank);
 
-    const auto [arch_major, arch_minor] = device_runtime->get_arch_pair();
+    const auto [arch_major, arch_minor] = deep_gemm::runtime->get_arch_pair();
     if (arch_major != 8 || arch_minor != 9)
         DG_HOST_UNREACHABLE("FP4 MegaMoE requires SM89 (M890)");
 

@@ -1,14 +1,15 @@
 #pragma once
 
+#include <compare>
+
 #include <torch/python.h>
 #include <cctype>
 #include <cstdint>
 #include <limits>
 #include <string>
 
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/layout.hpp"
@@ -74,7 +75,7 @@ struct MqaLogitsFP4Arguments {
 // A shared runtime serves FP4 and non-FP4 kernels through the `Arguments` mirror.
 // FP4 may append its output-specific schedule parameters to the common template list.
 template <typename StrideKType, typename ArgumentsT>
-class MqaLogitsRuntime final : public LaunchRuntime<MqaLogitsRuntime<StrideKType, ArgumentsT>> {
+class MqaLogitsRuntime final {
 public:
     struct LaunchInfo {
         std::string include_header, kernel_class;
@@ -91,15 +92,20 @@ public:
         bool fp4_q_owner_epilogue = false;
         bool fp4_balance_output_tiles = false;
         bool fp4_wide_dsa = false;
+
+        auto operator<=>(const LaunchInfo&) const = default;
     };
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         ArgumentsT kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    // Only LaunchInfo contributes to the generated source. Keep device pointers out of the key.
+    static LaunchInfo compile_key(const Args& args) { return args.launch_info; }
+
+    static std::string generate(const Args& args) {
         const auto& info = args.launch_info;
         std::string schedule_suffix;
         if (info.kernel_class == "PPUMqaLogitsFP4") {
@@ -155,10 +161,6 @@ __global__ void {}(
             info.num_q_stages, info.num_kv_stages, info.stride_k_type, info.is_compressed_logits, static_cast<uint32_t>(info.scale_mode),
             info.kernel_class, schedule_suffix, info.smem_size, info.num_threads, info.kernel_name);
     }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
-    }
 };
 
 // Dispatch helper: builds, launches and reports, for one concrete `StrideKType` / `Arguments` pair
@@ -186,12 +188,19 @@ static void launch_mqa_logits(const std::string& include_header, const std::stri
         .kernel_params = kernel_params,
     };
 
-    const auto& code = Runtime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
+    // SDK 2.2 HGRTC miscompiles compressed FP8 H8 logits on PPU1.5 for both
+    // head dimensions. Keep the H64 and average-logit paths on the selected compiler.
+    const auto owner = jit.get();
+    const bool offline_h8 = owner->device.is_v15() && dtype_tag == "fp8" && num_heads == 8 &&
+                            is_compressed && !is_avg;
+    const auto kernel = owner->compile_cached<Runtime>(kernel_name, args, CompilerTuning{
+        .offline = offline_h8, .interleave = true,
+        .adjust_tsm = !(is_fp4 && !is_avg && config.wide_dsa), .mma_reuse = !is_fp4 || is_avg,
+        .force_vregrr = is_fp4 && !is_avg && !config.wide_dsa});
+    if (!kernel) return;
 
     // The selected output schedule determines the number of independent worker tasks.
-    int blocks_per_cu = 0;
-    hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, runtime->kernel, num_threads, smem_size);
+    const int blocks_per_cu = kernel->max_active_blocks(num_threads, smem_size);
     const uint64_t capacity = static_cast<uint64_t>(num_sms) * blocks_per_cu;
     const auto [grid_x, grid_y] = deep_gemm_mqa_common::get_mqa_logits_grid(
         config, kernel_params.seq_len_q, kernel_params.seq_len_k, capacity);
@@ -203,8 +212,8 @@ static void launch_mqa_logits(const std::string& include_header, const std::stri
     if (pEnv_params && isdigit(*pEnv_params)) {
 
         int num_regs = 0, local_size = 0;
-        hgFuncGetAttribute(&num_regs, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel);
-        hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel);
+        lazy_hgFuncGetAttribute(&num_regs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&local_size, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         if (is_fp4) {
             printf("[mqa_logits_fp4:]\n");
@@ -217,7 +226,7 @@ static void launch_mqa_logits(const std::string& include_header, const std::stri
             printf("ThreadblockShape[%d, %d], WarpShape[%d, %d], kNumQStages:%d, kNumKVStages:%d\n", config.block_kv,
                    config.block_qh, config.warp_kv, config.warp_qh, config.num_q_stages, config.num_kv_stages);
             printf("num_sms:%d, max_blocks_per_cu:%d, threadblock_count:%d, num_threads:%d\n", num_sms, blocks_per_cu,
-                   static_cast<int>(args.launch_args.grid_dim.x * args.launch_args.grid_dim.y), num_threads);
+                   static_cast<int>(args.launch_args.grid_dim->x * args.launch_args.grid_dim->y), num_threads);
         } else {
             printf("[mqa_logits:]\n");
             printf("kNumHeads:%d, kHeadDim:%d, seq_len_q:%u, seq_len_k:%u, stride_k:%llu\n", num_heads, head_dim,
@@ -226,9 +235,9 @@ static void launch_mqa_logits(const std::string& include_header, const std::stri
             printf("ThreadblockShape[%d, %d], WarpShape[%d, %d], kNumQStages:%d, kNumKVStages:%d\n", config.block_qh,
                    config.block_kv, config.warp_qh, config.warp_kv, config.num_q_stages, config.num_kv_stages);
             printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d, num_threads:%d\n", num_sms, blocks_per_cu,
-                   static_cast<int>(args.launch_args.grid_dim.x * args.launch_args.grid_dim.y), num_threads);
+                   static_cast<int>(args.launch_args.grid_dim->x * args.launch_args.grid_dim->y), num_threads);
             printf("grid:[%u, %u, 1], task_kv_partitions:%d\n",
-                   args.launch_args.grid_dim.x, args.launch_args.grid_dim.y, config.kv_partitions);
+                   args.launch_args.grid_dim->x, args.launch_args.grid_dim->y, config.kv_partitions);
         }
         printf("smem_size:%d, vreg:%d, stack:%d\n", smem_size, num_regs, local_size);
         printf("compressed_logits:%s, ", is_compressed ? "true" : "false");
@@ -249,7 +258,7 @@ static void launch_mqa_logits(const std::string& include_header, const std::stri
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        Runtime::launch(runtime, args);
+        owner->launch(kernel, args.launch_args, args.kernel_params);
     }
 }
 

@@ -4,7 +4,7 @@
 #include <torch/python.h>
 
 #include "../heuristics/sm90.hpp"
-#include "../../jit/handle.hpp"
+#include "../../runtime/jit.hpp"
 #include "../../utils/math.hpp"
 #include "../../utils/system.hpp"
 #include "../../utils/exception.hpp"

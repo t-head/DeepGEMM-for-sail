@@ -7,6 +7,12 @@
 #include <cutlass/cutlass.h>
 #include <cutlass/arch/arch.h>
 #include <cutlass/arch/mma.h>
+#if defined(__HGGCCC_RTC__)
+// ACTLIZE 1.0 names std::void_t inside this detail namespace. HGRTC
+// provides the trait in hggc::std. Keep the alias local to this header's consumer.
+namespace cutlass::epilogue::thread::detail { namespace std = ::hggc::std; }
+#endif
+#include <cutlass/epilogue/thread/linear_combination_bias_elementwise.h>
 #include <cutlass/gemm/dispatch_policy.hpp>
 
 #include <ppu_include.hpp>

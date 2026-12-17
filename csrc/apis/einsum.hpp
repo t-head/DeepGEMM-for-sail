@@ -96,7 +96,7 @@ void int8_einsum(const std::string& expr,
                  const std::optional<torch::Tensor>& c,
                  const std::tuple<int, int, int>& recipe) {
     // Some hardcoded Einstein sum kernels
-    // const auto arch_major = device_runtime->get_arch_major();
+    // const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (expr == "bhr,hdr->bhd") {
         // Permute dims to satisfy the order of (batch_size, m, n, k)
         // (batch_size, m, n, k): (h, b, d, r)
@@ -125,7 +125,7 @@ void fp8_einsum(const std::string& expr,
                 const std::optional<torch::Tensor>& c,
                 const std::tuple<int, int, int>& recipe) {
     // Some hardcoded Einstein sum kernels
-    // const auto arch_major = device_runtime->get_arch_major();
+    // const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (expr == "bhr,hdr->bhd") {
         // Permute dims to satisfy the order of (batch_size, m, n, k)
         // (batch_size, m, n, k): (h, b, d, r)

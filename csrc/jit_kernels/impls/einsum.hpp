@@ -4,9 +4,8 @@
 #include <cstdint>
 #include <hggc_fp8.h>
 #include "cute/tensor.hpp"
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -118,12 +117,11 @@ static void fp8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
                                      .kernel_params = params};
 
     const auto& code = FP8GemmRuntime::generate(args);
-    const auto& runtime = compiler->build("batch_fp8_deep_gemm", code);
-    const auto& kernel = runtime->kernel;
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
-    if (result != HGGC_SUCCESS || blocks_per_cu == 0) {
+    const auto& kernel = jit->compile("batch_fp8_deep_gemm", code, compiler_options("batch_fp8_deep_gemm", {.interleave = true}));
+    if (!kernel) return;
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
+    if (blocks_per_cu == 0) {
         throw std::runtime_error("Failed to get max active blocks per multiprocessor");
     }
 
@@ -136,18 +134,18 @@ static void fp8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP8GemmRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[BatchGemm_FP8:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-                args.launch_args.grid_dim.x);
+                args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n,
                 block_k, warp_m, warp_n, block_k, num_stages);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n", int(SMSIZE), int(numRegs), int(localSize));
@@ -255,11 +253,10 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         .type_info = type_info};
 
     const auto& code = INT8BatchGemmCutlass3Runtime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
-    const auto& kernel = runtime->kernel;
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name, {.interleave = dtype != torch::kInt8}));
+    if (!kernel) return;
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -270,19 +267,19 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        INT8BatchGemmCutlass3Runtime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[BatchGemm_INT8:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-               args.launch_args.grid_dim.x);
+               args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n,
                block_k, warp_m, warp_n, block_k, num_stages);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n", int(SMSIZE), int(numRegs), int(localSize));

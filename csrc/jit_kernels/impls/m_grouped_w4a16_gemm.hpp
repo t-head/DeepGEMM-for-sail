@@ -7,9 +7,8 @@
 #include <optional>
 #include <string>
 
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -69,15 +68,15 @@ struct W4A16LaunchInfo {
 // neither of which affects the kernel argument layout. The scheduler arm does, so that stays a
 // template parameter.
 template <typename SchedulerArgsT>
-class W4A16GemmRuntime final : public LaunchRuntime<W4A16GemmRuntime<SchedulerArgsT>> {
+class W4A16GemmRuntime final {
 public:
     struct Args {
         W4A16LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         W4A16GemmArguments<SchedulerArgsT> kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto& info = args.launch_info;
         // `W4A16GEMM_MMA` hardcodes the weight/scale element types and the group size, so its template
         // parameter list drops those three
@@ -133,10 +132,6 @@ __global__ void {}(
             info.warp_k, info.block_k, info.num_groups, info.num_stages, info.group_size, info.n_expand, kernel_type,
             info.smem_size, info.num_threads, info.kernel_name);
     }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
-    }
 };
 
 // Dispatch helper: build, launch and report for one concrete scheduler arm.
@@ -153,18 +148,15 @@ static void launch_w4a16_gemm(const W4A16LaunchInfo& info, W4A16Type w4a16_type,
     };
 
     const auto& code = Runtime::generate(args);
-    const auto& runtime = compiler->build(info.kernel_name, code);
-    const auto& kernel = runtime->kernel;
+    const auto& kernel = jit->compile(info.kernel_name, code, compiler_options(info.kernel_name, {.sort_copy = !info.use_mma_kernel}));
+    if (!kernel) return;
 
     // Persistent kernel: occupancy is capped at 8 blocks per CU, and the
     // grid is only widened on devices with at least 20 CUs.
     // NOTES: the occupancy query reports 0 once the dynamic shared memory passes the default 48 KiB cap,
-    // so raise the cap before querying occupancy. The
-    // config built here is only wanted for that side effect; `Runtime::launch` builds its own.
-    construct_launch_config(kernel, current_stream(), info.smem_size, args.launch_args.grid_dim,
-                            args.launch_args.block_dim);
-    int blocks_per_cu = 0;
-    hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, info.num_threads, info.smem_size);
+    // so raise the cap before querying occupancy.
+    kernel->set_shared_memory(info.smem_size);
+    const int blocks_per_cu = kernel->max_active_blocks(info.num_threads, info.smem_size);
     const int tb_per_sm = std::min(8, blocks_per_cu);
     const int threadblock_count = num_sms < 20 ? num_sms : num_sms * tb_per_sm;
     args.launch_args.grid_dim = dim3(threadblock_count, 1, 1);
@@ -187,8 +179,8 @@ static void launch_w4a16_gemm(const W4A16LaunchInfo& info, W4A16Type w4a16_type,
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[GemmGrouped-W4A16:] quant_type:%s, scale_type:%s\n",
                w4a16_type == W4A16Type::int4 ? "int4" : "fp4",
@@ -205,7 +197,7 @@ static void launch_w4a16_gemm(const W4A16LaunchInfo& info, W4A16Type w4a16_type,
 
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        Runtime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 }
 
@@ -325,8 +317,8 @@ static void m_grouped_gemm_w4a16_common(W4A16Type w4a16_type, GemmType gemm_type
             .launch_args = {1, block_size, 0},
         };
         const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(config.block_m);
-        const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        const auto& blockinfo_kernel = jit->compile("computeBlockInfoKernel", code_blockinfo, compiler_options("computeBlockInfoKernel"));
+        ComputeBlockInfoKernelRuntime::launch(blockinfo_kernel, compute_block_info_args);
         layout_info = block_m_info.data_ptr<int32_t>();
     }
 

@@ -61,8 +61,10 @@ See the [1.2.0 changelog](CHANGELOG.md#110v120) for the full list of changes.
 - PyTorch 2.1 or above
 - ACTLIZE for PPU: v1.0.0
 
-Keep the PPU SDK's `hgobjdump` executable on `PATH`. Module loading uses it to
-inspect kernel symbols, including disk-cache loads; ISA export uses it as well.
+Use a C++20 host compiler and standard library. Device code defaults to C++17.
+The [PPU backend](third-party/deep_jit/README.md) finds `hgobjdump` in the SDK
+or on `PATH`. It records the exported symbol during compilation so a disk hit
+can load the HGBIN directly.
 
 ### Development
 
@@ -988,8 +990,10 @@ The library also provides some environment variables, which may be useful:
 - **General**
   - `DG_JIT_DEBUG`: `0` or `1`, print more JIT debugging information, `0` by default
 - **JIT cache related**
-  - `DG_JIT_CACHE_DIR`: string, the cache directory to store compiled kernels, `$HOME/.deep_gemm` by default
+  - `DG_JIT_CACHE_DIR`: string, the cache directory to store compiled kernels, `$HOME/.dj` by default
   - `DG_JIT_DISABLE_SHORTCUT_CACHE`: `0` or `1`, bypass the native PPU1.5 dense BF16 (including FP32 output and GEMV), FP8, INT8 and FP4 compiled-variant lookup and regenerate the JIT source on every call, `0` by default. `DG_JIT_DEBUG=1` also bypasses this lookup. Tensor pointers and launch arguments are always refreshed.
+  - `DG_JIT_DRY_RUN=1` queues compilation without loading or launching JIT kernels. Set it before importing the package and allow the process to exit normally.
+  - `DG_JIT_COMPILE_THREADS` controls the dry-run worker count. Start with a small pool for memory-intensive kernels.
 - **HGCC/HGRTC selections**
   - `DG_JIT_USE_HGRTC`: `0` or `1`, use HGRTC instead of HGCC, faster compilation but maybe have lower performance for some cases, `0` by default
   - `DG_JIT_HGCC_COMPILER`: string, specified compiler path; will find in `PPU_SDK` or `PPU_HOME` env by default
@@ -1057,7 +1061,7 @@ Following the ACTLIZE design, the kernels in DeepGEMM for PPU adopt warp interle
 
 #### Fully JIT design 🐳
 
-DeepGEMM uses a C++ [Just-In-Time](csrc/jit) (JIT) implementation. Installation builds the C++ extension; kernels are compiled at runtime. This approach offers several advantages:
+DeepGEMM uses [DeepJIT with the PPU backend](docs/deepjit.md). Installation builds the C++ extension. The runtime compiles kernels on demand.
 
 - GEMM shapes, block sizes, and the number of pipeline stages are treated as compile-time constants
   - Saving registers

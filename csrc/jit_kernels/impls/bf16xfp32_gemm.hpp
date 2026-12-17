@@ -27,9 +27,8 @@
 #include <cmath>
 #include <type_traits>
 #include "cutlass/bfloat16.h"
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -48,7 +47,7 @@ namespace deep_gemm {
 // the host-side GemmKernelParams must stay byte-identical to
 // kernel::GemmBf16xFp32Kernel::Params (the kernel receives it by value).
 template <typename ElementOutput>
-class DenseBf16xFp32GemmCuteFreeRuntimeT final : public LaunchRuntime<DenseBf16xFp32GemmCuteFreeRuntimeT<ElementOutput>> {
+class DenseBf16xFp32GemmCuteFreeRuntimeT final {
 public:
     struct GemmKernelParams {
         cutlass::bfloat16_t const* ptr_A;
@@ -75,7 +74,7 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         GemmKernelParams kernel_params;
     };
 
@@ -90,7 +89,7 @@ public:
             i.static_router ? p.M : 0, i.static_router ? p.N : 0, i.static_router ? p.K : 0);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto& info = args.launch_info;
         const int shape_n = args.kernel_params.N;
         const bool is_aligned_n = (shape_n % info.block_n == 0);
@@ -102,7 +101,7 @@ public:
 
 namespace deep_gemm {{
 
-using GemmTypeTag = std::integral_constant<GemmType, GemmType::{0}>;
+using GemmTypeTag = CUTE_STL_NAMESPACE::integral_constant<GemmType, GemmType::{0}>;
 
 using Pipeline = dual_b::PipelinePolicy<{13}, {14}, {21}, {26}>;
 using Policy = dual_b::KernelPolicy<Pipeline, {15}, {16}, {17}, {18}, {19}, {20}, {22}, {23}, {24}, {25}>;
@@ -137,10 +136,6 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
             info.static_stages ? 1 : 0, info.decode_split_k,
             int(info.packed_store), int(info.packed_store && info.cta_k),
             int(info.packed_store && info.one_tile), info.packed_store ? info.k_order : 0);
-    }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
     }
 };
 
@@ -376,7 +371,9 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
                                           std::optional<ConfigTuple> configs = std::nullopt) {
     int num_sms = get_num_sms();
     const dual_b::ExactKey key{m, n, k, out.scalar_type(), get_ppu_arch(), num_sms};
-    const auto* exact = dual_b::exact_config(key, configs.has_value(), get_env<int>("DG_JIT_USE_HGRTC", 0));
+    const auto owner = jit.get();
+    const bool use_hgrtc = owner->default_compiler_options.use_hgrtc.value_or(false);
+    const auto* exact = dual_b::exact_config(key, configs.has_value(), use_hgrtc);
     const bool cta_k = exact && exact->has(dual_b::CtaK);
     const bool packed_store = exact && exact->has(dual_b::PackedStore);
     const bool packed_dual_n = exact && exact->has(dual_b::PackedN);
@@ -418,7 +415,7 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
                    && (block_m / 16) * (block_n / 16) * decode_split_k <= 32));
 
     // Budget the full dual-B SMEM footprint while preserving stage pruning for explicit configs.
-    const int kSmemPerCU = static_cast<int>(device_runtime->get_prop()->sharedMemPerMultiprocessor);
+    const int kSmemPerCU = static_cast<int>(deep_gemm::runtime->get_prop()->sharedMemPerMultiprocessor);
     constexpr int kElemBytes = static_cast<int>(sizeof(cutlass::bfloat16_t));
     DG_HOST_ASSERT(block_m > 0 && block_n > 0 && block_k > 0
         && warp_m > 0 && warp_n > 0 && warp_k > 0);
@@ -491,22 +488,20 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
         .kernel_params = hparams,
     };
 
-    auto runtime = compiler->build_cached<Runtime>(kernel_name, args);
-    if (is_compile_only())
-        return;
-    auto kernel = runtime->kernel;
+    auto kernel = owner->compile_cached<Runtime>(kernel_name, args, CompilerTuning{});
+    if (!kernel) return;
 
     {
         auto profile = bf16xfp32_profile(m, n, k, scale, std::is_same_v<ElementOutput, float>, num_sms, configs);
         auto profiling_guard = show_gemm_ut(profile);
-        Runtime::launch(runtime, args);
+        owner->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[DenseGemm_BF16xFP32_CuteFree:]\n");
         printf("problem:[%d, %d, %d], scale:%g\n", m, n, k, scale);

@@ -4,9 +4,8 @@
 #include <cstdint>
 #include <hggc_fp8.h>
 #include "cute/tensor.hpp"
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -27,7 +26,7 @@
 using namespace deep_gemm_int8;
 namespace deep_gemm {
 
-class DenseINT8GemmCutlass3Runtime final : public LaunchRuntime<DenseINT8GemmCutlass3Runtime> {
+class DenseINT8GemmCutlass3Runtime final {
 public:
     using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
     using GemmProblemSize = cute::tuple<int32_t, int32_t, int32_t, int32_t>;
@@ -103,7 +102,7 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         GemmKernelParams kernel_params;
         std::string type_info;
     };
@@ -128,7 +127,7 @@ public:
                 hw_info,   args.scheduler, workspace};
     }
 
-    // Keep this key in sync with the arguments formatted by generate_impl below.
+    // Keep this key in sync with the arguments formatted by generate below.
     // Raw N only affects code through its tile alignment; M, K and all pointers are
     // runtime arguments. PpuHwParams and the generated include hash are immutable.
     static auto compile_key(const Args& args) {
@@ -139,14 +138,14 @@ public:
                                info.dense_s2_opt, is_aligned_n, info.kernel_name);
     }
 
-    static std::string generate_impl(const Args& args,
+    static std::string generate(const Args& args,
                                      const char* header = "deep_gemm/impls/int8_densegemm_cutlass3.cuh",
                                      const char* kernel = "cutlass::gemm::kernel::DenseGemmKernel",
                                      const char* min_blocks = "GemmOcc::kMinBlocksPerMultiprocessor") {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
         // IsAlignedN is derived from the runtime problem N and block_n (n % block_n == 0),
-        // aligned with DenseBF16GemmCutlass3Runtime::generate_impl. The int8 dense epilogue
+        // aligned with DenseBF16GemmCutlass3Runtime::generate. The int8 dense epilogue
         // (DefaultEpilogueNoTsm, ElementD = bfloat16_t) predicates the N boundary on block_n,
         // so the same expression applies with correct int8 semantics.
         const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
@@ -276,16 +275,12 @@ __global__ void {10}(
                        hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
                        header, kernel, min_blocks);
     }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, args.kernel_params));
-    }
 };
 
 // MoE grouped-path runtime restored to baseline 753f28f form (no warp_k / dense_s2_opt).
 // Used by m_grouped_int8_gemm.hpp; generates DeepGemmUniversal + DeepGemmScheduler kernels.
 template <bool kIsBatchGemm>
-class INT8GemmCutlass3RuntimeT final : public LaunchRuntime<INT8GemmCutlass3RuntimeT<kIsBatchGemm>> {
+class INT8GemmCutlass3RuntimeT final {
 public:
     using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
     using GemmProblemSize = cute::tuple<int32_t, int32_t, int32_t, int32_t>;
@@ -378,7 +373,7 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         GemmKernelParams kernel_params;
         std::string type_info;
     };
@@ -421,7 +416,7 @@ public:
         }
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         DG_HOST_ASSERT((args.launch_info.gemm_type == "Batched") == kIsBatchGemm);
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
@@ -672,10 +667,6 @@ __global__ void {13}(
                            hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
                            with_tsm_epilogue, host_params_size, static_cast<int>(args.launch_info.a8w4_int8));
     }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, args.kernel_params));
-    }
 };
 
 using INT8GemmCutlass3Runtime = INT8GemmCutlass3RuntimeT<false>;
@@ -798,11 +789,10 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             .kernel_params = params,
             .type_info = type_info,
         };
-        const auto& runtime = compiler->build_cached<DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
-        const auto& kernel = runtime->kernel;
-        int blocks_per_cu = 0;
-        HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-        args.launch_args.grid_dim.x *= blocks_per_cu;
+        const auto& kernel = jit->compile_cached<DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args, CompilerTuning{});
+        if (!kernel) return;
+        const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+        args.launch_args.grid_dim->x *= blocks_per_cu;
 
         DgProfParam dg_prof_params;
         if (deep_gemm::profiling_enabled()) {
@@ -810,19 +800,19 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         }
         {
             auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-            DenseINT8GemmCutlass3Runtime::launch(runtime, args);
+            jit->launch(kernel, args.launch_args, args.kernel_params);
         }
 
         char* pEnv_params = std::getenv("show_log");
         if (pEnv_params && isdigit(*pEnv_params)) {
             int numRegs = 0, localSize = 0;
-            hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-            hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+            lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+            lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
             printf("[DenseGemm_INT8:]\n");
             printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
             printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-                   args.launch_args.grid_dim.x);
+                   args.launch_args.grid_dim->x);
             printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n, block_k,
                    warp_m, warp_n, block_k, num_stages);
             printf("SMSIZE:%d, vreg:%d, stack:%d\n",int(SMSIZE), int(numRegs), int(localSize));
@@ -856,11 +846,10 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             .type_info = type_info,
         };
         const auto& code = INT8GemmCutlass3Runtime::generate(args);
-        const auto& runtime = compiler->build(kernel_name, code);
-        const auto& kernel = runtime->kernel;
-        int blocks_per_cu = 0;
-        HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-        args.launch_args.grid_dim.x *= blocks_per_cu;
+        const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name, {.interleave = dtype != torch::kInt8}));
+        if (!kernel) return;
+        const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+        args.launch_args.grid_dim->x *= blocks_per_cu;
 
         DgProfParam dg_prof_params;
         if (deep_gemm::profiling_enabled()) {
@@ -868,19 +857,19 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         }
         {
             auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-            INT8GemmCutlass3Runtime::launch(runtime, args);
+            jit->launch(kernel, args.launch_args, args.kernel_params);
         }
 
         char* pEnv_params = std::getenv("show_log");
         if (pEnv_params && isdigit(*pEnv_params)) {
             int numRegs = 0, localSize = 0;
-            hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-            hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+            lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+            lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
             printf("[DenseGemm_INT8:]\n");
             printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
             printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-                   args.launch_args.grid_dim.x);
+                   args.launch_args.grid_dim->x);
             printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n, block_k,
                    warp_m, warp_n, block_k, num_stages);
             printf("SMSIZE:%d, vreg:%d, stack:%d\n",int(SMSIZE), int(numRegs), int(localSize));

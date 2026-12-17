@@ -7,7 +7,7 @@
 
 #include "math.hpp"
 #include "exception.hpp"
-#include "../jit/device_runtime.hpp"
+#include "../runtime/runtime.hpp"
 
 namespace deep_gemm {
 
@@ -36,7 +36,7 @@ static void check_major_type_cd(const torch::Tensor& t) {
 }
 
 static bool fp8_requires_k_major() {
-    return device_runtime->get_arch_major() == 9;
+    return deep_gemm::runtime->get_arch_major() == 9;
 }
 
 // Tensor utils
@@ -81,7 +81,7 @@ static auto get_shape(const torch::Tensor& t) {
 // Recipe
 static std::tuple<int, int, int>
 get_default_recipe(const torch::ScalarType& sfa_dtype, const torch::ScalarType& sfb_dtype) {
-    const auto arch_major = device_runtime->get_arch_major();
+    const auto arch_major = deep_gemm::runtime->get_arch_major();
     if (arch_major == 9) {
         DG_HOST_ASSERT(sfa_dtype == torch::kFloat and sfb_dtype == torch::kFloat);
         return {1, 128, 128};

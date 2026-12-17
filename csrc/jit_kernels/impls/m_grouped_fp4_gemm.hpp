@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compiler_options.hpp"
+
 #include "fp4_gemm.hpp"
 #include "fp8_gemm.hpp"
 
@@ -141,8 +143,8 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
             .launch_args = {1, block_size, 0},
         };
         const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
-        const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        const auto& blockinfo_kernel = jit->compile("computeBlockInfoKernel", code_blockinfo, compiler_options("computeBlockInfoKernel"));
+        ComputeBlockInfoKernelRuntime::launch(blockinfo_kernel, compute_block_info_args);
         layout_info = reinterpret_cast<int32_t*>(block_m_info.data_ptr<int32_t>());
     }
 
@@ -173,7 +175,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
                         enable_act_and_quant_fusing && swiglu_limit > 0.0f, swizzle_b};
     args.launch_args = {grid, block, SMSIZE};
 
-    // Branch exactly like the device-side CollectiveEpilogue conditional in generate_impl:
+    // Branch exactly like the device-side CollectiveEpilogue conditional in generate:
     //   hasBias || SHAPE_N % 2 != 0 ? WithTsm : (fused ? SiluAndMulPostQuant : NoTsm)
     // The TSM fallback is checked first so host and device can never disagree on the layout.
     if (hasBias || n % 2 != 0) {
@@ -237,12 +239,11 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
     }
 
     const auto& code = FP4GemmRuntime::generate(args);
-    const auto& runtime = compiler->build("fp4_grouped_deep_gemm_nopad", code);
-    const auto& kernel = runtime->kernel;
+    const auto& kernel = jit->compile("fp4_grouped_deep_gemm_nopad", code, compiler_options("fp4_grouped_deep_gemm_nopad"));
+    if (!kernel) return;
 
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -254,19 +255,19 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_nopad_impl(
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP4GemmRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[GroupedNoPad-FP4:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-               args.launch_args.grid_dim.x);
+               args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], expected_m:%d, WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n,
                block_k, expected_m, warp_m, warp_n, block_k, num_stages);
         printf("vreg:%d, stack:%d\n", int(numRegs), int(localSize));
@@ -461,12 +462,11 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
         }
 
         const auto& code = FP4DynamicTileRuntime::generate(dyn_args);
-        const auto& runtime = compiler->build("fp4_grouped_deep_gemm_masked_dynamic_tile", code);
-        const auto& kernel = runtime->kernel;
+        const auto& kernel = jit->compile("fp4_grouped_deep_gemm_masked_dynamic_tile", code, compiler_options("fp4_grouped_deep_gemm_masked_dynamic_tile"));
+        if (!kernel) return {block_m, ceil_div(n, block_n)};
 
-        int blocks_per_cu = 0;
-        HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, dyn_block.x, SMSIZE);
-        dyn_args.launch_args.grid_dim.x *= blocks_per_cu;
+        const int blocks_per_cu = kernel->max_active_blocks(dyn_block.x, SMSIZE);
+        dyn_args.launch_args.grid_dim->x *= blocks_per_cu;
 
         DgProfParam dg_prof_params;
         if (deep_gemm::profiling_enabled()) {
@@ -478,7 +478,7 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
         }
         {
             auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-            FP4DynamicTileRuntime::launch(runtime, dyn_args);
+            jit->launch(kernel, dyn_args.launch_args, dyn_args.kernel_params);
         }
 
         return {block_m, ceil_div(n, block_n)};
@@ -503,7 +503,7 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
                         enable_act_and_quant_fusing && swiglu_limit > 0.0f, swizzle_b};
     args.launch_args = {grid, block, SMSIZE};
 
-    // Branch exactly like the device-side CollectiveEpilogue conditional in generate_impl:
+    // Branch exactly like the device-side CollectiveEpilogue conditional in generate:
     //   hasBias || SHAPE_N % 2 != 0 ? WithTsm : (fused ? SiluAndMulPostQuant : NoTsm)
     // The TSM fallback is checked first so host and device can never disagree on the layout.
     if (hasBias || n % 2 != 0) {
@@ -567,12 +567,11 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
     }
 
     const auto& code = FP4GemmRuntime::generate(args);
-    const auto& runtime = compiler->build("fp4_grouped_deep_gemm_masked", code);
-    const auto& kernel = runtime->kernel;
+    const auto& kernel = jit->compile("fp4_grouped_deep_gemm_masked", code, compiler_options("fp4_grouped_deep_gemm_masked"));
+    if (!kernel) return {block_m, ceil_div(n, block_n)};
 
-    int blocks_per_cu = 0;
-    HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const int blocks_per_cu = kernel->max_active_blocks(block.x, SMSIZE);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -584,19 +583,19 @@ static std::pair<int, int> m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP4GemmRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
         int numRegs = 0, localSize = 0;
-        hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-        hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
+        lazy_hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
+        lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
         printf("[GroupedMasked-FP4:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", num_groups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-               args.launch_args.grid_dim.x);
+               args.launch_args.grid_dim->x);
         printf("ThreadblockShape[%d, %d, %d], expected_m:%d, WarpShape[%d, %d, %d], num_stages:%d, hasBias:%d\n", block_m, block_n,
                block_k, expected_m, warp_m, warp_n, block_k, num_stages, hasBias);
         printf("vreg:%d, stack:%d\n", int(numRegs), int(localSize));

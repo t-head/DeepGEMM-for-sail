@@ -137,7 +137,7 @@ struct GroupedBf16CStage {
 // The same Stage selects the mainloop prefetch, accumulator layout and writer.
 template <class Stage, int WarpsM, int WarpsN>
 constexpr auto grouped_bf16_mma_tile() {
-    if constexpr (std::is_void_v<Stage>)
+    if constexpr (CUTE_STL_NAMESPACE::is_void_v<Stage>)
         return cute::Tile<cute::Int<WarpsM * 16>, cute::Int<WarpsN * 16>, cute::_16>{};
     else
         return typename Stage::template MmaTile<WarpsM, WarpsN>{};
@@ -165,7 +165,7 @@ struct GroupedBf16AddCEpilogueNoTsm : Base {
         auto coords = mma.get_thread_slice(tid).partition_C(identity);
         // C and D have the same packed row stride. Their pointers already include the expert/span offset.
         const int64_t tile_offset = int64_t(get<0>(coord)) * BM * ShapeN + int64_t(get<1>(coord)) * BN;
-        if constexpr (std::is_void_v<Stage>) {
+        if constexpr (CUTE_STL_NAMESPACE::is_void_v<Stage>) {
             // Partition the physical row layout once; every register then has
             // the same relative offset in C and D, even for an odd pitch.
             const auto pitch = get<0>(epilogue_params.dD);

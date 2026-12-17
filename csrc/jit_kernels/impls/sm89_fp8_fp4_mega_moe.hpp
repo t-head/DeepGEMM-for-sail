@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compiler_options.hpp"
+
 #include <type_traits>
 #include <utility>
 #include <deep_gemm/common/types.cuh>
@@ -44,7 +46,7 @@ struct FP8FP4Linear2Params {
 };
 
 template <MegaMoEPhaseKind Stage, GatedActivation Activation = GatedActivation::SwiGLU>
-class FP8FP4MegaMoEGemmRuntime final : public LaunchRuntime<FP8FP4MegaMoEGemmRuntime<Stage, Activation>> {
+class FP8FP4MegaMoEGemmRuntime final {
 public:
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -55,14 +57,14 @@ public:
     struct Args {
         const char* kernel_name;
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         Params kernel_params{};
         uint64_t routing_bytes = 0;
         int fused_topk = 0;
         ReduceConfig reduce_config{};
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         const auto& c = args.launch_info;
         if constexpr (kIsLinear1) {
             const auto& dispatch = c.dispatch;
@@ -93,7 +95,7 @@ static void __instantiate_kernel() {{
                 inputs.input_scales, inputs.dispatched_tokens, inputs.dispatched_scales, inputs.gemm2_metadata,
                 dispatch.nmtpr, args.routing_bytes, c.work_batch, int(c.batch_decode),
                 c.batch_decode ? std::max(1, c.num_ctas / tile.num_sms) : 1,
-                args.launch_args.smem_size);
+                args.launch_args.num_smem_bytes.value_or(0));
         } else {
             const char* a_load = "Bulk";
             if (c.a_load == w4fa8::ALoadPolicy::Ring2)
@@ -112,23 +114,24 @@ static void __instantiate_kernel() {{
                 c.n, c.k, c.block_m, c.block_n, c.warp_m, c.warp_n, c.num_groups, c.num_stages,
                 c.fragment == w4fa8::FragmentPolicy::FullK ? "FullK" : "RollingK32",
                 a_load, c.num_threads, c.num_ranks,
-                args.launch_args.smem_size, args.fused_topk,
+                args.launch_args.num_smem_bytes.value_or(0), args.fused_topk,
                 args.reduce_config.column_splits, args.reduce_config.group_threads);
         }
     }
 
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& args) {
+    static void launch(const CompiledKernel& kernel, const Args& args) {
+        auto options = args.launch_args;
         const auto& p = args.kernel_params;
         if constexpr (kIsLinear1) {
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
+            jit->launch(kernel, options,
                 p.sym_buffer, p.num_tokens, p.weights, p.scales, p.inv_scale, p.replicas, p.replica_scales,
                 p.replica_inv_scale, p.master_experts, p.output, p.activation_clamp, p.activation_alpha,
-                p.situ_beta, p.situ_linear_beta, p.block_info));
+                p.situ_beta, p.situ_linear_beta, p.block_info);
         } else {
-            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config,
+            jit->launch(kernel, options,
                 p.acts, p.act_scales, p.weights, p.scales, p.inv_scale, p.replicas, p.replica_scales,
                 p.replica_inv_scale, p.master_experts, p.rows, p.valid_rows, p.routes, p.output,
-                p.peer_offsets, p.capacity, p.pool_rows, p.rank_idx, p.reduce));
+                p.peer_offsets, p.capacity, p.pool_rows, p.rank_idx, p.reduce);
         }
     }
 };
@@ -200,16 +203,17 @@ inline void fp8_fp4_mega_moe_impl(
         auto args = make_fp8_fp4_linear1_args<kind>(
             l1_weights, l1_weights_replicas, base, buffer, sym_buffer, num_tokens,
             activation_clamp, activation_alpha, situ_beta, situ_linear_beta, config);
-        const auto runtime = compiler->build(args.kernel_name, Runtime::generate(args));
-        const int occupancy = get_kernel_occupancy(runtime, args.launch_args.block_dim.x, args.launch_args.smem_size);
-        const auto resident = static_cast<unsigned>(device_runtime->get_prop()->multiProcessorCount * occupancy);
+        const auto kernel = jit->compile(args.kernel_name, Runtime::generate(args), compiler_options(args.kernel_name));
+        if (!kernel) return;
+        const int occupancy = get_kernel_occupancy(kernel, args.launch_args.block_dim->x, args.launch_args.num_smem_bytes.value_or(0));
+        const auto resident = static_cast<unsigned>(deep_gemm::runtime->get_prop()->multiProcessorCount * occupancy);
         // The dispatch barriers count gridDim.x, so the same binary can use any resident grid.
-        args.launch_args.grid_dim.x = std::min(args.launch_args.grid_dim.x, resident);
-        TORCH_CHECK(args.launch_args.grid_dim.x > static_cast<unsigned>(config.dispatch.pull_ctas),
+        args.launch_args.grid_dim->x = std::min(args.launch_args.grid_dim->x, resident);
+        TORCH_CHECK(args.launch_args.grid_dim->x > static_cast<unsigned>(config.dispatch.pull_ctas),
                     "W4A8 GEMM1 resident grid must leave at least one compute CTA after the pull CTAs");
         const auto profile = gemm_profile("w4fa8_mma", rows, configs.expected_m, config);
-        launch_profiled<Runtime>(runtime, args, profile);
-        log_gemm(runtime, args.kernel_name, args.launch_args, profile, occupancy);
+        launch_profiled<Runtime>(kernel, args, profile);
+        log_gemm(kernel, args.kernel_name, args.launch_args, profile, occupancy);
     };
     if (activation == GatedActivation::SiTU)
         launch_linear1(std::integral_constant<GatedActivation, GatedActivation::SiTU>{});
@@ -225,7 +229,7 @@ inline void fp8_fp4_mega_moe_impl(
     // The occupancy-limited launch below expands at most one device-wide wave.
     const bool fused = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) == 0;
     if (fused) {
-        DG_HOST_ASSERT(configs.l2.num_sms <= device_runtime->get_prop()->multiProcessorCount);
+        DG_HOST_ASSERT(configs.l2.num_sms <= deep_gemm::runtime->get_prop()->multiProcessorCount);
         auto reduce_args = make_mega_moe_combine_args(base, buffer, config.dispatch, sym_buffer, y, rank_idx, num_tokens);
         const auto& p = reduce_args.kernel_params;
         l2_args.fused_topk = config.dispatch.num_topk;
@@ -234,8 +238,7 @@ inline void fp8_fp4_mega_moe_impl(
         l2_args.kernel_name = "w4a8_mega_moe_scatter_reduce";
         l2_args.kernel_params.reduce = {sym_buffer, p.topk_weights, p.topk_idx, p.y,
             p.signals, num_tokens, p.num_experts};
-        if (get_compile_mode() == static_cast<int>(CompileMode::COMPILE_AND_RUN) &&
-            get_env<std::string>("HGGC_WARM_UP").empty())
+        if (!is_compile_only())
             DG_HGGC_RUNTIME_CHECK(hggcMemsetAsync(&p.signals->combine_done, 0, 2 * sizeof(int32_t), current_stream()));
     }
     launch_mega_moe_kernel<Linear2Runtime, false, 8>(

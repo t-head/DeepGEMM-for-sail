@@ -8,9 +8,8 @@
 #include <cstdint>
 #include <string>
 #include <torch/python.h>
-#include "../../jit/compiler.hpp"
-#include "../../jit/device_runtime.hpp"
-#include "../../jit/kernel_runtime.hpp"
+#include "compiler_options.hpp"
+#include "../../runtime/runtime.hpp"
 #include "../../utils/exception.hpp"
 #include "../../utils/format.hpp"
 #include "../../utils/math.hpp"
@@ -24,7 +23,7 @@ namespace deep_gemm {
 // 7-element config tuple for fused MoE kernels: (num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages)
 using FusedCommonConfigTuple = std::tuple<int, int, int, int, int, int, int>;
 
-class Bf16FusedMoeRuntime final : public LaunchRuntime<Bf16FusedMoeRuntime> {
+class Bf16FusedMoeRuntime final {
 public:
     struct LaunchInfo {
         int shape_n, shape_k, num_groups;
@@ -37,11 +36,11 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         GemmArgs   kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/impls/fused_moe_gemm.cuh>
@@ -86,10 +85,6 @@ __global__ void {}(const GemmArgs args) {{
             args.launch_info.block_size,
             args.launch_info.num_stages,
             args.launch_info.kernel_name);
-    }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
     }
 };
 
@@ -148,14 +143,12 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_fused_impl(
 
     // Generate code and compile
     const auto& code = Bf16FusedMoeRuntime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
-    const auto& kernel = runtime->kernel;
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    if (!kernel) return;
 
     // Query occupancy and set grid
-    int blocks_per_cu = 0;
-    DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_cu, kernel, block_size, smem_size));
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const int blocks_per_cu = kernel->max_active_blocks(block_size, smem_size);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     // Profiling instrumentation
     int topk = m_sum / num_token;
@@ -168,7 +161,7 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_fused_impl(
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
         // Launch
-        Bf16FusedMoeRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     // Optional debug logging
@@ -188,9 +181,7 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_fused_impl(
 // ==========================================================================
 
 // FP8 blockwise-quant fused MoE GEMM runtime.
-// The kernel name embeds "fp8_deep_gemm" so the C++ JIT compiler selects the
-// warp-interleaving LLVM flags (compiler matches the 'gemm_fp8' name pattern).
-class Fp8BlkwiseFusedMoeRuntime final : public LaunchRuntime<Fp8BlkwiseFusedMoeRuntime> {
+class Fp8BlkwiseFusedMoeRuntime final {
 public:
     struct LaunchInfo {
         int shape_n, shape_k, num_groups;
@@ -204,11 +195,11 @@ public:
 
     struct Args {
         LaunchInfo          launch_info;
-        LaunchArgs          launch_args;
+        Jit::LaunchOptions          launch_args;
         QuantGemmArgs       kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/impls/fused_moe_gemm_with_blkwise_quant.cuh>
@@ -256,16 +247,10 @@ __global__ void {}(const QuantGemmArgs args) {{
             args.launch_info.n_expand,
             args.launch_info.kernel_name);
     }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
-    }
 };
 
 // A8W8 per-channel-quant fused MoE GEMM runtime (int8 or fp8 sources).
-// The kernel name deliberately avoids "fp8_deep_gemm"/"fp8_grouped_deep_gemm"/
-// "mqa_logits" substrings so it never matches the 'gemm_fp8' warp-interleaving pattern.
-class A8W8PerchannelFusedMoeRuntime final : public LaunchRuntime<A8W8PerchannelFusedMoeRuntime> {
+class A8W8PerchannelFusedMoeRuntime final {
 public:
     struct LaunchInfo {
         int shape_n, shape_k, num_groups;
@@ -279,11 +264,11 @@ public:
 
     struct Args {
         LaunchInfo          launch_info;
-        LaunchArgs          launch_args;
+        Jit::LaunchOptions          launch_args;
         QuantGemmArgs       kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/impls/fused_moe_gemm_with_perchannel_quant.cuh>
@@ -330,14 +315,10 @@ __global__ void {}(const QuantGemmArgs args) {{
             args.launch_info.src_t,
             args.launch_info.kernel_name);
     }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
-    }
 };
 
 // FP4 fused MoE GEMM runtime. The generated entry calls fp4_gemm_fused_moe_kernel_impl.
-class Fp4FusedMoeRuntime final : public LaunchRuntime<Fp4FusedMoeRuntime> {
+class Fp4FusedMoeRuntime final {
 public:
     struct LaunchInfo {
         int shape_n, shape_k, num_groups;
@@ -352,11 +333,11 @@ public:
 
     struct Args {
         LaunchInfo launch_info;
-        LaunchArgs launch_args;
+        Jit::LaunchOptions launch_args;
         Fp4QuantGemmArgs kernel_params;
     };
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate(const Args& args) {
         return fmt::format(
             R"(
 #include <deep_gemm/impls/fused_moe_fp4_gemm.cuh>
@@ -403,10 +384,6 @@ __global__ void {}(const Fp4QuantGemmArgs args) {{
             args.launch_info.kernel_name,
             args.launch_info.epilogue_type,
             args.launch_info.apply_swiglu_limit);
-    }
-
-    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
     }
 };
 
@@ -478,14 +455,12 @@ static void m_grouped_gemm_perchannel_nt_fused_impl(
 
     // Generate code and compile
     const auto& code = A8W8PerchannelFusedMoeRuntime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
-    const auto& kernel = runtime->kernel;
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    if (!kernel) return;
 
     // Query occupancy and set grid
-    int blocks_per_cu = 0;
-    DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_cu, kernel, block_size, smem_size));
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const int blocks_per_cu = kernel->max_active_blocks(block_size, smem_size);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     // Profiling instrumentation
     int topk = m_sum / num_token;
@@ -498,7 +473,7 @@ static void m_grouped_gemm_perchannel_nt_fused_impl(
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
         // Launch
-        A8W8PerchannelFusedMoeRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     // Optional debug logging
@@ -576,13 +551,11 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     };
 
     const auto& code = Fp4FusedMoeRuntime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
-    const auto& kernel = runtime->kernel;
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name));
+    if (!kernel) return;
 
-    int blocks_per_cu = 0;
-    DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_cu, kernel, block_size, smem_size));
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const int blocks_per_cu = kernel->max_active_blocks(block_size, smem_size);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -595,7 +568,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        Fp4FusedMoeRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
@@ -663,9 +636,7 @@ static void m_grouped_gemm_blkwise_nt_fused_impl(
         blkwise_smem_total_size(1, stages, block_m, block_n, block_k));
 
     // Static kernel name — the truncated stages and the final N_EXPAND are already
-    // baked into the generated code (hence into the JIT cache-key digest). Still
-    // contains the "fp8_deep_gemm" substring so the C++ JIT compiler selects the
-    // warp-interleaving flags (compiler matches the 'gemm_fp8' name pattern).
+    // baked into the generated code (hence into the JIT cache-key digest).
     const std::string kernel_name = "fp8_deep_gemm_fused_moe_blkwise";
 
     // Build args (designated initializers cannot name base-class members, so
@@ -691,14 +662,12 @@ static void m_grouped_gemm_blkwise_nt_fused_impl(
 
     // Generate code and compile
     const auto& code = Fp8BlkwiseFusedMoeRuntime::generate(args);
-    const auto& runtime = compiler->build(kernel_name, code);
-    const auto& kernel = runtime->kernel;
+    const auto& kernel = jit->compile(kernel_name, code, compiler_options(kernel_name, {.interleave = true}));
+    if (!kernel) return;
 
     // Query occupancy and set grid
-    int blocks_per_cu = 0;
-    DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_cu, kernel, block_size, smem_size));
-    args.launch_args.grid_dim.x *= blocks_per_cu;
+    const int blocks_per_cu = kernel->max_active_blocks(block_size, smem_size);
+    args.launch_args.grid_dim->x *= blocks_per_cu;
 
     // Profiling instrumentation
     DgProfParam dg_prof_params;
@@ -710,7 +679,7 @@ static void m_grouped_gemm_blkwise_nt_fused_impl(
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
         // Launch
-        Fp8BlkwiseFusedMoeRuntime::launch(runtime, args);
+        jit->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     // Optional debug logging
