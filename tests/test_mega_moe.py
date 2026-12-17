@@ -18,11 +18,13 @@ The legacy --benchmark CLI forwards there.
 
 import argparse
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -1122,29 +1124,240 @@ def test_mega_moe_smoke_grouped_workspace(mega_moe_group):
     _run_mega_moe(case, mega_moe_group, verbose=False)
 
 
-@pytest.mark.parametrize("wide_tile_threshold", ("32", "8"), ids=("default", "skewed_threshold"))
+_INT8_WIDE_TILE = (64, 256, 128, 32, 64, 3)
+_INT8_TILE_RE = re.compile(
+    r"\[(megamoe_int8_(?:gemm1|scatter))\] [^\n]*\n"
+    r"tile:\[(\d+),(\d+),(\d+)\] warp:\[(\d+),(\d+)\] stages:(\d+)"
+)
+
+
+def _set_wide_tile_threshold(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("DG_MEGAMOE_WIDE_TILE_THRESHOLD", raising=False)
+    else:
+        monkeypatch.setenv("DG_MEGAMOE_WIDE_TILE_THRESHOLD", str(value))
+
+
+def _capture_int8_mega_moe_tiles(call, monkeypatch, capfd, *, sync=True):
+    """Run an INT8 MegaMoE call under show_log=1 and return L1/L2 tile tuples."""
+    libc = ctypes.CDLL(None)
+    with monkeypatch.context() as m:
+        m.setenv("show_log", "1")
+        libc.fflush(None)
+        capfd.readouterr()
+        call()
+        if sync:
+            torch.cuda.synchronize()
+        libc.fflush(None)
+        out = capfd.readouterr().out
+    tiles = {m.group(1): tuple(int(m.group(i)) for i in range(2, 8))
+             for m in _INT8_TILE_RE.finditer(out)}
+    assert "megamoe_int8_gemm1" in tiles and "megamoe_int8_scatter" in tiles, out
+    return tiles
+
+
+def test_mega_moe_int8_wide_tile_selection_and_stripes(mega_moe_group, monkeypatch, capfd):
+    """Assert SM80 INT8 tile selection across threshold boundaries, I=256 short-K fallback, and H=5120 3-stripe pacing."""
+    rank, world = dist.get_rank(), dist.get_world_size()
+    experts = max(16, 2 * world)
+    local_experts = experts // world
+    # Exact-multiple tokens: expected_m = ceil_div(tokens * 2, local_experts) = tokens * 2 // local_experts.
+    tokens_for = lambda em: (em * local_experts + 1) // 2
+    max_tokens = max(tokens_for(33), 33)
+    case = replace(INT8_CASES[0], hidden=5120, intermediate=512, experts=experts, topk=2,
+                   capacity=max_tokens, tokens=(tokens_for(16),), routing="skewed")
+    case.require_world()
+
+    rng = torch.Generator(device="cuda").manual_seed(20261217 + rank)
+    x_bf16 = torch.randn(max_tokens, case.hidden, device="cuda", dtype=torch.bfloat16, generator=rng) * .5
+    l1_raw = _make_weights(local_experts, 2 * case.intermediate, case.hidden, .5, rng, case.precision)
+    l2_raw = _make_weights(local_experts, case.hidden, case.intermediate, .125, rng, case.precision)
+    l1, l2, _ = _transform_weights(l1_raw, l2_raw, case.activation, replicas=False)
+    sym_buffer = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, case.topk,
+                                      case.hidden, case.intermediate, activation=case.activation, mma_type=case.mma_type)
+    try:
+        def compile_probe(num_tokens):
+            y = torch.empty(num_tokens, case.hidden, device="cuda", dtype=torch.bfloat16)
+            _compile_kernels(lambda: deep_gemm.int8_int8_mega_moe(
+                y, l1, l2, sym_buffer, activation=case.activation, activation_clamp=case.clamp))
+
+        # Verify threshold boundaries (7/8/9 and 31/32/33) plus mid-range expected_m=16 (unset vs "32" vs "8").
+        for threshold, em, expect_wide in (
+            (None, 16, False), ("32", 16, False), ("8", 16, True),
+            (None, 31, False), (None, 32, True), (None, 33, True),
+            ("8", 7, False), ("8", 8, True), ("8", 9, True),
+        ):
+            _set_wide_tile_threshold(monkeypatch, threshold)
+            tiles = _capture_int8_mega_moe_tiles(
+                lambda n=tokens_for(em): compile_probe(n), monkeypatch, capfd, sync=False)
+            for stage in ("megamoe_int8_gemm1", "megamoe_int8_scatter"):
+                if expect_wide:
+                    assert tiles[stage] == _INT8_WIDE_TILE, (threshold, em, stage, tiles)
+                else:
+                    assert tiles[stage] != _INT8_WIDE_TILE, (threshold, em, stage, tiles)
+
+        # Verify H=5120 wide path generates BK=128 and ktpf=16 (3 stripes) for both compute and copy kernels.
+        libc = ctypes.CDLL(None)
+        _set_wide_tile_threshold(monkeypatch, "8")
+        with monkeypatch.context() as m:
+            m.delenv("show_log", raising=False)
+            m.setenv("DG_JIT_DEBUG", "1")
+            m.setenv("DG_MEGAMOE_CACHE_SPLIT_PLAN", "0")
+            libc.fflush(None)
+            capfd.readouterr()
+            compile_probe(tokens_for(16))
+            libc.fflush(None)
+            jit_out = capfd.readouterr().out
+        assert (f"MegaMoEInt8Kernel<{2 * case.intermediate},{case.hidden},64,256,128,32,64,"
+                f"{local_experts},3,{world},deep_gemm::MegaMoEPhaseKind::Linear1,{case.topk},16,") in jit_out, jit_out
+        assert (f"MegaMoECopyKernel<{2 * case.intermediate},{case.hidden},64,128,"
+                f"{local_experts},{world},16,{case.topk},") in jit_out, jit_out
+
+        # Exercise real H=5120 3-stripe execution and Graph replay under wide-tile threshold.
+        num_tokens = tokens_for(16)
+        topk_idx = _make_routes(case, case.capacity, rng)
+        topk_weights = torch.rand(case.capacity, case.topk, device="cuda", generator=rng).softmax(-1)
+        topk_idx[num_tokens:], topk_weights[num_tokens:] = -1, 0
+        x, routed_idx, routed_weights = x_bf16[:num_tokens], topk_idx[:num_tokens], topk_weights[:num_tokens]
+        y = torch.empty_like(x)
+
+        def run_h5120():
+            deep_gemm.mega_moe_pre_dispatch(
+                x, routed_idx, routed_weights,
+                sym_buffer.x, sym_buffer.x_sf, sym_buffer.topk_idx, sym_buffer.topk_weights,
+                num_tokens=num_tokens, group_size=0, mma_type=case.mma_type)
+            deep_gemm.int8_int8_mega_moe(
+                y, l1, l2, sym_buffer, activation=case.activation, activation_clamp=case.clamp)
+            return y
+
+        _check_mega_moe(
+            case, x, num_tokens, run_h5120,
+            lambda checked: _reference_mega_moe(case, x_bf16, topk_idx, topk_weights,
+                                                l1_raw, l2_raw, num_tokens, checked),
+            workspace=sym_buffer, reference_tokens=0, edge_cases=True, verbose=False,
+            routing_weights=routed_weights, routing_ids=routed_idx, max_relative_l2=0.015)
+    finally:
+        sym_buffer.destroy()
+
+    # Short-K (I=256) under threshold=0: L1 selects 64x256x128 while L2 retains default short-K heuristic (BN=128, BK=64).
+    short_case = replace(INT8_CASES[0], intermediate=256, experts=experts, topk=2, capacity=64,
+                         tokens=(33,), routing="skewed")
+    short_case.require_world()
+    short_l1_raw = _make_weights(local_experts, 2 * short_case.intermediate, short_case.hidden, .5, rng, short_case.precision)
+    short_l2_raw = _make_weights(local_experts, short_case.hidden, short_case.intermediate, .125, rng, short_case.precision)
+    short_l1, short_l2, _ = _transform_weights(short_l1_raw, short_l2_raw, short_case.activation, replicas=False)
+    short_buf = deep_gemm.SymmBuffer(mega_moe_group, short_case.experts, short_case.capacity, short_case.topk,
+                                     short_case.hidden, short_case.intermediate,
+                                     activation=short_case.activation, mma_type=short_case.mma_type)
+    try:
+        _set_wide_tile_threshold(monkeypatch, "0")
+        short_x = torch.randn(33, short_case.hidden, device="cuda", dtype=torch.bfloat16, generator=rng) * .5
+        short_y = torch.empty_like(short_x)
+        tiles = _capture_int8_mega_moe_tiles(
+            lambda: _compile_kernels(lambda: deep_gemm.int8_int8_mega_moe(
+                short_y, short_l1, short_l2, short_buf,
+                activation=short_case.activation, activation_clamp=short_case.clamp)),
+            monkeypatch, capfd, sync=False)
+        assert tiles["megamoe_int8_gemm1"] == _INT8_WIDE_TILE, tiles
+        assert tiles["megamoe_int8_scatter"][1] == 128 and tiles["megamoe_int8_scatter"][2] == 64, tiles
+    finally:
+        short_buf.destroy()
+    _run_mega_moe(short_case, mega_moe_group, reference_tokens=0, edge_cases=True, verbose=False)
+
+
+@pytest.mark.parametrize("wide_tile_threshold", (None, "8"), ids=("default", "skewed_threshold"))
 def test_mega_moe_int8_wide_tile_and_edge_cases(wide_tile_threshold, mega_moe_group, monkeypatch):
     """Cover SM80 INT8 wide-tile threshold (default & skewed override), small-batch, replicas, and Graph replay."""
-    case = replace(INT8_CASES[0], intermediate=512, experts=16, topk=2, capacity=512,
-                   tokens=(1, 10, 33, 512), routing="skewed")
+    world = dist.get_world_size()
+    experts = max(16, 2 * world)
+    mid_tokens = 8 * (experts // world)  # expected_m = 16, between thresholds 8 and 32.
+    case = replace(INT8_CASES[0], intermediate=512, experts=experts, topk=2, capacity=512,
+                   tokens=(1, 10, mid_tokens, 512), routing="skewed")
     case.require_world()
-    monkeypatch.setenv("DG_MEGAMOE_WIDE_TILE_THRESHOLD", wide_tile_threshold)
+    _set_wide_tile_threshold(monkeypatch, wide_tile_threshold)
     _run_mega_moe(case, mega_moe_group, replicas=True, edge_cases=True,
-                  reference_tokens=64, verbose=False)
+                  reference_tokens=0, verbose=False)
 
 
+@pytest.mark.parametrize("split_sync", (0, 1), ids=("fused_sync", "split_sync"))
+def test_mega_moe_int8_mixed_rank_wide_tile(split_sync, mega_moe_group, monkeypatch, capfd):
+    """Exercise mixed-BN writer-mask protocol when peers straddle the wide-tile threshold."""
+    rank, world = dist.get_rank(), dist.get_world_size()
+    if world < 2:
+        pytest.skip("mixed-rank writer-mask requires EP >= 2")
+    experts = max(16, 2 * world)
+    local_experts = experts // world
+    low_tokens = 2 * local_experts             # expected_m = 4 (< 32, narrow L2 BN=128)
+    high_tokens = 16 * local_experts           # expected_m = 32 (>= 32, wide L2 BN=256)
+    case = replace(INT8_CASES[0], intermediate=512, experts=experts, topk=2,
+                   capacity=high_tokens, tokens=(high_tokens,), routing="round_robin")
+    case.require_world()
+
+    monkeypatch.setenv("DG_MEGAMOE_WIDE_TILE_THRESHOLD", "32")
+    monkeypatch.setenv("DG_MEGAMOE_SPLIT_SYNC", str(split_sync))
+    rng = torch.Generator(device="cuda").manual_seed(20261218 + rank)
+    x_bf16 = torch.randn(high_tokens, case.hidden, device="cuda", dtype=torch.bfloat16, generator=rng) * .5
+    l1_raw = _make_weights(local_experts, 2 * case.intermediate, case.hidden, .5, rng, case.precision)
+    l2_raw = _make_weights(local_experts, case.hidden, case.intermediate, .125, rng, case.precision)
+    l1, l2, _ = _transform_weights(l1_raw, l2_raw, case.activation, replicas=False)
+    sym_buffer = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, case.topk,
+                                      case.hidden, case.intermediate, activation=case.activation, mma_type=case.mma_type)
+    try:
+        for high_parity in (1, 0):
+            is_high = (rank % 2) == high_parity
+            num_tokens = high_tokens if is_high else low_tokens
+            narrow_owner = 0 if high_parity == 1 else 1
+            wide_owner = 1 if high_parity == 1 else 0
+            # Route slot 0 to a narrow-BN owner and slot 1 to a wide-BN owner so every row consumes both widths.
+            tok = torch.arange(high_tokens, device="cuda", dtype=torch.int64)
+            topk_idx = torch.stack((
+                narrow_owner * local_experts + (tok % local_experts),
+                wide_owner * local_experts + (tok % local_experts),
+            ), dim=1)
+            topk_weights = torch.full((high_tokens, 2), 0.5, device="cuda", dtype=torch.float32)
+            topk_idx[num_tokens:], topk_weights[num_tokens:] = -1, 0
+
+            x, routed_idx, routed_weights = x_bf16[:num_tokens], topk_idx[:num_tokens], topk_weights[:num_tokens]
+            y = torch.empty_like(x)
+
+            def run_mixed():
+                deep_gemm.mega_moe_pre_dispatch(
+                    x, routed_idx, routed_weights,
+                    sym_buffer.x, sym_buffer.x_sf, sym_buffer.topk_idx, sym_buffer.topk_weights,
+                    num_tokens=num_tokens, group_size=0, mma_type=case.mma_type)
+                deep_gemm.int8_int8_mega_moe(
+                y, l1, l2, sym_buffer, activation=case.activation, activation_clamp=case.clamp)
+                return y
+
+            tiles = _capture_int8_mega_moe_tiles(
+                lambda: _compile_kernels(run_mixed), monkeypatch, capfd, sync=False)
+            local_bn = torch.tensor(tiles["megamoe_int8_scatter"][1], device="cuda", dtype=torch.int64)
+            all_bns = _all_gather(local_bn).tolist()
+            assert set(all_bns) == {128, 256}, (high_parity, split_sync, all_bns)
+            assert all_bns[rank] == (256 if is_high else 128), (rank, high_parity, all_bns)
+
+            _check_mega_moe(
+                case, x, high_tokens, run_mixed,
+                lambda checked: _reference_mega_moe(case, x_bf16, topk_idx, topk_weights,
+                                                    l1_raw, l2_raw, num_tokens, checked),
+                workspace=sym_buffer, reference_tokens=0, edge_cases=True, verbose=False,
+                routing_weights=routed_weights, routing_ids=routed_idx, max_relative_l2=0.015)
+    finally:
+        sym_buffer.destroy()
+
+
+@pytest.mark.parametrize("mega_moe_smoke", [INT8_CASES[0]], indirect=True, ids=lambda case: case.precision)
 def test_mega_moe_int8_wide_tile_threshold_validation(mega_moe_smoke, monkeypatch):
-    """Reject malformed DG_MEGAMOE_WIDE_TILE_THRESHOLD values and accept boundary 0."""
+    """Reject malformed DG_MEGAMOE_WIDE_TILE_THRESHOLD values and accept unset/boundary integers."""
     sample = mega_moe_smoke
-    if sample.case.precision != "int8_channelwise":
-        pytest.skip("DG_MEGAMOE_WIDE_TILE_THRESHOLD applies to SM80 INT8 MegaMoE only")
-    for bad in ("", "abc", "-1", " 8", "8x"):
+    for bad in ("", "abc", "-1", "+8", " 8", "8 ", "8x", "2147483648", "99999999999999999999"):
         monkeypatch.setenv("DG_MEGAMOE_WIDE_TILE_THRESHOLD", bad)
         with pytest.raises(RuntimeError, match="DG_MEGAMOE_WIDE_TILE_THRESHOLD"):
             sample.pipeline()
-    monkeypatch.setenv("DG_MEGAMOE_WIDE_TILE_THRESHOLD", "0")
-    _check_mega_moe(sample.case, sample.x, 33, sample.pipeline, sample.reference,
-                    workspace=sample.buffer, verbose=False)
+    for good in (None, "0", "0008", "2147483647"):
+        _set_wide_tile_threshold(monkeypatch, good)
+        _check_mega_moe(sample.case, sample.x, 33, sample.pipeline, sample.reference,
+                        workspace=sample.buffer, verbose=False)
 
 
 # Standalone torchrun entry; pytest uses the same driver and case table.
