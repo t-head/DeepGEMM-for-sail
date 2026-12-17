@@ -71,6 +71,15 @@ public:
         int decode_split_k;
         bool packed_store, cta_k, one_tile;
         int k_order;
+        bool swiglu = false;
+        bool buffered_swiglu = false;
+        bool swiglu_prefetch = false;
+        bool swiglu_prefetch_weights = false;
+        bool swiglu_write_through = false;
+        bool swiglu_reuse_b_low_fragment = false;
+        int swiglu_fixed_k = 0, swiglu_fixed_n = 0;
+        bool swiglu_pingpong_writeback = false;
+        bool swiglu_store_coordinates = false;
     };
 
     struct Args {
@@ -86,7 +95,7 @@ public:
             i.num_stages, i.gemm_type, i.kernel_name, i.early_g2s, i.mma_s2r_overlap,
             i.overlap_prologue, i.valid_epilogue, i.packed_dual_n, i.static_router,
             i.static_stages, i.decode_split_k, i.packed_store, i.cta_k,
-            i.one_tile, i.k_order, p.N % i.block_n == 0,
+            i.one_tile, i.k_order, i.swiglu, i.buffered_swiglu, i.swiglu_prefetch, i.swiglu_prefetch_weights, i.swiglu_write_through, i.swiglu_reuse_b_low_fragment, i.swiglu_fixed_k, i.swiglu_fixed_n, i.swiglu_pingpong_writeback, i.swiglu_store_coordinates, p.N % i.block_n == 0,
             i.static_router ? p.M : 0, i.static_router ? p.N : 0, i.static_router ? p.K : 0);
     }
 
@@ -104,7 +113,7 @@ namespace deep_gemm {{
 
 using GemmTypeTag = std::integral_constant<GemmType, GemmType::{0}>;
 
-using Pipeline = dual_b::PipelinePolicy<{13}, {14}, {21}, {26}>;
+using Pipeline = dual_b::PipelinePolicy<{13}, {14}, {21}, {26}, {28}>;
 using Policy = dual_b::KernelPolicy<Pipeline, {15}, {16}, {17}, {18}, {19}, {20}, {22}, {23}, {24}, {25}>;
 using Kernel = BF16xFp32GemmCuteFreeKernel<{1}, {2}, {3}, {4}, {5}, {6}, {7}, true, {8}, GemmTypeTag, {9}, Policy>;
 static_assert(sizeof(typename Kernel::Params) == {11}, "host/device Params ABI mismatch");
@@ -117,7 +126,7 @@ __launch_bounds__(deep_gemm::Kernel::MaxThreadsPerBlock, 1)
 __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
   extern __shared__ char smem[];
   deep_gemm::Kernel kernel;
-  kernel(params, smem);
+  {27}
 }}
 )",
             info.gemm_type,
@@ -136,7 +145,13 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
             info.static_router ? args.kernel_params.K : 0,
             info.static_stages ? 1 : 0, info.decode_split_k,
             int(info.packed_store), int(info.packed_store && info.cta_k),
-            int(info.packed_store && info.one_tile), info.packed_store ? info.k_order : 0);
+            int(info.packed_store && info.one_tile), info.packed_store ? info.k_order : 0,
+            info.buffered_swiglu
+                ? fmt::format("kernel.operator()<true, true, {}, {}, {}, {}, {}, {}, {}>(params, smem);",
+                    info.swiglu_prefetch, info.swiglu_prefetch_weights, info.swiglu_write_through, info.swiglu_fixed_k, info.swiglu_fixed_n, info.swiglu_pingpong_writeback, info.swiglu_store_coordinates)
+                :
+            info.swiglu ? "kernel.operator()<true>(params, smem);" : "kernel(params, smem);",
+            info.swiglu_reuse_b_low_fragment);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -297,8 +312,6 @@ static constexpr DualBPolicyTile kDualBGeneralTiles[] = {
     {256, 128, 64, 64, 16, 3, kAnyN}, {256, 128, 64, 64, 16, 4, kAnyN}, {256, 128, 64, 64, 32, 2, kAnyN}, {256, 128, 128, 32, 32, 2, kAnyN},
 };
 
-// A + B_high + B_low staged in BF16, and two FP32 accumulator tiles.
-// These are conservative static bounds, not measured hardware occupancy.
 static bool dual_b_tile_supported(const DualBPolicyTile& t, int n, bool fp32) {
     if (t.bm <= 0 || t.bn <= 0 || t.bk < 64 || t.bk % 64 || t.stages < 2
         || t.wm <= 0 || t.wn <= 0 || t.wm % 16 || t.wn % 16
@@ -316,12 +329,6 @@ static bool dual_b_tile_supported(const DualBPolicyTile& t, int n, bool fp32) {
     return smem <= 256 * 1024 && registers <= register_limit;
 }
 
-// White-box analogue of adaptive_tile_selector.hpp's wave/makespan policy.
-// Ordinary BF16 uses BM*BN / 96 versus BM+BN. Dual-B does twice the
-// MMA work and reads two B operands: BM*BN / 48 versus BM+2*BN.
-// This fixed analytic ratio is not fitted to timing samples. M/N/K padding
-// pays for complete tiles; WE imbalance pays for unused eight-warp slots.
-// Exact measured workload overrides are kept separate from this heuristic.
 template <size_t TileCount>
 static DualBPolicyTile select_dual_b_tile(int m, int n, int k, int num_sms, bool fp32,
     const DualBPolicyTile (&tiles)[TileCount]) {
@@ -373,17 +380,19 @@ template <typename ElementOutput>
 static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch::Tensor& w_high,
                                           const torch::Tensor& w_low, const torch::Tensor& out,
                                           const double& scale, const int& m, const int& n, const int& k,
-                                          std::optional<ConfigTuple> configs = std::nullopt) {
+                                          std::optional<ConfigTuple> configs = std::nullopt, bool swiglu = false,
+                                          bool swiglu_mma_s2r_overlap = false) {
     int num_sms = get_num_sms();
     const dual_b::ExactKey key{m, n, k, out.scalar_type(), get_ppu_arch(), num_sms};
-    const auto* exact = dual_b::exact_config(key, configs.has_value(), get_env<int>("DG_JIT_USE_HGRTC", 0));
+    const auto* exact = swiglu ? nullptr : dual_b::exact_config(key, configs.has_value(), get_env<int>("DG_JIT_USE_HGRTC", 0));
     const bool cta_k = exact && exact->has(dual_b::CtaK);
     const bool packed_store = exact && exact->has(dual_b::PackedStore);
     const bool packed_dual_n = exact && exact->has(dual_b::PackedN);
     const bool static_router = exact && exact->has(dual_b::StaticShape);
     const bool static_stages = exact && exact->has(dual_b::StaticStages);
     const bool early_g2s = exact && exact->has(dual_b::EarlyG2S);
-    const bool mma_s2r_overlap = exact && exact->has(dual_b::MmaS2ROverlap);
+    const bool mma_s2r_overlap = (swiglu && swiglu_mma_s2r_overlap) ||
+        (exact && exact->has(dual_b::MmaS2ROverlap));
     const bool overlap_prologue = exact && exact->has(dual_b::OverlapPrologue);
     const bool valid_epilogue = exact && exact->has(dual_b::ValidEpilogue);
     const int decode_split_k = exact ? exact->decode_split_k : 1;
@@ -470,7 +479,7 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
     DG_HOST_ASSERT(!exact || (grid.x <= output_tiles && (!exact->has(dual_b::OneTile) || grid.x == output_tiles)));
 
     // Output dtype is part of the JIT cache key (separate kernel name).
-    std::string kernel_name = "bf16xfp32_gemm_cute_free";
+    std::string kernel_name = swiglu ? "bf16_swiglu_dual_b" : "bf16xfp32_gemm_cute_free";
     if (std::is_same_v<ElementOutput, float>) kernel_name += "_fp32";
     if (packed_dual_n) kernel_name += "_packed_dual_n";
     if (static_router) kernel_name += "_static_router_m" + std::to_string(m);
@@ -480,13 +489,56 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
     if (mma_s2r_overlap) kernel_name += "_mma_s2r_overlap";
     if (overlap_prologue) kernel_name += "_overlap_prologue";
     if (valid_epilogue) kernel_name += "_valid_epilogue";
+    const bool buffered_swiglu = swiglu && swiglu_mma_s2r_overlap && !overlap_prologue &&
+        warp_n == 32 && n % 128 == 0;
+    if (buffered_swiglu) kernel_name += "_buffered_store";
+    constexpr int kWarpThreads = 32;
+    constexpr int kRowsPerStore = 8;
+    constexpr int kVectorElements = 16 / sizeof(cutlass::bfloat16_t);
+    const int scratch_elements = (block.x / kWarpThreads) * kRowsPerStore * (warp_n + kVectorElements);
+    // Each CTA can prefetch once it has at least two output tiles to process.
+    // Keep the epilogue scratch within one drained A stage.
+    const bool swiglu_prefetch = buffered_swiglu && output_tiles / grid.x >= 2 &&
+        scratch_elements <= block_m * block_k;
+    if (swiglu_prefetch) kernel_name += "_next_tile";
+    const bool swiglu_prefetch_weights = swiglu_prefetch && k >= 2 * block_k &&
+        2 * block_k >= block_m;
+    if (swiglu_prefetch_weights) kernel_name += "_stage1_weights";
+    const auto l2_size = int64_t(device_runtime->get_prop()->l2CacheSize);
+    const auto input_bytes = lhs.nbytes() + w_high.nbytes() + w_low.nbytes();
+    constexpr int kResidentOutputWaves = 2;
+    const auto output_wave_bytes = int64_t(grid.x) * block_m * block_n * sizeof(ElementOutput);
+    // Output is written once. Keep both input projections resident when
+    // the output footprint exceeds L2 and the inputs leave room for two
+    // resident CTAs' waves of output stores.
+    const bool swiglu_write_through = buffered_swiglu && blocks_per_cu >= 2 &&
+        out.nbytes() > l2_size && input_bytes + kResidentOutputWaves * output_wave_bytes <= l2_size;
+    if (swiglu_write_through) kernel_name += "_write_through";
+    const bool swiglu_reuse_b_low_fragment = buffered_swiglu && mma_s2r_overlap && num_stages == 2;
+    // Specialize the reduction and output strides only for full tiles.
+    // M stays dynamic and the same pipeline applies to every row tile.
+    const int swiglu_fixed_k = buffered_swiglu && k % (num_stages * block_k) == 0 ? k : 0;
+    const int swiglu_fixed_n = buffered_swiglu && n % block_n == 0 ? n : 0;
+    if (swiglu_fixed_k) kernel_name += "_fixed_k";
+    if (swiglu_fixed_n) kernel_name += "_fixed_n";
+    constexpr int kWritebackBuffers = 2;
+    // A drained A stage can hold both scratch panels while the next
+    // tile is loading. Alternate the panels on the write-through path.
+    const bool swiglu_pingpong_writeback = swiglu_prefetch && swiglu_write_through &&
+        kWritebackBuffers * scratch_elements <= block_m * block_k;
+    if (swiglu_pingpong_writeback) kernel_name += "_pingpong_writeback";
+    // The smaller TSM footprint permits two resident CTAs. Reuse the
+    // vector-store coordinates across row batches on that buffered path.
+    const bool swiglu_store_coordinates = swiglu_prefetch && blocks_per_cu >= 2;
+    if (swiglu_store_coordinates) kernel_name += "_store_coordinates";
+    if (swiglu_reuse_b_low_fragment) kernel_name += "_reuse_b_low";
 
     auto args = typename Runtime::Args{
         .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages,
                         "Normal", kernel_name, early_g2s, mma_s2r_overlap,
                         overlap_prologue, valid_epilogue, packed_dual_n, static_router, static_stages,
                         decode_split_k, packed_store, cta_k,
-                        exact && exact->has(dual_b::OneTile), exact ? exact->k_order : 0},
+                        exact && exact->has(dual_b::OneTile), exact ? exact->k_order : 0, swiglu, buffered_swiglu, swiglu_prefetch, swiglu_prefetch_weights, swiglu_write_through, swiglu_reuse_b_low_fragment, swiglu_fixed_k, swiglu_fixed_n, swiglu_pingpong_writeback, swiglu_store_coordinates},
         .launch_args = {grid, block, SMSIZE},
         .kernel_params = hparams,
     };
@@ -497,8 +549,8 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
     auto kernel = runtime->kernel;
 
     {
-        auto profile = bf16xfp32_profile(m, n, k, scale, std::is_same_v<ElementOutput, float>, num_sms, configs);
-        auto profiling_guard = show_gemm_ut(profile);
+        auto profile = swiglu ? DgProfParam{} : bf16xfp32_profile(m, n, k, scale, std::is_same_v<ElementOutput, float>, num_sms, configs);
+        auto profiling_guard = swiglu ? HgtxRangeGuard{} : show_gemm_ut(profile);
         Runtime::launch(runtime, args);
     }
 

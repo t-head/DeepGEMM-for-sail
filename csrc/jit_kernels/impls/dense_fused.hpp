@@ -18,8 +18,8 @@ struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
         bool cooperative = false;
     };
     static std::string generate_impl(const Args& args) {
-        static_assert(std::is_same_v<Params, AddNormArgs>);
-        return fmt::format(R"(
+        if constexpr (std::is_same_v<Params, AddNormArgs>) {
+            return fmt::format(R"(
 #include <deep_gemm/experimental/bf16_gemm_nt_with_add_norm.cuh>
 using namespace deep_gemm::dense_fused;
 static_assert(sizeof(AddNormArgs) == {});
@@ -28,6 +28,14 @@ extern "C" __global__ __launch_bounds__({}, 1) void {}(AddNormArgs p) {{
     deep_gemm::dense_fused::{}(p, smem);
 }}
 )", sizeof(Params), args.launch_args.block_dim.x, args.name, args.function);
+        }
+        static_assert(std::is_same_v<Params, AddNormArgs> || std::is_same_v<Params, SwiGLUArgs>);
+        return fmt::format(R"(
+#include <deep_gemm/experimental/bf16_gemm_nt_with_swiglu.cuh>
+using namespace deep_gemm::dense_fused;
+static_assert(sizeof(SwiGLUArgs) == {});
+extern "C" __global__ void {}(SwiGLUArgs p) {{ deep_gemm::dense_fused::{}(p); }}
+)", sizeof(Params), args.name, args.function);
     }
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, Args args) {
         if (get_env<int>("show_log")) {
