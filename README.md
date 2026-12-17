@@ -14,7 +14,7 @@ The PPU-oriented fork provides the following core capabilities and optimizations
 
 - **PPU runtime and JIT integration**: The runtime compilation path is adapted to the PPU SDK environment. Kernel compilation, compiler selection, debug output, and cache behavior are controlled through PPU-oriented JIT environment variables such as `DG_JIT_USE_HGRTC`.
 - **Supported precision modes**: The PPU version supports INT8, FP4, FP8, and BF16 across non-grouped GEMM and grouped GEMM layouts, covering both dense GEMM and MoE grouped GEMM scenarios.
-- **Standalone activation on M890**: SiLU and SiTU with BF16, per-row/per-block FP8, MXFP4, or MXFP8 output, including masked expert batches and explicit output-mode selection.
+- **Standalone activation on 810E and M890** supports SiLU, SiTU, STEP and OAI SwiGLU with BF16 and per-token INT8 output for dense and masked expert batches. M890 also supports per-row/per-block FP8, MXFP4 and MXFP8.
 - **W4A8 MoE on M890**: E4M3 per-row activations and group-32 MXFP4 weights, with FP32 accumulation and BF16 output for nopad, masked, and fused routing layouts.
 - **NVFP4 W4A8 on M890**: E4M3 activations and group-16 NVFP4 weights for dense, nopad, masked, and fused routing GEMMs, with fused decoding or per-call decode-to-FP8 execution.
 - **A8W4 INT8 MoE**: INT8 per-token activations and portable packed signed-INT4 per-channel weights, with INT32 accumulation and BF16 output for nopad and masked grouped layouts on Zhenwu 610 / 610E / 810 / 810E (PPU001).
@@ -471,31 +471,32 @@ block_m, n_blocks = dg.m_grouped_gemm_int8_int4_bf16_nt_masked(
 
 Masked/nopad follow the standard grouped GEMM argument semantics described above (`masked_m`/`expected_m`, `m_indices`/`m_rows`, internal `configs` selection); masked additionally supports optional SBO overlap (`enable_sbo_overlap` + `signal`). For correctness coverage, run `tests/run_deep_gemm.py` with `data_type:w4a8_int8`, or the `w4a8_int8` entries in `tests/deepgemm.caselist`.
 
-#### Standalone SiLU / SiTU activation (M890)
+#### Standalone gated activation (810E and M890)
 
 The interfaces are `activation_and_mul(activation_mode, quant_mode, input, *, ...)`
 and `activation_and_mul_masked(activation_mode, quant_mode, input, masked_m, *, ...)`.
-Both mode arguments are required: `ActivationMode` selects `SILU`, `SITU`, or
-`SILU_STEP`; `QuantMode` selects the output type. The old `silu_and_mul`,
-`situ_and_mul`, and `ActivationQuantMode` bindings have been removed.
+Both modes are required. `ActivationMode` selects `SILU`, `SITU`, `SILU_STEP`
+or `SILU_OAI`. `QuantMode` selects the output type. 810E supports `BF16` and
+`INT8_CHANNEL` for all four activations. M890 supports all modes below.
 Input is contiguous BF16 `[...,2*N]` in concatenated `[gate,up]` order.
 
 | Mode | Output | Scales / constraints |
 | :--- | :--- | :--- |
-| `BF16` | BF16 tensor | No scale; any positive N |
+| `BF16` | BF16 tensor | No scale |
 | `FP8_CHANNEL` | E4M3 tensor | FP32 per-row `[...,1]` |
-| `FP8_BLOCK` | E4M3 tensor | FP32 group-128 `[...,N/128]`; N%128=0 |
-| `MXFP4` | Packed E2M1 uint8 `[...,N/2]` | Group-32 E8M0; even N |
+| `INT8_CHANNEL` | Signed INT8 tensor | FP32 per-token `[...,1]` |
+| `FP8_BLOCK` | E4M3 tensor | FP32 group-128 `[...,N/128]` (N divisible by 128) |
+| `MXFP4` | Packed E2M1 uint8 `[...,N/2]` | Group-32 E8M0 (even N) |
 | `MXFP8` | E4M3 tensor | Natural uint8 group-32 E8M0 `[...,ceil(N/32)]` |
 
-BF16 mode returns one tensor; all quantized modes return `(values, scales)`.
+BF16 mode returns one tensor. All quantized modes return `(values, scales)`.
 MXFP4 defaults to `reorder_scale=True`, producing uint16 M-major scales
-with logical `[M,ceil(N/64)]` or `[E,T,ceil(N/64)]` shape; this view may be
+with logical `[M,ceil(N/64)]` or `[E,T,ceil(N/64)]` shape. This view may be
 non-contiguous and should be passed directly to the matching GEMM.
 The default reordered MXFP4 mode requires rank-2 or rank-3 input.
 `reorder_scale=False` instead returns natural uint8
 `[...,ceil(N/32)]` scales. This option is only accepted for MXFP4.
-FP8-block dense scales are contiguous; masked scales use an M-major
+FP8-block dense scales are contiguous. Masked scales use an M-major
 `[E,T,N/128]` view backed by `[E,N/128,align(T,4)]` storage, with invalid
 and padding scale rows zeroed.
 
@@ -503,45 +504,38 @@ and padding scale rows zeroed.
 import deep_gemm as dg
 
 A, Q = dg.ActivationMode, dg.QuantMode
-bf16 = dg.activation_and_mul(A.SILU, Q.BF16, gate_up)
-fp8, block_scale = dg.activation_and_mul(
-    A.SILU_STEP, Q.FP8_BLOCK, gate_up, swiglu_limit=2.1, route_ids=route_ids)
+q, scale = dg.activation_and_mul(A.SILU_OAI, Q.INT8_CHANNEL, gate_up)
 masked_bf16 = dg.activation_and_mul_masked(
     A.SILU_STEP, Q.BF16, expert_gate_up, masked_m, expected_m=expected_m)
-# SiTU with gate/up softcaps; down_inv is the GEMM2 weight_inv_scale.
+
+# M890 only
+fp8, block_scale = dg.activation_and_mul(
+    A.SILU_STEP, Q.FP8_BLOCK, gate_up, swiglu_limit=2.1, route_ids=route_ids)
 q, row_scale = dg.activation_and_mul(
     A.SITU, Q.FP8_CHANNEL, gate_up, beta=4.0, linear_beta=25.0,
     weight_inv_scale=down_inv)
-# row_scale already includes down_inv and is passed directly to W4A8 GEMM2.
 ```
 
-For masked inputs use BF16 `[E,T,2*N]` and contiguous device int32
-`masked_m` of shape `[E]` through `activation_and_mul_masked`, with an
-optional `expected_m` hint. The hint only chooses the number of row slots;
-the device loops over all valid rows, including when the hint is smaller
-than the actual count. Output values are written only in valid rows.
+Masked input has shape `[E,T,2*N]`. A contiguous device int32 `masked_m`
+of shape `[E]` gives the valid row count per expert. Optional `expected_m`
+is a scheduling hint and never truncates valid rows.
+Dense input accepts optional contiguous device int32 `route_ids` with one
+entry per row. Negative IDs skip the row and leave its outputs unspecified.
 
-The dense entry point accepts optional contiguous device int32 `route_ids`
-with one entry per input row (any shape). Negative IDs skip the row; skipped
-values/scales are unspecified. IDs are checked on device on every call or graph replay.
+SiLU computes `gate * sigmoid(gate) * up`. A positive `swiglu_limit` clamps
+gate from above and up on both sides, with BF16 clamp boundaries.
+`SILU_STEP` clamps `SiLU(gate)` instead of gate. `SILU_OAI` uses the SiLU
+input clamps and computes `gate * sigmoid(activation_alpha * gate) * (up + 1)`.
+Only `SILU_OAI` accepts `activation_alpha` (default 1.702). For these three
+modes, `None` or zero disables clipping.
 
-SiLU computes `gate * sigmoid(gate) * up`. Optional positive
-`swiglu_limit` clamps gate from above and up on both sides. Clamp boundaries
-round to BF16. `SILU_STEP` instead clamps `SiLU(gate)` from above before
-multiplying by the clamped up. None or zero disables clipping in either mode.
-Activation, multiplication, amax, scale computation and
-normalization use FP32 with native PPU sigmoid. SiTU uses
-`beta*tanh(gate/beta)*sigmoid(gate)` for the gate and optionally
-`linear_beta*tanh(up/linear_beta)` for up; beta and a supplied linear_beta
-must be positive finite values.
+SiTU uses `beta*tanh(gate/beta)*sigmoid(gate)` for the gate and optionally
+`linear_beta*tanh(up/linear_beta)` for up. Required `beta` and optional
+`linear_beta` must be positive and finite.
 
-`weight_inv_scale` is only accepted for FP8-channel and multiplies the
-returned scale, leaving the quantized codes unchanged. The kernels process
-eight consecutive elements per thread and use native packed conversions
-and vector stores. Fallback paths support partial tiles and unaligned input. MXFP4/MXFP8
-share a single-warp double-buffered load pipeline; FP8-channel retains a
-whole-row amax reduction. Run `python tests/test_activation.py` for the
-standalone correctness suite.
+Quantization uses the FP32 activation directly. Only `FP8_CHANNEL` supports
+a non-unit `weight_inv_scale`, which multiplies the returned scale without
+changing the quantized values.
 
 #### DSA and AVG indexer logits
 
@@ -710,7 +704,7 @@ with `quantization` (channelwise by default). These backends require PPU1.5.
 | E4M3 x MXFP4 | `fp8_fp4_mega_moe` | `mma_type="fp8xfp4"` | SwiGLU, STEP, SwiGLU-OAI, SiTU | 64 |
 | BF16 x MXFP4 | `bf16_fp4_mega_moe` | `mma_type="bf16xfp4"` | SwiGLU, STEP, SwiGLU-OAI, SiTU | 64 |
 
-All MegaMoE backends pass FP32 GEMM1 accumulators to FP32 gated activation.
+The four backends in the table use FP32 GEMM1 accumulation and FP32 gated activation.
 Sigmoid and tanh always use the native PPU instructions, including when
 `fast_math=False`. W4A8 and channelwise FP8 round the activation result to BF16
 scratch before a separate FP32 row quantizer emits E4M3 values and one FP32
@@ -851,14 +845,11 @@ pre-dispatch quantization has no `fast_math` argument and is unchanged.
 
 ##### SM80 INT8 MegaMoE
 
-The SM80 INT8 path uses per-token activation scales and
-per-channel weight scales. GEMM1 dequantization and all supported activations
-use FP32 without gate/up or SiLU intermediate BF16 rounding. The final activation
-is rounded once to BF16 scratch before GEMM2 input quantization.
-Post-activation INT8 quantization rounds to the nearest integer with ties to even,
-matching input dispatch. GEMM2 retains BF16 scatter and weighted combine.
-This intentionally differs from Legacy's intermediate BF16 rounding; correctness
-is checked against the arithmetic described above.
+On 810E, `int8_int8_mega_moe` uses per-token activation scales and
+per-channel weight scales. GEMM1 accumulates in INT32 and dequantizes to
+FP32 for gated activation. The result is rounded once to BF16 before
+per-token INT8 quantization for GEMM2. GEMM2 retains BF16 scatter and
+weighted combine.
 
 ```python
 import deep_gemm

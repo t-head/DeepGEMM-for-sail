@@ -11,6 +11,22 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 - **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
   BF16 or FP32 output and optional accumulation. 810E remains NT-only.
 
+- **Standalone activation** now supports `ActivationMode.SILU_OAI` and
+  `QuantMode.INT8_CHANNEL` in both `activation_and_mul` and
+  `activation_and_mul_masked`. OAI SwiGLU accepts the optional keyword
+  `activation_alpha` (default `1.702`). INT8 output includes one FP32 scale
+  per token. 810E supports all four activations with BF16 or INT8 output.
+  M890 supports all four with all six output modes.
+  See [standalone gated activation](README.md#standalone-gated-activation-810e-and-m890).
+
+### Changed
+
+- **INT8 MegaMoE** now rounds GEMM2 input codes to the nearest integer
+  with ties to even. The previous release truncated toward zero.
+  Post-activation quantization also uses a per-row multiplier in place of
+  per-element division, which can change FP32 scales and codes near rounding
+  boundaries. BF16 activation scratch and input pre-dispatch are unchanged.
+
 ### Fixed
 
 - Dense BF16 GEMM respects lazy negative inputs, rejects lazy negative

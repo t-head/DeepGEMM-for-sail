@@ -255,8 +255,9 @@ def _reference_mega_moe(case, source, ids, weights, l1_weights_raw, l2_weights_r
             projection = ((x[src, tok] @ l1_weights[expert].float().t())
                           * input_scales[src, tok, None] * l1_weights_sf[expert])
             activated = _reference_activation(projection, c).bfloat16().float()
-            scales = activated.abs().amax(-1).clamp_min(1e-10) / 127
-            q = (activated / scales[:, None]).clamp(-128, 127).round().to(torch.int8)
+            amax = activated.abs().amax(-1).clamp_min(1e-10)
+            scales = amax * (1.0 / 127.0)
+            q = (activated * (127.0 / amax[:, None])).round().to(torch.int8)
             y = (q.float() @ l2_weights[expert].float().t()) * scales[:, None] * l2_weights_sf[expert]
         else:
             projection = x[src, tok] @ _dequantize_mxfp4(l1_weights[expert], l1_weights_sf[expert]).t()
