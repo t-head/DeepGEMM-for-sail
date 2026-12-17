@@ -790,7 +790,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, /*warp_k=*/bk, nst, smem);
     } else if (!layout.nt()) {
         // The dense LUT and GEMV specializations describe packed K-major inputs only.
-        auto [ns, bm, bn, bk, wm, wn, wk, stages] = select_transposed_bf16_tile(m, n, k, num_sms, layout, WithC);
+        auto [ns, bm, bn, bk, wm, wn, wk, stages] = select_transposed_bf16_tile(m, n, k, num_sms, layout, WithC, limited);
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, wk, stages,
             deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk));
     } else {

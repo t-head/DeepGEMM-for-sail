@@ -285,35 +285,54 @@ struct DenseBf16Layout {
         return a_m_major ? (b_n_major ? "tn" : "tt") : (b_n_major ? "nn" : "nt");
     }
 
-    // A transposed BF16 operand is copied in 64B or complete 128B planes.
     bool supports_tile(int bm, int bn) const {
-        auto supported = [](int width) { return width == 32 || width % 64 == 0; };
-        return (!a_m_major || supported(bm)) && (!b_n_major || supported(bn));
+        using deep_gemm_adaptive::supports_bf16_swizzle;
+        return (!a_m_major || supports_bf16_swizzle(bm)) && (!b_n_major || supports_bf16_swizzle(bn));
     }
 };
 
 inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
-        int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c) {
-    auto tile = deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms);
-    // Both 128-wide axes span complete BF16 swizzle planes in every layout.
-    if (!layout.supports_tile(std::get<1>(tile), std::get<2>(tile)))
-        tile = {num_sms, 128, 128, 64, 32, 64, 64, 4};
-    if (with_c || layout.a_m_major || !layout.b_n_major || std::min(m, n) <= 160)
+        int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c, bool limited) {
+    auto tile = deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms, layout.a_m_major, layout.b_n_major);
+    const int small_dim = std::min(m, n);
+    if (small_dim <= 512) {
+        const int bm = std::get<1>(tile), bn = std::get<2>(tile);
+        const auto blocks = ceil_div<int64_t>(m, 128) * ceil_div<int64_t>(n, 128);
+        // For short K, avoid adding padded columns. For deep, aligned K, split
+        // a padded M tile across two resident CTAs without adding a wave.
+        const bool aligned_tt = !layout.b_n_major && !with_c && !limited && n % 128 == 0;
+        const bool short_tt = aligned_tt && bm == 128 && k <= 1024 && n > num_sms * bn &&
+            ceil_div<int64_t>(blocks, num_sms) * 128 <= ceil_div<int64_t>(n, num_sms * bn) * bn;
+        const bool deep_tt = aligned_tt && k >= 6144 && k % 64 == 0 && m > 128 && m < bm && bn == 128;
+        // Prefer the square tile within one MMA step of memory-bound traffic.
+        // Otherwise compare MMA work. Only unrestricted grids can run two 128 KiB CTAs per CU.
+        const bool comparable = small_dim <= 160 ? bm + bn + 16 >= 256 : bm * bn >= 128 * 128;
+        if (short_tt || (blocks <= num_sms && comparable) ||
+            (!limited && blocks <= 2 * std::get<0>(tile) && (deep_tt || bm * bn >= 2 * 128 * 128)))
+            tile = {std::min<int64_t>(blocks, num_sms), 128, 128, 64, 32, 64, 64, 4};
+    }
+    if (with_c || layout.a_m_major || !layout.b_n_major || small_dim <= 160)
         return tile;
 
-    // For compute-bound NN, trade a larger tile for fewer waves only if the
-    // adaptive selector's compute and operand traffic estimate also improves.
+    // Keep the large-shape NN policy. On the compute ladder, also compare
+    // equal-wave tiles by estimated math and operand traffic.
     const double overhead = deep_gemm_adaptive::mgt512_ovh_k();
     auto score = [&](int bm, int bn) {
         const auto blocks = ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn);
         const auto waves = ceil_div<int64_t>(blocks, num_sms);
         return std::pair{waves, waves * (bm * bn + (bm + bn) * overhead)};
     };
-    auto [base_waves, best_cost] = score(std::get<1>(tile), std::get<2>(tile));
+    const int base_bn = std::get<2>(tile);
+    auto [base_waves, best_cost] = score(std::get<1>(tile), base_bn);
+    // For short K, remove the wide tile's N tail if a three-stage square needs no extra wave.
+    if (m <= 512 && k <= 1024 && base_bn > 256 && n % 256 == 0 && n % base_bn != 0 &&
+        score(256, 256).first <= base_waves)
+        return {num_sms, 256, 256, 64, 64, 64, 64, 3};
+
     // All three use a 4x4 warp grid. Prefer widening M on a tie.
     for (auto [bm, bn] : {std::pair{256, 256}, {320, 256}, {256, 320}}) {
         const auto [waves, cost] = score(bm, bn);
-        if (waves < base_waves && cost < best_cost) {
+        if ((waves < base_waves || (small_dim <= 512 && waves == base_waves)) && cost < best_cost) {
             tile = {num_sms, bm, bn, 64, bm / 4, bn / 4, 64, bm == bn ? 4 : 3};
             best_cost = cost;
         }
