@@ -54,8 +54,8 @@ For masked GEMM, the `test_m_grouped_gemm_masked->test_func:` log line contains 
 
 ## MegaMoE and MegaGate
 
-The single-device suite runs the public smoke tests for SwiGLU, SwiGLU-Step
-and SiTU, including invalid inputs and workspace reuse. It also runs the MegaGate
+The single-device suite runs the public smoke tests for SwiGLU, SwiGLU-Step,
+SwiGLU-OAI and SiTU, including invalid inputs and workspace reuse. It also runs the MegaGate
 scoring-mode, infinite-logit, and API-contract tests on the same M890P runner.
 
 ```bash
@@ -79,8 +79,8 @@ torchrun --standalone --nproc-per-node=2 --max-restarts=0 \
 The unified entry point calls `test_activation.py` and `test_fp4_core.py` directly for the corresponding regressions. Their warm-up and accuracy phases share the same test functions.
 
 - `BatchGemm`: `groups=h`, `m=b`, `n=d`, `k=r`; supports complete `expr:bhr,hdr->bhd` and `expr:bhr,hdr->hbd` expressions. INT8 uses channel quantization; FP8 has block/channel cases on 890P.
+- `Activation` checks dense and masked outputs. 810E covers all four activations with `BF16` and `INT8_CHANNEL`. 890P covers SiLU, SiTU and STEP with selected BF16, FP8 and MX modes.
 - `Preprocess,data_type:fp4`: preserves the independent MXFP4 preprocessing contract checks, including packed scales, scale-only calls, odd group counts, strides and aliases.
-- `Activation,data_type:bf16,activation:silu,quant_mode:BF16`: 890P standalone SiLU/SiTU smoke tests cover BF16, FP8 channel/block, MXFP8 and both MXFP4 scale layouts. Each case checks dense and masked output, including an empty expert and an undersized scheduling hint. `data_type:bf16` describes the input, while `quant_mode` selects the output.
 - 890P BF16 dense cases cover odd N, N=1, packed/scalar JIT cache switching for both output types, and constrained-CU N=1 dispatch.
 - `DenseGemm,data_type:bf16_bf16_fp32`: BF16 inputs with real FP32 outputs, preserving main's strict planted-element check against BF16 rounding. Both boards include main's dense, tail and GEMV cases, using the default kernel path.
 - `GroupedMasked` / `GroupedNoPad,data_type:w4a8_int8`: 810E packed INT4 weights with INT8 activations. Cases from main retain large shapes, K=32/K=160 tails, and both small-M GEMV shapes; weight packing/preprocessing is exercised by the original generators.

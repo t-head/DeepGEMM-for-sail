@@ -1,4 +1,4 @@
-"""SiLU/SiTU activation and quantization, including PPU1.5 scale layout."""
+"""Gated activations and quantization, including PPU1.5 scale layout."""
 from functools import partial
 import torch
 import torch.nn.functional as F
@@ -498,7 +498,9 @@ def test_unified_api_contract():
     x = torch.zeros(2, 128, device='cuda', dtype=torch.bfloat16)
     silu, situ = deep_gemm.ActivationMode.SILU, deep_gemm.ActivationMode.SITU
     bf16 = deep_gemm.QuantMode.BF16
-    for activation, options in ((silu, {'beta': 4.}), (silu, {'linear_beta': 2.}),
+    for activation, options in ((silu, {'activation_alpha': 1.}),
+                                 (deep_gemm.ActivationMode.SILU_OAI, {'activation_alpha': 0.}),
+                                 (silu, {'beta': 4.}), (silu, {'linear_beta': 2.}),
                                  (situ, {}), (situ, {'beta': 4., 'swiglu_limit': 0.}),
                                  (situ, {'beta': 0.}), (silu, {'expected_m': 1}),
                                  (silu, {'weight_inv_scale': 2.}), (silu, {'reorder_scale': False})):
@@ -626,14 +628,88 @@ def assert_masked_rows_equal(masked, dense, counts):
             assert torch.equal(output, ref), 'masked activation output mismatch'
 
 
+def int8_channel_reference(value):
+    amax = value.abs().amax(-1, keepdim=True).clamp_min(1e-10)
+    scale = amax * (1.0 / 127.0)
+    codes = (value * (127.0 / amax)).round().to(torch.int8)
+    return codes, scale
+
+
+def test_int8_channel_activation():
+    A, Q = deep_gemm.ActivationMode, deep_gemm.QuantMode
+    counts = torch.tensor([0, 2, 5], device='cuda', dtype=torch.int32)
+    for n in (17, 512, 8448):
+        x = torch.randn(3, 5, 2*n, device='cuda', generator=torch.Generator(device='cuda').manual_seed(91)).bfloat16()
+        x[1, 0].zero_()
+        gate, up = x.float().chunk(2, -1)
+        b = torch.tensor(2.1, dtype=torch.bfloat16).item()
+        g, u = gate.clamp(max=b), up.clamp(-b, b)
+        for a, kwargs, y in (
+            (A.SILU, {}, F.silu(gate) * up),
+            (A.SILU_STEP, dict(swiglu_limit=2.1), F.silu(gate).clamp(max=b) * u),
+            (A.SITU, dict(beta=4.), situ_reference(x, 4., None)),
+            (A.SILU_OAI, dict(swiglu_limit=2.1), g * torch.sigmoid(1.702*g) * (u+1)),
+        ):
+            codes, scale = int8_channel_reference(y)
+            dense = activation_api(a, Q.INT8_CHANNEL, x, **kwargs)
+            q, sf = dense
+            torch.testing.assert_close(sf, scale, rtol=2e-6, atol=1e-16)
+            torch.testing.assert_close(q, codes, rtol=0, atol=0)
+            masked = activation_api(a, Q.INT8_CHANNEL, x, masked_m=counts, expected_m=1, **kwargs)
+            assert_masked_rows_equal(masked, dense, counts.tolist())
+            if a == A.SILU_OAI and n == 512:
+                # Guard against accidentally introducing MegaMoE's BF16 scratch rounding.
+                rounded = y.bfloat16().float()
+                rounded_codes, _ = int8_channel_reference(rounded)
+                assert (codes != rounded_codes).any()
+                ids = torch.arange(15, device='cuda', dtype=torch.int32).reshape(3, 5) - 4
+                routed = activation_api(a, Q.INT8_CHANNEL, x, route_ids=ids, **kwargs)
+                for actual, expected in zip(routed, dense):
+                    assert torch.equal(actual[ids >= 0], expected[ids >= 0])
+
+    # sigmoid(32) rounds to one. Pin the row scale to 32 for exact half ties.
+    x = torch.tensor([[32.]*6 + [126., .5, 1.5, -2.5, -3.5, -1.]], device='cuda', dtype=torch.bfloat16)
+    q, sf = activation_api(A.SILU_OAI, Q.INT8_CHANNEL, x, activation_alpha=1.)
+    assert sf.item() == 32. and q.tolist() == [[127, 2, 2, -2, -2, 0]]
+    x = torch.empty(0, 34, device='cuda', dtype=torch.bfloat16)
+    q, sf = activation_api(A.SILU_OAI, Q.INT8_CHANNEL, x)
+    assert q.shape == (0, 17) and sf.shape == (0, 1)
+
+
+def test_oai_activation():
+    A, Q = deep_gemm.ActivationMode, deep_gemm.QuantMode
+    counts = torch.tensor([0, 2, 5], device='cuda', dtype=torch.int32)
+    x = torch.linspace(-4, 4, 3*5*768, device='cuda').bfloat16().reshape(3, 5, 768)
+    gate, up = x.float().chunk(2, -1)
+    b = torch.tensor(2.1, dtype=torch.bfloat16).item()
+    g, u = gate.clamp(max=b), up.clamp(-b, b)
+    y = g * torch.sigmoid(.25*g) * (u+1)
+    for mode in (Q.BF16, Q.FP8_CHANNEL, Q.FP8_BLOCK, Q.MXFP4, Q.MXFP8):
+        fn = partial(activation_api, A.SILU_OAI, mode, x, activation_alpha=.25, swiglu_limit=2.1)
+        opts = dict(reorder_scale=False) if mode == Q.MXFP4 else {}
+        dense = fn(**opts)
+        assert_masked_rows_equal(fn(masked_m=counts, expected_m=1, **opts), dense, counts.tolist())
+        if mode == Q.BF16:
+            check(dense.float(), y, 'OAI BF16')
+        elif mode in (Q.MXFP4, Q.MXFP8):
+            codes, scales = reference(x, mode == Q.MXFP4, 0., y)
+            assert torch.equal(dense[1], scales)
+            assert torch.equal(dense[0].view(torch.uint8), codes.view(torch.uint8))
+        else:
+            grouped = y.unflatten(-1, (-1, 128 if mode == Q.FP8_BLOCK else 384))
+            scale = grouped.abs().amax(-1).clamp_min(1e-10) / 448.
+            torch.testing.assert_close(dense[1], scale, rtol=2e-6, atol=1e-12)
+            check(dense[0].float().reshape_as(grouped) * dense[1].unsqueeze(-1), grouped, 'OAI FP8')
+
+
 def test_checkin_activation(args, check_accuracy=True):
     from quantization import quant_activation
 
     mode_name = args['quant_mode']
     mode = getattr(deep_gemm.QuantMode, mode_name)
     situ = args['activation'] == 'situ'
-    if args['activation'] not in ('silu', 'situ', 'silu_step'):
-        raise ValueError('activation must be silu, situ or silu_step')
+    if args['activation'] not in ('silu', 'situ', 'silu_step', 'silu_oai'):
+        raise ValueError('activation must be silu, situ, silu_step or silu_oai')
     fn = partial(activation_api, getattr(deep_gemm.ActivationMode, args['activation'].upper()))
     n = 256 if mode_name == 'FP8_BLOCK' else 128
     x = (torch.randn(3, 7, 2 * n, device='cuda') * 4).bfloat16()
@@ -652,8 +728,17 @@ def test_checkin_activation(args, check_accuracy=True):
     if args['activation'] == 'silu_step':
         gate, up = x.float().chunk(2, -1)
         value = F.silu(gate).clamp(max=2.) * up.clamp(-2., 2.)
+    elif args['activation'] == 'silu_oai':
+        gate, up = x.float().chunk(2, -1)
+        gate = gate.clamp(max=2.)
+        value = gate * torch.sigmoid(1.702 * gate) * (up.clamp(-2., 2.) + 1.)
     if mode_name == 'BF16':
         actual, expected = dense, value.bfloat16()
+    elif mode_name == 'INT8_CHANNEL':
+        q, scale = int8_channel_reference(value)
+        torch.testing.assert_close(dense[1], scale, rtol=2e-6, atol=1e-16)
+        torch.testing.assert_close(dense[0], q, rtol=0, atol=0)
+        actual, expected = dense[0].float() * dense[1], q.float() * scale
     elif mode_name == 'FP8_CHANNEL':
         q, scale = quant_activation(value, .03125)
         torch.testing.assert_close(dense[1], scale, rtol=2e-5, atol=1e-12)
@@ -787,6 +872,8 @@ def test_step_and_route_ids():
 if __name__ == '__main__':
     torch.manual_seed(13)
     test_unified_api_contract()
+    test_int8_channel_activation()
+    test_oai_activation()
     test_step_and_route_ids()
     test_scale_arithmetic()
     test_mxfp4_fp32_rounding()

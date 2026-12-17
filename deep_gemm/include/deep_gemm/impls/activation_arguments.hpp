@@ -2,11 +2,11 @@
 #include <cstdint>
 
 namespace deep_gemm {
-enum class ActivationMode { SILU, SITU, SILU_STEP };
-enum class QuantMode { BF16, FP8_CHANNEL, MXFP4, MXFP8, FP8_BLOCK };
+enum class ActivationMode { SILU, SITU, SILU_STEP, SILU_OAI };
+enum class QuantMode { BF16, FP8_CHANNEL, MXFP4, MXFP8, FP8_BLOCK, INT8_CHANNEL };
 
 // Each channel thread owns eight consecutive columns; wider rows use more rounds.
-constexpr int activation_fp8_channel_threads(int n) {
+constexpr int activation_channel_threads(int n) {
     return n >= 8192 ? 1024 : ((n + 255) / 256) * 32;
 }
 
@@ -22,5 +22,6 @@ struct ActivationParams {
     float weight_inv_scale;
     float beta;
     float linear_beta;
+    float alpha;
 };
 } // namespace deep_gemm
