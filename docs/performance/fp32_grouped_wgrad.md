@@ -85,7 +85,7 @@ AIU preload and FP32 vector-store epilogue.
 
 ### Production dispatch replay
 
-All 16 GPU tests passed. The tables compare native FP32 `c=d` before and
+All 16 GPU tests in `tests/test_bf16_nopad_wgrad.py` passed. The tables compare native FP32 `c=d` before and
 after the guarded dispatch using the median of two passes per build.
 
 | Capture | Projection | Previous FP32 µs | Updated FP32 µs | Speedup |
