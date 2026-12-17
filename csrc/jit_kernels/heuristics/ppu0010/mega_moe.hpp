@@ -324,9 +324,13 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
     const double em = double(tokens) * topk / groups;
     const auto& hw = PpuHwParams::instance();
     const double sigma = std::sqrt(em * std::max(0.0, 1.0 - double(topk) / (double(groups) * ranks)));
+    // Tile-only tuning preserves the original scatter implementation.
+    const bool tune_scatter = get_env<int>("DG_MEGAMOE_L2_TUNE_SCATTER", 0) != 0;
     // The legacy pipeline already launches half of the grouped BM. Compare
     // ordinary scatter at that same physical BM and the same N partition.
     if (bm == 256 && tile.block_n == 256) {
+        if (!tune_scatter)
+            return {tile};
         const int physical_m = bm / 2;
         constexpr int group_span = 2;  // SM89MegaMoEScheduler
         const int n_tiles = n / tile.block_n;
@@ -486,7 +490,7 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
     // it only with the same M and N partition and keep the grouped BM intact.
     // Unlike ordinary scatter, its consumers run concurrently with MMA.
     constexpr int wp_bm = 128, wp_bn = 256, wp_bk = 128, wp_stages = 3;
-    if (bm == wp_bm && tile.block_n == wp_bn && n % wp_bn == 0 &&
+    if (tune_scatter && bm == wp_bm && tile.block_n == wp_bn && n % wp_bn == 0 &&
         k % wp_bk == 0 && k / wp_bk >= wp_stages && ranks > 1) {
         const int wp_smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
             wp_stages, bm, wp_bn, 64, 64, wp_bk, n, false, false)) + 3 * 32 * wp_bn * 2;
