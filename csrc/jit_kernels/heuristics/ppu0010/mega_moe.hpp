@@ -427,7 +427,13 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
             const double depth = std::min(1.0, double(occ * warps * c.block_k) / k);
             const double saved = queued * depth *
                 (1.0 / (native.num_stages - 1) - 1.0 / (c.num_stages - 1));
-            return saved > double(c.num_stages - native.num_stages) * c.block_k / k;
+            // When the K loop outlasts the resident warp count, try one
+            // more stage for loads spanning an MMA fragment but still
+            // likely to fit a single warp along M.
+            const bool longer_k = k / c.block_k > occ * warps &&
+                c.num_stages == native.num_stages + 1 && steady >= 16 &&
+                em + 3 * sigma <= c.warp_m;
+            return longer_k || saved > double(c.num_stages - native.num_stages) * c.block_k / k;
         }
 
         // Include idle slots when comparing scheduled columns. For equal
@@ -483,6 +489,15 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
                     wm == native.warp_m && wn == native.warp_n &&
                     stages + 1 == native.num_stages && em + 1.645 * sigma <= wm &&
                     waves_for(bn, occ) * occ < native_waves * native_occ)
+                    fallback = c;
+                // If nearly every expert fits one 16-row MMA fragment,
+                // split N across more CTAs at equal width per CU and
+                // unchanged wave count. Keep the K pipeline intact.
+                if (bn < native.block_n && bk == native.block_k &&
+                    wm == native.warp_m && wn == native.warp_n &&
+                    stages == native.num_stages && em + 3 * sigma <= 16 &&
+                    occ * bn == native_occ * native.block_n &&
+                    waves_for(bn, occ) == native_waves)
                     fallback = c;
                 // Narrow N repeats A loads. Only consider B-dominated tiles
                 // with additional residency and no extra padded columns.
