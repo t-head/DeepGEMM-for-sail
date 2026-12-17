@@ -252,8 +252,9 @@ static auto make_linear2_args(
     layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, MegaMoEL2Config config) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
-    const bool warp_pipeline = config.block_m == 256 && config.block_n == 256;
-    if (warp_pipeline) {
+    const bool legacy_pipeline = config.block_m == 256 && config.block_n == 256;
+    const bool warp_pipeline = config.warp_pipeline || legacy_pipeline;
+    if (legacy_pipeline) {
         config.block_m = 128;
         config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
             config.num_stages, config.block_m, config.block_n, config.warp_m,
