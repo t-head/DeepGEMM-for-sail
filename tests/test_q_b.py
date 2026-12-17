@@ -52,6 +52,12 @@ def check_outputs(weights, m, configs=None):
     assert torch.equal(raw.view(torch.int16), reference.view(torch.int16))
     if not m:
         return
+    if m in (49, 65, 128, 129, 255, 256, 257, 385, 512, 513, 640, 641, 1024, 1025):
+        # An offset view is contiguous but cannot use float4 RoPE loads.
+        shifted = cache.new_empty(cache.numel() + 1)[1:].view_as(cache).copy_(cache)
+        other = torch.empty_like(native)
+        dg.fp8_gemm_nt_q_b((a, scale), (wp, sp), other, positions, shifted, configs=configs)
+        assert torch.equal(native.view(torch.uint8), other.view(torch.uint8))
     # Covers both ends of large M without a multi-GB CPU reference allocation.
     rows = torch.tensor(sorted(set(range(min(m, 8))) | set(range(max(0, m - 8), m))), device='cuda')
     def check_native():
@@ -75,14 +81,16 @@ class TestQB(unittest.TestCase):
         cls.weights = make_weights()
 
     def test_outputs_and_graph_reuse(self):
-        for m in [0, 1, 17, 128, 1024, 1025, 1537, 8192]:
+        for m in [0, 1, 17, 48, 49, 64, 65, 96, 97, 128, 129, 255, 257, 384, 385, 512,
+                  513, 640, 641, 1024, 1025, 1537, 8192]:
             with self.subTest(m=m):
                 check_outputs(self.weights, m)
 
     def test_explicit_geometry_across_prefetch_boundary(self):
         sms = torch.cuda.get_device_properties(0).multi_processor_count
         config = (sms, 256, 256, 128, 64, 64, 4, (262144, 128, 0))
-        for m in [512, 1024, 512]:
+        # Switch between full and masked rows with the same S4 geometry.
+        for m in [512, 256, 257, 768, 1024, 1025, 512]:
             with self.subTest(m=m):
                 check_outputs(self.weights, m, config)
 

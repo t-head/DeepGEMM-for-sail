@@ -302,7 +302,7 @@ struct CollectiveMma<
   // while the previous tile's scales remain in stage2 for K1280/BK128/S4.
   template<class... Ts>
   CUTLASS_DEVICE void prefetch_initial_stages(cute::tuple<Ts...> const& inputs,
-                                            int thread_idx, char* smem_buf) {
+                                            int thread_idx, char* smem_buf, int stage = -1) {
     using namespace cute;
     SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem_buf);
     Tensor sA = make_tensor(make_smem_ptr(storage.smem_a.data()), SmemLayoutA{});
@@ -320,11 +320,12 @@ struct CollectiveMma<
     int warp_idx = canonical_warp_idx_sync();
     CUTLASS_PRAGMA_UNROLL
     for (int pipe = 0; pipe < 2; ++pipe) {
-      if (count > 0) {
+      if (count > 0 && (stage < 0 || pipe == stage)) {
         copy_aiu<SplitAIU>(gmem_tiled_copy_A, ag(_,_,_,*iter), as(_,_,_,pipe),
                            gmem_tiled_copy_B, bg(_,_,_,*iter), bs(_,_,_,pipe), warp_idx);
       }
-      cp_async_fence();
+      // A single stage issued in the K loop uses that iteration's fence.
+      if (stage < 0) cp_async_fence();
       --count; ++iter;
     }
   }
@@ -529,6 +530,12 @@ struct CollectiveMma<
       copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
     }
 
+#if defined(DG_Q_B_UNROLL_K3)
+    constexpr bool prefetch_on_drain = CTA_M == 256;
+    static_assert(CTA_K == 128 && DispatchPolicy::Stages == 4);
+#else
+    constexpr bool prefetch_on_drain = false;
+#endif
     auto process_kblock_iterations = [&](int k_block) {
       if (k_block == K_BLOCK_MAX - 1) {
         if constexpr (DenseS2Opt && DispatchPolicy::Stages == 2) {
@@ -582,6 +589,11 @@ CUTLASS_PRAGMA_UNROLL
           copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_,_,_,0), tSsSB(_,_,_,0));
           scaleCopySendDone = true;
         }
+        if constexpr (prefetch_on_drain) {
+          // K8 and K9 have finished reading stages 0 and 1 respectively.
+          // Refill each with the next tile after the barrier above.
+          if (k_tile_count <= -2) prefetch_callback(-2 - k_tile_count);
+        }
         cp_async_fence();
 
         --k_tile_count;
@@ -597,7 +609,12 @@ CUTLASS_PRAGMA_UNROLL
       process_kblock_iterations(k_block);
     }); // for_each
 
+#if defined(DG_Q_B_UNROLL_K3)
+    // Large Q8 Q-B has nine BK128 iterations after the first tile.
+    #pragma unroll 3
+#else
     CUTLASS_PRAGMA_NO_UNROLL
+#endif
     while (k_tile_count > -(DispatchPolicy::Stages)) {
       // Pipeline the outer products with a static for loop.
       //
@@ -607,10 +624,13 @@ CUTLASS_PRAGMA_UNROLL
       }); // for_each
     }
 
-    // TODO: original cutlass3 miss this sync
-    cp_async_wait<0>();
-    __syncthreads();
-    prefetch_callback();
+    // For the Q-B drain path the wait<2> and barrier at K9 already cover
+    // the scales issued at K6. Leave both next-tile loads in flight.
+    if constexpr (!prefetch_on_drain) {
+      cp_async_wait<0>();
+      __syncthreads();
+      prefetch_callback();
+    }
 
     // if (thread0()) {
     //   print("    gSFA="); print(gSFA); print('\n');
@@ -792,8 +812,9 @@ public:
     return dim3(MaxThreadsPerBlock, 1, 1);
   }
 
+  template<class OnLast = cutlass::gemm::collective::NoDenseNextTilePrefetch>
   CUTLASS_DEVICE
-  void operator()(Params const& params, char* smem_buf) {
+  void operator()(Params const& params, char* smem_buf, OnLast on_last = {}) {
     using X = Underscore;
     CUTE_STATIC_ASSERT(is_static<TileShape>::value);
 
@@ -863,23 +884,24 @@ public:
       auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gA));
       int  k_tile_count = size<2>(gA);
 
-      auto prefetch_callback = [&]() {
+      auto prefetch_callback = [&](int stage = -1) {
         if constexpr (PrefetchNext_) {
           static_assert(WarpOnK == 1 && CollectiveMainloop::CTA_K == 128 && DispatchPolicy::Stages == 4,
                         "Q_B prefetch requires the measured non-split BK128/S4 geometry");
           static_assert(std::is_empty_v<typename CollectiveEpilogue::SharedStorage>,
                         "Q_B prefetch requires an epilogue without shared storage");
-          // K1280 has ten K tiles, so scales occupy stage2. The completed MMA
-          // has released stages0/1. The original wait0/barrier precedes this
-          // callback; the original final barrier follows scale consumption.
+          // K1280 has ten K tiles, so scales occupy stage 2. Fetch the next
+          // coordinate once even when stages 0 and 1 are issued separately.
           if (overlap_next) {
-            prefetched = deep_scheduler.fetch_next_work(next_m, next_n);
+            if (stage <= 0) prefetched = deep_scheduler.fetch_next_work(next_m, next_n);
             work_valid = prefetched;
             if (prefetched) {
               auto next_coord = make_coord(next_m, next_n, _, l_coord);
               auto next_inputs = collective_mma.load_init(problem_shape_MNKL, next_coord,
                   params.mainloop, M, offset_m, offset_b, ptr_A, ptr_B);
-              collective_mma.prefetch_initial_stages(next_inputs, thread_idx, smem_buf);
+              collective_mma.prefetch_initial_stages(next_inputs, thread_idx, smem_buf, stage);
+            } else if (stage != 0) {
+              on_last();
             }
           }
         }
