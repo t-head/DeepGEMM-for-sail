@@ -33,6 +33,14 @@ DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1,configs:[20,64,64,64,16,16,2]
 
 # --- DenseGemm / bf16 ---
+# Small M, swapped axes with a K tail, and a narrow TN tile with WarpOnK.
+DenseGemm,data_type:bf16,layout:nn,m:8,n:4096,k:4096
+DenseGemm,data_type:bf16,layout:tn,m:8,n:4096,k:4096
+DenseGemm,data_type:bf16,layout:tt,m:4097,n:8,k:4097
+DenseGemm,data_type:bf16_bf16_fp32,layout:tn,m:8,n:1024,k:4096,accumulate:separate,graph_replays:2
+# Wide N tests the register limit and warp widths spanning multiple swizzle planes.
+DenseGemm,data_type:bf16,layout:nn,m:96,n:24576,k:512
+DenseGemm,data_type:bf16_bf16_fp32,layout:tn,m:128,n:16384,k:1025,accumulate:alias
 # NN reads a contiguous [K,N] weight, including partial N and K tiles.
 DenseGemm,data_type:bf16,layout:nn,m:113,n:280,k:136,pattern:pipeline
 DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:259,n:264,k:288,accumulate:separate,graph_replays:3
@@ -43,7 +51,7 @@ DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:675,n:4096,k:1024
 DenseGemm,data_type:bf16,layout:tt,m:280,n:113,k:136,pattern:pipeline
 # TN supports unpadded K and FP32 weight-gradient accumulation.
 DenseGemm,data_type:bf16_bf16_fp32,layout:tn,m:264,n:520,k:257,accumulate:alias,check_contract:1,graph_replays:3
-# Exercise adaptive WarpOnK and a TN shape whose default tile has unsupported widths.
+# TN with a wide N tile and a square tile.
 DenseGemm,data_type:bf16,layout:tn,m:32,n:7168,k:8192
 DenseGemm,data_type:bf16,layout:tn,m:96,n:4096,k:4096
 # Reuse the same tile across layouts, with 48-wide warps crossing 64-element planes.
