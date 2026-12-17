@@ -266,7 +266,7 @@ static MegaMoEPhaseConfig finalize_fp4_l2_tile(MegaMoEPhaseConfig config, int n)
 
 // Ordinary MXFP4 L2 only. Each 16x16x64 MMA consumes packed scales directly,
 // so one FP32 accumulator is live (no FP8 blockwise dequant accumulator).
-static int estimate_fp4_l2_occupancy(const MegaMoEPhaseConfig& tile, int topk,
+static auto estimate_fp4_l2_occupancy(const MegaMoEPhaseConfig& tile, int topk,
                                     const PpuHwParams& hw) {
     // Two K fragments, each with one packed SFA and SFB per lane for WM/WN <= 64.
     constexpr int scale_regs = 2 * (1 + 1);
@@ -279,7 +279,7 @@ static int estimate_fp4_l2_occupancy(const MegaMoEPhaseConfig& tile, int topk,
     return estimate_gemm_occupancy(
         tile.block_m, tile.block_n, tile.block_k, tile.warp_m, tile.warp_n, tile.block_k,
         tile.smem_size, 4, 4, 32, hw.tsm_per_cu, hw.max_threads_per_cta,
-        hw.max_warps_per_cu, hw.total_vreg_per_cu, false, scale_regs + address_regs, reduce_regs).occ;
+        hw.max_warps_per_cu, hw.total_vreg_per_cu, false, scale_regs + address_regs, reduce_regs);
 }
 
 // Under random distinct TopK routing an expert receives a binomial row count.
@@ -328,7 +328,8 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
     // Use the same bounds for every candidate. A shorter schedule must
     // account for both padded work and the byte cost of narrower tiles.
     const auto native = tile;
-    const int native_occ = estimate_fp4_l2_occupancy(native, topk, hw);
+    const auto resources = estimate_fp4_l2_occupancy(native, topk, hw);
+    const int native_occ = resources.occ;
     const auto waves_for = [&](int bn, int occ) {
         return std::ceil(blocks * std::ceil(double(n) / bn) / (num_sms * occ));
     };
@@ -395,6 +396,9 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
     // Uniform FP4 search domain for ordinary L2. Narrow the grouped tuner
     // domain to vector scatter widths and supported MMA fragments.
     double best = native_occ ? cost(native, native_occ) : std::numeric_limits<double>::infinity();
+    const double native_cost = best;
+    auto narrow = native;
+    double shortest = native_waves / native.block_k;
     for (int bn : {128, 256}) {
         if (n % bn || (bm == 256 && bn == 256))
             continue;
@@ -412,9 +416,20 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
                     stages, bm, bn, wm, wn, bk, n, false, false);
                 const auto c = finalize_fp4_l2_tile(
                     {num_sms, bm, bn, bk, wm, wn, stages, std::get<0>(smem)}, n);
-                const int occ = estimate_fp4_l2_occupancy(c, topk, hw);
+                const int occ = estimate_fp4_l2_occupancy(c, topk, hw).occ;
                 if (!occ || occ < native_occ)
                     continue;
+                // Narrow N can add waves while reducing both total padded columns
+                // and serial K iterations. Keep the same MMA fragment and
+                // require additional residency to pay for the extra A loads.
+                if (resources.vreg_occ == native_occ && bm < bn && bn < native.block_n &&
+                    wm == native.warp_m && wn == native.warp_n &&
+                    occ > native_occ && waves_for(bn, occ) * bn * occ <
+                    native_waves * native.block_n * native_occ &&
+                    waves_for(bn, occ) / bk < shortest) {
+                    narrow = c;
+                    shortest = waves_for(bn, occ) / bk;
+                }
                 if (native_occ && !improves_schedule(c, occ, warps))
                     continue;
                 const double score = cost(c, occ);
@@ -425,6 +440,8 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
             }
         }
     }
+    if (best == native_cost)
+        tile = narrow;
     // The warp-specialized kernel supports one physical geometry. Compare
     // it only with the same M and N partition and keep the grouped BM intact.
     // Unlike ordinary scatter, its consumers run concurrently with MMA.
