@@ -271,6 +271,10 @@ static auto estimate_fp4_l2_occupancy(const MegaMoEPhaseConfig& tile, int topk,
     // Two K fragments, each with one packed SFA and SFB per lane for WM/WN <= 64.
     constexpr int scale_regs = 2 * (1 + 1);
     constexpr int address_regs = 4;
+    // The common estimate models BK64. On M890P, BK128 keeps additional
+    // fragments live (WM64 x WN64 uses 232 VREGs vs 200 at BK64).
+    // Apply the measured delta to the MMA lifetime only, before max(reduce).
+    const int extra_fragment_regs = 32 * std::max(0, tile.block_k / 64 - 1);
     // Separate live range after scatter. Fit to an M890P SDK 2.2.1 TopK sweep
     // with BM64 and WM64x32: TopK 10/12/14/16 used 144/168/192/216 VREGs.
     // WM32x32 needs only 96/120 at TopK 6/8; let the MMA term set its own floor.
@@ -279,7 +283,7 @@ static auto estimate_fp4_l2_occupancy(const MegaMoEPhaseConfig& tile, int topk,
     return estimate_gemm_occupancy(
         tile.block_m, tile.block_n, tile.block_k, tile.warp_m, tile.warp_n, tile.block_k,
         tile.smem_size, 4, 4, 32, hw.tsm_per_cu, hw.max_threads_per_cta,
-        hw.max_warps_per_cu, hw.total_vreg_per_cu, false, scale_regs + address_regs, reduce_regs);
+        hw.max_warps_per_cu, hw.total_vreg_per_cu, false, scale_regs + address_regs + extra_fragment_regs, reduce_regs);
 }
 
 // Under random distinct TopK routing an expert receives a binomial row count.
