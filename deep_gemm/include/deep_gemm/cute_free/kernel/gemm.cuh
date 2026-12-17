@@ -174,6 +174,7 @@ struct GemmKernel {
     return false;
   }
 
+  template <bool AddResidual>
   static __device__ __forceinline__ void finish_tile(
       CommonParams const& p, ElementOutput const* c, ElementOutput const* bias, char* smem,
       int m0, int n0, int warp_row, int warp_col, int warp_k, int lane, Accumulator& acc) {
@@ -187,21 +188,24 @@ struct GemmKernel {
       }
     } else if (warp_k == 0) {
       if (bias != nullptr) Epilogue::add_row_bias(n0, warp_col, lane, p.N, bias, acc);
+      if constexpr (AddResidual) Epilogue::add_residual(m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc);
       Epilogue::store(m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc);
     }
   }
 
   static_assert(kKSteps >= 2, "kKSteps must be >= 2 for G2S pipeline interleaving");
 
+  template <bool AddResidual = false>
   __device__ void operator()(Params const& params, char* smem, const ElementOutput* bias = nullptr) {
     if constexpr (WithC)
-      run(params.common, smem, params.ptr_C, nullptr);
+      run<AddResidual>(params.common, smem, params.ptr_C, nullptr);
     else
-      run(params, smem, nullptr, bias);
+      run<AddResidual>(params, smem, nullptr, bias);
   }
 
   // The with-C entry appends a source pointer to the original launch ABI.
   // The no-C specialization retains the original scheduler, mainloop and K reduction.
+  template <bool AddResidual>
   __device__ __forceinline__ void run(DenseGemmParams<Element, ElementOutput> const& params,
                                        char* smem, ElementOutput const* ptr_C, ElementOutput const* bias) {
     using Scheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
@@ -234,7 +238,7 @@ struct GemmKernel {
       Mainloop::run(ml_params, smem, warp_id, warp_row, warp_col, warp_k,
                     m_offset, n_offset, accum);
       WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
-      finish_tile(params, ptr_C, bias, smem, m_offset, n_offset, warp_row, warp_col, warp_k, lane, accum);
+      finish_tile<AddResidual>(params, ptr_C, bias, smem, m_offset, n_offset, warp_row, warp_col, warp_k, lane, accum);
     } else if constexpr (OverlapPrologue) {
       // --- Overlap path: hoist first tile's stage-0 G2S, then interleave
       //     next-tile prologue with current-tile epilogue. ---
@@ -263,7 +267,7 @@ struct GemmKernel {
         }
 
         // Epilogue (NoTsm: no SMEM usage, safe to run with G2S in flight)
-        finish_tile(params, ptr_C, bias, smem, m_offset, n_offset, warp_row, warp_col, warp_k, lane, accum);
+        finish_tile<AddResidual>(params, ptr_C, bias, smem, m_offset, n_offset, warp_row, warp_col, warp_k, lane, accum);
         m_offset = m_next;
         n_offset = n_next;
       }
@@ -282,7 +286,7 @@ struct GemmKernel {
         Mainloop::run(ml_params, smem, warp_id, warp_row, warp_col, warp_k,
                       m_offset, n_offset, accum);
         WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
-        finish_tile(params, ptr_C, bias, smem, m_offset, n_offset, warp_row, warp_col, warp_k, lane, accum);
+        finish_tile<AddResidual>(params, ptr_C, bias, smem, m_offset, n_offset, warp_row, warp_col, warp_k, lane, accum);
       }
     }
   }
