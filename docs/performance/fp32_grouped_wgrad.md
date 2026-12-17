@@ -44,7 +44,10 @@ baseline accumulates with aliased C and D. The copy baseline also batches
 copies into and out of that layout at each microbatch. The release build on
 this host uses the same vendor Torch host compatibility used for the original
 FP32 comparison. R736 operands were reconstructed from the saved training
-capture. Muon cases use the captured projection operands directly.
+capture. The Qwen iteration-8 cases replay captured projection operands for
+32 local experts. FC1 is the fused gate/up projection with weight shape
+`[out=1280, in=2560]`. FC2 is the down-projection with weight shape
+`[out=2560, in=640]`.
 
 Values are useful TFLOP/s. Timings are projection wgrad only, including
 the copies shown in that column.
@@ -55,9 +58,9 @@ the copies shown in that column.
 | r736-rank00 | fc2 | 127,035 | 285.1 | 263.6 | 281.6 | 0.99× | 1.07× |
 | r736-rank16 | fc1 | 128,991 | 332.6 | 308.6 | 336.8 | 1.01× | 1.09× |
 | r736-rank16 | fc2 | 128,991 | 314.6 | 289.0 | 308.9 | 0.98× | 1.07× |
-| muon-rank00000 | fc1 | 121,532 | 281.8 | 216.0 | 289.6 | 1.03× | 1.34× |
-| muon-rank00000 | fc2 | 121,532 | 150.5 | 127.7 | 198.9 | 1.32× | 1.56× |
-| muon-rank00016 | fc1 | 92,658 | 229.2 | 173.1 | 230.4 | 1.00× | 1.33× |
-| muon-rank00016 | fc2 | 92,658 | 133.9 | 114.3 | 169.8 | 1.27× | 1.49× |
+| Qwen rank 0 | fc1 | 121,532 | 281.8 | 216.0 | 289.6 | 1.03× | 1.34× |
+| Qwen rank 0 | fc2 | 121,532 | 150.5 | 127.7 | 198.9 | 1.32× | 1.56× |
+| Qwen rank 16 | fc1 | 92,658 | 229.2 | 173.1 | 230.4 | 1.00× | 1.33× |
+| Qwen rank 16 | fc2 | 92,658 | 133.9 | 114.3 | 169.8 | 1.27× | 1.49× |
 
 Maximum sampled relative L2 error after two updates: 4.48e-07.
