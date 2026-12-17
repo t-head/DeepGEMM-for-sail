@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/impls/mqa_logits_utils.cuh>
 #include <deep_gemm/impls/sparse_mqa_logits_layout.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
@@ -385,8 +386,8 @@ public:
                 deep_gemm::cvt_accum_to_bf16x2_buf<kTotalTransforms>(accum, m, cvt_buf);
                 __ppu_sched_bound();
                 deep_gemm::fma2_phase_weights<kTotalTransforms>(cvt_buf, weights, sum_0, sum_1);
-                __ppu_bfloat16 v0 = __hadd(__low2bfloat16(sum_0), __high2bfloat16(sum_0));
-                __ppu_bfloat16 v1 = __hadd(__low2bfloat16(sum_1), __high2bfloat16(sum_1));
+                __ppu_bfloat16 v0 = __hadd(DG_LOW2BF16(sum_0), DG_HIGH2BF16(sum_0));
+                __ppu_bfloat16 v1 = __hadd(DG_LOW2BF16(sum_1), DG_HIGH2BF16(sum_1));
                 const uint32_t row0 = warp_offset + m * InstM + lane_idx / 4;
                 const uint32_t row1 = row0 + 8;
                 // Match the dense BF16 epilogue's scale-before-cross-lane-reduce rounding.
@@ -401,7 +402,7 @@ public:
                     // Keep lane_idx out of this address chain so the compiler can
                     // use scalar slot predicates and a scalar global base pointer.
                     const uint32_t row_bases[2] = {warp_offset + m * InstM, warp_offset + m * InstM + 8};
-                    const __ppu_bfloat16 values[2] = {__low2bfloat16(result), __high2bfloat16(result)};
+                    const __ppu_bfloat16 values[2] = {DG_LOW2BF16(result), DG_HIGH2BF16(result)};
                     CUTE_UNROLL
                     for (int i = 0; i < 2; ++i) {
                         const uint32_t b = row_bases[i] / SPARSE_BLOCK_KV;

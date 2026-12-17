@@ -230,36 +230,51 @@ def test_mqa_compressed_boundaries():
 def test_fp4_mqa_compressed_boundaries():
     if not is_ppu1v5_device():
         return
-    starts, ends = _compressed_mqa_windows()
-    # H32 uses eight query rows per CTA. Keep their common KV interior nonempty.
-    starts[4:4] = [11, 6, 13, 2]
-    ends[4:4] = [1028, 1026, 1030, 1029]
-    nq, nk, dim = len(starts), max(ends), 128
-    ks = torch.tensor(starts, device='cuda', dtype=torch.int32)
-    ke = torch.tensor(ends, device='cuda', dtype=torch.int32)
-    for heads in (32, 64):
-        q = torch.randn(nq * heads, dim, device='cuda', dtype=torch.bfloat16)
-        k = torch.randn(nk, dim, device='cuda', dtype=torch.bfloat16)
-        qp, qs = per_token_cast_to_fp4(q, use_ue8m0=True, gran_k=32,
-                                       use_packed_ue8m0=True)
-        kp, sf = per_token_cast_to_fp4(k, use_ue8m0=True, gran_k=32,
-                                       use_packed_ue8m0=True)
-        qr = cast_back_from_fp4(qp, qs, gran_k=32, use_packed_ue8m0=True)
-        kr = cast_back_from_fp4(kp, sf, gran_k=32, use_packed_ue8m0=True)
-        weights = torch.randn(nq, heads, device='cuda', dtype=torch.bfloat16)
-        logits = deep_gemm.fp8_fp4_mqa_logits(
-            (qp.view(nq, heads, dim // 2), qs.view(nq, heads)),
-            (kp, sf.view(nk)), weights, ks, ke, nk)
-        reference = (torch.einsum('qhd,kd->qhk', qr.float().view(nq, heads, dim),
-                                  kr.float()).relu() * weights.float()[:, :, None]).sum(1)
-        actual = torch.cat([logits[i, :end - start]
-                            for i, (start, end) in enumerate(zip(starts, ends))])
-        expected = torch.cat([reference[i, start:end]
-                              for i, (start, end) in enumerate(zip(starts, ends))])
-        assert torch.isfinite(actual).all()
-        diff = calc_diff(actual, expected)
-        assert diff < 1e-3, (heads, diff)
-    print('PASS: FP4 compressed MQA interior, boundaries and Q tail')
+    torch.manual_seed(0)
+    base_starts, base_ends = _compressed_mqa_windows()
+    # H32 uses 8 rows (256x256) or 16 rows (512x128) per CTA; keep interior nonempty + Q tail.
+    base_starts[4:4] = [11, 6, 13, 2]
+    base_ends[4:4] = [1028, 1026, 1030, 1029]
+    wide_starts = [3, 7, 5, 9, 11, 6, 13, 2, 0, 63, 64, 65, 511, 512, 8191, 8192, 1023, 1024, 8189]
+    wide_ends = [8705, 8709, 8710, 8707, 8708, 8706, 8710, 8709, 0, 64, 65, 8257, 512, 8448, 8711, 8711, 1024, 1031, 8711]
+    for label, starts, ends in (('short', base_starts, base_ends), ('wide', wide_starts, wide_ends)):
+        nq, nk, dim = len(starts), max(ends), 128
+        ks = torch.tensor(starts, device='cuda', dtype=torch.int32)
+        ke = torch.tensor(ends, device='cuda', dtype=torch.int32)
+        valid = torch.arange(nk, device='cuda')[None, :] < (ke - ks)[:, None]
+        for heads in (32, 64):
+            q = torch.randn(nq * heads, dim, device='cuda', dtype=torch.bfloat16)
+            k = torch.randn(nk, dim, device='cuda', dtype=torch.bfloat16)
+            qp, qs = per_token_cast_to_fp4(q, use_ue8m0=True, gran_k=32,
+                                           use_packed_ue8m0=True)
+            kp, sf = per_token_cast_to_fp4(k, use_ue8m0=True, gran_k=32,
+                                           use_packed_ue8m0=True)
+            qr = cast_back_from_fp4(qp, qs, gran_k=32, use_packed_ue8m0=True)
+            kr = cast_back_from_fp4(kp, sf, gran_k=32, use_packed_ue8m0=True)
+            weights = torch.randn(nq, heads, device='cuda', dtype=torch.bfloat16)
+            deterministic = torch.are_deterministic_algorithms_enabled()
+            warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+            fill = torch.utils.deterministic.fill_uninitialized_memory
+            try:
+                torch.use_deterministic_algorithms(True)
+                torch.utils.deterministic.fill_uninitialized_memory = True
+                logits = deep_gemm.fp8_fp4_mqa_logits(
+                    (qp.view(nq, heads, dim // 2), qs.view(nq, heads)),
+                    (kp, sf.view(nk)), weights, ks, ke, nk)
+            finally:
+                torch.utils.deterministic.fill_uninitialized_memory = fill
+                torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+            reference = (torch.einsum('qhd,kd->qhk', qr.float().view(nq, heads, dim),
+                                      kr.float()).relu() * weights.float()[:, :, None]).sum(1)
+            actual = torch.cat([logits[i, :end - start]
+                                for i, (start, end) in enumerate(zip(starts, ends))])
+            expected = torch.cat([reference[i, start:end]
+                                  for i, (start, end) in enumerate(zip(starts, ends))])
+            assert torch.isnan(logits[~valid]).all(), (label, heads)
+            assert torch.isfinite(actual).all(), (label, heads)
+            diff = calc_diff(actual, expected)
+            assert diff < 1e-3, (label, heads, diff)
+    print('PASS: FP4 compressed MQA short & wide (512x128) interior, boundaries and Q tail')
 
 
 def _check_paged_metadata_scan():
@@ -886,8 +901,9 @@ def test_paged_fp4_varlen_metadata_scan():
     from bisect import bisect_right
     from itertools import groupby
 
-    def reference(ids, lengths, block_q, split_kv, workers):
+    def reference(ids, lengths, block_q, split_kv, workers, num_cus):
         starts, units, prefix = [], [], [0]
+        startup = 192 if block_q == 4 else 0
         start = 0
         for _, run in groupby(ids):
             count = sum(1 for _ in run)
@@ -897,28 +913,48 @@ def test_paged_fp4_varlen_metadata_scan():
             span = 1 << (max_valid - 1).bit_length()
             pack = block_q // span
             unit = count * pack * (2 if pack == 4 else 1)
+            if block_q == 4:
+                base, remainder = divmod(count, blocks)
+                remapped = (blocks - remainder if base == 3 else remainder if base == 2 else 0)
+                if count < 3:
+                    unit = (2 * (unit // pack + (blocks + 1) // 2) + remapped) * 5 * pack
+                else:
+                    unit = (12 * count + (9 if count == 3 else 0)) * pack
+            else:
+                unit += ((count + 2 * block_q - 1) // (2 * block_q)) * pack
             width = split_kv * pack
             cost = ((lengths[end - 1] + width - 1) // width) * unit
             if cost:
                 starts.append(start)
                 units.append(unit)
-                prefix.append(prefix[-1] + cost)
+                prefix.append(prefix[-1] + cost + startup)
             start = end
 
         total = prefix[-1]
         starts.append(len(ids))
         boundaries = []
         for worker in range(workers + 1):
-            target = total * worker // workers
+            if block_q == 4:
+                earlier_workers = workers - num_cus
+                assigned = 64 * worker - 3 * max(0, worker - earlier_workers)
+                target = total * assigned // (64 * workers - 3 * num_cus)
+            else:
+                target = total * worker // workers
             request = bisect_right(prefix, target) - 1
             split = 0
             if request < len(units):
-                left = target - prefix[request]
+                left = max(0, target - prefix[request] - startup)
                 right = prefix[request + 1] - target
                 if min(left, right) <= min(units[request], total // workers // 2):
                     request += int(right < left)
                 else:
-                    split = left // units[request]
+                    unit = units[request]
+                    if block_q == 4:
+                        rounded = left + unit // 2
+                        tile_work = prefix[request + 1] - prefix[request] - startup
+                        if rounded < tile_work:
+                            left = rounded
+                    split = left // unit
             boundaries.append((starts[request], split))
         return torch.tensor(boundaries, dtype=torch.int32)
 
@@ -940,7 +976,7 @@ def test_paged_fp4_varlen_metadata_scan():
                     host_lengths.extend(max(0, last - offset) for offset in range(count - 1, -1, -1))
                 ids.copy_(torch.tensor(host_ids, dtype=torch.int32))
                 lengths.copy_(torch.tensor(host_lengths, dtype=torch.int32)[:, None])
-                return reference(host_ids, host_lengths, block_q, split_kv, sms * workers_per_cu)
+                return reference(host_ids, host_lengths, block_q, split_kv, sms * workers_per_cu, sms)
 
             def schedule():
                 return deep_gemm.get_paged_mqa_logits_metadata(
@@ -962,7 +998,8 @@ def test_paged_fp4_varlen_metadata_scan():
 class _PagedFP4VarlenCase:
     def __init__(self, heads, page, context=4097):
         self.heads, self.page, self.context = heads, page, context
-        self.runs = [1, 2, 3, 4, 5, 6, 9]
+        # H32 splits the 12-query request into (4, 4) and (4, 0) reuse windows.
+        self.runs = [1, 2, 3, 4, 5, 6, 9, 12]
         self.nq = sum(self.runs)
         self.pages = (context + page - 1) // page
         self.ids = torch.empty(self.nq, device='cuda', dtype=torch.int32)

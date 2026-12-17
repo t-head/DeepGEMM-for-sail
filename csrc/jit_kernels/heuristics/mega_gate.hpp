@@ -4,7 +4,6 @@
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/layout/mega_gate.cuh>
 #include <numeric>
-#include <sstream>
 #include <mutex>
 #include <unordered_set>
 #include "common_bf16.hpp"
@@ -26,90 +25,56 @@ inline void print_mega_gate_config_once(const std::string& message) {
     if (printed.insert(message).second) std::cout << message << std::endl;
 }
 namespace mega_gate {
-
+namespace bf16 = deep_gemm_bf16_common;
 // Wider routers normally distribute the expert dimension across CTAs.
 constexpr int kMaxFullRowTileN = 512;
-
+constexpr int group = mega_gate_layout::kExpertAlignment;
 inline int padded_experts_for_tile(int experts, int n) {
-    constexpr int group = mega_gate_layout::kExpertAlignment;
     return align(experts, std::lcm(n, group));
 }
 
-// Commit a candidate only after its thread, accumulator and shared-memory checks pass.
-template <int Sm, typename Layout>
-inline auto make_tile_selector(int experts, int max_padded, int hidden, int max_threads, Layout layout) {
-    return [=](int bm, int bn, int bk, int wm, int wn, int wk, int stages, int splits,
-               int budget = PpuHwParams::instance().tsm_per_cu) mutable {
-        if (stages < 2 || stages > 4) return false;
-        if (Sm == 89 && (bm > 512 || wm < 16 || wn < 16 || wm > 256 || wn > 128 ||
-                         wm % 16 || wn % 16 || bm % wm || bn % wn || wk < 1 || bk % (wk * std::min(bk, 64)))) return false;
-        if constexpr (Sm == 80) {
-            if (padded_experts_for_tile(experts, bn) > max_padded ||
-                (wk - 1) * bm * bn * 4 > stages * (bm + bn) * bk * 2) return false;
-        }
-        const int threads = bm / wm * (bn / wn) * wk * 32, values = bm * bn / threads;
-        if (hidden % (splits * bk) || threads > max_threads || values <= 0 || values % std::min(values, 8) ||
-            std::get<0>(deep_gemm_bf16_common::get_smem_config(stages, hidden / splits, bm, bn, bk)) > budget) return false;
-        layout = std::tuple{bm, bn, bk, wm, wn, wk, stages, splits};
-        return true;
-    };
+struct TileGrid {
+    int tokens, experts;
+    int expert_tiles(int bn) const { return padded_experts_for_tile(experts, bn) / bn; }
+    int64_t operator()(int bm, int bn, int sk) const { return int64_t(ceil_div(tokens, bm)) * sk * expert_tiles(bn); }
+};
+
+// Share BF16 resource validation between candidate selection and final launch. Zero bytes rejects a tile.
+template <int Sm>
+inline std::tuple<int, int, int> checked_tile_smem(int hidden, int bm, int bn, int bk,
+                             int wm, int wn, int wk, int stages, int splits) {
+    if (stages < 2 || stages > 4 || splits < 1 || bm <= 0 || bm > 512 || bn <= 0 ||
+        wm < 16 || wn < 16 || wm > 256 || wn > 128 || wm % 16 || wn % 16 || bm % wm || bn % wn ||
+        wk < 1 || bk <= 0 || hidden % bk || hidden / bk < splits) return {};
+    if constexpr (Sm == 80) {
+        if (bn > kMaxFullRowTileN || bk % (64 * wk) ||
+            (wk - 1) * bm * bn * 4 > stages * (bm + bn) * bk * 2) return {};
+    } else if (bk % (wk * std::min(bk, 64)) || hidden % (splits * bk)) return {};
+    const int threads = bm / wm * (bn / wn) * wk * 32, values = bm * bn / threads;
+    if (threads > PpuHwParams::instance().max_threads_per_cta || values <= 0 || values % std::min(values, 8)) return {};
+    return bf16::get_smem_config(stages, hidden / splits, bm, bn, bk);
 }
 
 inline int fit_bf16_block_k(int bk, int bm, int bn, int hidden, int splits, int stages, int budget) {
-    namespace bf16 = deep_gemm_bf16_common;
     while (bk > 64 && (hidden % (splits * bk) ||
-           std::get<0>(bf16::get_smem_config(stages, hidden / splits, bm, bn, bk)) > budget))
-        bk /= 2;
+           std::get<0>(bf16::get_smem_config(stages, hidden / splits, bm, bn, bk)) > budget)) bk /= 2;
     return bk;
-}
-
-// Retain the BF16 warp layout when it can cover the full expert row.
-template <typename Take>
-inline bool try_full_row_bf16(const deep_gemm_bf16_common::ConfigResult& tile,
-        int expert_extent, int min_rows, int splits, int stages, Take& take) {
-    const int budget = PpuHwParams::instance().tsm_per_cu;
-    const auto& [sms, m, n, k, wm, wn, dense_stages, smem] = tile;
-    const int bm = std::min(m, budget / (expert_extent * int(sizeof(float)))) / wm * wm;
-    if (bm <= min_rows) return false;
-    const int warps = m / wm * (n / wn);
-    int bwn = wn;
-    while (bm / wm * (n / bwn) < warps && bwn % 32 == 0) bwn /= 2;
-    return take(bm, n, k, wm, bwn, 1, stages, splits, budget);
-}
-
-// Repack the BF16 tile into a single wave before falling back to a full expert row.
-template <typename Take, typename Layout>
-inline void select_split_row(const deep_gemm_bf16_common::ConfigResult& tile, int tokens, int num_sms,
-        int extent, int experts, int split_m, Take& take, Layout layout) {
-    const int stages = std::get<6>(layout), splits = std::get<7>(layout);
-    const auto& [sms, m, n, k, wm, wn, dense_stages, smem] = tile;
-    const int slots = extent % n ? 0 : num_sms / (splits * (extent / n));
-    const int bm = slots ? align(ceil_div(tokens, slots), 16) : 0;
-    if (bm && bm <= 2 * split_m && bm * n <= split_m * extent &&
-        take(bm, n, 64, std::gcd(bm, wm), wn, 1, std::min(stages, 2 * k / 64), splits)) return;
-    layout = std::tuple{split_m, experts, 64, std::gcd(split_m, split_m >= 128 ? 64 : 32),
-                        split_m == 32 ? 32 : experts / 8, 1, 3, splits};
 }
 
 // Normalize the fallback BF16 tile, then fit its grid and pipeline to the CU budget.
 template <int Sm>
-inline auto normalize_dense_tile(int tokens, int hidden, int experts, int num_sms, int splits,
-        deep_gemm_bf16_common::ConfigResult base) {
+inline auto normalize_dense_tile(int tokens, int hidden, int experts, int num_sms, int splits, bf16::ConfigResult base) {
     auto& [sms, m, n, k, wm, wn, stages, smem] = base;
     stages = std::clamp(stages, 2, 4);
-    namespace bf16 = deep_gemm_bf16_common;
     const auto& hw = PpuHwParams::instance();
-    constexpr int group = mega_gate_layout::kExpertAlignment;
     const int e = align(experts, group), base_warps = m / wm * (n / wn), base_warp_area = wm * wn;
     const int limit = Sm == 89 ? e : std::max(e, kMaxFullRowTileN);
     n = std::clamp(n / 16 * 16, 16, 512);
     if (padded_experts_for_tile(experts, n) > limit || (e == group && splits == 1)) n = group;
-    const int padded_e = padded_experts_for_tile(experts, n);
-    const int producers = splits * (padded_e / n);
+    const int padded_e = padded_experts_for_tile(experts, n), producers = splits * (padded_e / n);
     const auto grid = [&](int bm) { return int64_t(ceil_div(tokens, bm)) * producers; };
     const int max_m = n == padded_e && splits == 1 ? std::min(512, hw.tsm_per_cu / (padded_e * 4)) / 16 * 16 : 256;
-    const int clipped_m = std::clamp(m / 16 * 16, 16, max_m);
-    const int step = std::lcm(16, wm);
+    const int clipped_m = std::clamp(m / 16 * 16, 16, max_m), step = std::lcm(16, wm);
     m = Sm == 80 && clipped_m < m && clipped_m >= step ? clipped_m / step * step : clipped_m;
     wm = std::gcd(m, std::clamp(wm / 16 * 16, 16, 256)); wn = std::gcd(n, std::clamp(wn / 16 * 16, 16, 128));
     const int target_sms = m > 256 ? sms : num_sms;
@@ -129,38 +94,77 @@ inline auto normalize_dense_tile(int tokens, int hidden, int experts, int num_sm
 }
 
 template <int Sm>
-inline void finalize_mega_gate_resources(MegaGateConfig& config, int tokens, int hidden,
-        int experts, int num_sms, bool deterministic);
-
-template <int Sm>
-inline void print_mega_gate_config(const MegaGateConfig& config, int tokens, int hidden, int experts,
-        int num_sms, int topk, bool allow_split_full_scores, bool deterministic);
+inline MegaGateConfig finish_config(MegaGateConfig config, int tokens, int hidden, int experts,
+        int num_sms, int topk, bool full_scores, bool deterministic) {
+    auto& [sms, m, n, k, wm, wn, stages, smem] = config.gemm;
+    const int sk = config.num_split_k, wk = config.warp_k, padded = config.aligned_experts;
+    const int budget = PpuHwParams::instance().tsm_per_cu;
+    DG_HOST_ASSERT((Sm == 89 && k == 32) || k == 64 || k == 128 || k == 256 || k == 512);
+    DG_HOST_ASSERT(wk == 1 || wk == 2 || wk == 4 || wk == 8);
+    DG_HOST_ASSERT(!deterministic || wk == 1);
+    DG_HOST_ASSERT(experts <= padded && padded <= mega_gate_layout::kMaxRoutedExperts);
+    DG_HOST_ASSERT(n <= mega_gate_layout::kMaxRoutedExperts);
+    smem = checked_tile_smem<Sm>(hidden, m, n, k, wm, wn, wk, stages, sk);
+    DG_HOST_ASSERT(std::get<0>(smem) > 0);
+    config.producers = sk * (padded / n);
+    const int64_t grid = int64_t(ceil_div(tokens, m)) * config.producers;
+    sms = std::min<int64_t>(num_sms, grid);
+    if (Sm == 89 && sk > 1 && padded == group && stages > 2) {
+        const auto shorter = bf16::get_smem_config(2, hidden / sk, m, n, k);
+        const auto needed = ceil_div(grid, int64_t(num_sms));
+        if (std::get<0>(smem) * needed > budget && std::get<0>(shorter) * needed <= budget)
+            stages = 2, smem = shorter;
+    }
+    if (config.producers == 1) {
+        const int stride = Sm == 89 && n == experts ? n : padded;
+        std::get<0>(smem) = std::max(std::get<0>(smem), m * stride * 4);
+    }
+    DG_HOST_ASSERT(std::get<0>(smem) <= budget);
+    if (!get_env<int>("DG_PRINT_CONFIGS", 0)) return config;
+    const auto& [bytes, swizzle, padding] = smem;
+    if constexpr (Sm == 89)
+        print_mega_gate_config_once(fmt::format("MegaGateConfig(tokens={}, hidden={}, experts={}, topk={}, deterministic={}): "
+            "MegaGateConfig(tile={}x{}x{}, warp={}x{}, stages={}, split_k={}, warp_k={}, threads={}, smem={}, sms={})",
+            tokens, hidden, experts, topk, int(deterministic), m, n, k, wm, wn, stages, sk, wk, config.threads(), bytes, sms));
+    else
+        print_mega_gate_config_once(fmt::format("MegaGateConfig(num_tokens={}, hidden={}, num_routed_experts={}, num_sms={}, "
+            "topk={}, arch_path=810E/CuTe-free, allow_split_full_scores={}, deterministic={}): MegaGateConfig(block_m={}, "
+            "block_n={}, block_k={}, warp_m={}, warp_n={}, warp_k={}, num_split_k={}, aligned_experts={}, producers={}, "
+            "num_launch_sms={}, threads={}, num_stages={}, smem_size={}, swizzle_mode={}, padding={})",
+            tokens, hidden, experts, num_sms, topk, int(full_scores), int(deterministic), m, n, k, wm, wn, wk, sk, padded,
+            config.producers, sms, config.threads(), stages, bytes, swizzle, padding));
+    return config;
+}
 
 inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int experts, int num_sms,
         int topk, bool single_producer, const mega_gate_layout::KernelArgs& a,
         mega_gate_layout::ScoreFunc score, bool round_logits_to_bf16) {
-    namespace bf16 = deep_gemm_bf16_common;
     const auto& hw = PpuHwParams::instance();
     DG_HOST_ASSERT(tokens > 0 && hidden > 0 && experts > 0 && experts <= mega_gate_layout::kMaxRoutedExperts);
     DG_HOST_ASSERT(num_sms > 0 && topk >= 0 && topk <= 32 && hidden % 64 == 0);
-    constexpr int group = mega_gate_layout::kExpertAlignment;
     const int e = align(experts, group), budget = hw.tsm_per_cu;
-    const bool bias = a.bias || a.image_token_mask, full_scores = a.bias && !a.image_token_mask;
+    const bool bias = a.bias || a.image_token_mask;
     const bool wide = e > kMaxFullRowTileN, has_physical_map = a.routing.to_physical_map != nullptr;
     const bool standard = !a.fix_routing_mask && !a.force_random && !a.routing.num_shared_experts;
+    const bool full_scores = a.bias && (!a.image_token_mask || (standard && !single_producer));
     // Prefer more warps for FP32 ranking, even when four candidates fit per lane.
-    const bool plain_softmax = standard && !bias && score == mega_gate_layout::kSoftmaxScore;
-    const int items = plain_softmax ? (round_logits_to_bf16 ? 8 : 3) : 0;
+    const bool standard_softmax = standard && score == mega_gate_layout::kSoftmaxScore;
+    const bool bias_softmax = standard_softmax && a.bias && !single_producer;
+    const bool plain_softmax = standard_softmax && !bias, masked_softmax = plain_softmax && a.mask;
+    const int items = plain_softmax && !round_logits_to_bf16 ? 3 : 8;
     const bool deterministic = heuristics_runtime->get_deterministic_algorithms() || single_producer;
     const bool can_split = !deterministic && hidden >= 2048 && hidden % 128 == 0;
-    const auto grid = [&](int bm, int bn, int sk) { return int64_t(ceil_div(tokens, bm)) * sk * (e / bn); };
+    const TileGrid grid{tokens, experts};
     const auto rows = [&](int producers, int step = 32, int resident = 1) {
         return align(ceil_div(tokens, std::max(1, resident * num_sms / producers)), step);
     };
+    const int two_group_rows = rows(2, 1), half_rows = align(two_group_rows, 32), half_rows16 = align(two_group_rows, 16);
+    const int half_e = e / 2, half_wn = half_e / 8;
     const int groups = e / group, blocks = ceil_div(tokens, 16), per_cu = rows(1, 1), square = e / 8;
     const int square_rows = full_scores && experts == e ? budget / (4 * e) / square * square : 0;
+    const bool can_halve = groups % 2 == 0;
     const bool full = !wide && groups > 2 && hidden >= 2048 && blocks * 4 >= num_sms * 3;
-    const int split_m = blocks <= num_sms ? 32 : std::min(rows(2), std::max(square_rows, group));
+    const int split_m = blocks <= num_sms ? 32 : std::min(half_rows, std::max(square_rows, group));
     const bool split_full = full_scores && full && (blocks <= num_sms || grid(split_m, e, 2) <= num_sms);
     const bool small = blocks * groups <= 2 * num_sms || (e == group && rows(4) <= hw.max_threads_per_cta / 4);
     int splits = can_split && (small || split_full) ? 2 : 1;
@@ -169,6 +173,8 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
     std::tuple<int, int, int> smem;
     std::tie(sms, m, n, k, wm, wn, stages, smem) = base;
     const int max_warps = hw.max_threads_per_cta / 32;
+    const bool image_sqrt = full_scores && a.image_token_mask && a.mask && !wide && experts == e &&
+                            score == mega_gate_layout::kSqrtSoftplusScore;
     const auto routing_warps = [&](int bm, int bn, int sk) {
         const int extent = padded_experts_for_tile(experts, bn);
         return ceil_div(bm, sk * (extent / bn)) * ceil_div(extent, 32 * items);
@@ -176,34 +182,71 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
     const auto current_warps = [&] { return m / wm * (n / wn) * warp_k; };
     const int base_warps = current_warps();
     auto layout = std::tie(m, n, k, wm, wn, warp_k, stages, splits);
-    auto take = make_tile_selector<89>(experts, e, hidden, hw.max_threads_per_cta, layout);
+    auto take = [&](int bm, int bn, int bk, int bwm, int bwn, int wk, int st, int sk,
+                    int limit = PpuHwParams::instance().tsm_per_cu) {
+        const int bytes = std::get<0>(checked_tile_smem<89>(hidden, bm, bn, bk, bwm, bwn, wk, st, sk));
+        if (!bytes || bytes > limit) return false;
+        layout = std::tuple{bm, bn, bk, bwm, bwn, wk, st, sk};
+        return true;
+    };
     constexpr int wave_bk = 128;
     const int split_depth = hidden / 4, pipeline_depth = 4 * 3 * wave_bk;
+    const bool deep_split = split_depth >= pipeline_depth;
     const int wave_rows = rows(4 * groups, 16), bm_wave = align(wave_rows, 32);
     const auto finish = [&] {
         // Trim unused rows without adding another CTA wave.
-        if (splits > 1 && n == group && n < e && m > group && warp_k == 1 && (wide || e % (2 * group))) {
+        if (splits > 1 && n == group && n < e && m > group && warp_k == 1 && (wide || !can_halve)) {
             const bool trim = !wide && (k == 64 || experts < e || hidden / splits > 4 * stages * k);
-            const int height = rows(splits * (e / n), trim ? 16 : 32);
+            const int height = rows(splits * groups, trim ? 16 : 32);
             if ((k == 128 || k == 64) && height < m && height > m - group / 2)
                 take(height, n, k, trim ? 48 : 32, wn, 1, stages, splits);
         }
-        // Trade warp-K for more output warps only when this enables parallel masked Top-k.
-        if (items && a.mask && splits > 1 && warp_k > 1) {
-            const int needed = routing_warps(m, n, splits);
-            if (current_warps() < needed && (m / 16) * (n / 16) >= needed)
-                take(m, n, k, 16, 16, 1, stages, splits);
+        // Prefer a full expert row if it removes a second routing pass without adding a CTA wave.
+        if (image_sqrt && n < e && splits > 1 && warp_k == 1 && m > current_warps() * splits * grid.expert_tiles(n)) {
+            const int sk = 32 / (e / square), bm = rows(sk);
+            if ((bm / 32) * (e / square) < max_warps && grid(bm, e, sk) <= num_sms && align(tokens, bm) <= align(tokens, m))
+                take(bm, e, 64, 32, square, 1, 3, sk);
         }
-        MegaGateConfig config{{sms, m, n, k, wm, wn, stages, smem}, splits, warp_k, 0, 0};
-        finalize_mega_gate_resources<89>(config, tokens, hidden, experts, num_sms, deterministic);
-        print_mega_gate_config<89>(config, tokens, hidden, experts, num_sms, topk, full_scores, deterministic);
-        return config;
+        // Keep parallel routing while trimming a half-empty tile or combining two row tiles.
+        if (bias_softmax && wide && splits == 2 && m == wm && warp_k > 1 && n < group && e % n == 0) {
+            if (tokens <= m / 2 && (n / wn) * (warp_k / 2) >= routing_warps(m / 2, n, splits))
+                take(m / 2, n, k, wm / 2, wn, warp_k / 2, stages, splits);
+            else if (tokens > m && tokens <= 2 * m && grid(m, n, splits) <= num_sms &&
+                     4 * (n / wn) >= routing_warps(2 * m, n, 4))
+                take(2 * m, n, k, wm / 2, wn, 1, stages, 4);
+        }
+        // Keep enough output warps per row for parallel Top-k after repartitioning K.
+        if ((masked_softmax && splits > 1 && warp_k > 1) || (bias_softmax && splits > 2)) {
+            const int needed = routing_warps(m, n, splits), width = bias_softmax ? 32 : 16;
+            if (current_warps() < needed && (m / 16) * (n / width) >= needed)
+                take(m, n, k, 16, width, 1, stages, splits);
+        }
+        // Spread the on-chip softmax across more warps when a warp owns several rows.
+        if (bias_softmax && splits == 1 && n == e && wm == wn && wm % 32 == 0 && m > 2 * current_warps())
+            take(m, n, k, wm / 2, wn, warp_k, stages, splits);
+        // Preserve the aligned Top-k template width when dropping whole padding warps from a single CTA row.
+        const int padded = padded_experts_for_tile(experts, n);
+        if (score == mega_gate_layout::kSigmoidScore && !round_logits_to_bf16 && splits == 1 && warp_k == 1 &&
+            n == e && e >= 3 * group && experts < e && experts % wn == 0 && experts / wn < 32 &&
+            take(m, experts, k, 32, wn, 1, stages, 1)) {
+            // Swap the warp axes only if a taller tile reduces total rows scheduled per CU.
+            const int side = wn, taller = align(m, side);
+            const int capacity = budget / (n * int(sizeof(float))) / side * side;
+            if (taller > m && taller * padded * int(sizeof(float)) <= budget &&
+                align(per_cu, taller) < align(per_cu, m))
+                take(taller, n, k, wn, wm, 1, stages, 1);
+            // Compact scores can fit another warp row. Prefer it only when it saves a wave.
+            if (capacity > m && ceil_div(per_cu, capacity) < ceil_div(per_cu, m))
+                take(capacity, n, k, side, side, 1, stages, 1);
+        }
+        return finish_config<89>({{sms, m, n, k, wm, wn, stages, smem}, splits, warp_k, padded, 0},
+                                 tokens, hidden, experts, num_sms, topk, full_scores, deterministic);
     };
-    // Compare against grouped-wave padding directly. A winning biased tile
-    // needs no further grid or pipeline search.
+    // Rank single-wave candidates by routing parallelism, breaking ties by tile area.
     if (standard && full_scores && score == mega_gate_layout::kSqrtSoftplusScore && !round_logits_to_bf16 &&
-        (groups > 2 || experts == group) && !wide && can_split && blocks > 1 && blocks <= num_sms) {
+        (groups > 2 || experts == group) && !wide && can_split && blocks <= num_sms) {
         const int padded = align(tokens, (experts < e || split_depth > pipeline_depth) ? wave_rows : bm_wave);
+        const int warp_budget = groups == 1 ? 3 * max_warps / 4 : max_warps;
         std::pair<int, int> best{};
         for (int bn = group / 2; bn <= 2 * group; bn += 16) {
             if (e % bn) continue;
@@ -215,17 +258,29 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
                 const int st = bn <= group && fits ? 4 : 3;
                 if (hidden / sk < st * wave_bk) continue;
                 if (st == 3 && (bn < group || wave_rows < group || align(tokens, bm) >= padded)) continue;
-                // Narrow rows benefit from extra K producers once the half-row tile
-                // has enough work. Leave warp capacity for the longer reduction.
+                // Reserve warp capacity for the longer single-group reduction.
                 if (groups == 1 && (sk != 8 || bn == e || bm <= bn / 2 || st != 4)) continue;
-                const int warp_budget = groups == 1 ? 3 * max_warps / 4 : max_warps;
-                const int area = ceil_div(bm * bn, warp_budget);
-                const int height = align(ceil_div(area, 16), 16);
-                const int bwm = st == 4 ? 16 : (bm % height == 0 ? height : 32);
-                const int bwn = align(ceil_div(area, bwm), 16);
-                const int warps = bm / bwm * (bn / bwn);
-                const auto rank = std::pair{warps / ceil_div(bm, producers), -bm * bn};
+                const int area = ceil_div(bm * bn, warp_budget), height = align(ceil_div(area, 16), 16);
+                const int bwm = st == 4 ? 16 : (bm % height == 0 ? height : 32), bwn = align(ceil_div(area, bwm), 16);
+                const int parallelism = blocks == 1 ? int(count) : bm / bwm * (bn / bwn) / ceil_div(bm, producers);
+                const auto rank = std::pair{parallelism, -bm * bn};
                 if (rank > best && take(bm, bn, wave_bk, bwm, bwn, 1, st, sk)) best = rank;
+            }
+        }
+        // Shorten the K loop while keeping a single wave and enough warps for routing.
+        if (best.first && groups > 2 && a.image_token_mask && wm == 16 && wn == 16) {
+            constexpr int sk = 8;
+            const int producers = sk * (e / n);
+            if (n < group && n % producers == 0 && rows(producers) == n && grid(n, n, sk) <= num_sms &&
+                hidden / sk >= stages * k) {
+                take(n, n, k, wm, 2 * wn, 1, stages, sk);
+            } else if (splits == 4 && 4 * current_warps() >= 3 * max_warps && hidden / sk >= 3 * wave_bk) {
+                // Keep the expert groups if two CTAs can share the CU's pipeline budget.
+                if (grid(m, n, sk) <= 2 * num_sms && take(m, n, wave_bk, wm, 2 * wn, 1, 3, sk, budget / 2))
+                    return finish();
+                const int bm = rows(2 * sk, 16), width = align(ceil_div((bm / wm) * half_e, max_warps), 16);
+                if (grid(bm, half_e, sk) <= num_sms && align(tokens, bm) <= align(tokens, m))
+                    take(bm, half_e, wave_bk, wm, width, 1, 3, sk);
             }
         }
         if (best.first) return finish();
@@ -235,27 +290,82 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
         for (int bn : {group, 2 * group, e}) {
             if (e % bn || 2 * (e / bn) > num_sms) continue;
             const int bm = rows(2 * (e / bn));
+            // Keep narrow expert groups while a deeper M tile can still use BK128.
+            if (bias_softmax && bn == group && bm > group && bm <= 3 * group / 2 &&
+                take(bm, bn, wave_bk, 32, 32, 1, 3, 2)) return true;
             if (bm > group || (!wide && bm >= bn && 4 * bn <= e)) continue;
             const int bwn = bm * (bn / 32) > hw.max_threads_per_cta ? 64 : 32;
             if (take(bm, bn, fit_bf16_block_k(128, bm, bn, hidden, 2, 3, budget), 32, bwn, 1, 3, 2)) return true;
         }
         const int bn = std::gcd(e, 2 * group), tiles = e / bn;
         if (!wide || tiles > num_sms) return false;
-        const int target = bn * 5 / 4;
-        const int sk = tiles * 2 <= num_sms && rows(tiles * 2, 1) <= target ? 2 : 1;
-        const int count = rows(tiles * sk, 1), waves = count <= bn * 3 / 2 ? 1 : ceil_div(count, target);
+        const int target = bn * 5 / 4, max_rows = bn * 3 / 2, split_rows = rows(2 * tiles, 1);
+        const int sk = 2 * tiles <= num_sms && split_rows <= (bias_softmax ? max_rows : target) ? 2 : 1;
+        const int count = sk == 2 ? split_rows : rows(tiles, 1);
+        const int waves = count <= max_rows ? 1 : ceil_div(count, target);
         int bm = align(ceil_div(count, waves), 16);
         if (bm % 48) bm = align(bm, 32);
         const int larger = align(bm, 64);
-        if (sk == 2 && bm % 32 == 0 && larger <= bn && align(tokens, larger) <= align(tokens, bm)) bm = larger;
+        const bool paired = waves == 1 && (bias_softmax || masked_softmax);
+        // Two resident CTAs share the CU budget. With split-K=2 the producer count also doubles.
+        const auto take_pair = [&](int h, int split) { return take(h, bn, 64, h / 2, bn / 4, 1, 2, split, budget / 2); };
+        const auto take_half = [&](int h, int wm) { return take(h, half_e, 64, wm, half_wn, 1, 3, sk); };
+        const int half = rows(tiles), paired_height = rows(tiles, 32, 2);
+        if (paired && (masked_softmax ? half >= bn / 2 : half > bn / 2) && half <= max_rows / 2 &&
+            (sk == 1 || 2 * half < larger) && take_pair(half, 2)) return true;
+        if (sk == 2) {
+            if (bias_softmax && can_halve && bm > bn) {
+                const int height = rows(4);
+                if (height * half_e < larger * bn && take_half(height, 64)) return true;
+                if (2 * half_rows16 < height && half_rows16 * e < larger * bn &&
+                    take(half_rows16, half_e, 64, half_rows16, half_wn, 1, 2, sk, budget / 2)) return true;
+            }
+            if ((paired && bm > bn) || (bm % 32 == 0 && larger <= bn && align(tokens, larger) <= align(tokens, bm)))
+                bm = larger;
+        } else if (can_halve) {
+            // Fit complete pairs of expert groups per wave before combining waves.
+            const bool tall = waves == 1 && bm >= bn;
+            if (masked_softmax && (tall || (waves == 2 && two_group_rows <= target))) {
+                const int step = tall && half_rows <= half_e / 2 ? 32 : 16;
+                const int height = align(ceil_div(two_group_rows, waves), step);
+                if (height % 48 == 0 && height < bn && take_half(height, height / 3)) return true;
+                if (!tall && take_half(height, height / 2)) return true;
+                if (tall && bm % (6 * half_wn) == 0 && take(bm, bn, 64, half_wn, bn / 4, 1, 3, 1)) return true;
+                if (tall && bm % 32 == 0 && 2 * paired_height <= larger && take_pair(paired_height, 1)) return true;
+            }
+            if (waves == 1 && bm % 64) {
+                const bool narrow = paired && bm < bn;
+                const int limit = masked_softmax && narrow ? larger : bm;
+                if (narrow && half_rows16 * half_e <= bm * bn && take_half(half_rows16, half_wn)) return true;
+                if (half_rows * half_e <= limit * bn && take_half(half_rows, half_rows / 2)) return true;
+                if (narrow && paired_height <= bn / 2 && take_pair(bn / 2, 1)) return true;
+            }
+        }
         const int warps_m = bm % 64 == 0 ? 4 : bm % 32 == 0 ? 2 : 3;
-        const int half_rows = rows(2);
-        if (sk == 1 && waves == 1 && warps_m != 4 && e % (2 * group) == 0 && half_rows * (e / 2) <= bm * bn &&
-            take(half_rows, e / 2, 64, half_rows / 2, e / 16, 1, 3, 1)) return true;
         const int st = std::min(4, budget / (128 * (bm + bn)));
         return st >= 2 && take(bm, bn, 64, bm / warps_m, bn / (warps_m == 4 ? 4 : 8), 1, st, sk);
     };
+    if (bias_softmax && can_split) {
+        // Keep full softmax rows on chip when a second K slice would grow the tile.
+        const int row_tile = rows(1);
+        if (full && half_rows > 3 * group / 4 && row_tile < group) {
+            // Split the expert row if it saves tile area and the groups still fit one wave.
+            const int wn = row_tile / 32 * (e / 32) <= max_warps ? 32 : 64;
+            if (can_halve && wn > 32 && half_rows16 < 2 * row_tile &&
+                take(half_rows16, half_e, 64, 48, 32, 1, 4, 1)) return finish();
+            if (take(row_tile, e, 64, 32, wn, 1, 3, 1)) return finish();
+        }
+        if (wide && num_sms >= 16) {
+            const int bm = rows(16, 16), bn = e / 4;
+            if (bm > bn / 2 && bm <= group && routing_warps(bm, bn, 4) <= max_warps &&
+                take(bm, bn, wave_bk, 16, bn / 4, 1, 3, 4)) return finish();
+        }
+        if (!small && (wide || (full && rows(4) <= group)) && balanced()) return finish();
+    }
     [&] {
+        // Once paired CTAs overflow, fill one wave up to the last complete expert tile.
+        if (can_split && splits == 1 && e == group && per_cu > group / 2 && per_cu <= group &&
+            take(rows(1, 16), e, wave_bk, 16, 32, 1, 4, 1)) return;
         if (deterministic || (splits == 1 && e == group && blocks < num_sms * 8)) {
             const int bn = single_producer ? e : group;
             const bool paired = can_split && 2 * ceil_div(tokens, 32) >= num_sms && per_cu <= 64;
@@ -265,19 +375,31 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
         }
         if (splits == 1 && !bias && groups > 2 && can_split && hidden % 256 == 0 && balanced()) return;
         if (splits == 1 && full) {
+            // Bridge the last split-K wave and the first on-chip wave without rounding BM to a power of two.
+            if (image_sqrt && can_split && square_rows > group && !round_logits_to_bf16) {
+                if (half_rows <= budget / (4 * e) && grid(half_rows, e, 2) <= num_sms &&
+                    take(half_rows, e, 64, half_rows / 2, 32, 1, 3, 2)) return;
+                if (per_cu <= 2 * square && 2 * square <= square_rows && take(2 * square, e, 64, 32, square, 1, 3, 1)) return;
+            }
             const int extent = next_power_of_two(std::clamp(per_cu, 16, 128));
-            if (n == e && try_full_row_bf16(base, e, extent, 1, stages, take)) {
-                if (square_rows > group && wm == wn && m < per_cu) m = std::min(m, align(ceil_div(per_cu, 2), wm));
-                return;
+            // Keep the BF16 warp count when the full row fits in shared memory.
+            const int height = std::min(m, budget / (e * int(sizeof(float)))) / wm * wm;
+            if (n == e && height > extent) {
+                int width = wn;
+                while (width % 32 == 0 && height / wm * (n / width) < base_warps) width /= 2;
+                if (take(height, n, k, wm, width, 1, stages, 1)) {
+                    if (square_rows > group && wm == wn && m < per_cu) m = std::min(m, align(ceil_div(per_cu, 2), wm));
+                    return;
+                }
             }
             const int waves = ceil_div(per_cu, extent);
             const int bm = !bias && extent >= 64 ? align(ceil_div(per_cu, waves), 32) : extent;
             layout = std::tuple{bm, e, 64, bm <= 32 ? bm : bm / 2, bm == 16 ? 32 : square, 1, 3, 1};
             int& width = wm >= wn && wm % 32 == 0 ? wm : wn;
             if (!bias && width % 32 == 0 && 2 * current_warps() <= max_warps) width /= 2;
-            const int half_m = rows(2), cols = e / (4 * wn);
-            if (m < extent && waves > 1 && half_m < 2 * waves * m && e % (4 * wn) == 0)
-                take(half_m, e / 2, k, half_m % wm ? half_m / cols : wm, 2 * wn, 1, stages, 1);
+            const int cols = e / (4 * wn);
+            if (m < extent && waves > 1 && half_rows < 2 * waves * m && e % (4 * wn) == 0)
+                take(half_rows, e / 2, k, half_rows % wm ? half_rows / cols : wm, 2 * wn, 1, stages, 1);
             return;
         }
         if (splits == 2) {
@@ -285,20 +407,20 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
             const int producers = 4 * (e / 32), height4 = rows(producers, 16);
             const int sk = producers < num_sms && hidden % 1024 == 0 && hidden >= 3072 && height4 <= std::min(m, 32) ? 4 : 2;
             const int height = sk == 4 ? height4 : grid(16, 32, 2) > num_sms ? 32 : 16;
+            const int depth = std::clamp(stages + (height < m), 2, 3);
+            const int token_tile = wide && !bias ? std::min(height, align(tokens, 16)) : height;
             for (int bn = 32; bn <= e / 4; bn += 16) {
                 if (e % bn || grid(height, bn, sk) > num_sms) continue;
-                const int st = std::clamp(stages + (height < m), 2, 3);
                 const bool deepen = !bias && !wide && bn >= group;
                 const int limit = height > 16 && !deepen ? std::min(budget, std::get<0>(smem)) : budget;
-                const int bk = fit_bf16_block_k(deepen ? std::max(k, 256) : k, height, bn, hidden, sk, st, limit);
-                const int bm = wide && !bias ? std::min(height, align(tokens, 16)) : height;
-                if (take(bm, bn, bk, bm, 16, std::clamp(bk / 64, 1, 4), st, sk, limit)) return;
+                const int bk = fit_bf16_block_k(deepen ? std::max(k, 256) : k, height, bn, hidden, sk, depth, limit);
+                if (take(token_tile, bn, bk, token_tile, 16, std::clamp(bk / 64, 1, 4), depth, sk, limit)) return;
             }
             if (split_full && square_rows > group && split_m >= group &&
                 take(split_m, e, 64, split_m % 32 ? square : 32, split_m % 32 ? square : 64, 1, 3, 2)) return;
             if (split_full && n < e && e % n == 0 && k > 64 && grid(m, n, 2) <= num_sms &&
                 take(m, n, k, wm, wn, 2, 2, 2)) return;
-            const int bn = std::min(e / 2, group), needed = rows(2 * (e / bn), 16);
+            const int bn = std::min(half_e, group), needed = rows(2 * (e / bn), 16);
             int bm = bn == group ? next_power_of_two(needed) : needed > 2 * bn ? align(needed, 32) : needed;
             const bool compact = !bias && bn == group && ceil_div(tokens, align(needed, 32)) > ceil_div(tokens, bm);
             if (compact) bm = align(needed, 32);
@@ -306,7 +428,16 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
             const int bwm = bn < group && bm <= 2 * bn ? 16 : std::gcd(bm, 32);
             if ((!split_full || bm <= 2 * split_m) && grid(bm, bn, 2) <= num_sms &&
                 take(bm, bn, bk, bwm, bn / 4, bn < group || compact || bk < 128 ? 1 : 2, st, 2)) return;
-            if (split_full) return select_split_row(base, tokens, num_sms, e, e, split_m, take, layout);
+            if (split_full) {
+                // Repack the BF16 tile into one wave before falling back to a full row.
+                const int slots = e % n ? 0 : num_sms / (splits * (e / n));
+                const int row_m = slots ? align(ceil_div(tokens, slots), 16) : 0;
+                if (row_m && row_m <= 2 * split_m && row_m * n <= split_m * e &&
+                    take(row_m, n, 64, std::gcd(row_m, wm), wn, 1, std::min(stages, 2 * k / 64), splits)) return;
+                layout = std::tuple{split_m, e, 64, std::gcd(split_m, split_m >= 128 ? 64 : 32),
+                                    split_m == 32 ? 32 : square, 1, 3, splits};
+                return;
+            }
         }
         std::tie(m, n, k, wm, wn, stages) = normalize_dense_tile<89>(tokens, hidden, experts, num_sms, splits, base);
         if (!full_scores || splits != 1 || n != e || n == group) return;
@@ -317,8 +448,7 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
             take(bm, n, 64, bm, wn, 1, 3, 1, limit);
     }();
     for (auto [width, tile, limit] : {std::tuple{&wn, n, 128}, std::tuple{&wm, m, 256}})
-        for (int next = *width + 16; next <= std::min(tile, limit) &&
-             current_warps() > max_warps; next += 16)
+        for (int next = *width + 16; next <= std::min(tile, limit) && current_warps() > max_warps; next += 16)
             if (tile % next == 0) *width = next;
     const auto blocks_before = grid(m, n, splits);
     const bool overflow = splits == 1 && blocks_before > num_sms && (n < e || (!full && groups > 1));
@@ -329,9 +459,7 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
         if (sk <= num_sms) take(bm, e, 64, large && bm % 48 == 0 ? 48 : 32, large ? 64 : 32, 1, st, sk);
     }
     if (splits == 1) return finish();
-    const bool pack_groups = full_scores && !wide && groups >= 2;
-    const bool one_wave = 4 * groups <= num_sms;
-    const bool deep_split = split_depth >= pipeline_depth;
+    const bool pack_groups = full_scores && !wide && groups >= 2, one_wave = 4 * groups <= num_sms;
     const auto take_group = [&](int height, int warp_m, int wk, int depth, int sk = 4) {
         return take(height, group, wave_bk, warp_m, 32, wk, depth, sk);
     };
@@ -354,6 +482,7 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
         for (bool grow_m : {m < n, m >= n}) {
             const int bm = grow_m ? 2 * m : m, bn = grow_m ? n : 2 * n;
             if (e % bn || grid(bm, bn, 4) != blocks_before) continue;
+            if (bias_softmax && wide && routing_warps(bm, bn, 4) > max_warps) continue;
             const int bwn = one_warp_m ? wn : bn < group ? 16 : std::gcd(bn, 32);
             const int bwm = one_warp_m || (!grow_m && n < group) ? wm : std::gcd(bm, 32);
             const int min_stages = bn == e && bm <= 4 * std::max(base_warps, current_warps()) ? 4 : 3;
@@ -371,7 +500,7 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
         return grid(bm, bn, sk) <= 2 * num_sms && warps >= routing_warps(bm, bn, sk) &&
             take(bm, bn, bk, bwm, bwn, wk, st, sk, wide && tokens <= m ? budget : budget / 2);
     };
-    if (wide && items && splits == 2 && grid(m, n, 2) <= num_sms && (warp_k > 1 || (m > 2 * wm && m < n))) {
+    if (wide && plain_softmax && splits == 2 && grid(m, n, 2) <= num_sms && (warp_k > 1 || (m > 2 * wm && m < n))) {
         const int bwm = warp_k == 1 ? m / 2 : wm;
         const bool grow = n > group && grid(2 * m, n, 4) == blocks_before;
         const bool tail = one_warp_m && !grow && tokens % m && 2 * (tokens % m) <= m;
@@ -384,8 +513,7 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
         const bool halve = !bias && wide && splits == 2 && n == 2 * group && k == 64;
         const int bm = halve ? 2 * m : bm_wave, bwm = std::max(32, align(ceil_div(bm, 4), 16));
         const auto count = grid(bm, group, splits);
-        if (halve && count <= num_sms)
-            take(bm, group, m == group ? k : 128, bwm, 32, 1, m == group ? 4 : 3, splits);
+        if (halve && count <= num_sms) take(bm, group, m == group ? k : 128, bwm, 32, 1, m == group ? 4 : 3, splits);
         else if (full_scores && splits == 4 && n < e && !one_warp_m && bm * group <= m * n &&
                  count <= num_sms && count > grid(m, n, splits))
             take(bm, group, fit_bf16_block_k(128, bm, group, hidden, splits, 3, budget), bwm, 32, 1, 3, splits);
@@ -398,7 +526,7 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
                               (n > 2 * m || (n == 2 * m && experts <= 4 * n));
         const bool narrow = row && k == 2 * step && tokens > m;
         const int sk = (wide_row && n == 2 * m) || (narrow && m == n && splits == 2) ? 4 : splits;
-        const auto resident = ceil_div(int64_t(ceil_div(tokens, m)) * sk * (padded_experts_for_tile(experts, n) / n), int64_t(num_sms));
+        const auto resident = ceil_div(grid(m, n, sk), int64_t(num_sms));
         if (narrow || k <= step || hidden / splits / k == stages + 2)
             take(m, n, (wide_row || narrow) ? k / 2 : k, wm, wn, wide_row ? warp_k / 2 : warp_k, stages + 1, sk,
                  std::min<int64_t>(budget - 1, budget / resident));
@@ -411,34 +539,30 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
     // Spread an underfilled expert grid across two resident CTAs per CU.
     if (!bias && !wide && splits == 2 && warp_k > 1) {
         if (n == group && stages >= 3 && grid(m, n, splits) < num_sms) {
-            const int height = rows(splits * (e / n)), bn = 2 * wn;
+            const int height = rows(splits * groups), bn = 2 * wn;
             if (height < m && height > m / 2) take(height, n, k, height / 2, wn, warp_k, 4, splits);
             else if (e % bn == 0) {
                 const bool single = m == wm;
                 const int bm = single ? 2 * m : m + 16, sk = single ? splits : 2 * splits;
                 const auto count = grid(bm, bn, sk);
                 const bool fits = count <= 2 * num_sms;
-                if (items && (has_physical_map || !fits) &&
+                if (plain_softmax && (has_physical_map || !fits) &&
                     take_parallel(rows(sk * (e / bn), 16, 2), bn, k, 16, 16, 1, stages - 1, sk)) return finish();
-                if (fits && count > num_sms)
-                    take(bm, bn, k, single ? wm : bm, wn, warp_k, stages - 1, sk, budget / 2);
-                else if (!fits && items && has_physical_map && wm % (16 * warp_k) == 0)
+                if (fits && count > num_sms) take(bm, bn, k, single ? wm : bm, wn, warp_k, stages - 1, sk, budget / 2);
+                else if (!fits && plain_softmax && has_physical_map && wm % (16 * warp_k) == 0)
                     take(m, n, k, wm / warp_k, wn, 1, stages, splits);
             }
         }
         // Move K parallelism from warps to CTAs without changing the loop count.
-        const int bn = std::max(n, 2 * wm);
-        const int depth = std::min(4, budget / (2 * (m + bn) * k));
+        const int bn = std::max(n, 2 * wm), depth = std::min(4, budget / (2 * (m + bn) * k));
         if (splits == 2 && n < group && wm > wn && warp_k % 2 == 0 && k % 2 == 0 && depth >= 3 &&
             experts % bn == 0 && grid(m, bn, 2 * splits) <= 2 * num_sms)
             take(m, bn, k / 2, wm, wn, warp_k / 2, depth, 2 * splits, budget / 2);
     }
     // Four-way reductions can use a 4x4 warp grid without changing CTA coverage.
     if (splits == 4 && warp_k == 1 && k == 64 && m <= e) {
-        if (m >= group && n >= group && current_warps() > 16)
-            take(m, n, k, m / 4, n / 4, 1, stages, splits);
-        else if (n == e && n >= 2 * m && stages == 3)
-            take(m, n, k, wm, wn, 1, 4, splits);
+        if (m >= group && n >= group && current_warps() > 16) take(m, n, k, m / 4, n / 4, 1, stages, splits);
+        else if (n == e && n >= 2 * m && stages == 3) take(m, n, k, wm, wn, 1, 4, splits);
     }
     // Narrow tiles depend on the warp layout selected above.
     if (pack_groups && !packed) {
@@ -472,11 +596,10 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
             take(bm, group, deep ? 128 : 64, 32, 32, 1, deep ? 3 : 4, splits);
     }
     // Merge row tiles. Round the area-preserving width to whole warps and budget SMEM per resident CTA.
-    if (items && warp_k > 1 && tokens > m && e % n == 0) {
+    if (plain_softmax && warp_k > 1 && tokens > m && e % n == 0) {
         const int bm = align(tokens, wm), width = align(ceil_div(m * n, bm), wn);
-        const int bn = e % width ? n : width, count = splits * (e / bn);
+        const int bn = e % width ? n : width, count = splits * (e / bn), side = align(ceil_div(tokens, 2), wm);
         const auto current = grid(m, n, splits);
-        const int side = align(ceil_div(tokens, 2), wm);
         if (bm <= 2 * bn && count < current && count <= 2 * num_sms)
             take(bm, bn, k, wm, wn, warp_k, stages, splits, budget / ceil_div(count, num_sms));
         else if (current > num_sms && m < side && side < n && e % side == 0 && grid(side, side, splits) < current)
@@ -498,287 +621,481 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
     return finish();
 }
 
-inline std::ostream& operator << (std::ostream& os, const MegaGateConfig& config) {
-    const auto& [sms, m, n, k, wm, wn, stages, smem] = config.gemm;
-    const auto& [smem_size, swizzle_mode, padding] = smem;
-    return os << "MegaGateConfig(block_m=" << m << ", block_n=" << n << ", block_k=" << k
-              << ", warp_m=" << wm << ", warp_n=" << wn << ", warp_k=" << config.warp_k
-              << ", num_split_k=" << config.num_split_k << ", aligned_experts=" << config.aligned_experts
-              << ", producers=" << config.producers << ", num_launch_sms=" << sms
-              << ", threads=" << config.threads() << ", num_stages=" << stages
-              << ", smem_size=" << smem_size << ", swizzle_mode=" << swizzle_mode
-              << ", padding=" << padding << ")";
-}
-
-struct MegaGateGemmChoice {
-    deep_gemm_bf16_common::ConfigResult tile;
-    int dense_stages;
-    bool from_lut;
-};
-
-struct MegaGateTaskConfig {
-    int num_split_k, full_row_tile, split_row_tile;
-    bool split_full_scores;
-};
-
-struct MegaGateProblem {
+// SM80 derives routing flags once and keeps the BF16 fallback alongside the selected tile.
+struct Sm80GateLayout {
     int tokens, hidden, experts, num_sms, topk;
-    bool allow_split_full_scores;
-    bool deterministic;
+    const mega_gate_layout::KernelArgs& args;
+    mega_gate_layout::ScoreFunc score;
+    const bool deterministic = heuristics_runtime->get_deterministic_algorithms();
+    const bool allow_split_full_scores = args.bias && !args.image_token_mask;
+    const bool use_sqrtsoftplus = score == mega_gate_layout::kSqrtSoftplusScore;
+    const bool unbiased = !args.bias && !args.image_token_mask, masked_no_bias = unbiased && args.mask;
+    const bool masked_softmax = masked_no_bias && score == mega_gate_layout::kSoftmaxScore;
+    const bool plain_softmax = unbiased && score == mega_gate_layout::kSoftmaxScore && !args.mask &&
+        !args.fix_routing_mask && !args.force_random && !args.routing.to_physical_map &&
+        !args.routing.unmapped_topk_idx && !args.routing.num_shared_experts;
 
-    int aligned_experts(int block_n = 128) const { return padded_experts_for_tile(experts, block_n); }
-};
-
-inline MegaGateGemmChoice get_mega_gate_bf16_choice(const MegaGateProblem& p, int splits) {
-    bool from_lut = false;
-    auto tile = deep_gemm_bf16_common::get_best_configs(p.tokens, p.experts, p.hidden / splits,
-        splits, p.num_sms, GemmType::Normal, 256, &from_lut);
-    return {tile, std::get<6>(tile), from_lut};
-}
-
-inline MegaGateTaskConfig select_task(const MegaGateProblem& p) {
-    const int aligned_experts = p.aligned_experts();
-    const int default_splits = p.deterministic ? 1 :
-        (ceil_div(p.tokens, 16) < 2 * p.num_sms and p.hidden >= 2048 ? 2 : 1);
-    constexpr int warp_size = 32, compact_candidates = 2 * warp_size;
-    const int gate_warps = aligned_experts / warp_size;
-    const int rows_per_warp = (32 + gate_warps - 1) / gate_warps;
-    const int values_per_lane = aligned_experts / warp_size;
-    const int routing_work = rows_per_warp * 2 * values_per_lane +
-        (rows_per_warp + 1) * 2 * p.topk + values_per_lane;
-    int full_row_tile = 16;
-    while (full_row_tile < 128 and (p.tokens + full_row_tile - 1) / full_row_tile > p.num_sms)
-        full_row_tile *= 2;
-    const bool short_split_grid = (p.tokens + 15) / 16 <= p.num_sms;
-    // Round split tiles to the MMA row granularity.
-    const int split_workers = std::max(1, p.num_sms / 2);
-    const int split_rows = (p.tokens + split_workers - 1) / split_workers;
-    const int split_row_tile = short_split_grid ? 32 : std::min((split_rows + 31) / 32 * 32, 128);
-    const bool split_full_scores = p.allow_split_full_scores and aligned_experts <= kMaxFullRowTileN and
-        routing_work <= warp_size + 2 * compact_candidates and !p.deterministic and
-        default_splits == 1 and aligned_experts > 2 * 128 and p.hidden >= 2048 and
-        p.hidden % 128 == 0 and int64_t((p.tokens + 15) / 16) * 4 >= int64_t(p.num_sms) * 3 and
-        (short_split_grid or int64_t((p.tokens + split_row_tile - 1) / split_row_tile) * 2 <= p.num_sms) and
-        // Wide tiles need enough K work to amortize their larger footprint.
-        (split_row_tile < 128 or p.hidden >= 16 * aligned_experts);
-    const int splits = split_full_scores ? 2 : default_splits;
-    return {splits, full_row_tile, split_row_tile, split_full_scores};
-}
-inline MegaGateGemmChoice select_gemm(const MegaGateProblem& p, int splits) {
-    auto choice = get_mega_gate_bf16_choice(p, splits);
-    const int bk = std::get<3>(choice.tile);
-    if (choice.from_lut &&
-        bk != 64 && bk != 128 && bk != 256 && bk != 512) {
-        auto tile = deep_gemm_bf16_common::get_adaptive_configs_bf16(
-            p.tokens, p.experts, p.hidden / splits, p.num_sms);
-        return {tile, std::get<6>(tile), false};
+    const TileGrid grid{tokens, experts};
+    int64_t ctas_per_cu(int bm, int bn, int sk) const { return ceil_div(grid(bm, bn, sk), int64_t(num_sms)); }
+    int token_slots(int bn, int sk, int resident = 1) const { return resident * num_sms / (sk * grid.expert_tiles(bn)); }
+    int rows_for_slots(int slots, int multiple = 16) const { return slots ? align(ceil_div(tokens, slots), multiple) : 0; }
+    int shared_bytes(int m, int n, int k, int st, int sk) const {
+        return std::get<0>(bf16::get_smem_config(st, hidden / sk, m, n, k));
     }
-    if (!p.deterministic and !choice.from_lut)
-        choice.tile = deep_gemm_bf16_common::get_adaptive_configs_bf16(
-            p.tokens, p.experts, p.hidden / splits, p.num_sms);
-    return choice;
-}
-inline MegaGateConfig select_layout(const MegaGateProblem& p, const MegaGateTaskConfig& task,
-                                    const MegaGateGemmChoice& base) {
-    namespace bf16 = deep_gemm_bf16_common;
-    const auto& hw = PpuHwParams::instance();
-    const int tokens = p.tokens, hidden = p.hidden, experts = p.experts, num_sms = p.num_sms;
-    const bool deterministic = p.deterministic, allow_split_full_scores = p.allow_split_full_scores;
-    constexpr int expert_group = 128, token_tile = 16;
-    const int e = p.aligned_experts(), full_m = task.full_row_tile, split_m = task.split_row_tile;
-    const bool full_split = task.split_full_scores;
-    int splits = task.num_split_k;
-    int sms, m, n, k, wm, wn, stages;
-    std::tuple<int, int, int> smem;
-    std::tie(sms, m, n, k, wm, wn, stages, smem) = base.tile;
-    stages = std::min(stages, 4);
-    const int base_warps = m / wm * (n / wn);
-    int warp_k = 1;
-    // Preserve the original padding budget for smaller routers.
-    const int max_padded_experts = std::max(e, kMaxFullRowTileN);
-    const auto expert_tiles = [&](int bn) { return p.aligned_experts(bn) / bn; };
-    const auto grid = [&](int bm, int bn, int sk) { return int64_t(ceil_div(tokens, bm)) * sk * expert_tiles(bn); };
-    auto layout = std::tie(m, n, k, wm, wn, warp_k, stages, splits);
-    auto take = make_tile_selector<80>(experts, max_padded_experts, hidden, hw.max_threads_per_cta, layout);
-    [&] {
-        if (deterministic) { m = wm = wn = 16; n = 128; k = 64; stages = 2; return; }
-        if (splits == 1 && e <= kMaxFullRowTileN && e > 2 * expert_group && hidden >= 2048 &&
-            int64_t(ceil_div(tokens, token_tile)) * 4 >= int64_t(num_sms) * 3) {
-            if (expert_tiles(n) == 1 && try_full_row_bf16(base.tile, p.aligned_experts(n), full_m,
-                                                       splits, stages, take)) return;
-            m = full_m; n = e; k = 64; wm = m <= 32 ? m : m / 2; wn = m == 16 ? 32 : e / 8; stages = 3; return;
+
+    // Large grids split K only when full-row routing fits in one wave.
+    int full_split_rows() const {
+        if (!allow_split_full_scores || e <= 2 * group || e > kMaxFullRowTileN) return 0;
+        const int values = e / 32, r = ceil_div(32, values), m = rows_for_slots(num_sms / 2, 32);
+        const int work = (2 * r + 1) * values + 2 * (r + 1) * topk;
+        return work <= 5 * 32 && (m < group || (m == group && hidden >= 16 * e)) ? m : 0;
+    }
+
+    struct Tile { int m, n, k, wm, wn, wk, stages, splits; };
+    bf16::ConfigResult dense{};
+    const PpuHwParams& hw = PpuHwParams::instance();
+    const int e = align(experts, group), rows = ceil_div(tokens, num_sms);
+    const int quarter_sms = num_sms / 4, quarter_rows = rows_for_slots(quarter_sms), narrow = std::max(64, e / 4);
+    const bool padded = e > experts, full_sqrt = use_sqrtsoftplus && !padded;
+    Tile best{};
+    bool trim_padding = false;
+    int wave_m(int n, int sk, int blocks = 1) const { return rows_for_slots(token_slots(n, sk, blocks)); }
+
+    enum class Partition { Exact, Balanced, Trimmed };
+    bool consider(Tile t, int resident = 0, Partition mode = Partition::Exact, int wave_limit = 0) {
+        auto& [m, n, k, wm, wn, wk, st, sk] = t;
+        // Trim only the MMA width. Routing and FP32 scores keep the aligned row stride.
+        const int width = mode == Partition::Trimmed ? experts : n;
+        int bytes = std::get<0>(checked_tile_smem<80>(hidden, m, width, k, wm, wn, wk, st, sk));
+        if (!bytes || (mode != Partition::Balanced && (hidden / k) % sk)) return false;
+        const int aligned_n = padded_experts_for_tile(experts, n), groups = aligned_n / n;
+        if (aligned_n > std::max(e, kMaxFullRowTileN)) return false;
+        if (sk == 1 && groups == 1) bytes = std::max(bytes, 4 * m * n);
+        const int warps = (m / wm) * (width / wn) * wk;
+        const int blocks = std::min(hw.tsm_per_cu / bytes, hw.max_warps_per_cu / warps);
+        const int64_t producers = groups * sk;
+        if (wave_limit && ceil_div(tokens, m) * producers > int64_t(num_sms) * std::min(blocks, wave_limit)) return false;
+        if (blocks < std::max(resident, 1) || (resident && producers > int64_t(blocks) * num_sms)) return false;
+        best = t;
+        trim_padding = mode == Partition::Trimmed;
+        return true;
+    }
+
+    static Tile bk64(int m, int n, int sk, int wm = 32, int wn = 32, int stages = 0) {
+        return {m, n, 64, wm, wn, 1, stages ? stages : (sk == 1 ? 3 : 2), sk};
+    }
+    static Tile bk128(int m, int n, int sk, int wm = 32, int wn = 32, int stages = 3) {
+        return {m, n, 128, wm, wn, 2, stages, sk};
+    }
+    bool fits_wave(Tile t, int limit = 0, Partition mode = Partition::Exact) {
+        return consider(t, 0, mode, limit ? limit : hw.max_warps_per_cu);
+    }
+    bool balanced_wave(Tile t, int limit = 0) { return fits_wave(t, limit, Partition::Balanced); }
+    bool reserve_wave(Tile t, int slots, Partition mode = Partition::Exact) { return consider(t, slots, mode, slots); }
+
+    void base(int sk) {
+        auto [m, n, k, wm, wn, st] = normalize_dense_tile<80>(tokens, hidden, experts, num_sms, sk, dense);
+        if (m / wm * (n / wn) * 32 > hw.max_threads_per_cta) m = wm;
+        if (!consider({m, n, k, wm, wn, 1, st, sk})) consider(bk64(16, group, 1, 16, 16, 2));
+    }
+    // For a narrow expert row, trade K slices for M as the grid fills.
+    bool narrow_rows() {
+        const int m = quarter_rows;
+        if (m <= 64 || hidden < 2048 || hidden % 512) return false;
+        const int wm = std::gcd(m, 32);
+        if (m <= 96) return fits_wave(bk64(64, 64, 8, 16, 32, 3), 5) || consider(bk128(m, 64, 4, wm, 512 / wm), 2);
+        if (m <= group) {
+            const int st = shared_bytes(group, e, 128, 4, 4) > hw.tsm_per_cu ? 3 : 4;
+            if (masked_no_bias && fits_wave(bk64(64, 64, 5, 16, 32, 3), 5)) return true;
+            return fits_wave(bk64(112, 64, 8, 16), 4) || consider(bk128(group, e, 4, 32, 32, st), 1);
         }
-        if (splits == 2 && hidden >= 2048) {
-            int sk = splits, bm = grid(16, 32, splits) > num_sms && tokens > 16 ? 32 : 16;
-            const int slots = num_sms / (4 * expert_tiles(32));
-            if (4 * expert_tiles(32) < num_sms && slots > 0 && hidden % 1024 == 0 && hidden / 4 >= 768 &&
-                align(ceil_div(tokens, slots), 16) <= std::min(m, 32)) sk = 4, bm = align(ceil_div(tokens, slots), 16);
-            int bn = std::max(32, align(ceil_div(ceil_div(tokens, bm) * sk * e, num_sms), 16)); const int max_bn = std::max(expert_group / 2, e / 4);
-            while (bn <= max_bn && e % bn) bn += 16;
-            if (bn <= max_bn && bn > 32 && bn % 32 == 0 && grid(bm, bn, sk) < ceil_div(num_sms, 2) + sk * expert_tiles(bn) && e % (bn / 2) == 0) bn /= 2;
-            int bk = k, st = std::clamp(stages + (bm < m), 2, 3);
-            const int budget = hw.tsm_per_cu / (grid(bm, bn, sk) > num_sms ? 2 : 1);
-            while (grid(bm, bn, sk) <= num_sms && bk < 512 && hidden % (sk * bk * 2) == 0 && hidden / sk / (bk * 2) >= 2 * st &&
-                   bk / 64 < std::min(8, bm / 4) && std::get<0>(bf16::get_smem_config(st, hidden / sk, bm, bn, bk * 2)) <= budget) bk *= 2;
-            bk = fit_bf16_block_k(bk, bm, bn, hidden, sk, st, budget);
-            if (bn <= max_bn && grid(bm, bn, sk) <= num_sms + sk * expert_tiles(bn) && take(bm, bn, bk, bm, 16, std::clamp(bk / 64, 1, std::min(8, bm / 4)), st, sk, budget)) return;
-        }
-        if (full_split && n < e && k > 64 && grid(m, n, splits) <= num_sms &&
-            take(m, n, k, wm, wn, std::min(2, k / 64), 2, splits, hw.tsm_per_cu)) return;
-        if (full_split) return select_split_row(base.tile, tokens, num_sms, p.aligned_experts(n), e, split_m, take, layout);
-        if (splits == 1 && e == expert_group && grid(token_tile, expert_group, 1) < int64_t(num_sms) * 8) {
-            m = std::max(token_tile, align(ceil_div(tokens, num_sms), token_tile)); n = e; k = hidden % 128 == 0 ? 128 : 64;
-            wm = 16; wn = 32; stages = hidden / k >= 3 ? 3 : 2; return;
-        }
-        std::tie(m, n, k, wm, wn, stages) = normalize_dense_tile<80>(tokens, hidden, experts, num_sms, splits, base.tile);
-    }();
-    // Compare resident producer layouts using work, occupancy, and split reduction.
-    if (!deterministic && splits == 2 && warp_k <= 2) {
-        const auto cost = [&](const MegaGateConfig& c) {
-            const auto& [cs, cm, cn, ck, cwm, cwn, st, unused] = c.gemm;
-            const int we = deep_gemm_adaptive::WE_PER_CU, warps = c.threads() / 32;
-            const int ce = p.aligned_experts(cn);
-            const int producers = c.num_split_k * expert_tiles(cn);
-            const int waves = ceil_div(ceil_div(tokens, cm) * producers, num_sms);
-            const double depth = double(hidden) / c.num_split_k;
-            const double compute = double(cm) * cn * depth * ceil_div(warps, we) * we / warps / 96;
-            const double reads = (cm + cn) * depth * std::max(1.0, 2.0 * we / (warps * (st - 1)));
-            const double warp_reads = double(cm) * cn * depth * (1.0 / cwm + 1.0 / cwn) / we;
-            const double routing = double(cm) * waves / producers *
-                (4.0 * ce * c.num_split_k + 2.0 * p.topk * c.num_split_k +
-                 (ce + p.topk) * (c.num_split_k - 1));
-            return waves * (std::max(compute, reads) + warp_reads +
-                   2.0 * (c.warp_k - 1) * cm * cn / we) + routing;
-        };
-        const MegaGateConfig original{{sms,m,n,k,wm,wn,stages,smem},splits,warp_k,p.aligned_experts(n),0};
-        const int wide_n = std::gcd(e, 128), narrow_n = std::max(64, e / 4), wide_slots = num_sms / (splits * expert_tiles(wide_n)), narrow_slots = num_sms / (splits * expert_tiles(narrow_n));
-        const auto padded = [&](int slots) { const int rows = align(ceil_div(tokens, slots), 16); return ceil_div(tokens, rows) * rows; };
-        const int bn = wide_slots && ceil_div(tokens, wide_slots) * 2 >= wide_n && (!narrow_slots || padded(wide_slots) <= padded(narrow_slots)) ? wide_n : narrow_n, groups = expert_tiles(bn);
-        bool selected = false;
-        if (p.aligned_experts(bn) <= max_padded_experts) for (int resident : {2, 1}) {
-            const int sk = 2 * resident, producers = sk * groups;
-            const int slots = num_sms / producers * resident;
-            int bk = std::min(std::max(128, std::get<3>(base.tile)), 256 / resident);
-            const int st = std::clamp(std::get<6>(base.tile) + 1, 2, 3);
-            if (!slots) continue;
-            const int bm = align(ceil_div(tokens, slots), 16);
-            const int bwm = resident == 2 && bm % 32 == 0 ? bm / 2 : std::gcd(bm, 32);
-            bk = fit_bf16_block_k(bk, bm, bn, hidden, sk, st, hw.tsm_per_cu / resident);
-            if (bk < 128 || hidden % (sk * bk) || hidden / sk / bk < 2 * st) continue;
-            const int wk = resident == 1 && groups < 4 && bn < bk && bm / bwm * (bn / 16) > 2 * deep_gemm_adaptive::WE_PER_CU ? 1 : bk / 64;
-            if (bm > 512 || bwm > 256) continue;
-            const auto bs = bf16::get_smem_config(st, hidden / sk, bm, bn, bk);
-            if (int64_t(std::get<0>(bs)) * resident > hw.tsm_per_cu) continue;
-            if (resident == 1 && wk <= warp_k && (groups < 4 ? grid(bm, bn, sk) >= grid(m, n, splits) :
-                std::min<int64_t>(grid(bm, bn, sk), num_sms) <= std::min<int64_t>(grid(m, n, splits), num_sms))) continue;
-            for (int bwn = 16; bwn <= std::min(bn, 128); bwn += 16) {
-                if (bn % bwn) continue;
-                const int warps = bm / bwm * (bn / bwn) * wk, threads = warps * 32;
-                const int allocated = ceil_div(warps, deep_gemm_adaptive::WE_PER_CU) * deep_gemm_adaptive::WE_PER_CU * resident;
-                const int regs = bwm * bwn / 32 + (bwm + bwn) * (bk / wk) / 64 + 24;
-                if (warps < deep_gemm_adaptive::WE_PER_CU || warps > std::max((bm >= bn ? 4 : 3) * deep_gemm_adaptive::WE_PER_CU, ceil_div(bm, producers)) || threads > hw.max_threads_per_cta ||
-                    warps * resident > hw.max_warps_per_cu || regs > std::min(256, hw.total_vreg_per_cu / allocated)) continue;
-                const MegaGateConfig c{{num_sms,bm,bn,bk,bwm,bwn,st,bs},sk,wk,p.aligned_experts(bn),0};
-                if (resident == 2 && cost(c) >= cost(original)) break;
-                if (take(bm,bn,bk,bwm,bwn,wk,st,sk,hw.tsm_per_cu)) { selected = true; break; }
+        if ((m <= 144 && consider(bk128(144, e, 4, 48), 1)) || fits_wave(bk64(96, 64, 8), 6)) return true;
+        // Trade the second expert group for a deeper full-row split while it fits.
+        const bool split_sqrt = allow_split_full_scores && use_sqrtsoftplus;
+        if (split_sqrt && fits_wave(bk64(64, e, 5, 32, 32, 3), 3)) return true;
+        if (ctas_per_cu(64, 64, 4) <= 5) return consider(bk64(64, 64, 4, 16, 32, 3), 5);
+        if (fits_wave(bk64(64, e, 4, 32, 32, 3), 3)) return true;
+
+        // Keep two K producers while the full row still fits in one wave.
+        const int sk = ctas_per_cu(192, e, 2) == 1 ? 2 : 1, height = wave_m(e, sk);
+        if (height <= 96) return consider({96, e, 128, 16, 32, 1, 3, sk}, 1);
+        if (height <= 144) return consider(height > group ? bk128(144, e, sk, 48) : bk128(group, e, sk, 32, 32, 4), 1);
+        // Larger rows can merge K inside a single CTA.
+        if (split_sqrt && sk == 2 && fits_wave(bk128(96, e, 1, 32, 32, 4), 1)) return true;
+        return sk == 2 && consider({align(height, 32), e, 128, 32, 32, 1, 3, sk}, 1);
+    }
+    // Fill one wave with K producers, increasing BM only when the smaller tiles no longer fit.
+    bool producer_wave() {
+        const int groups = e / group, sk = num_sms / groups;
+        if (sk < 2 || hidden < 256 * sk) return false;
+        // Two narrow producers per CU replace warp-K reduction. Taller tiles need longer K partitions.
+        const bool narrow_grid = narrow % 64 && hidden % 512 == 0;
+        const int height = align(tokens, 16), splits = token_slots(narrow, 1, 2);
+        if (narrow_grid && height < group && splits > 1) {
+            // At four BK128 steps per split, square tiles favor more warps and a shorter BK.
+            if (height >= 32 && hidden == splits * 4 * 128) {
+                const int bm = height <= 64 ? next_power_of_two(height) : height;
+                const int wn = height > narrow ? narrow / 2 : 32;
+                const Tile t = height == narrow ? bk64(bm, narrow, splits, 16, wn, 3)
+                                                : Tile{bm, narrow, 128, 16, wn, 1, 2, splits};
+                if (fits_wave(t, 2)) return true;
             }
-            if (selected) break;
+            if (hidden >= splits * (height > narrow ? 640 : 384)) {
+                const int wm = height == narrow ? 48 : 16;
+                const int wn = height > narrow ? narrow / 2 : (height <= 32 || height == narrow ? 16 : 32);
+                if (balanced_wave(bk64(height, narrow, splits, wm, wn, 4), 2)) return true;
+            }
+        }
+        const int blocks = ctas_per_cu(32, group, sk);
+        if (e == group && balanced_wave({16, 64, 128, 16, 16, 1, 4, sk / 2}, 1)) return true;
+        if (e == 2 * group && blocks <= 2 && balanced_wave({32, group, 128, 16, 32, 1, 5 - blocks, sk})) return true;
+        // Four BK64 steps per producer fill a second CTA slot without a warp-K merge.
+        if (!masked_softmax && hidden == 2 * sk * 4 * 64 && fits_wave(bk64(16, group, 2 * sk, 16, 16, 4), 2)) return true;
+        if (grid(16, group, sk) <= num_sms) return false;
+        if (num_sms % groups == 0 && hidden < 1024 * sk) {
+            if (blocks == 3 && e == group && balanced_wave({32, 64, 128, 16, 16, 1, 3, sk / 2})) return true;
+            if (blocks == 3 && e == 2 * group && balanced_wave(bk64(32, group, sk, 16, 32, 4))) return true;
+            for (int m : {16, 32}) if (fits_wave({m, group, 128, 16, m, 1, 2, sk})) return true;
+            for (auto [m, wm, wn] : {std::tuple{32, 16, 32}, {48, 16, 32}, {64, 32, 32}, {80, 80, 16}, {group, 32, 32}})
+                if ((m == 32 || e == 2 * group) && balanced_wave(bk64(m, group, sk, wm, wn, 3))) return true;
+            return false;
+        }
+        if (!narrow_grid || quarter_sms < 2 || num_sms % 4 || (padded && ctas_per_cu(16, 64, 4) <= 4)) return false;
+        if (balanced_wave(bk128(32, narrow, quarter_sms, 32, 16), 2) ||
+            balanced_wave({80, narrow, 128, 16, 32, 1, 4, quarter_sms}, 1)) return true;
+        if (padded && balanced_wave(bk128(64, narrow, quarter_sms), 2)) return true;
+        return ctas_per_cu(64, narrow, quarter_sms) > 2 && balanced_wave(bk64(48, group, sk, 16, 32, 3), 3);
+    }
+
+    void grouped(int split_m) {
+        if (producer_wave()) return;
+        if (hidden % 1024 == 0 && e == group) {
+            const int slices = num_sms / 2, blocks = ctas_per_cu(64, 64, slices);
+            if (blocks >= 4 && reserve_wave(bk64(48, 64, 8, 16, 32, 4), 4)) return;
+            if (blocks >= 6 && fits_wave(bk64(48, 64, 8, 16, 32, 3), 6)) return;
+            if (slices > 1 && blocks > 1 && blocks < 8 && hidden / slices >= 512 &&
+                consider(bk64(64, 64, slices, 16, 32, blocks < 4 ? 4 : blocks < 6 ? 3 : 2), blocks)) return;
+            if (narrow_rows()) return;
+        }
+        if (fits_wave({16, 32, 256, 16, 16, 4, 3, 2}, 2)) return;
+        if (e >= 2 * group) {
+            const int m = rows_for_slots(2), wm = std::gcd(m, 32), n = narrow;
+            if (n % 64 && padded && quarter_rows && quarter_rows <= n / 2 && grid(quarter_rows, n, 2) == 2 * num_sms &&
+                consider(bk128(quarter_rows, n, 2, 32, 16), 2)) return;
+            if (n % 64 && m <= 64 && fits_wave(bk128(m, n, full_sqrt ? quarter_sms : 4, wm), 2)) return;
+            if (n % 64 && full_sqrt && quarter_sms && hidden / quarter_sms >= 1024 && hidden % (128 * quarter_sms) == 0) {
+                if (m <= group) {
+                    if (fits_wave({3 * n / 2, n, 128, 16, 32, 1, 4, quarter_sms}, 1)) return;
+                    if (m / wm > n / 16 && consider(bk64(align(tokens, 32), 64, 2 * quarter_sms), 3)) return;
+                    const int wn = m > n / 2 && m != n ? n / 2 : 32;
+                    if (m > n && consider(bk64(m, n, 2 * quarter_sms, wm, wn), 4)) return;
+                    if (consider(bk64(m, e / 2, 2 * quarter_sms, wm, wn, 3), 2)) return;
+                }
+                if (align(tokens, n) < align(tokens, 64) && reserve_wave(bk64(n, n, 8), 5)) return;
+                if (reserve_wave(bk64(64, e / 2, 8), 4)) return;
+            }
+            if (masked_softmax && n == group && quarter_rows > 32 &&
+                fits_wave(bk64(64, n, num_sms / (e / n)), 4)) return;
+            if (n == group && (fits_wave(bk64(32, n, 4, 16, 32, quarter_rows <= 32 ? 3 : 2)) ||
+                               fits_wave(bk64(48, n, 4, 16), 4) || fits_wave(bk64(64, n, 4), masked_softmax ? 4 : 0))) return;
+            if (hidden % 1024 == 0 && !use_sqrtsoftplus && e < 4 * group) {
+                const int slices = hidden / 1024;
+                if (n % 64 && slices > 4 && m <= n && fits_wave(bk64(m, n, slices, wm, m == n ? 32 : n / 2, 3), 3)) return;
+                if (grid(48, group, slices) == 3 * num_sms && padded && fits_wave(bk64(48, e, 2*slices, 48))) return;
+                const auto blocks = ctas_per_cu(64, group, 8);
+                if (masked_no_bias && blocks > 4 &&
+                    (balanced_wave(bk64(64, group, 5, 32, 32, 3), 3) || balanced_wave(bk64(96, group, 6, 48, 32, 3), 3))) return;
+                if (fits_wave(bk64(64, group, 8, 32, 32, blocks <= 3 ? 3 : 2), 5)) return;
+                if (align(tokens, n) < align(tokens, 64) && reserve_wave(bk64(n, n, 8), 5)) return;
+            }
+        }
+        if (narrow % 64 && fits_wave(bk128(64, narrow, 2), 2)) return;
+        if (e == 4 * group) {
+            if (masked_softmax && compact_split()) return;
+            if (quarter_rows <= 96 && fits_wave(quarter_rows == 80 ? bk64(80, group, 4, 16, 64) : bk64(96, group, 4), 4)) return;
+            if (masked_softmax) return;  // Already tried compact_split(), and unbiased routing has no split_m.
+            if (split_m && fits_wave(bk64(64, e / 2, 2, 32, 64), 3)) return;
+        }
+        if (split_m && consider(bk64(split_m, e, 2, 32, e / 8, 3))) return;
+        compact_split();
+    }
+
+    bool resident_groups() {
+        const int n = e / 2, m = quarter_rows;
+        if (hidden < 2048 || hidden % 256 || m <= 64 || n < group || n > 3 * group / 2) return false;
+        const bool bias_only = allow_split_full_scores && !use_sqrtsoftplus;
+        if (bias_only && n == group) {
+            if (fits_wave(bk64(64, group, 8), 5) || fits_wave(bk64(96, group, 6, 48), 4) ||
+                fits_wave(bk64(96, group, 3, 48), 4)) return true;
+            if (m > 96) return fits_wave(bk64(64, group, 4), 4) ||
+                               fits_wave(bk64(96, group, 4, 48), 3) || compact_split();
+        }
+        if (bias_only && m > 96) {
+            // Extra K producers help until full rows occupy most of the CUs.
+            const bool sparse_rows = !padded && 5 * grid(64, e, 1) <= 4 * num_sms;
+            if (fits_wave(bk64(96, group, 4, 48), 4) || balanced_wave(bk64(64, n, 3, 32, 48), 3) ||
+                (padded && experts % narrow == 0 && balanced_wave(bk64(narrow, narrow, 3), 5)) ||
+                balanced_wave(padded ? bk64(group, group, 3, 64) : bk64(group, group, 3, 32, 64), 3) ||
+                fits_wave(bk64(96, group, 2, 48), sparse_rows ? 4 : 3)) return true;
+            if (fits_wave(padded ? bk128(64, e, 1, 32, 48, 2) : bk64(64, e, 1, 32, 48, 4), 1)) return true;
+            // Size a full row for the fewest waves. Keep the padded Top-k stride.
+            constexpr int max_full_rows = 160;
+            const int waves = ceil_div(rows, max_full_rows), height = align(ceil_div(rows, waves), 16);
+            // Spread unpadded rows across short grids instead of leaving a sparse last wave.
+            if (!padded && waves > 1 && waves <= 3) {
+                // Two CTAs per CU can cover more rows without a warp-K reduction.
+                const int bm = rows_for_slots(waves * token_slots(group, 1, 2), 32);
+                if (bm && bm <= max_full_rows && (bm == group || height % 32) &&
+                    consider(bk64(bm, group, 1, bm / 2), 2)) return true;
+                if (packed_wave(height, e)) return true;
+            }
+            if (padded && experts % 48 == 0 && waves <= 2) {
+                const int bm = height <= 96 ? height : align(height, 32);
+                // At 96 rows one padded wave already fits. Trim it for repeated waves.
+                if (bm == 96 && waves == 1) return packed_wave(bm, e);
+                const int wm = bm == 80 ? 16 : 32, wn = bm == 96 ? 32 : 48;
+                if (consider({bm, e, 128, wm, wn, 1, 2, 1}, 0, Partition::Trimmed)) return true;
+            }
+            if (padded && experts % 32 == 0 && fits_wave(bk64(80, e, 1, 80, 16), 1)) {
+                trim_padding = true;
+                return true;
+            }
+            return fits_wave(bk64(align(rows, 32), e, 1), 1);
+        }
+        if (m <= 96) {
+            const bool overflow = ctas_per_cu(96, group, quarter_sms) > 3;
+            if (padded && overflow && fits_wave(bk64(96, group, 4, 48, 32, 3), 3)) return true;
+            if (n == group && ctas_per_cu(64, group, 8) <= 5) return false;
+            if (n == group || m == 96 || (!full_sqrt && overflow)) return consider(bk128(96, n, 2, 32, n / 4, n == group ? 4 : 3), 1);
+            if (full_sqrt) {
+                const int h = wave_m(narrow, quarter_sms, 3);
+                if (h > narrow && h < group && consider(bk64(h, narrow, quarter_sms, 16, narrow / 2, 3), 3)) return true;
+                const int bm = rows_for_slots(2);
+                if (bm < n && consider(bk64(bm, narrow / 2, quarter_sms, 16, narrow / 2), 4)) return true;
+                return consider(bk64(m, narrow, 4, 16, narrow / 2), 4);
+            }
+            return balanced_wave(bk64(96, group, quarter_sms, 48, 32, padded ? 3 : 2), 3);
+        }
+        const int tail = (tokens - 1) % 96 + 1;
+        if (m <= group && tail <= (use_sqrtsoftplus ? 32 : 64) &&
+            fits_wave(bk64(96, group, 12 / (e / group), 48), 4)) return true;
+        if (n == group && m <= group && balanced_wave(bk64(96, group, quarter_sms, 48, 32, 3), 3)) return true;
+        if (n > group) {
+            if (m > group && balanced_wave(bk64(64, group, 3), 5)) return true;
+            if (use_sqrtsoftplus && fits_wave(bk64(112, n / 2, 4, 16, 48), 4)) return true;
+            if (fits_wave(bk64(64, group, 4), 5)) return true;
+            if (masked_no_bias && padded && balanced_wave(bk64(group, group, 3, 64), 3)) return true;
+            if (m > group && padded && reserve_wave(bk64(n / 2, n / 2, 3), 5, Partition::Balanced)) return true;
+            if (m > group) return fits_wave(bk64(144, n, 4, 48, 48, 3), 2) ||
+                                  reserve_wave(bk64(group, group, 3, 64), 3, Partition::Balanced);
+        }
+        if (m <= 144) return consider(bk128(std::max(group, m), n, 2, m > group ? 48 : 32, n / 4), 1);
+        if (tail <= 64 && (tokens - 1) / 96 * 4 * grid.expert_tiles(n) <= 3 * num_sms && fits_wave(bk64(96, n, 4, 48), 4)) return true;
+        return fits_wave(bk128(160, n, 2, 32, 64), 1) || fits_wave(bk64(96, n, 3, 48), 4);
+    }
+
+    bool compact_split() {
+        const int n = e <= 2 * group ? 64 : group, limit = (plain_softmax ? 5 : 4) * group / n;
+        const bool widen = e == 4 * group;
+        // Prefer a deeper pipeline while all producer groups fit in one wave.
+        if (widen && masked_softmax) {
+            for (int m : {64, 96})
+                if (fits_wave(bk64(m, n, 2, 32, 32, 3), 3) || fits_wave(bk64(m, n, 2, m / 2), limit)) return true;
+            return fits_wave(bk64(64, e, 1), 1);
+        }
+        if (widen && ctas_per_cu(64, n, 2) > 5 && fits_wave(bk64(64, e / 2, 2, 32, 64), 3)) return true;
+        if (fits_wave(bk64(64, n, 2), widen ? 5 : limit)) return true;
+        // The taller tile needs a spare slot for its tail.
+        return grid(96, n, 2) < int64_t(limit) * num_sms && fits_wave(bk64(96, n, 2, 48));
+    }
+
+    // Odd multiples of 16 use one warp along M and fan out over N and K.
+    bool packed_wave(int m, int n) {
+        if (m < 64 || m > group) return false;
+        if (experts < n && m > 96) m = align(m, 32);
+        if (m % 32) return consider(bk128(m, n, 1, m, 32, 2), 1) || (m > 96 && consider(bk64(m, n, 1, m, 16), 1));
+        if (n != e || (use_sqrtsoftplus && m == 96)) return false;
+        return consider({m, n, 128, 32, 48, m == 64 ? 2 : 1, 2, 1}, 1);
+    }
+
+    void full_rows() {
+        const bool aligned_k = hidden % 128 == 0;
+        const int height = align(rows, 16);
+        const bool try_split = hidden >= 2048 && e >= 2 * group;
+        if (try_split && compact_split()) return;
+        if (try_split && e > 2 * group) return wide_rows(aligned_k, height);
+        if (aligned_k && e == group) {
+            if (narrow_rows()) return;
+            if ((rows >= group && rows <= 192) || rows > 512) {
+                if (align(rows, 288) < align(rows, 192) && consider(bk64(288, e, 1, 48))) return;
+                if (consider({rows <= 160 ? 160 : 192, e, 128, 32, 32, 1, 3, 1})) return;
+            }
+        } else if (aligned_k && e == 2 * group && rows > 64 && rows <= 144) {
+            const int bm = rows > 96 && rows <= group ? group : height;
+            if (consider(bm > group ? bk64(bm, e, 1, 48) :
+                Tile{bm, e, 128, std::gcd(bm, 32), bm == 80 ? 64 : 32, 1, bm % 32 ? 3 : 2, 1})) return;
+        }
+        base(1);
+        if (best.n != e || best.wm * best.wn <= 4096 || best.m < 3 * best.wm || rows <= best.m) return;
+        // Compare load and compute per wave for two M warps and 32-wide N warps.
+        double cost = 1e30;
+        const int min_m = 2 * best.wm;
+        for (int m = std::min(256, best.m / 32 * 32); m >= min_m; m -= 32) {
+            const double work = ceil_div(rows, m) * (std::max(m * e / 96., double(m + e)) + e * (2 + m / 32.) / 8);
+            if (work < cost && consider({m, e, best.k, m / 2, 32, 1, best.stages, 1})) cost = work;
         }
     }
-    if (!deterministic && splits > 1 && warp_k == 1 && grid(m, n, splits) > num_sms) {
-        const int slots = num_sms / (splits * expert_tiles(n)), bk = std::max(64, k / 2);
-        if (slots) { const int bm = align(ceil_div(tokens, slots), 16), bwm = std::gcd(bm, wm);
-            if (bm > m && bm <= 512) take(bm, n, bk, bwm, wn, 1, std::min(4, stages * k / bk), splits, hw.tsm_per_cu); }
-    }
-    if (m / wm * (n / wn) * warp_k * 32 > hw.max_threads_per_cta) m = wm;
-    if (splits > 1 && grid(m, n, splits) <= num_sms)
-        while (stages < (warp_k > 2 ? 4 : std::min(4, std::max(base.dense_stages, std::get<6>(base.tile)))) && hidden / splits / k >= (warp_k > 2 ? 2 : 1) * (stages + 1) &&
-               std::get<0>(bf16::get_smem_config(stages + 1, hidden / splits, m, n, k)) <= hw.tsm_per_cu) ++stages;
-    if (splits == 1 && expert_tiles(n) == 1)
-        while (stages < 4 && hidden / k >= stages + 1 &&
-               std::get<0>(bf16::get_smem_config(stages + 1, hidden, m, n, k)) <= m * n * 4) ++stages;
-    return {{sms, m, n, k, wm, wn, stages, smem}, splits, warp_k, p.aligned_experts(n), 0};
-}
 
-template <int Sm>
-inline void finalize_mega_gate_resources(MegaGateConfig& config, int tokens, int hidden,
-        int experts, int num_sms, bool deterministic) {
-    namespace bf16 = deep_gemm_bf16_common;
-    const auto& hw = PpuHwParams::instance();
-    const int splits = config.num_split_k, warp_k = config.warp_k;
-    auto& [sms, m, n, k, wm, wn, stages, smem] = config.gemm;
-    DG_HOST_ASSERT(m >= 16 and m <= 512 and m % 16 == 0);
-    DG_HOST_ASSERT(n >= 16 and n <= (Sm == 89 ? mega_gate_layout::kMaxRoutedExperts : kMaxFullRowTileN) and n % 16 == 0);
-    DG_HOST_ASSERT((Sm == 89 and k == 32) or k == 64 or k == 128 or k == 256 or k == 512);
-    DG_HOST_ASSERT(warp_k == 1 or warp_k == 2 or warp_k == 4 or warp_k == 8);
-    DG_HOST_ASSERT(wm >= 16 and wm <= 256 and wm % 16 == 0 and m % wm == 0);
-    DG_HOST_ASSERT(wn >= 16 and wn <= 128 and wn % 16 == 0 and n % wn == 0);
-    // Each BF16 warp-K slice starts on a complete 128-byte swizzle tile
-    // (or the whole K tile when it is narrower).
-    DG_HOST_ASSERT(k % (warp_k * std::min(k, 64)) == 0);
-    if constexpr (Sm == 80) DG_HOST_ASSERT((warp_k - 1) * m * n * 4 <= stages * (m + n) * k * 2);
-    DG_HOST_ASSERT(!deterministic or warp_k == 1);
-    DG_HOST_ASSERT(stages >= 2 and stages <= 4);
-    DG_HOST_ASSERT(hidden % (k * splits) == 0);
-    const int padded_experts = padded_experts_for_tile(experts, n);
-    DG_HOST_ASSERT(padded_experts <= mega_gate_layout::kMaxRoutedExperts);
-    const int producers = splits * (padded_experts / n);
-    sms = std::min<int64_t>(num_sms, int64_t((tokens + m - 1) / m) * producers);
-
-    // Reuse BF16's resource calculation, then account for FP32 score storage.
-    smem = bf16::get_smem_config(stages, hidden / splits, m, n, k);
-    if constexpr (Sm == 89) {
-        if (splits > 1 && padded_experts == mega_gate_layout::kExpertAlignment && stages > 2) {
-            const auto shorter = bf16::get_smem_config(2, hidden / splits, m, n, k);
-            const int needed = ceil_div(ceil_div(tokens, m) * producers, num_sms);
-            if (int64_t(std::get<0>(smem)) * needed > hw.tsm_per_cu && int64_t(std::get<0>(shorter)) * needed <= hw.tsm_per_cu)
-                stages = 2, smem = shorter;
+    void wide_rows(bool aligned_k, int height) {
+        if (aligned_k && rows > 64 && !padded) {
+            if (!use_sqrtsoftplus && reserve_wave(bk64(224, group, 2, 112), 2)) return;
+            if (full_sqrt && (reserve_wave(bk64(144, group, 2, 48), 3) ||
+                              reserve_wave(bk64(group, group, 2, 64), 4))) return;
         }
+        if (aligned_k && packed_wave(height, e)) return;
+        const int m = next_power_of_two(std::clamp(rows, 16, group)), wn = e / 8;
+        const auto& [sms, bm, bn, bk, wm, warp_n, st, smem] = dense;
+        const int fit = std::min(bm, hw.tsm_per_cu / (e * 4)) / wm * wm, packed = group - 16;
+        // Pack two short waves with the same warp-K layout as a single wave.
+        if (aligned_k && full_sqrt && align(ceil_div(rows, 2), 16) == packed && packed_wave(packed, e)) return;
+        if (bn == e && fit > m) {
+            if (aligned_k && full_sqrt && fit == 144 && m == group) {
+                // Avoid an extra wave when only a single tail CTA remains.
+                const int waves = ceil_div(rows, fit), small_waves = ceil_div(rows, m);
+                const auto tail = tokens - int64_t(waves - 1) * num_sms * fit;
+                if (waves > 2 && (small_waves == waves || tail > fit) &&
+                    109LL * small_waves < 119LL * waves && consider(bk64(m, e, 1, 32, wn))) return;
+            }
+            const int h = use_sqrtsoftplus && rows <= 2 * fit ? align(ceil_div(rows, ceil_div(rows, fit)), 32) : fit;
+            const int width = fit < bm && warp_n % 32 == 0 ? warp_n / 2 : warp_n;
+            if (consider({std::min(h, fit), e, bk, h < fit ? h / 2 : wm, width, 1, std::min(4, st), 1})) return;
+        }
+        const int waves = ceil_div(rows, m);
+        if (e >= 4 * group) {
+            if (rows <= 64 && consider(bk64(height, e, 1, rows <= 48 ? 48 : 32))) return;
+            // A full row avoids the global score merge once there is enough M parallelism.
+            if (allow_split_full_scores && !use_sqrtsoftplus && rows > m && consider(bk64(m, e, 1, m / 2, 32, 2))) return;
+            if (!use_sqrtsoftplus && ceil_div(tokens, m) >= num_sms && consider(bk64(m, group, 1))) return;
+            if (rows <= 3 * m / 4) {
+                if (reserve_wave(bk64(144, group, 1, 48), 2)) return;
+                if (aligned_k && consider(rows <= 80 ? bk64(80, e, 1, 80, 16) : bk64(96, e, 1, 48), 1)) return;
+            }
+        } else if (padded && m >= group) {
+            for (int h : {align(m, wn), 160})
+                if (ceil_div(rows, h) < waves && align(rows, h) <= waves * m &&
+                    consider(bk64(h, e, 1, h == 160 ? 80 : wn, wn))) break;
+            if (!best.m && waves <= 2) for (int h : {128, 64}) {
+                const int needed = ceil_div(ctas_per_cu(h, group, 1), int64_t(waves));
+                if (consider(bk64(h, group, 1, 32, 32, h == 128 ? 3 : 2), needed)) return;
+            }
+            // Only the full-width BK128 candidate can drop padding warps without underfilling the CTA.
+            const bool trim = waves > 1 && aligned_k && experts % wn == 0;
+            // About 60% of the measured wave cost scales with the GEMM width.
+            const int cost = trim ? 80 - 48 * (e - experts) / e : 80;
+            if (best.m && ceil_div(rows, best.m) * (best.m > 3 * wn ? 107 : 90) <= waves * cost) return;
+            if (consider({128, e, 128, 32, wn, 1, 2, 1})) {
+                trim_padding = trim;
+                return;
+            }
+        }
+        const int h = waves <= 2 ? std::min(align(ceil_div(rows, waves), 32), m) : m;
+        const int width = padded && grid(64, group, 2) <= 5LL * num_sms ? 32 : wn;
+        const bool warp32 = e >= 4 * group || (use_sqrtsoftplus && h % 32 == 0);
+        consider(bk64(h, e, 1, warp32 ? 32 : std::max(16, h / 2), width));
     }
-    config.aligned_experts = padded_experts;
-    config.producers = producers;
-    if (producers == 1) std::get<0>(smem) = std::max(std::get<0>(smem), m * padded_experts * 4);
-    const int values_per_thread = m * n / config.threads();
-    DG_HOST_ASSERT(values_per_thread > 0 and values_per_thread % std::min(values_per_thread, 8) == 0);
-    DG_HOST_ASSERT(config.threads() <= hw.max_threads_per_cta);
-    DG_HOST_ASSERT(std::get<0>(smem) <= hw.tsm_per_cu);
-}
 
-template <int Sm>
-inline void print_mega_gate_config(const MegaGateConfig& config, int tokens, int hidden, int experts,
-        int num_sms, int topk, bool allow_split_full_scores, bool deterministic) {
-    if (!get_env<int>("DG_PRINT_CONFIGS", 0)) return;
-    if constexpr (Sm == 89) {
-        const auto& [sms, m, n, k, wm, wn, stages, smem] = config.gemm;
-        print_mega_gate_config_once(fmt::format("MegaGateConfig(tokens={}, hidden={}, experts={}, topk={}, deterministic={}): "
-            "MegaGateConfig(tile={}x{}x{}, warp={}x{}, stages={}, split_k={}, warp_k={}, threads={}, smem={}, sms={})",
-            tokens, hidden, experts, topk, int(deterministic), m, n, k, wm, wn, stages, config.num_split_k, config.warp_k,
-            config.threads(), std::get<0>(smem), sms));
-        return;
+    void wide_tiles() {
+        // Small grids trade narrower expert groups for more K producers.
+        const int width = align(ceil_div(e, num_sms), 16);
+        if (!padded && e % width == 0 && hidden % 512 == 0) {
+            const int m = wave_m(width, 2, 2), producers = 2 * (e / width);
+            // A fourth stage can evict the second narrow CTA and force more split-K producers.
+            const int stages = masked_softmax ? 3 : 4;
+            if (m <= producers && hidden >= 4096 && consider({m, width, 256, m, 16, 4, stages, 2}, 2)) return;
+
+            const int n = group / 2, groups = e / n, sk = token_slots(n, 1, 3);
+            if (sk > 4 && 3 * num_sms % groups == 0 && hidden >= sk * 1024 && m < group) {
+                const int row = std::gcd(m, width);
+                for (auto [bn, wm, wn, st] : {std::tuple{width, 16, 16, 3}, {n, 16, 32, 3}, {2 * width, 16, 32, 3},
+                                              {n, row, row == width ? 16 : 32, 2}, {2 * width, 16, width, 2}})
+                    if (balanced_wave({m, bn, 128, wm, wn, 1, st, sk})) return;
+            }
+            if (m <= 4 * producers && consider(bk64(align(m, 32), 2 * width, 4, 32, 32, 4), 2)) return;
+        }
+
+        // With E aligned to 128, the 96, 192 and 384 tiles divide E together.
+        const bool paired = e % 384 == 0;
+        if (paired && hidden % 256 == 0 && ctas_per_cu(64, 96, 2) > 2) {
+            for (Tile t : {bk64(48, 192, 6, 48), bk64(32, 192, 4, 16, 48), bk64(48, group, 4, 48, 16),
+                           masked_softmax ? bk64(64, group, 2, 32, 32, 3) : bk64(64, 256, 5),
+                           bk64(96, 96, 4), bk64(144, 192, 5, 48, 48, 3), bk64(64, 256, 4, 32, 64)})
+                if (balanced_wave(t)) return;
+            const Tile tail = bk64(64, 192, 3, 32, 48);
+            if ((tokens - 1) % tail.m < tail.m / 2 && balanced_wave(tail)) return;
+        }
+
+        // Keep producers resident before switching to single-split tiles.
+        if (paired && ctas_per_cu(64, 192, 1) > 2 && reserve_wave(bk64(144, 192, 2, 48, 48), 2)) return;
+        if (compact_split() || (paired && fits_wave(bk64(64, 192, 2, 32, 48)))) return;
+        if ((e % 256 == 0 && fits_wave(bk64(80, 256, 2, 80))) || !paired) return;
+
+        const int h = wave_m(384, 1);
+        if (h) {
+            if (hidden >= 2048 && h > 80) {
+                const Tile t = h <= 96 ? bk64(64, 256, 1, 32, 64) : bk64(80, 256, 1, 80);
+                if (fits_wave(t, 2) || (h > 96 && packed_wave(h, 384))) return;
+            }
+            for (int m : {96, 128, 144, 160, 192, 224})
+                if (m >= h && consider(bk64(m, 384, 1, m % 48 ? m / 2 : 48, m > 192 ? 32 : 48), 1)) return;
+            if (ctas_per_cu(group, 384, 1) <= 2 && consider(bk64(group, 384, 1, 64, 48))) return;
+            if (consider(bk64(64, 192, 1, 32, 48, 2))) return;
+        }
+        consider(bk64(96, 192, 1, 32, 48, 2));
     }
-    std::ostringstream message;
-    message << "MegaGateConfig(num_tokens=" << tokens << ", hidden=" << hidden
-            << ", num_routed_experts=" << experts << ", num_sms=" << num_sms
-            << ", topk=" << topk << ", arch_path=" << "810E/CuTe-free"
-            << ", allow_split_full_scores=" << allow_split_full_scores
-            << ", deterministic=" << deterministic << "): " << config;
-    print_mega_gate_config_once(message.str());
-}
+
+    MegaGateConfig select() {
+        const bool can_split = !deterministic && hidden >= 2048 && hidden % 128 == 0;
+        const bool small = can_split && ceil_div(tokens, 16) < 2 * num_sms;
+        const int split_m = can_split && !small ? full_split_rows() : 0;
+        const int sk = small || split_m ? 2 : 1, depth = hidden / sk;
+        DG_HOST_ASSERT(hidden % (64 * sk) == 0);
+        bool hit = false;
+        dense = bf16::get_best_configs(tokens, experts, depth, sk, num_sms, GemmType::Normal, 256, &hit);
+        const auto& [sms, m, n, k, wm, wn, stages, smem] = dense;
+        const bool from_lut = hit && (k == 64 || k == 128 || k == 256 || k == 512);
+        const int stage_hint = hit ? 0 : stages;
+        if (!from_lut && (hit || !deterministic)) dense = bf16::get_adaptive_configs_bf16(tokens, experts, depth, num_sms);
+        if (deterministic) return {{sms, 16, group, 64, 16, 16, 2, smem}, 1, 1, e, 0};
+
+        const bool wide = !from_lut && e > kMaxFullRowTileN;
+        if (wide) wide_tiles();
+        else if (!from_lut && !resident_groups()) {
+            if (sk > 1) grouped(split_m);
+            else full_rows();
+        }
+        if (!best.m) base(sk);
+        auto& t = best;
+        const bool split = t.splits > 1;
+        if (!wide && (split ? grid(t.m, t.n, t.splits) <= num_sms : grid.expert_tiles(t.n) == 1)) {
+            const int hint = split && t.wk <= 2 ? std::max(stage_hint, stages) : 4;
+            const int steps = hidden / t.splits / t.k / (t.wk > 2 ? 2 : 1);
+            const int budget = split ? hw.tsm_per_cu : t.m * t.n * int(sizeof(float));
+            while (t.stages < std::min({4, hint, steps}) && shared_bytes(t.m, t.n, t.k, t.stages + 1, t.splits) <= budget)
+                ++t.stages;
+        }
+        // Keep the aligned Top-k stride and its shared-memory budget.
+        const int bn = trim_padding ? experts : t.n;
+        return {{sms, t.m, bn, t.k, t.wm, t.wn, t.stages, smem}, t.splits, t.wk, padded_experts_for_tile(experts, t.n), 0};
+    }
+};
 
 inline MegaGateConfig get_sm80_mega_gate_config(int tokens, int hidden, int experts, int num_sms,
-                                           int topk, bool allow_split_full_scores = true) {
+        int topk, const mega_gate_layout::KernelArgs& a, mega_gate_layout::ScoreFunc score) {
     DG_HOST_ASSERT(tokens > 0 and hidden > 0 and experts > 0 and experts <= mega_gate_layout::kMaxRoutedExperts and num_sms > 0);
     DG_HOST_ASSERT(topk >= 0 and topk <= 32);
-    const bool deterministic = heuristics_runtime->get_deterministic_algorithms();
-    const MegaGateProblem problem{tokens, hidden, experts, num_sms, topk,
-                                  allow_split_full_scores, deterministic};
-    const auto task = select_task(problem);
-    DG_HOST_ASSERT(hidden % (64 * task.num_split_k) == 0);
-    const auto base = select_gemm(problem, task.num_split_k);
-    auto config = select_layout(problem, task, base);
-    finalize_mega_gate_resources<80>(config, tokens, hidden, experts, num_sms, deterministic);
-    print_mega_gate_config<80>(config, tokens, hidden, experts, num_sms, topk, allow_split_full_scores, deterministic);
-    return config;
+    Sm80GateLayout layout{tokens, hidden, experts, num_sms, topk, a, score};
+    return finish_config<80>(layout.select(), tokens, hidden, experts, num_sms, topk,
+                             layout.allow_split_full_scores, layout.deterministic);
 }
 
 } // namespace mega_gate

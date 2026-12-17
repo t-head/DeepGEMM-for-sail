@@ -1,76 +1,117 @@
-# DeepGEMM Development Guidelines
+# DeepGEMM Development and PR Acceptance Guidelines
 
-These guidelines apply to contributions to this repository, including changes made by coding agents. Read the existing implementation and the relevant API, JIT, scheduler, and test code before making changes. Follow established contracts unless an API change is explicitly reviewed.
+## 1. Submission and review
 
-## Scope and architecture
+### 1.1 Define requirements and acceptance criteria in an Issue
 
-- Keep changes focused on the requested operator, platform, and behavior. Separate unrelated cleanup, environment patches, and new features from kernel optimizations.
-- Use the C++ JIT path under `csrc/` and device implementations under `deep_gemm/include/deep_gemm/`. The former Python JIT implementation has been removed; do not restore it or use it as an implementation dependency. Continue maintaining the Python APIs, utilities, and tests used by the current implementation.
-- Keep public API validation and registration in the existing API layer. Put configuration selection, tile rules, and resource calculations in the corresponding heuristics layer; keep execution orchestration in the runtime implementation.
-- Refer to upstream open-source DeepGEMM when designing APIs and argument checks. Align signatures, parameter meanings, validation behavior, and output semantics with upstream wherever practical. PPU architectural differences may justify API adjustments or new PPU-specific APIs; document the differences and their architectural rationale.
-- Reuse existing copy primitives, schedulers, preprocessing, and helpers when they provide the required semantics and code generation. If a custom primitive is necessary, explain the concrete difference and provide generated-code or measurement evidence.
-- Share common computation and isolate meaningful differences with small policies or helpers. Avoid cloning complete mainloops, adding many public wrappers, or coupling unrelated optimizations behind one strategy flag.
-- Keep dtype-specific configuration logic independent. Move genuinely shared argument types to an appropriate common location rather than including another operator's implementation for incidental dependencies.
-- Do not change shared compiler, cache, or runtime interfaces to accommodate one operator when the requirement can be handled in that operator's runtime. Cross-cutting changes require a clear justification and validation of affected callers.
+The requester describes the use case, problem to solve, supported scope and constraints in an Issue, and provides verifiable acceptance criteria, including the scenarios to cover and their expected results. The development agent uses these criteria to choose an implementation and write test cases.
 
-## Upstream API compatibility review
+### 1.2 Deliver the implementation and validation evidence in a PR
 
-- For API changes and optimizations behind an upstream-compatible entry point, record the upstream revision and compare the actual calling contract. Check argument semantics and validation, return dtype and shape, what determines the shape, and buffer ownership and lifetime.
-- For each deviation from upstream, add an explicit explanation of why it is needed and why the proposed contract is feasible for affected callers. Explain whether upstream alignment is feasible, what limits it, and what caller changes or validation the deviation requires. Document caller-visible differences in the relevant API documentation.
-- Validate compatibility using actual caller patterns. Where callers preallocate fixed-size buffers, check which configuration values determine the required capacity, verify that they can copy and consume returned data in their own buffers, and exercise graph replay with updated inputs at the captured shape. Check that producer and consumer stages agree on the meaning of shared inputs and outputs.
+Every PR links to an Issue. An existing Issue may be reused when its goals and acceptance criteria cover the change. The development agent delivers the implementation, relevant tests and documentation against those criteria.
 
-## Optimization structure and tradeoffs
+Limit the PR body to test methods actually executed, their results and applicable performance data. When performance validation is involved, include before-and-after measurements for representative workloads and reproduction commands. Use the requirements in the following table as applicable.
 
-AI contributors are encouraged to explore any plausible optimization path, including specialized configurations, duplicated code, and temporary strategies. The generalization and structural requirements below apply when preparing changes for formal submission, not during exploration. Attribute the performance impact of each optimization separately through controlled comparisons, and record its measured gain or regression rather than reporting only the combined result. Before submission, select and consolidate the retained changes according to the following requirements.
+### 1.3 Acceptance requirements by PR scenario
 
-- Generalization should consolidate experimental branches into a small set of strategies with distinct data flows or resource requirements. Do not carry every historical flag, buffer count, or fallback into the maintained implementation.
-- Express shared computation once and place differences where they arise, such as route indexing, operand loading, or fragment lifetime. Use small policies or helpers for those differences rather than copying complete mainloops for each interface or tile.
-- Use one resolved plan for configuration selection, resource calculations, routing preparation, and execution. Heuristics select the plan, the runtime orchestrates it, and kernels consume it; avoid independently reconstructing or implicitly reselecting the strategy in each layer.
-- Decide whether to retain an optimization from its measured benefit, supported workload coverage, and maintenance cost. When performance is comparable, prefer fewer branches, clearer constraints, and lower resource requirements. A modest loss on some cases can be acceptable in exchange for a simpler general implementation.
-- Retain multiple implementations only when each has a demonstrated, worthwhile domain that the others do not serve adequately. Explain the selection boundary and the added code and validation cost. Merge or remove strategies whose selection or measured benefits no longer meaningfully differ.
-- Generalization does not require every case to improve. Report the largest regression, affected workloads, and overall benefit for review. Evaluate specialized configurations together with their maintenance cost and the quality of the general strategy.
-- Remove rejected experiments completely, including unused switches, configuration fields, helpers, and their dedicated tests and documentation. Keep experimental evidence in local records rather than preserving inactive implementations without a supported use.
-- Keep maintained tests focused on contracts and representative strategy, tail, and resource boundaries. Keep broad performance exploration in offline tools, and consolidate redundant tests when implementations merge or disappear without dropping distinct behavioral coverage.
+When a PR involves multiple types of changes, apply the requirements for each relevant type.
 
-## Configuration and dispatch
+| PR scenario | What the Issue must specify | What the PR must validate or deliver |
+| --- | --- | --- |
+| Performance optimization | Target operator, typical workloads, performance bottleneck or improvement goal. Include any existing performance baseline or regression constraints. | Validate correctness on affected paths and report performance comparisons under identical conditions, individual gains and the largest regression. See [Performance validation and tradeoffs](#4-performance-validation-and-tradeoffs). |
+| New operator, new or changed API | Use case, actual callers, expected inputs and outputs, supported scope and compatibility requirements, plus typical scenarios and boundaries to accept. | Validate interface behavior and compatibility, add checkin UTs and update API documentation. Validate dump/replay for new APIs. For upstream-compatible entry points, record the upstream revision and contract differences in the API documentation. See [Interface contracts](#21-interface-contracts) and [Correctness validation](#3-correctness-validation). |
+| Bug fix | Minimal reproducer or triggering conditions, actual behavior and expected behavior. | Demonstrate the fix with regression tests and validate related affected paths. See [Test scope and results](#31-test-scope-and-results). |
+| Internal refactoring | Structural problem to solve, scope of changes and external behavior to preserve. | Validate interface and numerical behavior on affected paths. Add targeted performance comparisons for performance-sensitive paths. See [Correctness validation](#3-correctness-validation). |
 
-- Configuration selection must be deterministic and based on host-known shapes, documented hints, configured compute resources, and device capabilities. Performance lookup tables for tuned workloads are allowed, but must coexist with a maintained general strategy that also covers workloads absent from the table. On representative workloads, compare the general strategy with exact tuned configurations and keep the performance gap reasonably small; report typical and worst-case gaps for review rather than relying on table entries to hide a weak general path. Apply kernel and heuristic changes to the general path as well, and validate it independently with lookup overrides disabled.
-- Resolve the kernel, tile, and schedule on the host before requesting JIT compilation. Production dispatch must not compile extra candidates or use compiled register counts, stack size, or occupancy to choose a different kernel configuration. The runtime may use occupancy to set the launch grid of the selected binary without changing its specialization.
-- Do not benchmark candidate kernels on the device during production dispatch. Avoid timing calibration, candidate trial launches, device-to-host synchronization for tuning, and cached measured cost coefficients. Offline tuning tools are separate from production dispatch.
-- Follow the existing caller-selected device and stream convention. Do not add automatic device switching to an individual API without a reviewed repository-wide need. Check device-dependent resources consistently with that convention.
+For API changes, summarize user-visible changes in README and CHANGELOG, and put complex contracts in `docs/api/`. Use public product names such as M890 in README and release notes; code may retain existing architecture identifiers.
 
-## Graph replay and concurrency
+Keep local build artifacts, profiler reports, machine-specific settings, `tmp/` and unrequested examples out of the submission.
 
-- Graph replay must correctly use updated inputs. Do not incorrectly reuse cached results that depend on previous input contents.
-- When using shared workspace or internal streams, ensure concurrency safety, correct execution dependencies, and valid resource lifetimes.
+### 1.4 Development self-checks and review
 
-## Numerical and functional correctness
+- **Development agents** inspect the complete diff before submission, check the implementation, tests and interface contracts, and run available validation appropriate to the scope. After updating a PR, revalidate affected paths and update the results.
+- **Review agents** assess the current commit against applicable requirements. Findings must include the requirement, code location or evidence, and actual impact. When execution evidence is missing, identify the paths awaiting validation and the materials to supply. Merging remains subject to the repository's existing human approval and CI requirements.
 
-- APIs and execution paths may support only a subset of cases, but must not silently produce incorrect results. Clearly document support boundaries and explicitly reject unsupported inputs or combinations.
-- State input formats, scale semantics, layouts, output order, alignment, supported dimensions, and masking behavior. For masked inputs, distinguish allocated capacity from valid row counts and expected-work hints.
-- Preserve numerical ordering and rounding unless a numerical change is explicitly reviewed. Do not relax tolerances to make an optimization pass. Use references derived from the actual quantized inputs and declared scale semantics.
-- Validate expensive static properties during preprocessing when possible; do not rescan immutable weights on every GEMM call. Preserve the established preprocessing contract and reject unsupported values clearly.
-- Cover nonuniform and empty experts, partial tiles, repeated token use, routing changes, and invalid-output regions as applicable. Use basis or structured-input checks for layout changes; random aggregate error alone can hide permutations.
-- New execution paths must account for existing scalar options and output semantics. Document and review unsupported combinations rather than silently ignoring parameters or dropping an existing API capability.
+### 1.5 Admission to human review
 
-## Validation and performance evidence
+Before submitting a PR, complete the linked Issue, PR description, test results and applicable performance reports according to the requirements above. Make the requirements, supported scope, acceptance criteria and validation evidence clear and complete.
 
-- Add corresponding UTs to the checkin list when adding or changing APIs. Keep the tests few and focused, covering key behavior without redundant cases.
-- New APIs must integrate with this repository's UT dump/replay tooling and cover common execution paths in replay. Use `DgProfParam` and `show_gemm_ut` in [profiling_interface.cuh](../deep_gemm/include/deep_gemm/common/profiling_interface.cuh), enable dump output with `PPU_LIB_SHOW_PARAMS=1`, and replay emitted cases with [tests/run_deep_gemm.py](../tests/run_deep_gemm.py) using `--format`. Full path coverage is not required; some device-side parameters may not be dumpable. Document such limitations and the supported replay scope.
-- When `show_log` is enabled, new APIs must print kernel information using the repository's existing logging conventions, including the selected execution path, tile configuration, and relevant resource information where applicable.
-- Base optimization targets and specialization predicates on realistic application behavior and supported calling contracts. Scenario-specific optimizations are acceptable when the scenario can reasonably occur and is supported by application evidence or representative traces. Do not add specializations for conditions that are practically absent from real workloads merely because a synthetic test constructs them. In particular, balanced expert counts do not imply regularly spaced token IDs in a fused gather; cyclic or uniformly arranged test routing must not be treated as a production invariant.
-- Rebuild the host extension after changing `csrc/`. For device-only changes, verify that the JIT uses the intended source and configuration. Check the loaded package and synchronized source when validating remotely.
-- Verify functionality and numerical accuracy before measuring performance, and use idle devices without disrupting other workloads.
-- Distinguish useful GEMM utilization, the tensor work actually issued, and profiler counters.
+The review agent checks admission against the current commit and applicable requirements:
 
-## Documentation and commits
+- **When requirements are not met**, it lists specific problems and missing materials in the PR. Address the feedback and update validation results. Until the relevant problems are resolved, the PR does not enter the corresponding Owner's formal human review process.
+- **Once requirements are met**, the PR is marked as having passed the mandatory criteria and awaiting Owner review, and the corresponding Owner is notified.
+- **After new commits**, revalidate affected paths and update reports. Admission checks apply to the latest commit.
 
-- Every submitted pull request must link to a corresponding issue.
-- Update README and CHANGELOG when APIs change; complex APIs may have detailed documentation under `docs/api/`. Update relevant existing tests for API or behavior changes. Document constraints and performance claims precisely. Use public product names such as M890 in formal README and release-note text; existing internal architecture identifiers may remain in code.
-- Add release notes only for changes in the corresponding commit. Explain why an optimization is needed and how it changes execution; keep commit messages focused on the change and its validation.
-- Keep local experiments, profiler reports, build products, machine-specific settings, `tmp/` artifacts, and unrequested examples out of commits. Do not include machine names or device identifiers in commit messages; retain that provenance in validation logs.
-- Before submission, inspect the complete diff, remove stale experimental interfaces, and confirm that the documented configuration actually selects the stated plan. Do not publish unmeasured performance claims or claim a full regression suite from a small sample.
+Passing admission means the PR meets the basic conditions for human review; it is not approval to merge. Merging still requires the repository's CI checks and maintainer approval.
 
-## Applying these guidelines
+```mermaid
+flowchart LR
+    A[Prepare Issue, PR and validation reports] --> B{Admission requirements met?}
+    B -- No --> C[Address feedback and update evidence]
+    C --> B
+    B -- Yes --> D[Mark ready and notify Owner]
+    D --> E[Owner review and required CI]
+```
 
-Contributors and coding agents should load this document before implementation or review and resolve conflicts with explicit task instructions and approved API contracts. This document is guidance, not an automated enforcement mechanism. Changes to public configuration formats, execution topology, numerical acceptance, or shared infrastructure should be reviewed before implementation.
+## 2. Interfaces and implementation
+
+### 2.1 Interface contracts
+
+- **Upstream compatibility.** Align interface signatures, parameter semantics, validation and output contracts with upstream DeepGEMM wherever possible. For changes to upstream-compatible entry points, record the upstream revision and check return dtype, shape and their determining factors, as well as buffer ownership and lifetime. For each deviation, explain the PPU architectural basis, feasibility of alignment, and changes or validation required of callers. Record user-visible differences in API documentation.
+- **Supported scope.** Specify input formats, scale, layout, output order, alignment, dimensions and masking. Distinguish allocated capacity, valid row count and expected-work hints for masked inputs. New paths must preserve existing scalar options and output semantics, explicitly reject unsupported combinations and have their support boundaries reviewed.
+- **Interface evolution.** If an option changes the meaning, requiredness, validity, alignment or output semantics of other arguments, use a separate entry point and preserve the contract of the existing signature. Keep operator naming consistent across APIs, bindings, C++ runtime and types, generated kernels, filenames and include paths, profiling and tests.
+
+### 2.2 Layering and reuse
+
+- The API layer handles validation and registration. The heuristics layer selects tiles and configurations and calculates resource requirements. The runtime orchestrates execution, and the kernel uses the selected configuration. Share one plan across selection, resource calculation, routing preparation and execution.
+- Prefer resolving operator-specific needs in that operator's runtime. Keep dtype-specific configurations separate and place shared parameter types in a common location. Reuse existing copy primitives, schedulers, preprocessing and helpers when they meet semantic and code-generation requirements. Custom primitives must explain the differences and provide generated-code or measurement evidence.
+- Keep one implementation of shared computation. Place differences in routing indices, operand loading and fragment lifetime at the relevant locations, using small policies or helpers where appropriate. Avoid duplicating mainloops, adding redundant public wrappers or controlling multiple independent optimizations with one switch. Do not repeat contracts already determined by the operator type in profiling or test workload schemas.
+- Validate expensive static properties during preprocessing where possible, preserving existing contracts. Device and stream selection belongs to the caller, and resource checks follow the same convention. Automatic device switching requires repository-wide review. Shared workspaces and internal streams must preserve concurrency safety, execution dependencies and resource lifetimes.
+
+### 2.3 Production dispatch and JIT
+
+- Configuration selection must be deterministic, based on host-known shapes, documented hints, configured compute resources and device capabilities. Buffer capacity, addresses or extra padding that do not change valid work must not change selection. If capacity affects selection, explain the semantic reason and compare adjacent capacities with identical valid inputs.
+- Resolve the kernel, tile and schedule before requesting JIT compilation. Production paths compile only the selected configuration. Compiled register counts, stack size and occupancy must not be used to reselect a configuration; the runtime may use occupancy to set the selected kernel's launch grid.
+- Keep candidate kernel trials and timing calibration in offline tuning. Production dispatch must avoid device-to-host synchronization or caching measured cost coefficients for this purpose. Tuning tables must coexist with a maintained general path; kernel and heuristic changes must also cover workloads absent from the table.
+
+## 3. Correctness validation
+
+### 3.1 Test scope and results
+
+- **Test methods.** Provide the commands actually executed, test cases or CI links that identify those cases. Include the parameters and environment conditions needed to reproduce them alongside the commands.
+- **Test results.** Summarize passes, failures and coverage gaps in relevant paths. Coverage claims must be based on cases actually executed and confirmed to exercise the target paths.
+- **Contracts and boundaries.** Add corresponding UTs to checkin when adding or changing APIs. Update relevant tests for behavior changes. Choose a small set of representative cases covering relevant strategies, tails and resource boundaries. For MoE changes, check nonuniform or empty experts, repeated tokens, routing changes and invalid output regions as applicable. Remove redundant cases when implementations are consolidated while retaining each distinct coverage requirement.
+- **Numerics and layouts.** Derive reference values from the actual quantized inputs and declared scale semantics. Preserve existing numerical order, rounding and tolerances; any changes require explicit review. Use basis vectors or structured inputs to check permutations and output order after layout changes.
+- **Real callers and graph replay.** For preallocated buffers, validate capacity calculation, result writes or copies, and downstream consumption using actual calling patterns. Confirm consistent interpretation of shared data across stages. For graph replay, preserve the captured shapes, supply updated inputs, and verify that all results depending on input contents update correctly.
+
+### 3.2 Checkin, dump/replay and logging
+
+- Integrate new operator types into both the checkin runner and profiling/replay, using one workload schema. Reuse existing helpers and device-capability checks; avoid parallel pytest wrappers or exact-device-name checks that narrow coverage.
+- Integrate new APIs with the existing tools through `DgProfParam` and `ProfilingInterface::instrument`. Export cases with `PPU_LIB_SHOW_PARAMS=1` and replay common paths with `tests/run_deep_gemm.py --format`. Record the replay scope and parameters that cannot be dumped in the validation record. See [profiling_interface.cuh](../deep_gemm/include/deep_gemm/common/profiling_interface.cuh) and [run_deep_gemm.py](../tests/run_deep_gemm.py).
+- When `show_log` is enabled, new APIs follow existing conventions to report the selected kernel path, tile and applicable resource information.
+
+### 3.3 Compilation and device-side errors
+
+- Rebuild the host extension after changes to `csrc/`. For device-side changes, verify the actual source and configuration used by JIT. For remote validation, also verify the loaded package and synchronized source.
+- Compile and execute new JIT paths on each supported backend and configuration. Where applicable, cover HGRTC with precompiled headers both enabled and disabled, and verify that host-only headers do not enter the device-side include graph. At least one tail case must actually exercise the affected code.
+- Run each expected device-side failure in a fresh subprocess, capture asynchronous errors at synchronization points and verify a normal worker exit. If platform limitations require `os._exit`, document the reason and have it reviewed separately.
+
+## 4. Performance validation and tradeoffs
+
+### 4.1 Measurement and reporting
+
+- Confirm functional and numerical correctness before measuring on idle devices. Provide baseline and post-change measurements and the amount of change for representative workloads, with reproduction commands. Keep comparison conditions consistent and document conditions affecting reproducibility or interpretation alongside the measurement method.
+- Use controlled comparisons to explain each optimization's gain or regression, and report the overall gain, largest regression and affected workloads. Distinguish useful GEMM utilization, actual tensor work issued and profiler counters.
+- For tuning-table changes, independently validate the general path with lookup overrides disabled. Compare the general strategy against precisely tuned configurations on representative workloads, report typical and worst-case gaps, and explain whether those gaps are acceptable.
+
+### 4.2 Which strategies should be merged
+
+- Specialization predicates require support from real calling scenarios or representative traces. Synthetic data may be used for boundary validation. Cyclic routing or evenly spaced token IDs in fused-gather tests require independent production evidence; balanced expert loads alone do not justify that assumption.
+- Decide which strategies to retain based on measured benefit, coverage and maintenance cost. When performance is similar, prefer general implementations with fewer branches, clear constraints and lower resource requirements. Small regressions resulting from simplification may be submitted for review; report their scope according to section 4.1.
+- Each retained implementation must have a validated use case that other implementations do not adequately cover. Explain selection boundaries and additional code and validation costs. If the general path is correct and extra JIT and launch overhead is negligible, adding a runtime, early-out or specialized implementation for a rare shape requires measured benefit or a concrete correctness reason.
+- Exploration may use temporary strategies and offline tools. Before submission, consolidate experiments into a small number of strategies with distinct data flows or resource requirements, and remove rejected switches, configurations, helpers, dedicated tests and documentation.
+
+## Open-source references
+
+- FlashInfer's PR template separates test cases from execution conditions, and its review guide lists risks agents should check. [PR template](https://github.com/flashinfer-ai/flashinfer/blob/main/.github/pull_request_template.md) | [Agent review guide](https://github.com/flashinfer-ai/flashinfer/blob/main/docs/code_review_guidance.md)
+- vLLM Ascend's operator guide organizes acceptance by functionality, accuracy, performance and implementation; its AI review process records reviewed commits and items awaiting validation. [Triton operator contribution guide](https://docs.vllm.ai/projects/ascend/en/latest/developer_guide/contribution/triton_operators.html) | [AI review process](https://docs.vllm.ai/projects/ascend/en/latest/community/ai-review.html#review-rounds)

@@ -129,7 +129,7 @@ inline void ppu_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weig
         routing, nullptr, nullptr, uint32_t(tokens)};
     const int sms = device_runtime->get_num_sms();
     const auto config = get_ppu_arch() == AC_PPU0010 && !single_producer
-        ? mega_gate::get_sm80_mega_gate_config(tokens, hidden, experts, sms, topk, bias && !image_token_mask)
+        ? mega_gate::get_sm80_mega_gate_config(tokens, hidden, experts, sms, topk, kernel_args, score)
         : mega_gate::get_sm89_mega_gate_config(tokens, hidden, experts, sms, topk, single_producer,
                                                kernel_args, score, round_logits_to_bf16);
     const auto& [num_sms, m, n, k, wm, wn, stages, smem] = config.gemm;

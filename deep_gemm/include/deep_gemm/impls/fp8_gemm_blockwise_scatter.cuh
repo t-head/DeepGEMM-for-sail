@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/impls/fp8_gemm.cuh>
 #include <deep_gemm/scheduler/sm89_mega_moe.cuh>
 #include <deep_gemm/impls/moe_gemm_scatter.cuh>
@@ -145,7 +146,7 @@ public:
                                 const Pair values = *reinterpret_cast<const Pair*>(
                                     accum(make_coord(_, am, an), rm, rn).data());
                                 Packed packed;
-                                packed.bf16 = __floats2bfloat162_rn(values[0], values[1]);
+                                packed.bf16 = DG_FLOATS2BF162_RN(values[0], values[1]);
                                 cutlass::arch::shared_store<4>(
                                     cutlass::arch::cutlass_get_smem_pointer(
                                         storage_.scatter_tile + (row - chunk) * 256

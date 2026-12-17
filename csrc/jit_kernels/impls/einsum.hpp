@@ -167,6 +167,12 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
 
     int num_sms = get_num_sms();
 
+    if (is_ppu1v5_device() && !configs.has_value() && !c.has_value() &&
+        a.scalar_type() == torch::kFloat8_e4m3fn &&
+        try_launch_fp8_cute_free<true>(a, sfa, b, sfb, d, m, n, k, groups, num_sms, expr)) {
+        return;
+    }
+
     ConfigTuple selected_config;
     if (configs.has_value()) {
         auto [ns, bm, bn, bk, wm, wn, nst, _sc] = *configs;

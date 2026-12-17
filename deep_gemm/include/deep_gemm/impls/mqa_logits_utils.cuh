@@ -1,10 +1,10 @@
 #pragma once
 #include <ppu_include.hpp>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/common/cute_tie.cuh>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/impls/mqa_logits_types.cuh>
 #include <deep_gemm/common/utils_cutlass3.cuh>
-#include <deep_gemm/common/profiling_interface.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/cvt.cuh>
 
@@ -399,7 +399,7 @@ __ppu_bfloat16 bf16_epilogue_reduce_wq2(const AccTensor& accum, int m, uint32_t 
                                         reinterpret_cast<const __ppu_bfloat162&>(other_row));
     const uint32_t other_half = __shfl_xor_sync(0xffffffffu, reinterpret_cast<const uint32_t&>(halves), 2);
     const __ppu_bfloat162 totals = __hadd2(halves, reinterpret_cast<const __ppu_bfloat162&>(other_half));
-    return query ? __high2bfloat16(totals) : __low2bfloat16(totals);
+    return query ? DG_HIGH2BF16(totals) : DG_LOW2BF16(totals);
 }
 
 template <int kRowStride, typename ScaleSource, typename ScaleFragment>
@@ -540,6 +540,27 @@ __forceinline__ __device__ void warp_interleave_end(int warp_group_id, int threa
             __ppu_barrier_sync(5, thread_count, 0);
         }
     }
+}
+
+// TC02 BF16 head reduction used by wide compressed FP4 DSA (kRounds=4, kPairs=1).
+template <int kRounds, int kPairs = 1>
+__forceinline__ __device__ void tc02_reduce_bf16(
+        const uint32_t (&cvt)[kPairs][4 * kRounds], const uint32_t (&tc_w)[2 * kRounds],
+        uint32_t (&lo)[kPairs], uint32_t (&hi)[kPairs]) {
+    #pragma unroll
+    for (int p = 0; p < kPairs; ++p)
+        lo[p] = hi[p] = 0u;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    #pragma unroll
+    for (int i = 0; i < kRounds; ++i)
+        #pragma unroll
+        for (int p = 0; p < kPairs; ++p)
+            cute::PPU0015_16x8x16_BF16BF16BF16BF16_TN::fma(
+                lo[p], hi[p], cvt[p][4 * i], cvt[p][4 * i + 1], cvt[p][4 * i + 2], cvt[p][4 * i + 3],
+                tc_w[2 * i], tc_w[2 * i + 1], lo[p], hi[p]);
+#else
+    (void)cvt; (void)tc_w;
+#endif
 }
 
 } // namespace deep_gemm

@@ -7,7 +7,54 @@ import deep_gemm
 from deep_gemm import bench_kineto, get_m_alignment_for_contiguous_layout
 from utils import calc_diff, construct, construct_contiguous_grouped, construct_grouped_masked
 from utils import test_gemm, test_m_grouped_gemm_contiguous, test_m_grouped_gemm_masked, test_m_grouped_gemm_nopad
-from utils import set_acc_check, get_acc_check, set_benchmark, get_benchmark
+from utils import set_acc_check, get_acc_check, set_benchmark, get_benchmark, is_ppu1v5_device
+
+
+def test_bf16_layout_benchmark(capfd):
+    previous = get_benchmark()
+    try:
+        set_benchmark(True)
+        cases = [('nt', 127, 136)]
+        if is_ppu1v5_device():
+            cases.extend([('nn', 128, 1), ('tn', 127, 136), ('tt', 1, 128)])
+        for layout, m, n in cases:
+            test_gemm(dict(data_type=torch.bfloat16, m=m, n=n, k=128, layout=layout))
+            assert 'TFLOPS' in capfd.readouterr().out
+    finally:
+        set_benchmark(previous)
+
+
+def test_bf16_dense_launches(tmp_path):
+    import re
+    import subprocess
+    import sys
+
+    if not is_ppu1v5_device():
+        import pytest
+        pytest.skip('requires M890')
+    cases = tmp_path / 'launch.list'
+    cases.write_text("""
+        DenseGemm,data_type:bf16,layout:tt,m:33,n:95,k:128
+        DenseGemm,data_type:bf16,layout:tn,m:512,n:512,k:128,num_sms:4,configs:[4,128,128,64,32,64,2]
+        DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:192,n:256,k:128,accumulate:alias
+        DenseGemm,data_type:bf16,m:1,n:12,k:7168,num_sms:12
+        DenseGemm,data_type:bf16,m:1,n:12,k:7168,num_sms:4
+        DenseGemm,data_type:bf16,m:128,n:128,k:128,configs:[0,128,128,64,32,64,2],expect_error:must be positive
+    """)
+    # The profiler reads its environment once per process. Run one launch per valid case.
+    runner = os.path.join(os.path.dirname(__file__), 'run_deep_gemm.py')
+    env = dict(os.environ, PPU_LIB_SHOW_PARAMS='1', show_log='1', PYTHONPATH=os.pathsep.join(sys.path))
+    cmd = [sys.executable, runner, '--caselist', cases, '--disable_acc', '--require_supported']
+    result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, text=True)
+    log = result.stdout
+    assert result.returncode == 0, log
+    records = re.findall(r'\[DeepGemm\] --format=(DenseGemm,.*)', log)
+    assert len(records) == 5, log  # Rejected configs must not produce replay records.
+    assert 'data_type:bf16_bf16_fp32' in records[2] and 'accumulate:alias' in records[2], log
+    blocks = [int(x) for x in re.findall(r'threadblock_count:(\d+)', log)]
+    assert len(blocks) == 5 and blocks[:2] == [1, 4] and blocks[3] == 12 and 0 < blocks[4] <= 4, log
+    assert log.count('[DenseGemm_BF16_GemV:]') == 1, log
+
 
 def test_gemm_loop(d: torch.dtype) -> None:
     for m in (64, 128, 4096):

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cutlass/bfloat16.h>
+#include <cutlass/float8.h>
 
 namespace deep_gemm {
 namespace copy {
@@ -20,6 +21,12 @@ template <>
 struct CopyElementTraits<cutlass::bfloat16_t> {
   static constexpr int kSize = 2;            // bytes per element
   static constexpr const char* kSuffix = "b16";  // aiu bulk tensor / ldmatrix suffix
+};
+
+template <>
+struct CopyElementTraits<cutlass::float_e4m3_t> {
+  static constexpr int kSize = 1;            // bytes per element
+  static constexpr const char* kSuffix = "b8";   // aiu bulk tensor suffix
 };
 
 } // namespace copy

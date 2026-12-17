@@ -15,6 +15,7 @@ struct ActivationSoftcapArgs {
     ActivationMode mode = ActivationMode::SILU;
     float beta = 1.0f;
     float linear_beta = 0.0f;
+    float alpha = 1.702f;
 };
 struct ActivationMaskArgs {
     const int32_t* masked_m = nullptr;
@@ -34,6 +35,7 @@ struct ActivationLaunchArgs {
     QuantMode mode = QuantMode::BF16;
 };
 static const char* activation_kernel_name(const ActivationLaunchArgs& args) {
+    if (args.mode == QuantMode::INT8_CHANNEL) return "activation_and_mul_quant_int8";
     return args.mode == QuantMode::BF16
         ? ((args.softcap.mode == ActivationMode::SITU) ? "situ_and_mul" : "silu_and_mul")
         : args.mode == QuantMode::FP8_CHANNEL
@@ -44,6 +46,7 @@ static const char* activation_kernel_name(const ActivationLaunchArgs& args) {
 }
 
 static const char* activation_mode_name(QuantMode mode) {
+    if (mode == QuantMode::INT8_CHANNEL) return "INT8_CHANNEL";
     return mode == QuantMode::BF16 ? "BF16"
          : mode == QuantMode::FP8_CHANNEL ? "FP8_CHANNEL"
          : mode == QuantMode::MXFP4 ? "MXFP4"
@@ -60,19 +63,20 @@ public:
 #include <deep_gemm/impls/activation_quant.cuh>
 static_assert(sizeof(deep_gemm::ActivationParams) == {}, "activation argument size mismatch");
 extern "C" __global__ __launch_bounds__({})
-void {}(const void* input, void* output, void* scales, const int32_t* masked_m, int rows_per_batch, int row_slots, float limit, float weight_inv_scale, float beta, float linear_beta) {{
-    deep_gemm::ActivationParams params{{input, output, scales, masked_m, rows_per_batch, row_slots, limit, weight_inv_scale, beta, linear_beta}};
-    deep_gemm::activation_quant<{}, deep_gemm::QuantMode::{}, {}, {}, {}, {}, {}, {}, {}>(params);
+void {}(const void* input, void* output, void* scales, const int32_t* masked_m, int rows_per_batch, int row_slots, float limit, float weight_inv_scale, float beta, float linear_beta, float alpha) {{
+    deep_gemm::ActivationParams params{{input, output, scales, masked_m, rows_per_batch, row_slots, limit, weight_inv_scale, beta, linear_beta, alpha}};
+    deep_gemm::activation_quant<{}, deep_gemm::QuantMode::{}, {}, {}, {}, {}, {}, {}, {}, {}>(params);
 }}
-)", sizeof(ActivationParams), args.mode == QuantMode::FP8_CHANNEL ? activation_fp8_channel_threads(args.n) : 32, activation_kernel_name(args),
+)", sizeof(ActivationParams), (args.mode == QuantMode::FP8_CHANNEL || args.mode == QuantMode::INT8_CHANNEL) ? activation_channel_threads(args.n) : 32, activation_kernel_name(args),
             args.n, mode, (args.softcap.mode == ActivationMode::SITU) ? "true" : "false", args.mask.masked() ? "true" : "false",
             args.reordered ? "true" : "false", args.params.limit > 0 ? "true" : "false",
             vector_loads ? "true" : "false", args.mask.route_masked ? "true" : "false",
-            args.softcap.mode == ActivationMode::SILU_STEP ? "true" : "false");
+            args.softcap.mode == ActivationMode::SILU_STEP ? "true" : "false",
+            args.softcap.mode == ActivationMode::SILU_OAI ? "true" : "false");
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         auto& p = args.params;
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, p.input, p.output, p.scales, p.masked_m, p.rows_per_batch, p.row_slots, p.limit, p.weight_inv_scale, p.beta, p.linear_beta));
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, p.input, p.output, p.scales, p.masked_m, p.rows_per_batch, p.row_slots, p.limit, p.weight_inv_scale, p.beta, p.linear_beta, p.alpha));
     }
 };
 namespace activation {
@@ -92,7 +96,7 @@ inline ActivationLaunchArgs make_activation_args(int n, const torch::Tensor& inp
         float inverse = 1.0f) {
     ActivationParams params{input.data_ptr(), output.data_ptr(), scales, mask.masked_m,
         rows_per_batch ? rows_per_batch : mask.rows_per_batch,
-        mask.row_slots, limit, inverse, softcap.beta, softcap.linear_beta};
+        mask.row_slots, limit, inverse, softcap.beta, softcap.linear_beta, softcap.alpha};
     return {n, false, mask, softcap, launch, params};
 }
 static int64_t launch_rows(const torch::Tensor& input, int64_t rows, const ActivationMaskArgs& mask) {
@@ -143,20 +147,20 @@ static torch::Tensor run_activation(const torch::Tensor& input, int n, int64_t r
 }
 
 // Output row scales include GEMM2's inverse weight scale; quantization codes do not.
-static std::pair<torch::Tensor, torch::Tensor> run_activation_fp8_channel(
-        const torch::Tensor& input, int64_t n, int64_t rows, float limit, float weight_inv_scale, const ActivationMaskArgs& mask = {},
+static std::pair<torch::Tensor, torch::Tensor> run_activation_channel(
+        QuantMode mode, const torch::Tensor& input, int64_t n, int64_t rows, float limit, float weight_inv_scale, const ActivationMaskArgs& mask = {},
         const ActivationSoftcapArgs& softcap = {}) {
     auto shape = input.sizes().vec();
     shape.back() = n;
-    auto output = at::empty(shape, input.options().dtype(torch::kFloat8_e4m3fn));
+    auto output = at::empty(shape, input.options().dtype(mode == QuantMode::INT8_CHANNEL ? torch::kInt8 : torch::kFloat8_e4m3fn));
     shape.back() = 1;
     auto scales = at::empty(shape, input.options().dtype(torch::kFloat32));
     if (rows) {
         LaunchArgs launch_args;
-        launch_args = LaunchArgs{dim3(launch_rows(input, rows, mask)), dim3(activation_fp8_channel_threads(n)), 0};
+        launch_args = LaunchArgs{dim3(launch_rows(input, rows, mask)), dim3(activation_channel_threads(n)), 0};
         auto args = make_activation_args(n, input, output, scales.data_ptr(), limit, mask, softcap,
             launch_args, 0, weight_inv_scale);
-        args.mode = QuantMode::FP8_CHANNEL;
+        args.mode = mode;
         const auto& runtime = compiler->build(activation_kernel_name(args),
             PPUActivationQuantRuntime::generate(args));
         PPUActivationQuantRuntime::launch(runtime, args);

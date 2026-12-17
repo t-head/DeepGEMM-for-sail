@@ -23,6 +23,7 @@
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/batch_gemm_args.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
+#include "fp8_dense_cute_free_runtime.hpp"
 
 using namespace deep_gemm_int8;
 namespace deep_gemm {
@@ -139,7 +140,10 @@ public:
                                info.dense_s2_opt, is_aligned_n, info.kernel_name);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(const Args& args,
+                                     const char* header = "deep_gemm/impls/int8_densegemm_cutlass3.cuh",
+                                     const char* kernel = "cutlass::gemm::kernel::DenseGemmKernel",
+                                     const char* min_blocks = "GemmOcc::kMinBlocksPerMultiprocessor") {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
         // IsAlignedN is derived from the runtime problem N and block_n (n % block_n == 0),
@@ -149,7 +153,7 @@ public:
         const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
         const bool is_aligned_n = (shape_n % args.launch_info.block_n == 0);
         return fmt::format(R"(
-#include <deep_gemm/impls/int8_densegemm_cutlass3.cuh>
+#include <{15}>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{
 using namespace cute;
@@ -233,7 +237,7 @@ using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     IsAlignedN>;
 
 using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
-using GemmKernel = cutlass::gemm::kernel::DenseGemmKernel<
+using GemmKernel = {16}<
     Shape<int,int,int,int>,
     CollectiveMainloop,
     CollectiveEpilogue,
@@ -249,7 +253,7 @@ using GemmOcc = GemmOccModel<BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, 
                             false, kVregOverhead>;
 
 extern "C"
-__launch_bounds__(GemmKernel::MaxThreadsPerBlock, GemmOcc::kMinBlocksPerMultiprocessor)
+__launch_bounds__(GemmKernel::MaxThreadsPerBlock, {17})
 __global__ void {10}(
   typename GemmKernel::Params params
 ) {{
@@ -270,7 +274,8 @@ __global__ void {10}(
                        args.launch_info.dense_s2_opt,
                        is_aligned_n ? "true" : "false",
                        args.launch_info.kernel_name,
-                       hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu);
+                       hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
+                       header, kernel, min_blocks);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -684,12 +689,21 @@ using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool,
 static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
                                      const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                      const torch::Tensor& out, const int& m, const int& n, const int& k,
-                                     std::optional<ConfigTuple> configs = std::nullopt) {
+                                     std::optional<ConfigTuple> configs = std::nullopt,
+                                     bool has_c = false) {
     TORCH_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous");
     if (m == 0) {
         return;
     }
     int num_sms = get_num_sms();
+
+    if (is_ppu1v5_device() && !configs.has_value() && !has_c &&
+        lhs.scalar_type() == torch::kFloat8_e4m3fn &&
+        !deep_gemm_lut::get_runtime_config(
+            m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value() &&
+        try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
+        return;
+    }
 
     WorkConfigTuple selected_config;
     if (configs.has_value()) {
@@ -887,7 +901,8 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
                       const torch::Tensor& rhs_scales, const torch::Tensor& out, const int& m, const int& n,
-                      const int& k, std::optional<ConfigTuple> configs = std::nullopt) {
-    gemm_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, configs);
+                      const int& k, std::optional<ConfigTuple> configs = std::nullopt,
+                      bool has_c = false) {
+    gemm_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, configs, has_c);
 }
 } // namespace deep_gemm

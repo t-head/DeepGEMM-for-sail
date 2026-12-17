@@ -6,6 +6,7 @@
 #include <hggc_runtime.h>
 #include <cstdint>
 #include <math.h>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/impls/mega_moe_io.cuh>
 
 namespace deep_gemm::mega_moe::fp8_channelwise {
@@ -48,7 +49,7 @@ CUTLASS_DEVICE void fp8_mega_moe_pre_dispatch_kernel_device(
             reinterpret_cast<const __ppu_bfloat162*>(&bits);
 #pragma unroll
         for (uint32_t i = 0; i < kVecElems / 2; ++i) {
-            const float2 values = __bfloat1622float2(pairs[i]);
+            const float2 values = DG_BF1622FLOAT2(pairs[i]);
             local_max = fmaxf(local_max, fabsf(values.x));
             local_max = fmaxf(local_max, fabsf(values.y));
         }
@@ -92,7 +93,7 @@ CUTLASS_DEVICE void fp8_mega_moe_pre_dispatch_kernel_device(
             reinterpret_cast<const __ppu_bfloat162*>(&bits);
 #pragma unroll
         for (uint32_t i = 0; i < kVecElems / 2; ++i) {
-            const float2 values = __bfloat1622float2(pairs[i]);
+            const float2 values = DG_BF1622FLOAT2(pairs[i]);
             const float q0 = values.x * scale_inv;
             const float q1 = values.y * scale_inv;
             const uint16_t packed = __hg_cvt_float2_to_fp8x2(

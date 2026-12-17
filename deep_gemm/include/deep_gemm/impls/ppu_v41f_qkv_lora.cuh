@@ -5,6 +5,7 @@
 #include <hggc_fp8.h>
 #include <type_traits>
 
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/layout/v41f_qkv_lora.cuh>
 
 namespace deep_gemm::experimental {
@@ -26,7 +27,7 @@ __device__ __forceinline__ float2 v41_normalized_pair(const V41fNormalizedPack<K
     if constexpr (KeepFp32)
         return pack.pairs[j];
     else
-        return __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162*>(&pack)[j]);
+        return DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&pack)[j]);
 }
 
 template <int Width, bool KeepFp32>
@@ -42,7 +43,7 @@ __device__ __forceinline__ void v41_normalize(const __ppu_bfloat16* row, const _
         const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&input[i]);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float2 v = __bfloat1622float2(pairs[j]);
+            const float2 v = DG_BF1622FLOAT2(pairs[j]);
             sums[j] = fmaf(v.y, v.y, fmaf(v.x, v.x, sums[j]));
         }
     }
@@ -65,14 +66,14 @@ __device__ __forceinline__ void v41_normalize(const __ppu_bfloat16* row, const _
         const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&input[i]);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float2 v = __bfloat1622float2(pairs[j]);
-            const float2 gain = __bfloat1622float2(weights[j]);
+            const float2 v = DG_BF1622FLOAT2(pairs[j]);
+            const float2 gain = DG_BF1622FLOAT2(weights[j]);
             const float x = (v.x * inv) * (gain.x * multiplier);
             const float y = (v.y * inv) * (gain.y * multiplier);
             if constexpr (KeepFp32)
                 normalized[i].pairs[j] = make_float2(x, y);
             else
-                reinterpret_cast<__ppu_bfloat162*>(&normalized[i])[j] = __floats2bfloat162_rn(x, y);
+                reinterpret_cast<__ppu_bfloat162*>(&normalized[i])[j] = DG_FLOATS2BF162_RN(x, y);
         }
     }
 }
@@ -97,7 +98,7 @@ __device__ __forceinline__ void v41_store_qa(const V41fQkvRowsArgs& args, int ro
         #pragma unroll
         for (int delta = 16; delta > 0; delta >>= 1)
             maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, delta));
-        maximum = fmaxf(maximum, 1e-4f);
+        maximum = fmaxf(maximum, 1e-10f);
     } else {
         // Magnitudes of finite BF16 values have the same order as their unsigned encodings.
         uint32_t packed_maximum = 0;
@@ -113,12 +114,11 @@ __device__ __forceinline__ void v41_store_qa(const V41fQkvRowsArgs& args, int ro
         for (int delta = 16; delta > 0; delta >>= 1)
             maximum_bits = max(maximum_bits, __shfl_xor_sync(0xffffffffu, maximum_bits, delta));
 
-        // Match the per-token quantization convention of Mega mHC.
-        maximum = fmaxf(__uint_as_float(maximum_bits << 16), 1e-4f);
+        maximum = fmaxf(__uint_as_float(maximum_bits << 16), 1e-10f);
     }
     if (lane == 0)
         args.q_a_scale[row_idx] = maximum * (1.f / 448.f);
-    const float inverse = (1.f / maximum) * 448.f;
+    const float inverse = __fdividef(448.f, maximum);
     auto* out = reinterpret_cast<uint2*>(args.q_a + int64_t(row_idx) * kV41QRank);
     #pragma unroll
     for (int i = 0; i < kV41QRank / 256; ++i) {
@@ -182,7 +182,7 @@ __device__ __forceinline__ void v41_store_kv(const V41fQkvRowsArgs& args, int ro
                 const float c = rope[d], s = rope[d + 32];
                 float2 rotated = make_float2(fmaf(-y, s, x * c), fmaf(x, s, y * c));
                 if constexpr (!KeepFp32)
-                    rotated = __bfloat1622float2(__floats2bfloat162_rn(rotated.x, rotated.y));
+                    rotated = DG_BF1622FLOAT2(DG_FLOATS2BF162_RN(rotated.x, rotated.y));
                 values[2 * j] = rotated.x;
                 values[2 * j + 1] = rotated.y;
             }
@@ -222,8 +222,8 @@ __device__ __forceinline__ void v41_store_qa_factored(const V41fQkvRowsArgs& arg
         const auto* weight = reinterpret_cast<const __ppu_bfloat162*>(&packed_weight);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float2 v = __bfloat1622float2(input[j]);
-            const float2 w = __bfloat1622float2(weight[j]);
+            const float2 v = DG_BF1622FLOAT2(input[j]);
+            const float2 w = DG_BF1622FLOAT2(weight[j]);
             sum[j] = fmaf(v.y, v.y, fmaf(v.x, v.x, sum[j]));
             const float2 vw = make_float2(v.x * w.x, v.y * w.y);
             maximum[j] = fmaxf(maximum[j], fmaxf(fabsf(vw.x), fabsf(vw.y)));
@@ -245,10 +245,10 @@ __device__ __forceinline__ void v41_store_qa_factored(const V41fQkvRowsArgs& arg
         asm("ppu.rsqrt.approx.f32 %0, %1;" : "=f"(inv_rms) : "f"(mean));
         const float gain = 2.f * inv_rms;
         // RMSNorm gain is common to the row, so fold it into FP8 quantization.
-        const float normalized_max = fmaxf(row_max * gain, 1e-4f);
+        const float normalized_max = fmaxf(row_max * gain, 1e-10f);
         if (isfinite(row_max) && isfinite(normalized_max)) {
             args.q_a_scale[row_idx] = normalized_max * (1.f / 448.f);
-            quant_multiplier = gain * ((1.f / normalized_max) * 448.f);
+            quant_multiplier = gain * __fdividef(448.f, normalized_max);
         } else {
             quant_multiplier = -1.f;
         }

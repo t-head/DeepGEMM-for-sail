@@ -245,12 +245,13 @@ public:
                                info.kernel_name, args.launch_args.smem_size);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(const Args& args, const char* header = "deep_gemm/impls/fp8_gemm.cuh",
+                                     const char* kernel = "DeepGemmUniversal", const char* scale_n = "cute::_128") {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
         return fmt::format(
             R"(
-#include <deep_gemm/impls/fp8_gemm.cuh>
+#include <{18}>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{
 using namespace cute;
@@ -276,7 +277,7 @@ static constexpr GemmType kGemmType = GemmType::{9};
 static constexpr KernelStrategy kKernelStrategy = KernelStrategy::{10}; //Default;
 static constexpr bool kEnableSboOverlap = {11};
 
-using ScaleGranularityShape = cute::Shape<cute::_1,cute::_128,cute::_128>;
+using ScaleGranularityShape = cute::Shape<cute::_1,{20},cute::_128>;
 using ScaleConfig         = decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, false, true>(ScaleGranularityShape{{}}));
 using LayoutSFA           = decltype(ScaleConfig::deduce_layoutSFA());                     // Layout type for SFA matrix operand
 using LayoutSFB           = decltype(ScaleConfig::deduce_layoutSFB());
@@ -363,7 +364,7 @@ using CollectiveEpilogue = typename cutlass::platform::conditional<
     CollectiveEpilogueNoTsm
 >::type;
 
-using GemmKernel = DeepGemmUniversal<
+using GemmKernel = {19}<
   Shape<int,int,int,int>,
   CollectiveMainloop,
   CollectiveEpilogue,
@@ -398,7 +399,7 @@ __global__ void {12}(
             args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.num_stages, args.launch_info.gemm_type,
             args.launch_info.kernel_strategy, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_name,
             hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-            args.launch_args.smem_size);
+            args.launch_args.smem_size, header, kernel, scale_n);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -407,6 +408,30 @@ __global__ void {12}(
 };
 
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
+
+inline FP8GemmRuntime::GemmArguments make_fp8_dense_gemm_args(
+        const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
+        const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
+        const torch::Tensor& out, int m, int n, int k, int num_sms) {
+    using Stride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
+    using ScaleConfig = FP8GemmRuntime::ScaleConfig;
+    const auto shape = cute::make_shape(m, n, k, 1);
+    const auto sd = cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(m, n, 1));
+    return {
+        .mode = cutlass::gemm::GemmUniversalMode::kGemm,
+        .problem_shape = shape,
+        .mainloopargs = {reinterpret_cast<cutlass::float_e4m3_t*>(lhs.data_ptr<at::Float8_e4m3fn>()),
+                         cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(m, k, 1)),
+                         reinterpret_cast<cutlass::float_e4m3_t*>(rhs.data_ptr<at::Float8_e4m3fn>()),
+                         cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(n, k, 1)), 4,
+                         lhs_scales.data_ptr<float>(), ScaleConfig::tile_atom_to_shape_SFA(shape),
+                         rhs_scales.data_ptr<float>(), ScaleConfig::tile_atom_to_shape_SFB(shape)},
+        .epilogueargs = {{1, 0}, nullptr, sd, reinterpret_cast<cutlass::bfloat16_t*>(out.data_ptr<at::BFloat16>()), sd},
+        .hw_info = {0, num_sms},
+        .scheduler = {static_cast<uint32_t>(m), nullptr},
+    };
+}
+
 static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
                      const torch::Tensor& rhs_scales, const torch::Tensor& out, const int& m, const int& n,
                      const int& k, std::optional<ConfigTuple> configs = std::nullopt) {
@@ -426,69 +451,9 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     auto SMSIZE = std::get<0>(smem_config);
     uint32_t kNumGroups = 1;
 
-    using StrideA = cute::Stride<int64_t, cute::Int<1>, int64_t>;
-    using StrideB = cute::Stride<int64_t, cute::Int<1>, int64_t>;
-    using ScaleGranularityShape = cute::Shape<cute::_1, cute::_128, cute::_128>;
-    using ScaleConfig =
-        decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, false, true>(
-            ScaleGranularityShape{}));
-    using LayoutSFA = decltype(ScaleConfig::deduce_layoutSFA()); // Layout type for SFA matrix operand
-    using LayoutSFB = decltype(ScaleConfig::deduce_layoutSFB());
-    static constexpr bool kEnableMultistageOnN = false;
-    auto stride_A = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, k, 1));
-    auto stride_B = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(n, k, 1));
-    auto stride_D = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, n, 1));
-
-    LayoutSFA layout_SFA;
-    LayoutSFB layout_SFB;
-    layout_SFA = ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(m, n, k, 1));
-    layout_SFB = ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(m, n, k, 1));
-    int* grouped_layout = nullptr;
-    int* block_m_info = nullptr;
-    int* layout_info = grouped_layout;
-
-    static constexpr GemmType kGemmType = GemmType::Normal;
-    constexpr static bool kIsNoPadPreprocessLayout = kGemmType == GemmType::MGroupedNoPad && kNumGroups >= 128;
-    if (kIsNoPadPreprocessLayout) {
-        uint32_t block_size = std::max(32, next_power_of_two(kNumGroups));
-        auto compute_block_info_args = ComputeBlockInfoKernelRuntime::Args{
-            .launch_attr_args = {reinterpret_cast<const uint32_t*>(grouped_layout), 256,
-                                 reinterpret_cast<uint32_t*>(block_m_info)},
-            .launch_args = {1, block_size, 0},
-        };
-        const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
-        const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
-    }
-
-    cutlass::float_e4m3_t* converted_input_b =
-        reinterpret_cast<cutlass::float_e4m3_t*>(rhs.data_ptr<at::Float8_e4m3fn>());
-    cutlass::float_e4m3_t* converted_input_a =
-        reinterpret_cast<cutlass::float_e4m3_t*>(lhs.data_ptr<at::Float8_e4m3fn>());
-    cutlass::bfloat16_t* converted_output = reinterpret_cast<cutlass::bfloat16_t*>(out.data_ptr<at::BFloat16>());
-    float* scales_a_ptr = lhs_scales_aligned.data_ptr<float>();
-    float* scales_b_ptr = rhs_scales.data_ptr<float>();
-    cutlass::KernelHardwareInfo hw_info;
-    hw_info.device_id = 0;
-    hw_info.cu_count = num_sms_new;
     dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
-    dim3 grid = get_grid_shape(hw_info.cu_count);
-    const auto gemm_args = FP8GemmRuntime::GemmArguments{
-        .mode = cutlass::gemm::GemmUniversalMode::kGemm,
-        .problem_shape = {m, n, k, 1},
-        .mainloopargs = {converted_input_a, stride_A, converted_input_b, stride_B, 4,
-                        scales_a_ptr, layout_SFA, scales_b_ptr, layout_SFB},
-        .epilogueargs =
-            {
-                {1, 0},
-                nullptr,
-                stride_D,
-                converted_output,
-                stride_D,
-            },
-        .hw_info = hw_info,
-        .scheduler = {(uint32_t)m, grouped_layout},
-        .signal = nullptr};
+    dim3 grid = get_grid_shape(num_sms_new);
+    const auto gemm_args = make_fp8_dense_gemm_args(lhs, lhs_scales_aligned, rhs, rhs_scales, out, m, n, k, num_sms_new);
 
     FP8GemmRuntime::GemmKernelParams params = FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
@@ -504,7 +469,7 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     args.launch_args.grid_dim.x *= blocks_per_cu;
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
-        dg_prof_params.set_params(kGemmType, false, std::string("fp8"), kNumGroups, m, n, k, 0, grouped_layout,
+        dg_prof_params.set_params(GemmType::Normal, false, std::string("fp8"), kNumGroups, m, n, k, 0, nullptr,
                                   current_stream());
     }
     {

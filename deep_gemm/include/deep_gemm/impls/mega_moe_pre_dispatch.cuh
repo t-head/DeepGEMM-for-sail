@@ -4,6 +4,7 @@
 #include <hggc_bf16.h>
 #include <cutlass/numeric_conversion.h>
 
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/common/exception.cuh>
 #include <deep_gemm/impls/mega_moe_io.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
@@ -29,7 +30,7 @@ __device__ __forceinline__ __ppu_bfloat16 fast_pow2_bf16(int x) {
 __device__ __forceinline__ void calculate_mxfp4_scales_bf16(
     __ppu_bfloat16 amax, __ppu_bfloat16& scale, uint8_t& scale_inv) {
     constexpr float kAmaxInvMXFP4 = 0.16666667f;  // 1/6.0, max representable E2M1 value
-    __ppu_bfloat16 scale_inv_bf16 = __hmul(amax, __float2bfloat16(kAmaxInvMXFP4));
+    __ppu_bfloat16 scale_inv_bf16 = __hmul(amax, DG_FLOAT2BF16(kAmaxInvMXFP4));
     uint16_t scale_inv_bits = *reinterpret_cast<uint16_t*>(&scale_inv_bf16);
     // Round the magnitude up to a UE8M0 exponent.
     uint16_t biased_exp_scale_inv = static_cast<uint16_t>(
@@ -54,7 +55,7 @@ __device__ __forceinline__ void quantize_int8_token(
         const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&raw);
         #pragma unroll
         for (int j = 0; j < 8; ++j)
-            amax = fmaxf(amax, fabsf(__bfloat162float(values[j])));
+            amax = fmaxf(amax, fabsf(DG_BF162FLOAT(values[j])));
     }
     amax = tix::block_reduce_max<256>(amax, warp_max, epsilon);
     const float multiplier = 127.0f / amax;
@@ -67,7 +68,7 @@ __device__ __forceinline__ void quantize_int8_token(
         auto* quantized = reinterpret_cast<int8_t*>(&packed);
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const float value = __bfloat162float(values[j]) * multiplier;
+            const float value = DG_BF162FLOAT(values[j]) * multiplier;
             quantized[j] = cutlass::NumericConverter<int8_t, float>{}(value);
         }
         reinterpret_cast<int2*>(data)[i] = packed;
@@ -97,7 +98,7 @@ __device__ __forceinline__ void quantize_fp4_token(
         const int chunk = it * kQuantThreads + tid;
         if (tid >= kQuantThreads || chunk >= kChunks) continue;
         __ppu_bfloat162 values[8];
-        __ppu_bfloat162 max2 = __float2bfloat162_rn(0.0f);
+        __ppu_bfloat162 max2 = DG_FLOAT2BF162_RN(0.0f);
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             values[j] = reinterpret_cast<const __ppu_bfloat162*>(&raw[it][j / 4])[j % 4];
@@ -113,11 +114,11 @@ __device__ __forceinline__ void quantize_fp4_token(
         word |= __shfl_xor_sync(0xffffffffu, word, 2);
         word |= __shfl_xor_sync(0xffffffffu, word, 4);
         if (lane % 8 == 0) __stbl(scales + chunk / 8, word);
-        const auto multiplier = __halves2bfloat162(scale, scale);
+        const auto multiplier = DG_HALVES2BF162(scale, scale);
         int2 packed;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const float2 value = __bfloat1622float2(__hmul2(values[j], multiplier));
+            const float2 value = DG_BF1622FLOAT2(__hmul2(values[j], multiplier));
             reinterpret_cast<uint8_t*>(&packed)[j] = cvt_f32x2_to_fp4x2(value.y, value.x);
         }
         __stbl(fp4 + chunk, packed);

@@ -5,6 +5,7 @@ import shlex
 import re
 import traceback
 import functools
+import statistics
 from deep_gemm import get_m_alignment_for_contiguous_layout
 try:
     from deep_gemm import get_col_major_tma_aligned_tensor
@@ -1194,7 +1195,7 @@ def parse_deepgemm_string_re(s):
     supported_indexer_epilogue_type = ["fp32", "bf16"]
     supported_quant_type = ["non_quantized", "block", "channel", "group"]
     import re
-    supported_gemm_type.extend(("KGroupedContiguous", "KGroupedNopad"))
+    supported_gemm_type.extend(("KGroupedContiguous", "KGroupedNopad", "GemmReduceScatter"))
     dg_params = r"(" + "|".join(supported_gemm_type) + r"),(.+)"
     pattern = re.compile(dg_params)
     m = pattern.search(s.strip("."))
@@ -1407,9 +1408,184 @@ def gemm_call_with_sms(args, call):
             deep_gemm.set_num_sms(0)
 
 
+def dense_pipeline_inputs(a, b, pattern):
+    """Separable BF16 values provide an exact CPU oracle, including rounding ties."""
+    m, k = a.shape
+    n = b.shape[0]
+    if k < 2:
+        raise ValueError('Pipeline and rounding patterns require K >= 2')
+    left = (1 + torch.arange(m) % 3).float()
+    right = (1 - torch.arange(n) % 3).float()
+    if pattern == 'pipeline':
+        ks = torch.arange(k)
+        va, vb = (1 + ks % 7).float() / 8, (1 + ks % 5).float() / 4
+        lhs, rhs = left[:, None] * va, right[:, None] * vb
+        scale = (va[:-1] * vb[:-1]).sum()
+    else:
+        lhs, rhs = torch.zeros(m, k), torch.zeros(n, k)
+        lhs[:, 0], rhs[:, 0] = left, right
+        scale = 1
+    # Keep the last product exactly representable even at the largest partial
+    # sum (3 * scale). At K=131072 the FP32 spacing reaches 1/64.
+    tail = 1 / 16
+    while 3 * scale >= (1 << 24) * tail**2:
+        tail *= 2
+    lhs[:, -1] = rhs[:, -1] = tail
+    a.copy_(lhs)
+    b.copy_(rhs)
+    product = left[:, None] * right[None, :] * scale + tail**2
+    bias = ((torch.arange(m)[:, None] % 11 - torch.arange(n)[None, :] % 13).float() / 32 + 1 / 256)
+    if m and n > 1:
+        bias[0, 1] = 1 + 1 / 4096  # FP32 C must not be rounded to BF16.
+    return product.to(a.device), bias
+
+
+def check_dense_810e_layouts(a, b, out):
+    """Exercise the public entries directly so the case runner cannot skip the rejections."""
+    saved, version = out.clone(), out._version
+    for op, lhs, rhs in ((deep_gemm.bf16_gemm_nn, a, b.T),
+                         (deep_gemm.bf16_gemm_tn, a.T, b.T),
+                         (deep_gemm.bf16_gemm_tt, a.T, b)):
+        # The views become ordinary NT inputs after the wrapper transposes them.
+        for x, y in ((lhs, rhs), (lhs.contiguous(), rhs.contiguous())):
+            with np.testing.assert_raises_regex(RuntimeError, 'require PPU1.5'):
+                op(x, y, out)
+    # A contiguous [K,1] weight and its transpose both have strides (1,1).
+    with np.testing.assert_raises_regex(RuntimeError, 'require PPU1.5'):
+        deep_gemm.bf16_gemm_nn(a, b.new_empty((a.size(1), 1)), out.new_empty((a.size(0), 1)))
+    with np.testing.assert_raises_regex(RuntimeError, 'require PPU1.5'):
+        deep_gemm.bf16_gemm_nt(a.T.contiguous().T, b, out)
+    assert out._version == version
+    gemm_assert_exact(out, saved)
+
+
+def check_dense_contract(gemm, a, b, out, initial_c, product):
+    """Exercise tensor metadata and mutation contracts through the public API."""
+    def exact(actual, expected):
+        gemm_assert_exact(actual.detach(), expected)
+
+    for lhs, rhs in ((torch._neg_view(a), b), (a, torch._neg_view(b))):
+        deep_gemm.bf16_gemm_nt(lhs, rhs, out)
+        exact(out, -product)
+    d = initial_c.clone()
+    deep_gemm.bf16_gemm_nt(a[:, :0], b[:, :0], d, c=torch._neg_view(d))
+    exact(d, -initial_c)
+    padded = a.new_empty((a.size(1), a.size(0) + 1))[:, :-1].T
+    with np.testing.assert_raises_regex(RuntimeError, 'packed transpose'):
+        deep_gemm.bf16_gemm_nt(padded, b, d)
+    with np.testing.assert_raises_regex(RuntimeError, 'lazy negative'):
+        gemm(torch._neg_view(d))
+    exact(d, -initial_c)
+    c = torch._neg_view(initial_c.clone())
+    assert c.is_neg()
+    gemm(out, c=c)
+    exact(out, product - initial_c.float())
+    deep_gemm.bf16_gemm_nn(a, b.T, d, c=d)
+    exact(d, out)
+    with torch.enable_grad():
+        for budget in (0, 4):
+            source = initial_c.clone().requires_grad_()
+            d = torch.empty_like(out)
+            gemm_call_with_sms({'num_sms': budget}, lambda: gemm(d, c=source))
+            exact(d, product + initial_c.float())
+            d.sum().backward()
+            exact(source.grad, torch.ones_like(source))
+    for source in (None, initial_c):
+        d = torch.full_like(out, -3.)
+        x = torch.ones_like(d, requires_grad=True)
+        with torch.enable_grad(), torch.autograd.graph.allow_mutation_on_saved_tensors():
+            loss = (x * d).sum()
+            gemm(d, c=source)
+            gemm(d, c=d)
+            loss.backward()
+            exact(x.grad, torch.full_like(x, -3.))
+    previous = deep_gemm.get_compile_mode()
+    d = torch.full_like(out, -9.)
+    c = initial_c.clone()
+    versions = c._version, d._version
+    try:
+        deep_gemm.set_compile_mode(1)
+        gemm(d)
+        gemm(d, c=c)
+        gemm(d, c=d)
+    finally:
+        deep_gemm.set_compile_mode(previous)
+    assert (c._version, d._version) == versions
+    exact(c, initial_c)
+    exact(d, torch.full_like(d, -9.))
+
+
+def print_dense_performance(args, t):
+    m, n, k, d = args['m'], args['n'], args['k'], args['data_type']
+    print(f' > Performance (dtype={str(d)}, m={m:5}, n={n:5}, k={k:5}): {t * 1e6:4.0f} us | '
+          f'throughput: {2 * m * n * k / t / 1e12:4.0f} TFLOPS, '
+          f'{(m * k + k * n + m * n * 2) / 1e9 / t:4.0f} GB/s')
+
+
+def bench_dense_beta_pair(args, gemm, out, c, initial_c, product, check):
+    """Time complete beta=0/1 API graphs, alternating order between samples.
+
+    D resets and accuracy checks are outside the events. Aliased C accumulates
+    once per graph node; its reference rounds to the output dtype at each step.
+    """
+    calls, rounds = 20, args.get('bench_rounds', 5)
+    if rounds < 3:
+        raise ValueError('Paired timing requires at least three samples')
+    alias = args['accumulate'] == 'alias'
+    def reset():
+        out.copy_(initial_c) if alias else out.fill_(float('nan'))
+    def invoke(beta):
+        gemm_call_with_sms(args, lambda: gemm(out, c=c if beta else None))
+    def expected(beta, count):
+        value = initial_c
+        for _ in range(count if beta and alias else 1):
+            value = (product + (value.float() if beta else 0)).to(out.dtype)
+        return value
+    references = {beta: expected(beta, calls) for beta in (0, 1)} if check else {}
+    def validate(beta, reference):
+        if check:
+            gemm_assert_exact(out, reference)
+            if not alias:
+                gemm_assert_exact(c, initial_c)
+    graphs = {}
+    for beta in (0, 1):
+        reset()
+        for _ in range(5):
+            invoke(beta)
+        if check:
+            validate(beta, expected(beta, 5))
+        reset()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(calls):
+                invoke(beta)
+        graphs[beta] = graph
+    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    samples = {0: [], 1: []}
+    for sample in range(rounds):
+        for beta in ((0, 1) if sample % 2 == 0 else (1, 0)):
+            reset()
+            start.record()
+            graphs[beta].replay()
+            end.record()
+            end.synchronize()
+            samples[beta].append(start.elapsed_time(end) * 1000 / calls)
+            validate(beta, references.get(beta))
+    medians = {beta: statistics.median(values) for beta, values in samples.items()}
+    for beta, values in samples.items():
+        print(f' > DenseGemm beta={beta}, accumulate={args["accumulate"]}: '
+              f'median={medians[beta]:.3f} us, min={min(values):.3f} us, max={max(values):.3f} us, '
+              f'samples_us={values}')
+    print(f' > beta=1 degradation={100 * (medians[1] / medians[0] - 1):.2f}%, '
+          f'calls_per_graph={calls}, rounds={rounds}')
+
+
 def test_dense_gemm_api(args):
     """One caselist case for BF16/FP32 accuracy, accumulation or CU budgets."""
     m, n, k, dtype = args['m'], args['n'], args['k'], args['data_type']
+    layout = args.get('layout', 'nt')
+    if layout not in ('nt', 'nn', 'tn', 'tt') or (dtype == torch.float32 and layout != 'nt'):
+        raise ValueError('Unsupported dense GEMM layout')
     accumulation = args.get('accumulate', 'none')
     pattern = args.get('pattern', 'random')
     expected_error = args.get('expect_error')
@@ -1418,13 +1594,16 @@ def test_dense_gemm_api(args):
         raise ValueError('Dense API regression cases require nonnegative M/N/K')
     if accumulation not in ('none', 'separate', 'alias'):
         raise ValueError(f'Unsupported accumulate mode: {accumulation}')
-    if args.get('with_bias') or get_benchmark():
-        raise ValueError('Dense API regression cases require accuracy mode without bias or benchmarking')
+    if args.get('with_bias'):
+        raise ValueError('Dense API regression cases do not support bias')
+    if get_benchmark() and (fp32 or expected_error or args.get('configs') or
+                            (accumulation == 'none' and (layout == 'nt' or min(m, n, k) == 0))):
+        raise ValueError('Dense API timing requires supported BF16 inputs and default configs')
     if fp32:
         if accumulation != 'none' or pattern != 'random':
             raise ValueError('FP32 regression supports random inputs without C')
-    elif dtype not in (torch.bfloat16, 'bf16_bf16_fp32') or pattern not in ('random', 'cancellation'):
-        raise ValueError('BF16 regression requires BF16 inputs and random/cancellation pattern')
+    elif dtype not in (torch.bfloat16, 'bf16_bf16_fp32') or pattern not in ('random', 'cancellation', 'rounding', 'pipeline'):
+        raise ValueError('Unsupported BF16 regression dtype or input pattern')
     if pattern == 'cancellation' and accumulation == 'none':
         raise ValueError('Cancellation regression requires C')
 
@@ -1433,18 +1612,21 @@ def test_dense_gemm_api(args):
     generator = torch.Generator().manual_seed(810)
     output_dtype = torch.float32 if fp32 or dtype == 'bf16_bf16_fp32' else torch.bfloat16
     operands = []
-    for rows, name in ((m, 'a'), (n, 'b')):
+    for rows, name, transposed in ((m, 'a', layout[0] == 't'), (n, 'b', layout[1] == 'n')):
         offset = args.get('offset_' + name, 0)
         if offset not in (0, 1):
             raise ValueError('Dense regression storage offsets must be 0 or 1 element')
         input_dtype = torch.float32 if fp32 else torch.bfloat16
-        tensor = torch.empty(rows * k + offset, device='cuda', dtype=input_dtype)[offset:].view(rows, k)
-        if not compiling:
+        tensor = torch.empty(rows * k + offset, device='cuda', dtype=input_dtype)[offset:]
+        # Keep logical [M,K] and [N,K] views for the reference and graph updates.
+        physical = tensor.view(k, rows) if transposed else tensor.view(rows, k)
+        logical = physical.T if transposed else physical
+        if not compiling and pattern not in ('rounding', 'pipeline'):
             values = (torch.randn((rows, k), generator=generator) / k ** 0.25 if fp32 and k
                       else gemm_exact_values((rows, k), generator))
-            tensor.copy_(values)
-        operands.append(tensor)
-    a, b = operands
+            logical.copy_(values)
+        operands.append((logical, physical))
+    (a, physical_a), (b, physical_b) = operands
     if fp32:
         if not compiling and m >= 2 and n >= 2 and k >= 2:
             # Keep random full-output coverage and plant independent A/B precision
@@ -1472,32 +1654,52 @@ def test_dense_gemm_api(args):
             a[0, 0], b[0, 0] = 1, 1
             a[0, -1], b[0, -1] = 1 / 16, 1 / 16
 
+    product = bias = None
+    if pattern in ('rounding', 'pipeline') and not compiling:
+        product, bias = dense_pipeline_inputs(a, b, pattern)
+
     offset_d = args.get('offset_d', 0)
-    if offset_d not in (0, 1):
-        raise ValueError('Dense regression output offset must be 0 or 1 element')
+    if not isinstance(offset_d, int) or offset_d < 0:
+        raise ValueError('Dense regression output offset must be a nonnegative element count')
     output_start = 64 + offset_d
     storage = torch.full((m * n + output_start + 64,), 8., device='cuda', dtype=output_dtype)
-    out = storage[output_start:-64].view(m, n)
+    out = storage[output_start:-64].view(m, n).detach()
     if args.get('output_alias'):
         if args['output_alias'] != 'input' or not expected_error or n > k:
             raise ValueError('output_alias:input requires a rejection case with N<=K')
-        storage = a.view(-1)
+        storage = physical_a.view(-1)
         if compiling:
             storage.fill_(8.)
         out = storage[:m * n].view(m, n)
-    c = initial_c = None
+    c = initial_c = c_storage = c_unchanged = None
     if not fp32 and accumulation != 'none':
         initial_c = torch.full((m, n), -1., device='cuda', dtype=output_dtype)
         if not compiling and pattern != 'cancellation':
-            initial_c.copy_(gemm_exact_values((m, n), generator))
-        if 'c_stride' in args:
+            initial_c.copy_(bias if bias is not None else gemm_exact_values((m, n), generator))
+        if args.get('c_broadcast'):
+            if accumulation != 'separate' or not m:
+                raise ValueError('Broadcast C requires separate C and nonempty M')
+            initial_c.copy_(initial_c[:1].clone().expand_as(initial_c))
+            c = initial_c[:1].clone().expand(m, n)
+        elif 'offset_c' in args:
+            offset_c = args['offset_c']
+            if accumulation != 'separate' or not isinstance(offset_c, int) or offset_c < 0:
+                raise ValueError('C offset requires separate C and a nonnegative element count')
+            c_storage = torch.full((m * n + offset_c + 64,), 8., device='cuda', dtype=output_dtype)
+            c = c_storage[offset_c:-64].view(m, n)
+        elif 'c_stride' in args:
             if accumulation != 'separate' or args['c_stride'] < n:
                 raise ValueError('c_stride requires separate C with a row stride >= N')
             c = torch.empty_strided((m, n), (args['c_stride'], 1), device='cuda', dtype=output_dtype)
         else:
             c = out if accumulation == 'alias' else torch.empty_like(out)
-        c.copy_(initial_c)
-    reference = gemm_reference(a, b) if check and not expected_error else None
+        if not args.get('c_broadcast'):
+            c.copy_(initial_c)
+        if c_storage is not None:
+            c_unchanged = c_storage.clone()
+    if product is None and check and not expected_error:
+        product = gemm_reference(a, b)
+    reference = product
     if check and c is not None and not expected_error:
         reference = reference + initial_c.float()
         if pattern == 'cancellation':
@@ -1510,25 +1712,50 @@ def test_dense_gemm_api(args):
         if fp32 or len(config) != 7:
             raise ValueError('BF16 configs must specify SMS/BM/BN/BK/WM/WN/stages')
         config = tuple(config) + (SMEM_CONFIG_UNUSED,)
-    def invoke():
+    if not fp32:
+        gemm = functools.partial(getattr(deep_gemm, 'bf16_gemm_' + layout), physical_a, physical_b)
+    def invoke(c_tensor=c):
         if fp32:
             deep_gemm.gemm_fp32_fp32_fp32_nt(a, b, out)
         else:
-            deep_gemm.bf16_gemm_nt(a, b, out, c=c, configs=config)
+            gemm(out, c=c_tensor, configs=config)
 
+    c_version = c._version if c is not None else None
+    out_version = out._version
     try:
         gemm_call_with_sms(args, invoke)
     except RuntimeError as error:
         if not expected_error or expected_error not in str(error):
             raise
         gemm_assert_exact(storage, unchanged)
+        assert out._version == out_version
         if accumulation == 'separate':
             gemm_assert_exact(c, initial_c)
         print('Passed expected dense API rejection')
         return
     if expected_error:
         raise AssertionError('Dense GEMM accepted unsupported arguments')
+    if not fp32:
+        writes_d = m > 0 and n > 0 and (k > 0 or accumulation != 'alias')
+        version_increment = int(writes_d and not compiling)
+        assert out._version == out_version + version_increment
+        if args.get('check_contract'):
+            if args.get('device') == '810e':
+                check_dense_810e_layouts(a, b, out)
+            if check:
+                # Empty and size-one dimensions do not constrain contiguous strides.
+                single = a.new_empty_strided((1, 1), (2, 2))
+                deep_gemm.bf16_gemm_nt(single, b.new_empty((0, 1)), out.new_empty((1, 0)),
+                                       c=out.new_empty_strided((1, 0), (2, 1)))
+                a0, b0 = a.new_empty((0, 8)).T, b.new_empty((1, 0))
+                column = out.new_empty_strided((8, 1), (1, 2)).fill_(2)
+                d = out.new_zeros(column.shape)
+                for source, expected in ((column, column), (None, torch.zeros_like(d))):
+                    deep_gemm.bf16_gemm_nt(a0, b0, d, c=source)
+                    gemm_assert_exact(d, expected)
     if compiling:
+        if c is not None and is_ppu1v5_device():
+            gemm_call_with_sms(args, lambda: invoke(None))
         gemm_assert_exact(storage, unchanged)
         if accumulation == 'separate':
             gemm_assert_exact(c, initial_c)
@@ -1545,7 +1772,79 @@ def test_dense_gemm_api(args):
             gemm_assert_exact(out, reference)
             if accumulation == 'separate':
                 gemm_assert_exact(c, initial_c)
-            if pattern == 'random' and min(m, n, k) > 0:
+            if c is not None and is_ppu1v5_device():
+                if accumulation == 'separate':
+                    assert c._version == c_version
+                # Repeated independent C must ignore old D; alias rounds after
+                # every call, including inside a captured graph.
+                repeats = args.get('repeats', 2)
+                replays = args.get('graph_replays', 0)
+                if repeats < 1 or replays < 0:
+                    raise ValueError('Invalid repeat or graph replay count')
+                expected = reference.to(output_dtype)
+                for _ in range(1, repeats):
+                    before = out._version
+                    gemm_call_with_sms(args, invoke)
+                    expected = (product + (expected.float() if accumulation == 'alias' else initial_c.float())).to(output_dtype)
+                    gemm_assert_exact(out, expected)
+                    assert out._version == before + version_increment
+                if replays:
+                    graph = torch.cuda.CUDAGraph()
+                    captured_ptrs = tuple(t.data_ptr() for t in (a, b, c, out))
+                    with torch.cuda.graph(graph):
+                        for _ in range(repeats):
+                            gemm_call_with_sms(args, invoke)
+                    for replay in range(replays):
+                        # Update one input at a time without changing captured addresses.
+                        # Negation preserves the exact-value inputs used by this harness.
+                        if replay % 3 < 2:
+                            (a if replay % 3 == 0 else b).neg_()
+                            product = gemm_reference(a, b)
+                        else:
+                            initial_c.neg_()
+                            if accumulation == 'separate':
+                                if args.get('c_broadcast'):
+                                    c[:1].copy_(initial_c[:1])
+                                else:
+                                    c.copy_(initial_c)
+                                if c_storage is not None:
+                                    c_unchanged.copy_(c_storage)
+                        if accumulation == 'alias':
+                            out.copy_(initial_c)
+                        else:
+                            out.fill_(float('nan'))
+                        c_version = c._version
+                        expected = initial_c
+                        for _ in range(repeats if accumulation == 'alias' else 1):
+                            expected = (product + expected.float()).to(output_dtype)
+                        assert tuple(t.data_ptr() for t in (a, b, c, out)) == captured_ptrs
+                        graph.replay()
+                        gemm_assert_exact(out, expected)
+                        if accumulation == 'separate':
+                            gemm_assert_exact(c, initial_c)
+                            assert c._version == c_version
+                        if c_storage is not None:
+                            gemm_assert_exact(c_storage, c_unchanged)
+                if accumulation == 'separate':
+                    gemm_assert_exact(c, initial_c)
+                    assert c._version == c_version
+                # Also check noC with exactly the same output layout.
+                gemm_call_with_sms(args, lambda: invoke(None))
+                gemm_assert_exact(out, product)
+                gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
+                gemm_assert_exact(storage[-64:], torch.full_like(storage[-64:], 8.))
+                if c_storage is not None:
+                    gemm_assert_exact(c_storage, c_unchanged)
+                if args.get('check_contract'):
+                    check_dense_contract(gemm, a, b, out, initial_c, product)
+            if layout != 'nt':
+                # The logical NT views must give the same product without a layout conversion.
+                out.fill_(float('nan'))
+                gemm_call_with_sms(args, lambda: deep_gemm.bf16_gemm_nt(a, b, out, configs=config))
+                gemm_assert_exact(out, product)
+            if get_benchmark() and c is not None:
+                bench_dense_beta_pair(args, gemm, out, c, initial_c, product, check)
+            if pattern == 'random' and min(m, n, k) > 0 and not args.get('c_broadcast'):
                 # Exact-value checks above isolate layout and rounding guards.
                 # Also retain normally distributed BF16 inputs, including low
                 # mantissa bits, with the ordinary GEMM accuracy threshold.
@@ -1564,6 +1863,14 @@ def test_dense_gemm_api(args):
                 if accumulation == 'separate':
                     gemm_assert_exact(c, initial_c)
                 print(f'Passed normal BF16 accuracy: {diff=:.10f}')
+    if get_benchmark() and not compiling:
+        if c is None:
+            # A singleton dimension can reduce a transposed layout to GEMV.
+            times = bench_kineto(lambda: gemm_call_with_sms(args, invoke), ('gemm', 'gemv_dense'),
+                                suppress_kineto_output=True)
+            print_dense_performance(args, sum(times))
+        elif not check:
+            bench_dense_beta_pair(args, gemm, out, c, initial_c, product, check)
     print('Passed with acc_check' if check else 'Passed without acc_check')
 
 
@@ -1596,7 +1903,7 @@ def test_gemm(args) -> None:
     # Keep the ordinary dense harness; opt into the stronger API regression
     # checks for explicit configurations, budgets, boundaries or accumulation.
     api_check = d in (torch.bfloat16, 'bf16_bf16_fp32') and (
-        args.get('check_api') or min(m, n, k) == 0 or any(key in args for key in
+        args.get('layout', 'nt') != 'nt' or args.get('check_api') or min(m, n, k) == 0 or any(key in args for key in
         ('configs', 'num_sms', 'expect_error', 'offset_a', 'offset_b', 'offset_d', 'output_alias', 'c_stride')))
     if api_check or d == torch.float32 or args.get('accumulate', 'none') != 'none':
         return test_dense_gemm_api(args)
@@ -1672,9 +1979,7 @@ def test_gemm(args) -> None:
                 print("ERROR: Unsupported dtype, please check!")
                 exit(1)
         t = bench_kineto(test_func, 'gemm', suppress_kineto_output=True)
-        print(f' > Performance (dtype={str(d)}, m={m:5}, n={n:5}, k={k:5}): {t * 1e6:4.0f} us | '
-            f'throughput: {2 * m * n * k / t / 1e12:4.0f} TFLOPS, '
-            f'{(m * k + k * n + m * n * 2) / 1e9 / t:4.0f} GB/s')
+        print_dense_performance(args, t)
     return
 
 def _check_k_grouped_output(actual, expected):
@@ -4073,8 +4378,8 @@ def test_mega_mhc(args):
                   store_bf16=args.get('store_bf16', 1), mode=mode)
     if kwargs['store_bf16'] not in (0, 1):
         raise ValueError('MegaMhc store_bf16 must be 0 or 1')
-    if dtype == torch.float8_e4m3fn and kwargs['sf_layout'] not in ('col', 'extra', 'token'):
-        raise ValueError('MegaMhc FP8 output requires sf_layout:col, extra or token')
+    if dtype == torch.float8_e4m3fn and kwargs['sf_layout'] not in ('col', 'extra', 'token', 'fp4', 'token_fp4'):
+        raise ValueError('MegaMhc FP8 output requires sf_layout:col, extra, token, fp4 or token_fp4')
     num_sms = args.get('num_sms')
     original_num_sms = deep_gemm.get_num_sms()
     try:

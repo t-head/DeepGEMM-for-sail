@@ -90,6 +90,7 @@ public:
         int fp4_m_block_group = 0;
         bool fp4_q_owner_epilogue = false;
         bool fp4_balance_output_tiles = false;
+        bool fp4_wide_dsa = false;
     };
 
     struct Args {
@@ -102,8 +103,9 @@ public:
         const auto& info = args.launch_info;
         std::string schedule_suffix;
         if (info.kernel_class == "PPUMqaLogitsFP4") {
-            schedule_suffix = fmt::format(", {}, {}, {}", info.fp4_m_block_group,
-                                          info.fp4_q_owner_epilogue, info.fp4_balance_output_tiles);
+            schedule_suffix = fmt::format(", {}, {}, {}, {}", info.fp4_m_block_group,
+                                          info.fp4_q_owner_epilogue, info.fp4_balance_output_tiles,
+                                          info.fp4_wide_dsa);
         }
         return fmt::format(
             R"(
@@ -179,7 +181,7 @@ static void launch_mqa_logits(const std::string& include_header, const std::stri
                         num_heads, head_dim, config.block_qh, config.block_kv, config.warp_qh, config.warp_kv,
                         config.num_q_stages, config.num_kv_stages, StrideKTypeName<StrideKType>::value,
                         is_compressed, scale_mode, smem_size, num_threads, kernel_name,
-                        config.m_block_group, config.q_owner_epilogue, config.balance_output_tiles},
+                        config.m_block_group, config.q_owner_epilogue, config.balance_output_tiles, config.wide_dsa},
         .launch_args = {grid, block, smem_size},
         .kernel_params = kernel_params,
     };
@@ -209,13 +211,13 @@ static void launch_mqa_logits(const std::string& include_header, const std::stri
             printf("q_owner_epilogue:%d, balance_output_tiles:%d\n",
                    config.q_owner_epilogue, config.balance_output_tiles);
             printf("m_block_group:%d, schedule:%s, warp_interleaving:%d\n", config.m_block_group,
-                   config.m_block_group == 0 ? "coarse" : "grouped", num_threads == 512);
+                   config.m_block_group == 0 ? "coarse" : "grouped", num_threads == 512 && !config.wide_dsa);
             printf("kNumHeads:%d, kHeadDim:%d(packed), BLOCK_QH:%d, BLOCK_KV:%d\n", num_heads, head_dim,
                    config.block_qh, config.block_kv);
             printf("ThreadblockShape[%d, %d], WarpShape[%d, %d], kNumQStages:%d, kNumKVStages:%d\n", config.block_kv,
                    config.block_qh, config.warp_kv, config.warp_qh, config.num_q_stages, config.num_kv_stages);
             printf("num_sms:%d, max_blocks_per_cu:%d, threadblock_count:%d, num_threads:%d\n", num_sms, blocks_per_cu,
-                   static_cast<int>(args.launch_args.grid_dim.x), num_threads);
+                   static_cast<int>(args.launch_args.grid_dim.x * args.launch_args.grid_dim.y), num_threads);
         } else {
             printf("[mqa_logits:]\n");
             printf("kNumHeads:%d, kHeadDim:%d, seq_len_q:%u, seq_len_k:%u, stride_k:%llu\n", num_heads, head_dim,
@@ -320,7 +322,7 @@ static torch::Tensor mqa_logits(const torch::Tensor& q, const torch::Tensor& k, 
     const int smem_size = deep_gemm_mqa_common::get_smem_config(
         config, head_dim, static_cast<int>(q.element_size()), static_cast<int>(weights.element_size()), is_fp4);
     const int num_threads = deep_gemm_mqa_common::get_num_threads(config);
-    const auto& kernel_name = "attention_mqa_logits_" + dtype_tag + (is_avg ? "_avg" : "");
+    const auto& kernel_name = "attention_mqa_logits_" + dtype_tag + (is_avg ? "_avg" : (config.wide_dsa ? "_dsa" : ""));
 
     // `k_scales` is an empty tensor for FP4 (`k_sf` is used instead)
     const float* k_scales_ptr = is_fp4 ? nullptr : k_scales.data_ptr<float>();

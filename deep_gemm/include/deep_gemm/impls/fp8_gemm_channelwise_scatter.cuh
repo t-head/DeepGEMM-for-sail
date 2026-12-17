@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/scheduler/sm89_mega_moe.cuh>
 #include <deep_gemm/impls/int8_gemm_cutlass3.cuh>
 #include <deep_gemm/impls/moe_gemm_scatter.cuh>
@@ -441,7 +442,7 @@ public:
                                 repeat_m, repeat_n)
                                 .data());
                     PackedBf16x2 value;
-                    value.bf16 = __floats2bfloat162_rn(
+                    value.bf16 = DG_FLOATS2BF162_RN(
                         input[0], input[1]);
                     cutlass::arch::shared_store<4>(
                         cutlass::arch::cutlass_get_smem_pointer(
@@ -475,7 +476,7 @@ public:
                           get<0>(residue_mnk),
                           get<1>(residue_mnk)))) {
                 const __ppu_bfloat16 value =
-                    __float2bfloat16_rn(
+                    DG_FLOAT2BF16_RN(
                         static_cast<float>(accumulators(i)));
                 thread_shared_output(i) = value;
               }

@@ -92,7 +92,7 @@ public:
 
     struct Args {
         LaunchArgs launch_args;
-        int block_q, split_kv, workers, singleton_cost_multiplier, shared_rows;
+        int block_q, split_kv, workers, num_cus, singleton_cost_multiplier, shared_rows;
         uint32_t nq;
         const uint32_t* lengths;
         const uint32_t* indices;
@@ -106,11 +106,11 @@ public:
 extern "C" __global__ void attention_paged_mqa_logits_metadata_varlen(
     uint32_t nq, const uint32_t* lengths, const uint32_t* indices,
     uint32_t* metadata, uint32_t* units, uint64_t* suffix) {{
-    deep_gemm::fp4_varlen_metadata<{}, {}, {}, {}, {}>(nq, lengths, indices,
+    deep_gemm::fp4_varlen_metadata<{}, {}, {}, {}, {}, {}>(nq, lengths, indices,
         reinterpret_cast<deep_gemm::FP4VarlenCTAStart*>(metadata),
         units, suffix);
 }}
-)", args.block_q, args.split_kv, args.workers, args.singleton_cost_multiplier, args.shared_rows);
+)", args.block_q, args.split_kv, args.workers, args.singleton_cost_multiplier, args.shared_rows, args.num_cus);
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.nq, args.lengths,
@@ -405,6 +405,7 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
         const auto& args = FP4VarlenMetadataRuntime::Args{
             .launch_args = {dim3(1, 1, 1), dim3(config.num_threads, 1, 1), config.smem_size},
             .block_q = config.block_q, .split_kv = config.split_kv, .workers = config.num_workers,
+            .num_cus = num_sms,
             .singleton_cost_multiplier = deep_gemm_mqa_common::FP4PagedVarlenConfig::kSingletonCostMultiplier,
             .shared_rows = shared_rows,
             .nq = static_cast<uint32_t>(batch_size),

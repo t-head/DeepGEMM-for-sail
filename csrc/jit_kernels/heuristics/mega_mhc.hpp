@@ -71,7 +71,7 @@ static int select_num_splits(int tokens, int iterations, bool shifted, int min_r
 }
 
 static int select_normal_splits(int tokens, int hidden, bool ring, int fallback, int general_slots, int ring_slots) {
-    if (tokens <= 128 || tokens > 32768) return fallback;
+    if (tokens <= 128) return fallback;
     if (!ring) {
         const int blocks = ceil_div(tokens, kMegaMhcGeneralTileM);
         for (int splits : {40, 32, 24})
@@ -147,13 +147,15 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         plan.finish_launch = {dim3(shifted ? ceil_div(t, splits < 32 ? 8 : 4) : t), dim3(128), 0};
         return plan;
     }
-    // Low-latency decode kernel (TileM=32, KWarps=5, S=32, 320 threads):
+    // Low-latency decode kernel (TileM=32 or 64, KWarps=5, S=32):
     // fits 1-2 groups in 32-64 CTAs with in-CTA K-reduction and fused Norm || Mix.
+    // For t=33..64 per-token FP8, TileM=64 shares fn weights across both 32-row groups in 32 CTAs.
     if (shifted && iterations == 20 && h == 5120 && t >= 1 && t <= 64 && ceil_div(t, 32) * 32 <= sms * 3) {
-        constexpr int kDecodeTileM = 32;
-        constexpr int kDecodeKWarps = 5;
-        constexpr int kDecodeThreads = (kDecodeTileM / 16) * kDecodeKWarps * 32;
         constexpr int kDecodeSplits = 32;
+        constexpr int kDecodeKWarps = 5;
+        const bool share_weights = t > 32 && store_fp8 && per_token_fp8 && sms >= kDecodeSplits;
+        const int kDecodeTileM = share_weights ? 64 : 32;
+        const int kDecodeThreads = (kDecodeTileM / 16) * kDecodeKWarps * 32;
         const int d_groups = ceil_div(t, kDecodeTileM);
         MegaMhcPlan plan{};
         auto& c = plan.config;
@@ -234,7 +236,7 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
     const int min_ring_tokens = shifted ? 1 : h == 7168 ? 129 : 320;
     const bool single_k_tile = !shifted && h == 4096 && t >= 256 && t < min_ring_tokens &&
                                ceil_div(t, 32) * (h / 128) <= ring_slots;
-    const bool ring_size = (t >= min_ring_tokens || single_k_tile) && t <= 32768;
+    const bool ring_size = (t >= min_ring_tokens || single_k_tile) && (!shifted || t <= 32768);
     int splits = std::min(h / 64, select_num_splits(t, iterations, shifted, min_ring_tokens, general_slots, ring_slots));
     if (!shifted) splits = select_normal_splits(t, h, ring_size, splits, general_slots, ring_slots);
     const int normal_groups = ceil_div(t, kRingTileM);
@@ -296,7 +298,7 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         if (100 * fine_waves * ceil_div(80, splits) <
             98 * pair_waves * ceil_div(160, splits)) task_splits = 1;
     }
-    const bool fn_bf16 = single && shifted && iterations == 20 && !compact_k && h == 5120 && t >= 2048;
+    const bool fn_bf16 = shifted && iterations == 20 && !compact_k && h == 5120 && t >= 2048;
     if (fn_bf16) {
         constexpr int kPrefillTileM = 32;
         const int pf_groups = ceil_div(t, kPrefillTileM);
@@ -338,14 +340,22 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         c.per_group_barrier = false;
         c.fn_bf16 = true;
         plan.launch_args = {dim3(pf_groups, pf_splits), dim3(128), 0};
-        const int triple_grid = std::min(sms * (t >= 8192 ? 4 : 8), ceil_div(t, 8));
+        const int triple_tasks = ceil_div(t, 8);
+        const int triple_grid = (t >= 100000)
+            ? std::min(std::max(sms * 32, ceil_div(triple_tasks, 3)), triple_tasks)
+            : (t >= 65536)
+            ? std::min(sms * 32, triple_tasks)
+            : std::min(sms * (t >= 8192 ? 4 : 8), triple_tasks);
         const int fp4_only_grid = std::min(sms * (t >= 16384 ? 8 : 32), ceil_div(t, 4));
+        const int finish_tasks = ceil_div(t, 4);
+        const int finish_grid = (use_32w_finish && t > 32768)
+            ? std::min(std::max(sms * 32, ceil_div(finish_tasks, 2)), finish_tasks)
+            : std::min(sms * (use_32w_finish ? 32 : 16), finish_tasks);
         plan.finish_launch = use_256_triple_finish
             ? LaunchArgs{dim3(triple_grid), dim3(256), 0}
             : (store_fp4 && !store_fp8)
             ? LaunchArgs{dim3(fp4_only_grid), dim3(128), 0}
-            : LaunchArgs{dim3(std::min(sms * (use_32w_finish ? 32 : 16), ceil_div(t, 4))),
-                         dim3(use_32w_finish ? 128 : 64), 0};
+            : LaunchArgs{dim3(finish_grid), dim3(use_32w_finish ? 128 : 64), 0};
         plan.num_sms = sms;
         plan.num_counters = 0;
         plan.num_partials = ceil_div<int64_t>(t, 64) * pf_splits * 64 * 26;

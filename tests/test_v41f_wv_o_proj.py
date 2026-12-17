@@ -24,11 +24,9 @@ def split_projection(x, wv, wo, y, quantize):
 
 def torch_quantize(mid):
     values = mid.float()
-    amax = values.abs().amax(dim=1, keepdim=True).cpu().double()
-    scale = (amax / 448.0).float()
-    inverse = torch.where(scale != 0, scale.double().reciprocal().float(), 0)
-    scale = scale.to(mid.device)
-    inverse = inverse.to(mid.device)
+    amax = values.abs().amax(dim=1, keepdim=True).clamp_min(1e-10)
+    scale = amax * (1.0 / 448.0)
+    inverse = 448.0 / amax
     codes = (values * inverse).clamp(-448, 448).to(torch.float8_e4m3fn)
     return codes, scale
 
@@ -56,7 +54,8 @@ def check_projection(m, *, graph=False, check_accuracy=True, benchmark=False):
         if m:
             ref = torch.empty_like(out)
             split_projection(x, wv, wo, ref, torch_quantize)
-            assert calc_diff(out, ref) < 1e-5
+            diff = calc_diff(out, ref)
+            assert diff < 1e-5, f"M={m}, calc_diff={diff:.6g}"
         if m > 1:
             assert torch.count_nonzero(out[-1]).item() == 0
 
@@ -127,10 +126,14 @@ def check_input_errors():
 def test_v41f_wv_o_proj():
     torch.manual_seed(0)
     check_input_errors()
-    for m in (1, 33, 128, 256, 479, 480, 513, 1024, 2049, 3889, 4032, 8064):
-        check_projection(m, graph=m in (1, 480, 2049))
+    for m in (1, 33, 96, 128, 192, 200, 224, 225, 256, 320, 352, 384, 448, 479, 480, 512, 513,
+              768, 1024, 2049, 3889, 4032, 8064):
+        check_projection(m, graph=m in (1, 128, 224, 256, 320, 384, 448, 480, 512, 768, 2049))
     with patch.dict(os.environ, {"DG_V41F_WV_O_GENERAL": "1"}):
         check_projection(33)
+        check_projection(225)
+        check_projection(384)
+        check_projection(385, graph=True)
         check_projection(3889)
 
 

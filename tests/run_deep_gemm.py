@@ -22,6 +22,9 @@ def device_version_supported(one_case):
     """
     data_type = one_case.get('data_type')
     gemm_type = one_case.get('gemm_type')
+    if (gemm_type in ('DenseGemm', 'Normal') and one_case.get('layout') in ('nn', 'tn', 'tt')
+            and get_arch_version() != 89):
+        return False, 'Transposed BF16 dense layouts require M890 (sm_89)'
     if gemm_type in ('V41fQkvLora', 'V41fWvOProj') and get_arch_version() != 89:
         return False, f'{gemm_type} requires M890 (sm_89)'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):
@@ -33,11 +36,20 @@ def device_version_supported(one_case):
                    and data_type == torch.int8)
     if sparse_int8 and get_arch_version() != 80:
         return False, 'INT8 sparse MQA logits requires PPU1.0 (ZW810E, sm_80)'
+    # Some M890P SDKs report ZW-Unknown; use the architecture, as in the kernel dispatch.
+    if one_case.get('device') == 'm890p' and get_arch_version() != 89:
+        return False, 'This regression case requires M890P (sm_89)'
     if one_case.get('device') == '810e' and 'ZW810E' not in torch.cuda.get_device_name():
         return False, 'This regression case requires ZW810E'
-    if one_case.get('gemm_type') == 'Activation' or data_type in ('w4fa16_mma', 'w4fa8_mma', 'w4a8_nvfp4'):
+    if gemm_type == 'Activation':
+        arch = get_arch_version()
+        if arch not in (80, 89):
+            return False, 'Activation requires PPU1.0 or PPU1.5'
+        if arch == 80 and one_case.get('quant_mode') not in ('BF16', 'INT8_CHANNEL'):
+            return False, 'PPU1.0 activation supports only BF16 and INT8_CHANNEL'
+    if data_type in ('w4fa16_mma', 'w4fa8_mma', 'w4a8_nvfp4'):
         if get_arch_version() < 89:
-            return False, 'Activation and W4 MMA require PPU1.5 (sm_89) or later'
+            return False, 'W4 MMA requires PPU1.5 (sm_89) or later'
     if gemm_type in ('KGroupedContiguous', 'KGroupedNopad'):
         if get_arch_version() != 89 or 'M890' not in torch.cuda.get_device_name():
             return False, f'{gemm_type} currently requires Zhenwu M890P (sm_89)'
@@ -100,6 +112,11 @@ def run_v41f_wv_o_proj(args):
     return run_checkin(args, check_accuracy=get_acc_check(), benchmark=get_benchmark())
 
 
+def run_gemm_reduce_scatter(args):
+    from test_gemm_comm import replay_case
+    return replay_case(args, check_accuracy=get_acc_check())
+
+
 def call_test_func(gemm_type, func_args):
     supported_call_funcs = {
         "KGroupedContiguous": test_k_grouped_gemm_contiguous,
@@ -128,6 +145,7 @@ def call_test_func(gemm_type, func_args):
         "MegaGate": test_mega_gate,
         "V41fQkvLora": run_v41f_qkv_lora,
         "V41fWvOProj": run_v41f_wv_o_proj,
+        "GemmReduceScatter": run_gemm_reduce_scatter,
     }
 
     if gemm_type in supported_call_funcs.keys():
@@ -138,6 +156,8 @@ def call_test_func(gemm_type, func_args):
         raise ValueError(f"Unsupported test function: {gemm_type}")
 
 if __name__ == '__main__':
+    if 'LOCAL_RANK' in os.environ:
+        torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.manual_seed(0)
