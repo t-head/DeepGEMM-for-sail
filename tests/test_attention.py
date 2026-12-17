@@ -1161,6 +1161,75 @@ def test_paged_fp4_varlen_replay():
     print('PASS grouped FP4 allocation and dump/replay', flush=True)
 
 
+
+def test_fp4_physical_union_replay():
+    if not is_ppu1v5_device():
+        return
+    rows, heads, page_size, num_pages = 1024, 32, 128, 4
+    num_tokens = page_size * num_pages
+    kw = dict(device='cuda', dtype=torch.int32)
+    queries = torch.randn(rows * heads, 128, device='cuda', dtype=torch.bfloat16)
+    q, scales = per_token_cast_to_fp4(
+        queries, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+    q = q.view(rows, 1, heads, 64)
+    scales = scales.view(rows, 1, heads)
+    weights = torch.randn(rows, heads, device='cuda', dtype=torch.bfloat16)
+    keys = torch.randn(num_pages, page_size, 1, 128, device='cuda', dtype=torch.bfloat16)
+    kv, _ = kv_cache_cast_to_fp4(keys)
+    owners = torch.arange(rows, **kw) // 4
+    tokens = torch.arange(17 * 8, **kw)
+    blocks = torch.zeros((rows // 4, 8192), **kw)
+    blocks[:, :17] = (torch.arange(rows // 4, **kw)[:, None]
+                      + 5 * torch.arange(17, **kw)) % (num_tokens // 8)
+    lengths = torch.tensor([0, 40, 72, 136], **kw)[owners % 4, None]
+    dense_lengths = torch.full((rows, 1), num_tokens, **kw)
+    dense_table = torch.arange(num_pages, **kw).repeat(rows, 1)
+    capacity = deep_gemm.get_num_sms()
+
+    def metadata(lens):
+        return deep_gemm.get_paged_mqa_logits_metadata(
+            lens, page_size, capacity, indices=owners, metadata_extra=(1, heads, 128, q.dtype))
+
+    def score(plan):
+        return deep_gemm.fp4_physical_union_mqa_logits(
+            (q, scales), kv, weights, blocks, lengths, owners, plan)
+
+    def check(actual):
+        dense = deep_gemm.fp8_fp4_paged_mqa_logits(
+            (q, scales), kv, weights, dense_lengths, dense_table, metadata(dense_lengths),
+            num_tokens, indices=owners)
+        physical_tokens = 8 * blocks[owners.long()[:, None], (tokens // 8).long()] + tokens % 8
+        valid = tokens < lengths
+        expected = dense.gather(1, physical_tokens.long())
+        torch.testing.assert_close(actual[:, :tokens.numel()][valid], expected[valid], atol=0, rtol=0)
+
+    schedule = metadata(lengths)
+    if capacity == 39:
+        fallback_rows = 5 * capacity + 1
+        primary_rows = 7 * capacity + 1
+        fallback = schedule[-fallback_rows:]
+        # Exercise both layouts even when the installed producer only emits a
+        # single plan. An invalid first plan must never be read by the scorer.
+        dual_schedule = torch.cat((schedule.new_full((primary_rows, 2), -1), fallback))
+        for invalid in (fallback[:-1], dual_schedule[:primary_rows], dual_schedule[:-1]):
+            try:
+                score(invalid)
+            except RuntimeError as error:
+                assert "fallback plan" in str(error)
+            else:
+                raise AssertionError("Physical Union accepted metadata without a complete fallback plan")
+        check(score(fallback))
+        check(score(dual_schedule))
+    check(score(schedule))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        scores = score(dual_schedule if capacity == 39 else schedule)
+    weights[::13].mul_(-1)
+    blocks[:, :17].add_(1).remainder_(num_tokens // 8)
+    graph.replay()
+    check(scores)
+
+
 def test_nvtx():
     print('Testing nvtx dump:')
     import torch.cuda.nvtx as nvtx
@@ -1197,3 +1266,4 @@ if __name__ == '__main__':
     test_sparse_workspace()
     test_paged_fp4_varlen_metadata_scan()
     test_paged_fp4_varlen_replay()
+    test_fp4_physical_union_replay()
