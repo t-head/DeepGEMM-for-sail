@@ -804,6 +804,7 @@ PagedSparseMqaLogits,data_type:fp4,seq_len_q:512,seq_len_kv:65536,num_heads:32,h
 # P128 block-8 gathers with two and three KV stages on M890P.
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:9,seq_len_kv:639,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,page_kv:128,check_metadata:1
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:547,seq_len_kv:8192,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:256,page_kv:128,check_metadata:1
+PagedSparseMqaLogits,data_type:fp4,seq_len_q:65,seq_len_kv:1025,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:2048,page_kv:128,check_metadata:1
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:313,seq_len_kv:1023,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,page_kv:128,check_metadata:1
 
 # ============ Preprocess ============

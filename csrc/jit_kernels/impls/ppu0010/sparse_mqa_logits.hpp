@@ -39,6 +39,18 @@ inline int get_num_sparse_slots() {
     return get_num_sms() * slots_per_cu;
 }
 
+// Keep the #341 paged Q2 specialization off the P64, unpaged, and >=512-row
+// paths. Retain #304's two-stage B8 plan (32 Verify rows) as well.
+inline bool use_paged_sparse_fp4_q2_p128(const bool is_paged, const uint32_t page_kv,
+                                       const uint32_t sparse_block_kv, const uint32_t num_max_sparse_blocks,
+                                       const uint32_t rows) {
+    if (!is_paged || page_kv != 128 || sparse_block_kv != 8 || num_max_sparse_blocks != 2048 ||
+        rows < 64 || rows >= 512)
+        return false;
+    const auto [arch_major, arch_minor] = device_runtime->get_arch_pair();
+    return arch_major == 8 && arch_minor == 9 && get_num_sms() == 39;
+}
+
 static uint32_t get_sparse_split_kv(const at::ScalarType& qk_dtype) {
     // Packed MXFP4 and INT8 both use int8 storage and the same 128-token split.
     DG_HOST_ASSERT(qk_dtype == torch::kInt8);
@@ -106,6 +118,7 @@ public:
         bool use_unaligned_ks, is_paged, independent, tuned;
         uint32_t page_kv;
         std::string kernel_name;
+        bool paged_q2_p128;
     };
 
     struct Args {
@@ -118,6 +131,7 @@ public:
         return fmt::format(
             R"(
 #include <deep_gemm/scheduler/sparse_mqa_logits_metadata.cuh>
+#include <deep_gemm/scheduler/sparse_mqa_logits_q2_p128_metadata.cuh>
 namespace deep_gemm {{
 
 constexpr uint32_t kNumThreads = {};
@@ -139,8 +153,8 @@ __global__ void {}(
   const uint32_t block_table_width, const uint32_t block_table_stride, const uint32_t* __restrict__ indices,
   const uint32_t* __restrict__ sparse_kv_block_indices, const uint32_t num_max_sparse_blocks,
   uint8_t* __restrict__ metadata, uint8_t* __restrict__ workspace) {{
-  sparse_mqa_logits::sparse_mqa_logits_metadata_device<
-      kNumThreads, kNumMaxBlocksCap, kNumSlots, kSparseBlockKV, kUseUnalignedKs, kIsPaged, kPageKV, kIndependent, kTuned, kScatter>(
+  sparse_mqa_logits::{}sparse_mqa_logits_metadata_device<
+      kNumThreads, kNumMaxBlocksCap, kNumSlots, kSparseBlockKV, kUseUnalignedKs, kIsPaged, kPageKV, kIndependent, kTuned{}>(
       num_q_tokens, num_kv_tokens, cu_seq_len_k_start, cu_seq_len_k_end, context_lens, block_table,
       block_table_width, block_table_stride, indices, sparse_kv_block_indices, num_max_sparse_blocks, metadata, workspace);
 }}
@@ -151,7 +165,8 @@ __global__ void {}(
             args.launch_info.is_paged ? "true" : "false", args.launch_info.page_kv,
             args.launch_info.independent ? "true" : "false", args.launch_info.tuned ? "true" : "false",
             !args.launch_info.is_paged && args.kernel_args.num_q_tokens >= kBlockQ * args.launch_info.num_slots,
-            args.launch_info.kernel_name);
+            args.launch_info.kernel_name, args.launch_info.paged_q2_p128 ? "paged_q2::" : "",
+            args.launch_info.paged_q2_p128 ? "" : ", kScatter");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -206,16 +221,22 @@ static void launch_sparse_mqa_logits_metadata(const torch::Tensor& metadata, tor
         use_independent_rows(num_q_tokens, num_max_sparse_blocks, sparse_block_kv, page_kv, num_slots) &&
         uint64_t(block_table_width) * page_kv > num_max_sparse_blocks * sparse_block_kv;
     const uint32_t num_max_blocks_cap = get_num_sparse_blocks_bucket(num_max_sparse_blocks);
-    // Dynamic smem: the packed merge output (2 × Cap words)
-    const int smem_size = static_cast<int>(2 * num_max_blocks_cap * sizeof(uint32_t));
-    const auto kernel_name = "ppu0010_sparse_mqa_logits_metadata";
+    // Independent rows use a different wire format; staged Q2 only emits merged pairs.
+    const bool paged_q2_p128 = tuned && !independent && use_paged_sparse_fp4_q2_p128(
+        is_paged, page_kv, sparse_block_kv, num_max_sparse_blocks, num_q_tokens);
+    // The staged Q2 producer keeps both input rows alongside its packed output.
+    const int smem_size = static_cast<int>(
+        (paged_q2_p128 ? 4 : 2) * num_max_blocks_cap * sizeof(uint32_t));
+    const auto kernel_name = paged_q2_p128
+        ? "ppu0015_sparse_mqa_logits_metadata_q2_p128" : "ppu0010_sparse_mqa_logits_metadata";
     // Small grids have too few query pairs to occupy the device. Split
     // each sorted merge among more threads. For larger grids, reuse the
     // producers across rows to reduce contention on the reservation counter.
     // Neither choice changes the number of columns in the scoring schedule.
     const bool tune_paged = tuned && is_paged && page_kv == 128 && num_max_blocks_cap >= 128;
-    const int num_threads = tune_paged && num_q_tokens <= 128 ? 512 : 256;
-    const uint32_t producer_multiplier = tune_paged ? (num_q_tokens <= 4096 ? 1 : 2) : 4;
+    const int num_threads = !paged_q2_p128 && tune_paged && num_q_tokens <= 128 ? 512 : 256;
+    const uint32_t producer_multiplier = paged_q2_p128 ? 1
+        : (tune_paged ? (num_q_tokens <= 4096 ? 1 : 2) : 4);
     uint32_t producers = num_slots * producer_multiplier;
     if (producer_multiplier == 1 && num_max_blocks_cap <= 1024) {
         // Spread the tail over complete pairs of passes instead of starting another merge.
@@ -229,7 +250,8 @@ static void launch_sparse_mqa_logits_metadata(const torch::Tensor& metadata, tor
 
     auto args = SparseMqaLogitsMetadataRuntime::Args{
         .launch_info = {static_cast<int>(num_max_blocks_cap), num_slots, static_cast<int>(sparse_block_kv),
-                        num_threads, smem_size, use_unaligned_ks, is_paged, independent, tuned, page_kv, kernel_name},
+                        num_threads, smem_size, use_unaligned_ks, is_paged, independent, tuned, page_kv,
+                        kernel_name, paged_q2_p128},
         .launch_args = {dim3(num_metadata_ctas, 1, 1),
                         dim3(num_threads, 1, 1), smem_size},
         .kernel_args = {num_q_tokens, num_kv_tokens,
