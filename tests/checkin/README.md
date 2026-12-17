@@ -79,7 +79,7 @@ torchrun --standalone --nproc-per-node=2 --max-restarts=0 \
 The unified entry point calls `test_activation.py` and `test_fp4_core.py` directly for the corresponding regressions. Their warm-up and accuracy phases share the same test functions.
 
 - `BatchGemm`: `groups=h`, `m=b`, `n=d`, `k=r`; supports complete `expr:bhr,hdr->bhd` and `expr:bhr,hdr->hbd` expressions. INT8 uses channel quantization; FP8 has block/channel cases on 890P.
-- `Activation` checks dense and masked outputs. 810E covers all four activations with BF16 and INT8, including INT8 tails, multi-warp reductions and rounding ties. 890P covers OAI SwiGLU with all six output modes and selected SiLU, SiTU and STEP cases.
+- `Activation` checks dense and masked outputs. 810E covers all four activations with BF16 and INT8. 890P covers OAI SwiGLU with all six output modes and selected SiLU, SiTU and STEP cases.
 - `Preprocess,data_type:fp4`: preserves the independent MXFP4 preprocessing contract checks, including packed scales, scale-only calls, odd group counts, strides and aliases.
 - 890P BF16 dense cases cover odd N, N=1, packed/scalar JIT cache switching for both output types, and constrained-CU N=1 dispatch.
 - `DenseGemm,data_type:bf16_bf16_fp32`: BF16 inputs with real FP32 outputs, preserving main's strict planted-element check against BF16 rounding. Both boards include main's dense, tail and GEMV cases, using the default kernel path.
