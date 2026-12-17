@@ -1,6 +1,6 @@
 # Sail JIT integration
 
-The migration follows [DeepGEMM 66081d4](https://github.com/deepseek-ai/DeepGEMM/commit/66081d4c9c7d7c44f13fea402e5b622aa0f409c2) and the [upstream runtime layout](https://github.com/deepseek-ai/DeepGEMM/tree/09e7d8e7edfb12b84042526bff814844b2c1dbbf/csrc/runtime). The PPU variant of DeepJIT is distributed as source under `third-party/deep_jit`. Building Sail needs no CUDA toolkit or additional network checkout for DeepJIT.
+The migration follows [DeepGEMM 66081d4](https://github.com/deepseek-ai/DeepGEMM/commit/66081d4c9c7d7c44f13fea402e5b622aa0f409c2) and the [upstream runtime layout](https://github.com/deepseek-ai/DeepGEMM/tree/09e7d8e7edfb12b84042526bff814844b2c1dbbf/csrc/runtime). The PPU variant of DeepJIT is distributed as source under `third-party/deep_jit`. The PPU build uses the bundled DeepJIT headers without an additional checkout.
 
 ## Code locations
 

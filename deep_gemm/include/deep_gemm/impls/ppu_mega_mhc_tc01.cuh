@@ -2,6 +2,7 @@
 
 #include <type_traits>
 
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/impls/ppu_mega_mhc.cuh>
 #include <cute/arch/mma_ppu0010.hpp>
 #include <cute/arch/copy_ppu0010_aiu.hpp>
@@ -31,7 +32,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_store_norm(Args a, int t, cons
         for(int z=0;z<E/2;++z) {
             const float2 u=tc01_bf16_pair(reinterpret_cast<const uint32_t*>(&up)[z]);
             const float2 w=tc01_bf16_pair(reinterpret_cast<const uint32_t*>(&wp)[z]);
-            reinterpret_cast<__ppu_bfloat162*>(&output)[z]=__floats2bfloat162_rn(
+            reinterpret_cast<__ppu_bfloat162*>(&output)[z]=DG_FLOATS2BF162_RN(
                 (u.x*inv)*(w.x*a.norm_scale),(u.y*inv)*(w.y*a.norm_scale));
         }
         *reinterpret_cast<OutPack*>(a.y+(int64_t)t*H+h)=output;
@@ -99,7 +100,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
                     v0=fmaf(old.x,coeff(8+j*4+route),v0);
                     v1=fmaf(old.y,coeff(8+j*4+route),v1);
                 }
-                const auto rounded=__floats2bfloat162_rn(v0,v1);
+                const auto rounded=DG_FLOATS2BF162_RN(v0,v1);
                 reinterpret_cast<__ppu_bfloat162*>(&output)[z/2]=rounded;
                 const float2 v=tc01_bf16_pair(*reinterpret_cast<const uint32_t*>(&rounded));
                 sq=fmaf(v.x,v.x,sq);sq=fmaf(v.y,v.y,sq);
@@ -114,7 +115,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
             Pack output;
             #pragma unroll
             for(int z=0;z<V;z+=2) {
-                const auto rounded=__floats2bfloat162_rn(u[z],u[z+1]);
+                const auto rounded=DG_FLOATS2BF162_RN(u[z],u[z+1]);
                 reinterpret_cast<__ppu_bfloat162*>(&output)[z/2]=rounded;
                 const float2 v=tc01_bf16_pair(*reinterpret_cast<const uint32_t*>(&rounded));
                 usq=fmaf(v.x,v.x,usq);usq=fmaf(v.y,v.y,usq);
@@ -258,7 +259,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
             uint4 packed;
             #pragma unroll
             for(int z = 0; z < 4; ++z) {
-                const auto rounded = __floats2bfloat162_rn(u[2 * z], u[2 * z + 1]);
+                const auto rounded = DG_FLOATS2BF162_RN(u[2 * z], u[2 * z + 1]);
                 reinterpret_cast<__ppu_bfloat162*>(&packed)[z] = rounded;
                 const float2 v = tc01_bf16_pair(*reinterpret_cast<const uint32_t*>(&rounded));
                 sq = fmaf(v.x, v.x, sq);

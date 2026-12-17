@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/common/w4a8_arguments.cuh>
 #include <deep_gemm/impls/mega_moe_combine.cuh>
 
@@ -84,7 +85,7 @@ struct Gemm1 {
             using namespace cute;
             const int64_t pool_base = scheduler.curr_offset_a() / K;
             const float bound = Activation == GatedActivation::SwiGLU ?
-                __bfloat162float(__float2bfloat16(limit)) : 0.0f;
+                DG_BF162FLOAT(DG_FLOAT2BF16(limit)) : 0.0f;
             const float inv = replica_scales && scheduler.curr_group_idx >= masters ? replica_inv_scale : inv_scale;
             // The last mainloop barrier retired operand reads. Claim the next
             // tile while the current activation epilogue stores its result.
@@ -360,13 +361,13 @@ __device__ __forceinline__ void w4a8_reduce_token(
             const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
             #pragma unroll
             for (int lane = 0; lane < 8; ++lane)
-                accumulator[lane] += weights[slot] * __bfloat162float(values[lane]);
+                accumulator[lane] += weights[slot] * DG_BF162FLOAT(values[lane]);
         }
         float4 packed;
         auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed);
         #pragma unroll
         for (int i = 0; i < 4; ++i)
-            pairs[i] = __floats2bfloat162_rn(accumulator[2*i], accumulator[2*i+1]);
+            pairs[i] = DG_FLOATS2BF162_RN(accumulator[2*i], accumulator[2*i+1]);
         mega_moe::detail::store_bf16x8(output + int64_t(token) * Hidden + column, packed);
     }
 }

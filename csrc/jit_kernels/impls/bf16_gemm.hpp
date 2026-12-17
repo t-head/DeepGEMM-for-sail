@@ -436,6 +436,7 @@ public:
         bool nonpersistent = false;
         int b_cache_policy = 1;
         bool prefetch_c_in_prologue = false;
+        DenseBf16Layout layout{};
     };
 
     struct GemmArguments {
@@ -500,7 +501,7 @@ public:
         auto key = std::make_tuple(info.gemm_type, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, use_packed_store, info.kernel_name, info.overlap_prologue,
-                               info.b_cache_policy, info.nonpersistent);
+                               info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major);
         if constexpr (WithC)
             return std::tuple_cat(key, std::make_tuple(info.prefetch_c_in_prologue));
         else
@@ -522,7 +523,7 @@ public:
 
 namespace deep_gemm {{
 
-using GemmTypeTag = CUTE_STL_NAMESPACE::integral_constant<GemmType, GemmType::{0}>;
+using GemmTypeTag = cutlass::platform::integral_constant<GemmType, GemmType::{0}>;
 
 using Kernel = {17}<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}{18}>;
 
@@ -547,7 +548,9 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
             std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             use_packed_store ? "true" : "false",
             info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
-            WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "");
+            info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
+                             : fmt::format(", {}, {}, {}, {}", WithC, WithC && info.prefetch_c_in_prologue,
+                                           info.layout.a_m_major, info.layout.b_n_major));
     }
 };
 
@@ -677,7 +680,8 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
     if (!deep_gemm_bf16_common::dense_gemv_select_configs(m, n, k, rhs.data_ptr(), lhs.data_ptr(),
                                                           block_x, block_y, k_per_thread, npt, transposed_n1))
         return false;
-    const bool is810e = std::string(deep_gemm::runtime->get_prop()->name).find("ZW810E") != std::string::npos;
+    const auto prop = deep_gemm::runtime->get_prop();
+    const bool is810e = std::string(prop->name).find("ZW810E") != std::string::npos;
     const bool pairLoad = m == 1 && dense_gemv_pair_load(n, k, is810e);
     if (pairLoad) {
         block_x = 16;
@@ -695,9 +699,10 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
 
     dim3 block(block_x, block_y);
     dim3 grid(ceil_div(n, block_y * npt));
-    const bool persistent = is810e && deep_gemm::runtime->get_num_simt_sms() < deep_gemm::runtime->get_prop()->multiProcessorCount &&
-                            grid.x > unsigned(deep_gemm::runtime->get_num_simt_sms());
-    if (persistent) grid.x = deep_gemm::runtime->get_num_simt_sms();
+    const int sms = deep_gemm::runtime->get_num_simt_sms();
+    const bool persistent = sms < prop->multiProcessorCount && grid.x > unsigned(sms);
+    if (persistent && !is810e) return false;
+    if (persistent) grid.x = sms;
 
     // m == 2 -> dual-accumulator variant; npt == 2 walks two W rows/thread sharing
     // (x0, x1), each block owning block_y * npt rows. Names split so a trace shows npt.
@@ -713,18 +718,19 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
         .launch_args = {grid, block, 0},
         .kernel_params = params,
     };
-    const auto& kernel = jit->compile_cached<DenseGemvRuntime>(kernel_name, args, CompilerTuning{});
+    const auto owner = jit.get();
+    const auto& kernel = owner->compile_cached<DenseGemvRuntime>(kernel_name, args, CompilerTuning{});
     if (!kernel) return true;
 
     static constexpr GemmType kGemmType = GemmType::Normal;
     DgProfParam dg_prof_params;
-    if (deep_gemm::profiling_enabled()) {
+    if (is810e && deep_gemm::profiling_enabled()) {
         dg_prof_params.set_params(kGemmType, false, std::string(out.scalar_type() == torch::kFloat ? "bf16_bf16_fp32" : "bf16"), 1, transposed_n1 ? n : m, transposed_n1 ? 1 : n, k, 0, nullptr,
                                   current_stream());
     }
     {
-        auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        jit->launch(kernel, args.launch_args, args.kernel_params);
+        auto profiling_guard = is810e ? deep_gemm::show_gemm_ut(dg_prof_params) : HgtxRangeGuard{};
+        owner->launch(kernel, args.launch_args, args.kernel_params);
     }
 
     char* pEnv_params = std::getenv("show_log");
@@ -747,16 +753,14 @@ using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int
 template <typename ElementOutput, bool WithC = false>
 static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, const torch::Tensor& out, const int& m,
                            const int& n, const int& k, std::optional<ConfigTuple> configs = std::nullopt,
-                           const ElementOutput* source = nullptr) {
+                           const ElementOutput* source = nullptr, DenseBf16Layout layout = {}) {
     if constexpr (WithC)
         TORCH_CHECK(source != nullptr, "BF16 dense with-C requires a non-null C pointer");
     const int num_sms = get_num_tensor_sms_810e();
-    // A GEMV grid can occupy every CU, so use the persistent tile scheduler
-    // when the caller restricts the CU budget.
-    const bool limited_n1 = n == 1 && is_ppu1v5_device() &&
-                            num_sms < deep_gemm::runtime->get_prop()->multiProcessorCount;
+    const bool ppu1v5 = is_ppu1v5_device();
+    const bool limited = ppu1v5 && num_sms < deep_gemm::runtime->get_prop()->multiProcessorCount;
     if constexpr (!WithC) {
-        if (n == 1 && !configs.has_value() && is_ppu1v5_device() && !limited_n1 &&
+        if (n == 1 && layout.nt() && !configs.has_value() && ppu1v5 &&
             gemv_dense_bf16(rhs, lhs, out, 1, m, k, true))
             return;
     }
@@ -769,11 +773,15 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     if (configs.has_value()) {
         // Explicit config path: unpack the 8-element public tuple and force warp_k = block_k;
         // adaptive selection is not re-evaluated here.
-        auto [ns, bm, bn, bk, wm, wn, nst, _sc] = *configs;
-        TORCH_CHECK(ns > 0 && bm > 0 && bn > 0 && bk > 0 && wm > 0 && wn > 0 && nst > 0,
-                    "BF16 dense explicit configs must be positive");
-        cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, /*warp_k=*/bk, nst,
-            deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk, 2));
+        auto [ns, bm, bn, bk, wm, wn, nst, smem] = *configs;
+        if (!ppu1v5)
+            smem = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+        cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, /*warp_k=*/bk, nst, smem);
+    } else if (!layout.nt()) {
+        // The dense LUT and GEMV specializations describe packed K-major inputs only.
+        auto [ns, bm, bn, bk, wm, wn, wk, stages] = select_transposed_bf16_tile(m, n, k, num_sms, layout, WithC);
+        cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, wk, stages,
+            deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk));
     } else {
         int selected_warp_k = 0;
         bool from_runtime_lut = false;
@@ -812,12 +820,12 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     dim3 grid = get_grid_shape(hw_info.cu_count);
     bool enable_sbo_overlap = false;
     auto* output = static_cast<ElementOutput*>(out.data_ptr());
-    if (is_ppu1v5_device()) {
+    if (ppu1v5) {
         using CuteRuntime = DenseBF16GemmCuteFreeRuntimeT<ElementOutput, WithC>;
         // Dense GEMV fast path (m == 1 or 2): SIMT avoids the tile path's BM=16
         // padding (15/16 lane waste at m==1, 14/16 at m==2). Explicit configs force tile.
         if constexpr (!WithC) {
-            if ((m == 1 || m == 2) && !configs.has_value() && !limited_n1 &&
+            if ((m == 1 || m == 2) && layout.nt() && !configs.has_value() &&
                 gemv_dense_bf16(lhs, rhs, out, m, n, k))
                 return;
         }
@@ -830,7 +838,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         constexpr int kSmemPerCU = 256 * 1024;
         int blocks_per_cu = kSmemPerCU / SMSIZE;
         if (blocks_per_cu < 1) blocks_per_cu = 1;
-        if (limited_n1) {
+        if (limited) {
             // A grid with at most num_sms CTAs cannot occupy more than that
             // many CUs, regardless of where the hardware schedules them.
             blocks_per_cu = 1;
@@ -910,11 +918,9 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         typename CuteRuntime::GemmKernelParams params =
             CuteRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
-        dim3 grid_cute_free;
         const bool nonpersistent = memory_policy.nonpersistent;
         DG_HOST_ASSERT(!nonpersistent || !overlap_on);
-        grid_cute_free = nonpersistent ? dim3(num_tiles, 1, 1)
-                                     : dim3(blocks_per_cu * num_sms_new, 1, 1);
+        const dim3 grid_cute_free(nonpersistent ? num_tiles : std::min(num_tiles, blocks_per_wave));
 
         // Step 3: build the kernel name for the matching variant (explicit '='
         // assignment avoids _ovlp_ovlp on re-entry) and compile ONLY that one
@@ -925,7 +931,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
-                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue},
+                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout},
             .launch_args = {grid, block_cute_free, smem_cute_free},
             .kernel_params = params,
         };
@@ -935,7 +941,8 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         if (!kernel) return;
 
         using CommonParams = deep_gemm::kernel::DenseGemmParams<cutlass::bfloat16_t, ElementOutput>;
-        const CommonParams common{input_a, input_b, output, m, n, k, k, k, n, gemm_args.scheduler};
+        const CommonParams common{input_a, input_b, output, m, n, k, layout.a_m_major ? m : k,
+                                  layout.b_n_major ? n : k, n, gemm_args.scheduler};
         auto hparams = [&] {
             if constexpr (WithC)
                 return deep_gemm::kernel::DenseGemmParams<cutlass::bfloat16_t, ElementOutput, true>{common, source};
@@ -944,16 +951,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         }();
 
         const auto& stream = current_stream();
-
-
-        DgProfParam dg_prof_params;
-        if (deep_gemm::profiling_enabled()) {
-            dg_prof_params.set_params(kGemmType, false, std::string("bf16"), kNumGroups, m, n, k, 0, nullptr, stream);
-        }
-        {
-            auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-            owner->launch(kernel, {grid_cute_free, block_cute_free, smem_cute_free, stream}, hparams);
-        }
+        owner->launch(kernel, {grid_cute_free, block_cute_free, smem_cute_free, stream}, hparams);
 
         char* pEnv_params = std::getenv("show_log");
         if (pEnv_params && isdigit(*pEnv_params)) {
@@ -962,6 +960,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             lazy_hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel->kernel);
 
             printf("[DenseGemm_BF16_CuteFree:]\n");
+            if (!layout.nt()) printf("layout:%s\n", layout.name());
             printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
             printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
                    grid_cute_free.x);
@@ -1566,6 +1565,20 @@ extern "C" __global__ void bf16_gemm_epilogue(deep_gemm::BF16GemmEpilogueParams 
     }
 };
 
+// Raw device stores bypass ATen's in-place version update. Graph replay only runs device work.
+static void record_bf16_output_write(const torch::Tensor& d) {
+    if (!is_compile_only() && !d.is_inference())
+        d.unsafeGetTensorImpl()->bump_version();
+}
+
+// Raw stores bypass ATen's autograd and tensor subclass dispatch.
+static bool needs_aten_epilogue(const torch::Tensor& d, const std::optional<torch::Tensor>& c) {
+    const auto needs_aten = [](const torch::Tensor& t) {
+        return at::isTensorSubclassLike(t) || t.requires_grad() || t._fw_grad(0).defined();
+    };
+    return needs_aten(d) || (c && needs_aten(*c));
+}
+
 static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional<torch::Tensor>& c,
                                        const torch::Tensor& d) {
     const int sms = deep_gemm::runtime->get_num_simt_sms();
@@ -1585,8 +1598,11 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
         {product, c ? c->data_ptr() : nullptr, d.data_ptr(), d.numel(), d.size(1), c ? c->stride(0) : 0},
         d.scalar_type() == torch::kFloat};
     const auto code = BF16GemmEpilogueRuntime::generate(args);
-    const auto kernel = jit->compile("bf16_gemm_epilogue", code, compiler_options("bf16_gemm_epilogue"));
-    jit->launch(kernel, args.launch_args, args.params);
+    const auto owner = jit.get();
+    constexpr auto name = "bf16_gemm_epilogue";
+    const auto kernel = owner->compile(name, code, CompilerTuning{}(*owner, name));
+    owner->launch(kernel, args.launch_args, args.params);
+    record_bf16_output_write(d);
     if (get_env<int>("show_log"))
         printf("[DenseGemm_BF16_Epilogue:] num_sms:%d, threadblock_count:%d\n", sms, blocks);
     return true;
@@ -1594,7 +1610,7 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
 
 static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::Tensor>& c) {
     if (c && c->data_ptr() == d.data_ptr()) return;
-    if (!bf16_gemm_bounded_epilogue(nullptr, c, d) && !is_compile_only())
+    if ((needs_aten_epilogue(d, c) || !bf16_gemm_bounded_epilogue(nullptr, c, d)) && !is_compile_only())
         c ? d.copy_(*c) : d.zero_();
 }
 
@@ -1626,12 +1642,7 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
         reinterpret_cast<const cutlass::bfloat16_t*>(b.data_ptr()),
         reinterpret_cast<cutlass::bfloat16_t*>(d.data_ptr()),m,n,k,k,k,n,
         {uint32_t(m),uint32_t(n),uint32_t(k),nullptr}};
-    DgProfParam profiling;
-    if (profiling_enabled()) profiling.set_params(GemmType::Normal,false,"bf16",1,m,n,k,0,nullptr,stream);
-    {
-        auto guard = show_gemm_ut(profiling);
-        owner->launch(kernel, {dim3(39), dim3(512), smem, stream}, params);
-    }
+    owner->launch(kernel, {dim3(39), dim3(512), smem, stream}, params);
     if (const auto log = std::getenv("show_log"); log && isdigit(*log)) {
         int regs = 0, stack = 0;
         lazy_hgFuncGetAttribute(&regs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel->kernel);
@@ -1648,32 +1659,55 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
 // Exact aliasing is safe: each tile consumes its C values before storing D;
 // the direct epilogue likewise loads each owned pair before overwriting it.
 static bool can_fuse_c(const torch::Tensor& a, const torch::Tensor& b,
-                       const torch::Tensor& c, const torch::Tensor& d,
-                       const std::optional<ConfigTuple>& configs) {
-    if (configs || !is_ppu1v5_device() ||
-        deep_gemm::runtime->get_num_simt_sms() != deep_gemm::runtime->get_prop()->multiProcessorCount)
+                       const torch::Tensor& c, const torch::Tensor& d) {
+    if (deep_gemm::runtime->get_num_simt_sms() != deep_gemm::runtime->get_prop()->multiProcessorCount)
         return false;
     // Keep GEMV dispatch and the general strided/misaligned epilogue intact.
     const auto pair_bytes = 2 * d.element_size();
-    if (a.size(0) <= 2 || b.size(0) <= 1 || d.size(1) % 2 ||
-        !c.is_contiguous() || !d.is_contiguous() ||
+    if (d.size(0) <= 2 || d.size(1) <= 1 || d.size(1) % 2 ||
+        !c.is_contiguous() ||
         reinterpret_cast<uintptr_t>(c.data_ptr()) % pair_bytes ||
         reinterpret_cast<uintptr_t>(d.data_ptr()) % pair_bytes)
         return false;
-    // Let ATen observe view mutations, propagate gradients and dispatch
-    // tensor subclasses / TorchDispatchMode (including saved tensors).
-    return !at::areAnyTensorSubclassLike({a, b, c, d}) &&
-           !c.requires_grad() && !d.requires_grad() && !d.is_view() &&
-           !c.is_neg() && !d.is_neg() &&
-           !c._fw_grad(0).defined() && !d._fw_grad(0).defined() &&
+    return !at::areAnyTensorSubclassLike({a, b}) && !d.is_view() &&
            (!d.is_inference() || c10::InferenceMode::is_enabled());
 }
 
 static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
                       const int& m, const int& n, const int& k,
                       std::optional<ConfigTuple> configs = std::nullopt,
-                      const std::optional<torch::Tensor>& c = std::nullopt) {
-    if (!is_ppu1v5_device()) {
+                      const std::optional<torch::Tensor>& c = std::nullopt, DenseBf16Layout layout = {}) {
+    const bool ppu1v5 = is_ppu1v5_device();
+    // Validate explicit M890 tiles before emitting a replay record.
+    if (ppu1v5 && configs) {
+        auto& [ns, bm, bn, bk, wm, wn, nst, smem] = *configs;
+        TORCH_CHECK(ns > 0 && bm > 0 && bn > 0 && bk > 0 && wm > 0 && wn > 0 && nst > 0,
+                    "BF16 dense explicit configs must be positive");
+        if (!layout.nt()) {
+            TORCH_CHECK(ns <= get_num_tensor_sms_810e() && bm <= 512 && bn <= 512 && bk <= 512 &&
+                        (bk == 32 || bk % 64 == 0) && wm % 16 == 0 && wn % 16 == 0 &&
+                        bm % wm == 0 && bn % wn == 0 && nst >= 2 && nst <= 8 && layout.supports_tile(bm, bn),
+                        "Invalid BF16 tile for layout ", layout.name());
+        }
+        smem = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+        if (!layout.nt()) {
+            const auto prop = deep_gemm::runtime->get_prop();
+            TORCH_CHECK((bm / wm) * (bn / wn) * 32 <= prop->maxThreadsPerBlock &&
+                        static_cast<size_t>(std::get<0>(smem)) <= prop->sharedMemPerBlockOptin,
+                        "BF16 tile exceeds device resources");
+        }
+    }
+    // Record the original output and C even when accumulation needs an FP32 temporary.
+    auto guard = [&] {
+        if (!ppu1v5 || !profiling_enabled() || is_compile_only()) return HgtxRangeGuard{};
+        DgProfParam params;
+        params.set_params(GemmType::Normal, false, d.scalar_type() == torch::kFloat ? "bf16_bf16_fp32" : "bf16",
+                          1, m, n, k, 0, nullptr, current_stream());
+        if (!layout.nt()) params.add_params("layout", layout.name());
+        if (c) params.add_params("accumulate", c->data_ptr() == d.data_ptr() ? "alias" : "separate");
+        return show_gemm_ut(params);
+    }();
+    if (!ppu1v5) {
         configs = get_runtime_configs_bf16_810e(m, n, k, configs);
         check_configs_810e(configs, k);
         if (configs && !c)
@@ -1682,24 +1716,25 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
                         "BF16 dense explicit/LUT configs require vector-aligned output");
     }
     if (c) {
-        if (can_fuse_c(a, b, *c, d, configs)) {
+        const bool use_aten = needs_aten_epilogue(d, c);
+        if (ppu1v5 && !use_aten && (!layout.nt() || !configs) && can_fuse_c(a, b, *c, d)) {
             if (d.scalar_type() == torch::kFloat)
-                bf16_gemm_impl<float, true>(a, b, d, m, n, k, configs, c->data_ptr<float>());
+                bf16_gemm_impl<float, true>(a, b, d, m, n, k, configs, c->data_ptr<float>(), layout);
             else
                 bf16_gemm_impl<cutlass::bfloat16_t, true>(
-                    a, b, d, m, n, k, configs, static_cast<const cutlass::bfloat16_t*>(c->data_ptr()));
-            // The old full-budget path mutates D once through d.copy_(accum).
-            // Graph capture counts as one submission; replay executes device work only.
-            if (!is_compile_only() && !d.is_inference())
-                d.unsafeGetTensorImpl()->bump_version();
+                    a, b, d, m, n, k, configs, static_cast<const cutlass::bfloat16_t*>(c->data_ptr()), layout);
+            record_bf16_output_write(d);
             return;
         }
         // Preserve C until the FP32 product is complete, including C == D.
         // The only BF16 conversion follows addition; compile-only preserves C/D.
         auto accum = torch::empty({m, n}, d.options().dtype(torch::kFloat));
-        bf16_gemm(a, b, accum, m, n, k, configs);
-        if (!bf16_gemm_bounded_epilogue(accum.data_ptr<float>(), c, d) && !is_compile_only()) {
-            if (is_810e_device()) {
+        if (ppu1v5)
+            bf16_gemm_impl<float>(a, b, accum, m, n, k, configs, nullptr, layout);
+        else
+            bf16_gemm(a, b, accum, m, n, k, configs);
+        if ((use_aten || !bf16_gemm_bounded_epilogue(accum.data_ptr<float>(), c, d)) && !is_compile_only()) {
+            if (!use_aten && is_810e_device()) {
                 // TensorIterator adds in FP32 and casts directly to D, avoiding
                 // a separate copy while retaining vectorized full-budget stores.
                 auto output = d;
@@ -1711,15 +1746,15 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         }
         return;
     }
-    if (!is_ppu1v5_device())
+    if (!ppu1v5)
         bf16_gemm_810e(a, b, d, m, n, k, configs);
     else if (d.scalar_type() == torch::kFloat)
-        bf16_gemm_impl<float>(a, b, d, m, n, k, configs);
+        bf16_gemm_impl<float>(a, b, d, m, n, k, configs, nullptr, layout);
     else {
-        if (buffered_output_shape_stages(m, n, k) &&
+        if (layout.nt() && buffered_output_shape_stages(m, n, k) &&
             buffered_output_automatic(m, n, k) &&
             bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
-        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs);
+        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, nullptr, layout);
     }
 }
 

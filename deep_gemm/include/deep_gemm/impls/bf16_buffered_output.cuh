@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cute/util/type_traits.hpp>
-
 #include <deep_gemm/impls/bf16_gemm_cute_free.cuh>
 
 namespace deep_gemm {
@@ -13,9 +11,11 @@ template <int WarpM, int Stages>
 struct BufferedBf16Mainloop {
   using Element = cutlass::bfloat16_t;
   using G2S = copy::AiuG2SAtom<Element, 256, 64>;
-  using Legacy = mainloop::Mainloop<Element, G2S, G2S,
-      copy::TsmS2RAtom<Element, 256, 64, false>, copy::TsmS2RAtom<Element, 256, 64, true>,
+  using S2RA = copy::TsmS2RAtom<Element, 256, 64, false>;
+  using S2RB = copy::TsmS2RAtom<Element, 256, 64, true>;
+  using Legacy = mainloop::Mainloop<Element, G2S, G2S, S2RA, S2RB,
       mma::Bf16MmaAtom, 256, 256, 64, WarpM, 64, 64, Stages, true, true>;
+  using WarpCoord = typename Legacy::WarpCoord;
   using Params = typename Legacy::Params;
   static constexpr int R = WarpM / 16;
   static constexpr int Prefetch = Stages - 1;
@@ -32,7 +32,7 @@ struct BufferedBf16Mainloop {
   }
 
   template <int Pair>
-  static __device__ __forceinline__ void pairs(char* smem, int next, int wa, int wb,
+  static __device__ __forceinline__ void pairs(char* smem, int next, WarpCoord wa, WarpCoord wb,
       arch::TsmBase const (&ba)[R], arch::TsmBase const (&bb)[4],
       float (&acc)[R][4][8], uint32_t (&ar)[2][R][4], uint32_t (&br)[2][4][4]) {
     Legacy::template load_next_fragments<2 * Pair>(smem, next, wa, wb, ba, bb, ar[1], br[1]);
@@ -49,15 +49,12 @@ struct BufferedBf16Mainloop {
 
   static __device__ __forceinline__ void tile(char* smem, int stage, int next, int wr, int wc,
       bool skip, float (&acc)[R][4][8], uint32_t (&ar)[2][R][4], uint32_t (&br)[2][4][4]) {
-    const int wa = wr * WarpM * 8, wb = wc * 64 * 8;
+    const WarpCoord wa{wr * WarpM, 0}, wb{wc * 64, 0};
     auto* a = reinterpret_cast<Element*>(smem) + stage * 256 * 64;
     auto* b = reinterpret_cast<Element*>(smem) + (Stages + stage) * 256 * 64;
-    const auto aa = arch::smem_ptr_to_tsm_base(a, wa), ab = arch::smem_ptr_to_tsm_base(b, wb);
     arch::TsmBase ba[R], bb[4];
-    #pragma unroll
-    for (int i = 0; i < R; ++i) ba[i] = aa + i * 16 * 8;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) bb[i] = ab + i * 16 * 8;
+    Legacy::template fragment_bases<S2RA, 16>(a, wa, ba);
+    Legacy::template fragment_bases<S2RB, 16>(b, wb, bb);
     if (!skip) Legacy::template issue_s2r_pair<0>(ba, bb, ar[0], br[0]);
     pairs<0>(smem, next, wa, wb, ba, bb, acc, ar, br);
   }
@@ -170,9 +167,9 @@ struct BufferedBf16Epilogue {
 template <int N, int K, int Stages>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
-    CUTE_STL_NAMESPACE::integral_constant<GemmType, GemmType::Normal>> {
+    cutlass::platform::integral_constant<GemmType, GemmType::Normal>> {
   using Base = BF16GemmCuteFreeKernel<256, 256, 64, 64, 64, 64, Stages,
-      true, true, true, true, CUTE_STL_NAMESPACE::integral_constant<GemmType, GemmType::Normal>>;
+      true, true, true, true, cutlass::platform::integral_constant<GemmType, GemmType::Normal>>;
   using Element = cutlass::bfloat16_t;
   using Params = typename Base::Params;
   template <int WarpM>

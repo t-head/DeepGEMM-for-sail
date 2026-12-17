@@ -38,13 +38,13 @@ template <int BLOCK_M, int BLOCK_N, int BLOCK_K,
           bool UsePackedStore,
           typename GemmTypeTag, typename ElementOutput = cutlass::bfloat16_t,
           int BCachePolicy = 1, bool NonPersistent = false, bool WithC = false,
-          bool PrefetchCInPrologue = false>
+          bool PrefetchCInPrologue = false, bool AMajorM = false, bool BMajorN = false>
 using BF16GemmCuteFreeKernel = kernel::GemmKernel<
     cutlass::bfloat16_t,
-    copy::AiuG2SAtom<cutlass::bfloat16_t, BLOCK_M, BLOCK_K>,   // G2S A
-    copy::AiuG2SAtom<cutlass::bfloat16_t, BLOCK_N, BLOCK_K, BCachePolicy>,   // G2S B
-    copy::TsmS2RAtom<cutlass::bfloat16_t, BLOCK_M, BLOCK_K, /*SwapLboSbo=*/false>,  // S2R A
-    copy::TsmS2RAtom<cutlass::bfloat16_t, BLOCK_N, BLOCK_K, /*SwapLboSbo=*/true>,   // S2R B
+    copy::AiuG2SAtom<cutlass::bfloat16_t, AMajorM ? BLOCK_K : BLOCK_M, AMajorM ? BLOCK_M : BLOCK_K>,
+    copy::AiuG2SAtom<cutlass::bfloat16_t, BMajorN ? BLOCK_K : BLOCK_N, BMajorN ? BLOCK_N : BLOCK_K, BCachePolicy>,
+    copy::TsmS2RAtom<cutlass::bfloat16_t, BLOCK_M, BLOCK_K, /*SwapLboSbo=*/false, AMajorM>,
+    copy::TsmS2RAtom<cutlass::bfloat16_t, BLOCK_N, BLOCK_K, /*SwapLboSbo=*/true, BMajorN>,
     mma::Bf16MmaAtom,                                          // MMA
     epilogue::Epilogue<ElementOutput, mma::Bf16MmaAtom::CLayout,
                              WARP_M, WARP_N, IsAlignedN, UsePackedStore>,

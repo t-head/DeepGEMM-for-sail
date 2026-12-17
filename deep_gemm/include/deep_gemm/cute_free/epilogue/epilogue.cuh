@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cute/util/type_traits.hpp>
-
 #include <cstdint>
 #include <type_traits>
 #include <cutlass/bfloat16.h>
@@ -121,7 +119,7 @@ struct Epilogue {
                 const int idx = 2 * r + 4 * h;
                 if (c < max_col) {
                   StorageType* dst = reinterpret_cast<StorageType*>(ptr_D) + int64_t(rows[r]) * ldd + c;
-                  if constexpr (CUTE_STL_NAMESPACE::is_same_v<Element, float>) {
+                  if constexpr (cutlass::platform::is_same_v<Element, float>) {
                     dst[0] = accum[mi][ni][idx];
                     if (c + 1 < max_col) dst[1] = accum[mi][ni][idx + 1];
                   } else {
@@ -229,7 +227,7 @@ struct Epilogue {
       Element* ptr_D, int ldd, int max_row, int max_col,
       float const (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
       Element const* ptr_C = nullptr) {
-    if constexpr (!ReadGlobalC && CUTE_STL_NAMESPACE::is_same_v<Element, cutlass::bfloat16_t> &&
+    if constexpr (!ReadGlobalC && cutlass::platform::is_same_v<Element, cutlass::bfloat16_t> &&
                   kIsAlignedN && kMmasPerWarpN % 2 == 0) {
       if (reinterpret_cast<uintptr_t>(ptr_D) % 16 == 0 && ldd % 8 == 0) {
         store_bf16_vector(m_offset, n_offset, warp_row, warp_col, lane, ptr_D, ldd, max_row, accum);
@@ -256,7 +254,7 @@ struct Epilogue {
       int m0, int n0, int warp_row, int warp_col, int lane,
       Element* d, int stride, int m,
       float const (&acc)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
-    static_assert(CUTE_STL_NAMESPACE::is_same_v<Element, cutlass::bfloat16_t>);
+    static_assert(cutlass::platform::is_same_v<Element, cutlass::bfloat16_t>);
     static_assert(kMmaM == 16 && kMmaN == 16 &&
                   kThreadsCol == 4 && kColsPerThread == 2 && kAccumPerThread == 8);
     static_assert(kMmasPerWarpN % 2 == 0);

@@ -32,16 +32,14 @@ static void __instantiate_kernel() {{
 }}
 )", args.num_ranks);
     }
-
-    static void compile_and_launch(const std::string& tag, const Args& args) {
-        const auto kernel = jit->compile(tag, generate(args), compiler_options(tag));
-        jit->launch(kernel, args.launch_args, args.signals);
-    }
 };
 
-static void launch_scatter_sync(int num_ranks, layout::MegaMoESignals* signals) {
-    MegaMoESyncRuntime::Args args{num_ranks, {dim3(1), dim3(64), 0}, signals};
-    MegaMoESyncRuntime::compile_and_launch(MegaMoESyncRuntime::kName, args);
+static void launch_scatter_sync(int num_ranks, layout::MegaMoESignals* signals,
+                                const std::shared_ptr<Jit>& owner = jit.get()) {
+    using Runtime = MegaMoESyncRuntime;
+    Runtime::Args args{num_ranks, {dim3(1), dim3(64), 0}, signals};
+    const auto kernel = owner->compile(Runtime::kName, Runtime::generate(args), CompilerTuning{}(*owner, Runtime::kName));
+    owner->launch(kernel, args.launch_args, args.signals);
 }
 
 template <typename F>
@@ -136,19 +134,16 @@ extern "C" __global__ __launch_bounds__({}) void mega_moe_dispatch_sync(
             a.launch_args.block_dim->x, a.launch_args.num_smem_bytes.value_or(0), static_cast<int>(a.routes),
             sizeof(a.scheduler), a.launch_args.block_dim->x);
     }
-
-    static void launch(const CompiledKernel& kernel, const Args& a) {
-        jit->launch(kernel, a.launch_args, a.scheduler, a.num_compute_ctas);
-    }
 };
 
 template <bool Int8>
-static void launch_dispatch_prepare(typename MegaMoEDispatchPrepareRuntime<Int8>::Args args) {
+static void launch_dispatch_prepare(typename MegaMoEDispatchPrepareRuntime<Int8>::Args args,
+                                    const std::shared_ptr<Jit>& owner = jit.get()) {
     using Runtime = MegaMoEDispatchPrepareRuntime<Int8>;
     args.launch_args.num_smem_bytes = std::max(args.launch_args.num_smem_bytes.value_or(0),
         expert_metadata_smem_bytes(args.groups, args.ranks));
-    const auto kernel = jit->compile(Runtime::kName, Runtime::generate(args), compiler_options(Runtime::kName));
-    Runtime::launch(kernel, args);
+    const auto kernel = owner->compile(Runtime::kName, Runtime::generate(args), CompilerTuning{}(*owner, Runtime::kName));
+    owner->launch(kernel, args.launch_args, args.scheduler, args.num_compute_ctas);
 }
 
 template <bool Int8>
@@ -240,11 +235,11 @@ inline MegaMoEGemmProfile gemm_profile(const char* data_type, int rows, int expe
              config.warp_m, config.warp_n, config.num_stages, config.smem_size}};
 }
 
-template <typename Runtime>
-inline void launch_profiled(const CompiledKernel& kernel,
-                            const typename Runtime::Args& args, const MegaMoEGemmProfile& info) {
+template <typename Runtime, typename... Extra>
+inline void launch_profiled(const CompiledKernel& kernel, const typename Runtime::Args& args,
+                            const MegaMoEGemmProfile& info, const Extra&... extra) {
     if (!info.data_type) {
-        Runtime::launch(kernel, args);
+        Runtime::launch(kernel, args, extra...);
         return;
     }
     DgProfParam profile;
@@ -254,7 +249,7 @@ inline void launch_profiled(const CompiledKernel& kernel,
         profile.add_params("stage", args.kernel_name);
     }
     auto profiling_guard = deep_gemm::show_gemm_ut(profile);
-    Runtime::launch(kernel, args);
+    Runtime::launch(kernel, args, extra...);
 }
 
 inline void log_gemm(const CompiledKernel& kernel, const char* name,

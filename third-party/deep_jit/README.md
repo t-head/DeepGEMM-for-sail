@@ -1,6 +1,6 @@
 # DeepJIT for PPU
 
-The headers in this tree are based on [DeepSeek DeepJIT 6e4bba8](https://github.com/deepseek-ai/DeepJIT/tree/6e4bba88ee9e73a0986714f7f6bb45590ebeb04d) under the [MIT license](LICENSE). Sail instantiates only `deep_jit::Runtime<deep_jit::HGGC>`. This distribution includes only the HGGC backend. For the PPU SDK’s CUDA compatibility mode, convert the Sail source tree with cudafy.
+The headers in this tree are based on [DeepSeek DeepJIT 6e4bba8](https://github.com/deepseek-ai/DeepJIT/tree/6e4bba88ee9e73a0986714f7f6bb45590ebeb04d) under the [MIT license](LICENSE). Sail instantiates only `deep_jit::Runtime<deep_jit::HGGC>`.
 
 The PPU implementation lives in `include/deep_jit/backend/hggc/`. It has no dependency on DeepGEMM headers. Lazy initialization selects a runtime per PPU and context. Both `get()` and `operator->` retain a shared owner, so replacing the lazy runtime cannot invalidate a call in progress.
 

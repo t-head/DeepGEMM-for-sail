@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/utils.cuh>
 #include <deep_gemm/impls/sparse_mqa_logits_layout.cuh>
@@ -428,7 +429,7 @@ public:
             // Weight columns are identical. Keep the column owned by this lane
             // and select its KV row from the two MMA output registers.
             const uint32_t row_value = high_row ? hi : lo;
-            const auto value = __low2bfloat16(reinterpret_cast<const __ppu_bfloat162&>(row_value));
+            const auto value = DG_LOW2BF16(reinterpret_cast<const __ppu_bfloat162&>(row_value));
             if (m_block == 0) {
                 first_m_value = value;
                 first_m_slots = packed_slot_offsets;

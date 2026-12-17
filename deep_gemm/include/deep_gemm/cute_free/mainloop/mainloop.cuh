@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cute/util/type_traits.hpp>
-
 #include <cstdint>
 #include <type_traits>
 
@@ -75,13 +73,8 @@ struct Mainloop {
   static constexpr int kKSteps = BLOCK_K / kMmaK;
 
 
-  // Swizzle-tile width along K (cutlass DefaultGemm_AIU_Operand: AiuContByteSize
-  // capped at 128B). BLOCK_K wider than one swizzle tile is stored as
-  // kInstNum = BLOCK_K/kSwzlW sub-tiles; the G2S/S2R atoms handle the split, the
-  // mainloop only needs kSwzlW to scale the per-row tsm base (sub-tile 0 row).
-  static constexpr int kElemBytes = (int)sizeof(Element);
-  static constexpr int kSwzlBytes = (BLOCK_K * kElemBytes > 128) ? 128 : BLOCK_K * kElemBytes;
-  static constexpr int kSwzlW = kSwzlBytes / kElemBytes;
+  // Non-transposed operands split K into 128-byte swizzle planes.
+  static constexpr int kSwzlW = BLOCK_K > 128 / sizeof(Element) ? 128 / sizeof(Element) : BLOCK_K;
 
   static_assert(STAGES >= 2, "STAGES must be >= 2 for the async pipeline");
   static_assert(BLOCK_K % WARP_K == 0, "BLOCK_K must be a multiple of WARP_K");
@@ -102,12 +95,22 @@ struct Mainloop {
                 "WARP_K / kMmaK must be EVEN: both the k_pair and the k_step unroll "
                 "rely on steps pairing up (see kUseKPairUnroll)");
 
-  // K offset (in 16B tsm units) that moves a base address by one warp-K slice.
-  // WARP_K/kSwzlW whole sub-tiles; A and B differ because the sub-tile stride
-  // scales with the tile height (BLOCK_M for A, BLOCK_N for B).
-  static constexpr int kWarpKSubTiles  = WARP_K / kSwzlW;
-  static constexpr int kWarpKOffsetA   = kWarpKSubTiles * S2RAtomA::kSubTileStride16B;
-  static constexpr int kWarpKOffsetB   = kWarpKSubTiles * S2RAtomB::kSubTileStride16B;
+  struct WarpCoord { int mn, k; };
+
+  template <typename Atom, int MmaMN, int Count>
+  static __device__ __forceinline__ void fragment_bases(
+      Element const* stage, WarpCoord coord, arch::TsmBase (&bases)[Count]) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
+    const arch::TsmCoord offset{Atom::mn_offset(coord.mn), coord.k / kSwzlW};
+#else
+    // A transposed warp can straddle planes, so include its origin in each MN coordinate.
+    const int offset = Atom::k_offset(coord.k) + (Atom::kTrans ? 0 : Atom::mn_offset(coord.mn));
+#endif
+    const auto base = arch::smem_ptr_to_tsm_base(stage, offset);
+    #pragma unroll
+    for (int i = 0; i < Count; ++i)
+      bases[i] = base + Atom::mn_offset((Atom::kTrans ? coord.mn : 0) + i * MmaMN);
+  }
 
   // Only the with-C specialization rotates adjacent A/B slots so its
   // final live slot sits after a contiguous retired prefix.
@@ -133,8 +136,20 @@ struct Mainloop {
     Element const* ptr_B;
     int M, N, K;
     int lda, ldb;
-    CUTE_STL_NAMESPACE::conditional_t<UseCPrefetchPipeline, CPrefetchParams, EmptyCPrefetchParams> c;
+    cutlass::platform::conditional_t<UseCPrefetchPipeline, CPrefetchParams, EmptyCPrefetchParams> c;
   };
+
+  static __device__ __forceinline__ void load_ab(
+      Element* a, Element* b, Params const& p, int m, int n, int k) {
+    if constexpr (S2RAtomA::kTrans)
+      G2SAtomA::load(a, p.ptr_A, p.K, p.lda, k, m);
+    else
+      G2SAtomA::load(a, p.ptr_A, p.M, p.lda, m, k);
+    if constexpr (S2RAtomB::kTrans)
+      G2SAtomB::load(b, p.ptr_B, p.K, p.ldb, k, n);
+    else
+      G2SAtomB::load(b, p.ptr_B, p.N, p.ldb, n, k);
+  }
 
   // Number of k_pairs: each pair does 2 consecutive k_steps, matching cutlass3's
   // K_ATOM_PER_COPY=2 structure. This halves the template recursion depth (4 vs 8),
@@ -179,14 +194,14 @@ struct Mainloop {
       Element* slot, Params const& params, int m_offset, int n_offset) {
     constexpr int strip = 128 / sizeof(COutput);
     constexpr int strips_per_slot = (BLOCK_M + BLOCK_N) * BLOCK_K * sizeof(Element) / (BLOCK_M * 128);
-    const int first_col = [&] {
-      if constexpr (PrefetchCInPrologue) {
-        const uint32_t offset = arch::smem_ptr_to_uint(slot) - arch::smem_ptr_to_uint(params.c.shared);
-        return int(offset / (BLOCK_M * sizeof(COutput)));
-      } else {
-        return int((reinterpret_cast<char*>(slot) - params.c.shared) / (BLOCK_M * sizeof(COutput)));
-      }
-    }();
+    // HGRTC 2.2 crashes on a device-local declaration in the prefetch lambda.
+    int first_col;
+    if constexpr (PrefetchCInPrologue) {
+      const uint32_t offset = arch::smem_ptr_to_uint(slot) - arch::smem_ptr_to_uint(params.c.shared);
+      first_col = int(offset / (BLOCK_M * sizeof(COutput)));
+    } else {
+      first_col = int((reinterpret_cast<char*>(slot) - params.c.shared) / (BLOCK_M * sizeof(COutput)));
+    }
     auto* destination = reinterpret_cast<COutput*>(slot);
     #pragma unroll
     for (int i = 0; i < strips_per_slot; ++i) {
@@ -221,8 +236,7 @@ struct Mainloop {
     }
     if (issue_g2s) {
       if (warp_id == 0) {
-        G2SAtomA::load(g2s_smem_a, params.ptr_A, params.M, params.lda, m_offset, k_offset_next);
-        G2SAtomB::load(g2s_smem_b, params.ptr_B, params.N, params.ldb, n_offset, k_offset_next);
+        load_ab(g2s_smem_a, g2s_smem_b, params, m_offset, n_offset, k_offset_next);
       }
     }
     else if constexpr (UseCPrefetchPipeline) {
@@ -251,31 +265,21 @@ struct Mainloop {
   static __device__ __forceinline__ void load_next_fragments(
       char* smem,
       int next_stage,
-      arch::TsmCoord warp_coord_a,
-      arch::TsmCoord warp_coord_b,
+      WarpCoord warp_coord_a,
+      WarpCoord warp_coord_b,
       arch::TsmBase const (&tsm_add_base_a)[kMmasPerWarpM],
       arch::TsmBase const (&tsm_add_base_b)[kMmasPerWarpN],
       uint32_t (&a_next)[kMmasPerWarpM][4],
       uint32_t (&b_next)[kMmasPerWarpN][4]) {
-    static constexpr int kCoordScale = kSwzlW * (int)sizeof(Element) / 16;
-
     if constexpr (KStep < kKStepsPerWarp - 1) {
       issue_s2r_pair<KStep + 1>(tsm_add_base_a, tsm_add_base_b, a_next, b_next);
     } else {
       // Cross-tile prefetch: load step 0 from the NEXT stage (matches cutlass3's
       // circular (k_block+1) % K_BLOCK_MAX indexing at the last k_block).
-      Element const* next_stage_a = a_slot(smem, next_stage);
-      Element const* next_stage_b = b_slot(smem, next_stage);
-      const arch::TsmBase next_base_a = arch::smem_ptr_to_tsm_base(next_stage_a, warp_coord_a);
-      const arch::TsmBase next_base_b = arch::smem_ptr_to_tsm_base(next_stage_b, warp_coord_b);
-      #pragma unroll
-      for (int mma_m = 0; mma_m < kMmasPerWarpM; ++mma_m) {
-        S2RAtomA::load(next_base_a + mma_m * kMmaM * kCoordScale, 0, a_next[mma_m]);
-      }
-      #pragma unroll
-      for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-        S2RAtomB::load(next_base_b + mma_n * kMmaN * kCoordScale, 0, b_next[mma_n]);
-      }
+      arch::TsmBase next_a[kMmasPerWarpM], next_b[kMmasPerWarpN];
+      fragment_bases<S2RAtomA, kMmaM>(a_slot(smem, next_stage), warp_coord_a, next_a);
+      fragment_bases<S2RAtomB, kMmaN>(b_slot(smem, next_stage), warp_coord_b, next_b);
+      issue_s2r_pair<0>(next_a, next_b, a_next, b_next);
     }
   }
 
@@ -300,8 +304,8 @@ struct Mainloop {
       int m_offset, int n_offset, int k_offset_next,
       char* smem,
       int next_stage,
-      arch::TsmCoord warp_coord_a,
-      arch::TsmCoord warp_coord_b,
+      WarpCoord warp_coord_a,
+      WarpCoord warp_coord_b,
       arch::TsmBase const (&tsm_add_base_a)[kMmasPerWarpM],
       arch::TsmBase const (&tsm_add_base_b)[kMmasPerWarpN],
       float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
@@ -350,8 +354,8 @@ struct Mainloop {
       int m_offset, int n_offset, int k_offset_next,
       char* smem,
       int next_stage,
-      arch::TsmCoord warp_coord_a,
-      arch::TsmCoord warp_coord_b,
+      WarpCoord warp_coord_a,
+      WarpCoord warp_coord_b,
       arch::TsmBase const (&tsm_add_base_a)[kMmasPerWarpM],
       arch::TsmBase const (&tsm_add_base_b)[kMmasPerWarpN],
       float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
@@ -383,8 +387,8 @@ struct Mainloop {
       int m_offset, int n_offset, int k_offset_next,
       char* smem,
       int next_stage,
-      arch::TsmCoord warp_coord_a,
-      arch::TsmCoord warp_coord_b,
+      WarpCoord warp_coord_a,
+      WarpCoord warp_coord_b,
       arch::TsmBase const (&tsm_add_base_a)[kMmasPerWarpM],
       arch::TsmBase const (&tsm_add_base_b)[kMmasPerWarpN],
       float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
@@ -418,8 +422,8 @@ struct Mainloop {
       int m_offset, int n_offset, int k_offset_next,
       char* smem,
       int next_stage,
-      arch::TsmCoord warp_coord_a,
-      arch::TsmCoord warp_coord_b,
+      WarpCoord warp_coord_a,
+      WarpCoord warp_coord_b,
       arch::TsmBase const (&tsm_add_base_a)[kMmasPerWarpM],
       arch::TsmBase const (&tsm_add_base_b)[kMmasPerWarpN],
       float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
@@ -476,34 +480,11 @@ struct Mainloop {
       uint32_t (&a_reg)[2][kMmasPerWarpM][4],
       uint32_t (&b_reg)[2][kMmasPerWarpN][4]) {
 
-    Element const* stage_a = a_slot(smem, stage);
-    Element const* stage_b = b_slot(smem, stage);
-
-    static constexpr int kCoordScale = kSwzlW * (int)sizeof(Element) / 16;
-
-    // Split the S2R base into a runtime part and a compile-time part.
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
-    const int k_cube = warp_k * kWarpKSubTiles;
-    const arch::TsmCoord warp_coord_a{warp_row * WARP_M * kCoordScale, k_cube};
-    const arch::TsmCoord warp_coord_b{warp_col * WARP_N * kCoordScale, k_cube};
-#else
-    const int warp_coord_a = warp_row * WARP_M * kCoordScale + warp_k * kWarpKOffsetA;
-    const int warp_coord_b = warp_col * WARP_N * kCoordScale + warp_k * kWarpKOffsetB;
-#endif
-
-    const arch::TsmBase warp_base_a = arch::smem_ptr_to_tsm_base(stage_a, warp_coord_a);
-    const arch::TsmBase warp_base_b = arch::smem_ptr_to_tsm_base(stage_b, warp_coord_b);
-
-    arch::TsmBase tsm_add_base_a[kMmasPerWarpM];
-    #pragma unroll
-    for (int mma_m = 0; mma_m < kMmasPerWarpM; ++mma_m) {
-      tsm_add_base_a[mma_m] = warp_base_a + mma_m * kMmaM * kCoordScale;
-    }
-    arch::TsmBase tsm_add_base_b[kMmasPerWarpN];
-    #pragma unroll
-    for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-      tsm_add_base_b[mma_n] = warp_base_b + mma_n * kMmaN * kCoordScale;
-    }
+    const WarpCoord warp_coord_a{warp_row * WARP_M, warp_k * WARP_K};
+    const WarpCoord warp_coord_b{warp_col * WARP_N, warp_k * WARP_K};
+    arch::TsmBase tsm_add_base_a[kMmasPerWarpM], tsm_add_base_b[kMmasPerWarpN];
+    fragment_bases<S2RAtomA, kMmaM>(a_slot(smem, stage), warp_coord_a, tsm_add_base_a);
+    fragment_bases<S2RAtomB, kMmaN>(b_slot(smem, stage), warp_coord_b, tsm_add_base_b);
 
     if (!skip_preload) {
       issue_s2r_pair<0>(tsm_add_base_a, tsm_add_base_b, a_reg[0], b_reg[0]);
@@ -534,10 +515,7 @@ struct Mainloop {
     for (int s = 0; s < STAGES && k_tile_to_load < total_k_tiles; ++s) {
       if (warp_id == 0) {
         const int slot = UseCPrefetchPipeline ? (first_stage + s) % STAGES : s;
-        G2SAtomA::load(a_slot(smem, slot), params.ptr_A,
-                       params.M, params.lda, m_offset, k_tile_to_load * BLOCK_K);
-        G2SAtomB::load(b_slot(smem, slot), params.ptr_B,
-                       params.N, params.ldb, n_offset, k_tile_to_load * BLOCK_K);
+        load_ab(a_slot(smem, slot), b_slot(smem, slot), params, m_offset, n_offset, k_tile_to_load * BLOCK_K);
       }
       cutlass::arch::cp_async_fence();
       ++k_tile_to_load;
@@ -588,10 +566,7 @@ struct Mainloop {
       for (int s = s_start; s < STAGES && k_tile_to_load < total_k_tiles; ++s) {
         if (warp_id == 0) {
           const int slot = UseCPrefetchPipeline ? (first_stage + s) % STAGES : s;
-          G2SAtomA::load(a_slot(smem, slot), params.ptr_A,
-                         params.M, params.lda, m_offset, k_tile_to_load * BLOCK_K);
-          G2SAtomB::load(b_slot(smem, slot), params.ptr_B,
-                         params.N, params.ldb, n_offset, k_tile_to_load * BLOCK_K);
+          load_ab(a_slot(smem, slot), b_slot(smem, slot), params, m_offset, n_offset, k_tile_to_load * BLOCK_K);
         }
         cutlass::arch::cp_async_fence();
         ++k_tile_to_load;
@@ -643,8 +618,7 @@ struct Mainloop {
     Element* smem_a = reinterpret_cast<Element*>(smem);
     Element* smem_b = smem_a + STAGES * BLOCK_M * BLOCK_K;
     if (warp_id == 0) {
-      G2SAtomA::load(smem_a, params.ptr_A, params.M, params.lda, m_offset, 0);
-      G2SAtomB::load(smem_b, params.ptr_B, params.N, params.ldb, n_offset, 0);
+      load_ab(smem_a, smem_b, params, m_offset, n_offset, 0);
     }
     cutlass::arch::cp_async_fence();
   }

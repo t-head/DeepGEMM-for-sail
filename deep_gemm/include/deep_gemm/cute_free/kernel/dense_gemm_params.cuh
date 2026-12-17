@@ -5,7 +5,7 @@
 namespace deep_gemm::kernel {
 
 // Actual by-value launch ABI, shared by the host launcher and the JIT kernel.
-// A[M,K], B[N,K], D[M,N] and optional independent C[M,N] are row-major.
+// lda/ldb are physical row strides. C and D are row-major [M,N].
 template <typename Element, typename Output, bool WithC = false>
 struct DenseGemmParams {
     Element const* ptr_A;

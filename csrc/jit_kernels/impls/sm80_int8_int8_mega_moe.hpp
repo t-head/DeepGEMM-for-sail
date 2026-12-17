@@ -180,13 +180,12 @@ extern "C" __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock) void {}(
             execute);
     }
 
-    static void launch(const CompiledKernel& kernel, const Args& a) {
-        auto options = a.launch_args;
+    static void launch(const CompiledKernel& kernel, const Args& a, const std::shared_ptr<Jit>& owner) {
         if constexpr (kIsLinear1)
-            jit->launch(kernel, options, a.kernel_params);
+            owner->launch(kernel, a.launch_args, a.kernel_params);
         else
-            jit->launch(kernel, options, a.kernel_params,
-                                               a.reduce_ids, a.reduce_weights, a.reduce_output, a.tokens);
+            owner->launch(kernel, a.launch_args, a.kernel_params,
+                          a.reduce_ids, a.reduce_weights, a.reduce_output, a.tokens);
     }
 };
 
@@ -212,9 +211,6 @@ extern "C" __global__ __launch_bounds__(256) void megamoe_int8_quant(
     deep_gemm::int8_quant_activated<{},256,{}>(input, output, scale, rows);
 }}
 )", a.intermediate, warp_rows);
-    }
-    static void launch(const CompiledKernel& kernel, const Args& a) {
-        jit->launch(kernel, a.launch_args, a.input, a.output, a.scale, a.rows);
     }
 };
 
@@ -242,25 +238,24 @@ extern "C" __global__ __launch_bounds__({}) void megamoe_int8_dispatch_copy(
             a.k_tiles_per_flag, a.topk, a.threads,
             a.launch_args.num_smem_bytes.value_or(0), sizeof(a.scheduler), a.threads);
     }
-    static void launch(const CompiledKernel& kernel, const Args& a) {
-        jit->launch(kernel, a.launch_args, a.scheduler);
-    }
 };
 
 template <typename Runtime>
-static void launch_gemm(typename Runtime::Args& args, int num_sms) {
-    auto kernel = jit->compile(args.kernel_name, Runtime::generate(args), compiler_options(args.kernel_name, {.disable_simt = true}));
+static void launch_gemm(typename Runtime::Args& args, int num_sms, const std::shared_ptr<Jit>& owner) {
+    const CompilerTuning tuning{.disable_simt = true};
+    auto kernel = owner->compile(args.kernel_name, Runtime::generate(args), tuning(*owner, args.kernel_name));
     if (!kernel) return;
     const int blocks = get_kernel_occupancy(kernel, args.launch_args.block_dim->x, args.launch_args.num_smem_bytes.value_or(0));
     args.launch_args.grid_dim->x = num_sms * blocks;
     args.kernel_params.hw_info.cu_count = args.launch_args.grid_dim->x;
     const auto info = gemm_profile(args, num_sms);
-    mega::launch_profiled<Runtime>(kernel, args, info);
+    mega::launch_profiled<Runtime>(kernel, args, info, owner);
     mega::log_gemm(kernel, args.kernel_name, args.launch_args, info, blocks);
 }
 
 template <typename Runtime>
-static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, CopyStreamResources& streams) {
+static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, CopyStreamResources& streams,
+                                     const std::shared_ptr<Jit>& active_jit) {
     TORCH_CHECK(deep_gemm::runtime->get_prop()->concurrentKernels,
                 "Split-copy MegaMoE requires concurrent kernel execution");
     auto& tile = args.tile;
@@ -289,7 +284,6 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
         args.split_sync, static_cast<int>(args.routes)};
     HGcontext context = nullptr;
     DG_HGGC_DRIVER_CHECK(deep_jit::hggc::driver::lazy_hgCtxGetCurrent(&context));
-    const auto active_jit = jit.get();
     struct Plan {
         std::array<int64_t, 25> key;
         HGcontext context;
@@ -314,14 +308,14 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
         copy = cached->copy;
         args.launch_args.grid_dim->x = cached->compute_grid;
     } else {
-        compute = jit->compile(args.kernel_name, Runtime::generate(args), compiler_options(args.kernel_name, {.disable_simt = true}));
-        if (!compute) {
-            jit->compile("megamoe_int8_dispatch_copy", Int8MegaMoECopyRuntime::generate(copy_args), compiler_options("megamoe_int8_dispatch_copy", {.disable_simt = true}));
-            return;
-        }
+        constexpr auto copy_name = "megamoe_int8_dispatch_copy";
+        const CompilerTuning tuning{.disable_simt = true};
+        compute = active_jit->compile(args.kernel_name, Runtime::generate(args), tuning(*active_jit, args.kernel_name));
+        copy = active_jit->compile(copy_name, Int8MegaMoECopyRuntime::generate(copy_args), tuning(*active_jit, copy_name));
+        // A dry run must enqueue both kernels before returning without a plan.
+        if (!compute || !copy) return;
         const int blocks = get_kernel_occupancy(compute, threads, args.launch_args.num_smem_bytes.value_or(0));
         args.launch_args.grid_dim->x = num_sms * blocks;
-        copy = jit->compile("megamoe_int8_dispatch_copy", Int8MegaMoECopyRuntime::generate(copy_args), compiler_options("megamoe_int8_dispatch_copy", {.disable_simt = true}));
         get_kernel_occupancy(copy, copy_threads, smem);
         if (cache_plan)
             plans.push_back({key, context, active_jit, compute, copy,
@@ -336,8 +330,8 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
     if (args.split_sync)
         mega::launch_dispatch_prepare<true>({
             args.hidden, args.intermediate, tile.block_m, args.groups, ranks, args.topk,
-            args.routes, args.launch_args, args.kernel_params.scheduler, args.launch_args.grid_dim->x});
-    if (is_compile_only())
+            args.routes, args.launch_args, args.kernel_params.scheduler, args.launch_args.grid_dim->x}, active_jit);
+    if (active_jit->is_compile_only())
         return;
 
     const auto caller = current_stream();
@@ -358,11 +352,11 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
     try {
         copy_args.launch_args.stream = streams.copy;
         copy_args.launch_args.completion_event = launch_event;
-        jit->launch(copy, copy_args.launch_args, copy_args.scheduler);
+        active_jit->launch(copy, copy_args.launch_args, copy_args.scheduler);
         // LCE gates GEMM admission; device-ready flags still guard copied data.
         if (launch_event)
             DG_HGGC_RUNTIME_CHECK(hggcStreamWaitEvent(caller, launch_event, 0));
-        mega::launch_profiled<Runtime>(compute, args, info);
+        mega::launch_profiled<Runtime>(compute, args, info, active_jit);
         DG_HGGC_RUNTIME_CHECK(hggcEventRecord(streams.done, streams.copy));
         DG_HGGC_RUNTIME_CHECK(hggcStreamWaitEvent(caller, streams.done, 0));
     } catch (...) {
@@ -433,22 +427,26 @@ template <int Ranks>
 static void launch_linear1(
         typename GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks>::Args& args,
         const layout::Int8MegaMoEBuffer& buffers,
-        uint8_t* base, int num_tokens, int num_sms, CopyStreamResources& streams) {
+        uint8_t* base, int num_tokens, int num_sms, CopyStreamResources& streams,
+        const std::shared_ptr<Jit>& owner) {
     args.kernel_params.scheduler.num_source_tokens = num_tokens;
     args.routes = mega::select_stage1_routes(num_tokens, Ranks, args.topk, 1, args.tile, false);
-    launch_int8_split_stage1<GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks>>(args, num_sms, streams);
+    launch_int8_split_stage1<GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks>>(args, num_sms, streams, owner);
 
     Int8MegaMoEQuantRuntime::Args quantization{
         args.intermediate, int64_t(num_tokens) * args.topk,
         {dim3(num_sms * 4), dim3(256), 0}, buffers.activated.data(base),
         buffers.l2_acts.data<int8_t>(base), buffers.l2_acts_sf.data<float>(base),
         buffers.expert_base.data<uint32_t>(base) + args.groups};
-    auto kernel = jit->compile("megamoe_int8_quant", Int8MegaMoEQuantRuntime::generate(quantization), compiler_options("megamoe_int8_quant", {.disable_simt = true}));
+    constexpr auto tag = "megamoe_int8_quant";
+    const CompilerTuning tuning{.disable_simt = true};
+    auto kernel = owner->compile(tag, Int8MegaMoEQuantRuntime::generate(quantization), tuning(*owner, tag));
     const int vector_grid = deep_gemm::runtime->get_prop()->multiProcessorCount * 4;
     if (vector_grid > quantization.launch_args.grid_dim->x &&
         quantization.expected_rows >= int64_t(vector_grid) * (quantization.launch_args.block_dim->x / 32))
         quantization.launch_args.grid_dim->x = vector_grid;
-    Int8MegaMoEQuantRuntime::launch(kernel, quantization);
+    owner->launch(kernel, quantization.launch_args, quantization.input, quantization.output,
+                  quantization.scale, quantization.rows);
 }
 
 template <int Ranks>
@@ -480,13 +478,14 @@ static auto make_linear2_args(
 }
 
 template <int Ranks>
-static void launch_linear2(typename GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>::Args& args, int num_sms) {
+static void launch_linear2(typename GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>::Args& args, int num_sms,
+                           const std::shared_ptr<Jit>& owner) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
-    launch_gemm<Runtime>(args, num_sms);
+    launch_gemm<Runtime>(args, num_sms, owner);
     if (args.split_sync) {
-        mega::launch_scatter_sync(Ranks, args.kernel_params.signals);
+        mega::launch_scatter_sync(Ranks, args.kernel_params.signals, owner);
         args.kernel_name = Runtime::kReduceName;
-        launch_gemm<Runtime>(args, num_sms);
+        launch_gemm<Runtime>(args, num_sms, owner);
     }
 }
 
@@ -507,11 +506,14 @@ static void int8_mega_moe_impl(
         get_env<int>("DG_MEGAMOE_COPY_THREADS", 0));
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
 
+    // Cold compilation releases the GIL. Keep all dependent stages on the same
+    // runtime even if another thread calls _C.init() before compilation returns.
+    const auto active_jit = jit.get();
     auto l1_args = make_linear1_args<Ranks>(w1, intermediate, buffers, base, layout::SymBuffer<>(pointers, rank),
         capacity, topk, config.l1, num_sms, activation, limit,
         beta, linear_beta, alpha, fast_math, cumulative_local_expert_recv_stats);
     l1_args.split_sync = split_sync;
-    launch_linear1<Ranks>(l1_args, buffers, base, y.size(0), num_sms, streams);
+    launch_linear1<Ranks>(l1_args, buffers, base, y.size(0), num_sms, streams, active_jit);
 
     auto l2_args = make_linear2_args<Ranks>(w2, buffers, base, pointers, rank, capacity, topk,
         l1_args.kernel_params.scheduler.grouped_layout, config.l2, num_sms);
@@ -520,7 +522,7 @@ static void int8_mega_moe_impl(
     l2_args.reduce_output = y.data_ptr();
     l2_args.tokens = y.size(0);
     l2_args.split_sync = split_sync;
-    launch_linear2<Ranks>(l2_args, num_sms);
+    launch_linear2<Ranks>(l2_args, num_sms, active_jit);
 }
 
 static void int8_int8_mega_moe_impl(uint8_t* base, const layout::Int8MegaMoEBuffer& buffers,

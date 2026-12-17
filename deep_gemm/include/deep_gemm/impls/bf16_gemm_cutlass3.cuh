@@ -1018,7 +1018,7 @@ struct GroupedCPolicy {
 };
 
 template <class Epilogue>
-struct GroupedCPolicy<Epilogue, CUTE_STL_NAMESPACE::void_t<typename Epilogue::CStage>> {
+struct GroupedCPolicy<Epilogue, cute::void_t<typename Epilogue::CStage>> {
   static constexpr bool with_c = true;
   using Stage = typename Epilogue::CStage;
 };
@@ -1098,7 +1098,7 @@ public:
   };
   using CPolicy = GroupedCPolicy<CollectiveEpilogue>;
   using CStage = typename CPolicy::Stage;
-  static constexpr bool kStageC = !CUTE_STL_NAMESPACE::is_void_v<CStage>;
+  static constexpr bool kStageC = !cute::is_void_v<CStage>;
   static constexpr int SharedStorageSize = sizeof(SharedStorage);
 
   // Device side arguments

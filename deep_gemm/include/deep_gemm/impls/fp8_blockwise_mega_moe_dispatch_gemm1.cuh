@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/impls/mega_moe_io.cuh>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/epilogue/gated_activation.cuh>
@@ -53,7 +54,7 @@ __device__ __forceinline__ void swiglu_quant_epilogue(
     using namespace cute;
     // Match the BF16 clamp boundary used by the other FP8 activation backends.
     if constexpr (kClamp)
-        swiglu_limit = __bfloat162float(__float2bfloat16(swiglu_limit));
+        swiglu_limit = DG_BF162FLOAT(DG_FLOAT2BF16(swiglu_limit));
     // Two FP32 words of padding keep row starts aligned for float2 accesses.
     constexpr int kStride = 258;
     auto* tile = reinterpret_cast<float*>(smem);

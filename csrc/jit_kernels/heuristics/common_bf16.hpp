@@ -276,6 +276,51 @@ bool dense_gemv_select_configs(int m, int n, int k, const void* w, const void* x
 // (bf16_gemm.hpp), so MoE grouped callers unpack this tuple directly without narrowing.
 using ConfigResult = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 
+struct DenseBf16Layout {
+    bool a_m_major = false;
+    bool b_n_major = false;
+
+    bool nt() const { return !a_m_major && !b_n_major; }
+    const char* name() const {
+        return a_m_major ? (b_n_major ? "tn" : "tt") : (b_n_major ? "nn" : "nt");
+    }
+
+    // A transposed BF16 operand is copied in 64B or complete 128B planes.
+    bool supports_tile(int bm, int bn) const {
+        auto supported = [](int width) { return width == 32 || width % 64 == 0; };
+        return (!a_m_major || supported(bm)) && (!b_n_major || supported(bn));
+    }
+};
+
+inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
+        int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c) {
+    auto tile = deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms);
+    // Both 128-wide axes span complete BF16 swizzle planes in every layout.
+    if (!layout.supports_tile(std::get<1>(tile), std::get<2>(tile)))
+        tile = {num_sms, 128, 128, 64, 32, 64, 64, 4};
+    if (with_c || layout.a_m_major || !layout.b_n_major || std::min(m, n) <= 160)
+        return tile;
+
+    // For compute-bound NN, trade a larger tile for fewer waves only if the
+    // adaptive selector's compute and operand traffic estimate also improves.
+    const double overhead = deep_gemm_adaptive::mgt512_ovh_k();
+    auto score = [&](int bm, int bn) {
+        const auto blocks = ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn);
+        const auto waves = ceil_div<int64_t>(blocks, num_sms);
+        return std::pair{waves, waves * (bm * bn + (bm + bn) * overhead)};
+    };
+    auto [base_waves, best_cost] = score(std::get<1>(tile), std::get<2>(tile));
+    // All three use a 4x4 warp grid. Prefer widening M on a tie.
+    for (auto [bm, bn] : {std::pair{256, 256}, {320, 256}, {256, 320}}) {
+        const auto [waves, cost] = score(bm, bn);
+        if (waves < base_waves && cost < best_cost) {
+            tile = {num_sms, bm, bn, 64, bm / 4, bn / 4, 64, bm == bn ? 4 : 3};
+            best_cost = cost;
+        }
+    }
+    return tile;
+}
+
 std::tuple<int, int, int, int, int, int, int, int, std::tuple<int, int, int>>
 get_gemm_best_configs_v2(const std::vector<int>& shape, int dtype, int num_sms);
 

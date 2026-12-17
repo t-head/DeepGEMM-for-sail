@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cute/util/type_traits.hpp>
-
 #include <cutlass/arch/memory.h>
 
 #include <deep_gemm/cute_free/copy/aiu_g2s_atom.cuh>
@@ -27,12 +25,12 @@ struct SharedCTile {
   template <bool BoundColumnsToTile = false>
   static __device__ __forceinline__ void load_async(
       Element* tile, Element const* c, int m, int n, int m0, int n0, int column_limit = 0) {
-    if constexpr (CUTE_STL_NAMESPACE::is_same_v<Element, cutlass::bfloat16_t> &&
+    if constexpr (cutlass::platform::is_same_v<Element, cutlass::bfloat16_t> &&
                   Cols % kStripElements == 0 && !BoundColumnsToTile) {
       // Keep the existing full-strip BF16 copy unchanged.
       copy::AiuG2SAtom<Element, Rows, Cols>::load(tile, c, m, n, m0, n0);
     } else {
-      static_assert(CUTE_STL_NAMESPACE::is_same_v<Element, float> || CUTE_STL_NAMESPACE::is_same_v<Element, cutlass::bfloat16_t>);
+      static_assert(cutlass::platform::is_same_v<Element, float> || cutlass::platform::is_same_v<Element, cutlass::bfloat16_t>);
       const uint64_t stride = uint64_t(n) * sizeof(Element);
       // Clip the DMA extent, not the actual row stride. Padding must not read
       // a neighboring tile's C, which may already be overwritten when C=D.
@@ -47,7 +45,7 @@ struct SharedCTile {
       #pragma unroll
       for (int col = 0; col < Cols; col += kStripElements) {
         const auto dst = arch::smem_ptr_to_uint(tile + (col / kStripElements) * kStripElements * Rows);
-        if constexpr (CUTE_STL_NAMESPACE::is_same_v<Element, cutlass::bfloat16_t>) {
+        if constexpr (cutlass::platform::is_same_v<Element, cutlass::bfloat16_t>) {
           asm volatile(
               "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b16 "
               "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
@@ -70,7 +68,7 @@ struct SharedCTile {
       float (&acc)[MmasPerWarpM][MmasPerWarpN][Layout::kAccumPerThread]) {
     const int r0 = warp_row * MmasPerWarpM * Layout::kMmaM + lane / Layout::kThreadsCol;
     const int c0 = warp_col * MmasPerWarpN * Layout::kMmaN + lane % Layout::kThreadsCol * Layout::kColsPerThread;
-    constexpr bool kReuseBF16Addresses = IsAlignedN && CUTE_STL_NAMESPACE::is_same_v<Element, cutlass::bfloat16_t> &&
+    constexpr bool kReuseBF16Addresses = IsAlignedN && cutlass::platform::is_same_v<Element, cutlass::bfloat16_t> &&
         Layout::kMmaM % 8 == 0 && Layout::kHalfMmaM % 8 == 0;
     constexpr int kBaseMmaRows = MmasPerWarpM < 2 ? MmasPerWarpM : 2;
     uint32_t bf16_pair_base[kBaseMmaRows][MmasPerWarpN][4];
@@ -91,7 +89,7 @@ struct SharedCTile {
       }
     }
     uint32_t scalar_base[MmasPerWarpN][2][2];
-    if constexpr (CUTE_STL_NAMESPACE::is_same_v<Element, float> && ReorderFP32PairLoads) {
+    if constexpr (cutlass::platform::is_same_v<Element, float> && ReorderFP32PairLoads) {
       static_assert(Layout::kMmaM % 8 == 0 && Layout::kHalfMmaM % 8 == 0);
       const uint32_t shared_base = arch::smem_ptr_to_uint(tile);
       // Complete the column and parity address at r0 before adding row offsets.
@@ -116,7 +114,7 @@ struct SharedCTile {
           const int row = r0 + i * Layout::kMmaM + (pair % 2) * Layout::kHalfMmaM;
           const int col = c0 + j * Layout::kMmaN + (pair / 2) * Layout::kHalfMmaN;
           using Traits = EpilogueElementTraits<Element>;
-          if constexpr (CUTE_STL_NAMESPACE::is_same_v<Element, float> && ReorderFP32PairLoads) {
+          if constexpr (cutlass::platform::is_same_v<Element, float> && ReorderFP32PairLoads) {
             // The low row bit and column bit 2 select the same shared bank.
             // Alternate the scalar component by row to cover all 32 banks.
             const uint32_t row_bytes = (i * Layout::kMmaM + (pair % 2) * Layout::kHalfMmaM) * 128;

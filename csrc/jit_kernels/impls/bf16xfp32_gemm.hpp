@@ -371,7 +371,9 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
                                           std::optional<ConfigTuple> configs = std::nullopt) {
     int num_sms = get_num_sms();
     const dual_b::ExactKey key{m, n, k, out.scalar_type(), get_ppu_arch(), num_sms};
-    const auto* exact = dual_b::exact_config(key, configs.has_value(), get_env<int>("DG_JIT_USE_HGRTC", 0));
+    const auto owner = jit.get();
+    const bool use_hgrtc = owner->default_compiler_options.use_hgrtc.value_or(false);
+    const auto* exact = dual_b::exact_config(key, configs.has_value(), use_hgrtc);
     const bool cta_k = exact && exact->has(dual_b::CtaK);
     const bool packed_store = exact && exact->has(dual_b::PackedStore);
     const bool packed_dual_n = exact && exact->has(dual_b::PackedN);
@@ -486,7 +488,6 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
         .kernel_params = hparams,
     };
 
-    const auto owner = jit.get();
     auto kernel = owner->compile_cached<Runtime>(kernel_name, args, CompilerTuning{});
     if (!kernel) return;
 

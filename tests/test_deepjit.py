@@ -107,14 +107,20 @@ def concurrent_worker():
         assert w4.calc_diff(out, reference()) < .003
 
 
-def test_reinit_during_direct_compile(tmp_path):
+@pytest.mark.parametrize('operation', ['mqa', 'int8_split'])
+def test_reinit_during_direct_compile(tmp_path, operation):
     import deep_gemm as dg
+    import torch
+
+    split = operation == 'int8_split'
+    if split and torch.cuda.get_device_capability() != (8, 0):
+        pytest.skip('INT8 MegaMoE requires SM80')
 
     # Pause HGCC after the native compiler releases the GIL. Do not keep a
     # Python get_jit() reference alive, which would hide a missing C++ owner.
     proxy = tmp_path / "compiler's path"
     proxy.write_text("""#!/bin/sh
-if [ "$1" = kernel.cu ]; then
+if [ "$1" = kernel.cu ] && grep -Fq "$DG_TEST_TRIGGER" kernel.cu; then
     touch "$DG_TEST_DIR/entered"
     for i in $(seq 1 600); do
         [ -f "$DG_TEST_DIR/resume" ] && break
@@ -127,22 +133,32 @@ exec "$DG_TEST_HGCC" "$@"
     proxy.chmod(0o700)
     env = worker_env(tmp_path / 'first')
     env.update(DG_TEST_DIR=str(tmp_path), DG_JIT_HGCC_COMPILER=str(proxy),
+               DG_TEST_TRIGGER='void megamoe_int8_gemm1(' if split else '',
                DG_TEST_HGCC=str(Path(dg.PPU_HOME).absolute() / 'bin/hgcc'))
-    subprocess.run([sys.executable, str(Path(__file__).resolve()), '--reinit'],
-                   env=env, check=True, timeout=240)
+    subprocess.run([sys.executable, str(Path(__file__).resolve()), '--reinit', operation],
+                   env=env, check=True, timeout=300)
+    tags = ('megamoe_int8_gemm1', 'megamoe_int8_dispatch_copy') if split else ('attention_mqa_logits_*',)
     for name in ('first', 'second'):
-        assert any((tmp_path / name / 'cache').glob('attention_mqa_logits_*/.committed'))
+        for tag in tags:
+            assert any((tmp_path / name / 'cache').glob(f'{tag}.*/.committed'))
 
 
-def reinit_worker():
-    from concurrent.futures import ThreadPoolExecutor
-    import time
-
-    import deep_gemm as dg
+def reinit_worker(operation):
     import torch
-    import utils
 
-    root = Path(os.environ['DG_TEST_DIR'])
+    if operation == 'int8_split':
+        import test_mega_moe as moe
+        with moe._process_group() as group, moe._smoke_sample(group, moe.INT8_CASES[0]) as sample:
+            torch.cuda.synchronize()
+            _reinit_during(sample.pipeline, dry_run=True)
+            assert moe.calc_diff(sample.y, sample.reference(33)) < moe.MAX_DIFF
+            # Only the next forward should use the new dry-run runtime.
+            sample.y.fill_(321)
+            sample.pipeline()
+            assert (sample.y == 321).all()
+        return
+
+    import utils
     dtype = 'fp8' if torch.cuda.get_device_capability() == (8, 9) else 'int8'
     spec = f'MqaLogits,data_type:{dtype},seq_len_q:129,seq_len_kv:512,num_heads:64,head_dim:64'
     utils.set_ref_backend('device')
@@ -155,8 +171,19 @@ def reinit_worker():
         utils.test_mqa_logits(utils.parse_deepgemm_string_re(spec))
         torch.cuda.synchronize()
 
+    _reinit_during(run_mqa)
+    run_mqa()
+
+
+def _reinit_during(call, dry_run=False):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    import deep_gemm as dg
+
+    root = Path(os.environ['DG_TEST_DIR'])
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(run_mqa)
+        future = pool.submit(call)
         try:
             deadline = time.monotonic() + 60
             while not (root / 'entered').exists():
@@ -166,12 +193,13 @@ def reinit_worker():
                 assert time.monotonic() < deadline
                 time.sleep(0.02)
             os.environ['DG_JIT_CACHE_DIR'] = str(root / 'second')
+            if dry_run:
+                os.environ.update(DG_JIT_DRY_RUN='1', DG_JIT_COMPILE_THREADS='2')
             del os.environ['DG_JIT_HGCC_COMPILER']
             dg._C.init(str(Path(dg.__file__).parent))
         finally:
             (root / 'resume').touch()
         future.result()
-    run_mqa()
 
 
 def test_disk_hits_and_compiler_separation(tmp_path):
@@ -307,6 +335,32 @@ def worker():
     stream.synchronize()
 
 
+@pytest.mark.parametrize('rtc', [False, True])
+def test_bf16xfp32_compiler_selection(tmp_path, monkeypatch, rtc):
+    import deep_gemm as dg
+    import torch
+    from test_gemm_bf16xfp32 import _make_case, _assert_accuracy
+
+    if torch.cuda.get_device_capability() != (8, 9) or dg.get_num_sms() != 39:
+        pytest.skip('packed router kernel requires PPU1.5 with 39 CUs')
+    root = str(Path(dg.__file__).parent)
+    try:
+        with monkeypatch.context() as env:
+            env.setenv('DG_JIT_CACHE_DIR', str(tmp_path))
+            env.setenv('DG_JIT_USE_HGRTC', str(int(rtc)))
+            dg._C.init(root)
+            dg.get_jit()
+            # Changing the environment after initialization must not change the lookup table.
+            env.setenv('DG_JIT_USE_HGRTC', str(int(not rtc)))
+            x, high, low, scale, refs = _make_case(8, 384, 7168)
+            _assert_accuracy(dg.bf16xfp32_gemm_nt(x, high, low, scale, False), *refs)
+            entry, = (tmp_path / 'cache').glob('bf16xfp32_gemm_cute_free*/meta.json')
+            assert (json.loads(entry.read_text())['compiler'] == 'HGRTC') == rtc
+            assert ('packed_dual_n' in entry.parent.name) != rtc
+    finally:
+        dg._C.init(root)
+
+
 def test_mqa_compiler_selection(tmp_path):
     import torch
 
@@ -348,8 +402,8 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--w4a8-reinit']:
         w4a8_reinit_worker()
         sys.exit(0)
-    if sys.argv[1:] == ['--reinit']:
-        reinit_worker()
+    if sys.argv[1:2] == ['--reinit']:
+        reinit_worker(sys.argv[2])
         sys.exit(0)
     if sys.argv[1:] == ['--concurrent']:
         concurrent_worker()

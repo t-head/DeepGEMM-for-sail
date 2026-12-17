@@ -22,6 +22,9 @@ def device_version_supported(one_case):
     """
     data_type = one_case.get('data_type')
     gemm_type = one_case.get('gemm_type')
+    if (gemm_type in ('DenseGemm', 'Normal') and one_case.get('layout') in ('nn', 'tn', 'tt')
+            and get_arch_version() != 89):
+        return False, 'Transposed BF16 dense layouts require M890 (sm_89)'
     if gemm_type in ('V41fQkvLora', 'V41fWvOProj') and get_arch_version() != 89:
         return False, f'{gemm_type} requires M890 (sm_89)'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):

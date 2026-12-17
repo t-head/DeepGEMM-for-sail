@@ -6,6 +6,16 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ## unreleased
 
+### Added
+
+- **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
+  BF16 or FP32 output and optional accumulation. 810E remains NT-only.
+
+### Fixed
+
+- Dense BF16 GEMM respects lazy negative inputs, rejects lazy negative
+  outputs and tracks writes to the output for PyTorch autograd.
+
 ### Changed
 
 - Sail now uses the PPU backend of [DeepJIT](docs/deepjit.md). Building the host extension requires C++20. The default JIT cache moves to `$HOME/.dj`. Existing JIT artifacts will be rebuilt on first use. Set `DG_JIT_CACHE_DIR` to select a cache location.

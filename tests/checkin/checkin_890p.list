@@ -33,6 +33,34 @@ DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1,configs:[20,64,64,64,16,16,2]
 
 # --- DenseGemm / bf16 ---
+# NN reads a contiguous [K,N] weight, including partial N and K tiles.
+DenseGemm,data_type:bf16,layout:nn,m:113,n:280,k:136,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:259,n:264,k:288,accumulate:separate,graph_replays:3
+# NN dgrad can fit in one wave by widening M or N on a 39-CU M890.
+DenseGemm,data_type:bf16,layout:nn,m:600,n:4096,k:12288
+DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:675,n:4096,k:1024
+# TT transposes the A fragments, including a partial M tile and odd N.
+DenseGemm,data_type:bf16,layout:tt,m:280,n:113,k:136,pattern:pipeline
+# TN supports unpadded K and FP32 weight-gradient accumulation.
+DenseGemm,data_type:bf16_bf16_fp32,layout:tn,m:264,n:520,k:257,accumulate:alias,check_contract:1,graph_replays:3
+# Exercise adaptive WarpOnK and a TN shape whose default tile has unsupported widths.
+DenseGemm,data_type:bf16,layout:tn,m:32,n:7168,k:8192
+DenseGemm,data_type:bf16,layout:tn,m:96,n:4096,k:4096
+# Reuse the same tile across layouts, with 48-wide warps crossing 64-element planes.
+DenseGemm,data_type:bf16,layout:nn,m:197,n:211,k:257,configs:[20,192,192,64,48,48,3]
+DenseGemm,data_type:bf16,layout:tn,m:197,n:211,k:257,configs:[20,192,192,64,48,48,3]
+DenseGemm,data_type:bf16,layout:tt,m:197,n:211,k:257,configs:[20,192,192,64,48,48,3]
+# Only the K-major operand can use a 96-wide strip.
+DenseGemm,data_type:bf16,layout:nn,m:1536,n:256,k:4096,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,layout:tt,m:256,n:1536,k:7168,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16,layout:tn,m:37,n:137,k:73,accumulate:separate,pattern:rounding,c_stride:144
+DenseGemm,data_type:bf16,layout:nn,m:1,n:264,k:513
+DenseGemm,data_type:bf16_bf16_fp32,layout:tt,m:136,n:1,k:257,accumulate:alias
+DenseGemm,data_type:bf16,layout:tn,m:11,n:23,k:0,accumulate:separate
+DenseGemm,data_type:bf16,layout:tn,m:11,n:23,k:33,accumulate:separate,num_sms:4
+DenseGemm,data_type:bf16,layout:tn,m:8,n:16,k:32,output_alias:input,expect_error:output must not overlap
+DenseGemm,data_type:bf16,layout:tt,m:8,n:16,k:32,output_alias:input,expect_error:output must not overlap
+DenseGemm,data_type:bf16,layout:nn,m:32,n:96,k:256,configs:[20,32,96,64,16,32,2],expect_error:Invalid BF16 tile
 # Qualified full-CU buffered output plans, including the 144-row M tail.
 DenseGemm,data_type:bf16,m:27280,n:14336,k:3072
 DenseGemm,data_type:bf16,m:27280,n:3072,k:14336

@@ -66,18 +66,25 @@ __device__ __forceinline__ void aiu_bulk_tensor_load_bf16(
 ///   - frag       : output 4-register fragment
 ///   - SWZL_W     : swizzle-tile width in elements (<= 128B / sizeof(Element));
 ///                  sets row_stride and swzl_mode (128B mode 0 / 64B mode 1).
-///   - SwapLboSbo : false for A operand (lbo=1, sbo=row_stride),
-///                  true  for B operand (lbo=row_stride, sbo=1) -- hardware
-///                  lbo/sbo swap that replaces the software frag[1]<->frag[2]
-///                  swap (matches Cutlass3's Swap=true approach).
-template <int SWZL_W, bool SwapLboSbo>
+///   - SwapLboSbo : false for A, true for B to match the MMA register order.
+///   - Trans      : true for physically [K,M] or [K,N] operands.
+template <int SWZL_W, bool SwapLboSbo, bool Trans = false>
 __device__ __forceinline__ void tsm_ldmatrix_swzl_bf16(
     int tsm_add, uint32_t (&frag)[4]) {
   static constexpr int kElemBytes = (int)sizeof(cutlass::bfloat16_t);
   static constexpr int row_stride = 8 * SWZL_W * kElemBytes / 16;
-  static constexpr int lbo = SwapLboSbo ? row_stride : 1;
-  static constexpr int sbo = SwapLboSbo ? 1 : row_stride;
+  // .trans handles each 8x8 matrix. Reverse the two submatrix strides as well.
+  static constexpr int lbo = (SwapLboSbo != Trans) ? row_stride : 1;
+  static constexpr int sbo = (SwapLboSbo != Trans) ? 1 : row_stride;
   static constexpr int swzl_mode = SWZL_W * kElemBytes == 128 ? 0 : 1;
+  if constexpr (Trans) {
+    asm volatile(
+      "ppu.tc02.ldmatrix.swzl.sync.bulk.tensor.m8n8.x4.b16.trans {%0, %1, %2, %3}, [%4], %5, %6, %7;"
+      : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
+      : "l"(tsm_add), "r"(lbo), "r"(sbo), "r"(swzl_mode)
+    );
+    return;
+  }
   asm volatile(
     "ppu.tc02.ldmatrix.swzl.sync.bulk.tensor.m8n8.x4.b16 {%0, %1, %2, %3}, [%4], %5, %6, %7;"
     : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
