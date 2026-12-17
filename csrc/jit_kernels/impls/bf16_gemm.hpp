@@ -19,6 +19,7 @@
 #include "../../utils/layout_type_name.hpp"
 #include "cute/arch/mma.hpp"
 #include "../heuristics/common_bf16.hpp"
+#include "../heuristics/runtime.hpp"
 #include "../heuristics/bf16_memory_policy.hpp"
 #include "../heuristics/bf16_buffered_output.hpp"
 // #include "../heuristics/gemm_search_space.hpp"
@@ -442,6 +443,8 @@ public:
         int b_cache_policy = 1;
         bool prefetch_c_in_prologue = false;
         DenseBf16Layout layout{};
+        bool row_bias = false;
+        bool bias_partial = false;
     };
 
     struct GemmArguments {
@@ -506,7 +509,8 @@ public:
         auto key = std::make_tuple(info.gemm_type, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, use_packed_store, info.kernel_name, info.overlap_prologue,
-                               info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major);
+                               info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major,
+                               info.row_bias, info.bias_partial);
         if constexpr (WithC)
             return std::tuple_cat(key, std::make_tuple(info.prefetch_c_in_prologue));
         else
@@ -537,10 +541,10 @@ using Kernel = {17}<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, Gem
 extern "C"
 __launch_bounds__(deep_gemm::Kernel::MaxThreadsPerBlock,
                   deep_gemm::Kernel::MinBlocksPerMultiprocessor)
-__global__ void {10}(typename deep_gemm::Kernel::Params params) {{
+__global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
   extern __shared__ char smem[];
-  deep_gemm::Kernel kernel;
-  kernel(params, smem);
+  deep_gemm::Kernel kernel;{21}
+  kernel(params, smem{20});
 }}
 )",
             info.gemm_type,
@@ -555,16 +559,41 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
             info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
             info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
                              : fmt::format(", {}, {}, {}, {}", WithC, WithC && info.prefetch_c_in_prologue,
-                                           info.layout.a_m_major, info.layout.b_n_major));
+                                           info.layout.a_m_major, info.layout.b_n_major),
+            info.row_bias ? ", const deep_gemm::Kernel::ElementOutput* bias" : "",
+            info.row_bias ? ", bias" : "",
+            info.bias_partial ? R"(
+  params.ptr_A += blockIdx.z * params.K;
+  params.ptr_B += blockIdx.z * params.K;
+  params.ptr_D += int64_t(blockIdx.z) * params.M * params.N;)" : "");
     }
 
+};
+
+// Keep the bias pipeline's include hash and generated kernels separate from
+// the dense runtime. Both use the same argument layout and launch ABI.
+template <typename Native, bool SingleWave>
+struct BF16BiasRuntime final : LaunchRuntime<BF16BiasRuntime<Native, SingleWave>> {
+    using Args = typename Native::Args;
+
+    static auto compile_key(const Args& args) {
+        return Native::compile_key(args);
+    }
+
+    static std::string generate_impl(const Args& args) {
+        const auto& info = args.launch_info;
+        DG_HOST_ASSERT(info.row_bias && info.overlap_prologue && info.warp_k == info.block_k);
+        return Native::generate_impl(args, "deep_gemm/impls/bf16_bias_pipeline.cuh",
+                                    SingleWave ? "BF16PreloadBias" : "BF16StreamBias");
+    }
 };
 
 // LaunchRuntime caches a single include hash per Derived runtime. Keep the
 // specialized include graph separate from the unchanged legacy BF16 runtime.
 // Only N/K/stages are compile-time; M stays runtime so varying prefill sizes
 // share one kernel per (N, K, stages).
-class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime> {
+template <bool RowBias>
+class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime<RowBias>> {
 public:
     using Args = DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args;
     struct Params {
@@ -580,23 +609,24 @@ public:
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/bf16_buffered_output.cuh>
-using Kernel = deep_gemm::BufferedBf16Kernel<{0}, {1}, {2}>;
+using Kernel = deep_gemm::BufferedBf16Kernel<{0}, {1}, {2}, {5}>;
 static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
-__global__ void {3}(typename Kernel::Params params) {{
+__global__ void {3}(typename Kernel::Params params{6}) {{
   extern __shared__ char smem[];
   params.N={0}; params.K={1};
   params.lda={1}; params.ldb={1}; params.ldd={0};
   params.scheduler={{uint32_t(params.M),{0},{1},nullptr}};
   Kernel kernel;
-  kernel(params, smem);
+  kernel(params, smem{7});
 }}
 )", cute::get<1>(args.kernel_params.problem_shape), cute::get<2>(args.kernel_params.problem_shape),
-            args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params));
+            args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params), RowBias,
+            RowBias ? ", const cutlass::bfloat16_t* bias" : "", RowBias ? ", bias" : "");
     }
 };
 
-// Dense GEMV (m == 1) JIT runtime. Host-side mirror of the device GemvDenseArgs
+// Dense GEMV (m == 1 or 2) JIT runtime. Host-side mirror of the device GemvDenseArgs
 // in deep_gemm/impls/gemv_dense.cuh -- the two PODs must stay field-for-field
 // identical (same convention as GemvRuntime::GemvtArgs vs gemvt.cuh), since the
 // kernel receives it by value.
@@ -609,6 +639,7 @@ public:
         const void* w_ptr;   // rhs [N, K] row-major
         void* y_ptr;         // out [1, N]
         int64_t stride_wn;   // W row stride (elements, == K for contiguous rhs)
+        const void* bias;
     };
 
     struct LaunchInfo {
@@ -620,6 +651,8 @@ public:
         bool staticK = false;
         bool pairLoad = false;
         bool persistent = false;
+        // For N == 1, use a zero bias stride so every output row reads bias[0].
+        bool scalar_bias = false;
     };
 
     struct Args {
@@ -632,14 +665,16 @@ public:
         const auto& info = args.launch_info;
         return std::make_tuple(info.block_x, info.block_y, info.k_per_thread,
                                info.m == 2, info.npt, info.kernel_name, info.output_fp32,
-                               info.staticK, info.pairLoad, info.persistent, info.staticK ? args.kernel_params.K : 0);
+                               info.staticK, info.pairLoad, info.persistent, info.staticK ? args.kernel_params.K : 0,
+                               args.kernel_params.bias != nullptr, info.scalar_bias);
     }
 
     static std::string generate_impl(const Args& args) {
         const bool is_m2 = args.launch_info.m == 2;
         const char* entry = is_m2 ? "gemv_dense_m2_kernel_impl" : "gemv_dense_kernel_impl";
-        // m2 entry carries a trailing NPT template arg (1 or 2 W rows/thread); m1 has none.
-        const std::string npt_arg = is_m2 ? fmt::format(", {}", args.launch_info.npt) : "";
+        const bool row_bias = args.kernel_params.bias != nullptr;
+        const auto variant_args = is_m2 ? fmt::format("{}, {}", args.launch_info.npt, row_bias) :
+                                         fmt::format("{}, {}", row_bias, args.launch_info.scalar_bias);
         return fmt::format(
             R"(
 #include <deep_gemm/impls/gemv_dense.cuh>
@@ -651,7 +686,7 @@ void {}(const GemvDenseArgs args) {{
     {}
     {}
     {}<__ppu_bfloat16, {}, float,
-       {}, {}, {}, {}, {}{}>({}, blockIndex);
+       {}, {}, {}, {}, {}, {}>({}, blockIndex);
     {}
 }}
 
@@ -670,7 +705,7 @@ void {}(const GemvDenseArgs args) {{
             args.launch_info.pairLoad ? "int" : "int4",
             args.launch_info.pairLoad ? "int" : "int4",
             args.launch_info.block_x, args.launch_info.block_y, args.launch_info.k_per_thread,
-            npt_arg, args.launch_info.staticK ? "fixed_args" : "args",
+            variant_args, args.launch_info.staticK ? "fixed_args" : "args",
             args.launch_info.persistent ? "__syncthreads(); }" : "");
     }
 
@@ -683,7 +718,7 @@ void {}(const GemvDenseArgs args) {{
 // means the shape is uncovered and the caller must fall back to the tile path.
 static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
                             const torch::Tensor& out, const int& m, const int& n, const int& k,
-                            bool transposed_n1 = false) {
+                            bool transposed_n1 = false, const void* row_bias = nullptr) {
     DG_HOST_ASSERT(m == 1 || m == 2);
     TORCH_CHECK(lhs.is_contiguous() && rhs.is_contiguous() && out.is_contiguous(),
                 "dense gemv requires contiguous tensors");
@@ -708,12 +743,13 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
     params.w_ptr = rhs.data_ptr<at::BFloat16>();
     params.y_ptr = out.data_ptr();
     params.stride_wn = k;
+    params.bias = row_bias;
 
     dim3 block(block_x, block_y);
     dim3 grid(ceil_div(n, block_y * npt));
     const int sms = device_runtime->get_num_simt_sms();
     const bool persistent = sms < prop->multiProcessorCount && grid.x > unsigned(sms);
-    if (persistent && !is810e) return false;
+    if (persistent && !is810e && !row_bias) return false;
     if (persistent) grid.x = sms;
 
     // m == 2 -> dual-accumulator variant; npt == 2 walks two W rows/thread sharing
@@ -722,11 +758,13 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
                                      : (npt == 2 ? "gemv_dense_m2r2_bf16" : "gemv_dense_m2_bf16");
     const bool output_fp32 = out.scalar_type() == torch::kFloat;
     if (output_fp32) kernel_name += "_fp32";
+    if (row_bias) kernel_name += "_bias";
     // Bound code growth to short reductions; constant K removes loop bounds
     // and row-stride arithmetic without specializing M/N or changing the ABI.
     const bool staticK = k <= 1024 && is810e;
     auto args = DenseGemvRuntime::Args{
-        .launch_info = {block_x, block_y, k_per_thread, m, npt, kernel_name, output_fp32, staticK, pairLoad, persistent},
+        .launch_info = {block_x, block_y, k_per_thread, m, npt, kernel_name, output_fp32, staticK, pairLoad, persistent,
+                        transposed_n1 && row_bias},
         .launch_args = {grid, block, 0},
         .kernel_params = params,
     };
@@ -761,10 +799,53 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
 
 // 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
-template <typename ElementOutput, bool WithC = false>
+struct BiasWaveTile {
+    int rows, columns, warp_rows, warp_columns, stages;
+};
+
+// Estimate work on the last busy CU. Charge each output tile for its
+// padded MMA area and one A/B panel per K step. Prefer the original tile
+// when the difference fits within one eighth of its projected cost.
+static std::optional<BiasWaveTile> bf16_bias_wave_tile(int m, int n, int k, int sms) {
+    constexpr int kPanel = 64, kBase = 256, kStages = 4;
+    constexpr int kPanelWeight = kPanel / 2;
+    constexpr BiasWaveTile candidates[] = {
+        {128, 256, 64, 64, kStages}, {160, 256, 80, 32, kStages}, {192, 256, 48, 64, kStages},
+        {144, 128, 48, 32, 6}, {160, 128, 80, 32, kStages}, {192, 128, 48, 32, kStages},
+    };
+    if (k < 2 * kStages * kPanel || k % kPanel || n % kBase || sms <= 0) return std::nullopt;
+    const auto count = [&](int rows, int cols) {
+        return int64_t(ceil_div(m, rows)) * (n / cols);
+    };
+    const auto cost = [&](int rows, int cols) {
+        const auto waves = ceil_div(count(rows, cols), int64_t(sms));
+        return waves * (rows * cols + kPanelWeight * (rows + cols));
+    };
+    const auto base = cost(kBase, kBase);
+    auto best = base;
+    std::optional<BiasWaveTile> choice;
+    for (const auto& tile : candidates) {
+        const auto grid = count(tile.rows, tile.columns);
+        // Narrow N reloads A across more column tiles. Only pay for
+        // these additional loads when the grid fits a single wave.
+        if (grid * 2 < sms || (tile.columns < kBase && grid > sms)) continue;
+        const auto work = cost(tile.rows, tile.columns);
+        if (work < best && 8 * work <= 7 * base) {
+            best = work;
+            choice = tile;
+        }
+    }
+    return choice;
+}
+
+template <typename ElementOutput, bool WithC = false, bool BiasPartial = false>
 static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, const torch::Tensor& out, const int& m,
                            const int& n, const int& k, std::optional<ConfigTuple> configs = std::nullopt,
-                           const ElementOutput* source = nullptr, DenseBf16Layout layout = {}) {
+                           const void* addend = nullptr, int bias_splits = 1, DenseBf16Layout layout = {}) {
+    static_assert(!BiasPartial || std::is_same_v<ElementOutput, float>);
+    static_assert(!WithC || !BiasPartial);
+    const auto* source = WithC ? static_cast<const ElementOutput*>(addend) : nullptr;
+    const void* row_bias = WithC ? nullptr : addend;
     if constexpr (WithC)
         TORCH_CHECK(source != nullptr, "BF16 dense with-C requires a non-null C pointer");
     const int num_sms = get_num_tensor_sms_810e();
@@ -772,7 +853,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     const bool limited = ppu1v5 && num_sms < device_runtime->get_prop()->multiProcessorCount;
     if constexpr (!WithC) {
         if (n == 1 && layout.nt() && !configs.has_value() && ppu1v5 &&
-            gemv_dense_bf16(rhs, lhs, out, 1, m, k, true))
+            gemv_dense_bf16(rhs, lhs, out, 1, m, k, true, row_bias))
             return;
     }
     static constexpr GemmType kGemmType = GemmType::Normal;
@@ -804,6 +885,113 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             use_memory_policies = memory_policies_enabled();
         }
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, sc);
+        // Reduce idle CU slots in the final wave. Compare the padded MMA
+        // work on the busiest CU and keep the original tile for close costs.
+        if (row_bias && !from_runtime_lut && is_ppu1v5_device() && std::is_same_v<ElementOutput, cutlass::bfloat16_t> &&
+            num_sms == device_runtime->get_prop()->multiProcessorCount) {
+            constexpr int kPanelK = 64, kMmaRows = 16, kShortStages = 2, kLongStages = 4;
+            constexpr int kMaxShortPanels = 2 * kShortStages, kNarrowColumns = 128;
+            constexpr int kWideColumns = 2 * kNarrowColumns, kNarrowWarpColumns = 32;
+            const int panels = k / kPanelK;
+            auto assign_panel = [&](int rows, int columns, int warp_rows, int warp_cols, int stages, int panel_k) {
+                const auto storage = deep_gemm_bf16_common::get_smem_config(stages, k, rows, columns, panel_k, 2);
+                if (std::get<0>(storage) > device_runtime->get_prop()->sharedMemPerMultiprocessor) return;
+                const int blocks = std::min<int64_t>(num_sms, int64_t(ceil_div(m, rows)) * ceil_div(n, columns));
+                cfg = Config{blocks, rows, columns, panel_k, warp_rows, warp_cols, panel_k, stages, storage};
+                use_memory_policies = false;
+            };
+            auto assign_tile = [&](int rows, int columns, int warp_rows, int warp_cols, int stages) {
+                assign_panel(rows, columns, warp_rows, warp_cols, stages, kPanelK);
+            };
+            constexpr int kSmallRows = 4 * kMmaRows, kSingleTileRows = 6 * kMmaRows;
+            const int rows = ceil_div(std::min(m, kSingleTileRows), kMmaRows) * kMmaRows;
+            const auto prop = device_runtime->get_prop();
+            constexpr int kCachedRows = 32, kCachedColumns = 32, kCachedK = 256;
+            constexpr int kSplitIterations = 6, kMaxWaves = 2;
+            const int64_t row_tiles = ceil_div(m, kCachedRows);
+            const int cached_columns = row_tiles * (n / kCachedColumns) <= kMaxWaves * num_sms
+                ? kCachedColumns : 2 * kCachedColumns;
+            const int64_t cached_grid = row_tiles * (n / cached_columns);
+            const bool split_k = k / kCachedK >= kSplitIterations;
+            const int cached_stages = split_k && cached_columns == kCachedColumns ? 3 : 2;
+            const bool keeps_lookahead = cached_columns < bn || kCachedK * (cached_stages - 1) >= bk * (nst - 1);
+            // For L2-resident operands, fill one wave with square CTAs.
+            // Bound edge padding and avoid reloading panels over a second wave.
+            const bool fits_l2 = lhs.nbytes() + rhs.nbytes() + out.nbytes() <= prop->l2CacheSize;
+            const auto fills_wave = [&](int side) {
+                const int64_t blocks = int64_t(ceil_div(m, side)) * ceil_div(n, side);
+                return blocks <= num_sms && 2 * blocks >= num_sms && blocks >= 2 * ns &&
+                       4 * int64_t(m) * n >= 3 * blocks * side * side;
+            };
+            constexpr int kCompactSide = 4 * kMmaRows, kSquareSide = 2 * kCompactSide;
+            constexpr int kCompactPanel = 2 * kPanelK, kSquareStages = 6;
+            const bool square_candidate = fits_l2 && ns <= num_sms / 2 && n % kMmaRows == 0 &&
+                                          k % kPanelK == 0 && panels >= 2 * kSquareStages;
+            // A 3-by-4 MMA tile reduces padding when the grid of square
+            // tiles leaves over half the device idle. Count one partial row
+            // of CTAs in the occupancy estimate.
+            constexpr int kCompactRows = 3 * kMmaRows;
+            const int compact_columns = ceil_div(n, kCompactSide);
+            const int64_t compact_grid = int64_t(ceil_div(m, kCompactRows)) * compact_columns;
+            const bool compact_fits = compact_grid <= num_sms && 2 * compact_grid + compact_columns >= num_sms &&
+                                      2 * compact_grid >= 3 * ns &&
+                                      4 * int64_t(m) * n >= 3 * compact_grid * kCompactRows * kCompactSide;
+            if (square_candidate && fills_wave(kSquareSide)) {
+                assign_tile(kSquareSide, kSquareSide, kCompactSide, kNarrowWarpColumns, kSquareStages);
+            } else if (square_candidate && k % kCompactPanel == 0 && fills_wave(kCompactSide)) {
+                assign_panel(kCompactSide, kCompactSide, kNarrowWarpColumns, kNarrowWarpColumns,
+                             kLongStages, kCompactPanel);
+            } else if (square_candidate && k % kCompactPanel == 0 && compact_fits &&
+                       2 * int64_t(ceil_div(m, kCompactSide)) * compact_columns < num_sms) {
+                assign_panel(kCompactRows, kCompactSide, kMmaRows, kNarrowWarpColumns, kLongStages, kCompactPanel);
+            } else if (ns <= num_sms / 2 && m >= kCachedRows && n % cached_columns == 0 &&
+                k % kCachedK == 0 && k / kCachedK >= 2 && keeps_lookahead &&
+                cached_grid >= ceil_div(num_sms, 2) && cached_grid <= kMaxWaves * num_sms &&
+                cached_grid >= 2 * ns && fits_l2) {
+                // Split the reduction across warps only when each warp has enough work.
+                const auto storage = deep_gemm_bf16_common::get_smem_config(
+                    cached_stages, k, kCachedRows, cached_columns, kCachedK, 2);
+                if (std::get<0>(storage) <= prop->sharedMemPerMultiprocessor) {
+                    cfg = Config{int(std::min<int64_t>(num_sms, cached_grid)), kCachedRows, cached_columns, kCachedK,
+                                 kMmaRows, cached_columns / 2, split_k ? kCachedK / 2 : kCachedK, cached_stages, storage};
+                    use_memory_policies = false;
+                }
+            } else if (m > kSmallRows && m <= kSingleTileRows && bm >= m &&
+                       n % kMmaRows == 0 && n / (3 * kPanelK) >= 4 * num_sms &&
+                       k % kPanelK == 0 && panels >= 2 * kLongStages && rhs.nbytes() > prop->l2CacheSize) {
+                constexpr int kDataBits = 16, kAccBits = 32, kMaxLaneRegisters = 256;
+                constexpr int kResidentColumns = 3 * kPanelK;
+                constexpr int kWarpRows = kSingleTileRows / 3, kWarpColumns = kResidentColumns / 4;
+                constexpr int kResidentStages = 3;
+                const auto usage = estimate_gemm_occupancy(
+                    bm, bn, bk, wm, wn, warp_k, std::get<0>(sc), kDataBits, kDataBits, kAccBits,
+                    prop->sharedMemPerMultiprocessor, prop->maxThreadsPerBlock,
+                    prop->maxThreadsPerMultiProcessor / prop->warpSize, prop->regsPerMultiprocessor / prop->warpSize);
+                if (usage.we_per_cu > 0 && usage.warps_per_cta > 0) {
+                    // Keep all M rows together but shrink the output fragment
+                    // when the live registers exceed the per-lane allocation.
+                    const int budget = usage.vreg_per_we / ceil_div(usage.warps_per_cta, usage.we_per_cu);
+                    if (budget < kMaxLaneRegisters && usage.vreg_per_warp > budget)
+                        assign_tile(kSingleTileRows, kResidentColumns, kWarpRows, kWarpColumns, kResidentStages);
+                }
+            } else if (k % kPanelK == 0 && panels >= kShortStages && panels <= kMaxShortPanels &&
+                m > kSmallRows && m <= kSingleTileRows && n % kNarrowColumns == 0 &&
+                rhs.nbytes() > device_runtime->get_prop()->l2CacheSize &&
+                n / kWideColumns >= kLongStages * num_sms) {
+                // Stream B once. Smaller CTAs leave space for multiple loads
+                // in flight while a single M tile still covers every row.
+                if (rows < kSingleTileRows)
+                    assign_tile(rows, kWideColumns, rows, kNarrowWarpColumns, kShortStages);
+                else
+                    assign_tile(rows, kNarrowColumns, rows / 2, kNarrowWarpColumns, kShortStages);
+            } else if (k % kPanelK == 0 && panels >= 2 * kLongStages && n % kWideColumns == 0 &&
+                       bm == kWideColumns && bn == kWideColumns && bk == kPanelK && nst == kLongStages) {
+                if (auto tile = bf16_bias_wave_tile(m, n, k, num_sms)) {
+                    const auto [rows, columns, warp_rows, warp_cols, stages] = *tile;
+                    assign_tile(rows, columns, warp_rows, warp_cols, stages);
+                }
+            }
+        }
     }
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, smem_config] = cfg;
     auto SMSIZE = std::get<0>(smem_config);
@@ -837,7 +1025,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         // padding (15/16 lane waste at m==1, 14/16 at m==2). Explicit configs force tile.
         if constexpr (!WithC) {
             if ((m == 1 || m == 2) && layout.nt() && !configs.has_value() &&
-                gemv_dense_bf16(lhs, rhs, out, m, n, k))
+                gemv_dense_bf16(lhs, rhs, out, m, n, k, false, row_bias))
                 return;
         }
 
@@ -874,6 +1062,21 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             const auto prop = device_runtime->get_prop();
             memory_policy = get_memory_execution_policy(m, n, block_m, block_n,
                 num_sms_new, blocks_per_cu, num_sms, prop->multiProcessorCount);
+        }
+
+        bool single_wave = false, use_ring = false;
+        // A single output tile can hide a vector bias read under the K loop.
+        // Limit the live FP32 accumulator to 128 elements per lane to leave
+        // registers for operand fragments and the prefetched column pairs.
+        constexpr int kMaxPreloadAccumulators = 128;
+        if (row_bias && !BiasPartial && !heuristics_runtime->get_deterministic_algorithms() &&
+            block_k == warp_k && num_stages >= 2 && k >= num_stages * block_k) {
+            single_wave = waves == 1 && warp_m * warp_n <= 32 * kMaxPreloadAccumulators &&
+                          n % 2 == 0 && std::is_same_v<ElementOutput, cutlass::bfloat16_t> &&
+                          reinterpret_cast<uintptr_t>(row_bias) % 4 == 0;
+            overlap_on = waves > 1 || single_wave;
+            use_ring = waves > 1;
+            if (overlap_on) memory_policy.nonpersistent = false;
         }
 
         bool prefetch_c_in_prologue = false;
@@ -931,7 +1134,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
 
         const bool nonpersistent = memory_policy.nonpersistent;
         DG_HOST_ASSERT(!nonpersistent || !overlap_on);
-        const dim3 grid_cute_free(nonpersistent ? num_tiles : std::min(num_tiles, blocks_per_wave));
+        dim3 grid_cute_free(nonpersistent ? num_tiles : std::min(num_tiles, blocks_per_wave));
 
         // Step 3: build the kernel name for the matching variant (explicit '='
         // assignment avoids _ovlp_ovlp on re-entry) and compile ONLY that one
@@ -939,22 +1142,40 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         std::string cute_free_kernel_name =
             overlap_on ? "bf16_deep_gemm_cute_free_ovlp" : "bf16_deep_gemm_cute_free";
         if constexpr (WithC) cute_free_kernel_name += "_with_c";
+        if constexpr (BiasPartial) {
+            grid_cute_free.z = bias_splits;
+            cute_free_kernel_name += "_bias_partial";
+        }
+        if (row_bias) cute_free_kernel_name += "_bias";
+        if (single_wave) cute_free_kernel_name += "_preload";
+        if (use_ring) cute_free_kernel_name += "_ring";
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
-                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout},
+                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout,
+                            row_bias != nullptr, BiasPartial},
             .launch_args = {grid, block_cute_free, smem_cute_free},
             .kernel_params = params,
         };
 
-        auto runtime = compiler->build_cached<CuteRuntime>(cute_free_kernel_name, args);
+        auto runtime = [&] {
+            if constexpr (!WithC && !BiasPartial) {
+                if (single_wave)
+                    return compiler->build_cached<BF16BiasRuntime<CuteRuntime, true>>(cute_free_kernel_name, args);
+                if (use_ring)
+                    return compiler->build_cached<BF16BiasRuntime<CuteRuntime, false>>(cute_free_kernel_name, args);
+            }
+            return compiler->build_cached<CuteRuntime>(cute_free_kernel_name, args);
+        }();
         if (is_compile_only())
             return;
         auto kernel = runtime->kernel;
 
         using CommonParams = deep_gemm::kernel::DenseGemmParams<cutlass::bfloat16_t, ElementOutput>;
-        const CommonParams common{input_a, input_b, output, m, n, k, layout.a_m_major ? m : k,
-                                  layout.b_n_major ? n : k, n, gemm_args.scheduler};
+        // Split-K offsets the base pointer, while each input row still spans the full K.
+        const int input_stride = BiasPartial ? k * bias_splits : k;
+        const CommonParams common{input_a, input_b, output, m, n, k, layout.a_m_major ? m : input_stride,
+                                  layout.b_n_major ? n : input_stride, n, gemm_args.scheduler};
         auto hparams = [&] {
             if constexpr (WithC)
                 return deep_gemm::kernel::DenseGemmParams<cutlass::bfloat16_t, ElementOutput, true>{common, source};
@@ -965,7 +1186,11 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         const auto& stream = current_stream();
         auto config = construct_launch_config(kernel, stream, smem_cute_free, grid_cute_free, block_cute_free);
 
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, hparams));
+        if (row_bias) {
+            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, hparams, row_bias));
+        } else {
+            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, hparams));
+        }
 
         char* pEnv_params = std::getenv("show_log");
         if (pEnv_params && isdigit(*pEnv_params)) {
@@ -1557,8 +1782,24 @@ public:
         void* d;
         int64_t count, n, cStride;
     };
-    struct Args { LaunchArgs launch_args; Params params; bool fp32; };
+    struct Args { LaunchArgs launch_args; Params params; bool fp32; int bias_splits = 1; };
     static std::string generate_impl(const Args& args) {
+        if (args.bias_splits > 1) {
+            return fmt::format(R"(
+#include <deep_gemm/impls/bf16_gemm_cutlass3.cuh>
+static_assert(sizeof(deep_gemm::BF16GemmEpilogueParams) == {});
+extern "C" __global__ void bf16_bias_merge(deep_gemm::BF16GemmEpilogueParams p) {{
+    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= p.count) return;
+    float value = p.product[index];
+    #pragma unroll
+    for (int part = 1; part < {}; ++part)
+        value += p.product[part * p.count + index];
+    value += float(static_cast<const __ppu_bfloat16*>(p.c)[index % p.n]);
+    static_cast<__ppu_bfloat16*>(p.d)[index] = __ppu_bfloat16(value);
+}}
+)", sizeof(Params), args.bias_splits);
+        }
         return fmt::format(R"(
 #include <deep_gemm/impls/bf16_gemm_cutlass3.cuh>
 static_assert(sizeof(deep_gemm::BF16GemmEpilogueParams) == {});
@@ -1587,6 +1828,14 @@ static bool needs_aten_epilogue(const torch::Tensor& d, const std::optional<torc
     return needs_aten(d) || (c && needs_aten(*c));
 }
 
+// Returns whether the validated addend `c` supplies one bias row for `d`. A
+// single row or a zero row stride broadcasts across M. Matching data pointers
+// select accumulation into the existing output.
+static bool is_bf16_row_bias(const torch::Tensor& c, const torch::Tensor& d) {
+    return (c.size(0) == 1 || c.stride(0) == 0) && (c.size(1) == 1 || c.stride(1) == 1) &&
+           c.data_ptr() != d.data_ptr();
+}
+
 static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional<torch::Tensor>& c,
                                        const torch::Tensor& d) {
     const int sms = device_runtime->get_num_simt_sms();
@@ -1596,14 +1845,15 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
     // Large unrestricted outputs retain ATen's vectorized memory path.
     const int64_t fusionLimit = d.scalar_type() == torch::kBFloat16 ? 1 << 20 : 1 << 16;
     const bool fuseSmallOutput = product && is_810e_device() && d.numel() <= fusionLimit;
-    if (!limited && !fuseSmallOutput) return false;
+    const bool row_bias = c && is_bf16_row_bias(*c, d);
+    if (!row_bias && !limited && !fuseSmallOutput) return false;
     const int threads = std::min(256, prop->maxThreadsPerBlock);
     const int blocks = int(std::min<int64_t>(limited ? sms : prop->maxGridSize[0],
                                             ceil_div(d.numel(), int64_t(threads))));
     TORCH_CHECK(blocks > 0 && blocks <= prop->maxGridSize[0], "Invalid BF16 epilogue grid");
     BF16GemmEpilogueRuntime::Args args{
         {dim3(blocks), dim3(threads), 0},
-        {product, c ? c->data_ptr() : nullptr, d.data_ptr(), d.numel(), d.size(1), c ? c->stride(0) : 0},
+        {product, c ? c->data_ptr() : nullptr, d.data_ptr(), d.numel(), d.size(1), c && !row_bias ? c->stride(0) : 0},
         d.scalar_type() == torch::kFloat};
     const auto code = BF16GemmEpilogueRuntime::generate(args);
     const auto runtime = compiler->build("bf16_gemm_epilogue", code);
@@ -1622,9 +1872,11 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
 
 // Keep the retained strategy out of the legacy dispatcher's stack frame and
 // shortcut cache. The caller checks output dtype and handles C accumulation.
+template <bool RowBias = false>
 [[gnu::noinline]] static bool bf16_gemm_buffered(const torch::Tensor& a, const torch::Tensor& b,
-        const torch::Tensor& d, int m, int n, int k, const std::optional<ConfigTuple>& configs) {
-    if (configs.has_value() ||
+        const torch::Tensor& d, int m, int n, int k, const std::optional<ConfigTuple>& configs,
+        const cutlass::bfloat16_t* row_bias = nullptr) {
+    if (configs.has_value() || (RowBias && reinterpret_cast<uintptr_t>(row_bias) % sizeof(uint32_t)) ||
         (reinterpret_cast<uintptr_t>(a.data_ptr()) | reinterpret_cast<uintptr_t>(b.data_ptr()) |
          reinterpret_cast<uintptr_t>(d.data_ptr())) % 16 != 0 ||
         !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
@@ -1634,21 +1886,26 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
         prop->multiProcessorCount, std::string(prop->name) == "ZW-M890P", true);
     if (!stages || deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
                                                    deep_gemm_lut::RuntimeLutKind::BF16)) return false;
-    using Runtime = BF16BufferedOutputRuntime;
-    Runtime::Args args{};
-    args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
-        "bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
-    args.kernel_params.problem_shape = {m,n,k,1};
+    using Runtime = BF16BufferedOutputRuntime<RowBias>;
+    typename Runtime::Args args{};
+    args.launch_info = {256, 256, 64, 64, 64, 64, true, stages, "Normal", "Default",
+        RowBias ? "bf16_deep_gemm_cute_free_ovlp_buffered_output_bias"
+                : "bf16_deep_gemm_cute_free_ovlp_buffered_output", false, true};
+    args.kernel_params.problem_shape = {m, n, k, 1};
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;
     const auto stream = current_stream();
     const int smem = stages * 512 * 64 * sizeof(cutlass::bfloat16_t);
     auto config = construct_launch_config(runtime->kernel, stream, smem, dim3(39), dim3(512));
-    Runtime::Params params{reinterpret_cast<const cutlass::bfloat16_t*>(a.data_ptr()),
+    typename Runtime::Params params{reinterpret_cast<const cutlass::bfloat16_t*>(a.data_ptr()),
         reinterpret_cast<const cutlass::bfloat16_t*>(b.data_ptr()),
         reinterpret_cast<cutlass::bfloat16_t*>(d.data_ptr()),m,n,k,k,k,n,
         {uint32_t(m),uint32_t(n),uint32_t(k),nullptr}};
-    DG_HGGC_UNIFIED_CHECK(launch_kernel(runtime->kernel, config, params));
+    if constexpr (RowBias) {
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(runtime->kernel, config, params, row_bias));
+    } else {
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(runtime->kernel, config, params));
+    }
     if (const auto log = std::getenv("show_log"); log && isdigit(*log)) {
         int regs = 0, stack = 0;
         hgFuncGetAttribute(&regs, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel);
@@ -1679,6 +1936,58 @@ static bool can_fuse_c(const torch::Tensor& a, const torch::Tensor& b,
            (!d.is_inference() || c10::InferenceMode::is_enabled());
 }
 
+// Trade row padding for one fewer output wave. A long K reduction
+// can use idle CUs without requiring an extra wave of partial products.
+static bool bf16_bias_one_wave(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
+                               const void* bias, int m, int n, int k) {
+    constexpr int kWarpM = 48, kWarpN = 32, kBlockM = 3 * kWarpM, kBlockN = 4 * kWarpN;
+    constexpr int kBlockK = 64, kDirectStages = 4, kStages = 6, kMinRings = 8;
+    constexpr int kMinSplits = 2, kMaxSplits = 4, kThreads = 256, kMmaColumns = 16;
+    const auto prop = device_runtime->get_prop();
+    const int sms = get_num_tensor_sms_810e();
+    if (sms != prop->multiProcessorCount || device_runtime->get_num_simt_sms() < sms ||
+        k < kMinRings * kDirectStages * kBlockK || k % kBlockK || n % kMmaColumns ||
+        !a.is_contiguous() || !b.is_contiguous() || !d.is_contiguous() ||
+        heuristics_runtime->get_deterministic_algorithms())
+        return false;
+    const int columns = ceil_div(n, kBlockN);
+    const int64_t tiles = int64_t(ceil_div(m, kBlockM)) * columns;
+    if (tiles > sms || tiles == 0 || 4 * int64_t(m) * n < 3 * tiles * kBlockM * kBlockN)
+        return false;
+    const bool fp32 = d.scalar_type() == torch::kFloat;
+    if (tiles * kMinSplits > sms) {
+        // The 128-row square tile may spill into another wave. FP32
+        // output and ragged columns also lack the buffered BF16 store.
+        const int64_t square_tiles = int64_t(ceil_div(m, kBlockN)) * columns;
+        if (square_tiles <= sms && n % kBlockN == 0 && (!fp32 || columns == 1)) return false;
+        const auto smem = deep_gemm_bf16_common::get_smem_config(kDirectStages, k, kBlockM, kBlockN, kBlockK, 2);
+        if (std::get<0>(smem) > prop->sharedMemPerMultiprocessor) return false;
+        const ConfigTuple tile{int(tiles), kBlockM, kBlockN, kBlockK, kWarpM, kWarpN, kDirectStages, smem};
+        if (fp32)
+            bf16_gemm_impl<float>(a, b, d, m, n, k, tile, bias);
+        else
+            bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, tile, bias);
+        return true;
+    }
+    const int splits = tiles * kMaxSplits <= sms ? kMaxSplits : kMinSplits;
+    if (fp32 || k % (splits * kBlockK) || k / splits < kMinRings * kStages * kBlockK) return false;
+    const int64_t scratch_bytes = int64_t(splits) * m * n * sizeof(float);
+    const int64_t input_bytes = int64_t(k) * (int64_t(m) + n) * sizeof(at::BFloat16);
+    if (2 * scratch_bytes > prop->l2CacheSize || 8 * scratch_bytes > input_bytes) return false;
+    const int panel = k / splits;
+    const auto smem = deep_gemm_bf16_common::get_smem_config(kStages, panel, kBlockM, kBlockN, kBlockK, 2);
+    if (std::get<0>(smem) > prop->sharedMemPerMultiprocessor) return false;
+    ConfigTuple tile{int(tiles), kBlockM, kBlockN, kBlockK, kWarpM, kWarpN, kStages, smem};
+    auto partial = torch::empty({splits, m, n}, d.options().dtype(torch::kFloat));
+    bf16_gemm_impl<float, false, true>(a, b, partial, m, n, panel, tile, nullptr, splits);
+    using Merge = BF16GemmEpilogueRuntime;
+    Merge::Args args{{dim3(ceil_div(d.numel(), int64_t(kThreads))), dim3(kThreads), 0},
+                     {partial.data_ptr<float>(), bias, d.data_ptr(), d.numel(), n, 0}, false, splits};
+    const auto runtime = compiler->build("bf16_bias_merge", Merge::generate(args));
+    if (!is_compile_only()) Merge::launch(runtime, args);
+    return true;
+}
+
 static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
                       const int& m, const int& n, const int& k,
                       std::optional<ConfigTuple> configs = std::nullopt,
@@ -1707,6 +2016,13 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
     auto guard = [&] {
         if (!ppu1v5 || !profiling_enabled() || is_compile_only()) return HgtxRangeGuard{};
         DgProfParam params;
+        if (layout.nt() && c && is_bf16_row_bias(*c, d)) {
+            params.set_dense_fused_params("dense_bf16_bias", m, n, k, current_stream());
+            params.add_params("fp32_out", int(d.scalar_type() == torch::kFloat));
+            if (configs || c->size(0) != 1)
+                params.add_params("replayable", 0);
+            return show_gemm_ut(params);
+        }
         params.set_params(GemmType::Normal, false, d.scalar_type() == torch::kFloat ? "bf16_bf16_fp32" : "bf16",
                           1, m, n, k, 0, nullptr, current_stream());
         if (!layout.nt()) params.add_params("layout", layout.name());
@@ -1721,14 +2037,17 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
                         (reinterpret_cast<uintptr_t>(d.data_ptr()) & 15) == 0,
                         "BF16 dense explicit/LUT configs require vector-aligned output");
     }
-    if (c) {
+    const void* row_bias = nullptr;
+    if (c && ppu1v5 && layout.nt() && is_bf16_row_bias(*c, d) && !needs_aten_epilogue(d, c)) {
+        row_bias = c->data_ptr();
+    } else if (c) {
         const bool use_aten = needs_aten_epilogue(d, c);
         if (ppu1v5 && !use_aten && (!layout.nt() || !configs) && can_fuse_c(a, b, *c, d)) {
             if (d.scalar_type() == torch::kFloat)
-                bf16_gemm_impl<float, true>(a, b, d, m, n, k, configs, c->data_ptr<float>(), layout);
+                bf16_gemm_impl<float, true>(a, b, d, m, n, k, configs, c->data_ptr<float>(), 1, layout);
             else
                 bf16_gemm_impl<cutlass::bfloat16_t, true>(
-                    a, b, d, m, n, k, configs, static_cast<const cutlass::bfloat16_t*>(c->data_ptr()), layout);
+                    a, b, d, m, n, k, configs, static_cast<const cutlass::bfloat16_t*>(c->data_ptr()), 1, layout);
             record_bf16_output_write(d);
             return;
         }
@@ -1736,7 +2055,7 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         // The only BF16 conversion follows addition; compile-only preserves C/D.
         auto accum = torch::empty({m, n}, d.options().dtype(torch::kFloat));
         if (ppu1v5)
-            bf16_gemm_impl<float>(a, b, accum, m, n, k, configs, nullptr, layout);
+            bf16_gemm_impl<float>(a, b, accum, m, n, k, configs, nullptr, 1, layout);
         else
             bf16_gemm(a, b, accum, m, n, k, configs);
         if ((use_aten || !bf16_gemm_bounded_epilogue(accum.data_ptr<float>(), c, d)) && !is_compile_only()) {
@@ -1752,16 +2071,212 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         }
         return;
     }
+    // Keep a single wave of independent output blocks when the input panels
+    // fit in L2. The smallest tile spends its shared memory on K lookahead.
+    if (row_bias && !configs && !heuristics_runtime->get_deterministic_algorithms() &&
+        is_ppu1v5_device() && a.is_contiguous() && b.is_contiguous() && d.is_contiguous()) {
+        constexpr int kAtom = 16, kSquare = 2 * kAtom, kWideK = 8 * kSquare;
+        constexpr int kRows = 3 * kAtom, kCols = 4 * kAtom, kPanel = kWideK / 2;
+        constexpr int kSquareStages = 3, kRectStages = 4;
+        const auto props = device_runtime->get_prop();
+        const int sms = get_num_tensor_sms_810e();
+        const auto count = [&](int rows, int cols) {
+            return int64_t(ceil_div(m, rows)) * ceil_div(n, cols);
+        };
+        const auto square = count(kSquare, kSquare), rect = count(kRows, kCols);
+        const bool compact = m > kSquare && n >= kCols && n % kSquare == 0 && k % kPanel == 0 &&
+                             k >= kPanel * kRectStages &&
+                             a.nbytes() + b.nbytes() <= size_t(props->l2CacheSize);
+        constexpr int kReduction = 4 * kAtom, kWide = 4 * kReduction;
+        constexpr int kFullStages = 4, kDeepStages = 6;
+        const auto use_panel = [&](const BiasWaveTile& t, int depth) {
+            const auto smem = deep_gemm_bf16_common::get_smem_config(
+                t.stages, k, t.rows, t.columns, depth, 2);
+            if (std::get<0>(smem) <= props->sharedMemPerMultiprocessor)
+                configs = ConfigTuple{int(std::min<int64_t>(sms, count(t.rows, t.columns))),
+                    t.rows, t.columns, depth, t.warp_rows, t.warp_columns, t.stages, smem};
+        };
+        const auto use_tile = [&](const BiasWaveTile& t) { use_panel(t, kReduction); };
+        const bool full_device = sms == props->multiProcessorCount;
+        if (full_device && k % kReduction == 0 && k >= kReduction * kDeepStages &&
+            n >= kPanel && m > 2 * kPanel && count(kPanel, kPanel) * 2 >= sms) {
+            // Fit a ragged column grid into one wave. Charge for both
+            // accumulator area and the two operand panels per K step.
+            constexpr BiasWaveTile tiles[] = {
+                {64, 96, 32, 48, 5}, {96, 64, 48, 32, 5}, {64, 128, 32, 32, 6},
+                {128, 64, 32, 32, 6}, {96, 96, 48, 48, 6}, {96, 128, 48, 32, 4}, {128, 96, 32, 48, 5},
+                {128, 128, 64, 32, 4}, {144, 128, 48, 32, 6}, {160, 128, 80, 32, 4},
+                {128, 160, 32, 80, 4}, {192, 128, 48, 64, 5}, {128, 192, 64, 48, 5},
+                {96, 192, 48, 48, 5}, {192, 192, 48, 48, 4}, {256, 128, 64, 32, 4},
+                {256, 192, 64, 48, 4}, {192, 256, 48, 64, 4}, {160, 256, 80, 32, 4},
+                {128, 256, 64, 64, 4}, {160, 192, 80, 48, 4}, {192, 160, 48, 80, 4}
+            };
+            const BiasWaveTile* best = nullptr;
+            int cost = INT_MAX;
+            for (const auto& t : tiles) {
+                // Include a partial N tile when avoiding a second wave.
+                if ((n % t.columns && (n % kReduction || count(kPanel, kPanel) <= sms)) ||
+                    count(t.rows, t.columns) > sms) continue;
+                const int work = t.rows * t.columns + kReduction * (t.rows + t.columns);
+                if (work < cost) {
+                    cost = work;
+                    best = &t;
+                }
+            }
+            if (best && (m > 3 * kPanel || count(kPanel, kPanel) > sms) &&
+                (n % kWide || best->rows * best->columns < kPanel * kPanel || count(kPanel, kPanel) > sms))
+                use_tile(*best);
+        }
+        // A short K has no steady-state iterations. Favor a narrow N
+        // footprint when there are already two waves of independent CTAs.
+        constexpr int kPair = 2, kThreePanels = 3 * kReduction;
+        if (full_device && m >= kWide && n % kReduction == 0 && k >= kPair * kReduction && k < kThreePanels && k % kSquare == 0 &&
+            count(kThreePanels, kReduction) >= kPair * sms)
+            use_tile({kThreePanels, kReduction, kRows, kSquare, kPair});
+        // When a square grid spills into a partial final wave, compare
+        // complete MMA waves including the cost of loading both TSM panels.
+        if (full_device && !configs && m >= kWide && n >= kWide &&
+            n % kWide <= kPanel &&
+            (n % kWide || (count(kWide, kWide) > sms && n >= kWide * kFullStages &&
+                           count(kWide, kWide) % sms <= sms / kPair)) &&
+            count(kWide, kWide) > sms / kPair && count(kWide, kWide) <= kFullStages * sms &&
+            n % kReduction == 0 && k >= kReduction * kDeepStages && k % kReduction == 0) {
+            constexpr BiasWaveTile shapes[] = {
+                {256, 256, 64, 64, 3}, {192, 256, 48, 64, 4}, {256, 192, 64, 48, 4},
+                {192, 192, 48, 48, 4}, {160, 256, 80, 32, 4}, {256, 128, 64, 32, 4},
+                {256, 160, 64, 80, 4}, {128, 256, 64, 64, 4},
+            };
+            const BiasWaveTile* best = nullptr;
+            int64_t cost = INT64_MAX;
+            for (const auto& t : shapes) {
+                const auto blocks = count(t.rows, t.columns);
+                if (blocks < sms / kPair) continue;
+                const auto wave_cost = t.rows * t.columns + kReduction * (t.rows + t.columns);
+                const auto time = ceil_div(blocks, int64_t(sms)) * wave_cost;
+                if (time < cost) {
+                    best = &t;
+                    cost = time;
+                }
+            }
+            if (best) use_tile(*best);
+        }
+        // A partial ninth MMA row fits a three-warp stripe. Keep one B
+        // read and halve N only when a wider strip leaves idle CUs.
+        constexpr int kStripe = 9 * kAtom;
+        if (full_device && m > kPanel && m <= kStripe && n % kReduction == 0 &&
+            k % kReduction == 0 && k >= kFullStages * kReduction && k <= kWide * kFullStages &&
+            n / kReduction >= sms && n / kPanel < kFullStages * sms) {
+            if (n / kPanel >= sms && n % kPanel == 0)
+                use_tile({kStripe, kPanel, kRows, kSquare, kSquareStages});
+            else
+                use_tile({kStripe, kReduction, kRows, kSquare, kFullStages});
+        }
+        // With more K panels, spend the remaining TSM on lookahead or on
+        // widening the N tile enough to avoid an additional wave.
+        if (full_device && m > kPanel && m <= kStripe && n % kReduction == 0 &&
+            k % kReduction == 0 && k >= kReduction * kDeepStages) {
+            if (n > kSquare * sms && n <= kReduction * sms && k % kPanel == 0 && k >= kPanel * kFullStages) {
+                use_panel({kStripe, kReduction, kRows, kSquare, kFullStages}, kPanel);
+            } else if (n > kPanel * sms && n <= kThreePanels * sms)
+                use_tile({kStripe, kThreePanels, kRows, kRows, kDeepStages - 1});
+            else if (n > kThreePanels * sms && n <= kWide * sms)
+                use_tile({kStripe, kWide, kRows, kReduction, kFullStages});
+        }
+        if (full_device && m > kStripe && n % kReduction == 0 && k >= kPanel * kDeepStages &&
+            k % kPanel == 0 && count(kWide, kWide) <= sms && count(kPanel, kReduction) * 2 >= sms) {
+            // Choose the smallest CTA that fills one wave. Account for both the padded
+            // accumulator and the time to transfer the operand panels.
+            constexpr BiasWaveTile candidates[] = {
+                {96, 64, 32, 32, 6}, {128, 64, 32, 32, 5}, {64, 128, 32, 32, 5}, {144, 64, 48, 32, 4},
+                {128, 96, 32, 48, 6}, {192, 64, 48, 32, 4}, {96, 128, 48, 32, 6}, {144, 96, 48, 48, 6},
+                {128, 128, 64, 32, 6}, {256, 64, 64, 32, 6}, {192, 96, 48, 48, 6}, {144, 128, 48, 32, 6},
+                {160, 128, 80, 32, 6}, {128, 160, 32, 80, 6}, {192, 128, 48, 64, 6}, {256, 96, 64, 48, 5},
+                {128, 192, 64, 48, 6}, {224, 128, 112, 32, 5}, {128, 224, 32, 112, 5}, {192, 160, 48, 80, 5},
+                {256, 128, 64, 64, 5}, {128, 256, 64, 64, 5}, {192, 192, 48, 48, 5},
+                {192, 256, 48, 64, 4}, {256, 192, 64, 48, 4}
+            };
+            const BiasWaveTile* chosen = nullptr;
+            int best = INT_MAX;
+            for (const auto& t : candidates) {
+                const int rows = t.rows, cols = t.columns;
+                if (count(rows, cols) > sms) continue;
+                const int cost = rows * cols + kSquare * (rows + cols) +
+                                 (n % cols ? kSquare * cols : 0);
+                if (cost < best) {
+                    best = cost;
+                    chosen = &t;
+                }
+            }
+            if (chosen) {
+                const auto& t = *chosen;
+                // The narrower stripes fit twice as many K elements per stage.
+                const bool narrow = (t.columns == kReduction && t.rows <= kThreePanels) ||
+                                    (t.rows == kReduction && t.columns == kPanel);
+                use_panel(t, narrow ? kPanel : kReduction);
+            }
+        }
+        if (compact && sms == props->multiProcessorCount && rect <= sms) {
+            const bool use_square = square <= sms && k % kWideK == 0 && k >= kWideK * kSquareStages;
+            const int bm = use_square ? kSquare : kRows, bn = use_square ? kSquare : kCols;
+            const int bk = use_square ? kWideK : kPanel, stages = use_square ? kSquareStages : kRectStages;
+            const auto smem = deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk, 2);
+            if (std::get<0>(smem) <= props->sharedMemPerMultiprocessor)
+                configs = ConfigTuple{int(count(bm, bn)), bm, bn, bk, kAtom, bn / 2, stages, smem};
+        }
+    }
+    if (row_bias && !configs && bf16_bias_one_wave(a, b, d, row_bias, m, n, k)) {
+        record_bf16_output_write(d);
+        return;
+    }
     if (!ppu1v5)
         bf16_gemm_810e(a, b, d, m, n, k, configs);
     else if (d.scalar_type() == torch::kFloat)
-        bf16_gemm_impl<float>(a, b, d, m, n, k, configs, nullptr, layout);
+        bf16_gemm_impl<float>(a, b, d, m, n, k, configs, row_bias, 1, layout);
     else {
-        if (layout.nt() && buffered_output_shape_stages(m, n, k) &&
-            buffered_output_automatic(m, n, k) &&
-            bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
-        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, nullptr, layout);
+        if (layout.nt() && buffered_output_shape_stages(m, n, k) && buffered_output_automatic(m, n, k)) {
+            const bool smaller_wave = row_bias && !configs &&
+                bf16_bias_wave_tile(m, n, k, get_num_tensor_sms_810e()).has_value();
+            if (row_bias
+                    ? !smaller_wave && bf16_gemm_buffered<true>(a, b, d, m, n, k, configs,
+                                              static_cast<const cutlass::bfloat16_t*>(row_bias))
+                    : bf16_gemm_buffered(a, b, d, m, n, k, configs)) {
+                if (row_bias) record_bf16_output_write(d);
+                return;
+            }
+        }
+        if (row_bias && !configs && get_num_tensor_sms_810e() == device_runtime->get_prop()->multiProcessorCount) {
+            constexpr int kTileRows = 96;
+            constexpr int kWarpRows = kTileRows / 2;
+            constexpr int kTileK = 64;
+            constexpr int kStreamColumns = 256;
+            constexpr int kShortColumns = 128;
+            constexpr int kStreamStages = 4;
+            constexpr int kShortStages = 2;
+            constexpr int kPipelineRings = 2;
+            const int sms = get_num_tensor_sms_810e();
+            // The wider tile avoids repeated weight loads when a single
+            // row tile covers M. Require enough full N tiles for both
+            // pipeline rings and aligned K loads before changing tiles.
+            const bool wide_stream = m > kTileK && m <= kTileRows &&
+                n % kStreamColumns == 0 && n / kStreamColumns >= kPipelineRings * kStreamStages * sms &&
+                k % kTileK == 0 && k / kTileK >= kPipelineRings * kStreamStages;
+            const int k_tiles = k / kTileK;
+            // With short K, two 96-row tiles permit more resident CTAs than
+            // one large tile, while most of both row tiles still write D.
+            const bool short_projection = m > 2 * kTileK && m <= 2 * kTileRows && k % kTileK == 0 &&
+                k_tiles >= kShortStages && k_tiles <= kPipelineRings * kShortStages &&
+                n % kShortColumns == 0 && n / kShortColumns >= kPipelineRings * kStreamStages * sms;
+            if (wide_stream || short_projection) {
+                const int columns = wide_stream ? kStreamColumns : kShortColumns;
+                const int stages = wide_stream ? kStreamStages : kShortStages;
+                const auto smem = deep_gemm_bf16_common::get_smem_config(stages, k, kTileRows, columns, kTileK, 2);
+                if (std::get<0>(smem) <= device_runtime->get_prop()->sharedMemPerMultiprocessor)
+                    configs = ConfigTuple{sms, kTileRows, columns, kTileK, kWarpRows, columns / 4, stages, smem};
+            }
+        }
+        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, row_bias, 1, layout);
     }
+    if (row_bias) record_bf16_output_write(d);
 }
 
 } // namespace deep_gemm
