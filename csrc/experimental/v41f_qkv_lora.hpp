@@ -85,7 +85,7 @@ static void v41f_qkv_lora_impl(const ScaledTensor& x, const ScaledTensor& qkv_we
     const auto plan = select_v41f_qkv_plan(m, n, num_sms, cooperative_supported, tuned);
     run_v41f_qkv_lora(plan, x, qkv_weight, q_b_weight, q_norm_weight, kv_norm_weight,
                      positions, cos_sin, slots, q, cache, eps, UniformFP8, skip_slot_zero,
-                     PacketQB, index_q ? &*index_q : nullptr);
+                     PacketQB, index_q ? &*index_q : nullptr, tuned);
 }
 
 static void v41f_qkv_lora(const ScaledTensor& x, const ScaledTensor& qkv_weight,

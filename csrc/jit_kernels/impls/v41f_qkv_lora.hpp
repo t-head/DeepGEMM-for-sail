@@ -253,7 +253,7 @@ inline void run_v41f_qkv_lora(
         const torch::Tensor& kv_norm_weight, const torch::Tensor& positions,
         const torch::Tensor& cos_sin, const torch::Tensor& slots, const torch::Tensor& q,
         const torch::Tensor& cache, float eps, bool uniform_fp8, bool skip_slot_zero,
-        bool packet_q_b, const torch::Tensor* index_q) {
+        bool packet_q_b, const torch::Tensor* index_q, bool tuned) {
     constexpr int kProjectionWidth = kV41QRank + kV41KVRank;
     const int m = static_cast<int>(x.first.size(0));
     const int n = static_cast<int>(q_b_weight.first.size(0));
@@ -262,7 +262,8 @@ inline void run_v41f_qkv_lora(
         printf("[V41fQkvLora] path=%s, M:%d, N:%d\n",
                plan.cooperative_rows ? "cooperative (2 kernels)" : "standalone rows (3 kernels)", m, n);
         log_v41f_projection("A", plan.projection);
-        log_v41f_projection("B", plan.q_b);
+        if (!packet_q_b)
+            log_v41f_projection("B", plan.q_b);
     }
 
     const auto projected = torch::empty({m, kProjectionWidth}, q.options());
@@ -280,7 +281,7 @@ inline void run_v41f_qkv_lora(
     }
     if (packet_q_b) {
         launch_fp8_q_b(q_a, q_a_scale, q_b_weight.first, q_b_weight.second, q,
-                      nullptr, nullptr, /*native_q8=*/false, std::nullopt, index_q);
+                      nullptr, nullptr, /*native_q8=*/false, std::nullopt, index_q, tuned);
     } else {
         launch_v41f_projection({q_a, q_a_scale}, q_b_weight, q, plan.q_b);
     }

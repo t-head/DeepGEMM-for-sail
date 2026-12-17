@@ -85,8 +85,44 @@ def test_v41f_qkv_lora_packet_q_b(n):
     run_packet_case(256, n)
 
 
+@pytest.mark.parametrize("m", [1, 2, 3])
+@pytest.mark.parametrize("n,skip_slot_zero", [(32768, False), (36864, True)])
+def test_v41f_qkv_lora_packet_q_b_replay(m, n, skip_slot_zero):
+    require_m890()
+    replay_v41f_qkv_lora({
+        "data_type": torch.float8_e4m3fn, "packet_q_b": 1, "cache_slot_bytes": 512,
+        "m": m, "n": n, "cos_rows": 19, "cache_pages": 2, "slots_per_page": 3,
+        "page_stride_bytes": 2048, "eps": 1e-4, "skip_slot_zero": int(skip_slot_zero),
+    }, check_accuracy=True)
+
+
+def test_v41f_qkv_lora_packet_q_b_replay_dummy_only():
+    require_m890()
+    replay_v41f_qkv_lora({
+        "data_type": torch.float8_e4m3fn, "packet_q_b": 1, "cache_slot_bytes": 512,
+        "m": 1, "n": 32768, "cache_pages": 1, "slots_per_page": 1, "skip_slot_zero": 1,
+    }, check_accuracy=True)
+
+
+@pytest.mark.parametrize("n", [32768, 36864])
+@pytest.mark.parametrize("m", [128, 192, 256])
+def test_v41f_qkv_lora_packet_q_b_general(n, m, monkeypatch, capfd):
+    require_m890()
+    monkeypatch.setenv("DG_V41F_QKV_LORA_GENERAL", "1")
+    monkeypatch.setenv("show_log", "1")
+    run_packet_case(m, n, check_accuracy=False)
+    out = capfd.readouterr().out
+    assert (f"[Q_B GEMM] M:{m}, N:{n}, mode=general, split_index:{int(n == 36864)}, "
+            "split_index_fallback:") in out
+    assert "packet_store:0, prefetch_next:0, dense_s2:0" in out
+    assert "[V41fQkvLora] B ThreadblockShape" not in out
+    run_packet_case(m, n)
+
+
 @torch.inference_mode()
-def run_packet_case(m, n, *, check_accuracy=True, benchmark=False):
+def run_packet_case(m, n, *, cos_rows=512, cache_pages=None, slots_per_page=16,
+                    page_stride_bytes=None, eps=1e-6, skip_slot_zero=True,
+                    check_accuracy=True, benchmark=False):
     assert n in (32768, 36864)
     main = 32768
     generator = torch.Generator().manual_seed(1873)
@@ -103,15 +139,43 @@ def run_packet_case(m, n, *, check_accuracy=True, benchmark=False):
     undo = q_b_packet_permutation(x[0].device).argsort()
     q_norm = (torch.rand(1280, generator=generator) + 0.5).bfloat16().cuda()
     kv_norm = (torch.rand(512, generator=generator) + 0.5).bfloat16().cuda()
-    angles = torch.rand(512, 32, generator=generator) * 8 - 4
+    angles = torch.rand(cos_rows, 32, generator=generator) * 8 - 4
     rope = torch.cat((angles.cos(), angles.sin()), dim=-1).cuda()
     positions = torch.arange(m, device="cuda", dtype=torch.int32).mul_(17).remainder_(len(rope))
-    pages, page_size = (m + 15) // 16 + 1, 16
+    page_size = slots_per_page
+    pages = (m + page_size - 1) // page_size + 1 if cache_pages is None else cache_pages
     capacity = pages * page_size
-    slots = torch.arange(m, device="cuda", dtype=torch.int32) + 1
-    slots[:3] = slots.new_tensor([0, -1, capacity])
-    cache_ref = torch.empty((pages, page_size, 1, 512), device="cuda", dtype=torch.float8_e4m3fn)
-    cache_out, cache_plain = torch.empty_like(cache_ref), torch.empty_like(cache_ref)
+    stride = page_size * 512 if page_stride_bytes is None else page_stride_bytes
+    first_slot = int(skip_slot_zero)
+    slots = torch.full((m,), -1, device="cuda", dtype=torch.int32)
+    # Keep at least one valid write at tiny M, but still exercise ignored slots.
+    # Spread writes across pages so replay checks the recorded stride.
+    sentinels = [0, -1, capacity] if skip_slot_zero else [-1, capacity]
+    if capacity == first_slot:
+        # A one-slot cache that reserves slot zero can legitimately only skip writes.
+        slots[0] = 0
+        reserved = 1
+        sentinels = [-1, capacity]
+    elif not skip_slot_zero and m > 1 and capacity > 1:
+        slots[0:2] = slots.new_tensor([0, capacity - 1])
+        reserved = 2
+    else:
+        slots[0] = first_slot if m == 1 else capacity - 1
+        reserved = 1
+    n_sentinels = min(m - reserved, len(sentinels))
+    slots[reserved:reserved + n_sentinels] = slots.new_tensor(sentinels[:n_sentinels])
+    start = reserved + n_sentinels
+    count = min(m - start, max(capacity - 2, 0))
+    slots[start:start + count] = torch.arange(1, 1 + count, device="cuda", dtype=torch.int32)
+
+    def cache_buffers():
+        backing = torch.empty((pages, stride), device="cuda", dtype=torch.uint8)
+        view = backing.as_strided((pages, page_size, 1, 512), (stride, 512, 512, 1))
+        return backing, view.view(torch.float8_e4m3fn)
+
+    ref_bytes, cache_ref = cache_buffers()
+    plain_bytes, cache_plain = cache_buffers()
+    out_bytes, cache_out = cache_buffers()
 
     def output(columns):
         backing = torch.full((m * columns + 128,), 1024, device="cuda", dtype=torch.bfloat16)
@@ -124,14 +188,20 @@ def run_packet_case(m, n, *, check_accuracy=True, benchmark=False):
     regular = deep_gemm.experimental.v41f_qkv_lora_uniform_fp8
     direct = deep_gemm.experimental.v41f_qkv_lora_uniform_fp8_packet_q_b
 
-    def baseline():
+    def reorder_baseline():
         regular(x, wa, packet, q_norm, kv_norm, positions, rope, slots, q_ref, cache_ref,
-                1e-6, skip_slot_zero=True)
+                eps, skip_slot_zero=skip_slot_zero)
         return q_ref[:, :main].index_select(1, undo), q_ref[:, main:].contiguous()
+
+    def projected_baseline():
+        # wb is already in projected order; splitting its output needs only views.
+        regular(x, wa, wb, q_norm, kv_norm, positions, rope, slots, q_plain, cache_plain,
+                eps, skip_slot_zero=skip_slot_zero)
+        return q_plain[:, :main], q_plain[:, main:]
 
     def candidate():
         direct(x, wa, packet, q_norm, kv_norm, positions, rope, slots, q_out, cache_out,
-               1e-6, skip_slot_zero=True, index_q=index_out)
+               eps, skip_slot_zero=skip_slot_zero, index_q=index_out)
 
     if not check_accuracy and not benchmark:
         candidate()
@@ -139,15 +209,13 @@ def run_packet_case(m, n, *, check_accuracy=True, benchmark=False):
         return
 
     def reset():
-        for cache in (cache_ref, cache_out, cache_plain):
-            cache.view(torch.uint8).fill_(0xA5)
+        for backing in (ref_bytes, plain_bytes, out_bytes):
+            backing.fill_(0xA5)
         q_out.fill_(float("nan"))
         if index_out is not None:
             index_out.fill_(float("nan"))
 
     def verify(expected):
-        regular(x, wa, wb, q_norm, kv_norm, positions, rope, slots, q_plain, cache_plain,
-                1e-6, skip_slot_zero=True)
         main_ref, index_ref = expected
         # Numerical reductions may use different tiles; layout mismatches do not
         # satisfy these tolerances with independently generated weights and scales.
@@ -156,30 +224,37 @@ def run_packet_case(m, n, *, check_accuracy=True, benchmark=False):
             if actual is not None:
                 delta = (actual.float() - ref.float()).norm() / ref.float().norm()
                 assert delta.item() < 0.005, delta
-        for cache in (cache_ref, cache_plain):
-            assert torch.equal(cache.view(torch.uint8), cache_out.view(torch.uint8))
+        assert torch.equal(ref_bytes, out_bytes)
+        assert torch.equal(plain_bytes, out_bytes)
         mask = torch.ones(capacity, dtype=torch.bool, device="cuda")
-        mask[slots[(slots > 0) & (slots < capacity)].long()] = False
-        cached = cache_out.view(torch.uint8).view(capacity, 512)
+        mask[slots[(slots >= first_slot) & (slots < capacity)].long()] = False
+        cached = out_bytes[:, :page_size * 512].reshape(capacity, 512)
         assert torch.all(cached[mask] == 0xA5)
-        assert torch.any(cached[~mask] != 0xA5)
+        assert bool((~mask).any()) == (capacity > first_slot)
+        assert torch.all((cached[~mask] != 0xA5).any(dim=-1))
+        assert torch.all(out_bytes[:, page_size * 512:] == 0xA5)
         assert torch.all(guard_q == 1024)
         if guard_index is not None:
             assert torch.all(guard_index == 1024)
 
     reset()
     candidate()
+    projected_baseline()
     if check_accuracy:
-        verify(baseline())
-    graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+        verify(reorder_baseline())
+    elif benchmark:
+        reorder_baseline()
+    graphs = [torch.cuda.CUDAGraph() for _ in range(3)]
     with torch.cuda.graph(graphs[0]):
-        expected = baseline()
+        expected = reorder_baseline()
     with torch.cuda.graph(graphs[1]):
+        projected_baseline()
+    with torch.cuda.graph(graphs[2]):
         candidate()
     if check_accuracy:
         old = q_out.clone()
-        x[0].view(torch.uint8).copy_(x[0].view(torch.uint8).flip(0))
-        x[1].copy_(x[1].flip(0))
+        x[0].view(torch.uint8).copy_(x[0].view(torch.uint8).flip(1 if m == 1 else 0))
+        x[1].copy_(x[1].flip(0) * 0.875)
         positions.add_(33).remainder_(len(rope))
         slots.copy_(slots.roll(17))
         reset()
@@ -189,17 +264,18 @@ def run_packet_case(m, n, *, check_accuracy=True, benchmark=False):
         assert not torch.equal(old, q_out)
         replay_q = q_out.clone()
         replay_index = index_out.clone() if index_out is not None else None
-        replay_cache = cache_out.view(torch.uint8).clone()
+        replay_cache = out_bytes.clone()
         reset()
         candidate()
         assert torch.equal(replay_q, q_out)
         assert index_out is None or torch.equal(replay_index, index_out)
-        assert torch.equal(replay_cache, cache_out.view(torch.uint8))
+        assert torch.equal(replay_cache, out_bytes)
 
     if benchmark:
-        samples = [[], []]
+        samples = [[], [], []]
         for i in range(6):
-            for index in ((0, 1) if i % 2 == 0 else (1, 0)):
+            for offset in range(3):
+                index = (i + offset if i < 3 else i - offset) % 3
                 graph = graphs[index]
                 for _ in range(12):
                     graph.replay()
@@ -211,9 +287,10 @@ def run_packet_case(m, n, *, check_accuracy=True, benchmark=False):
                 stop.record()
                 stop.synchronize()
                 samples[index].append(start.elapsed_time(stop) * 1000 / 160)
-        old_us, new_us = (median(arm) for arm in samples)
-        print(f"Packet Q-B M={m} N={n} K=1280: {old_us:.2f} -> {new_us:.2f} us; "
-              f"baseline_us={samples[0]}, packet_us={samples[1]}", flush=True)
+        reorder_us, projected_us, packet_us = (median(arm) for arm in samples)
+        print(f"Packet Q-B M={m} N={n} K=1280: "
+              f"explicit reorder {reorder_us:.2f}, projected views {projected_us:.2f}, "
+              f"packet {packet_us:.2f} us; samples_us={samples}", flush=True)
 
 
 def test_v41f_qkv_lora_mega_mhc():
@@ -252,8 +329,14 @@ def replay_v41f_qkv_lora(case, *, check_accuracy, benchmark=False):
     if case["data_type"] != torch.float8_e4m3fn:
         raise ValueError("V41fQkvLora requires data_type:fp8")
     if case.get("packet_q_b", 0):
-        return run_packet_case(case["m"], case["n"], check_accuracy=check_accuracy,
-                               benchmark=benchmark)
+        if case.get("cache_slot_bytes", 512) != 512:
+            raise ValueError("packet Q-B requires a 512-byte KV cache")
+        return run_packet_case(
+            case["m"], case["n"], cos_rows=case.get("cos_rows", 512),
+            cache_pages=case.get("cache_pages"), slots_per_page=case.get("slots_per_page", 16),
+            page_stride_bytes=case.get("page_stride_bytes"), eps=case.get("eps", 1e-6),
+            skip_slot_zero=bool(case.get("skip_slot_zero", 0)),
+            check_accuracy=check_accuracy, benchmark=benchmark)
     return run_case(
         case["m"], case["n"], cos_rows=case.get("cos_rows"), cache_pages=case.get("cache_pages"),
         slots_per_page=case.get("slots_per_page", 8), page_stride_bytes=case.get("page_stride_bytes"),
