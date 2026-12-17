@@ -127,3 +127,19 @@ def test_invalid_fp32_pointer_table():
         deep_gemm.k_grouped_bf16_gemm_tn_nopad(x, x, descriptor, ends, d_ptrs=ptrs)
     with pytest.raises(RuntimeError, match="shape descriptor and c=None"):
         deep_gemm.k_grouped_bf16_gemm_tn_nopad(x, x, descriptor, ends, descriptor, d_ptrs=ptrs.long())
+
+
+def test_fp32_packed_tall_projection_accumulation():
+    groups, m, n, capacity = 16, 2048, 640, 16 * 2048
+    a = torch.ones((capacity, m), device="cuda", dtype=torch.bfloat16)
+    b = torch.ones((capacity, n), device="cuda", dtype=torch.bfloat16)
+    counts = [0, 3, 129, 1] + [0] * (groups - 4)
+    ends = expert_ends(counts)
+    initial = torch.arange(groups, device="cuda", dtype=torch.float32) + 0.25
+    out = initial.view(-1, 1, 1).expand(groups, m, n).clone()
+
+    for _ in range(2):
+        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, out, ends, c=out)
+
+    expected = initial + 2 * torch.tensor(counts, device="cuda", dtype=torch.float32)
+    torch.testing.assert_close(out, expected.view(-1, 1, 1).expand_as(out), rtol=0, atol=0)

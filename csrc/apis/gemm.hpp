@@ -1092,11 +1092,14 @@ static void k_grouped_bf16_gemm_tn_nopad(
     const int k_capacity = std::min(a.size(0), b.size(0));
     // Zero capacity only consumes C and the device offsets.
     const bool resolve_operands = k_capacity > 0 && (a.is_neg() || b.is_neg());
-    if (bf16_overwrite || d_ptrs) {
+    const bool packed_accumulate = !bf16_overwrite && !d_ptrs && c->data_ptr() == d.data_ptr() &&
+        !c->is_neg() && dst % 128 == 0 && d.numel() <= max_size &&
+        use_compact_packed_wgrad(m, n, num_groups, k_capacity);
+    if (bf16_overwrite || d_ptrs || packed_accumulate) {
         k_grouped_bf16_compact_impl(resolve_operands ? a.resolve_neg() : a,
                                      resolve_operands ? b.resolve_neg() : b, d,
                                      grouped_layout.resolve_neg(), num_groups, m, n, k_capacity,
-                                     d_ptrs ? &*d_ptrs : nullptr);
+                                     d_ptrs ? &*d_ptrs : nullptr, packed_accumulate);
         return;
     }
     if (resolve_operands || c->is_neg() || grouped_layout.is_neg()) {

@@ -1,13 +1,24 @@
 #pragma once
 
+#include <cstdint>
+
 namespace deep_gemm {
 
 struct CompactWgradTile {
     int m, n, k, stages, ctas_per_cu;
 };
 
-inline CompactWgradTile select_compact_wgrad_tile(int m, int n, bool accumulate) {
-    if (accumulate) {
+inline bool use_compact_packed_wgrad(int m, int n, int groups, int k_capacity) {
+    // Two CTA slots per CU help the tall grid with a 128-column remainder.
+    // Limit the four-stage pipeline to long reductions with enough experts.
+    return m % 256 == 0 && n >= 512 && n <= 1152 && n % 256 == 128 && m >= 3LL * n &&
+           groups >= 16 && k_capacity >= 2048LL * groups;
+}
+
+inline CompactWgradTile select_compact_wgrad_tile(int m, int n, bool indirect, bool packed_accumulate) {
+    if (packed_accumulate)
+        return {256, 128, 32, 4, 2};
+    if (indirect) {
         if (m % 256 == 0 && n % 256 == 0)
             return {256, 256, 64, 3, 1};
         if (m % 256 == 0 && n % 128 == 0)

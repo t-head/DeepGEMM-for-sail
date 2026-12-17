@@ -46,7 +46,7 @@ struct WgradPairLaneLayout {
   }
 };
 
-template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, bool Accumulate>
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, bool Accumulate, bool Indirect>
 struct WgradKernel {
   static constexpr int WM = 64, WN = 64;
   static constexpr int kWarpsM = BLOCK_M / WM, kWarpsN = BLOCK_N / WN;
@@ -143,7 +143,11 @@ struct WgradKernel {
                                                          float (&acc)[kMM][kMN][8]) {
     constexpr int StageFloats = (BLOCK_M / WM) * 16 * BLOCK_N;
     static_assert(2 * StageFloats * 4 <= kRingBytes, "old-gradient stage capacity");
-    float* D = p.grad_ptrs[e];
+    float* D;
+    if constexpr (Indirect)
+      D = p.grad_ptrs[e];
+    else
+      D = reinterpret_cast<float*>(p.D) + int64_t(e) * p.Mo * p.No;
     #pragma unroll
     for (int slot = 0; slot < 2; ++slot) {
       if (warp_id == 0) load_old_chunk(p, smem, D, m0, n0, slot);

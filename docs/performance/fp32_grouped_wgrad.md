@@ -64,3 +64,21 @@ the copies shown in that column.
 | Qwen rank 16 | fc2 | 92,658 | 133.9 | 114.3 | 169.8 | 1.27× | 1.49× |
 
 Maximum sampled relative L2 error after two updates: 4.48e-07.
+
+## Packed FP32 accumulation
+
+The packed fast path accepts the existing `c=d` call. It selects a
+256×128×32 tile with four stages and two CTA slots per CU for tall,
+128-column-aligned projections with a 128-column remainder at the
+256-column boundary. Selection requires M divisible by 256, N in
+[640, 1152] with N mod 256 = 128, M at least 3N, at least 16 groups,
+a nominal operand capacity of at least 2,048 rows per group, and a
+128-byte-aligned destination. The capacity is host-visible. The GPU
+prefix sums still determine each expert's actual rows.
+
+The synthetic screen covered N=512, 640, 896, 1152, and 1408. Balanced
+and skewed cases within the selection region benefited. A balanced
+N=1408 case and the aligned N=512 controls were slower with the candidate
+tile, which established the need for the upper width bound and 128-column
+remainder. The packed variant and the per-expert pointer table share the
+AIU preload and FP32 vector-store epilogue.
