@@ -70,7 +70,7 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
                           const torch::Tensor& out, const int32_t* positions,
                           const float* angles, bool native_q8,
                           const std::optional<ConfigTuple>& configs = std::nullopt,
-                          const torch::Tensor* index_out = nullptr) {
+                          const torch::Tensor* index_out = nullptr, bool tuned = true) {
     const int m = static_cast<int>(a.size(0));
     const bool split_index = index_out != nullptr;
     const int n = split_index ? 36864 : 32768;
@@ -79,10 +79,14 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
                 "Combined packet Q-B currently supports BF16 output and automatic tiling");
     int num_sms = get_num_sms();
     bool from_lut = false;
-    auto [ns, bm, bn, bk, wm, wn, stages, smem] = deep_gemm_int8::get_best_configs(
-        m, n, k, 1, num_sms, GemmType::Normal, 256,
-        deep_gemm_int8::get_a8w8_lut_kind(torch::kFloat8_e4m3fn), &from_lut);
-    bool packet = m >= 1024;
+    // Calling get_best_configs without a runtime LUT kind still consults its
+    // built-in LUT. Call the PPU heuristic directly for general-mode packet Q-B.
+    auto [ns, bm, bn, bk, wm, wn, stages, smem] = tuned
+        ? deep_gemm_int8::get_best_configs(
+              m, n, k, 1, num_sms, GemmType::Normal, 256,
+              deep_gemm_int8::get_a8w8_lut_kind(torch::kFloat8_e4m3fn), &from_lut)
+        : deep_gemm_int8::get_best_configs_ppu1v5(m, n, k, 1, num_sms, GemmType::Normal, 256);
+    bool packet = tuned && m >= 1024;
     bool dense_s2 = false;
     if (configs) {
         std::tie(ns, bm, bn, bk, wm, wn, stages, smem) = configs.value();
@@ -99,17 +103,18 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
         ns = num_sms; bm = bn = 256;
         bk = 128; wm = wn = 64; stages = 4;
         smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
-    } else if (m == 128) {
+    } else if (tuned && m == 128) {
         ns = num_sms; bm = 128; bn = 256;
         bk = 128; wm = 32; wn = 64; stages = 2;
         packet = true; dense_s2 = true;
         smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
-    } else if (!from_lut && deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {
+    } else if (tuned && !from_lut && deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {
         dense_s2 = true;
     }
     // The main query uses packet column order; the indexer tail keeps plain
     // row order. Do not let one CTA tile cross that layout boundary.
-    if (split_index && 32768 % bn != 0) {
+    const bool split_index_fallback = split_index && 32768 % bn != 0;
+    if (split_index_fallback) {
         ns = num_sms; bm = 128; bn = 128; bk = 128; wm = 32; wn = 64; stages = 3;
         smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
         packet = false;
@@ -142,7 +147,7 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
           split_index ? index_out->data_ptr() : nullptr}, hw,
          {uint32_t(m), uint32_t(n), uint32_t(k), nullptr}, nullptr},
         native_q8, packet,
-        m >= 1024 && bm == 256 && bn == 256 && bk == 128 &&
+        packet && m >= 1024 && bm == 256 && bn == 256 && bk == 128 &&
             wm == 64 && wn == 64 && stages == 4 && !split_index,
         split_index};
     const auto& runtime = compiler->build_cached<Runtime>(name, args);
@@ -164,6 +169,16 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
 #endif
     TORCH_CHECK(blocks > 0, "Q_B GEMM has no resident blocks");
     args.launch_args.grid_dim.x *= blocks;
+    if (get_env<int>("show_log", 0)) {
+        printf("[Q_B GEMM] M:%d, N:%d, mode=%s, split_index:%d, split_index_fallback:%d, "
+               "packet_store:%d, prefetch_next:%d, dense_s2:%d, "
+               "ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], "
+               "num_stages:%d, SMSIZE:%d, num_sms:%d, blocks_per_sm:%d\n",
+               m, n, tuned ? "tuned" : "general", split_index, split_index_fallback,
+               args.packet_store, args.prefetch_next, dense_s2,
+               bm, bn, bk, wm, wn, bk, stages, shared_bytes, ns, blocks);
+        fflush(stdout);
+    }
     Runtime::launch(runtime, args);
 }
 } // namespace deep_gemm
