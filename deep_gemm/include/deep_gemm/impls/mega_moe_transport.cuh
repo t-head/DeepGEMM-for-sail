@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/epilogue/activation_quant_ops.cuh>
 
 // PPU MegaMoE routing and symmetric-memory transport shared by FP8 and BF16.
@@ -70,7 +71,7 @@ CUTLASS_DEVICE void warp_quantize_bf16_row(
             reinterpret_cast<const __ppu_bfloat162*>(src + elem);
         #pragma unroll
         for (int i = 0; i < kVec / 2; ++i) {
-            const float2 value = __bfloat1622float2(src2[i]);
+            const float2 value = DG_BF1622FLOAT2(src2[i]);
             local_amax = fmaxf(
                 local_amax, fmaxf(fabsf(value.x), fabsf(value.y)));
         }
@@ -92,7 +93,7 @@ CUTLASS_DEVICE void warp_quantize_bf16_row(
         auto* packed2 = reinterpret_cast<uint16_t*>(&packed);
         #pragma unroll
         for (int i = 0; i < kVec / 2; ++i) {
-            const float2 value = __bfloat1622float2(src2[i]);
+            const float2 value = DG_BF1622FLOAT2(src2[i]);
             const float value0 = value.x * scale_inv;
             const float value1 = value.y * scale_inv;
             packed2[i] = epilogue::quant::fp8_pair(value0, value1);

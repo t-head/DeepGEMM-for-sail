@@ -14,7 +14,7 @@ The PPU-oriented fork provides the following core capabilities and optimizations
 
 - **PPU runtime and JIT integration**: The runtime compilation path is adapted to the PPU SDK environment. Kernel compilation, compiler selection, debug output, and cache behavior are controlled through PPU-oriented JIT environment variables such as `DG_JIT_USE_HGRTC`.
 - **Supported precision modes**: The PPU version supports INT8, FP4, FP8, and BF16 across non-grouped GEMM and grouped GEMM layouts, covering both dense GEMM and MoE grouped GEMM scenarios.
-- **Standalone activation on M890**: SiLU and SiTU with BF16, per-row/per-block FP8, MXFP4, or MXFP8 output, including masked expert batches and explicit output-mode selection.
+- **Standalone activation on 810E and M890** supports SiLU, SiTU, STEP and OAI SwiGLU with BF16 and per-token INT8 output for dense and masked expert batches. M890 also supports per-row/per-block FP8, MXFP4 and MXFP8.
 - **W4A8 MoE on M890**: E4M3 per-row activations and group-32 MXFP4 weights, with FP32 accumulation and BF16 output for nopad, masked, and fused routing layouts.
 - **NVFP4 W4A8 on M890**: E4M3 activations and group-16 NVFP4 weights for dense, nopad, masked, and fused routing GEMMs, with fused decoding or per-call decode-to-FP8 execution.
 - **A8W4 INT8 MoE**: INT8 per-token activations and portable packed signed-INT4 per-channel weights, with INT32 accumulation and BF16 output for nopad and masked grouped layouts on Zhenwu 610 / 610E / 810 / 810E (PPU001).
@@ -25,54 +25,31 @@ The PPU-oriented fork provides the following core capabilities and optimizations
 
 ## Release Notes
 
-### 1.1.0+v1.1.0
+[Latest Release](https://github.com/t-head/DeepGEMM-for-sail/releases/latest) · [Changelog](CHANGELOG.md)
 
-- **Breaking indexer API changes**: updates weighted and AVG entry points,
-  dtype and output contracts, and paged `metadata_extra`. Downstream callers
-  must follow the [indexer migration guide](docs/api/indexer.md).
-- **Paged metadata correctness fix**: fixes the shared-memory prefix-scan race
-  in both main and tail scans without increasing the barrier count.
+### 1.1.0+v1.2.0
 
-See [CHANGELOG.md](CHANGELOG.md#110v110) for complete release notes.
+- **New on M890** — fused BF16/FP8 GEMM + ReduceScatter, experimental DeepSeek
+  V4.1 Flash projections, and MXFP4 output in Mega-mHC.
+- **Integration changes** — MXFP4 AVG MQA returns BF16 and callers must omit
+  `logits_dtype`. W4A16 grouped GEMM requires 8-byte-aligned BF16 output
+  addresses. Check the release notes for pinned W4A16 VALU tile migration.
 
-### 1.1.0+v1.0.0
-
-Highlights:
-
-- **W4A4 MegaMoE** on PPU1.5: a complete MXFP4 routed MoE pipeline with BF16 output, reusable workspaces, and load-time weight preparation. See the [calling contract](#mega-moe).
-- **More low-precision MoE kernels**: W4A8 on M890 and INT8 A8W4 on Zhenwu 610 / 610E / 810 / 810E, with unified weight preprocessing.
-- **Activation and quantization** on M890: standalone SiLU, SiTU, and SiLU STEP with BF16, FP8, MXFP4, or MXFP8 output, plus STEP activation in fused FP4 epilogues.
-- **Mega-mHC and sparse MQA** on M890: fused shifted mHC for DeepSeek V4.1 Flash and MXFP4 sparse attention-indexer logits for prefill and paged decode. Regular and AVG paged MQA on M890 support page size 32 or any positive multiple of 64, with no fixed 128-token cap.
-- **External GEMM tuning tables**: device- and precision-specific configurations through `SAIL_DEEPGEMM_LUT_PATH`, with fallback to built-in selection.
-
-See [CHANGELOG.md](CHANGELOG.md#110v100) for complete release notes and API migration details.
-
-### 1.1.0+v0.1.0 — Initial Public Release
-
-This is the first formal public release of DeepGEMM for PPU. The `1.1.0+v0.1.0` identifier follows the current DeepGEMM-for-sail release naming convention and is maintained independently of the upstream DeepGEMM project.
-
-Highlights:
-
-- Native PPU runtime and JIT compilation through HGCC and HGRTC.
-- BF16, INT8, FP8, and MXFP4 GEMM kernels across supported dense and grouped layouts, with W4A16 support for no-pad, masked, and fused MoE workloads.
-- Fused MoE with implicit permutation, MQA and paged MQA scoring, a TF32 HyperConnection prenorm GEMM, and FP8/INT8 einsum.
-- Support for Zhenwu 610 / 610E / 810 / 810E / M890 platforms.
-
-See [CHANGELOG.md](CHANGELOG.md) for the complete release notes.
+See the [1.2.0 changelog](CHANGELOG.md#110v120) for the full list of changes.
 
 ### Package versioning
 
-- Release: `1.1.0+v1.1.0.ppu2.2.0` combines the placeholder version `1.1.0`,
-  the release version `v1.1.0`, and the PPU SDK version `2.2.0`.
-  In [setup.py](setup.py), these first two components correspond to
-  `DEEPGEMM_VERSION` and `RELEASE_VERSION`, respectively.
-- `1.1.0` is expected to remain unchanged. Future releases and API changes
-  are tracked by the `v1.1.0` component in `RELEASE_VERSION`.
-  The middle number in `v1.1.0` is incremented for API changes or additions
-  when they are formally integrated into downstream frameworks, rather than
-  for each individual API change or addition.
-- Development: `1.1.0.devN+v1.1.0.ppu2.2.0.g<sha>` additionally includes
-  the commit count and Git commit hash.
+- Release builds use `<base>+<release>.ppu<sdk>`. The base and release
+  components come from `DEEPGEMM_VERSION` and `RELEASE_VERSION` in
+  [setup.py](setup.py). The SDK component reflects the PPU SDK used to build
+  the package.
+- The base version is `1.1.0` and the release version is `v1.2.0`.
+  The corresponding Git tag is `1.1.0+v1.2.0`. The middle number in
+  `RELEASE_VERSION` increments when API changes or additions are formally
+  integrated into downstream frameworks.
+- Development builds use `<base>.dev<N>+<release>.ppu<sdk>.g<sha>`, where
+  `N` is the commit distance reported by setuptools-scm and `sha` is the
+  short commit hash.
 
 ## Quick Start
 
@@ -115,7 +92,7 @@ Then, import `deep_gemm` in your Python project, and enjoy!
 
 #### Notices
 
-This library focuses on high-performance tensor cell kernels and related LLM computation primitives. GEMM-family interfaces only support the NT format (non-transposed LHS and transposed RHS), and expect contiguous inputs with scaling factors in the layout required by the corresponding quantization recipe (for example, the blockwise FP8 recipe expects a transposed LHS scaling factor). If the layout does not match, the interfaces will fix it up internally with a set of slow PyTorch operations. For transposition or other quantization casting operations, please implement or fuse them into prior kernels independently. While the library provides some simple PyTorch utility functions, these may result in slower performance, but our primary focus is on optimizing the core kernels themselves.
+This library focuses on high-performance tensor cell kernels and related LLM computation primitives. The default GEMM layout is NT (non-transposed LHS and transposed RHS). Dense BF16 on M890 also supports NN, TN and TT. Quantized GEMMs expect contiguous inputs with scaling factors in the layout required by the corresponding quantization recipe (for example, the blockwise FP8 recipe expects a transposed LHS scaling factor). If the layout does not match, the interfaces will fix it up internally with a set of slow PyTorch operations. For transposition or other quantization casting operations, please implement or fuse them into prior kernels independently. While the library provides some simple PyTorch utility functions, these may result in slower performance, but our primary focus is on optimizing the core kernels themselves.
 
 #### Data Precisions
 
@@ -131,19 +108,52 @@ This library focuses on high-performance tensor cell kernels and related LLM com
 
 To perform a basic non-grouped FP8 GEMM, call the `deep_gemm.gemm_fp8_fp8_bf16_nt` function. For more details, please refer to the function documentation.
 
-BF16 dense GEMM: `deep_gemm.bf16_gemm_nt(a, b, out)` computes `out = a @ b.T`
-with contiguous BF16 inputs. On 810E and 890P, `out` supports BF16 or FP32.
-890P supports odd and even N. On 810E, GEMV/Direct paths also cover narrow
-and partial outputs; tiled paths require `K>=64`, `K%32=0` and aligned inputs.
+Dense BF16 GEMMs write the caller's contiguous BF16 or FP32 output `d[M,N]`
+in place and return `None`. The table shows the logical BF16 input shapes.
+
+| Function | A | B | Product | Device |
+|---|---|---|---|---|
+| `bf16_gemm_nt` | `[M,K]` | `[N,K]` | `a @ b.T` | 810E, M890 |
+| `bf16_gemm_nn` | `[M,K]` | `[K,N]` | `a @ b` | M890 |
+| `bf16_gemm_tn` | `[K,M]` | `[K,N]` | `a.T @ b` | M890 |
+| `bf16_gemm_tt` | `[K,M]` | `[N,K]` | `a.T @ b.T` | M890 |
+
+As in [upstream DeepGEMM at 891d57b](https://github.com/deepseek-ai/DeepGEMM/blob/891d57b4db1071624b5c8fa0d1e51cb317fa709f/csrc/apis/gemm.hpp#L367-L425),
+NN, TN and TT pass transpose views to NT. For example, `bf16_gemm_tn(x, dy, d)`
+and `bf16_gemm_nt(x.T, dy.T, d)` compute the same weight gradient.
+On M890 each input may be contiguous or a transpose of a contiguous matrix.
+NT uses the strides to select the physical layout. The kernel reads it directly,
+including partial tiles. PPU AIU requires packed rows, so padded or broadcast
+input matrices are unsupported.
+
+The PPU extension accepts `compiled_dims` for compatibility (`"nk"` for NT/NN,
+`"mn"` for TN/TT). It does not specialize on this argument. An optional
+`configs` tuple follows it.
+
+810E supports only `bf16_gemm_nt` with contiguous inputs. NN, TN and TT
+raise a host error even when their inputs are transpose views.
+GEMV/Direct paths cover narrow and partial outputs. Tiled paths require
+`K>=64`, `K%32=0` and aligned inputs.
 N=1 GEMV requires `K%8=0` and 16-byte-aligned inputs.
 
-Use `deep_gemm.bf16_gemm_nt(a, b, d, c=c)` for optional accumulation.
-C must match D's shape, dtype and device; C/D must be disjoint or exactly aliased
-with identical strides. The product and C are added in FP32 before output conversion.
-All tensors must be on the current accelerator; D must not overlap A or B.
-Empty outputs are no-ops; K=0 writes C or zero. Compile-only mode preserves C/D.
+All four functions accept an optional `c`. For example, `deep_gemm.bf16_gemm_tn(a, b, d, c=d)`
+accumulates `a.T @ b` into D. Omit C to overwrite D.
+C must match D's shape, dtype and device. C and D must be disjoint or exactly
+aliased with identical strides. The product and C are added in FP32 before output
+conversion. All tensors must be on the current accelerator. D must not overlap
+A or B. Lazy negative views of A, B and C are resolved before use. D cannot
+be a lazy negative view. Empty outputs are no-ops. K=0 writes C or zero.
+Compile-only mode preserves C and D, including their PyTorch version counters.
 
-810E `configs` are `(num_sms, BM, BN, BK, WM, WN, stages, (0, 0, 0))`.
+Use `configs=(num_sms, BM, BN, BK, WM, WN, stages, (0, 0, 0))` to force a tile.
+On M890 the physical NN, TN and TT layouts use a heuristic and skip the NT tuning table.
+For these three layouts, explicit BM and BN must be at most 512 and divisible
+by WM and WN respectively. Both warp dimensions must be positive multiples
+of 16. BK and the contiguous tile widths (BM for TN/TT and BN for NN/TN)
+must be 32 or a multiple of 64, up to 512. Use 2–8 stages and stay within
+the configured CU count, thread and shared memory limits.
+
+On 810E, the following additional restrictions apply.
 Explicit/LUT tiles require a 16-byte-aligned product output and N divisible by
 8 (BF16) or 4 (FP32); with C, this applies to the internal FP32 product.
 Unsupported inputs/configurations raise host errors; see [810E checkin cases](tests/checkin/checkin_810e.list).
@@ -483,31 +493,32 @@ block_m, n_blocks = dg.m_grouped_gemm_int8_int4_bf16_nt_masked(
 
 Masked/nopad follow the standard grouped GEMM argument semantics described above (`masked_m`/`expected_m`, `m_indices`/`m_rows`, internal `configs` selection); masked additionally supports optional SBO overlap (`enable_sbo_overlap` + `signal`). For correctness coverage, run `tests/run_deep_gemm.py` with `data_type:w4a8_int8`, or the `w4a8_int8` entries in `tests/deepgemm.caselist`.
 
-#### Standalone SiLU / SiTU activation (M890)
+#### Standalone gated activation (810E and M890)
 
 The interfaces are `activation_and_mul(activation_mode, quant_mode, input, *, ...)`
 and `activation_and_mul_masked(activation_mode, quant_mode, input, masked_m, *, ...)`.
-Both mode arguments are required: `ActivationMode` selects `SILU`, `SITU`, or
-`SILU_STEP`; `QuantMode` selects the output type. The old `silu_and_mul`,
-`situ_and_mul`, and `ActivationQuantMode` bindings have been removed.
+Both modes are required. `ActivationMode` selects `SILU`, `SITU`, `SILU_STEP`
+or `SILU_OAI`. `QuantMode` selects the output type. 810E supports `BF16` and
+`INT8_CHANNEL` for all four activations. M890 supports all modes below.
 Input is contiguous BF16 `[...,2*N]` in concatenated `[gate,up]` order.
 
 | Mode | Output | Scales / constraints |
 | :--- | :--- | :--- |
-| `BF16` | BF16 tensor | No scale; any positive N |
+| `BF16` | BF16 tensor | No scale |
 | `FP8_CHANNEL` | E4M3 tensor | FP32 per-row `[...,1]` |
-| `FP8_BLOCK` | E4M3 tensor | FP32 group-128 `[...,N/128]`; N%128=0 |
-| `MXFP4` | Packed E2M1 uint8 `[...,N/2]` | Group-32 E8M0; even N |
+| `INT8_CHANNEL` | Signed INT8 tensor | FP32 per-token `[...,1]` |
+| `FP8_BLOCK` | E4M3 tensor | FP32 group-128 `[...,N/128]` (N divisible by 128) |
+| `MXFP4` | Packed E2M1 uint8 `[...,N/2]` | Group-32 E8M0 (even N) |
 | `MXFP8` | E4M3 tensor | Natural uint8 group-32 E8M0 `[...,ceil(N/32)]` |
 
-BF16 mode returns one tensor; all quantized modes return `(values, scales)`.
+BF16 mode returns one tensor. All quantized modes return `(values, scales)`.
 MXFP4 defaults to `reorder_scale=True`, producing uint16 M-major scales
-with logical `[M,ceil(N/64)]` or `[E,T,ceil(N/64)]` shape; this view may be
+with logical `[M,ceil(N/64)]` or `[E,T,ceil(N/64)]` shape. This view may be
 non-contiguous and should be passed directly to the matching GEMM.
 The default reordered MXFP4 mode requires rank-2 or rank-3 input.
 `reorder_scale=False` instead returns natural uint8
 `[...,ceil(N/32)]` scales. This option is only accepted for MXFP4.
-FP8-block dense scales are contiguous; masked scales use an M-major
+FP8-block dense scales are contiguous. Masked scales use an M-major
 `[E,T,N/128]` view backed by `[E,N/128,align(T,4)]` storage, with invalid
 and padding scale rows zeroed.
 
@@ -515,45 +526,38 @@ and padding scale rows zeroed.
 import deep_gemm as dg
 
 A, Q = dg.ActivationMode, dg.QuantMode
-bf16 = dg.activation_and_mul(A.SILU, Q.BF16, gate_up)
-fp8, block_scale = dg.activation_and_mul(
-    A.SILU_STEP, Q.FP8_BLOCK, gate_up, swiglu_limit=2.1, route_ids=route_ids)
+q, scale = dg.activation_and_mul(A.SILU_OAI, Q.INT8_CHANNEL, gate_up)
 masked_bf16 = dg.activation_and_mul_masked(
     A.SILU_STEP, Q.BF16, expert_gate_up, masked_m, expected_m=expected_m)
-# SiTU with gate/up softcaps; down_inv is the GEMM2 weight_inv_scale.
+
+# M890 only
+fp8, block_scale = dg.activation_and_mul(
+    A.SILU_STEP, Q.FP8_BLOCK, gate_up, swiglu_limit=2.1, route_ids=route_ids)
 q, row_scale = dg.activation_and_mul(
     A.SITU, Q.FP8_CHANNEL, gate_up, beta=4.0, linear_beta=25.0,
     weight_inv_scale=down_inv)
-# row_scale already includes down_inv and is passed directly to W4A8 GEMM2.
 ```
 
-For masked inputs use BF16 `[E,T,2*N]` and contiguous device int32
-`masked_m` of shape `[E]` through `activation_and_mul_masked`, with an
-optional `expected_m` hint. The hint only chooses the number of row slots;
-the device loops over all valid rows, including when the hint is smaller
-than the actual count. Output values are written only in valid rows.
+Masked input has shape `[E,T,2*N]`. A contiguous device int32 `masked_m`
+of shape `[E]` gives the valid row count per expert. Optional `expected_m`
+is a scheduling hint and never truncates valid rows.
+Dense input accepts optional contiguous device int32 `route_ids` with one
+entry per row. Negative IDs skip the row and leave its outputs unspecified.
 
-The dense entry point accepts optional contiguous device int32 `route_ids`
-with one entry per input row (any shape). Negative IDs skip the row; skipped
-values/scales are unspecified. IDs are checked on device on every call or graph replay.
+SiLU computes `gate * sigmoid(gate) * up`. A positive `swiglu_limit` clamps
+gate from above and up on both sides, with BF16 clamp boundaries.
+`SILU_STEP` clamps `SiLU(gate)` instead of gate. `SILU_OAI` uses the SiLU
+input clamps and computes `gate * sigmoid(activation_alpha * gate) * (up + 1)`.
+Only `SILU_OAI` accepts `activation_alpha` (default 1.702). For these three
+modes, `None` or zero disables clipping.
 
-SiLU computes `gate * sigmoid(gate) * up`. Optional positive
-`swiglu_limit` clamps gate from above and up on both sides. Clamp boundaries
-round to BF16. `SILU_STEP` instead clamps `SiLU(gate)` from above before
-multiplying by the clamped up. None or zero disables clipping in either mode.
-Activation, multiplication, amax, scale computation and
-normalization use FP32 with native PPU sigmoid. SiTU uses
-`beta*tanh(gate/beta)*sigmoid(gate)` for the gate and optionally
-`linear_beta*tanh(up/linear_beta)` for up; beta and a supplied linear_beta
-must be positive finite values.
+SiTU uses `beta*tanh(gate/beta)*sigmoid(gate)` for the gate and optionally
+`linear_beta*tanh(up/linear_beta)` for up. Required `beta` and optional
+`linear_beta` must be positive and finite.
 
-`weight_inv_scale` is only accepted for FP8-channel and multiplies the
-returned scale, leaving the quantized codes unchanged. The kernels process
-eight consecutive elements per thread and use native packed conversions
-and vector stores. Fallback paths support partial tiles and unaligned input. MXFP4/MXFP8
-share a single-warp double-buffered load pipeline; FP8-channel retains a
-whole-row amax reduction. Run `python tests/test_activation.py` for the
-standalone correctness suite.
+Quantization uses the FP32 activation directly. Only `FP8_CHANNEL` supports
+a non-unit `weight_inv_scale`, which multiplies the returned scale without
+changing the quantized values.
 
 #### DSA and AVG indexer logits
 
@@ -722,7 +726,7 @@ with `quantization` (channelwise by default). These backends require PPU1.5.
 | E4M3 x MXFP4 | `fp8_fp4_mega_moe` | `mma_type="fp8xfp4"` | SwiGLU, STEP, SwiGLU-OAI, SiTU | 64 |
 | BF16 x MXFP4 | `bf16_fp4_mega_moe` | `mma_type="bf16xfp4"` | SwiGLU, STEP, SwiGLU-OAI, SiTU | 64 |
 
-All MegaMoE backends pass FP32 GEMM1 accumulators to FP32 gated activation.
+The four backends in the table use FP32 GEMM1 accumulation and FP32 gated activation.
 Sigmoid and tanh always use the native PPU instructions, including when
 `fast_math=False`. W4A8 and channelwise FP8 round the activation result to BF16
 scratch before a separate FP32 row quantizer emits E4M3 values and one FP32
@@ -863,14 +867,11 @@ pre-dispatch quantization has no `fast_math` argument and is unchanged.
 
 ##### SM80 INT8 MegaMoE
 
-The SM80 INT8 path uses per-token activation scales and
-per-channel weight scales. GEMM1 dequantization and all supported activations
-use FP32 without gate/up or SiLU intermediate BF16 rounding. The final activation
-is rounded once to BF16 scratch before GEMM2 input quantization.
-Post-activation INT8 quantization still truncates; GEMM2 retains BF16 scatter
-and weighted combine. The activation workspace stores BF16 values.
-This intentionally differs from Legacy's intermediate BF16 rounding; correctness
-is checked against the arithmetic described above.
+On 810E, `int8_int8_mega_moe` uses per-token activation scales and
+per-channel weight scales. GEMM1 accumulates in INT32 and dequantizes to
+FP32 for gated activation. The result is rounded once to BF16 before
+per-token INT8 quantization for GEMM2. GEMM2 retains BF16 scatter and
+weighted combine.
 
 ```python
 import deep_gemm
@@ -974,7 +975,8 @@ For API compatibility with the upstream DeepGEMM, some symbols are exported by `
 - FP8xFP4 M-grouped GEMMs: `m_grouped_fp8_fp4_gemm_nt_contiguous`, `m_grouped_fp8_fp4_gemm_nn_contiguous`, `m_grouped_fp8_fp4_gemm_nt_masked`
 - `fp8_gemm_nt_skip_head_mid`
 
-In addition, the dense GEMM kernels only implement the NT layout. The `nn` / `tn` / `tt` variants (`bf16_gemm_{nn,tn,tt}`, `fp8_gemm_{nn,tn,tt}`) are exposed for naming completeness but raise an error, because non-NT layouts are not supported for performance reasons. Use the `acblaslt_gemm_{nt, nn, tn, tt}` fallback if a non-NT layout is required.
+Dense FP8 GEMM supports only NT. The `fp8_gemm_{nn,tn,tt}` entry points raise
+an error. For dense BF16, see [supported layouts by device](#normal-dense-gemms-non-grouped).
 
 #### Utilities
 

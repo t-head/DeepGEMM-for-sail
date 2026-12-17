@@ -1,6 +1,7 @@
 #pragma once
 
 #include <type_traits>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/utils.cuh>
 #include <deep_gemm/common/exception.cuh>
@@ -796,7 +797,7 @@ public:
                     const __ppu_bfloat162 total2 = __hadd2(
                         partial, reinterpret_cast<const __ppu_bfloat162&>(recv));
                     const __ppu_bfloat16 total =
-                        r_mine ? __high2bfloat16(total2) : __low2bfloat16(total2);
+                        r_mine ? DG_HIGH2BF16(total2) : DG_LOW2BF16(total2);
                     const uint32_t token = token_base + 2 * t + lane_in_quad / 2;
                     if (token < kNextN) {
                         if constexpr (kReuseAvgLogitsBase) {
@@ -839,10 +840,10 @@ public:
                     const uint32_t column = logits_kv_offset + v_offset_mine;
                     if ((lane_idx & 2) == 0 && column < output_context_cached)
                         params.logits[logits_q_offset + column] = r_mine
-                            ? __high2bfloat16(packed) : __low2bfloat16(packed);
+                            ? DG_HIGH2BF16(packed) : DG_LOW2BF16(packed);
                 } else {
-                    params.logits[logits_q_offset + logits_kv_offset + v_0_offset] = __low2bfloat16(packed);
-                    params.logits[logits_q_offset + logits_kv_offset + v_1_offset] = __high2bfloat16(packed);
+                    params.logits[logits_q_offset + logits_kv_offset + v_0_offset] = DG_LOW2BF16(packed);
+                    params.logits[logits_q_offset + logits_kv_offset + v_1_offset] = DG_HIGH2BF16(packed);
                 }
             }
         };
@@ -866,7 +867,7 @@ public:
                                  weight0, weight1, lo, hi);
                 });
                 const uint32_t value = (lane_idx & 2) ? hi : lo;
-                return __low2bfloat16(reinterpret_cast<const __ppu_bfloat162&>(value));
+                return DG_LOW2BF16(reinterpret_cast<const __ppu_bfloat162&>(value));
             } else {
                 constexpr int Transforms = 4 * size<2>(accum);
                 uint32_t converted[Transforms];
@@ -913,7 +914,7 @@ public:
                     const uint32_t peer = __shfl_xor_sync(
                         0xffffffffu, reinterpret_cast<const uint32_t&>(partial), 2);
                     const auto packed = __hadd2(partial, reinterpret_cast<const __ppu_bfloat162&>(peer));
-                    return high_column ? __high2bfloat16(packed) : __low2bfloat16(packed);
+                    return high_column ? DG_HIGH2BF16(packed) : DG_LOW2BF16(packed);
                 }
             }();
             const uint32_t column = base_column + (2 * pair + r_mine) * InstM +

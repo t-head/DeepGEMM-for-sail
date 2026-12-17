@@ -22,6 +22,9 @@ def device_version_supported(one_case):
     """
     data_type = one_case.get('data_type')
     gemm_type = one_case.get('gemm_type')
+    if (gemm_type in ('DenseGemm', 'Normal') and one_case.get('layout') in ('nn', 'tn', 'tt')
+            and get_arch_version() != 89):
+        return False, 'Transposed BF16 dense layouts require M890 (sm_89)'
     if gemm_type in ('V41fQkvLora', 'V41fWvOProj') and get_arch_version() != 89:
         return False, f'{gemm_type} requires M890 (sm_89)'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):
@@ -38,9 +41,15 @@ def device_version_supported(one_case):
         return False, 'This regression case requires M890P (sm_89)'
     if one_case.get('device') == '810e' and 'ZW810E' not in torch.cuda.get_device_name():
         return False, 'This regression case requires ZW810E'
-    if one_case.get('gemm_type') == 'Activation' or data_type in ('w4fa16_mma', 'w4fa8_mma', 'w4a8_nvfp4'):
+    if gemm_type == 'Activation':
+        arch = get_arch_version()
+        if arch not in (80, 89):
+            return False, 'Activation requires PPU1.0 or PPU1.5'
+        if arch == 80 and one_case.get('quant_mode') not in ('BF16', 'INT8_CHANNEL'):
+            return False, 'PPU1.0 activation supports only BF16 and INT8_CHANNEL'
+    if data_type in ('w4fa16_mma', 'w4fa8_mma', 'w4a8_nvfp4'):
         if get_arch_version() < 89:
-            return False, 'Activation and W4 MMA require PPU1.5 (sm_89) or later'
+            return False, 'W4 MMA requires PPU1.5 (sm_89) or later'
     if gemm_type in ('KGroupedContiguous', 'KGroupedNopad'):
         if get_arch_version() != 89 or 'M890' not in torch.cuda.get_device_name():
             return False, f'{gemm_type} currently requires Zhenwu M890P (sm_89)'

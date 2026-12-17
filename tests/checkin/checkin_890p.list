@@ -33,6 +33,34 @@ DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1,configs:[20,64,64,64,16,16,2]
 
 # --- DenseGemm / bf16 ---
+# NN reads a contiguous [K,N] weight, including partial N and K tiles.
+DenseGemm,data_type:bf16,layout:nn,m:113,n:280,k:136,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:259,n:264,k:288,accumulate:separate,graph_replays:3
+# NN dgrad can fit in one wave by widening M or N on a 39-CU M890.
+DenseGemm,data_type:bf16,layout:nn,m:600,n:4096,k:12288
+DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:675,n:4096,k:1024
+# TT transposes the A fragments, including a partial M tile and odd N.
+DenseGemm,data_type:bf16,layout:tt,m:280,n:113,k:136,pattern:pipeline
+# TN supports unpadded K and FP32 weight-gradient accumulation.
+DenseGemm,data_type:bf16_bf16_fp32,layout:tn,m:264,n:520,k:257,accumulate:alias,check_contract:1,graph_replays:3
+# Exercise adaptive WarpOnK and a TN shape whose default tile has unsupported widths.
+DenseGemm,data_type:bf16,layout:tn,m:32,n:7168,k:8192
+DenseGemm,data_type:bf16,layout:tn,m:96,n:4096,k:4096
+# Reuse the same tile across layouts, with 48-wide warps crossing 64-element planes.
+DenseGemm,data_type:bf16,layout:nn,m:197,n:211,k:257,configs:[20,192,192,64,48,48,3]
+DenseGemm,data_type:bf16,layout:tn,m:197,n:211,k:257,configs:[20,192,192,64,48,48,3]
+DenseGemm,data_type:bf16,layout:tt,m:197,n:211,k:257,configs:[20,192,192,64,48,48,3]
+# Only the K-major operand can use a 96-wide strip.
+DenseGemm,data_type:bf16,layout:nn,m:1536,n:256,k:4096,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,layout:tt,m:256,n:1536,k:7168,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16,layout:tn,m:37,n:137,k:73,accumulate:separate,pattern:rounding,c_stride:144
+DenseGemm,data_type:bf16,layout:nn,m:1,n:264,k:513
+DenseGemm,data_type:bf16_bf16_fp32,layout:tt,m:136,n:1,k:257,accumulate:alias
+DenseGemm,data_type:bf16,layout:tn,m:11,n:23,k:0,accumulate:separate
+DenseGemm,data_type:bf16,layout:tn,m:11,n:23,k:33,accumulate:separate,num_sms:4
+DenseGemm,data_type:bf16,layout:tn,m:8,n:16,k:32,output_alias:input,expect_error:output must not overlap
+DenseGemm,data_type:bf16,layout:tt,m:8,n:16,k:32,output_alias:input,expect_error:output must not overlap
+DenseGemm,data_type:bf16,layout:nn,m:32,n:96,k:256,configs:[20,32,96,64,16,32,2],expect_error:Invalid BF16 tile
 # Batch-invariant NT: small-M GEMV, warp-K reduction and a new N/K with tails.
 DenseGemm,data_type:bf16,m:1,n:2048,k:1024,batch_invariant:1,device:m890p
 DenseGemm,data_type:bf16,m:2,n:2048,k:1024,batch_invariant:1,device:m890p
@@ -81,6 +109,12 @@ DenseGemm,data_type:fp8,m:64,n:2112,k:7168,quant_type:block
 DenseGemm,data_type:fp8,m:64,n:2112,k:7168,quant_type:channel
 DenseGemm,data_type:fp8,m:2048,n:4096,k:7168
 DenseGemm,data_type:fp8,m:2048,n:4096,k:7168,quant_type:channel
+# Cute-Free FP8 PTPC small/medium-M representatives (BM=32/48/96, BN=32 BK=256, 2-stage, odd-N scalar epilogue).
+DenseGemm,data_type:fp8,m:32,n:4608,k:5120,quant_type:channel
+DenseGemm,data_type:fp8,m:48,n:1792,k:5120,quant_type:channel
+DenseGemm,data_type:fp8,m:32,n:2112,k:7168,quant_type:channel
+DenseGemm,data_type:fp8,m:17,n:65,k:256,quant_type:channel
+DenseGemm,data_type:fp8,m:96,n:5120,k:2304,quant_type:channel
 
 # --- DenseGemm / fp4 ---
 DenseGemm,data_type:fp4,m:64,n:512,k:512
@@ -241,6 +275,10 @@ MegaMhc,data_type:bf16,m:1024,hidden:4096,mode:normal,sinkhorn_iters:20,case:int
 MegaMhc,data_type:bf16,m:8192,hidden:4096,mode:normal,sinkhorn_iters:20
 MegaMhc,data_type:fp8,m:1025,hidden:7168,mode:normal,sinkhorn_iters:20,sf_layout:col,store_bf16:1
 MegaMhc,data_type:fp8,m:1025,hidden:7168,mode:normal,sinkhorn_iters:20,sf_layout:extra,shared_sf_block_m:224,store_bf16:1
+MegaMhc,data_type:fp8,m:65536,hidden:5120,mode:shifted,sinkhorn_iters:20,sf_layout:token,store_bf16:1
+MegaMhc,data_type:fp8,m:65537,hidden:5120,mode:shifted,sinkhorn_iters:20,sf_layout:token_fp4,store_bf16:1
+MegaMhc,data_type:fp8,m:131072,hidden:5120,mode:shifted,sinkhorn_iters:20,sf_layout:token_fp4,store_bf16:1
+MegaMhc,data_type:fp8,m:65536,hidden:4096,mode:normal,sinkhorn_iters:20,sf_layout:col,store_bf16:1
 
 # ============ MegaGate ============
 
@@ -518,6 +556,9 @@ MqaLogits,data_type:fp8,seq_len_q:8192,seq_len_kv:8192,num_heads:64,head_dim:128
 MqaLogits,data_type:fp4,seq_len_q:8192,seq_len_kv:8192,num_heads:64,head_dim:128
 MqaLogits,data_type:fp4,seq_len_q:2048,seq_len_kv:4096,num_heads:32,head_dim:128
 MqaLogits,data_type:fp4,seq_len_q:1024,seq_len_kv:8192,num_heads:64,head_dim:128
+# Wide 512x128 compressed FP4 DSA path (max_seqlen_k >= 8192) with Q/KV tails.
+MqaLogits,data_type:fp4,seq_len_q:257,seq_len_kv:8712,num_heads:32,head_dim:128
+MqaLogits,data_type:fp4,seq_len_q:257,seq_len_kv:8712,num_heads:64,head_dim:128
 
 # ============ PagedMqaLogits ============
 
@@ -625,6 +666,12 @@ Activation,data_type:bf16,activation:situ,quant_mode:MXFP4,reorder_scale:0
 Activation,data_type:bf16,activation:silu_step,quant_mode:BF16
 Activation,data_type:bf16,activation:silu_step,quant_mode:FP8_CHANNEL
 Activation,data_type:bf16,activation:silu_step,quant_mode:MXFP4
+Activation,data_type:bf16,activation:silu_oai,quant_mode:BF16
+Activation,data_type:bf16,activation:silu_oai,quant_mode:INT8_CHANNEL,activation_alpha:0.25
+Activation,data_type:bf16,activation:silu_oai,quant_mode:FP8_CHANNEL
+Activation,data_type:bf16,activation:silu_oai,quant_mode:FP8_BLOCK
+Activation,data_type:bf16,activation:silu_oai,quant_mode:MXFP4
+Activation,data_type:bf16,activation:silu_oai,quant_mode:MXFP8
 
 # ============ MoE align routing regression ============
 MoeAlign,data_type:bf16,case:invalid_routes

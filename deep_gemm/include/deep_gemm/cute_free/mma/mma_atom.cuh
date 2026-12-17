@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cutlass/bfloat16.h>
+#include <cutlass/float8.h>
 
 namespace deep_gemm {
 namespace mma {
@@ -97,6 +98,28 @@ struct Bf16MmaAtom {
               "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]),
               "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]),
               "f"(c[4]), "f"(c[5]), "f"(c[6]), "f"(c[7]));
+#endif
+  }
+};
+
+/// 16x16x32 FP8 (E4M3) MMA (PPU 1.5 tc02); shares Tc02Mma16x16x16CLayout.
+struct Fp8MmaAtom {
+  using CLayout = Tc02Mma16x16x16CLayout;
+  static constexpr int kMmaM = CLayout::kMmaM, kMmaN = CLayout::kMmaN, kMmaK = 32;
+  static constexpr int kAccumPerThread = CLayout::kAccumPerThread, kFragA = 4, kFragB = 4;
+  using ElementA = cutlass::float_e4m3_t;
+  using ElementB = cutlass::float_e4m3_t;
+  using AccumType = float;
+
+  static __device__ __forceinline__ void mma(
+      float (&d)[8], uint32_t const (&a)[4], uint32_t const (&b)[4], float const (&c)[8]) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    asm volatile(
+        "ppu.tc02.mma.sync.aligned.m16n16k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, {%12,%13,%14,%15}, {%16,%17,%18,%19,%20,%21,%22,%23};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]), "=f"(d[7])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(b[2]), "r"(b[3]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]), "f"(c[4]), "f"(c[5]), "f"(c[6]), "f"(c[7]));
 #endif
   }
 };

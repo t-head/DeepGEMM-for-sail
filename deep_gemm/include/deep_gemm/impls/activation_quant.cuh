@@ -4,18 +4,20 @@
 #include <cutlass/bfloat16.h>
 #include <cutlass/float8.h>
 #include <math.h>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/impls/activation_arguments.hpp>
 #include <deep_gemm/tix/cp_async.cuh>
 #include <deep_gemm/tix/utils.cuh>
 
 namespace deep_gemm {
-template<bool Clamp, bool Step = false>
-__device__ __forceinline__ float silu_and_mul_value(float gate, float up, float limit) {
+template<bool Clamp, bool Step, bool OAI>
+__device__ __forceinline__ float silu_and_mul_value(float gate, float up, float limit, float alpha) {
     if constexpr (Clamp) {
         const float bound = float(cutlass::bfloat16_t(limit));
         if constexpr (!Step) gate = fminf(gate, bound);
         up = fminf(fmaxf(up, -bound), bound);
     }
+    if constexpr (OAI) return gate * __ppu_sgmdf(alpha * gate) * (up + 1.0f);
     float activated = gate * __ppu_sgmdf(gate);
     if constexpr (Clamp && Step) activated = fminf(activated, float(cutlass::bfloat16_t(limit)));
     return activated * up;
@@ -61,7 +63,7 @@ __device__ __forceinline__ void activation_pack_fp8_eight(const float* values, f
 }
 
 // BF16 and group128 FP8 use one warp per 256 columns, eight elements per thread.
-template<int N, bool FP8Block, bool Situ, bool Masked, bool Clamp, bool VectorLoads, bool RouteMasked, bool Step>
+template<int N, bool FP8Block, bool Situ, bool Masked, bool Clamp, bool VectorLoads, bool RouteMasked, bool Step, bool OAI>
 __device__ void activation_tiled(const ActivationParams& p) {
     constexpr int Tiles = (N + 255) / 256;
     constexpr int Groups = N / 128;
@@ -90,9 +92,12 @@ __device__ void activation_tiled(const ActivationParams& p) {
         }
         alignas(16) cutlass::bfloat16_t gate[8], up[8];
         activation_load_eight<N, VectorLoads>(static_cast<const cutlass::bfloat16_t*>(p.input), row, col, gate, up);
+        // PPU1.0 uses the row kernel's scalar clamp with a BF16-rounded limit.
+#if __HGGC_ARCH__ >= 150
+        constexpr bool ScalarClamp = Clamp && Step;
         if constexpr (Clamp && !Situ) {
-            const auto hi = __float2bfloat162_rn(p.limit);
-            const auto lo = __float2bfloat162_rn(-p.limit);
+            const auto hi = DG_FLOAT2BF162_RN(p.limit);
+            const auto lo = DG_FLOAT2BF162_RN(-p.limit);
             auto* gp = reinterpret_cast<__ppu_bfloat162*>(gate);
             auto* upv = reinterpret_cast<__ppu_bfloat162*>(up);
             #pragma unroll
@@ -101,12 +106,16 @@ __device__ void activation_tiled(const ActivationParams& p) {
                 upv[j] = __hmin2(__hmax2(upv[j],lo),hi);
             }
         }
+#else
+        constexpr bool ScalarClamp = Clamp;
+#endif
         float values[8];
         float maximum = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             values[i] = Situ ? situ_and_mul_value(float(gate[i]), float(up[i]), p.beta, p.linear_beta)
-                             : silu_and_mul_value<Clamp && Step, Step>(float(gate[i]), float(up[i]), p.limit);
+                             : silu_and_mul_value<ScalarClamp, Step, OAI>(
+                                   float(gate[i]), float(up[i]), p.limit, p.alpha);
             if constexpr (FP8Block) maximum = fmaxf(maximum, fabsf(values[i]));
         }
         if constexpr (FP8Block) {
@@ -142,7 +151,7 @@ __device__ void activation_tiled(const ActivationParams& p) {
 
 namespace deep_gemm {
 // FP32 activations are rounded once when stored to the BF16 scratch.
-// Quantize each complete row with truncation; input dispatch uses nearest-even.
+// Round each scaled activation to nearest-even, matching input dispatch.
 template <int Intermediate, int Threads = 256, bool WarpRows = false>
 __device__ __forceinline__ void int8_quant_activated(
         const __ppu_bfloat16* input, int8_t* output, float* scales, const uint32_t* rows) {
@@ -165,7 +174,7 @@ __device__ __forceinline__ void int8_quant_activated(
             const auto* source = WarpRows ? reinterpret_cast<const __ppu_bfloat16*>(&packed) : input + offset;
             #pragma unroll
             for (int j = 0; j < Vector; ++j) {
-                values[i * Vector + j] = __bfloat162float(source[j]);
+                values[i * Vector + j] = static_cast<float>(source[j]);
                 amax = fmaxf(amax, fabsf(values[i * Vector + j]));
             }
         }
@@ -176,7 +185,8 @@ __device__ __forceinline__ void int8_quant_activated(
         } else {
             amax = tix::block_reduce_max<Threads>(amax, warp_max, 1.0e-10f);
         }
-        const float scale = amax / 127.0f;
+        const float scale = amax * (1.0f / 127.0f);
+        const float inverse = __fdividef(127.0f, amax);
         if (lane == 0) scales[row] = scale;
         #pragma unroll
         for (int i = 0; i < Intermediate / (RowThreads * Vector); ++i) {
@@ -185,8 +195,7 @@ __device__ __forceinline__ void int8_quant_activated(
             auto* target = WarpRows ? reinterpret_cast<int8_t*>(&packed) : output + offset;
             #pragma unroll
             for (int j = 0; j < Vector; ++j) {
-                const float quantized = values[i * Vector + j] / scale;
-                target[j] = static_cast<int8_t>(fminf(127.0f, fmaxf(-128.0f, quantized)));
+                target[j] = __ppu_float2char_rn(values[i * Vector + j] * inverse);
             }
             if constexpr (WarpRows) *reinterpret_cast<uint2*>(output + offset) = packed;
         }
@@ -199,10 +208,10 @@ __device__ __forceinline__ void int8_quant_activated(
 
 namespace deep_gemm {
 // One CTA per row, eight consecutive columns per thread and work round.
-template<int N, int Threads, bool Situ = false, bool Clamp = false, bool Step = false>
-__device__ void activation_fp8_channel_impl(const cutlass::bfloat16_t* input,
-                                  cutlass::float_e4m3_t* output, float* scales,
-                                  float weight_inv_scale, float limit, int64_t row, float beta = 1.0f, float linear_beta = 0.0f) {
+template<int N, int Threads, bool Situ, bool Clamp, bool Step, bool OAI, bool Int8>
+__device__ void activation_channel_impl(const cutlass::bfloat16_t* input,
+                                  void* output, float* scales,
+                                  float weight_inv_scale, float limit, int64_t row, float beta, float linear_beta, float alpha) {
     constexpr int Rounds = (N + Threads * 8 - 1) / (Threads * 8);
     constexpr int Warps = Threads / 32;
     const int tid = threadIdx.x;
@@ -216,7 +225,7 @@ __device__ void activation_fp8_channel_impl(const cutlass::bfloat16_t* input,
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const float value = Situ ? situ_and_mul_value(float(gate[i]), float(up[i]), beta, linear_beta)
-                                     : silu_and_mul_value<Clamp, Step>(float(gate[i]), float(up[i]), limit);
+                                     : silu_and_mul_value<Clamp, Step, OAI>(float(gate[i]), float(up[i]), limit, alpha);
             values[r][i] = value;
             maximum = fmaxf(maximum, fabsf(value));
         }
@@ -239,14 +248,25 @@ __device__ void activation_fp8_channel_impl(const cutlass::bfloat16_t* input,
         maximum = warp_max[0];
     }
     const float amax = fmaxf(maximum, 1e-10f);
-    const float scale = amax * (1.0f / 448.0f);
-    const float inverse = __fdividef(448.0f, amax);
-    if (tid == 0) scales[row] = scale * weight_inv_scale;
+    constexpr float QuantMax = Int8 ? 127.0f : 448.0f;
+    const float scale = amax * (1.0f / QuantMax);
+    const float inverse = __fdividef(QuantMax, amax);
+    if (tid == 0) scales[row] = Int8 ? scale : scale * weight_inv_scale;
     #pragma unroll
     for (int r = 0; r < Rounds; ++r) {
         const int col = (r * Threads + tid) * 8;
         alignas(8) uint16_t packed[4];
-        activation_pack_fp8_eight(values[r], inverse, packed);
+        if constexpr (Int8) {
+            // For finite activations, the row amax bounds rounded codes to [-127, 127].
+            auto* codes = reinterpret_cast<int8_t*>(packed);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float q = values[r][i] * inverse;
+                codes[i] = __ppu_float2char_rn(q);
+            }
+        } else {
+            activation_pack_fp8_eight(values[r], inverse, packed);
+        }
         auto* dst = reinterpret_cast<uint8_t*>(output) + row * N + col;
         if constexpr (N % 8 == 0) {
             if (col < N) *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(packed);
@@ -269,10 +289,12 @@ __device__ __forceinline__ uint32_t pack_eight(const float* q) {
     return uint32_t(b[0]) | (uint32_t(b[1]) << 8) | (uint32_t(b[2]) << 16) | (uint32_t(b[3]) << 24);
 }
 
-template<int N, bool Reordered, bool Masked, bool Clamp, bool VectorLoads, bool Situ, bool FP8, bool RouteMasked, bool Step>
+template<int N, bool Reordered, bool Masked, bool Clamp, bool VectorLoads, bool Situ, bool FP8, bool RouteMasked, bool Step, bool OAI>
 __device__ void run(const cutlass::bfloat16_t* input, void* output, uint8_t* scales,
                    int rows_per_batch, const int32_t* masked_m, int row_slots,
-                   float limit, float beta, float linear_beta) {
+                   float limit, float beta, float linear_beta, float alpha) {
+    // The host pass and PPU1.0 SDK lack the packed BF16 builtins used by MX.
+#if __HGGC_ARCH__ >= 150
     constexpr int Groups = (N + 31) / 32;
     constexpr int Pairs = (Groups + 1) / 2;
     constexpr int HiddenBlocks = (N + 255) / 256;
@@ -299,8 +321,8 @@ __device__ void run(const cutlass::bfloat16_t* input, void* output, uint8_t* sca
             } else {
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    gate_smem[stage][tid][i] = col+i < N ? row[col+i] : __float2bfloat16_rn(0);
-                    up_smem[stage][tid][i] = col+i < N ? row[N+col+i] : __float2bfloat16_rn(0);
+                    gate_smem[stage][tid][i] = col+i < N ? row[col+i] : DG_FLOAT2BF16_RN(0);
+                    up_smem[stage][tid][i] = col+i < N ? row[N+col+i] : DG_FLOAT2BF16_RN(0);
                 }
             }
         }
@@ -325,21 +347,21 @@ __device__ void run(const cutlass::bfloat16_t* input, void* output, uint8_t* sca
         for (int i = 0; i < 4; ++i) {
             auto gate = gates[i], up = ups[i];
             if constexpr (Clamp && !Situ) {
-                const auto hi = __float2bfloat162_rn(limit);
-                const auto lo = __float2bfloat162_rn(-limit);
+                const auto hi = DG_FLOAT2BF162_RN(limit);
+                const auto lo = DG_FLOAT2BF162_RN(-limit);
                 if constexpr (!Step) gate = __hmin2(gate,hi);
                 up = __hmin2(__hmax2(up,lo),hi);
             }
-            const float g0 = __bfloat162float(__low2bfloat16(gate));
-            const float g1 = __bfloat162float(__high2bfloat16(gate));
-            const float u0 = __bfloat162float(__low2bfloat16(up));
-            const float u1 = __bfloat162float(__high2bfloat16(up));
+            const float g0 = DG_BF162FLOAT(DG_LOW2BF16(gate));
+            const float g1 = DG_BF162FLOAT(DG_HIGH2BF16(gate));
+            const float u0 = DG_BF162FLOAT(DG_LOW2BF16(up));
+            const float u1 = DG_BF162FLOAT(DG_HIGH2BF16(up));
             if constexpr (Situ) {
                 fp32[2*i] = situ_and_mul_value(g0,u0,beta,linear_beta);
                 fp32[2*i+1] = situ_and_mul_value(g1,u1,beta,linear_beta);
             } else {
-                fp32[2*i] = silu_and_mul_value<Clamp && Step, Step>(g0,u0,limit);
-                fp32[2*i+1] = silu_and_mul_value<Clamp && Step, Step>(g1,u1,limit);
+                fp32[2*i] = silu_and_mul_value<Clamp && Step, Step, OAI>(g0,u0,limit,alpha);
+                fp32[2*i+1] = silu_and_mul_value<Clamp && Step, Step, OAI>(g1,u1,limit,alpha);
             }
             maximum = fmaxf(maximum,fmaxf(fabsf(fp32[2*i]),fabsf(fp32[2*i+1])));
         }
@@ -401,27 +423,28 @@ __device__ void run(const cutlass::bfloat16_t* input, void* output, uint8_t* sca
         compute_stage=1-compute_stage;
     }
     if constexpr (VectorLoads) deep_gemm::tix::LdgStsGroupWait<0>();
+#elif defined(__HGGC_ARCH__)
+    static_assert(N == 0, "MX activation requires PPU1.5");
+#endif
 }
 } // namespace deep_gemm::activation_mx
 
 namespace deep_gemm {
-template<int N, QuantMode Mode, bool Situ, bool Clamp, bool Step>
+template<int N, QuantMode Mode, bool Situ, bool Clamp, bool Step, bool OAI>
 __device__ __forceinline__ void activation_quant_row(const ActivationParams& p, int64_t row) {
     const auto* input = static_cast<const cutlass::bfloat16_t*>(p.input);
-    if constexpr (Mode == QuantMode::FP8_CHANNEL)
-        activation_fp8_channel_impl<N, activation_fp8_channel_threads(N), Situ, Clamp, Step>(input, static_cast<cutlass::float_e4m3_t*>(p.output),
-            static_cast<float*>(p.scales), p.weight_inv_scale, p.limit, row, p.beta, p.linear_beta);
-
+    activation_channel_impl<N, activation_channel_threads(N), Situ, Clamp, Step, OAI, Mode == QuantMode::INT8_CHANNEL>(
+        input, p.output, static_cast<float*>(p.scales), p.weight_inv_scale, p.limit, row, p.beta, p.linear_beta, p.alpha);
 }
 
-template<int N, QuantMode Mode, bool Situ, bool Masked, bool Reordered, bool Clamp, bool VectorLoads, bool RouteMasked, bool Step>
+template<int N, QuantMode Mode, bool Situ, bool Masked, bool Reordered, bool Clamp, bool VectorLoads, bool RouteMasked, bool Step, bool OAI>
 __device__ void activation_quant(const ActivationParams& p) {
     if constexpr (Mode == QuantMode::BF16 || Mode == QuantMode::FP8_BLOCK) {
-        activation_tiled<N, Mode == QuantMode::FP8_BLOCK, Situ, Masked, Clamp, VectorLoads, RouteMasked, Step>(p);
+        activation_tiled<N, Mode == QuantMode::FP8_BLOCK, Situ, Masked, Clamp, VectorLoads, RouteMasked, Step, OAI>(p);
     } else if constexpr (Mode == QuantMode::MXFP4 || Mode == QuantMode::MXFP8) {
-        activation_mx::run<N, Reordered, Masked, Clamp, VectorLoads, Situ, Mode == QuantMode::MXFP8, RouteMasked, Step>(
+        activation_mx::run<N, Reordered, Masked, Clamp, VectorLoads, Situ, Mode == QuantMode::MXFP8, RouteMasked, Step, OAI>(
             static_cast<const cutlass::bfloat16_t*>(p.input), p.output, static_cast<uint8_t*>(p.scales),
-            p.rows_per_batch, p.masked_m, p.row_slots, p.limit, p.beta, p.linear_beta);
+            p.rows_per_batch, p.masked_m, p.row_slots, p.limit, p.beta, p.linear_beta, p.alpha);
     } else {
         const int work = blockIdx.x;
         if constexpr (Masked) {
@@ -430,14 +453,14 @@ __device__ void activation_quant(const ActivationParams& p) {
             const int valid = p.masked_m[expert];
             for (int64_t local_row = slot; local_row < valid; local_row += p.row_slots) {
                 const int64_t row = int64_t(expert) * p.rows_per_batch + local_row;
-                activation_quant_row<N, Mode, Situ, Clamp, Step>(p, row);
-                if constexpr (Mode == QuantMode::FP8_CHANNEL) __syncthreads();
+                activation_quant_row<N, Mode, Situ, Clamp, Step, OAI>(p, row);
+                __syncthreads();
             }
         } else {
             if constexpr (RouteMasked) {
                 if (p.masked_m[work] < 0) return;
             }
-            activation_quant_row<N, Mode, Situ, Clamp, Step>(p, work);
+            activation_quant_row<N, Mode, Situ, Clamp, Step, OAI>(p, work);
         }
     }
 }

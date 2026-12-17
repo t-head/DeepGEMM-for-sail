@@ -23,6 +23,7 @@
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/batch_gemm_args.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
+#include "fp8_dense_cute_free_runtime.hpp"
 
 using namespace deep_gemm_int8;
 namespace deep_gemm {
@@ -688,12 +689,21 @@ using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool,
 static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
                                      const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                      const torch::Tensor& out, const int& m, const int& n, const int& k,
-                                     std::optional<ConfigTuple> configs = std::nullopt) {
+                                     std::optional<ConfigTuple> configs = std::nullopt,
+                                     bool has_c = false) {
     TORCH_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous");
     if (m == 0) {
         return;
     }
     int num_sms = get_num_sms();
+
+    if (is_ppu1v5_device() && !configs.has_value() && !has_c &&
+        lhs.scalar_type() == torch::kFloat8_e4m3fn &&
+        !deep_gemm_lut::get_runtime_config(
+            m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value() &&
+        try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
+        return;
+    }
 
     WorkConfigTuple selected_config;
     if (configs.has_value()) {
@@ -891,7 +901,8 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
                       const torch::Tensor& rhs_scales, const torch::Tensor& out, const int& m, const int& n,
-                      const int& k, std::optional<ConfigTuple> configs = std::nullopt) {
-    gemm_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, configs);
+                      const int& k, std::optional<ConfigTuple> configs = std::nullopt,
+                      bool has_c = false) {
+    gemm_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, configs, has_c);
 }
 } // namespace deep_gemm

@@ -230,36 +230,51 @@ def test_mqa_compressed_boundaries():
 def test_fp4_mqa_compressed_boundaries():
     if not is_ppu1v5_device():
         return
-    starts, ends = _compressed_mqa_windows()
-    # H32 uses eight query rows per CTA. Keep their common KV interior nonempty.
-    starts[4:4] = [11, 6, 13, 2]
-    ends[4:4] = [1028, 1026, 1030, 1029]
-    nq, nk, dim = len(starts), max(ends), 128
-    ks = torch.tensor(starts, device='cuda', dtype=torch.int32)
-    ke = torch.tensor(ends, device='cuda', dtype=torch.int32)
-    for heads in (32, 64):
-        q = torch.randn(nq * heads, dim, device='cuda', dtype=torch.bfloat16)
-        k = torch.randn(nk, dim, device='cuda', dtype=torch.bfloat16)
-        qp, qs = per_token_cast_to_fp4(q, use_ue8m0=True, gran_k=32,
-                                       use_packed_ue8m0=True)
-        kp, sf = per_token_cast_to_fp4(k, use_ue8m0=True, gran_k=32,
-                                       use_packed_ue8m0=True)
-        qr = cast_back_from_fp4(qp, qs, gran_k=32, use_packed_ue8m0=True)
-        kr = cast_back_from_fp4(kp, sf, gran_k=32, use_packed_ue8m0=True)
-        weights = torch.randn(nq, heads, device='cuda', dtype=torch.bfloat16)
-        logits = deep_gemm.fp8_fp4_mqa_logits(
-            (qp.view(nq, heads, dim // 2), qs.view(nq, heads)),
-            (kp, sf.view(nk)), weights, ks, ke, nk)
-        reference = (torch.einsum('qhd,kd->qhk', qr.float().view(nq, heads, dim),
-                                  kr.float()).relu() * weights.float()[:, :, None]).sum(1)
-        actual = torch.cat([logits[i, :end - start]
-                            for i, (start, end) in enumerate(zip(starts, ends))])
-        expected = torch.cat([reference[i, start:end]
-                              for i, (start, end) in enumerate(zip(starts, ends))])
-        assert torch.isfinite(actual).all()
-        diff = calc_diff(actual, expected)
-        assert diff < 1e-3, (heads, diff)
-    print('PASS: FP4 compressed MQA interior, boundaries and Q tail')
+    torch.manual_seed(0)
+    base_starts, base_ends = _compressed_mqa_windows()
+    # H32 uses 8 rows (256x256) or 16 rows (512x128) per CTA; keep interior nonempty + Q tail.
+    base_starts[4:4] = [11, 6, 13, 2]
+    base_ends[4:4] = [1028, 1026, 1030, 1029]
+    wide_starts = [3, 7, 5, 9, 11, 6, 13, 2, 0, 63, 64, 65, 511, 512, 8191, 8192, 1023, 1024, 8189]
+    wide_ends = [8705, 8709, 8710, 8707, 8708, 8706, 8710, 8709, 0, 64, 65, 8257, 512, 8448, 8711, 8711, 1024, 1031, 8711]
+    for label, starts, ends in (('short', base_starts, base_ends), ('wide', wide_starts, wide_ends)):
+        nq, nk, dim = len(starts), max(ends), 128
+        ks = torch.tensor(starts, device='cuda', dtype=torch.int32)
+        ke = torch.tensor(ends, device='cuda', dtype=torch.int32)
+        valid = torch.arange(nk, device='cuda')[None, :] < (ke - ks)[:, None]
+        for heads in (32, 64):
+            q = torch.randn(nq * heads, dim, device='cuda', dtype=torch.bfloat16)
+            k = torch.randn(nk, dim, device='cuda', dtype=torch.bfloat16)
+            qp, qs = per_token_cast_to_fp4(q, use_ue8m0=True, gran_k=32,
+                                           use_packed_ue8m0=True)
+            kp, sf = per_token_cast_to_fp4(k, use_ue8m0=True, gran_k=32,
+                                           use_packed_ue8m0=True)
+            qr = cast_back_from_fp4(qp, qs, gran_k=32, use_packed_ue8m0=True)
+            kr = cast_back_from_fp4(kp, sf, gran_k=32, use_packed_ue8m0=True)
+            weights = torch.randn(nq, heads, device='cuda', dtype=torch.bfloat16)
+            deterministic = torch.are_deterministic_algorithms_enabled()
+            warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+            fill = torch.utils.deterministic.fill_uninitialized_memory
+            try:
+                torch.use_deterministic_algorithms(True)
+                torch.utils.deterministic.fill_uninitialized_memory = True
+                logits = deep_gemm.fp8_fp4_mqa_logits(
+                    (qp.view(nq, heads, dim // 2), qs.view(nq, heads)),
+                    (kp, sf.view(nk)), weights, ks, ke, nk)
+            finally:
+                torch.utils.deterministic.fill_uninitialized_memory = fill
+                torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+            reference = (torch.einsum('qhd,kd->qhk', qr.float().view(nq, heads, dim),
+                                      kr.float()).relu() * weights.float()[:, :, None]).sum(1)
+            actual = torch.cat([logits[i, :end - start]
+                                for i, (start, end) in enumerate(zip(starts, ends))])
+            expected = torch.cat([reference[i, start:end]
+                                  for i, (start, end) in enumerate(zip(starts, ends))])
+            assert torch.isnan(logits[~valid]).all(), (label, heads)
+            assert torch.isfinite(actual).all(), (label, heads)
+            diff = calc_diff(actual, expected)
+            assert diff < 1e-3, (label, heads, diff)
+    print('PASS: FP4 compressed MQA short & wide (512x128) interior, boundaries and Q tail')
 
 
 def _check_paged_metadata_scan():

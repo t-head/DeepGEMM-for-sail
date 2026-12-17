@@ -6,8 +6,11 @@
 #include "../jit_kernels/impls/activation_quant.hpp"
 
 namespace deep_gemm::activation {
-static std::pair<int64_t, int64_t> check_input(const torch::Tensor& input, float swiglu_limit) {
-    DG_HOST_ASSERT(is_ppu1v5_device());
+static std::pair<int64_t, int64_t> check_input(const torch::Tensor& input, float swiglu_limit, QuantMode mode) {
+    const auto arch = get_ppu_arch();
+    TORCH_CHECK(arch == AC_PPU0015 || (arch == AC_PPU0010 &&
+                (mode == QuantMode::BF16 || mode == QuantMode::INT8_CHANNEL)),
+                "standalone activation supports only BF16 and INT8_CHANNEL on PPU1.0");
     TORCH_CHECK(input.is_cuda() && input.is_contiguous() && input.scalar_type() == torch::kBFloat16,
                 "activation input must be contiguous BF16 on a PPU device");
     TORCH_CHECK(input.dim() >= 2 && input.size(-1) > 0 && input.size(-1) % 2 == 0,
@@ -61,7 +64,7 @@ static py::object dispatch_activation(
     TORCH_CHECK(mode == QuantMode::MXFP4 || !reorder_scale,
                 "reorder_scale is only supported for MXFP4");
     auto mask = masked_m ? check_mask(input, *masked_m, expected_m) : ActivationMaskArgs{};
-    const auto [n, rows] = check_input(input, limit);
+    const auto [n, rows] = check_input(input, limit, mode);
     check_route_ids(input, rows, route_ids, mask);
     if (mode == QuantMode::FP8_CHANNEL)
         TORCH_CHECK(std::isfinite(inverse) && inverse > 0, "inverse scale must be finite and positive");
@@ -76,7 +79,8 @@ static py::object dispatch_activation(
         case QuantMode::BF16:
             return py::cast(run_activation(input, n, rows, limit, mask, softcap));
         case QuantMode::FP8_CHANNEL:
-            return py::cast(run_activation_fp8_channel(input, n, rows, limit, inverse, mask, softcap));
+        case QuantMode::INT8_CHANNEL:
+            return py::cast(run_activation_channel(mode, input, n, rows, limit, inverse, mask, softcap));
         case QuantMode::MXFP4:
             return py::cast(run_activation_mxfp4(input, n, rows, limit, reorder_scale.value_or(true), mask, softcap));
         case QuantMode::FP8_BLOCK:
@@ -92,15 +96,21 @@ static py::object dispatch_activation_mode(ActivationMode activation_mode, Quant
         const torch::Tensor& input, const std::optional<torch::Tensor>& mask,
         const std::optional<int>& hint, const std::optional<float>& limit,
         const std::optional<float>& beta, const std::optional<float>& linear_beta,
-        float inverse, const std::optional<bool>& reorder,
+        float inverse, const std::optional<bool>& reorder, const std::optional<float>& alpha,
         const std::optional<torch::Tensor>& route_ids = std::nullopt) {
     ActivationSoftcapArgs activation;
+    if (alpha) {
+        TORCH_CHECK(activation_mode == ActivationMode::SILU_OAI && std::isfinite(*alpha) && *alpha > 0,
+                    "activation_alpha must be finite and positive and is only supported for SILU_OAI");
+        activation.alpha = *alpha;
+    }
     if (activation_mode == ActivationMode::SITU) {
-        TORCH_CHECK(!limit, "swiglu_limit is only supported for SILU and SILU_STEP");
+        TORCH_CHECK(!limit, "swiglu_limit is not supported for SITU");
         TORCH_CHECK(beta.has_value(), "SITU requires beta");
         activation = check_softcap(*beta, linear_beta);
     } else {
-        TORCH_CHECK(activation_mode == ActivationMode::SILU || activation_mode == ActivationMode::SILU_STEP,
+        TORCH_CHECK(activation_mode == ActivationMode::SILU || activation_mode == ActivationMode::SILU_STEP ||
+                    activation_mode == ActivationMode::SILU_OAI,
                     "unsupported activation mode");
         TORCH_CHECK(!beta && !linear_beta, "beta and linear_beta are only supported for SITU");
         activation.mode = activation_mode;
@@ -112,42 +122,44 @@ static void register_apis(pybind11::module_& m) {
     py::enum_<ActivationMode>(m, "ActivationMode")
         .value("SILU", ActivationMode::SILU)
         .value("SITU", ActivationMode::SITU)
-        .value("SILU_STEP", ActivationMode::SILU_STEP);
+        .value("SILU_STEP", ActivationMode::SILU_STEP)
+        .value("SILU_OAI", ActivationMode::SILU_OAI);
     py::enum_<QuantMode>(m, "QuantMode")
         .value("BF16", QuantMode::BF16)
         .value("FP8_CHANNEL", QuantMode::FP8_CHANNEL)
         .value("MXFP4", QuantMode::MXFP4)
         .value("MXFP8", QuantMode::MXFP8)
-        .value("FP8_BLOCK", QuantMode::FP8_BLOCK);
+        .value("FP8_BLOCK", QuantMode::FP8_BLOCK)
+        .value("INT8_CHANNEL", QuantMode::INT8_CHANNEL);
     using Hint = std::optional<int>;
     using Limit = std::optional<float>;
     using Reorder = std::optional<bool>;
     const char* doc =
-        "Activation(gate)*up with SILU, SITU or SILU_STEP. BF16 returns a tensor; other modes return (values, scales). "
+        "SILU_OAI computes gate*sigmoid(activation_alpha*gate)*(up+1), default alpha 1.702. BF16 returns a tensor; other modes return (values, scales). "
         "SILU clamps gate before SiLU; SILU_STEP clamps after SiLU. None or zero swiglu_limit disables clipping. "
-        "SITU requires beta; linear_beta=None leaves up uncapped. QuantMode selects BF16, FP8_CHANNEL, MXFP4, MXFP8 or FP8_BLOCK. "
+        "SITU requires beta; linear_beta=None leaves up uncapped. QuantMode selects BF16, FP8_CHANNEL, MXFP4, MXFP8, FP8_BLOCK or INT8_CHANNEL (per-token FP32 scale, nearest-even). "
         "MXFP4 reorder_scale defaults to true (PPU1.5 uint16 M-major); false returns raw uint8 scales. "
         "The dense entry point accepts optional contiguous int32 route_ids and skips negative rows; skipped values/scales are unspecified.";
     m.def("activation_and_mul", [](ActivationMode activation_mode, QuantMode quant_mode,
             const torch::Tensor& input, Limit limit, Limit beta, Limit linear_beta,
-            float inverse, Reorder reorder,
+            float inverse, Reorder reorder, Limit alpha,
             std::optional<torch::Tensor> route_ids) {
         return dispatch_activation_mode(activation_mode, quant_mode, input, std::nullopt, std::nullopt,
-                                        limit, beta, linear_beta, inverse, reorder, route_ids);
+                                        limit, beta, linear_beta, inverse, reorder, alpha, route_ids);
     }, py::arg("activation_mode"), py::arg("quant_mode"), py::arg("input"), py::kw_only(),
        py::arg("swiglu_limit") = std::nullopt, py::arg("beta") = std::nullopt,
        py::arg("linear_beta") = std::nullopt, py::arg("weight_inv_scale") = 1.0f,
-       py::arg("reorder_scale") = std::nullopt,
+       py::arg("reorder_scale") = std::nullopt, py::arg("activation_alpha") = std::nullopt,
        py::arg("route_ids") = std::nullopt,
        doc);
     m.def("activation_and_mul_masked", [](ActivationMode activation_mode, QuantMode quant_mode,
             const torch::Tensor& input, const torch::Tensor& masked_m, Hint expected_m,
-            Limit limit, Limit beta, Limit linear_beta, float inverse, Reorder reorder) {
+            Limit limit, Limit beta, Limit linear_beta, float inverse, Reorder reorder, Limit alpha) {
         return dispatch_activation_mode(activation_mode, quant_mode, input, masked_m, expected_m,
-                                        limit, beta, linear_beta, inverse, reorder);
+                                        limit, beta, linear_beta, inverse, reorder, alpha);
     }, py::arg("activation_mode"), py::arg("quant_mode"), py::arg("input"), py::arg("masked_m"), py::kw_only(),
        py::arg("expected_m") = std::nullopt, py::arg("swiglu_limit") = std::nullopt,
        py::arg("beta") = std::nullopt, py::arg("linear_beta") = std::nullopt,
-       py::arg("weight_inv_scale") = 1.0f, py::arg("reorder_scale") = std::nullopt, doc);
+       py::arg("weight_inv_scale") = 1.0f, py::arg("reorder_scale") = std::nullopt, py::arg("activation_alpha") = std::nullopt, doc);
 }
 } // namespace deep_gemm::activation
