@@ -1029,7 +1029,8 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
 
 static void k_grouped_bf16_gemm_tn_nopad(
     const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
-    const torch::Tensor& grouped_layout, const std::optional<torch::Tensor>& c) {
+    const torch::Tensor& grouped_layout, const std::optional<torch::Tensor>& c,
+    const std::optional<torch::Tensor>& d_ptrs) {
     DG_HOST_ASSERT(a.is_cuda() and a.dim() == 2);
     DG_HOST_ASSERT(b.is_cuda() and b.dim() == 2);
     DG_HOST_ASSERT(d.is_cuda() and d.dim() == 3);
@@ -1045,10 +1046,19 @@ static void k_grouped_bf16_gemm_tn_nopad(
     check_k_grouped_layout(grouped_layout, num_groups);
     TORCH_CHECK(m > 0 && n > 0 && m % 8 == 0 && n % 8 == 0,
                 "no-pad K requires positive M and N divisible by 8");
-    DG_HOST_ASSERT(a.is_contiguous() and b.is_contiguous() and d.is_contiguous());
+    DG_HOST_ASSERT(a.is_contiguous() and b.is_contiguous() and (d_ptrs || d.is_contiguous()));
     DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16 and b.scalar_type() == torch::kBFloat16);
     const bool bf16_overwrite = d.scalar_type() == torch::kBFloat16;
-    if (bf16_overwrite) {
+    if (d_ptrs) {
+        TORCH_CHECK(!c && d.scalar_type() == torch::kFloat,
+                    "no-pad K d_ptrs requires an FP32 shape descriptor and c=None");
+        TORCH_CHECK(d_ptrs->device() == a.device() && d_ptrs->scalar_type() == torch::kInt64 &&
+                        d_ptrs->dim() == 1 && d_ptrs->numel() == num_groups &&
+                        d_ptrs->is_contiguous() && !d_ptrs->is_neg(),
+                    "no-pad K d_ptrs must be a contiguous device int64 vector with one pointer per group");
+        TORCH_CHECK(m % 64 == 0 && n % 64 == 0 && d.numel() <= max_size,
+                    "no-pad K d_ptrs requires M and N divisible by 64 and a bounded output size");
+    } else if (bf16_overwrite) {
         TORCH_CHECK(!c, "no-pad K BF16 overwrite requires c=None");
         TORCH_CHECK(m % 64 == 0 && n % 64 == 0 && d.numel() <= max_size,
                     "no-pad K BF16 overwrite requires M and N divisible by 64 and a bounded output size");
@@ -1070,7 +1080,7 @@ static void k_grouped_bf16_gemm_tn_nopad(
         const auto src = reinterpret_cast<uintptr_t>(input.data_ptr());
         return dst < src ? src - dst < d.nbytes() : dst - src < input.nbytes();
     };
-    TORCH_CHECK(!overlaps_output(a) && !overlaps_output(b) && !overlaps_output(grouped_layout),
+    TORCH_CHECK(d_ptrs || (!overlaps_output(a) && !overlaps_output(b) && !overlaps_output(grouped_layout)),
                 "no-pad K output must be disjoint from A, B and the prefix sums");
     TORCH_CHECK(!c || d.data_ptr() == c->data_ptr() || !overlaps_output(*c),
                 "no-pad K C and D must be disjoint or exactly aliased");
@@ -1082,10 +1092,11 @@ static void k_grouped_bf16_gemm_tn_nopad(
     const int k_capacity = std::min(a.size(0), b.size(0));
     // Zero capacity only consumes C and the device offsets.
     const bool resolve_operands = k_capacity > 0 && (a.is_neg() || b.is_neg());
-    if (bf16_overwrite) {
-        k_grouped_bf16_overwrite_impl(resolve_operands ? a.resolve_neg() : a,
+    if (bf16_overwrite || d_ptrs) {
+        k_grouped_bf16_compact_impl(resolve_operands ? a.resolve_neg() : a,
                                      resolve_operands ? b.resolve_neg() : b, d,
-                                     grouped_layout.resolve_neg(), num_groups, m, n, k_capacity);
+                                     grouped_layout.resolve_neg(), num_groups, m, n, k_capacity,
+                                     d_ptrs ? &*d_ptrs : nullptr);
         return;
     }
     if (resolve_operands || c->is_neg() || grouped_layout.is_neg()) {
@@ -2192,9 +2203,12 @@ static void register_apis(pybind11::module_& m) {
           py::arg("epilogue") = nullptr);
     m.def("k_grouped_bf16_gemm_tn_nopad", &k_grouped_bf16_gemm_tn_nopad,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"), py::arg("c") = std::nullopt,
+          py::kw_only(), py::arg("d_ptrs") = std::nullopt,
           "Accumulate unpadded K-grouped BF16 inputs into FP32 D or write BF16 D with c=None on M890. "
           "grouped_layout is a contiguous device int32 tensor of exclusive group ends. "
-          "C may alias FP32 D exactly. BF16 overwrite requires M/N multiples of 64 and zeros empty groups.");
+          "C may alias FP32 D exactly. BF16 overwrite requires M/N multiples of 64 and zeros empty groups. "
+          "For separate FP32 gradients, pass a device int64 d_ptrs table and an FP32 shape descriptor D. "
+          "The caller owns the disjoint, aligned destinations and keeps them alive through execution.");
     m.def("m_grouped_bf16_gemm_nt_contiguous", &m_grouped_bf16_gemm_nt_contiguous, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("m_indices"), py::arg("compiled_dims") = "nk",
           py::arg("use_psum_layout") = false, py::arg("ensure_zero_padding") = true,

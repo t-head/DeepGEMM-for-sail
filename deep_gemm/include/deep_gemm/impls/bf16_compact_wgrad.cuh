@@ -7,6 +7,7 @@
 // (lbo/sbo as actlize's PPU0015_TSM_LD_SWZL with Trans=true: A lbo=row_stride, sbo=1; B lbo=1, sbo=row_stride).
 // Warp tiles are 64x64, so each warp's M (N) range is exactly one sub-tile.
 #include <cstdint>
+#include <type_traits>
 #include <cutlass/bfloat16.h>
 #include <cutlass/arch/memory_ppu.h>
 #include <deep_gemm/cute_free/arch/ppu_common.cuh>
@@ -20,6 +21,7 @@ struct WgradParams {
   bf16w const* dY;
   bf16w const* X;
   bf16w* D;
+  float* const* grad_ptrs;  // One FP32 main_grad address per expert.
   int const* expert_ends;
   int G, Mo, No, total_rows;
 };
@@ -30,7 +32,21 @@ __device__ __forceinline__ void ldsm_x4_trans(int tsm_add, int lbo, int sbo, uin
                : "l"(tsm_add), "r"(lbo), "r"(sbo), "r"(0));
 }
 
-template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES>
+// Two adjacent tc02 accumulator lanes cooperate on a contiguous FP32 vector.
+struct WgradPairLaneLayout {
+  static __device__ __forceinline__ constexpr int odd(int lane) { return lane & 1; }
+  static __device__ __forceinline__ constexpr int local_base(int lane, int half) {
+    return 2 * half + (odd(lane) ? 4 : 0);
+  }
+  static __device__ __forceinline__ constexpr int row(int lane, int half) {
+    return (lane >> 2) + half * 8;
+  }
+  static __device__ __forceinline__ constexpr int col(int lane, int mma_n) {
+    return mma_n * 16 + (lane & 2) * 2 + odd(lane) * 8;
+  }
+};
+
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, bool Accumulate>
 struct WgradKernel {
   static constexpr int WM = 64, WN = 64;
   static constexpr int kWarpsM = BLOCK_M / WM, kWarpsN = BLOCK_N / WN;
@@ -99,6 +115,81 @@ struct WgradKernel {
     }
   }
 
+  // Raw FP32 AIU transfer, matching actlize_v1.0.0's linear.b32 form.
+  static __device__ __forceinline__ void load_old_chunk(WgradParams const& p, char* smem,
+                                                        float const* D, int m0, int n0, int chunk) {
+    constexpr int Rows = 16;
+    constexpr int StageFloats = (BLOCK_M / WM) * Rows * BLOCK_N;
+    float* dst = reinterpret_cast<float*>(smem) + (chunk & 1) * StageFloats;
+    const uint64_t stride_w = uint64_t(p.No) * 4, stride_n = stride_w * p.Mo;
+    #pragma unroll
+    for (int wr = 0; wr < kWarpsM; ++wr) {
+      uint32_t shared = deep_gemm::arch::smem_ptr_to_uint(dst + wr * Rows * BLOCK_N);
+      asm volatile(
+        "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b32 "
+        "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
+        :: "r"(shared), "l"(D), "r"(p.No), "r"(p.Mo), "r"(1),
+           "r"(BLOCK_N), "r"(Rows), "r"(1), "l"(stride_w), "l"(stride_n),
+           "r"(n0), "r"(m0 + wr * WM + chunk * Rows), "r"(0), "r"(1));
+    }
+  }
+
+  // Two old-gradient stages occupy the dead operand ring. Each stage contains
+  // 16 rows from every warp-row stripe, with full block-N width. All warps keep
+  // their original output ownership and FP32 accumulation order.
+  static __device__ __forceinline__ void store_staged_aiu(WgradParams const& p, char* smem,
+                                                         int e, int m0, int n0, int warp_id,
+                                                         int warp_row, int warp_col, int lane,
+                                                         float (&acc)[kMM][kMN][8]) {
+    constexpr int StageFloats = (BLOCK_M / WM) * 16 * BLOCK_N;
+    static_assert(2 * StageFloats * 4 <= kRingBytes, "old-gradient stage capacity");
+    float* D = p.grad_ptrs[e];
+    #pragma unroll
+    for (int slot = 0; slot < 2; ++slot) {
+      if (warp_id == 0) load_old_chunk(p, smem, D, m0, n0, slot);
+      cutlass::arch::cp_async_fence();
+    }
+    #pragma unroll
+    for (int i = 0; i < kMM; ++i) {
+      cutlass::arch::cp_async_wait<1>();
+      __syncthreads();
+      float const* old = reinterpret_cast<float const*>(smem) + (i & 1) * StageFloats
+                          + warp_row * 16 * BLOCK_N + warp_col * WN;
+      // Pair lanes exchange the two values needed to assemble a contiguous
+      // float4. No accumulator shared-memory repack or warp scratch is used.
+      // Every warp instruction covers eight aligned 64-byte output row spans.
+      using L = WgradPairLaneLayout;
+      #pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        #pragma unroll
+        for (int j = 0; j < kMN; ++j) {
+          // Select scalar values, not a runtime register-array index: dynamic
+          // accumulator indexing could force the fragments into private memory.
+          const int low = L::local_base(0, h), high = L::local_base(1, h);
+          const float send0 = L::odd(lane) ? acc[i][j][low] : acc[i][j][high];
+          const float send1 = L::odd(lane) ? acc[i][j][low + 1] : acc[i][j][high + 1];
+          const float peer0 = __shfl_xor_sync(0xFFFFFFFFU, send0, 1);
+          const float peer1 = __shfl_xor_sync(0xFFFFFFFFU, send1, 1);
+          const float local0 = L::odd(lane) ? acc[i][j][high] : acc[i][j][low];
+          const float local1 = L::odd(lane) ? acc[i][j][high + 1] : acc[i][j][low + 1];
+          float4 x = L::odd(lane) ? make_float4(peer0, peer1, local0, local1)
+                                   : make_float4(local0, local1, peer0, peer1);
+          const int r = L::row(lane, h), c = L::col(lane, j);
+          const float4 o = *reinterpret_cast<float4 const*>(old + r * BLOCK_N + c);
+          x.x += o.x; x.y += o.y; x.z += o.z; x.w += o.w;
+          const int gr = m0 + warp_row * WM + i * 16 + r;
+          const int gc = n0 + warp_col * WN + c;
+          __stcs(reinterpret_cast<float4*>(D + int64_t(gr) * p.No + gc), x);
+        }
+      }
+      __syncthreads(); // Every old-stage reader finishes before this slot is reused.
+      if (warp_id == 0 && i + 2 < kMM) load_old_chunk(p, smem, D, m0, n0, i + 2);
+      cutlass::arch::cp_async_fence();
+    }
+    cutlass::arch::cp_async_wait<0>();
+    __syncthreads(); // Protect the next tile's operand-ring writes.
+  }
+
   // Pipelined mainloop over the expert reduction tiles.
   static __device__ __forceinline__ void mainloop(WgradParams const& p, char* smem, bf16w const* A, bf16w const* B,
                                                   int rows, int m0, int n0, int KT, int warp_id, int warp_row,
@@ -118,7 +209,7 @@ struct WgradKernel {
     int tA = deep_gemm::arch::smem_ptr_to_tsm_base(smA, warp_row * kSub16);
     int tB = deep_gemm::arch::smem_ptr_to_tsm_base(smB, warp_col * kSub16);
     load_frags(tA, tB, 0, a[0], b[0]);
-    auto k_step = [&](int kt) __attribute__((always_inline)) {
+    auto k_step = [&](int kt, auto first, auto last) __attribute__((always_inline)) {
       const int nx = (rs + 1 >= STAGES) ? 0 : rs + 1;
       const int nA = deep_gemm::arch::smem_ptr_to_tsm_base(smA + nx * kStageA, warp_row * kSub16);
       const int nB = deep_gemm::arch::smem_ptr_to_tsm_base(smB + nx * kStageB, warp_col * kSub16);
@@ -126,27 +217,47 @@ struct WgradKernel {
       for (int ks = 0; ks < kKS; ++ks) {
         const int cur = ks & 1;
         if (ks + 1 < kKS) load_frags(tA, tB, ks + 1, a[cur ^ 1], b[cur ^ 1]);
-        else
+        else if constexpr (!decltype(last)::value)
           load_frags(nA, nB, 0, a[cur ^ 1], b[cur ^ 1]);  // next stage (landed: see wait below)
         #pragma unroll
         for (int i = 0; i < kMM; ++i)
           #pragma unroll
           for (int j = 0; j < kMN; ++j) {
-            Mma::mma(acc[i][j], a[cur][i], b[cur][j], acc[i][j]);
+            if constexpr (decltype(first)::value) {
+              if (ks == 0) {
+                const float zero[8] = {};
+                Mma::mma(acc[i][j], a[cur][i], b[cur][j], zero);
+              } else {
+                Mma::mma(acc[i][j], a[cur][i], b[cur][j], acc[i][j]);
+              }
+            } else {
+              Mma::mma(acc[i][j], a[cur][i], b[cur][j], acc[i][j]);
+            }
           }
-        if (ks == kKS - 2) {
-          cutlass::arch::cp_async_wait<STAGES - 2>();
-          __syncthreads();
-          if (warp_id == 0 && kt + STAGES < KT)
-            load_stage(smA + rs * kStageA, smB + rs * kStageB, A, B, rows, p.Mo, p.No, m0, n0,
-                       (kt + STAGES) * BLOCK_K);
-          cutlass::arch::cp_async_fence();
+        if constexpr (!decltype(last)::value) {
+          if (ks == kKS - 2) {
+            cutlass::arch::cp_async_wait<STAGES - 2>();
+            __syncthreads();
+            if (warp_id == 0 && kt + STAGES < KT)
+              load_stage(smA + rs * kStageA, smB + rs * kStageB, A, B, rows, p.Mo, p.No, m0, n0,
+                         (kt + STAGES) * BLOCK_K);
+            cutlass::arch::cp_async_fence();
+          }
         }
       }
       rs = nx; tA = nA; tB = nB;
     };
-    for (int kt = 0; kt < KT; ++kt)
-      k_step(kt);
+    if constexpr (!Accumulate) {
+      for (int kt = 0; kt < KT; ++kt)
+        k_step(kt, std::false_type{}, std::false_type{});
+    } else if (KT == 1) {
+      k_step(0, std::true_type{}, std::true_type{});
+    } else {
+      k_step(0, std::true_type{}, std::false_type{});
+      for (int kt = 1; kt < KT - 1; ++kt)
+        k_step(kt, std::false_type{}, std::false_type{});
+      k_step(KT - 1, std::false_type{}, std::true_type{});
+    }
     cutlass::arch::cp_async_wait<0>();
     __syncthreads();
   }
@@ -184,16 +295,27 @@ struct WgradKernel {
         return;
       }
       if (begin == end) {
-        zero_output_tile(p, expert, m0, n0);
+        if constexpr (!Accumulate) zero_output_tile(p, expert, m0, n0);
         continue;
       }
 
       const int rows = end - begin;
       const int kt = rows / BLOCK_K + (rows % BLOCK_K != 0);
-      float acc[kMM][kMN][8] = {};
+      float acc[kMM][kMN][8];
+      if constexpr (!Accumulate) {
+        #pragma unroll
+        for (int i = 0; i < kMM; ++i)
+          #pragma unroll
+          for (int j = 0; j < kMN; ++j)
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) acc[i][j][q] = 0;
+      }
       mainloop(p, smem, p.dY + int64_t(begin) * p.Mo, p.X + int64_t(begin) * p.No,
                rows, m0, n0, kt, warp_id, warp_row, warp_col, acc);
-      store_staged(p, smem, expert, m0, n0, warp_id, warp_row, warp_col, lane, acc);
+      if constexpr (Accumulate)
+        store_staged_aiu(p, smem, expert, m0, n0, warp_id, warp_row, warp_col, lane, acc);
+      else
+        store_staged(p, smem, expert, m0, n0, warp_id, warp_row, warp_col, lane, acc);
     }
   }
 
