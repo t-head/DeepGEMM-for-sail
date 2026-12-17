@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     check(hggcSetDevice(std::atoi(argv[1])));
     Batch host{};
     host.rows = Rows;
-    std::fill_n(host.input, Capacity * Columns, __float2bfloat16(0.0f));
+    std::fill_n(host.input, Capacity * Columns, __ppu_bfloat16(0.0f));
     std::fill_n(host.output, Capacity * Columns, Unwritten);
     std::fill_n(host.scales, Capacity, -1.0f);
     int8_t expected[Capacity * Columns]{};
@@ -58,9 +58,9 @@ int main(int argc, char** argv) {
         if (row % 3 == 2) {
             scales[row] = 9.0f * (1.0f / 127.0f);
             const int start = row * Columns;
-            host.input[start] = __float2bfloat16(9.0f);
-            host.input[start + 1] = __float2bfloat16(4.5f);
-            host.input[start + 2] = __float2bfloat16(-4.5f);
+            host.input[start] = __ppu_bfloat16(9.0f);
+            host.input[start + 1] = __ppu_bfloat16(4.5f);
+            host.input[start + 2] = __ppu_bfloat16(-4.5f);
             expected[start] = 127;
             expected[start + 1] = 64;
             expected[start + 2] = -64;
@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
         // Alternate the peak between the head and tail to exercise the amax reduction.
         const int start = row * Columns + (row % 2 ? 0 : Columns - Width);
         for (int i = 0; i < Width; ++i)
-            host.input[start + i] = __float2bfloat16(Values[i]);
+            host.input[start + i] = __ppu_bfloat16(Values[i]);
         std::copy_n(Codes, Width, expected + start);
     }
 

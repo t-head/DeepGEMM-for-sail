@@ -29,6 +29,7 @@ BF16XFP32_CHECKIN = (
 SCRIPT_SUITES = {
     'ZW-810E': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py -k bf16',
+        '-m pytest -q -s --disable-warnings -x tests/test_activation.py::test_int8_channel_activation',
         BF16XFP32_CHECKIN,
     ],
     'ZW-M890P': [

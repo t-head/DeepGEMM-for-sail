@@ -716,6 +716,8 @@ def test_checkin_activation(args, check_accuracy=True):
     x[1, 0].zero_()
     counts = torch.tensor([0, 1, 7], device='cuda', dtype=torch.int32)
     opts = {'beta': 4., 'linear_beta': 25.} if situ else {'swiglu_limit': 2.}
+    if 'activation_alpha' in args:
+        opts['activation_alpha'] = args['activation_alpha']
     if mode_name == 'MXFP4':
         opts['reorder_scale'] = bool(args.get('reorder_scale', 1))
     if mode_name == 'FP8_CHANNEL':
@@ -731,7 +733,8 @@ def test_checkin_activation(args, check_accuracy=True):
     elif args['activation'] == 'silu_oai':
         gate, up = x.float().chunk(2, -1)
         gate = gate.clamp(max=2.)
-        value = gate * torch.sigmoid(1.702 * gate) * (up.clamp(-2., 2.) + 1.)
+        alpha = args.get('activation_alpha', 1.702)
+        value = gate * torch.sigmoid(alpha * gate) * (up.clamp(-2., 2.) + 1.)
     if mode_name == 'BF16':
         actual, expected = dense, value.bfloat16()
     elif mode_name == 'INT8_CHANNEL':
