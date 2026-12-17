@@ -82,3 +82,35 @@ N=1408 case and the aligned N=512 controls were slower with the candidate
 tile, which established the need for the upper width bound and 128-column
 remainder. The packed variant and the per-expert pointer table share the
 AIU preload and FP32 vector-store epilogue.
+
+### Production dispatch replay
+
+All 16 GPU tests passed. The tables compare native FP32 `c=d` before and
+after the guarded dispatch using the median of two passes per build.
+
+| Capture | Projection | Previous FP32 µs | Updated FP32 µs | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| r736-rank00 | FC1 | 1618.7 | 1631.2 | 0.99× |
+| r736-rank00 | FC2 | 925.6 | 933.3 | 0.99× |
+| r736-rank16 | FC1 | 1607.2 | 1606.0 | 1.00× |
+| r736-rank16 | FC2 | 859.8 | 858.1 | 1.00× |
+| Qwen-rank-00 | FC1 | 2807.5 | 2809.5 | 1.00× |
+| Qwen-rank-00 | FC2 | 2657.7 | 1830.0 | 1.45× |
+| Qwen-rank-16 | FC1 | 2647.6 | 2648.3 | 1.00× |
+| Qwen-rank-16 | FC2 | 2298.7 | 1417.3 | 1.62× |
+
+| M | N | Experts | Routing | Previous FP32 µs | Updated FP32 µs | Speedup |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 2048 | 640 | 16 | balanced | 497.7 | 371.0 | 1.34× |
+| 2048 | 640 | 16 | skew | 1034.8 | 699.5 | 1.48× |
+| 2560 | 640 | 32 | balanced | 1206.3 | 1033.4 | 1.17× |
+| 2560 | 640 | 32 | skew | 2363.5 | 1497.3 | 1.58× |
+| 3072 | 896 | 32 | balanced | 2014.1 | 1619.2 | 1.24× |
+| 3072 | 896 | 32 | skew | 4666.5 | 2542.9 | 1.84× |
+| 4096 | 1152 | 16 | balanced | 1595.3 | 1345.7 | 1.19× |
+| 4096 | 1152 | 16 | skew | 2568.4 | 1670.0 | 1.54× |
+| 4608 | 1408 | 32 | balanced | 4408.8 | 4374.8 | 1.01× |
+| 4608 | 1408 | 32 | skew | 7439.4 | 7470.8 | 1.00× |
+| 2560 | 640 | 32 | moderate | 748.7 | 744.1 | 1.01× |
+| 2048 | 512 | 8 | r736-like | 872.8 | 871.3 | 1.00× |
+| 2560 | 512 | 32 | aligned | 972.6 | 969.8 | 1.00× |
