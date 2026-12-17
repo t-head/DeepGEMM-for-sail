@@ -14,10 +14,13 @@ CUTLASS_HOST_DEVICE constexpr int projected_column(int column) {
            ((column & 0xc0) >> 4) | ((column & 8) >> 2) | (column & 1);
 }
 
-CUTLASS_DEVICE float2 rotate_bf16(float a, float b, const float* rope, int pair) {
-    float cs = rope[pair], sn = rope[32 + pair];
+CUTLASS_DEVICE float2 rotate_bf16(float a, float b, float cs, float sn) {
     return DG_BF1622FLOAT2(DG_FLOATS2BF162_RN(
         fmaf(a, cs, -b * sn), fmaf(a, sn, b * cs)));
+}
+
+CUTLASS_DEVICE float2 rotate_bf16(float a, float b, const float* rope, int pair) {
+    return rotate_bf16(a, b, rope[pair], rope[32 + pair]);
 }
 
 CUTLASS_DEVICE uint32_t pack_four(float a, float b, float c, float d) {
@@ -32,12 +35,16 @@ CUTLASS_DEVICE uint32_t pack_four(float a, float b, float c, float d) {
 #endif
 }
 
-template<bool NativeQ8, bool PacketStore, int BlockM, int BlockN, bool SplitIndex = false>
+template<bool NativeQ8, bool PacketStore, int BlockM, int BlockN, bool SplitIndex = false,
+         bool FullRows = false, bool VectorRope = false, bool SingleTile = false>
 class Epilogue {
 public:
     static_assert(!SplitIndex || 32768 % BlockN == 0);
     static constexpr bool kNativeQ8 = NativeQ8;
     static constexpr bool kSplitIndex = SplitIndex;
+    static constexpr bool kFullRows = FullRows;
+    static constexpr bool kVectorRope = VectorRope;
+    static constexpr bool kSingleTile = SingleTile;
     using ElementC = cutlass::bfloat16_t;
     using ElementD = cute::conditional_t<NativeQ8, cutlass::float_e4m3_t, cutlass::bfloat16_t>;
     using ElementCompute = float;
@@ -120,15 +127,41 @@ private:
         static_assert(size<2>(c) == 4 && size<2>(shape<0>(c)) == 2,
                       "Q_B packet weight layout requires WN64 with four N fragments");
         auto [bm, bn, bk, bl] = block;
+        // The first row of every scheduled tile is valid. Masked lanes can
+        // read that position early, but never store an out-of-range packet.
+        constexpr bool preload_positions = FullRows || (VectorRope && !SingleTile);
+        int32_t positions[size<1>(c)][size<1>(shape<0>(c))];
+        if constexpr (Rope && preload_positions) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int wm = 0; wm < size<1>(c); ++wm) {
+                CUTLASS_PRAGMA_UNROLL
+                for (int mm = 0; mm < size<1>(shape<0>(c)); ++mm) {
+                    int r = get<0>(c(make_coord(Int<0>{}, mm, Int<0>{}), wm, Int<0>{}));
+                    positions[wm][mm] = p.positions[bm * BlockM + (FullRows || r < get<0>(residue) ? r : 0)];
+                }
+            }
+        }
         CUTLASS_PRAGMA_UNROLL
         for (int wm = 0; wm < size<1>(c); ++wm) {
             CUTLASS_PRAGMA_UNROLL
             for (int mm = 0; mm < size<1>(shape<0>(c)); ++mm) {
                 int local_row = get<0>(c(make_coord(Int<0>{}, mm, Int<0>{}), wm, Int<0>{}));
-                if (local_row < get<0>(residue)) {
+                if (FullRows || local_row < get<0>(residue)) {
                     int row = local_row + bm * BlockM;
                     int column = projected_column(get<1>(c(make_coord(Int<0>{}, mm, Int<0>{}), wm, Int<0>{})) + bn * BlockN);
                     uint4 q8, bf16_low, bf16_high;
+                    float4 cosines[2], sines[2];
+                    if constexpr (Rope && VectorRope) {
+                        // Each 16-byte packet uses eight aligned, consecutive pairs.
+                        const int pos = preload_positions ? positions[wm][mm] : p.positions[row];
+                        const auto* angles = p.angles + int64_t(pos) * 64;
+                        const int first = ((column / 1024) * 16 - 448) / 2;
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int i = 0; i < 2; ++i) {
+                            cosines[i] = *reinterpret_cast<const float4*>(angles + first + 4 * i);
+                            sines[i] = *reinterpret_cast<const float4*>(angles + first + 4 * i + 32);
+                        }
+                    }
                     CUTLASS_PRAGMA_UNROLL
                     for (int wn = 0; wn < 4; ++wn) {
                         auto in0 = *reinterpret_cast<cutlass::Array<float, 2> const*>(
@@ -145,8 +178,13 @@ private:
                         } else {
                             float2 a{float(bf0[0]), float(bf0[1])};
                             float2 b{float(bf1[0]), float(bf1[1])};
-                            if constexpr (Rope) {
-                                auto rope = p.angles + int64_t(p.positions[row]) * 64;
+                            if constexpr (Rope && VectorRope) {
+                                const auto cs = cosines[wn / 2], sn = sines[wn / 2];
+                                a = rotate_bf16(a.x, a.y, wn & 1 ? cs.z : cs.x, wn & 1 ? sn.z : sn.x);
+                                b = rotate_bf16(b.x, b.y, wn & 1 ? cs.w : cs.y, wn & 1 ? sn.w : sn.y);
+                            } else if constexpr (Rope) {
+                                int pos = FullRows ? positions[wm][mm] : p.positions[row];
+                                auto rope = p.angles + int64_t(pos) * 64;
                                 int pair = ((column / 1024) * 16 - 448) / 2 + wn * 2;
                                 a = rotate_bf16(a.x, a.y, rope, pair);
                                 b = rotate_bf16(b.x, b.y, rope, pair + 1);

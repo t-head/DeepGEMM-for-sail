@@ -37,18 +37,37 @@ public:
         bool prefetch_next;
         bool split_index;
         int tail_factor;
+        bool full_rows;
+        bool short_tail;
+
+        bool unroll_k() const {
+            const auto m = cute::get<0>(kernel_params.problem_shape);
+            return (full_rows && m >= 1024) ||
+                   (prefetch_next && m > 384 && launch_args.grid_dim.x == 39 && vector_rope());
+        }
+
+        bool vector_rope() const {
+            return native_q8 && packet_store && !split_index &&
+                   reinterpret_cast<uintptr_t>(kernel_params.epilogue.angles) % 16 == 0;
+        }
+
+        bool single_tile() const {
+            return prefetch_next && cute::get<0>(kernel_params.problem_shape) <= 256 &&
+                   launch_args.grid_dim.x == 39 && vector_rope();
+        }
     };
 
     static auto compile_key(const Args& args) {
         return std::tuple_cat(Base::compile_key(args.base),
                               std::make_tuple(args.native_q8, args.packet_store, args.prefetch_next,
-                                              args.split_index, args.tail_factor));
+                                              args.split_index, args.tail_factor, args.full_rows,
+                                              args.unroll_k(), args.vector_rope(), args.single_tile(), args.short_tail));
     }
 
     static std::string generate_impl(const Args& args) {
-        const char* tail_kernel_name = args.tail_factor == 2
-            ? "deep_gemm::q_b_detail::TailKernel2"
-            : "deep_gemm::q_b_detail::TailKernel4";
+        const char* tail_kernel_name = args.short_tail ? "deep_gemm::q_b_detail::ShortTailKernel"
+            : args.tail_factor == 2 ? "deep_gemm::q_b_detail::TailKernel2"
+                                    : "deep_gemm::q_b_detail::TailKernel4";
         // LaunchRuntime caches one include hash per runtime type, not per key.
         // The tail includes the regular epilogue, so both paths hash both headers.
         auto code = Base::generate_impl(args.base, "deep_gemm/impls/ppu0015_fp8_q_b_tail.cuh",
@@ -58,9 +77,12 @@ public:
         const auto end = code.find("\n\nusing TileScheduler", start);
         DG_HOST_ASSERT(start != std::string::npos && end != std::string::npos);
         code.replace(start, end - start, fmt::format(
-            "using CollectiveEpilogue = deep_gemm::q_b_detail::Epilogue<{}, {}, BLOCK_M, BLOCK_N, {}>;",
+            "using CollectiveEpilogue = deep_gemm::q_b_detail::Epilogue<{}, {}, BLOCK_M, BLOCK_N, {}, {}, {}, {}>;",
             args.native_q8 ? "true" : "false", args.packet_store ? "true" : "false",
-            args.split_index ? "true" : "false"));
+            args.split_index ? "true" : "false", (args.full_rows || args.short_tail) ? "true" : "false",
+            args.vector_rope() ? "true" : "false", args.single_tile() ? "true" : "false"));
+        if (args.unroll_k())
+            code.insert(0, "#define DG_Q_B_UNROLL_K3 1\n");
         return code;
     }
 
@@ -89,7 +111,18 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
               m, n, k, 1, num_sms, GemmType::Normal, 256,
               deep_gemm_int8::get_a8w8_lut_kind(torch::kFloat8_e4m3fn), &from_lut)
         : deep_gemm_int8::get_best_configs_ppu1v5(m, n, k, 1, num_sms, GemmType::Normal, 256);
-    bool packet = tuned && m >= 192;
+    const bool standalone_q8 = tuned && native_q8 && !split_index && num_sms == 39;
+    const bool full_q8 = standalone_q8 && m % 256 == 0;
+    // One masked S4 tile can reuse the M=256 tail prefetch without padding.
+    const bool aligned_q8 = !configs && standalone_q8 && reinterpret_cast<uintptr_t>(angles) % 16 == 0;
+    const bool partial_q8 = aligned_q8 && m > 128 && m < 256;
+    // Leave at most 128 rows to the half-sized mainloop, so all 256-row
+    // tiles in this specialization can use the unmasked epilogue.
+    const bool short_tail = aligned_q8 && m > 512 && m % 256 != 0 && m % 256 <= 128;
+    const bool small_q8 = standalone_q8 && m > 48 && m < 128;
+    const bool mid_q8 = tuned && native_q8 && !full_q8 && !partial_q8 &&
+                        m > 128 && m <= (split_index ? 256 : 384);
+    bool packet = (tuned && m >= 192) || partial_q8;
     bool dense_s2 = false;
     if (configs) {
         std::tie(ns, bm, bn, bk, wm, wn, stages, smem) = configs.value();
@@ -102,21 +135,16 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
         packet = bn == 256 && wn == 64;
         smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
         dense_s2 = deep_gemm_adaptive::int8_adaptive_enabled(m, n, k);
-    } else if (tuned && native_q8 && m > 128 && m <= 256) {
-        // At mid-batch NativeQ8 (M=129..256), two 128x256 waves halve wave-tail loss
-        // and outrun 256x256 (e.g. M=256: 81.26 -> 60.75 us, -25.2%).
-        ns = num_sms; bm = 128; bn = 256;
-        bk = 128; wm = 32; wn = 64; stages = 2;
+    } else if (small_q8 || mid_q8 || (tuned && m == 128)) {
+        // Round small Q8 tiles to whole WM32 warps. Three 128-row S2 tiles
+        // cover M=257..384 before the 256-row S4 path takes over.
+        ns = num_sms; bm = small_q8 ? ceil_div(m, 32) * 32 : 128; bn = 256;
+        bk = 128; wm = 32; wn = 64; stages = bm == 64 ? 3 : 2;
         packet = true; dense_s2 = true;
         smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
     } else if (packet) {
         ns = num_sms; bm = bn = 256;
         bk = 128; wm = wn = 64; stages = 4;
-        smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
-    } else if (tuned && m == 128) {
-        ns = num_sms; bm = 128; bn = 256;
-        bk = 128; wm = 32; wn = 64; stages = 2;
-        packet = true; dense_s2 = true;
         smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
     } else if (tuned && !from_lut && deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {
         dense_s2 = true;
@@ -156,7 +184,7 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
     const int default_factor = native_q8 ? 2 : 4;
     const int tail_factor = (rem > 0 && rem * default_factor > ns && rem * 2 <= ns) ? 2 : default_factor;
     const bool use_prefetch_next =
-        packet && m >= 192 && bm == 256 && bn == 256 && bk == 128 &&
+        packet && (m >= 192 || partial_q8) && bm == 256 && bn == 256 && bk == 128 &&
         wm == 64 && wn == 64 && stages == 4;
     Runtime::Args args{
         base,
@@ -169,7 +197,7 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
         native_q8, packet,
         use_prefetch_next,
         split_index,
-        tail_factor};
+        tail_factor, use_prefetch_next && full_q8, short_tail};
     const auto& runtime = compiler->build_cached<Runtime>(name, args);
     if (is_compile_only())
         return;
