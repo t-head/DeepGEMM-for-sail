@@ -245,11 +245,57 @@ static MegaMoEL1Config get_l1_config(
     return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
 }
 
+// Estimate the L2 work without reading the device-side expert histogram.
+// Only compare ordinary scatter tiles. Small BN and warp-pipelined launches
+// have different per-wave costs and keep their existing selection.
+static MegaMoEPhaseConfig select_wave_aware_l2(MegaMoEPhaseConfig base, int em, int n,
+                                               int packed_k, int groups) {
+    if (base.block_n != 256 || base.block_k != 64 || n % 256 || packed_k % 64 ||
+        (base.block_m != 32 && base.block_m != 64 && base.block_m != 128))
+        return base;
+
+    // Approximate A reuse across column tiles. More experts per CU make
+    // reading distinct weight tiles relatively more expensive.
+    const double a_weight = std::min(1.0, double(base.num_sms) * n / (groups * (2.0 * packed_k)));
+    double best = std::numeric_limits<double>::max();
+    for (int bm : {32, 64, 128}) {
+        if (bm < base.block_m)
+            continue;
+        const int wm = std::min(64, bm), wn = bm == 64 ? 32 : 64;
+        const int stages = bm == 128 ? 4 : 3;
+        const auto smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            stages, bm, 256, wm, wn, 64, n, false, false));
+        // Empirical warp budget for these scatter kernels, not a device limit.
+        constexpr int warp_budget = 24;
+        const int warps = (bm / wm) * (256 / wn);
+        const int smem_limit = deep_gemm_fp4_common::kPpuSmemCapacity / smem;
+        const int grid = base.num_sms * std::min(warp_budget / warps, smem_limit);
+        if (!grid)
+            continue;
+
+        // Smooth the expert boundary. Padding approaches one tile for
+        // sparse experts and half a tile when experts span many blocks.
+        const double x = double(em) / bm;
+        const double tasks = std::ceil(groups * (x + 0.5 + 0.5 / (1.0 + x))) * (n / 256);
+        const double idle = std::ceil(tasks / grid) * grid - tasks;
+        // The partial wave shares bandwidth. Charge a quarter of its idle
+        // slots, then weight the work by the operand traffic per CTA.
+        const double cost = (tasks + 0.25 * idle) * (256 + a_weight * bm);
+        if (cost < best) {
+            best = cost;
+            base = {base.num_sms, bm, 256, 64, wm, wn, stages, smem};
+        }
+    }
+    return base;
+}
+
 static MegaMoEL2Config get_l2_config(
     int shape_m, int expected_m, int n, int k, int num_experts_per_rank, int num_sms) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 128));
+    if (get_env<int>("DG_MEGAMOE_L2_WAVES", 0) && !get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0))
+        config = select_wave_aware_l2(config, expected_m, n, k, num_experts_per_rank);
     // Scatter uses b32x2 bulk stores for BN128 and b32x4 for BN256.
     // The owner protocol lets each reader match its writer's layout.
     const int old_wn = config.warp_n;
