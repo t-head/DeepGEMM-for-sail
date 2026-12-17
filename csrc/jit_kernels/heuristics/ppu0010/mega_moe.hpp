@@ -419,16 +419,24 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
                 const int occ = estimate_fp4_l2_occupancy(c, topk, hw).occ;
                 if (!occ || occ < native_occ)
                     continue;
-                // Narrow N can add waves while reducing both total padded columns
-                // and serial K iterations. Keep the same MMA fragment and
-                // require additional residency to pay for the extra A loads.
-                if (resources.vreg_occ == native_occ && bm < bn && bn < native.block_n &&
-                    wm == native.warp_m && wn == native.warp_n &&
-                    occ > native_occ && waves_for(bn, occ) * bn * occ <
-                    native_waves * native.block_n * native_occ &&
-                    waves_for(bn, occ) / bk < shortest) {
-                    narrow = c;
-                    shortest = waves_for(bn, occ) / bk;
+                // Narrow N repeats A loads. Only consider B-dominated tiles
+                // with additional residency and no extra padded columns.
+                if (bm < bn && bn < native.block_n && wm == native.warp_m && occ > native_occ) {
+                    const double waves = waves_for(bn, occ);
+                    const double columns = waves * bn * occ;
+                    const double baseline = native_waves * native.block_n * native_occ;
+                    // Register pressure: keep the fragment, shorten the K path.
+                    if (resources.vreg_occ == native_occ && wn == native.warp_n &&
+                        columns < baseline && waves / bk < shortest) {
+                        narrow = c;
+                        shortest = waves / bk;
+                    }
+                    // SMEM pressure: retain issuing warps and K depth. Allow
+                    // a partial extra wave, but no extra full wave of work.
+                    if (resources.smem_occ == native_occ && warps == resources.warps_per_cta &&
+                        bk == native.block_k && stages == native.num_stages &&
+                        columns <= baseline && waves <= native_waves + 1)
+                        narrow = c;
                 }
                 if (native_occ && !improves_schedule(c, occ, warps))
                     continue;
@@ -453,7 +461,11 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
         // Byte-equivalent overlap estimate: discount one load deviation
         // and the last tile on each CU, whose stores cannot overlap a successor.
         const double tasks = blocks * (n / wp_bn);
-        const double remote = std::max(0.0, rows - sigma) * wp_bn * sizeof(uint16_t) *
+        // A CU amortizes store traffic over successive tiles. N tiles of
+        // the same expert share a row count, so cap independent samples
+        // by the number of local experts.
+        const double samples = std::clamp(tasks / num_sms, 1.0, double(groups));
+        const double remote = std::max(0.0, rows - sigma / std::sqrt(samples)) * wp_bn * sizeof(uint16_t) *
                               (1.0 - 1.0 / ranks);
         const double hidden = remote * std::max(0.0, tasks - num_sms);
         const double startup = (wp_bk - tile.block_k) * (bm + wp_bn) * (1.0 + 1.0 / 16);
