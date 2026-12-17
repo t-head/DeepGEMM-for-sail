@@ -499,6 +499,14 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
                     occ * bn == native_occ * native.block_n &&
                     waves_for(bn, occ) == native_waves)
                     fallback = c;
+                // Preserve K lookahead and require fewer waves. Keep one
+                // expert's N tiles within a CU sweep. Under Poisson routing,
+                // expect fewer than one empty expert per CU-sized group.
+                if (bn == native.block_n && wm == native.warp_m && wn < native.warp_n &&
+                    bk < native.block_k && (stages - 1) * bk == (native.num_stages - 1) * native.block_k &&
+                    n / bn <= num_sms && occ > native_occ && waves_for(bn, occ) < native_waves &&
+                    std::exp(-em) * num_sms < 1.0)
+                    fallback = c;
                 // Narrow N repeats A loads. Only consider B-dominated tiles
                 // with additional residency and no extra padded columns.
                 if (bm < bn && bn < native.block_n && wm == native.warp_m && occ > native_occ) {
