@@ -38,7 +38,8 @@ struct MegaMoEMxfp4Kernel {
                   "unsupported MegaMoE stage");
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
     static_assert(!WarpPipeline || (!kIsLinear1 && BM == 128 && BN == 256 &&
-                  BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N % BN == 0),
+                  WM == 64 && WN == 64 && N % BN == 0 &&
+                  ((BK == 128 && Stages == 3) || (BK == 64 && Stages == 4))),
                   "unsupported scatter warp pipeline geometry");
     using WarpOnM = Int<BM / WM>;
     using WarpOnN = Int<BN / WN>;

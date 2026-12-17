@@ -333,11 +333,30 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
     // The legacy pipeline already launches half of the grouped BM. Compare
     // ordinary scatter at that same physical BM and the same N partition.
     if (bm == 256 && tile.block_n == 256) {
-        if (!tune_scatter)
-            return {tile};
         const int physical_m = bm / 2;
         constexpr int group_span = 2;  // SM89MegaMoEScheduler
         const int n_tiles = n / tile.block_n;
+        if (!tune_scatter) {
+            // A full scheduler group and most of the unpaired M block fit
+            // in one wave. Only try shorter K lookahead for a small spill.
+            // This empirical cutoff concerns one expert, not the grid tail.
+            const int spill = (group_span + 1) * n_tiles - num_sms;
+            const bool short_spill = spill > 0 && 2 * spill < n_tiles;
+            // Avoid M-block transitions under random routing.
+            const bool stable = em - 2 * sigma > group_span * physical_m &&
+                em + 2 * sigma <= (group_span + 1) * physical_m;
+            if (short_spill && stable && n % tile.block_n == 0 &&
+                tile.block_k == 128 && tile.num_stages == 3 && k % tile.block_k == 0 &&
+                k / tile.block_k >= tile.num_stages) {
+                tile.block_k /= 2;
+                ++tile.num_stages;
+                // make_linear2_args recomputes storage after the legacy BM remap.
+                tile.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+                    tile.num_stages, bm, tile.block_n, tile.warp_m, tile.warp_n,
+                    tile.block_k, n, false, false));
+            }
+            return {tile};
+        }
         const int m_tiles = int(std::ceil((em + sigma) / physical_m));
         // A pair fits inside a wave, but an expert spans several waves
         // with an unpaired M tile. Require a stable predicted tile count.
