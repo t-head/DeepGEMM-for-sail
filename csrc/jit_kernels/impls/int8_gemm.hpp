@@ -108,6 +108,14 @@ public:
         std::string type_info;
     };
 
+    // LaunchRuntime caches the include hash per argument type. Only the bias
+    // variant includes the FP8 row epilogue, so keep its hash independent.
+    static std::string generate(const Args& args) {
+        struct RowBiasArgs : Args {};
+        using Base = LaunchRuntime<DenseINT8GemmCutlass3Runtime>;
+        return args.kernel_params.collective_epilogue_params.ptr_C ? Base::generate(RowBiasArgs{args}) : Base::generate(args);
+    }
+
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace) {
         auto problem_shape = args.problem_shape;
         auto problem_shape_MNKL = cute::append<4>(problem_shape, 1);
@@ -151,9 +159,10 @@ public:
         // so the same expression applies with correct int8 semantics.
         const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
         const bool is_aligned_n = (shape_n % args.launch_info.block_n == 0);
+        const bool row_bias = args.kernel_params.collective_epilogue_params.ptr_C != nullptr;
         return fmt::format(R"(
 #include <{15}>
-#include <deep_gemm/common/gemm_occ_model.cuh>
+{18}#include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
@@ -239,7 +248,7 @@ using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
 using GemmKernel = {16}<
     Shape<int,int,int,int>,
     CollectiveMainloop,
-    CollectiveEpilogue,
+    {19},
     TileScheduler>;
 
 // scale-A/B cp.async addresses: each stream keeps a 64-bit global address and a
@@ -274,7 +283,9 @@ __global__ void {10}(
                        is_aligned_n ? "true" : "false",
                        args.launch_info.kernel_name,
                        hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-                       header, kernel, min_blocks);
+                       header, kernel, min_blocks,
+                       row_bias ? "#include <deep_gemm/impls/fp8_gemm.cuh>\n" : "",
+                       row_bias ? "Fp8RowBiasEpilogue<CollectiveEpilogue, true>" : "CollectiveEpilogue");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -688,7 +699,8 @@ using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool,
 static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
                                      const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                      const torch::Tensor& out, const int& m, const int& n, const int& k,
-                                     std::optional<ConfigTuple> configs = std::nullopt) {
+                                     std::optional<ConfigTuple> configs = std::nullopt,
+                                     const torch::Tensor* row_bias = nullptr) {
     TORCH_CHECK(rhs_scales.is_contiguous(), "rhs_scales must be contiguous");
     if (m == 0) {
         return;
@@ -772,6 +784,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     if (is_ppu1v5_device()) {
         // Dense-specific JIT cache key (distinct from MoE grouped kernels) to avoid cache collision.
         std::string dense_kernel_name = (dtype == torch::kInt8) ? "int8_dense_gemm" : "fp8_dense_gemm";
+        if (row_bias) dense_kernel_name = "fp8_dense_row_bias";
         const auto gemm_args = DenseINT8GemmCutlass3Runtime::GemmArguments{
             .mode = cutlass::gemm::GemmUniversalMode::kGemm,
             .problem_shape = {m, n, k, 1},
@@ -779,7 +792,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             .epilogueargs =
                 {
                     {1, 0},
-                    nullptr,
+                    row_bias ? reinterpret_cast<cutlass::bfloat16_t*>(row_bias->data_ptr<at::BFloat16>()) : nullptr,
                     stride_D,
                     converted_output,
                     stride_D,

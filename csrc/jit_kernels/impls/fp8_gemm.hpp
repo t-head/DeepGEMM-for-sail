@@ -123,11 +123,12 @@ __global__ void computeBlockInfoKernel(
     }
 };
 
-class FP8GemmRuntime final : public LaunchRuntime<FP8GemmRuntime> {
+template <bool ScaleAKMajor, bool RowBias = false>
+class FP8GemmRuntimeT final : public LaunchRuntime<FP8GemmRuntimeT<ScaleAKMajor, RowBias>> {
 public:
     using ScaleGranularityShape = cute::Shape<cute::_1, cute::_128, cute::_128>;
     using ScaleConfig =
-        decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, false, true>(
+        decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, ScaleAKMajor, true>(
             ScaleGranularityShape{}));
     using LayoutSFA = decltype(ScaleConfig::deduce_layoutSFA()); // Layout type for SFA matrix operand
     using LayoutSFB = decltype(ScaleConfig::deduce_layoutSFB());
@@ -178,6 +179,7 @@ public:
         int block_m, block_n, block_k, warp_m, warp_n, num_groups, num_stages;
         std::string gemm_type, kernel_strategy, kernel_name;
         bool enable_sbo_overlap;
+        bool row_first_store = false;
     };
 
     // Main Arguments
@@ -242,7 +244,7 @@ public:
                                info.block_m, info.block_n, info.block_k, info.num_groups,
                                info.warp_m, info.warp_n, info.num_stages, info.gemm_type,
                                info.kernel_strategy, info.enable_sbo_overlap,
-                               info.kernel_name, args.launch_args.smem_size);
+                               info.kernel_name, args.launch_args.smem_size, ScaleAKMajor, info.row_first_store);
     }
 
     static std::string generate_impl(const Args& args, const char* header = "deep_gemm/impls/fp8_gemm.cuh",
@@ -278,7 +280,7 @@ static constexpr KernelStrategy kKernelStrategy = KernelStrategy::{10}; //Defaul
 static constexpr bool kEnableSboOverlap = {11};
 
 using ScaleGranularityShape = cute::Shape<cute::_1,{20},cute::_128>;
-using ScaleConfig         = decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, false, true>(ScaleGranularityShape{{}}));
+using ScaleConfig         = decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, {22}, true>(ScaleGranularityShape{{}}));
 using LayoutSFA           = decltype(ScaleConfig::deduce_layoutSFA());                     // Layout type for SFA matrix operand
 using LayoutSFB           = decltype(ScaleConfig::deduce_layoutSFB());
 static constexpr bool kUseNStageKernel = SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * KernelAiuMultistageOnN::N_EXPAND) == 0)
@@ -351,12 +353,13 @@ using CollectiveEpilogueWithTsm = typename cutlass::epilogue::collective::Collec
 // Epilogue
 static constexpr bool IsAligedN = SHAPE_N % BLOCK_N == 0 ? true : false;
 // reduce vreg to use ScaleType::Nothing for alpha=1 & beta=0
-using CollectiveEpilogueNoTsm = typename cutlass::epilogue::collective::DefaultEpilogueNoTsm<
+using DefaultEpilogueNoTsm = typename cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     cutlass::detail::TagToStrideA_t<LayoutC>,
     cutlass::detail::TagToStrideA_t<LayoutC>,
     cutlass::epilogue::thread::LinearCombination<ElementC, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing>,
     cutlass::gemm::EpilogueDefault,
     IsAligedN>;
+using CollectiveEpilogueNoTsm = cute::conditional_t<{23}, Fp8RowBiasEpilogue<DefaultEpilogueNoTsm, {24}>, DefaultEpilogueNoTsm>;
 static constexpr bool EpilogueWithTsm = false;
 using CollectiveEpilogue = typename cutlass::platform::conditional<
     EpilogueWithTsm,
@@ -366,13 +369,16 @@ using CollectiveEpilogue = typename cutlass::platform::conditional<
 
 using GemmKernel = {19}<
   Shape<int,int,int,int>,
-  CollectiveMainloop,
+  cute::conditional_t<{23} && BLOCK_K == 128 && SHAPE_K >= STAGES * 128 && !kUseNStageKernel,
+                      cutlass::gemm::collective::BiasPipeline<CollectiveMainloop, (SHAPE_K + 127) / 128>,
+                      CollectiveMainloop>,
   CollectiveEpilogue,
   TileScheduler,
   kEnableSboOverlap,
   kUseNStageKernel
 >;
 static_assert(GemmKernel::SharedStorageSize == {17}, "FP8 shared storage size differs from host");
+static_assert(sizeof(typename CollectiveEpilogue::Params) == {21}, "FP8 epilogue ABI differs from host");
 
 // scale-A cp.async address keeps a 64-bit global address and a 32-bit shared
 // address, for 3 VREGs; A/B use the AIU load path.
@@ -399,7 +405,8 @@ __global__ void {12}(
             args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.num_stages, args.launch_info.gemm_type,
             args.launch_info.kernel_strategy, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_name,
             hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-            args.launch_args.smem_size, header, kernel, scale_n);
+            args.launch_args.smem_size, header, kernel, scale_n, sizeof(EpilogueArgs), ScaleAKMajor,
+            RowBias, args.launch_info.row_first_store);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -409,12 +416,15 @@ __global__ void {12}(
 
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 
-inline FP8GemmRuntime::GemmArguments make_fp8_dense_gemm_args(
+using FP8GemmRuntime = FP8GemmRuntimeT<false>;
+
+template <typename Runtime = FP8GemmRuntime>
+inline typename Runtime::GemmArguments make_fp8_dense_gemm_args(
         const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
         const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
         const torch::Tensor& out, int m, int n, int k, int num_sms) {
     using Stride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
-    using ScaleConfig = FP8GemmRuntime::ScaleConfig;
+    using ScaleConfig = typename Runtime::ScaleConfig;
     const auto shape = cute::make_shape(m, n, k, 1);
     const auto sd = cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(m, n, 1));
     return {
@@ -432,10 +442,17 @@ inline FP8GemmRuntime::GemmArguments make_fp8_dense_gemm_args(
     };
 }
 
+template <bool ScaleAKMajor = false, bool RowBias = false>
 static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
                      const torch::Tensor& rhs_scales, const torch::Tensor& out, const int& m, const int& n,
-                     const int& k, std::optional<ConfigTuple> configs = std::nullopt) {
-    auto lhs_scales_aligned = get_mn_major_tma_aligned_tensor(lhs_scales);
+                     const int& k, std::optional<ConfigTuple> configs = std::nullopt,
+                     std::optional<int64_t> lhs_row_stride = std::nullopt,
+                     const torch::Tensor* bias = nullptr) {
+    using Runtime = FP8GemmRuntimeT<ScaleAKMajor, RowBias>;
+    const auto scale_a = [&] {
+        if constexpr (ScaleAKMajor) return lhs_scales;
+        else return get_mn_major_tma_aligned_tensor(lhs_scales);
+    }();
     int num_sms = get_num_sms();
 
     ConfigTuple selected_config;
@@ -447,22 +464,91 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
         selected_config = deep_gemm_fp8_common::get_best_configs(m, n, k, 1, num_sms);
     }
 
+    if constexpr (RowBias) {
+        constexpr int kDecodeRows = 16, kDecodeColumns = 64, kDecodeWarpColumns = 16;
+        constexpr int kDecodeK = 128, kDecodeStages = 4, kMinRings = 2;
+        const auto props = device_runtime->get_prop();
+        const bool full_device = num_sms == props->multiProcessorCount;
+        const bool adaptive = !configs && full_device && get_ppu_arch() == AC_PPU0015;
+        // Decode fits in one row tile. A narrower column tile can fill idle
+        // CUs without rereading the weights across multiple row tiles.
+        if (adaptive && m <= kDecodeRows && n % kDecodeColumns == 0 && n / kDecodeColumns >= num_sms &&
+            k % kDecodeK == 0 && k / kDecodeK >= kMinRings * kDecodeStages) {
+            const int64_t cache = props->l2CacheSize;
+            const int64_t scales = (int64_t(m) + ceil_div(n, kDecodeK)) * (k / kDecodeK) * sizeof(float);
+            const int64_t inputs = (int64_t(m) + n) * k;
+            const int64_t output = out.nbytes() + n * out.element_size();
+            const bool resident = inputs + scales + output <= cache;
+            const bool underfilled = std::get<0>(selected_config) < num_sms &&
+                int64_t(n) * k >= 2 * cache && n / kDecodeColumns >= 2 * num_sms;
+            if (resident || underfilled) {
+                selected_config = deep_gemm_fp8_common::make_config_result(
+                    num_sms, k, kDecodeRows, kDecodeColumns, kDecodeK, kDecodeRows, kDecodeWarpColumns, kDecodeStages);
+            }
+        }
+
+        // When a partial K panel follows a full ring, double the N span
+        // to amortize the final panel and bias loads over a wider tile.
+        if (adaptive && k % 128 && k >= 512 && n % 256 == 0 &&
+            int64_t(m / 192) * (n / 256) >= num_sms) {
+            selected_config = deep_gemm_fp8_common::make_config_result(
+                num_sms, k, 192, 256, 128, 48, 64, 4);
+        }
+        constexpr int kBlockM = 96, kBlockN = 128, kBlockK = 128;
+        constexpr int kWarpM = 48, kWarpN = 32;
+        constexpr int kStages = 2, kTailStages = 3, kWaves = 2;
+        const int panels = ceil_div(k, kBlockK);
+        const bool partial_k = k % kBlockK != 0;
+        const int stages = partial_k ? kTailStages : kStages;
+        const int64_t tiles = int64_t(ceil_div(m, kBlockM)) * (n / kBlockN);
+        // Issue the partial last K panel together with the full panels.
+        // A complete reduction can instead reuse two stages for two rings.
+        // Keep enough resident blocks to overlap the row stores with loads.
+        if (adaptive && n % kBlockN == 0 && panels <= (partial_k ? kTailStages : 2 * kStages)) {
+            const auto storage = deep_gemm_fp8_common::get_smem_config(stages, k, kBlockM, kBlockN, kBlockK);
+            const int smem = std::get<0>(storage);
+            const int capacity = props->sharedMemPerMultiprocessor;
+            const int resident = smem > 0 ? capacity / smem : 0;
+            if (resident && tiles >= int64_t(kWaves) * resident * num_sms)
+                selected_config = ConfigTuple{num_sms, kBlockM, kBlockN, kBlockK, kWarpM, kWarpN, stages, storage};
+        }
+    }
+
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = selected_config;
     auto SMSIZE = std::get<0>(smem_config);
     uint32_t kNumGroups = 1;
 
     dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
     dim3 grid = get_grid_shape(num_sms_new);
-    const auto gemm_args = make_fp8_dense_gemm_args(lhs, lhs_scales_aligned, rhs, rhs_scales, out, m, n, k, num_sms_new);
+    auto gemm_args = make_fp8_dense_gemm_args<Runtime>(lhs, scale_a, rhs, rhs_scales, out, m, n, k, num_sms_new);
+    if (lhs_row_stride) {
+        const auto row_stride = lhs_row_stride.value();
+        cute::get<0>(gemm_args.mainloopargs.stride_A) = row_stride;
+        cute::get<2>(gemm_args.mainloopargs.stride_A) = m * row_stride;
+    }
 
-    FP8GemmRuntime::GemmKernelParams params = FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
+    if constexpr (RowBias) {
+        // The existing epilogue reads C through its tensor strides. A zero
+        // row stride reads one bias vector and adds it before BF16 conversion.
+        gemm_args.epilogueargs.callback.beta = 1;
+        gemm_args.epilogueargs.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(bias->data_ptr<at::BFloat16>());
+        gemm_args.epilogueargs.stride_C = {0, cute::Int<1>{}, 0};
+    }
+    const auto params = Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
-    auto args = FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
-                                                     "Normal", "Default", "fp8_deep_gemm", false},
+    constexpr int kMaxRingsForRowStore = 2;
+    // Favor consecutive column stores when K is short enough for the
+    // epilogue to matter and most CTAs have an unmasked M tile.
+    const bool row_first_store = RowBias && m >= 2 * block_m &&
+        n % block_n == 0 && k % block_k == 0 && k / block_k <= kMaxRingsForRowStore * num_stages;
+    const char* kernel_name = !RowBias ? "fp8_deep_gemm" :
+        row_first_store ? "fp8_deep_gemm_row_bias_row_first" : "fp8_deep_gemm_row_bias";
+    auto args = typename Runtime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
+                                                     "Normal", "Default", kernel_name, false, row_first_store},
                                      .launch_args = {grid, block, SMSIZE},
                                      .kernel_params = params};
 
-    const auto& runtime = compiler->build_cached<FP8GemmRuntime>("fp8_deep_gemm", args);
+    const auto& runtime = compiler->build_cached<Runtime>(kernel_name, args);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
     HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
@@ -474,7 +560,7 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP8GemmRuntime::launch(runtime, args);
+        Runtime::launch(runtime, args);
     }
 
     char* pEnv_params = std::getenv("show_log");

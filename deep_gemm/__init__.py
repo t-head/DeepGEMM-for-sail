@@ -241,9 +241,63 @@ m_grouped_gemm_fp4_fp4_bf16_nt_fused = m_grouped_fp4_gemm_nt_fused
 
 # --- FP8 FP4 dense GEMM ---
 gemm_fp8_fp4_bf16_nt = fp8_fp4_gemm_nt
-fp8_fp4_gemm_nn = unimplemented
-fp8_fp4_gemm_tn = unimplemented
-fp8_fp4_gemm_tt = unimplemented
+
+def _transpose_raw_pair(pair):
+    """Transposes the raw operand and its associated scale matrix.
+
+    Args:
+        pair: Two-dimensional (quantized values, scales) pair.
+
+    Returns:
+        A (values, scales) pair with both two-dimensional views transposed.
+    """
+    values, scales = pair
+    return values.T, scales.T
+
+
+def fp8_fp4_gemm_nn(a, b, d, c=None, **kwargs):
+    """Writes the scaled product A @ B plus optional C into D.
+
+    Args:
+        a: Left (values, scales) pair in untransposed orientation.
+        b: Right (values, scales) pair in untransposed orientation.
+        d: Preallocated output matrix [M, N], overwritten in place.
+        c: Optional [1, N] broadcast bias or full [M, N] addend. Pass d for in-place
+            accumulation.
+        **kwargs: Keyword arguments forwarded to fp8_fp4_gemm_nt, including scale
+            recipes.
+    """
+    return fp8_fp4_gemm_nt(a, _transpose_raw_pair(b), d, c=c, **kwargs)
+
+
+def fp8_fp4_gemm_tn(a, b, d, c=None, **kwargs):
+    """Writes the scaled product A.T @ B plus optional C into D.
+
+    Args:
+        a: Left (values, scales) pair in transposed orientation.
+        b: Right (values, scales) pair in untransposed orientation.
+        d: Preallocated output matrix [M, N], overwritten in place.
+        c: Optional [1, N] broadcast bias or full [M, N] addend. Pass d for in-place
+            accumulation.
+        **kwargs: Keyword arguments forwarded to fp8_fp4_gemm_nt, including scale
+            recipes.
+    """
+    return fp8_fp4_gemm_nt(_transpose_raw_pair(a), _transpose_raw_pair(b), d, c=c, **kwargs)
+
+
+def fp8_fp4_gemm_tt(a, b, d, c=None, **kwargs):
+    """Writes the scaled product A.T @ B.T plus optional C into D.
+
+    Args:
+        a: Left (values, scales) pair in transposed orientation.
+        b: Right (values, scales) pair in transposed orientation.
+        d: Preallocated output matrix [M, N], overwritten in place.
+        c: Optional [1, N] broadcast bias or full [M, N] addend. Pass d for in-place
+            accumulation.
+        **kwargs: Keyword arguments forwarded to fp8_fp4_gemm_nt, including scale
+            recipes.
+    """
+    return fp8_fp4_gemm_nt(_transpose_raw_pair(a), b, d, c=c, **kwargs)
 
 # --- FP8 FP4 M-grouped GEMM ---
 m_grouped_fp8_fp4_gemm_nt_contiguous = unimplemented
