@@ -453,7 +453,7 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
     // domain to vector scatter widths and supported MMA fragments.
     double best = native_occ ? cost(native, native_occ) : std::numeric_limits<double>::infinity();
     const double native_cost = best;
-    auto narrow = native;
+    auto fallback = native;
     double shortest = native_waves / native.block_k;
     for (int bn : {128, 256}) {
         if (n % bn || (bm == 256 && bn == 256))
@@ -475,6 +475,15 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
                 const int occ = estimate_fp4_l2_occupancy(c, topk, hw).occ;
                 if (!occ || occ < native_occ)
                     continue;
+                // A shallower pipeline can release SMEM for another CTA.
+                // Require a smaller padded grid and estimate that 95% of
+                // experts fit within one warp's M extent under random routing.
+                if (resources.smem_occ == native_occ && occ > native_occ &&
+                    bn == native.block_n && bk == native.block_k &&
+                    wm == native.warp_m && wn == native.warp_n &&
+                    stages + 1 == native.num_stages && em + 1.645 * sigma <= wm &&
+                    waves_for(bn, occ) * occ < native_waves * native_occ)
+                    fallback = c;
                 // Narrow N repeats A loads. Only consider B-dominated tiles
                 // with additional residency and no extra padded columns.
                 if (bm < bn && bn < native.block_n && wm == native.warp_m && occ > native_occ) {
@@ -484,7 +493,7 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
                     // Register pressure: keep the fragment, shorten the K path.
                     if (resources.vreg_occ == native_occ && wn == native.warp_n &&
                         columns < baseline && waves / bk < shortest) {
-                        narrow = c;
+                        fallback = c;
                         shortest = waves / bk;
                     }
                     // SMEM pressure: retain total lookahead per CU. A shallower
@@ -495,7 +504,7 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
                         occ * (stages - 1) >= native_occ * (native.num_stages - 1);
                     if (resources.smem_occ == native_occ && warps == resources.warps_per_cta &&
                         bk == native.block_k && columns <= baseline && (same_depth || same_lookahead))
-                        narrow = c;
+                        fallback = c;
                 }
                 if (native_occ && !improves_schedule(c, occ, warps))
                     continue;
@@ -508,7 +517,7 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
         }
     }
     if (best == native_cost)
-        tile = narrow;
+        tile = fallback;
     // The warp-specialized kernel supports one physical geometry. Compare
     // it only with the same M and N partition and keep the grouped BM intact.
     // Unlike ordinary scatter, its consumers run concurrently with MMA.
