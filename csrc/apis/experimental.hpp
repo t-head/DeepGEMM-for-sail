@@ -5,6 +5,7 @@
 #include "../experimental/bf16_gemm_nt_with_add_norm.hpp"
 #include "../experimental/bf16_gemm_nt_with_bias_add_norm.hpp"
 #include "../experimental/bf16_gemm_nt_with_swiglu.hpp"
+#include "../experimental/fp8_gemm_nt_segmented_k.hpp"
 #include "../experimental/v41f_qkv_lora.hpp"
 #include "../experimental/v41f_wv_o_proj.hpp"
 
@@ -42,6 +43,17 @@ Args:
     b: Contiguous BF16 weights [5632, 1024], with gate rows before up rows.
     d: Disjoint, contiguous BF16 [M, 2816] output buffer.)doc",
             py::arg("a"), py::arg("b"), py::arg("d"));
+    sub.def("fp8_gemm_nt_segmented_k", &dense_fused::fp8_gemm_nt_segmented_k,
+            R"doc(Computes an FP8 NT product with K = 256 * S, S > 0.
+
+Args:
+    a: E4M3FN values [M, S, 256] at strides (S * 384, 384, 1) and scales.
+    b: K-major E4M3FN weights [N, K] with the same scale scheme as A.
+    d: Preallocated row-major BF16 [M, N] output.
+
+Both scales use FP32 block-wise K128 or FP32 channel-wise scaling.)doc",
+            py::arg("a"), py::arg("b"), py::arg("d"));
+    sub.attr("fp8_gemm_nt_segmented_k256") = sub.attr("fp8_gemm_nt_segmented_k");
     sub.def("v41f_qkv_lora", &v41f_qkv_lora,
             py::arg("x"), py::arg("qkv_weight"), py::arg("q_b_weight"), py::arg("q_norm_weight"),
             py::arg("kv_norm_weight"), py::arg("positions"), py::arg("cos_sin"), py::arg("slots"),

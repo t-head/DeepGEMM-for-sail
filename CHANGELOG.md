@@ -500,3 +500,4 @@ This is the first formal public release of DeepGEMM for PPU. The version identif
 - `experimental.bf16_gemm_nt_with_bias_add_norm` on Zhenwu M890P.
 - `experimental.bf16_gemm_nt_with_swiglu` on Zhenwu M890P.
 - Dense FP8 GEMM with row bias and FP32 Blockwise or Channelwise scales on Zhenwu M890P.
+- `experimental.fp8_gemm_nt_segmented_k` and its alias `experimental.fp8_gemm_nt_segmented_k256` support K = 256 × S for any positive segment count S on Zhenwu M890P. Both accept FP32 block-wise and FP32 channel-wise scales.

@@ -192,6 +192,9 @@ for argument descriptions and the [tests](tests/experimental) for usage examples
 - `bf16_gemm_nt_with_add_norm` adds a BF16 projection (`N = 1024`, `K = 2816`) to the residual in place, then applies RMSNorm to the rounded BF16 residual with epsilon `1e-6`.
 - `bf16_gemm_nt_with_bias_add_norm` uses `N = K = 1024` and adds a BF16 bias of length 1024 before rounding the updated residual and applying RMSNorm.
 - `bf16_gemm_nt_with_swiglu` takes BF16 weights of shape `[5632, 1024]`, with gate rows first, and writes `SiLU(gate) * up` to a BF16 output of shape `[M, 2816]`.
+- `fp8_gemm_nt_segmented_k` (also available as `fp8_gemm_nt_segmented_k256`) projects E4M3FN `A[M, S, 256]` and `B[N, S * 256]` into BF16 `D[M, N]`. For any positive segment count S, the strides of A are `(S * 384, 384, 1)`.
+
+M890P accepts FP32 block-wise or channel-wise scales. See the [scale shapes](docs/api/dense_fused.md#segmented-fp8-gemm).
 
 #### BF16 and FP8 GEMM + ReduceScatter
 

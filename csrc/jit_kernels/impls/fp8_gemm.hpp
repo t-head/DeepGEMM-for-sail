@@ -180,6 +180,10 @@ public:
         std::string gemm_type, kernel_strategy, kernel_name;
         bool enable_sbo_overlap;
         bool row_first_store = false;
+        bool segmented_a = false;
+        int row_tile_group = 2;
+        bool group_columns = false;
+        bool segmented_column_pipeline = false;
     };
 
     // Main Arguments
@@ -244,17 +248,22 @@ public:
                                info.block_m, info.block_n, info.block_k, info.num_groups,
                                info.warp_m, info.warp_n, info.num_stages, info.gemm_type,
                                info.kernel_strategy, info.enable_sbo_overlap,
-                               info.kernel_name, args.launch_args.smem_size, ScaleAKMajor, info.row_first_store);
+                               info.kernel_name, args.launch_args.smem_size, ScaleAKMajor, info.row_first_store,
+                               info.segmented_a, info.row_tile_group, info.group_columns, info.segmented_column_pipeline);
     }
 
     static std::string generate_impl(const Args& args, const char* header = "deep_gemm/impls/fp8_gemm.cuh",
-                                     const char* kernel = "DeepGemmUniversal", const char* scale_n = "cute::_128") {
+                                     const char* kernel = "DeepGemmUniversal", const char* scale_n = "cute::_128",
+                                     const char* extra_header = "", const char* op = "GemmKernel") {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
         return fmt::format(
             R"(
 #include <{18}>
-#include <deep_gemm/common/gemm_occ_model.cuh>
+#define DG_SEGMENTED_LAYOUT_ONLY
+#include <deep_gemm/experimental/fp8_gemm_nt_segmented_k.cuh>
+#undef DG_SEGMENTED_LAYOUT_ONLY
+{29}#include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
@@ -283,7 +292,7 @@ using ScaleGranularityShape = cute::Shape<cute::_1,{20},cute::_128>;
 using ScaleConfig         = decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, {22}, true>(ScaleGranularityShape{{}}));
 using LayoutSFA           = decltype(ScaleConfig::deduce_layoutSFA());                     // Layout type for SFA matrix operand
 using LayoutSFB           = decltype(ScaleConfig::deduce_layoutSFB());
-static constexpr bool kUseNStageKernel = SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * KernelAiuMultistageOnN::N_EXPAND) == 0)
+static constexpr bool kUseNStageKernel = (!{25} || {28}) && SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * KernelAiuMultistageOnN::N_EXPAND) == 0)
                                           && (BLOCK_K == 128) && (SHAPE_K % BLOCK_K == 0) && STAGES == 2;
 constexpr int N_EXPAND = kUseNStageKernel ? KernelAiuMultistageOnN::N_EXPAND : 1;
 
@@ -295,8 +304,10 @@ using TileScheduler = DeepGemmScheduler<
   BLOCK_N * N_EXPAND,
   NUM_GROUPS,
   ceil_div((uint32_t)SHAPE_N, (uint32_t)(BLOCK_N * N_EXPAND)),
-  2,
-  EpilogueType::Default
+  {26},
+  EpilogueType::Default,
+  false,
+  {27}
 >;
 
 static constexpr bool UseAIU = true;
@@ -326,7 +337,7 @@ using ArchTag = cutlass::arch::PPU0015;
 using ElementAccumulator  = float;                                          // Element type for internal accumulation
 using ElementCompute      = float;                                          // Element type for epilogue computation
 using ElementScalar    = ElementCompute;
-using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
+using DenseMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
   ArchTag, cutlass::arch::OpClassTensorOp,
   ElementA, cute::tuple<LayoutA, LayoutSFA>, AlignmentA,
   ElementB, cute::tuple<LayoutB, LayoutSFB>, AlignmentB,
@@ -336,6 +347,7 @@ using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder
   Int<STAGES>,
   cutlass::gemm::KernelAiuMultistageWithBlockWiseScale
 >::CollectiveOp;
+using CollectiveMainloop = cute::conditional_t<{25}, dense_fused::SegmentedFp8Mainloop<DenseMainloop, SHAPE_K>, DenseMainloop>;
 
 using EpilogueDispatchPolicy = cutlass::epilogue::EpilogueSimtVectorized;
 using EpilogueTileType = cutlass::epilogue::collective::EpilogueTileAuto;
@@ -395,7 +407,7 @@ __global__ void {12}(
   typename GemmKernel::Params params
 ) {{
   extern __shared__ char smem[];
-  GemmKernel op;
+  {30} op;
   op(params, smem);
 }}
 }}
@@ -406,11 +418,54 @@ __global__ void {12}(
             args.launch_info.kernel_strategy, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_name,
             hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
             args.launch_args.smem_size, header, kernel, scale_n, sizeof(EpilogueArgs), ScaleAKMajor,
-            RowBias, args.launch_info.row_first_store);
+            RowBias, args.launch_info.row_first_store, args.launch_info.segmented_a, args.launch_info.row_tile_group,
+            args.launch_info.group_columns, args.launch_info.segmented_column_pipeline, extra_header, op);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    }
+};
+
+// Separate runtime types keep the include hash and the cooperative launch
+// attributes local to segmented A. The dense launch stays unchanged.
+template <class Base>
+struct SegmentedTailRuntime final : LaunchRuntime<SegmentedTailRuntime<Base>> {
+    using Args = typename Base::Args;
+    static auto compile_key(const Args& args) { return Base::compile_key(args); }
+
+    static std::string generate_impl(const Args& args) {
+        return Base::generate_impl(args, "deep_gemm/impls/fp8_gemm.cuh", "DeepGemmUniversal", "cute::_128",
+                                   "#include <deep_gemm/experimental/segmented_tail.cuh>\n",
+                                   "dense_fused::SegmentedTail<GemmKernel, SHAPE_N, SHAPE_K>");
+    }
+
+    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, Args args) {
+        LaunchAttrHandle attr{};
+#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
+        attr.id = hggcLaunchAttributeCooperative;
+        attr.val.cooperative = 1;
+#else
+        attr.id = HG_LAUNCH_ATTRIBUTE_COOPERATIVE;
+        attr.value.cooperative = 1;
+#endif
+        config.attrs = &attr;
+        config.numAttrs = 1;
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
+    }
+};
+
+template <class Base>
+struct SegmentedPanelRuntime final : LaunchRuntime<SegmentedPanelRuntime<Base>> {
+    using Args = typename Base::Args;
+    static auto compile_key(const Args& args) { return Base::compile_key(args); }
+    static std::string generate_impl(const Args& args) {
+        return Base::generate_impl(args, "deep_gemm/impls/fp8_gemm.cuh", "DeepGemmUniversal", "cute::_128",
+                                   "#include <deep_gemm/experimental/segmented_panel.cuh>\n",
+                                   "dense_fused::SegmentPanelKernel<GemmKernel, SHAPE_K>");
+    }
+    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+        Base::launch_impl(kernel, config, args);
     }
 };
 
@@ -442,8 +497,25 @@ inline typename Runtime::GemmArguments make_fp8_dense_gemm_args(
     };
 }
 
+struct SegmentedNStageTile {
+    static constexpr int kSegmentWidth = 256;
+    static constexpr int kSegments = 2;
+    static constexpr int kRows = 64, kColumns = 128, kReduction = 128;
+    static constexpr int kWarpRows = 32, kWarpColumns = 32, kStages = 2;
+    static constexpr int kColumnPanels = 4;
+    static constexpr int kMinimumRowPanels = 2, kTilesPerCu = 3;
+    static constexpr int kColumnsPerCta = kColumnPanels * kColumns;
+
+    static bool has_work(int m, int n, int k, int num_sms) {
+        const int64_t row_panels = ceil_div(m, kRows);
+        return k == kSegments * kSegmentWidth && n % kColumnsPerCta == 0 &&
+            m >= kMinimumRowPanels * kRows &&
+            row_panels * (n / kColumnsPerCta) >= kTilesPerCu * num_sms;
+    }
+};
+
 template <bool ScaleAKMajor = false, bool RowBias = false>
-static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
+static bool fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
                      const torch::Tensor& rhs_scales, const torch::Tensor& out, const int& m, const int& n,
                      const int& k, std::optional<ConfigTuple> configs = std::nullopt,
                      std::optional<int64_t> lhs_row_stride = std::nullopt,
@@ -515,10 +587,27 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     }
 
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = selected_config;
+    constexpr int kSegmentK = 256;
+    const bool segmented_a = lhs_row_stride && k > kSegmentK;
+    if (segmented_a && (block_k <= 0 || kSegmentK % block_k != 0)) return false;
     auto SMSIZE = std::get<0>(smem_config);
     uint32_t kNumGroups = 1;
 
     dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
+    // The dense scheduler minimizes the number of CUs for a fixed
+    // number of waves. Here spare CUs can instead split the final wave.
+    // Decide before constructing the scheduler so grid and strides agree.
+    bool split_tail = false;
+    if constexpr (!RowBias && !ScaleAKMajor) {
+        constexpr int kMinGroups = 32, kMaxFullWaves = 12;
+        const int64_t blocks = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
+        split_tail = segmented_a && block.x == 16 * 32 && block_k == 128 &&
+            k / block_k >= kMinGroups && num_sms > 0 &&
+            (block_m == 128 || block_m == 192) && (block_n == 256 || block_n == 384) &&
+            blocks > num_sms && blocks < int64_t(kMaxFullWaves + 1) * num_sms &&
+            blocks % num_sms && 2 * (blocks % num_sms) <= num_sms;
+        if (split_tail) num_sms_new = num_sms;
+    }
     dim3 grid = get_grid_shape(num_sms_new);
     auto gemm_args = make_fp8_dense_gemm_args<Runtime>(lhs, scale_a, rhs, rhs_scales, out, m, n, k, num_sms_new);
     if (lhs_row_stride) {
@@ -541,17 +630,98 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     // epilogue to matter and most CTAs have an unmasked M tile.
     const bool row_first_store = RowBias && m >= 2 * block_m &&
         n % block_n == 0 && k % block_k == 0 && k / block_k <= kMaxRingsForRowStore * num_stages;
-    const char* kernel_name = !RowBias ? "fp8_deep_gemm" :
+    constexpr int kDefaultRowTileGroup = 2;
+    bool group_columns = false;
+    constexpr int kColumnTileGroup = 8;
+    if (segmented_a && block_m < 192) {
+        // The 16-warp 192x256 mainloop reuses a B panel across an adjacent
+        // pair of row tiles while K is in flight. Preserve this order there.
+        // For shorter rows switch to an N group only when it reduces the
+        // wave's cached operand footprint below the L2 capacity.
+        const int rows_per_wave = ceil_div(num_sms_new, kColumnTileGroup);
+        const int64_t a_bytes = int64_t(block_m) * k;
+        const int64_t b_bytes = int64_t(block_n) * k;
+        const int64_t row_bytes = kDefaultRowTileGroup * a_bytes +
+            ceil_div(num_sms_new, kDefaultRowTileGroup) * b_bytes;
+        const int64_t col_bytes = rows_per_wave * a_bytes + kColumnTileGroup * b_bytes;
+        const auto l2 = device_runtime->get_prop()->l2CacheSize;
+        group_columns = ceil_div(m, block_m) >= 2 * rows_per_wave &&
+                        ceil_div(n, block_n) >= kColumnTileGroup && col_bytes <= l2 && row_bytes > l2;
+    }
+    const int row_tile_group = group_columns ? kColumnTileGroup : kDefaultRowTileGroup;
+    constexpr unsigned kWarpsPerInterleaveGroup = 8;
+    constexpr unsigned kInterleaveGroups = 2;
+    constexpr unsigned kThreadsPerWarp = 32;
+    constexpr unsigned kWarpInterleavedCta = kInterleaveGroups * kWarpsPerInterleaveGroup * kThreadsPerWarp;
+    // Use the native FP8 compiler schedule when two warp groups share
+    // the same CTA and alternate tensor work and asynchronous copies.
+    const bool warp_interleaved = segmented_a && block.x == kWarpInterleavedCta;
+    using NStageTile = SegmentedNStageTile;
+    const bool column_pipeline = segmented_a && NStageTile::has_work(m, n, k, num_sms) &&
+        block_m == NStageTile::kRows && block_n == NStageTile::kColumns &&
+        block_k == NStageTile::kReduction && num_stages == NStageTile::kStages &&
+        warp_m == NStageTile::kWarpRows && warp_n == NStageTile::kWarpColumns;
+    const char* name = !segmented_a ? "fp8_deep_gemm" :
+        column_pipeline ? "fp8_gemm_segmented_a_short_k" :
+        warp_interleaved ? "fp8_deep_gemm_segmented_a" : "fp8_gemm_segmented_a";
+    const char* kernel_name = !RowBias ? name :
         row_first_store ? "fp8_deep_gemm_row_bias_row_first" : "fp8_deep_gemm_row_bias";
     auto args = typename Runtime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
-                                                     "Normal", "Default", kernel_name, false, row_first_store},
+                                                     "Normal", "Default", kernel_name, false, row_first_store,
+                                                     segmented_a, row_tile_group, group_columns, column_pipeline},
                                      .launch_args = {grid, block, SMSIZE},
                                      .kernel_params = params};
 
+    if constexpr (!RowBias && !ScaleAKMajor) {
+        const int64_t blocks = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
+        if (split_tail) {
+            using Tail = SegmentedTailRuntime<Runtime>;
+            constexpr const char* tail_name = "fp8_deep_gemm_segmented_tail";
+            auto split = args;
+            split.launch_info.kernel_name = tail_name;
+            split.launch_args.grid_dim.x = num_sms;
+            const auto& kernel = compiler->build_cached<Tail>(tail_name, split);
+            int active = 0;
+            if (hgOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel->kernel, block.x, SMSIZE) == 0 &&
+                active > 0) {
+                auto partials = torch::empty({num_sms, block_m, block_n}, lhs.options().dtype(torch::kFloat));
+                split.kernel_params.workspace = partials.data_ptr();
+                Tail::launch(kernel, split);
+                return true;
+            }
+        }
+        // Keep the four-stage ring live across adjacent output tiles. Limit
+        // the accumulator footprint to 72 floats per thread so the next
+        // tile's descriptors do not cause a register spill.
+        constexpr int kPanelStages = 4;
+        const bool compact = (block_m == 128 && block_n == 256 && warp_m == 32 && warp_n == 64) ||
+                             (block_m == 96 && block_n == 384 && warp_m == 48 && warp_n == 48);
+        if (warp_interleaved && compact && block_k == 128 && num_stages == kPanelStages &&
+            k >= 2 * kPanelStages * block_k && k % (kPanelStages * block_k) == 0 &&
+            num_sms_new > 0 && blocks > num_sms_new) {
+            using Panel = SegmentedPanelRuntime<Runtime>;
+            // With at least three waves, most CTAs overlap the next tile's
+            // loads with the current promotion and store. Leave register
+            // reuse to the scheduler to avoid lengthening operand lifetimes.
+            const char* panel_name = blocks > 2LL * num_sms_new ?
+                "fp8_deep_gemm_segmented_panel_stream" : "fp8_deep_gemm_segmented_panel";
+            auto panel_args = args;
+            panel_args.launch_info.kernel_name = panel_name;
+            const auto& kernel = compiler->build_cached<Panel>(panel_name, panel_args);
+            int active = 0;
+            if (hgOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel->kernel, block.x, SMSIZE) == 0 &&
+                active > 0) {
+                panel_args.launch_args.grid_dim.x *= active;
+                Panel::launch(kernel, panel_args);
+                return true;
+            }
+        }
+    }
     const auto& runtime = compiler->build_cached<Runtime>(kernel_name, args);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
     HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
+    if (segmented_a && blocks_per_cu <= 0) return false;
     args.launch_args.grid_dim.x *= blocks_per_cu;
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
@@ -577,5 +747,6 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
                warp_m, warp_n, block_k, num_stages);
         printf("SMSIZE:%d, vreg:%d, stack:%d\n", int(SMSIZE), int(numRegs), int(localSize));
     }
+    return true;
 }
 } // namespace deep_gemm
