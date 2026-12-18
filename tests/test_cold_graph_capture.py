@@ -127,7 +127,7 @@ def worker(kind, phase):
         new_bins = after - before
         assert new_bins, 'Target must first compile inside capture'
         if kind in ('fp8-channel-cute-free', 'fp8-einsum-cute-free') and torch.cuda.get_device_capability(0) == (8, 9):
-            expected = 'batch_fp8_dense_gemm_cute_free' if kind == 'fp8-einsum-cute-free' else 'fp8_dense_gemm_cute_free'
+            expected = 'ppu0015_batch_fp8_dense_gemm_cute_free' if kind == 'fp8-einsum-cute-free' else 'ppu0015_fp8_dense_gemm_cute_free'
             assert any(expected in (cache / Path(b).parent / 'kernel.cu').read_text() for b in new_bins), new_bins
     else:
         assert after == before, 'Target must load the pre-existing disk cache'

@@ -424,7 +424,7 @@ with BF16 scales, use `PreprocessMode.W4A16_INT4`. These modes require
 `fuse_activation=False`. Existing MXFP4-with-BF16-scale data must be
 converted to a supported quantization format and layout before use;
 removing the keyword alone is insufficient. See the
-[preprocessing implementation](csrc/jit_kernels/heuristics/common_preprocess.hpp)
+[preprocessing implementation](csrc/jit_kernels/heuristics/ppu0010/common_preprocess.hpp)
 for the required weight and scale layouts.
 
 #### NVFP4 W4A8 GEMMs (M890)
@@ -843,7 +843,7 @@ for SiTU divisions and post-activation FP8 quantization; `False` uses regular
 FP32 division. Both modes always use native PPU sigmoid and tanh. Input
 pre-dispatch quantization has no `fast_math` argument and is unchanged.
 
-##### SM80 INT8 MegaMoE
+##### PPU 1.0 INT8 MegaMoE
 
 On 810E, `int8_int8_mega_moe` uses per-token activation scales and
 per-channel weight scales. GEMM1 accumulates in INT32 and dequantizes to
@@ -1042,7 +1042,7 @@ run an automatic tuning search. On 810E dense BF16, explicit `configs` override
 matching LUT entries; matching entries override automatic dispatch. A parsed
 entry that violates the device's tile, alignment or resource requirements is
 rejected before JIT/launch, just like an invalid explicit configuration. See the
-[LUT loader](csrc/jit_kernels/heuristics/runtime_lut.hpp) for validation rules.
+[LUT loader](csrc/jit_kernels/heuristics/ppu0010/runtime_lut.hpp) for validation rules.
 
 ## Optimizations
 

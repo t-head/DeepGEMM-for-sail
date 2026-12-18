@@ -261,7 +261,7 @@ static_assert(!buffered_output_automatic(4096,7168,16384));
 
 def test_buffered_policy_compile_time_assertions(tmp_path):
     header = (Path(__file__).resolve().parents[1] /
-              'csrc/jit_kernels/heuristics/bf16_buffered_output.hpp')
+              'csrc/jit_kernels/heuristics/ppu0015/bf16_buffered_output.hpp')
     source = tmp_path / 'bf16_buffered_policy.cpp'
     source.write_text(f'#include <initializer_list>\n#include "{header}"\n' + POLICY_ASSERTIONS)
     subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-pedantic', '-fsyntax-only',

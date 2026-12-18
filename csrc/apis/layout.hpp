@@ -4,9 +4,9 @@
 
 #include <variant>
 
-#include "../jit_kernels/heuristics/common_a8w4_int8.hpp"
-#include "../jit_kernels/heuristics/common_fp4.hpp"
-#include "../jit_kernels/heuristics/common_preprocess.hpp"
+#include "../jit_kernels/heuristics/ppu0010/common_a8w4_int8.hpp"
+#include "../jit_kernels/heuristics/ppu0015/common_fp4.hpp"
+#include "../jit_kernels/heuristics/ppu0010/common_preprocess.hpp"
 #include "../jit_kernels/heuristics/runtime.hpp"
 #include "../jit_kernels/impls/ppuxx_layout.hpp"
 #include "../utils/layout.hpp"

@@ -36,7 +36,7 @@ class SymmBuffer:
     """Symmetric workspace for the supported PPU MegaMoE precisions.
 
     mma_type='fp4xfp4' (also 'mxfp4xmxfp4') selects W4A4; 'fp8xfp4' selects W4A8.
-    'int8xint8' selects SM80 INT8 with one FP32 scale per token.
+    'int8xint8' selects PPU0010 INT8 with one FP32 scale per token.
     'bf16xfp4' selects W4A16; 'fp8xfp8' selects W8A8, with
     quantization='channelwise' (default) or 'blockwise'. intermediate_hidden is I.
 
@@ -201,7 +201,7 @@ def transform_weights_for_mega_moe(
     UE8M0 scales with one scale per 32 elements. L1 gate/up rows interleave
     one by one, and both scales become packed uint16 N-major.
     INT8 uses int8 weights [E,2*I,H] / [E,H,I] and FP32 per-output-channel
-    scales [E,2*I] / [E,H]. SM80 interleaves L1 weights and scales in groups
+    scales [E,2*I] / [E,H]. PPU0010 interleaves L1 weights and scales in groups
     of four. L2 weights are unchanged in both formats.
     Pass raw [gate...][up...] L1 rows; do not transform prepared pairs twice.
     Transform independently allocated master and replica banks separately.
@@ -246,7 +246,7 @@ def transform_weights_for_mega_moe(
         raise ValueError('Unsupported MegaMoE hidden or intermediate dimension')
     if int8:
         if torch.cuda.get_device_capability(w1.device) != (8, 0):
-            raise ValueError('INT8 MegaMoE requires SM80')
+            raise ValueError('INT8 MegaMoE requires PPU0010')
         return (_C.preprocess_weights_and_scales(_C.PreprocessMode.INT8, True, w1, s1),
                 (w2, s2))
     return (_C.preprocess_mxfp4_weight_for_act_and_quant_fusing(w1, s1),

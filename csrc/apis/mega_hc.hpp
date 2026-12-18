@@ -6,7 +6,7 @@
 #include <optional>
 #include <tuple>
 #include "../utils/layout.hpp"
-#include "../jit_kernels/impls/mega_hc.hpp"
+#include "../jit_kernels/impls/ppu0015/mega_hc.hpp"
 
 namespace deep_gemm::mega_hc {
 
