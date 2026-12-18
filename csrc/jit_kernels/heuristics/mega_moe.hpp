@@ -198,8 +198,6 @@ static int select_l1_copy_blocks(
         const int64_t compute = ceil_div<int64_t>(
             copy_tasks * ceil_div(n, config.block_n), cta_slots - ncb) * gemm_cost;
         const bool low_headroom = copy * 3 > compute * 2;
-        // For Qwen3.8 (H8192/I2048), keep NCB6 when NCB3 has insufficient supply headroom.
-        if (n == 4096 && k == 4096 && config.num_sms > 6 && ncb == 3 && low_headroom) return 6;
         // Two copy CTAs need headroom for unmodeled peer-load and publication latency.
         if (ncb == 2 && low_headroom) continue;
 
@@ -231,8 +229,12 @@ static int aligned_copy_ktpf(int k, int bk, int min_k_tiles, bool balance = fals
 }
 
 struct MegaMoEL1GemmConfig {
-    MegaMoEPhaseConfig base, tile;
+    MegaMoEPhaseConfig tile;
     bool has_record;
+    int slots = 0;
+    int64_t m_blocks = 0, tasks = 0;
+
+    int64_t waves() const { return slots ? ceil_div<int64_t>(tasks, slots) : 0; }
 };
 
 struct MegaMoEL1CopyConfig {
@@ -241,12 +243,21 @@ struct MegaMoEL1CopyConfig {
 
 static MegaMoEL1CopyConfig select_l1_copy_config(
     const MegaMoEL1GemmConfig& gemm, int n, int k, int groups, int expected_m) {
-    const auto& [base, tile, has_record] = gemm;
-    // Use the original stripe to size the copy grid and estimate the remaining bytes.
+    // Use the selected GEMM tile for both the copy budget and the stripe load estimate.
+    const auto& tile = gemm.tile;
     constexpr int min_k_tiles = 16;  // Leave enough work in the first stripe to overlap the next copy.
-    const int ktpf = aligned_copy_ktpf(k, base.block_k, min_k_tiles);
-    const int blocks = select_l1_copy_blocks(expected_m, n, k, groups, base, ktpf);
-    if (has_record) return {blocks, ktpf};
+    const int ktpf = aligned_copy_ktpf(k, tile.block_k, min_k_tiles);
+    int blocks = select_l1_copy_blocks(expected_m, n, k, groups, tile, ktpf);
+    if (gemm.has_record) return {blocks, ktpf};
+
+    // Add producers only when the copy queue outlasts the estimated compute waves.
+    // If GEMM needs the producers back, aim for one round so they rejoin sooner.
+    const auto waves = gemm.waves();
+    if (waves && gemm.m_blocks > waves * blocks) {
+        const bool need_producers = gemm.tasks > waves * (gemm.slots - blocks);
+        const auto target = need_producers ? gemm.m_blocks : ceil_div(gemm.m_blocks, waves);
+        if (target < tile.num_sms) blocks = static_cast<int>(target);
+    }
 
     // One flag saves a fence, but GEMM has to wait for the whole row.
     // A busy expert can fill several tiles, so count a full tile for each
@@ -254,9 +265,8 @@ static MegaMoEL1CopyConfig select_l1_copy_config(
     constexpr int max_loads_per_warp = 32;
     const int warps = tile.num_warps();
     const int64_t loads_per_warp = int64_t(ceil_div(expected_m, warps)) * ceil_div(k, 512);
-    const int64_t m_blocks = int64_t(groups) * ceil_div(expected_m, tile.block_m);
-    const int tail_bytes = std::max(0, k - ktpf * base.block_k);
-    const int64_t tail_loads = ceil_div<int64_t>(m_blocks, blocks) * ceil_div(tile.block_m, warps)
+    const int tail_bytes = std::max(0, k - ktpf * tile.block_k);
+    const int64_t tail_loads = ceil_div<int64_t>(gemm.m_blocks, blocks) * ceil_div(tile.block_m, warps)
         * ceil_div(tail_bytes, 512);
     if (loads_per_warp > max_loads_per_warp || tail_loads > max_loads_per_warp)
         return {blocks, aligned_copy_ktpf(k, tile.block_k, min_k_tiles, /*balance=*/true)};
@@ -273,21 +283,19 @@ static int l1_cta_slots(const hggcDeviceProp& prop, const MegaMoEPhaseConfig& ti
     return tile.num_sms * resident;
 }
 
-static MegaMoEPhaseConfig tune_l1_pipeline(
+static MegaMoEL1GemmConfig tune_l1_pipeline(
     const MegaMoEPhaseConfig& base, int n, int groups, int expected_m) {
-    // Spread the same CTA tile over one warp per engine without widening WarpN.
-    if (base.num_warps() > deep_gemm_adaptive::WE_PER_CU) return base;
+    const auto prop = device_runtime->get_prop();
+    MegaMoEL1GemmConfig gemm{base, false};
+    gemm.slots = l1_cta_slots(*prop, base);
+    gemm.m_blocks = int64_t(groups) * ceil_div(expected_m, base.block_m);
+    gemm.tasks = gemm.m_blocks * ceil_div(n, base.block_n);
 
+    // Spread the same CTA tile over one warp per engine without widening WarpN.
+    if (!gemm.slots || base.num_warps() > deep_gemm_adaptive::WE_PER_CU) return gemm;
     const int bm = base.block_m, bn = base.block_n;
     const int wn = bn * (bm / base.warp_m) / deep_gemm_adaptive::WE_PER_CU;
-    if (wn < 16) return base;
-
-    const auto prop = device_runtime->get_prop();
-    const int base_slots = l1_cta_slots(*prop, base);
-    if (!base_slots) return base;
-
-    const int64_t tasks = int64_t(groups) * ceil_div(expected_m, bm) * ceil_div(n, bn);
-    const auto waves = ceil_div<int64_t>(tasks, base_slots);
+    if (wn < 16) return gemm;
 
     auto candidate = base;
     candidate.warp_n = wn;
@@ -298,7 +306,11 @@ static MegaMoEPhaseConfig tune_l1_pipeline(
 
     // Keep the extra prefetch stage only if the work still fits in the same number of waves.
     const int candidate_slots = l1_cta_slots(*prop, candidate);
-    return candidate_slots * waves >= tasks ? candidate : base;
+    if (candidate_slots * gemm.waves() >= gemm.tasks) {
+        gemm.tile = candidate;
+        gemm.slots = candidate_slots;
+    }
+    return gemm;
 }
 
 static MegaMoEL1GemmConfig select_l1_gemm_config(
@@ -320,11 +332,9 @@ static MegaMoEL1GemmConfig select_l1_gemm_config(
         if (fused_tile_fits(candidate, num_ranks, num_experts_per_rank)) {
             base = candidate;
         }
+        return {base, true};
     }
-
-    // Keep using the original tile to size the copy grid, even if GEMM uses a deeper pipeline.
-    const auto tile = record ? base : tune_l1_pipeline(base, n, num_experts_per_rank, expected_m);
-    return {base, tile, record.has_value()};
+    return tune_l1_pipeline(base, n, num_experts_per_rank, expected_m);
 }
 
 static MegaMoEL1Config get_l1_config(
