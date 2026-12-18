@@ -12,6 +12,7 @@ if not os.path.isfile(os.path.join(PPU_HOME, 'bin', 'hgcc')):
 
 from . import deep_gemm_tuner
 from . import _C
+from .linear import bf16_linear
 
 # Configs
 from ._C import (
@@ -54,6 +55,7 @@ from ._C import (
 from ._C import (
     # BF16 GEMMs
     bf16_gemm_nt,
+    bf16_linear_backward,
     bf16_gemm_nn,
     bf16_gemm_tn,
     bf16_gemm_tt,

@@ -1195,7 +1195,7 @@ def parse_deepgemm_string_re(s):
     supported_indexer_epilogue_type = ["fp32", "bf16"]
     supported_quant_type = ["non_quantized", "block", "channel", "group"]
     import re
-    supported_gemm_type.extend(("KGroupedContiguous", "KGroupedNopad", "GemmReduceScatter"))
+    supported_gemm_type.extend(("KGroupedContiguous", "KGroupedNopad", "GemmReduceScatter", "Bf16Linear", "Bf16LinearBackward"))
     dg_params = r"(" + "|".join(supported_gemm_type) + r"),(.+)"
     pattern = re.compile(dg_params)
     m = pattern.search(s.strip("."))
@@ -1580,6 +1580,143 @@ def bench_dense_beta_pair(args, gemm, out, c, initial_c, product, check):
           f'calls_per_graph={calls}, rounds={rounds}')
 
 
+def bf16_test_call(args, op, device, check):
+    if not check or not args.get('worker_thread'):
+        return gemm_call_with_sms(args, op)
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Allocate inputs on the caller and dispatch on a fresh backward worker.
+    torch.cuda.synchronize(device)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(gemm_call_with_sms, args, op).result()
+    torch.cuda.synchronize(device)
+    return result
+
+
+def test_bf16_linear(args):
+    """Check the training entry point with a strided upstream gradient."""
+    if args['data_type'] != torch.bfloat16:
+        raise ValueError('Bf16Linear requires data_type:bf16')
+    m, n, k = (args[key] for key in ('m', 'n', 'k'))
+
+    def values(*shape):
+        if args.get('random_input'):
+            return torch.randn(shape, device='cuda', dtype=torch.bfloat16)
+        return torch.randint(-3, 4, shape, device='cuda').bfloat16()
+
+    # Autograd records the leaf stream. Create graph inputs on the capture stream.
+    stream = torch.cuda.Stream() if args.get('graph_replays') else torch.cuda.current_stream()
+    with torch.cuda.stream(stream):
+        _check_linear(args, values, m, n, k)
+
+
+def _check_linear(args, values, m, n, k):
+    inputs = [values(m, k), values(n, k)]
+    if args.get('with_bias'):
+        offset = int(args.get('offset_bias', 0))
+        inputs.append(values(n + offset)[offset:])
+    trainable = inputs[:1] if args.get('frozen_weight') else inputs
+    for t in trainable:
+        t.requires_grad_()
+    grad = values(m, n) if args.get('contiguous_grad') else values(n, m).T
+    if args.get("negative"):
+        grad = torch._neg_view(grad.contiguous())
+
+    def run(op):
+        out = op(*inputs)
+        return (out, *torch.autograd.grad(out, trainable, grad))
+
+    def check(actual):
+        for got, expected in zip(actual, run(torch.nn.functional.linear), strict=True):
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+    def op():
+        if args.get('fp16_autocast'):
+            with torch.autocast('cuda', dtype=torch.float16):
+                return run(deep_gemm.bf16_linear)
+        return run(deep_gemm.bf16_linear)
+
+    result = gemm_call_with_sms(args, op)
+    if os.environ.get('HGGC_WARM_UP') or deep_gemm.get_compile_mode() == 1:
+        return
+    if get_acc_check():
+        check(result)
+        if args.get('graph_replays'):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+                captured = op()
+            for _ in range(args['graph_replays']):
+                with torch.no_grad():
+                    for tensor in (*inputs, grad):
+                        tensor.copy_(values(*tensor.shape))
+                graph.replay()
+                check(captured)
+
+
+def test_bf16_linear_backward(args):
+    """Replay the public BF16 backward call, including the reduced-CU path."""
+    if args['data_type'] != torch.bfloat16:
+        raise ValueError('Bf16LinearBackward requires data_type:bf16')
+    m, n, k = (args[key] for key in ('m', 'n', 'k'))
+
+    def operand(rows, cols):
+        if args.get('random_input'):
+            return torch.randn((rows, cols), device='cuda', dtype=torch.bfloat16)
+        # Integer products and partial sums are exactly representable in FP32.
+        return torch.randint(-3, 4, (rows, cols), device='cuda').bfloat16()
+
+    grad, x, weight = operand(m, n), operand(m, k), operand(n, k)
+    if args.get('negative'):
+        x = torch._neg_view(x)
+    op = functools.partial(deep_gemm.bf16_linear_backward, grad, x, weight)
+    compiling = bool(os.environ.get('HGGC_WARM_UP')) or deep_gemm.get_compile_mode() == 1
+    result = bf16_test_call(args, op, grad.device, get_acc_check() and not compiling)
+    if compiling:
+        return
+
+    def check(pair):
+        dx, dw = pair
+        gemm_assert_exact(dx, grad @ weight)
+        gemm_assert_exact(dw, grad.T @ x)
+        assert all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in pair)
+
+    if get_acc_check():
+        check(result)
+        if args.get('graph_replays'):
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                side_result = gemm_call_with_sms(args, op)
+            torch.cuda.current_stream().wait_stream(side)
+            check(side_result)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = gemm_call_with_sms(args, op)
+            for _ in range(args['graph_replays']):
+                grad.copy_(operand(m, n))
+                weight.copy_(operand(n, k))
+                x.copy_(operand(m, k))
+                graph.replay()
+                check(captured)
+        if args.get('check_contract'):
+            for invalid in (grad.float(), grad[:, :-1].contiguous(), grad.T.contiguous().T, grad[0]):
+                try:
+                    deep_gemm.bf16_linear_backward(invalid, x, weight)
+                except RuntimeError as error:
+                    assert 'expected' in str(error)
+                else:
+                    raise AssertionError('Accepted invalid grad')
+    if get_benchmark():
+        start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+        start.record()
+        for _ in range(20):
+            gemm_call_with_sms(args, op)
+        end.record()
+        end.synchronize()
+        ms = start.elapsed_time(end) / 20
+        print(f'Bf16LinearBackward M={m} N={n} K={k} {ms:.4f} ms {4*m*n*k/ms/1e9:.2f} TFLOPS')
+
+
 def test_dense_gemm_api(args):
     """One caselist case for BF16/FP32 accuracy, accumulation or CU budgets."""
     m, n, k, dtype = args['m'], args['n'], args['k'], args['data_type']
@@ -1723,7 +1860,7 @@ def test_dense_gemm_api(args):
     c_version = c._version if c is not None else None
     out_version = out._version
     try:
-        gemm_call_with_sms(args, invoke)
+        bf16_test_call(args, invoke, out.device, check)
     except RuntimeError as error:
         if not expected_error or expected_error not in str(error):
             raise
