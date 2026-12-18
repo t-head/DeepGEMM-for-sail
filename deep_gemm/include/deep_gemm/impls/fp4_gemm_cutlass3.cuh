@@ -37,9 +37,131 @@
 #include <deep_gemm/epilogue/fp4_epilogue_silu_and_mul_post_quant.cuh>
 #include <math.h>
 
+namespace cute {
+
+// Streaming (kp3 / .rt) AIU bulk-tensor loads for single-M-tile weight B (b8 swzl)
+// and packed e8m0 scale SFB (b16 linear). Keeps hot activations and prior-kernel
+// dirty lines resident in L2 when B is not reused across M tiles.
+template <class NumBitsPerTMA, int ElemSize, int CUBE_H, int CUBE_W, bool Swzl = true>
+struct PPU0015_AIU_LOAD_RT_FP4_GEMM_IMPL;
+
+template <class NumBitsPerTMA, int CUBE_H, int CUBE_W>
+struct PPU0015_AIU_LOAD_RT_FP4_GEMM_IMPL<NumBitsPerTMA, 8, CUBE_H, CUBE_W, true> {
+  static constexpr int swzl_mode = CUBE_W * 1 == 128 ? 0 : 1;
+
+  CUTE_HOST_DEVICE void operator()(void* smem_ptr, const void* gmem_ptr, AiuDesc desc,
+                                   int coord_w, int coord_h, int coord_n) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    uint64_t tensor_stride_w = desc.stride_w * 1;
+    uint64_t tensor_stride_n = tensor_stride_w * desc.dim_h;
+    asm volatile(
+      "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b8"
+      "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
+      :: "r"(smem_ptr), "l"(gmem_ptr),
+         "r"(desc.dim_w), "r"(desc.dim_h), "r"(1),
+         "r"(CUBE_W), "r"(CUBE_H), "r"(1),
+         "l"(tensor_stride_w), "l"(tensor_stride_n),
+         "r"(coord_w), "r"(coord_h), "r"(0),
+         "r"(swzl_mode));
+#else
+    CUTE_INVALID_CONTROL_PATH("Support for AIU_LOAD_RT requires PPU0015");
+#endif
+  }
+};
+
+template <class NumBitsPerTMA, int CUBE_H, int CUBE_W>
+struct PPU0015_AIU_LOAD_RT_FP4_GEMM_IMPL<NumBitsPerTMA, 16, CUBE_H, CUBE_W, false> {
+  static constexpr int swzl_mode = CUBE_W * 2 == 128 ? 0 : 1;
+
+  CUTE_HOST_DEVICE void operator()(void* smem_ptr, const void* gmem_ptr, AiuDesc desc,
+                                   int coord_w, int coord_h, int coord_n) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    uint64_t tensor_stride_w = desc.stride_w * 2;
+    uint64_t tensor_stride_n = tensor_stride_w * desc.dim_h;
+    asm volatile(
+      "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.padz.linear.b16"
+      "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
+      :: "r"(smem_ptr), "l"(gmem_ptr),
+         "r"(desc.dim_w), "r"(desc.dim_h), "r"(1),
+         "r"(CUBE_W), "r"(CUBE_H), "r"(1),
+         "l"(tensor_stride_w), "l"(tensor_stride_n),
+         "r"(coord_w), "r"(coord_h), "r"(0),
+         "r"(swzl_mode));
+#else
+    CUTE_INVALID_CONTROL_PATH("Support for AIU_LOAD_RT requires PPU0015");
+#endif
+  }
+};
+
+template <class NumBitsPerTMA, typename Element, bool Trans, int CUBE_H, int CUBE_W, bool Swzl = true>
+struct PPU0015_AIU_LOAD_RT_FP4_GEMM {
+  CUTE_HOST_DEVICE static void copy(void* smem_ptr, const void* gmem_ptr, AiuDesc desc,
+                                    int c0, int c1, int coord_n = 0) {
+    if constexpr (Trans) {
+      PPU0015_AIU_LOAD_RT_FP4_GEMM_IMPL<NumBitsPerTMA, sizeof_bits<Element>::value, CUBE_H, CUBE_W, Swzl>()(
+          smem_ptr, gmem_ptr, desc, c1, c0, coord_n);
+    } else {
+      PPU0015_AIU_LOAD_RT_FP4_GEMM_IMPL<NumBitsPerTMA, sizeof_bits<Element>::value, CUBE_H, CUBE_W, Swzl>()(
+          smem_ptr, gmem_ptr, desc, c0, c1, coord_n);
+    }
+  }
+};
+
+template <class NumBitsPerAIU, typename Element, bool Trans, int CUBE_H, int CUBE_W, bool Swzl>
+struct Copy_Traits<PPU0015_AIU_LOAD_RT_FP4_GEMM<NumBitsPerAIU, Element, Trans, CUBE_H, CUBE_W, Swzl>> {
+  using ThrID = Layout<_1>;
+  using SrcLayout = Layout<Shape<_1, NumBitsPerAIU>>;
+  using DstLayout = Layout<Shape<_1, NumBitsPerAIU>>;
+  using RefLayout = SrcLayout;
+
+  AiuDesc desc_;
+
+  template <class Coord, int... Is>
+  CUTE_HOST_DEVICE constexpr void copy_unpack_(void* dst_ptr, const void* src_ptr,
+                                               Coord const& src_coord, seq<Is...>) const {
+    PPU0015_AIU_LOAD_RT_FP4_GEMM<NumBitsPerAIU, Element, Trans, CUBE_H, CUBE_W, Swzl>::copy(
+        dst_ptr, src_ptr, desc_, get<Is>(src_coord)...);
+  }
+
+  template <class TS, class SLayout, class TD, class DLayout>
+  CUTE_HOST_DEVICE friend constexpr void copy_unpack(Copy_Traits const& traits,
+                                                     Tensor<TS, SLayout> const& src,
+                                                     Tensor<TD, DLayout>& dst) {
+    static_assert(is_smem<TD>::value, "Expected smem dst for AIU_LOAD_RT");
+    if constexpr (is_mix_iterator<typename TS::iterator>::value) {
+      traits.copy_unpack_(cute::raw_pointer_cast(dst.data()), src.data().ptr_.get(),
+                          src.data().coord_, tuple_seq<decltype(src.data().coord_)>{});
+    } else {
+      traits.copy_unpack_(cute::raw_pointer_cast(dst.data()), traits.desc_.gmem_ptr,
+                          src.data().coord_, tuple_seq<decltype(src.data().coord_)>{});
+    }
+  }
+};
+
+} // namespace cute
+
 using namespace cute;
 
 namespace deep_gemm {
+namespace detail {
+
+template <class TiledCopy, int Policy>
+struct WithAiuCachePolicy {
+  static_assert(Policy == 1, "Policy 3 requires a cute::PPU0015_AIU_LOAD TiledCopy");
+  using type = TiledCopy;
+};
+
+template <class NumBits, typename Element, bool Trans, int H, int W, bool Swzl,
+          class LayoutTV, class TilerMN>
+struct WithAiuCachePolicy<
+    cute::TiledCopy<cute::Copy_Atom<cute::PPU0015_AIU_LOAD<NumBits, Element, Trans, H, W, Swzl>, Element>,
+                    LayoutTV, TilerMN>, 3> {
+  using type = cute::TiledCopy<
+      cute::Copy_Atom<cute::PPU0015_AIU_LOAD_RT_FP4_GEMM<NumBits, Element, Trans, H, W, Swzl>, Element>,
+      LayoutTV, TilerMN>;
+};
+
+} // namespace detail
 using cutlass::KernelHardwareInfo;
 
 template <

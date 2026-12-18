@@ -41,6 +41,7 @@ public:
         std::string epilogue_type = "Default";
         bool apply_swiglu_limit = false;
         bool swizzle_b = false;
+        int b_cache_policy = 1;
     };
 
     struct MainLoopArguments {
@@ -211,7 +212,7 @@ public:
                                info.num_groups, info.warp_m, info.warp_n, info.num_stages,
                                info.gemm_type, info.enable_sbo_overlap, info.hasBias, info.n_expand,
                                info.epilogue_type, info.apply_swiglu_limit, info.kernel_strategy,
-                               info.swizzle_b, info.kernel_name, args.launch_args.smem_size);
+                               info.swizzle_b, info.b_cache_policy, info.kernel_name, args.launch_args.smem_size);
     }
 
     static std::string generate_impl(const Args& args) {
@@ -252,6 +253,7 @@ static constexpr EpilogueType kEpilogueType = EpilogueType::{};
 static constexpr bool kApplySwigluLimit = {};
 static constexpr KernelStrategy kKernelStrategy = KernelStrategy::{};
 static constexpr bool kSwizzleB = {};
+static constexpr int kBCachePolicy = {};
 
 // A matrix configuration
 using         ElementA    = cutlass::float4_t;
@@ -334,15 +336,20 @@ using TiledMma = cute::TiledMMA<
     cute::MMA_Atom<MmaInst>,
     cute::Layout<Shape<WarpOnM, WarpOnN, _1>>>;
 
+using GmemTiledCopyB = typename deep_gemm::detail::WithAiuCachePolicy<
+    typename GemmOperandB::GmemTiledCopy, kBCachePolicy>::type;
+using GmemTiledCopySFB = typename deep_gemm::detail::WithAiuCachePolicy<
+    typename GemmOperandSFB::GmemTiledCopy, kBCachePolicy>::type;
+
 using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveMmaScaleFp4<
     DispatchPolicy, Shape<Int<BLOCK_M>, Int<BLOCK_N>, Int<BLOCK_K>>,
     ElementA, cutlass::detail::TagToStrideA_t<LayoutA>,
     ElementB, cutlass::detail::TagToStrideB_t<LayoutB>,
     TiledMma,
     typename GemmOperandA::GmemTiledCopy, typename GemmOperandA::SmemLayoutAtom, typename GemmOperandA::SmemCopyAtom, TransformA,
-    typename GemmOperandB::GmemTiledCopy, typename GemmOperandB::SmemLayoutAtom, typename GemmOperandB::SmemCopyAtom, TransformB,
+    GmemTiledCopyB, typename GemmOperandB::SmemLayoutAtom, typename GemmOperandB::SmemCopyAtom, TransformB,
     ElementSFA, cutlass::detail::TagToStrideA_t<LayoutSFA>, typename GemmOperandSFA::GmemTiledCopy, typename GemmOperandSFA::SmemLayoutAtom,
-    ElementSFB, cutlass::detail::TagToStrideB_t<LayoutSFB>, typename GemmOperandSFB::GmemTiledCopy, typename GemmOperandSFB::SmemLayoutAtom>;
+    ElementSFB, cutlass::detail::TagToStrideB_t<LayoutSFB>, GmemTiledCopySFB, typename GemmOperandSFB::SmemLayoutAtom>;
 
 using EpilogueOutputOp = typename cutlass::platform::conditional<
     hasBias || (SHAPE_N % 2 != 0),
@@ -445,6 +452,7 @@ __global__ void {}(
             args.launch_info.enable_sbo_overlap, args.launch_info.hasBias, args.launch_info.n_expand,
             args.launch_info.epilogue_type, args.launch_info.apply_swiglu_limit,
             args.launch_info.kernel_strategy, args.launch_info.swizzle_b,
+            args.launch_info.b_cache_policy,
             args.launch_args.smem_size,
             fused_smem_guard,
             args.launch_info.kernel_name);
@@ -555,6 +563,13 @@ __global__ void {}(
     }
 };
 
+// Stream weight B and SFB with .rt (policy 3) on single-M-tile full-128B-K dense tiles
+// with at least 4 pipeline stages. Multi-M-tile, BK=64, and shallow (<= 3 stage) tiles stay
+// on policy 1 (where silicon measurements showed L2 reuse or HBM-latency-hiding regressions).
+inline int select_fp4_b_cache_policy(int m, int block_m, int block_k, int num_stages) {
+    return (m > 0 && m <= block_m && block_k == 128 && num_stages >= 4) ? 3 : 1;
+}
+
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
                      const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
@@ -619,10 +634,12 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
     // N_EXPAND is always 1 for Dense GEMM
     int n_expand = 1;
 
+    const int b_cache_policy = select_fp4_b_cache_policy(m, block_m, block_k, num_stages);
+
     FP4GemmRuntime::Args args{};
     args.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
                         n, k, "Normal", "Default", "fp4_deep_gemm", hasBias, n_expand, false,
-                        "Default", false};
+                        "Default", false, false, b_cache_policy};
     args.launch_args = {grid, block, SMSIZE};
 
     FP4GemmRuntime::MainLoopArguments mainloop_params{

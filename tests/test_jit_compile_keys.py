@@ -458,7 +458,23 @@ int fp4_checks() {
     CHECK_FP4(epilogue_type, "SiluAndMulPostQuantFp4");
     CHECK_FP4(apply_swiglu_limit, true);
     CHECK_FP4(swizzle_b, true);
+    CHECK_FP4(b_cache_policy, 3);
 #undef CHECK_FP4
+    if (Runtime::generate_impl(args).find("constexpr int kBCachePolicy = 1;") == std::string::npos)
+        throw std::runtime_error("fp4 default kBCachePolicy = 1 missing from generated source");
+    {
+        auto rt_args = args;
+        rt_args.launch_info.b_cache_policy = 3;
+        if (Runtime::generate_impl(rt_args).find("constexpr int kBCachePolicy = 3;") == std::string::npos)
+            throw std::runtime_error("fp4 streaming kBCachePolicy = 3 missing from generated source");
+    }
+    if (select_fp4_b_cache_policy(64, 64, 128, 4) != 3 ||
+        select_fp4_b_cache_policy(64, 64, 128, 3) != 1 ||
+        select_fp4_b_cache_policy(65, 64, 128, 8) != 1 ||
+        select_fp4_b_cache_policy(64, 64, 64, 8) != 1 ||
+        select_fp4_b_cache_policy(0, 64, 128, 8) != 1)
+        throw std::runtime_error("select_fp4_b_cache_policy boundary mismatch");
+    count += 3;
     count += check_change<Runtime>(args, [](auto& a) { a.launch_args.smem_size += 1024; }, "smem static_assert");
     count += check_change<Runtime>(args, [](auto& a) {
         a.launch_args.grid_dim = dim3(19, 1, 1);
