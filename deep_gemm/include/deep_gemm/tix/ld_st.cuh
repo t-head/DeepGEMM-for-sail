@@ -87,6 +87,10 @@ __device__ __forceinline__ void red_add(
                  :: "l"(address), "r"(value) : "memory");
 }
 
+__device__ __forceinline__ void st_global_cg_v4(void* dst, uint4 v) {
+    __stcg(static_cast<uint4*>(dst), v);
+}
+
 __device__ __forceinline__ void st_global_wt_v4(void* dst, uint4 v) {
     asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
                  :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));

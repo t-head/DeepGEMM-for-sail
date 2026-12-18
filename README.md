@@ -872,6 +872,12 @@ Weight preparation selects the format from the raw weight dtype.
 See [MegaMoE APIs](deep_gemm/mega/__init__.py) for parameter details and
 [test_mega_moe.py](tests/test_mega_moe.py) for a complete example.
 
+#### MegaHC for Qwen on M890
+
+[`deep_gemm.mega_hc`](docs/api/mega_hc.md) fuses four-branch residual updates,
+RMSNorm, mixing and next-gate prediction for BF16 inputs with H=2048 or 2560.
+Pack weights once with `pack_mega_hc_weights` for both decode and prefill.
+
 #### HyperConnection (HC) prenorm GEMM
 
 We provide a HyperConnection (HC) prenorm GEMM that fuses the prenorm square-sum reduction into a TF32 GEMM. Call `deep_gemm.tf32_hc_prenorm_gemm` with a BF16 input `a`, a TF32 weight `b`, and it produces the TF32 output `d` together with the per-row square sum `sqr_sum` used by the subsequent normalization. The K-split configuration is selected automatically based on the K dimension.

@@ -1191,7 +1191,7 @@ def read_numbers_from_file(file_path):
 def parse_deepgemm_string_re(s):
     # give default value, for fp8 we have block and channel
     result = {"distribution": "uniform", "enable_sbo_overlap": False}
-    supported_gemm_type = ["GroupedContiguous", "GroupedNoPad", "GroupedFused", "GroupedMasked", "Normal", "DenseGemm", "HcPrenormGemm", "MqaLogits", "PagedMqaLogits", "MqaAvgLogits", "PagedMqaAvgLogits", "BatchGemm", "SparseMqaLogits", "PagedSparseMqaLogits", "MegaMhc", "AttentionRegression", "Preprocess", "Activation", "MoeAlign", "MegaGate", "V41fQkvLora", "V41fWvOProj"]
+    supported_gemm_type = ["GroupedContiguous", "GroupedNoPad", "GroupedFused", "GroupedMasked", "Normal", "DenseGemm", "HcPrenormGemm", "MqaLogits", "PagedMqaLogits", "MqaAvgLogits", "PagedMqaAvgLogits", "BatchGemm", "SparseMqaLogits", "PagedSparseMqaLogits", "MegaMhc", "MegaHC", "AttentionRegression", "Preprocess", "Activation", "MoeAlign", "MegaGate", "V41fQkvLora", "V41fWvOProj"]
     supported_indexer_epilogue_type = ["fp32", "bf16"]
     supported_quant_type = ["non_quantized", "block", "channel", "group"]
     import re
@@ -4512,3 +4512,8 @@ def read_cmds_from_file(casefile):
                 _case = parse_deepgemm_string_re(line)
                 dg_cases.append(_case)
     return dg_cases
+
+
+def test_mega_hc(args):
+    from test_mega_hc import run_checkin
+    return run_checkin(args, check_accuracy=get_acc_check(), benchmark=get_benchmark(), ref_backend=get_ref_backend())

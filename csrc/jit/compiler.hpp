@@ -333,6 +333,15 @@ public:
             if (name.rfind("megamoe_int8_", 0) == 0 or name == "ppu_bf16_mega_gate")
                 per_kernel_flags += " -Xllvm -ppu-simt-branch=false";
         }
+        if (name.rfind("ppu_mega_hc_", 0) == 0) {
+            // Keep the cooperative launch scheduling flags for Decode. Prefill
+            // uses the SDK scheduler for the independent Norm and GEMM streams.
+            if (name != "ppu_mega_hc_decode") per_kernel_flags.clear();
+            per_kernel_flags += " --fmad=false --prec-div=false --prec-sqrt=false"
+                                " -Xllvm -ppu-pref-mma-reuse=true -Xllvm -ppu-blksync-schedule-boundary=false"
+                                " -Xllvm -ppu-enable-rewrite-partial-reg-uses=true"
+                                " -Xllvm -enable-threadIdx-x-div32-always-uniform=true -Xllvm -disable-expensive-opts=true";
+        }
         if (name == "ppu_mega_mhc_single")
             per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true"
                                 " -Xllvm -ppu-pref-fma-reuse=true"

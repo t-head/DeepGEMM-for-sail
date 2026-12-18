@@ -676,3 +676,31 @@ Activation,data_type:bf16,activation:silu_oai,quant_mode:MXFP8
 
 # ============ MoE align routing regression ============
 MoeAlign,data_type:bf16,case:invalid_routes
+
+# MegaHC packing, gate reuse, graph lifetime, prefill tails and overlap.
+MegaHC,data_type:bf16,case:pack,hidden:2048
+MegaHC,data_type:bf16,case:pack,hidden:2560,refresh:1
+MegaHC,data_type:bf16,case:pack,hidden:2560,cpu:1,refresh:1
+MegaHC,data_type:bf16,m:6,hidden:2560,flat:1,rmsnorm_eps:1e-5,case:graph
+MegaHC,data_type:bf16,m:24,hidden:2560,flat:1,case:interface_graph
+MegaHC,data_type:bf16,m:24,hidden:2560,case:chain
+MegaHC,data_type:bf16,m:16,hidden:2048
+MegaHC,data_type:bf16,m:32,hidden:2048
+MegaHC,data_type:bf16,m:33,hidden:2048,case:graph
+MegaHC,data_type:bf16,m:512,hidden:2048,case:graph
+MegaHC,data_type:bf16,m:51,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:64,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:64,hidden:2048,case:graph
+MegaHC,data_type:bf16,m:65,hidden:2560
+MegaHC,data_type:bf16,m:96,hidden:2560,flat:1,case:graph
+MegaHC,data_type:bf16,m:118,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:127,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:128,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:128,hidden:2560,case:chain
+MegaHC,data_type:bf16,m:128,hidden:2560,num_sms:20
+MegaHC,data_type:bf16,m:129,hidden:2560
+MegaHC,data_type:bf16,m:129,hidden:2048,flat:1
+MegaHC,data_type:bf16,m:1025,hidden:2560,num_sms:20,rmsnorm_eps:0.125
+MegaHC,data_type:bf16,m:1025,hidden:2560,case:chain
+MegaHC,data_type:bf16,m:8192,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:14977,hidden:2048,case:graph
