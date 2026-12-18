@@ -107,10 +107,16 @@ the two Wv row tiles publish their progress separately, so each O row tile
 can start once its own FP8 rows and scales are ready. The tuned plan
 specializes the full tiles at `M=448`.
 
-The tuned plan keeps Wv results in registers before row quantization for
-`17 <= M <= 256` and `M=384`. At `M=224, 256, 384`, it starts prefetching
-O weights before quantization completes. At `M=512`, it distributes both O
-row tiles across the 39 CTAs.
+On 39 CUs the tuned plan keeps Wv results in registers through quantization
+for `17 <= M <= 384`. At `M=512` and `M=1024`, Wv processes 256 rows at a
+time. Idle CTAs start O on the first half while Wv finishes the second.
+
+For `M=2048` and `M=4096`, Wv finishes row pairs across all eight groups
+so idle CTAs can quantize earlier rows. O uses mixed tile widths. Other
+`M > 2048` use 256 by 256 tiles with cross-tile prefetch and bounds checks
+on partial tiles. For all `M > 2048`, one warp reads an entire BF16 row and
+then stores the FP8 codes in its first half. O uses a 16384-byte row stride.
+This saves 8192 bytes of workspace per token.
 
 Set `DG_V41F_WV_O_GENERAL=1` to disable additional tuned tile and schedule
 overrides. Use the default HGCC JIT on the validated M890 SDK. HGRTC on that
