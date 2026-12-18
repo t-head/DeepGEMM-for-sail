@@ -513,55 +513,37 @@ __device__ __forceinline__ void moe_reduce_impl(
     int64_t slots[kTopK];
     float weights[kTopK];
     bool wide_slots[kTopK];
-    bool all_valid = true;
-    // Only mixed widths require a per-route lookup of the expert's rank.
-    auto is_wide = [&](int expert) {
-        return !kPaired128 || (writer_mask && ((writer_mask >> (expert / local_experts)) & 1));
-    };
-    // Publication validates each int64 route before storing an in-range ID or -1.
+    // Publication stores an in-range ID or -1 and a weight for every slot.
     int32_t expert_ids[kTopK];
-    bool metadata_valid = true;
+    bool all_valid = true;
     #pragma unroll
     for (int index = 0; index < kTopK; ++index) {
-        expert_ids[index] = static_cast<int32_t>(__ldg(topk_indices + token * kTopK + index));
-        metadata_valid &= expert_ids[index] >= 0;
+        const int64_t offset = static_cast<int64_t>(token) * kTopK + index;
+        expert_ids[index] = static_cast<int32_t>(__ldg(topk_indices + offset));
+        weights[index] = __ldg(topk_weights + offset);
+        slots[index] = index * static_cast<int64_t>(max_m) + token;
+        all_valid &= expert_ids[index] >= 0;
     }
-    if (metadata_valid) {
-        // The common all-valid path has no per-slot load dependency on
-        // validity, allowing route and weight metadata reads to overlap.
-        #pragma unroll
-        for (int index = 0; index < kTopK; ++index) {
-            slots[index] = index * static_cast<int64_t>(max_m) + token;
-            weights[index] = __ldg(topk_weights + token * kTopK + index);
-            wide_slots[index] = is_wide(expert_ids[index]);
-        }
+    // Only mixed widths require a per-route lookup of the expert's rank.
+    #pragma unroll
+    for (int index = 0; index < kTopK; ++index) {
+        const int expert = expert_ids[index];
+        wide_slots[index] = !kPaired128 || (writer_mask && expert >= 0 &&
+            ((writer_mask >> (expert / local_experts)) & 1));
+    }
+    if (all_valid) {
         moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
             input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
         return;
     }
-    #pragma unroll
-    for (int index = 0; index < kTopK; ++index) {
-        const int32_t expert = static_cast<int32_t>(
-            __ldg(topk_indices + token * kTopK + index));
-        const bool valid = expert >= 0;
-        all_valid &= valid;
-        wide_slots[index] = valid && is_wide(expert);
-        slots[index] = valid
-            ? index * static_cast<int64_t>(max_m) + token
-            : -1;
-        weights[index] = valid
-            ? __ldg(topk_weights + token * kTopK + index)
-            : 0.0f;
-    }
 
     // Skip invalid slots before loading scatter data, even when their weight is zero.
-    if (all_valid) {
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
-            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
-    } else {
-        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
-            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
+    #pragma unroll
+    for (int index = 0; index < kTopK; ++index) {
+        if (expert_ids[index] < 0) slots[index] = -1;
     }
+    moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+        input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
 }
 
 // Distribute token/column tasks across warp-aligned groups for every operand type.
