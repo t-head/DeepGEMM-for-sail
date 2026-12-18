@@ -16,6 +16,7 @@
 #include <deep_gemm/common/fused_gemm_common.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/common/types.cuh>
+#include <deep_gemm/layout/k_grouped_layout.cuh>
 
 using namespace deep_gemm;
 namespace deep_gemm_bf16_common {
@@ -651,77 +652,508 @@ inline int estimate_k_grouped_resident_ctas(const hggcDeviceProp& prop,
         prop.regsPerMultiprocessor / prop.warpSize).occ;
 }
 
-// Compare persistent CTA work while keeping the baseline K pipeline.
-inline ConfigResult select_k_grouped_tiles(
-        int m, int n, int sum_k, const std::vector<int>& ks, int num_sms, ConfigResult best) {
-    const auto prop = device_runtime->get_prop();
-    // Active groups have K > 0.
-    const int active_group_count = static_cast<int>(std::count_if(ks.begin(), ks.end(), [](int k) { return k > 0; }));
-    constexpr int warp_size = 32;
-    constexpr int max_registers_per_thread = 256;
-    const int max_warps = std::min(prop->maxThreadsPerMultiProcessor / warp_size,
-        prop->regsPerMultiprocessor / (warp_size * max_registers_per_thread));
-    const auto [old_sms, old_m, old_n, bk, old_wm, old_wn, stages, old_smem] = best;
+struct KGroupedShape {
+    int m, n, sum_k, max_k;
+    int num_groups, active_groups;
 
-    struct TileCost {
-        double mma_work_per_warp;
-        double bytes_per_cta;
-    };
-    auto cost = [&](int sms, int bm, int bn, int wm, int wn) {
-        const auto smem = gemm_smem_total_size(2, stages, bm, bn, bk);
-        const int warps = (bm / wm) * (bn / wn);
-        if (smem > prop->sharedMemPerBlockOptin || smem > prop->sharedMemPerMultiprocessor ||
-            warps * warp_size > prop->maxThreadsPerBlock || warps > max_warps) {
-            const auto invalid = std::numeric_limits<double>::infinity();
-            return TileCost{invalid, invalid};
+    bool has_long_k() const { return max_k >= 2048; }
+
+    int64_t tiles_per_group(int bm, int bn) const {
+        return ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn);
+    }
+
+    // Zero-length groups occupy scheduler indices but issue no copies or MMA.
+    int64_t active_tiles(int bm, int bn) const {
+        return tiles_per_group(bm, bn) * active_groups;
+    }
+
+    // Each row of A is read once per N tile, each row of B once per M tile.
+    // C is read and written once per nonempty group.
+    double global_bytes(int bm, int bn) const {
+        return 2.0 * (static_cast<double>(m) * ceil_div<int64_t>(n, bn) +
+                      static_cast<double>(n) * ceil_div<int64_t>(m, bm)) * sum_k +
+               8.0 * m * n * active_groups;
+    }
+};
+
+// Select the K pipeline and return its estimated CTA residency per CU.
+inline int select_k_grouped_pipeline(const hggcDeviceProp& prop, const KGroupedShape& shape,
+                                    ConfigResult& config) {
+    auto& [selected_cus, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = config;
+    const int two_stage_ctas_per_cu = estimate_k_grouped_resident_ctas(
+        prop, block_m, block_n, block_k, warp_m, warp_n, 2);
+    if (two_stage_ctas_per_cu == 0) {
+        return num_stages == 2 ? 0 : estimate_k_grouped_resident_ctas(
+            prop, block_m, block_n, block_k, warp_m, warp_n, num_stages);
+    }
+
+    // A third stage keeps a copy in flight. If residency falls, require
+    // sufficient K work and avoid doubling the number of work waves.
+    const int three_stage_ctas_per_cu = estimate_k_grouped_resident_ctas(
+        prop, block_m, block_n, block_k, warp_m, warp_n, 3);
+    bool use_three_stages = false;
+    if (three_stage_ctas_per_cu == two_stage_ctas_per_cu) {
+        use_three_stages = shape.max_k > block_k;
+    } else {
+        constexpr int kMinTilesForReducedResidency = 16;
+        if (three_stage_ctas_per_cu > 0 && shape.max_k >= kMinTilesForReducedResidency * block_k) {
+            const auto tiles = shape.active_tiles(block_m, block_n);
+            const auto two_stage_waves = ceil_div<int64_t>(
+                tiles, static_cast<int64_t>(selected_cus) * two_stage_ctas_per_cu);
+            const auto three_stage_waves = ceil_div<int64_t>(
+                tiles, static_cast<int64_t>(selected_cus) * three_stage_ctas_per_cu);
+            use_three_stages = three_stage_waves == 1 ||
+                (shape.has_long_k() && three_stage_waves < 2 * two_stage_waves);
         }
+    }
+    if (use_three_stages) {
+        num_stages = 3;
+        return three_stage_ctas_per_cu;
+    }
 
-        const int64_t tiles_per_group = ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn);
-        const int64_t full_rounds = tiles_per_group / sms;
-        const int tail_ctas = static_cast<int>(tiles_per_group % sms);
-        std::vector<int64_t> k_iters(sms, full_rounds * (sum_k / bk));
-        std::vector<int64_t> output_tiles(sms, full_rounds * active_group_count);
-        // KGroupedScheduler assigns linear tile indices modulo gridDim.x.
-        // Empty groups still advance those indices, but contribute no work.
-        int first_cta = 0;
+    num_stages = 2;
+    // Subdivide a two-stage BK64 pipeline within its existing TSM budget.
+    // Require at least two buffered K spans per active group on average.
+    const int64_t buffered_k = static_cast<int64_t>(block_k) * num_stages;
+    if (shape.sum_k >= 2 * buffered_k * shape.active_groups) {
+        const int refined_block_k = block_k / 2;
+        const int refined_num_stages = num_stages * 2;
+        const int refined_ctas_per_cu = estimate_k_grouped_resident_ctas(
+            prop, block_m, block_n, refined_block_k, warp_m, warp_n, refined_num_stages);
+        if (refined_ctas_per_cu >= two_stage_ctas_per_cu) {
+            block_k = refined_block_k;
+            num_stages = refined_num_stages;
+            return refined_ctas_per_cu;
+        }
+    }
+    return two_stage_ctas_per_cu;
+}
+
+// Two adjacent CTAs along the long axis share the short operand. Require
+// enough saved BF16 requests to cover both FP32 tiles' read and write.
+inline bool try_merge_k_grouped_tiles(
+        const hggcDeviceProp& prop, const KGroupedShape& shape, int available_cus,
+        int original_ctas_per_cu, ConfigResult& config) {
+    auto& [original_cus, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = config;
+
+    // Geometry: merge two complete rectangular CTA tiles along their long axis.
+    if (block_m == block_n)
+        return false;
+    const int merged_block_m = block_m > block_n ? 2 * block_m : block_m;
+    const int merged_block_n = block_n > block_m ? 2 * block_n : block_n;
+    if (shape.m % merged_block_m != 0 || shape.n % merged_block_n != 0)
+        return false;
+
+    // Memory traffic: saving one BF16 operand request must cover both
+    // output tiles' FP32 accumulation traffic for nonempty groups.
+    const int64_t saved_input_bytes = 2LL * std::min(block_m, block_n) * shape.sum_k;
+    constexpr int kBytesPerOutput = 2 * sizeof(float);  // beta=1
+    const int64_t output_bytes = 2LL * block_m * block_n * kBytesPerOutput * shape.active_groups;
+    if (saved_input_bytes < output_bytes)
+        return false;
+
+    // Resources: a merged CTA has twice as many warps. Preserve the number
+    // of resident warps per CU and ensure the merged tile fits.
+    const int merged_ctas_per_cu = estimate_k_grouped_resident_ctas(
+        prop, merged_block_m, merged_block_n, block_k, warp_m, warp_n, num_stages);
+    if (original_ctas_per_cu == 0 || merged_ctas_per_cu == 0 || 2 * merged_ctas_per_cu < original_ctas_per_cu)
+        return false;
+
+    // Parallelism: keep more than half of the original CUs, because sharing
+    // one operand between two CTAs cannot halve their total memory traffic.
+    const auto merged_tiles = shape.active_tiles(merged_block_m, merged_block_n);
+    const int merged_cus = static_cast<int>(std::min<int64_t>(available_cus, merged_tiles));
+    if (2LL * merged_cus <= original_cus)
+        return false;
+
+    const int64_t original_ctas_per_wave = static_cast<int64_t>(original_cus) * original_ctas_per_cu;
+    // If residency stays constant, require enough merged tiles to fill the
+    // original wave before giving up independent CTA scheduling.
+    if (merged_ctas_per_cu == original_ctas_per_cu && merged_tiles <= original_ctas_per_wave)
+        return false;
+
+    // The merge halves the tile count while preserving resident warps.
+    // With a smaller CU grid all merged tiles fit in a single wave.
+    block_m = merged_block_m;
+    block_n = merged_block_n;
+    original_cus = merged_cus;
+    return true;
+}
+
+// Split a rectangular CTA along its long axis when the smaller tiles expose
+// more parallel work without reducing aggregate resident warp capacity.
+inline void try_split_k_grouped_tiles(
+        const hggcDeviceProp& prop, const KGroupedShape& shape, int available_cus,
+        int original_ctas_per_cu, ConfigResult& config) {
+    auto& [selected_cus, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = config;
+    if (block_k != 64 || !shape.has_long_k() || block_m == block_n || original_ctas_per_cu <= 1)
+        return;
+
+    const int split_block_m = block_m > block_n ? block_m / 2 : block_m;
+    const int split_block_n = block_n > block_m ? block_n / 2 : block_n;
+    if (split_block_m % warp_m != 0 || split_block_n % warp_n != 0 ||
+        shape.m % block_m != 0 || shape.n % block_n != 0)
+        return;
+
+    // The A/B copy pipeline needs at least two warps in a split CTA.
+    const int split_warps = (split_block_m / warp_m) * (split_block_n / warp_n);
+    if (split_warps < 2)
+        return;
+    const int split_ctas_per_cu = estimate_k_grouped_resident_ctas(
+        prop, split_block_m, split_block_n, block_k, warp_m, warp_n, num_stages);
+    if (split_ctas_per_cu == 0)
+        return;
+
+    // Each split CTA has half the warps of the original. Require sufficient
+    // CTA slots across the card and more CUs or resident warps per CU.
+    const int split_cus = static_cast<int>(std::min<int64_t>(
+        available_cus, shape.active_tiles(split_block_m, split_block_n)));
+    const int64_t original_cta_slots = static_cast<int64_t>(selected_cus) * original_ctas_per_cu;
+    const int64_t split_cta_slots = static_cast<int64_t>(split_cus) * split_ctas_per_cu;
+    if (split_cta_slots < 2 * original_cta_slots)
+        return;
+    if (split_cus <= selected_cus && split_ctas_per_cu <= 2 * original_ctas_per_cu)
+        return;
+
+    block_m = split_block_m;
+    block_n = split_block_n;
+    selected_cus = split_cus;
+}
+
+// Return the number of final-wave tiles to share between pairs of CTAs.
+// These 16-warp tiles use 192 or 240 KiB of TSM on M890, so each CU runs
+// one CTA. The selected CU count is therefore the launch grid width.
+inline int k_grouped_split_tail_tiles(int m, int n, int num_groups, const ConfigResult& config) {
+    const auto& [grid, bm, bn, bk, wm, wn, stages, smem] = config;
+    if (stages != 3 || bk != 64 || wm != 64 || wn != 64)
+        return 0;
+    if (bm % wm != 0 || bn % wn != 0 || m % bm != 0 || n % bn != 0)
+        return 0;
+
+    // Split only qualified 16-warp CTAs with at least two warp tiles per axis.
+    const int warps_m = bm / wm;
+    const int warps_n = bn / wn;
+    if (warps_m < 2 || warps_n < 2 || warps_m * warps_n != 16)
+        return 0;
+
+    // Include empty groups so the tail starts at the same index as on device.
+    const int64_t tiles = static_cast<int64_t>(m / bm) * (n / bn) * num_groups;
+    const int tail = static_cast<int>(tiles % grid);
+    return tiles > grid && 2 * tail <= grid ? tail : 0;
+}
+
+// Apply the existing pipeline, merge and split policies before scoring the
+// final geometry. The same config is returned by the public dispatcher.
+inline ConfigResult finalize_k_grouped_config(
+        const hggcDeviceProp& prop, const KGroupedShape& shape, int available_cus, ConfigResult config) {
+    const int residency = select_k_grouped_pipeline(prop, shape, config);
+    const bool merged = std::get<6>(config) > 2 &&
+        try_merge_k_grouped_tiles(prop, shape, available_cus, residency, config);
+    if (!merged)
+        try_split_k_grouped_tiles(prop, shape, available_cus, residency, config);
+    auto& [cus, bm, bn, bk, wm, wn, stages, smem] = config;
+    smem = {static_cast<int>(gemm_smem_total_size(2, stages, bm, bn, bk)), 128, 0};
+    return config;
+}
+
+// Work distribution depends on CTA geometry and grid width. Warp geometry
+// affects only the TSM traffic of a split tail.
+struct KGroupedGridWork {
+    int active_ctas;
+    int64_t active_tiles, total_k, split_k, max_mma_k, max_tsm_elements;
+    double max_input_bytes, max_output_bytes, max_global_bytes, total_global_bytes;
+};
+
+inline KGroupedGridWork get_k_grouped_grid_work(
+        const KGroupedShape& shape, const std::vector<int>& ks,
+        const ConfigResult& config, int grid, int tail) {
+    const auto [cus, bm, bn, bk, wm, wn, stages, smem] = config;
+    const int m_blocks = static_cast<int>(ceil_div<int64_t>(shape.m, bm));
+    const int n_blocks = static_cast<int>(ceil_div<int64_t>(shape.n, bn));
+    const int64_t tiles = static_cast<int64_t>(m_blocks) * n_blocks;
+
+    struct CtaWork {
+        int64_t k = 0, tiles = 0;
+        int half_tile_k = 0;
+        double padding_input_bytes = 0, padding_output_bytes = 0;
+    };
+    std::vector<CtaWork> work(grid);
+
+    // Full waves go to every CTA. Remaining tiles form circular intervals.
+    const int remainder = static_cast<int>(tiles % grid);
+    int64_t k_work = tiles / grid * shape.sum_k;
+    int64_t output_tiles = tiles / grid * shape.active_groups;
+    int begin = 0;
+    if (remainder > 0) {
         for (int k : ks) {
-            for (int i = 0; i < tail_ctas; ++i) {
-                const int cta = (first_cta + i) % sms;
-                k_iters[cta] += k / bk;
-                output_tiles[cta] += (k > 0);
+            const int end = (begin + remainder) % grid;
+            if (k > 0) {
+                work[begin].k += k;
+                work[end].k -= k;
+                ++work[begin].tiles;
+                --work[end].tiles;
+                if (end < begin) {
+                    k_work += k;
+                    ++output_tiles;
+                }
             }
-            first_cta = (first_cta + tail_ctas) % sms;
+            begin = end;
         }
+    }
+    for (auto& cta : work) {
+        k_work += cta.k;
+        output_tiles += cta.tiles;
+        cta.k = k_work;
+        cta.tiles = output_tiles;
+    }
 
-        // The persistent grid launches sms CTAs. Score the busiest CTA,
-        // including complete-tile MMA work and replicated A/B requests.
-        TileCost result{0, 0};
-        for (int cta = 0; cta < sms; ++cta) {
-            const double mma_work = 2.0 * bm * bn * bk * k_iters[cta] / warps;
-            const double bytes = 2.0 * bk * (bm + bn) * k_iters[cta] +
-                                 8.0 * bm * bn * output_tiles[cta];
-            result.mma_work_per_warp = std::max(result.mma_work_per_warp, mma_work);
-            result.bytes_per_cta = std::max(result.bytes_per_cta, bytes);
+    // Subtract out-of-bounds A/B and C/D bytes from the CTA that owns each
+    // edge tile before taking the maximum. MMA and TSM work stays padded.
+    const bool partial_m = shape.m % bm != 0;
+    const bool partial_n = shape.n % bn != 0;
+    if (partial_m || partial_n) {
+        const int last_row = m_blocks - 1;
+        const int last_col = n_blocks - 1;
+        auto account_padding = [&, bm = bm, bn = bn](
+                int group_start, int k, int row, int col, int tile_count) {
+            const int64_t tile = k_grouped_tile_index(row, col, m_blocks, n_blocks);
+            const int tile_offset = static_cast<int>(tile % grid);
+            const int valid_m = std::min(bm, shape.m - row * bm);
+            const int valid_n = std::min(bn, shape.n - col * bn);
+            const int owner = group_start + tile_offset;
+            auto& cta = work[owner < grid ? owner : owner - grid];
+            cta.padding_input_bytes += 2.0 * (bm + bn - valid_m - valid_n) * tile_count * k;
+            cta.padding_output_bytes += 8.0 * (bm * bn - valid_m * valid_n) * tile_count;
+        };
+        auto account_group_edges = [&](int group_start, int k) {
+            // Bottom edge, excluding the corner. CTA owners repeat every grid columns.
+            if (partial_m) {
+                const int full_cycles = last_col / grid;
+                const int remaining_cols = last_col % grid;
+                for (int col = 0; col < std::min(last_col, grid); ++col) {
+                    const int tile_count = full_cycles + (col < remaining_cols);
+                    account_padding(group_start, k, last_row, col, tile_count);
+                }
+            }
+
+            // Right edge, excluding the corner. Two-row swizzling repeats every 2 * grid rows.
+            if (partial_n) {
+                const int period = 2 * grid;
+                const int full_cycles = last_row / period;
+                const int remaining_rows = last_row % period;
+                for (int row = 0; row < std::min(last_row, period); ++row) {
+                    const int tile_count = full_cycles + (row < remaining_rows);
+                    account_padding(group_start, k, row, last_col, tile_count);
+                }
+            }
+
+            account_padding(group_start, k, last_row, last_col, 1);
+        };
+
+        // Empty groups advance the scheduler position but contribute no bytes.
+        int group_start = 0;
+        for (int k : ks) {
+            if (k > 0)
+                account_group_edges(group_start, k);
+            group_start += remainder;
+            if (group_start >= grid)
+                group_start -= grid;
         }
-        return result;
+    }
+
+    // Remove each tail tile from its original CTA; a pair of CTAs computes it.
+    const int64_t tail_start = tiles * shape.num_groups - tail;
+    KGroupedGridWork result{};
+    result.active_tiles = tiles * shape.active_groups;
+    result.total_k = tiles * shape.sum_k;
+    for (int i = 0; i < tail; ++i) {
+        const int k = ks[(tail_start + i) / tiles];
+        auto& owner = work[(tail_start + i) % grid];
+        owner.k -= k;
+        owner.tiles -= k > 0;
+        work[2 * i].half_tile_k = work[2 * i + 1].half_tile_k = k;
+        result.split_k += k;
+    }
+
+    for (const auto& cta : work) {
+        const int k = cta.half_tile_k;
+        result.max_mma_k = std::max(result.max_mma_k, cta.k + k / 2);
+        if (tail > 0)
+            result.max_tsm_elements = std::max(result.max_tsm_elements,
+                (wm + wn) * cta.k + (wm + wn - std::max(wm, wn) / 2) * static_cast<int64_t>(k));
+        const double input_bytes = 2.0 * ((bm + bn) * cta.k +
+            (bm + bn - std::max(bm, bn) / 2) * static_cast<int64_t>(k)) - cta.padding_input_bytes;
+        const double output_bytes = 8.0 * bm * bn *
+            (cta.tiles + (k > 0 ? 0.5 : 0.0)) - cta.padding_output_bytes;
+        result.max_input_bytes = std::max(result.max_input_bytes, input_bytes);
+        result.max_output_bytes = std::max(result.max_output_bytes, output_bytes);
+        result.max_global_bytes = std::max(result.max_global_bytes, input_bytes + output_bytes);
+        result.active_ctas += output_bytes > 0;
+    }
+
+    result.total_global_bytes = shape.global_bytes(bm, bn) + 2.0 * std::min(bm, bn) * result.split_k;
+    return result;
+}
+
+struct KGroupedTileCost {
+    double max_flops_per_warp;
+    double max_global_bytes;
+    double estimated_cycles;
+    double output_rw_cycles;
+};
+
+// Score the critical CTA and the average CU workload using the same rates.
+inline KGroupedTileCost score_k_grouped_tile(
+        const ConfigResult& config, const KGroupedGridWork& work,
+        int resident_ctas, bool single_cta_per_cu) {
+    constexpr double kMmaFlopsPerWeCycle = 1024;
+    constexpr double kMmaWesPerCu = 8;
+    constexpr double kTsmRate = 512 * 0.8;
+    constexpr double kGlobalRate = 256;
+    const auto [cus, bm, bn, bk, wm, wn, stages, smem] = config;
+    const int warps = (bm / wm) * (bn / wn);
+    const double max_mma_flops = 2.0 * bm * bn * work.max_mma_k;
+    const double total_mma_flops = 2.0 * bm * bn * work.total_k;
+    const double max_tsm_bytes = 2.0 * warps *
+        (work.split_k > 0 ? work.max_tsm_elements : (wm + wn) * work.max_mma_k);
+    const double total_tsm_bytes = 2.0 * warps *
+        ((wm + wn) * static_cast<double>(work.total_k) + std::min(wm, wn) * work.split_k);
+    const int active_cus = std::max(1, std::min(cus, work.active_ctas));
+    const double active_ctas_per_cu = std::min<double>(resident_ctas,
+        std::max(1.0, static_cast<double>(work.active_tiles) / active_cus));
+    const double active_warps = warps * active_ctas_per_cu;
+    const double mma_rate = kMmaFlopsPerWeCycle * std::min(kMmaWesPerCu, active_warps);
+    const double tsm_rate = kTsmRate * std::min(1.0, active_warps / 16);
+    // Estimate both the busiest CTA and the average work per active CU.
+    const double mma_cta_rate = kMmaFlopsPerWeCycle *
+        (single_cta_per_cu ? warps : std::min(warps, 8));
+    const double tsm_cta_rate = kTsmRate *
+        (single_cta_per_cu ? 1.0 : std::min(1.0, warps / 16.0));
+
+    const double critical_global_bytes = single_cta_per_cu ?
+        work.max_global_bytes : work.max_input_bytes + work.max_output_bytes;
+    const double compute_cycles = std::max(max_mma_flops / mma_cta_rate,
+                                           total_mma_flops / (active_cus * mma_rate));
+    const double memory_cycles = std::max(critical_global_bytes / kGlobalRate,
+                                          work.total_global_bytes / (active_cus * kGlobalRate));
+    const double tsm_cycles = std::max(max_tsm_bytes / tsm_cta_rate,
+                                       total_tsm_bytes / (active_cus * tsm_rate));
+    const int64_t output_tiles_per_cta = ceil_div<int64_t>(work.active_tiles, static_cast<int64_t>(cus) * resident_ctas);
+    const double output_rw_cycles = 8.0 * bm * bn * output_tiles_per_cta / kGlobalRate;
+    return {max_mma_flops / warps, work.max_global_bytes,
+            compute_cycles + memory_cycles + tsm_cycles, output_rw_cycles};
+}
+
+inline ConfigResult select_k_grouped_tiles(
+        const hggcDeviceProp& prop, const KGroupedShape& shape, const std::vector<int>& ks,
+        int available_cus, const ConfigResult& baseline) {
+    constexpr int warp_size = 32, mma_tile = 16, min_block_tile = 32;
+    constexpr int max_registers_per_thread = 256;
+    constexpr double pipeline_fill_allowance = 0.75;
+
+    auto best = finalize_k_grouped_config(prop, shape, available_cus, baseline);
+    // Both tile dimensions double from min_block_tile and must divide M and N.
+    if (shape.m % min_block_tile != 0 || shape.n % min_block_tile != 0)
+        return best;
+
+    const int max_warps = std::min({prop.maxThreadsPerMultiProcessor / warp_size,
+        prop.maxThreadsPerBlock / warp_size, prop.regsPerMultiprocessor / (warp_size * max_registers_per_thread)});
+    const auto [base_cus, base_m, base_n, bk, base_wm, base_wn, stages, base_smem] = baseline;
+    const auto baseline_smem = gemm_smem_total_size(2, stages, base_m, base_n, bk);
+    const auto max_smem = std::min<uint32_t>(prop.sharedMemPerBlockOptin,
+        std::max<uint32_t>(baseline_smem, prop.sharedMemPerMultiprocessor / 2));
+    const int baseline_warp_area = base_wm * base_wn;
+    const int baseline_operand_span = base_wm + base_wn;
+    const auto evaluate = [&](const ConfigResult& config, bool single_cta_per_cu) {
+        const auto [cus, bm, bn, bk, wm, wn, stages, smem] = config;
+        const int residency = std::max(1, estimate_k_grouped_resident_ctas(prop, bm, bn, bk, wm, wn, stages));
+        const int grid = single_cta_per_cu ? cus : cus * residency;
+        const int tail = single_cta_per_cu ? 0 : k_grouped_split_tail_tiles(shape.m, shape.n, shape.num_groups, config);
+        return score_k_grouped_tile(config, get_k_grouped_grid_work(shape, ks, config, grid, tail),
+                                    residency, single_cta_per_cu);
+    };
+    const auto base_tile_cost = evaluate(baseline, true);
+    const auto base_grid_cost = evaluate(best, false);
+    const double baseline_cycles = std::max(base_tile_cost.estimated_cycles, base_grid_cost.estimated_cycles);
+    double best_cycles = baseline_cycles;
+    const double pipeline_fill_fraction = std::min(1.0,
+        static_cast<double>(bk * stages) * shape.active_groups / shape.sum_k);
+
+    auto is_valid_warp_shape = [&](int bm, int bn, int wm, int wn) {
+        const int warps = (bm / wm) * (bn / wn);
+        const int warp_area = wm * wn;
+        const int registers_per_thread = (warp_area + mma_tile * (wm + wn)) / warp_size;
+        if (warps < 2 || warps > max_warps || registers_per_thread > max_registers_per_thread)
+            return false;
+        // Preserve the baseline warp's accumulator area and operand reuse.
+        return warp_area >= baseline_warp_area &&
+            (wm + wn) * baseline_warp_area <= baseline_operand_span * warp_area;
     };
 
-    auto best_cost = cost(old_sms, old_m, old_n, old_wm, old_wn);
-    constexpr int warp_tile = 64;
-    for (int bm : {128, 256}) {
-        for (int bn : {128, 256}) {
-            // Full tiles retain the vector epilogue used by this candidate family.
-            if (m % bm != 0 || n % bn != 0)
+    struct CandidateEvaluation {
+        double cycles;
+        ConfigResult config;
+    };
+    auto evaluate_candidate = [&, bk = bk, stages = stages](
+            int bm, int bn, int wm, int wn, int cus, uint32_t smem,
+            std::optional<KGroupedGridWork>& initial_work) -> std::optional<CandidateEvaluation> {
+        if (!is_valid_warp_shape(bm, bn, wm, wn))
+            return std::nullopt;
+        const int resident_ctas = estimate_k_grouped_resident_ctas(prop, bm, bn, bk, wm, wn, stages);
+        if (resident_ctas == 0)
+            return std::nullopt;
+
+        const ConfigResult candidate{cus, bm, bn, bk, wm, wn, stages, {static_cast<int>(smem), 128, 0}};
+        if (!initial_work)
+            initial_work = get_k_grouped_grid_work(shape, ks, candidate, cus, 0);
+        const auto initial_cost = score_k_grouped_tile(candidate, *initial_work, resident_ctas, true);
+        if (initial_cost.max_flops_per_warp > base_tile_cost.max_flops_per_warp ||
+            initial_cost.max_global_bytes >= base_tile_cost.max_global_bytes)
+            return std::nullopt;
+
+        // Require a gain larger than the output cost and pipeline-fill allowance.
+        const double relative_mma_work = initial_cost.max_flops_per_warp / base_tile_cost.max_flops_per_warp;
+        const double required_gain_cycles = initial_cost.output_rw_cycles *
+            (relative_mma_work + pipeline_fill_allowance * pipeline_fill_fraction);
+        if (initial_cost.estimated_cycles >= best_cycles ||
+            initial_cost.estimated_cycles + required_gain_cycles >= baseline_cycles)
+            return std::nullopt;
+
+        // Only evaluate the resident grid when the initial tile can still win.
+        const auto final_config = finalize_k_grouped_config(prop, shape, available_cus, candidate);
+        const auto final_cost = evaluate(final_config, false);
+        if (final_cost.estimated_cycles >= best_cycles ||
+            final_cost.estimated_cycles + required_gain_cycles >= baseline_cycles)
+            return std::nullopt;
+        return CandidateEvaluation{
+            std::max(initial_cost.estimated_cycles, final_cost.estimated_cycles), final_config};
+    };
+
+    for (int bm = min_block_tile; bm <= shape.m; bm *= 2) {
+        if (gemm_smem_total_size(2, stages, bm, min_block_tile, bk) > max_smem)
+            break;
+        if (shape.m % bm != 0)
+            continue;
+        for (int bn = min_block_tile; bn <= shape.n; bn *= 2) {
+            const auto smem = gemm_smem_total_size(2, stages, bm, bn, bk);
+            if (smem > max_smem)
+                break;
+            if (shape.n % bn != 0)
                 continue;
-            const int64_t ctas = ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn) * active_group_count;
-            const int sms = static_cast<int>(std::min<int64_t>(num_sms, ctas));
-            const auto candidate_cost = cost(sms, bm, bn, warp_tile, warp_tile);
-            if (candidate_cost.mma_work_per_warp <= best_cost.mma_work_per_warp &&
-                candidate_cost.bytes_per_cta < best_cost.bytes_per_cta) {
-                const auto smem = gemm_smem_total_size(2, stages, bm, bn, bk);
-                best_cost = candidate_cost;
-                best = ConfigResult{sms, bm, bn, bk, warp_tile, warp_tile, stages,
-                                    {static_cast<int>(smem), 128, 0}};
+
+            const int cus = static_cast<int>(std::min<int64_t>(available_cus, shape.active_tiles(bm, bn)));
+            // The busiest CU must handle at least the average global traffic.
+            // Reject this tile before enumerating warp shapes if that is already too high.
+            if (shape.global_bytes(bm, bn) / cus >= base_tile_cost.max_global_bytes)
+                continue;
+            std::optional<KGroupedGridWork> initial_work;
+            for (int wm = mma_tile; wm <= bm; wm *= 2) {
+                for (int wn = mma_tile; wn <= bn; wn *= 2) {
+                    if (auto result = evaluate_candidate(bm, bn, wm, wn, cus, smem, initial_work)) {
+                        best_cycles = result->cycles;
+                        best = result->config;
+                    }
+                }
             }
         }
     }
@@ -730,61 +1162,24 @@ inline ConfigResult select_k_grouped_tiles(
 
 // The API handles empty inputs and validates nonnegative, 128-aligned group sizes.
 inline ConfigResult get_k_grouped_configs(int m, int n, int sum_k, int max_k,
-                                          const std::vector<int>& ks, int num_sms) {
+                                          const std::vector<int>& ks, int available_cus) {
     bool from_runtime_lut = false;
-    const auto baseline = get_best_configs(m, n, max_k, static_cast<int>(ks.size()), num_sms,
-                                          GemmType::KGroupedContiguous, 256, &from_runtime_lut);
-    // Preserve explicit LUT choices; the candidate family uses BK=64.
+    const int num_groups = static_cast<int>(ks.size());
+    const auto baseline = get_best_configs(m, n, max_k, num_groups, available_cus,
+                                           GemmType::KGroupedContiguous, 256, &from_runtime_lut);
+    // Preserve explicit LUT choices. The tuned pipeline starts from BK64.
     if (from_runtime_lut || std::get<3>(baseline) != 64)
         return baseline;
-    auto config = select_k_grouped_tiles(m, n, sum_k, ks, num_sms, baseline);
 
-    const auto prop = device_runtime->get_prop();
-    auto& [sms, bm, bn, bk, wm, wn, stages, smem_config] = config;
-    auto resident_ctas = [&](int candidate_stages) {
-        const auto smem = gemm_smem_total_size(2, candidate_stages, bm, bn, bk);
-        if (smem > prop->sharedMemPerBlockOptin)
-            return 0;
-        return estimate_gemm_occupancy(
-            bm, bn, bk, wm, wn, bk, smem, 16, 16, 32,
-            prop->sharedMemPerMultiprocessor, prop->maxThreadsPerBlock,
-            prop->maxThreadsPerMultiProcessor / prop->warpSize,
-            prop->regsPerMultiprocessor / prop->warpSize).occ;
-    };
-
-    // S=2 waits for all committed copy groups; S=3 may leave one pending.
-    // The current sweep supports S2/S3 candidates, not a universal upper bound.
-    const int stage2_resident_ctas = resident_ctas(2);
-    if (stage2_resident_ctas > 0) {
-        stages = max_k > bk && resident_ctas(3) == stage2_resident_ctas ? 3 : 2;
-        smem_config = {static_cast<int>(gemm_smem_total_size(2, stages, bm, bn, bk)), 128, 0};
-    }
-
-    // Only two long-K candidate families survived the full regression matrix.
-    if (max_k < 2048)
-        return config;
-    if (static_cast<int64_t>(bm) * bn <= 4096) {
-        if (stages != 2 || estimate_k_grouped_resident_ctas(*prop, bm, bn, bk, wm, wn, 3) == 0)
-            return config;
-        stages = 3;
-        smem_config = {static_cast<int>(gemm_smem_total_size(2, 3, bm, bn, bk)), 128, 0};
-        return config;
-    }
-
-    const bool use_128x128_cta = std::min(m, n) == 128 && std::max(m, n) >= 4096 &&
-        ((bm == 128 && bn == 256) || (bm == 256 && bn == 128));
-    if (!use_128x128_cta || estimate_k_grouped_resident_ctas(*prop, 128, 128, bk, 64, 64, stages) == 0)
-        return config;
-
-    // Active groups have K > 0.
-    const int active_group_count = static_cast<int>(std::count_if(
+    const int active_groups = static_cast<int>(std::count_if(
         ks.begin(), ks.end(), [](int k) { return k > 0; }));
-    const int64_t tiles_per_group = ceil_div<int64_t>(m, 128) * ceil_div<int64_t>(n, 128);
-    const int candidate_num_sms = static_cast<int>(std::min<int64_t>(num_sms, tiles_per_group * active_group_count));
-    const int candidate_smem_bytes = static_cast<int>(gemm_smem_total_size(2, stages, 128, 128, bk));
-    return ConfigResult{candidate_num_sms, 128, 128, bk, 64, 64, stages,
-                        {candidate_smem_bytes, 128, 0}};
+    const KGroupedShape shape{m, n, sum_k, max_k, num_groups, active_groups};
+    const auto prop = device_runtime->get_prop();
+
+    return select_k_grouped_tiles(*prop, shape, ks, available_cus, baseline);
 }
+
+
 
 inline ConfigResult get_k_grouped_device_configs(int m, int n, int num_groups, int num_sms) {
     // The aligned minimum seeds tile geometry; device-only lengths are not a LUT key.

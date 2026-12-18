@@ -126,13 +126,7 @@ static_assert(Projection::SharedStorageSize <= {});
     sizeof(V41fProjectionArgs), threads, smem);
         if constexpr (Cooperative) {
             return code + fmt::format(R"(
-#include <deep_gemm/common/api_builtin.cuh>
-#if !DG_PPU_USE_LEGACY_SDK_API
-#include <sail/cooperative_groups.h>
-#else
-#include <cooperative_groups.h>
-namespace sail {{ namespace cooperative_groups = ::cooperative_groups; }}
-#endif
+#include <deep_gemm/common/api_cooperative_groups.cuh>
 #include <deep_gemm/impls/ppu_v41f_qkv_lora.cuh>
 static_assert(sizeof(V41fQkvRowsArgs) == {});
 extern "C" __global__ __launch_bounds__(Projection::MaxThreadsPerBlock, 1)

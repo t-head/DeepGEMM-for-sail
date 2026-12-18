@@ -472,23 +472,26 @@ GroupedContiguous,data_type:fp8,groups:4,m:128,n:512,k:1024,quant_type:channel
 
 # ============ KGroupedContiguous ============
 
-# BF16 TN, FP32 beta=1; exercise in-place and separate-C accumulation.
-KGroupedContiguous,data_type:bf16,groups:4,m:32,n:32,k:512,distribution:[128,128,128,128]
-KGroupedContiguous,data_type:bf16,groups:14,m:3072,n:3584,k:65536,distribution:[4736,4736,4736,4736,4736,4736,4736,4736,4608,4608,4608,4608,4608,4608]
-KGroupedContiguous,data_type:bf16,groups:14,m:3584,n:3072,k:65536,distribution:[12288,8064,6272,5376,4736,4096,3712,3584,3328,3072,2944,2816,2688,2560],separate_c:1
+# Refined K pipeline with a small warp tile.
+KGroupedContiguous,data_type:bf16,groups:1,m:128,n:128,k:512,distribution:[512]
 
-# Empty groups (leading/interior/trailing) keep existing output; all-zero K is handled by early_return.
-KGroupedContiguous,data_type:bf16,groups:6,m:128,n:128,k:256,distribution:[0,128,0,0,128,0]
-KGroupedContiguous,data_type:bf16,groups:6,m:128,n:128,k:256,distribution:[0,128,0,0,128,0],separate_c:1
-KGroupedContiguous,data_type:bf16,groups:3,m:128,n:128,k:0,distribution:[0,0,0]
+# Warp scan across a group boundary, with separate C.
+KGroupedContiguous,data_type:bf16,groups:33,m:128,n:128,k:2688,distribution:[128,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2048,512],separate_c:1
+
+# Split the final wave with an empty group between nonempty tiles.
+KGroupedContiguous,data_type:bf16,groups:14,m:512,n:512,k:6656,distribution:[512,512,512,512,512,512,512,512,512,512,512,0,512,512]
+
+# Partial tiles, unequal capacities and leading/interior/trailing empty groups.
+KGroupedContiguous,data_type:bf16,groups:5,m:136,n:72,k:384,distribution:[0,128,0,256,0],a_capacity:511,b_capacity:640
+
+# Host-known zero K returns C without launching GEMM.
 KGroupedContiguous,data_type:bf16,groups:3,m:128,n:128,k:0,distribution:[0,0,0],separate_c:1
 
-# Unequal capacities have NaN tails; psum cases test CPU lengths, None and [].
-KGroupedContiguous,data_type:bf16,groups:3,m:136,n:72,k:384,distribution:[128,0,256],a_capacity:511,b_capacity:640
+# Prefix layout with padded inputs; tests CPU lengths, None and [].
 KGroupedContiguous,data_type:bf16,groups:3,m:136,n:72,k:256,distribution:[128,0,128],logical_ks:[2,0,1],a_capacity:512,b_capacity:384,use_psum_layout:1,separate_c:1
+
+# Device-only prefix layout with all empty groups and nonzero capacity.
 KGroupedContiguous,data_type:bf16,groups:3,m:136,n:72,k:0,distribution:[0,0,0],a_capacity:128,b_capacity:256,use_psum_layout:1
-KGroupedContiguous,data_type:bf16,groups:3,m:128,n:128,k:384,distribution:[128,0,256],a_capacity:512,b_capacity:640,use_psum_layout:1
-KGroupedContiguous,data_type:bf16,groups:3,m:256,n:256,k:384,distribution:[128,0,256],a_capacity:512,b_capacity:640,use_psum_layout:1
 
 # ============ KGroupedNopad ============
 

@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <cooperative_groups.h>
+#include <deep_gemm/common/api_cooperative_groups.cuh>
 
 #include <cute/numeric/numeric_types.hpp>
 #include <cute/algorithm/gemm.hpp>
@@ -533,7 +533,7 @@ public:
         } else {
             prefetch_o();
         }
-        cooperative_groups::this_grid().sync();
+        sail::cooperative_groups::this_grid().sync();
         if (!active)
             return;
 
