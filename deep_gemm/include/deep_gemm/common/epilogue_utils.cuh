@@ -146,87 +146,91 @@ __device__ __forceinline__ void epilogue_no_tsm_float4(
     constexpr int kRows = kPairRows ? 2 : 1;
     const bool odd_lane = (threadIdx.x & 1) != 0;
     const int lane_column = (threadIdx.x >> 2) & (kRows - 1);
-    CUTLASS_PRAGMA_UNROLL
-    for (int wm = 0; wm < size<1>(tCcC); ++wm) {
+
+    // Traverse (warp M, MMA row, N group). Wide fragments advance the MMA row first.
+    using Order = cute::conditional_t<(kVectors > size<1>(TCcC{})), Step<_2, _0, _1>, Step<_2, _1, _0>>;
+    constexpr auto steps = make_ordered_layout(
+        make_shape(size<1>(TCcC{}), size<0,1>(TCcC{}), Int<kVectors / kRows>{}), Order{});
+    constexpr int kSteps = size(steps);
+    constexpr int kWindow = kSteps < 3 ? kSteps : 3;
+    float4 window[kWindow][kRows];
+
+    auto step = [&](auto index) {
+        const auto [wm, mm, group] = steps.get_hier_coord(index);
+        const uint32_t row = get<0>(tCcC(make_coord(_0{}, mm, _0{}), wm, _0{}));
+        return cute::make_tuple(wm, mm, group * Int<kRows>{}, row_base + (row & ~(kRows - 1)));
+    };
+    auto address = [&](int wm, int mm, int wn, uint32_t first_row, int r) {
+        // Reverse the N atoms for the second row to keep each access contiguous.
+        const auto col = get<1>(tCcC(make_coord(_0{}, mm, _0{}), wm, wn + (lane_column ^ r))) +
+            (odd_lane ? 6 : 0);
+        return c_ptr + static_cast<size_t>(first_row + r) * STRIDE_CM + n_offset + col;
+    };
+
+    auto load_c = [&](auto index) {
+        const auto [wm, mm, wn, first_row] = step(index);
+        auto& previous = window[index % kWindow];
+
         CUTLASS_PRAGMA_UNROLL
-        for (int mm = 0; mm < size<0,1>(tCcC); ++mm) {
-            const uint32_t row = get<0>(tCcC(make_coord(_0{}, mm, _0{}), wm, _0{}));
-            const uint32_t first_row = row_base + (row & ~(kRows - 1));
-            auto address = [&](int wn, int r) {
-                // The second row consumes the paired N atoms in reverse order.
-                const auto col = get<1>(tCcC(make_coord(_0{}, mm, _0{}), wm, wn + (lane_column ^ r))) +
-                    (odd_lane ? 6 : 0);
-                return c_ptr + static_cast<size_t>(first_row + r) * STRIDE_CM + n_offset + col;
-            };
-            // Load the complete batch of old C before packing and storing.
-            float4 previous[kVectors];
-            CUTLASS_PRAGMA_UNROLL
-            for (int wn = 0; wn < kVectors; wn += kRows) {
-                CUTLASS_PRAGMA_UNROLL
-                for (int r = 0; r < kRows; ++r) {
-                    if constexpr (kPairRows) {
-                        uint4 raw;
-                        asm volatile("ppu.ld.global.bl.v4.u32 {%0, %1, %2, %3}, [%4];"
-                                     : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w) : "l"(address(wn, r)));
-                        previous[wn + r] = {__uint_as_float(raw.x), __uint_as_float(raw.y),
-                                            __uint_as_float(raw.z), __uint_as_float(raw.w)};
-                    } else {
-                        cutlass::arch::global_load<float4, sizeof(float4)>(previous[wn + r], address(wn, r), true);
-                    }
-                }
-            }
-            CUTLASS_PRAGMA_UNROLL
-            for (int wn = 0; wn < kVectors; wn += kRows) {
-                float4 fragment[kRows];
-                if constexpr (kPairRows) {
-                    for_each(make_int_sequence<kRows>{}, [&](auto i) {
-                        constexpr int atom = decltype(i)::value;
-                        const auto* left = raw_pointer_cast(accum(make_coord(_, mm, _0{}), wm, wn + i).data());
-                        const auto* right = raw_pointer_cast(accum(make_coord(_, mm, _1{}), wm, wn + i).data());
-                        float x = odd_lane ? right[0] : left[0];
-                        float y = odd_lane ? right[1] : left[1];
-                        // Atom 1 swaps rows first, then combines both peers in one XOR5.
-                        if constexpr (atom == 1) {
-                            x = __shfl_xor_sync(0xffffffffu, x, 4);
-                            y = __shfl_xor_sync(0xffffffffu, y, 4);
-                        }
-                        constexpr int peer_mask = atom == 0 ? 1 : 5;
-                        const float peer_x = __shfl_xor_sync(0xffffffffu, odd_lane ? left[0] : right[0], peer_mask);
-                        const float peer_y = __shfl_xor_sync(0xffffffffu, odd_lane ? left[1] : right[1], peer_mask);
-                        fragment[i] = odd_lane ? float4{peer_x, peer_y, x, y} : float4{x, y, peer_x, peer_y};
-                    });
-                } else {
-                    for_each(make_int_sequence<kRows>{}, [&](auto i) {
-                        const auto* a = raw_pointer_cast(accum(make_coord(_, mm, _0{}), wm, wn + i).data());
-                        const auto* b = raw_pointer_cast(accum(make_coord(_, mm, _1{}), wm, wn + i).data());
-                        const float x = __shfl_xor_sync(0xffffffffu, odd_lane ? a[0] : b[0], 1);
-                        const float y = __shfl_xor_sync(0xffffffffu, odd_lane ? a[1] : b[1], 1);
-                        fragment[i] = odd_lane ? float4{x, y, b[0], b[1]} : float4{a[0], a[1], x, y};
-                    });
-                }
-                CUTLASS_PRAGMA_UNROLL
-                for (int r = 0; r < kRows; ++r) {
-                    const auto old = previous[wn + r];
-                    const float4 data = [&] {
-                        if constexpr (kPairRows) {
-                            // Match the N-atom permutation used by address().
-                            return lane_column == r ? fragment[0] : fragment[1];
-                        } else {
-                            return fragment[r];
-                        }
-                    }();
-                    const float4 value{old.x + data.x, old.y + data.y, old.z + data.z, old.w + data.w};
-                    if constexpr (kPairRows) {
-                        asm volatile("ppu.st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};"
-                                     :: "l"(address(wn, r)), "r"(__float_as_uint(value.x)), "r"(__float_as_uint(value.y)),
-                                        "r"(__float_as_uint(value.z)), "r"(__float_as_uint(value.w)));
-                    } else {
-                        cutlass::arch::global_store<float4, sizeof(float4)>(value, address(wn, r), true);
-                    }
-                }
+        for (int r = 0; r < kRows; ++r) {
+            auto* ptr = address(wm, mm, wn, first_row, r);
+            if constexpr (kPairRows) {
+                uint4 raw;
+                asm volatile("ppu.ld.global.bl.v4.u32 {%0, %1, %2, %3}, [%4];"
+                             : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w) : "l"(ptr));
+                previous[r] = {__uint_as_float(raw.x), __uint_as_float(raw.y),
+                               __uint_as_float(raw.z), __uint_as_float(raw.w)};
+            } else {
+                cutlass::arch::global_load<float4, sizeof(float4)>(previous[r], ptr, true);
             }
         }
-    }
+    };
+
+    auto store_d = [&](auto index) {
+        const auto [wm, mm, wn, first_row] = step(index);
+        const auto& previous = window[index % kWindow];
+
+        float4 fragment[kRows];
+        for_each(make_int_sequence<kRows>{}, [&, wm = wm, mm = mm, wn = wn](auto i) {
+            const auto* left = raw_pointer_cast(accum(make_coord(_, mm, _0{}), wm, wn + i).data());
+            const auto* right = raw_pointer_cast(accum(make_coord(_, mm, _1{}), wm, wn + i).data());
+            // Atom 1 also swaps paired rows. XOR 5 combines it with the lane exchange.
+            constexpr int row_mask = decltype(i)::value * 4;
+            float x = odd_lane ? right[0] : left[0];
+            float y = odd_lane ? right[1] : left[1];
+            if constexpr (row_mask != 0) {
+                x = __shfl_xor_sync(0xffffffffu, x, row_mask);
+                y = __shfl_xor_sync(0xffffffffu, y, row_mask);
+            }
+            const float peer_x = __shfl_xor_sync(0xffffffffu, odd_lane ? left[0] : right[0], row_mask ^ 1);
+            const float peer_y = __shfl_xor_sync(0xffffffffu, odd_lane ? left[1] : right[1], row_mask ^ 1);
+            fragment[i] = odd_lane ? float4{peer_x, peer_y, x, y} : float4{x, y, peer_x, peer_y};
+        });
+        CUTLASS_PRAGMA_UNROLL
+        for (int r = 0; r < kRows; ++r) {
+            auto* ptr = address(wm, mm, wn, first_row, r);
+            const auto old = previous[r];
+            // Select the same N atom as the address, without indexing registers dynamically.
+            const auto data = lane_column == r ? fragment[0] : fragment[kRows - 1];
+            const float4 value{old.x + data.x, old.y + data.y, old.z + data.z, old.w + data.w};
+            if constexpr (kPairRows) {
+                asm volatile("ppu.st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};"
+                             :: "l"(ptr), "r"(__float_as_uint(value.x)), "r"(__float_as_uint(value.y)),
+                                "r"(__float_as_uint(value.z)), "r"(__float_as_uint(value.w)));
+            } else {
+                cutlass::arch::global_store<float4, sizeof(float4)>(value, ptr, true);
+            }
+        }
+    };
+
+    // Prime the window, then reuse each slot only after writing its result.
+    for_each(make_int_sequence<kWindow>{}, [&](auto i) { load_c(i); });
+    for_each(make_int_sequence<kSteps>{}, [&](auto i) {
+        store_d(i);
+        constexpr int next = decltype(i)::value + kWindow;
+        if constexpr (next < kSteps)
+            load_c(Int<next>{});
+    });
 }
 
 }  // namespace deep_gemm

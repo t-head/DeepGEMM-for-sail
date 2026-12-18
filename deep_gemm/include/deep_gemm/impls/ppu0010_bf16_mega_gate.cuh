@@ -2,12 +2,7 @@
 #include <hggc_runtime.h>
 #include <hggc_bf16.h>
 #include <deep_gemm/common/api_builtin.cuh>
-#if !DG_PPU_USE_LEGACY_SDK_API
-#include <sail/cooperative_groups.h>
-#else
-#include <cooperative_groups.h>
-namespace sail { namespace cooperative_groups = ::cooperative_groups; }
-#endif
+#include <deep_gemm/common/api_cooperative_groups.cuh>
 #include <type_traits>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/layout/mega_gate.cuh>
