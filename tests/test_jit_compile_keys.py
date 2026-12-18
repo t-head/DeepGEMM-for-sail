@@ -579,7 +579,8 @@ void bf16_notsm_810e_checks() {
     args.launch_info.with_c = true;
     args.kernel_params = {.no_tsm = {}};
     args.kernel_params.no_tsm.problem_shape = {64, 512, 128, 1};
-    expect_epilogue(Standard::generate_impl(args), "Bf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm>");
+    expect_epilogue(Standard::generate_impl(args),
+                    "GroupedBf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm, GroupedCStage, SHAPE_N>");
 }
 } // namespace
 
