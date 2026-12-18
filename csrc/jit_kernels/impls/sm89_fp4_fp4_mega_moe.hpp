@@ -102,6 +102,13 @@ public:
         return info.block_m == 256 && info.block_k == 128 && info.warp_m == 64;
     }
 
+    static bool use_adaptive_rows(const Args& a) {
+        const auto& info = a.launch_info;
+        return kIsLinear1 && !a.split_sync && !a.replica_weights.weights && !info.warp_pipeline &&
+               info.block_m == 256 && info.block_n == 256 && info.block_k == 128 &&
+               info.warp_m == 64 && info.warp_n == 64 && info.num_stages == 3 && info.n % 256 == 0;
+    }
+
     static std::string generate_impl(const Args& a) {
         const auto& info = a.launch_info;
         mega::ReduceConfig reduce;
@@ -116,7 +123,7 @@ public:
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #define DG_MEGAMOE_L1_REGISTER_QUANT {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -133,7 +140,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes),
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), use_adaptive_rows(a),
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
