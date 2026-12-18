@@ -65,7 +65,7 @@ class MajorTypeAB(Enum):
 def get_arch_version() -> int:
     # Compute capability as a single comparable integer (major * 10 + minor):
     # PPU1.0 (ZW810E) reports 8.0 -> 80, PPU1.5 (ZW890) reports 8.9 -> 89.
-    # Usage: `get_arch_version() >= 89` means "PPU1.5 (sm_89) or later".
+    # Usage: `get_arch_version() >= 89` means "PPU1.5 or later".
     major, minor = torch.cuda.get_device_capability()
     return major * 10 + minor
 
@@ -1033,7 +1033,7 @@ def read_cycle_from_nculog(filename, include_nvfp4_decode=False):
         op = kernel_list[i]
         cycle = cycles_list[i]
         op_cycles[op] = cycle
-        # The C++ JIT names its kernels by dtype tag (e.g. `attention_mqa_logits_int8`), so
+        # The C++ JIT names its kernels by dtype tag (e.g. `ppu0010_attention_mqa_logits_int8`), so
         # include attention and MHC kernels in the totals. Metadata scheduling kernels are
         # reported in `op_cycles` but excluded from the totals.
         is_nvfp4_kernel = include_nvfp4_decode and any(
@@ -1066,7 +1066,7 @@ def clean_casename(name):
 
 def run_cycle_on_device(cases, output_file, dev="gpu", mode="metrics", gpu_id="0"):
     # Kernel filter for the PPU profiler. `attention_` is needed because the C++ JIT emits
-    # `attention_mqa_logits_*` / `attention_paged_mqa_logits_*`, which match none of the other terms.
+    # `ppu00*_attention_mqa_logits_*` / `ppu00*_attention_paged_mqa_logits_*`, which match none of the other terms.
     # Without it the profiler silently reports 0 for these attention kernels.
     ppu_kernel_name = "--kernel-name 'regex:Kernel|device_kernel|batched_gemvt*|gemm*|attention_|mhc|w4a8_nvfp4|dequantize_nvfp4_fp8'"
     output_lines = list()
@@ -1191,7 +1191,7 @@ def read_numbers_from_file(file_path):
 def parse_deepgemm_string_re(s):
     # give default value, for fp8 we have block and channel
     result = {"distribution": "uniform", "enable_sbo_overlap": False}
-    supported_gemm_type = ["GroupedContiguous", "GroupedNoPad", "GroupedFused", "GroupedMasked", "Normal", "DenseGemm", "HcPrenormGemm", "MqaLogits", "PagedMqaLogits", "MqaAvgLogits", "PagedMqaAvgLogits", "BatchGemm", "SparseMqaLogits", "PagedSparseMqaLogits", "MegaMhc", "AttentionRegression", "Preprocess", "Activation", "MoeAlign", "MegaGate", "V41fQkvLora", "V41fWvOProj"]
+    supported_gemm_type = ["GroupedContiguous", "GroupedNoPad", "GroupedFused", "GroupedMasked", "Normal", "DenseGemm", "HcPrenormGemm", "MqaLogits", "PagedMqaLogits", "MqaAvgLogits", "PagedMqaAvgLogits", "BatchGemm", "SparseMqaLogits", "PagedSparseMqaLogits", "MegaMhc", "MegaHC", "AttentionRegression", "Preprocess", "Activation", "MoeAlign", "MegaGate", "V41fQkvLora", "V41fWvOProj"]
     supported_indexer_epilogue_type = ["fp32", "bf16"]
     supported_quant_type = ["non_quantized", "block", "channel", "group"]
     import re
@@ -4362,18 +4362,24 @@ def test_mega_mhc(args):
 
     dtype = args['data_type']
     mode = args.get('mode', 'shifted')
-    if dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-        raise ValueError('MegaMhc supports data_type:bf16 or fp8')
+    if dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.int8):
+        raise ValueError('MegaMhc supports data_type:bf16, fp8 or int8')
     if mode not in ('shifted', 'normal'):
         raise ValueError('MegaMhc supports mode:shifted or normal')
-    if dtype == torch.bfloat16 and ('sf_layout' in args or 'shared_sf_block_m' in args):
-        raise ValueError('MegaMhc BF16 output does not use scale layouts')
+    if dtype != torch.float8_e4m3fn and ('sf_layout' in args or 'shared_sf_block_m' in args):
+        raise ValueError('MegaMhc scale layout options require FP8 output')
+    if dtype == torch.int8 and args.get('case') in ('layout', 'interface_graph'):
+        raise ValueError('MegaMhc layout and interface_graph fixtures allocate BF16 outputs')
     if get_acc_check() and get_ref_backend() != 'device':
         raise ValueError("ref_backend only supports 'device' for MegaMhc")
+    if dtype == torch.float8_e4m3fn:
+        sf_layout = args.get('sf_layout', 'col')
+    else:
+        sf_layout = 'int8' if dtype == torch.int8 else 'bf16'
     kwargs = dict(tokens=args['m'], hidden=args.get('hidden', 4096 if mode == 'normal' else 5120),
                   num_sinkhorn_iters=args.get('sinkhorn_iters', 20),
                   benchmark=get_benchmark(), check_accuracy=get_acc_check(),
-                  sf_layout=args.get('sf_layout', 'col') if dtype == torch.float8_e4m3fn else 'bf16',
+                  sf_layout=sf_layout,
                   shared_sf_block_m=args.get('shared_sf_block_m', 224),
                   store_bf16=args.get('store_bf16', 1), mode=mode)
     if kwargs['store_bf16'] not in (0, 1):
@@ -4506,3 +4512,8 @@ def read_cmds_from_file(casefile):
                 _case = parse_deepgemm_string_re(line)
                 dg_cases.append(_case)
     return dg_cases
+
+
+def test_mega_hc(args):
+    from test_mega_hc import run_checkin
+    return run_checkin(args, check_accuracy=get_acc_check(), benchmark=get_benchmark(), ref_backend=get_ref_backend())

@@ -7,7 +7,7 @@ import deep_gemm
 from utils import parse_deepgemm_string_re, read_cmds_from_file, get_arch_version
 from utils import test_gemm, test_m_grouped_gemm_contiguous, test_m_grouped_gemm_masked, test_m_grouped_gemm_nopad, test_m_grouped_gemm_fused
 from utils import test_k_grouped_gemm_contiguous, test_k_grouped_gemm_nopad
-from utils import test_hc_prenorm_gemm, test_mqa_logits, test_paged_mqa_logits, test_sparse_mqa_logits, test_mega_mhc, test_mega_gate
+from utils import test_hc_prenorm_gemm, test_mqa_logits, test_paged_mqa_logits, test_sparse_mqa_logits, test_mega_mhc, test_mega_gate, test_mega_hc
 from utils import test_batch_gemm
 from utils import get_acc_check, get_benchmark, set_acc_check, set_benchmark
 from utils import judge_device_type, set_ref_backend
@@ -24,9 +24,9 @@ def device_version_supported(one_case):
     gemm_type = one_case.get('gemm_type')
     if (gemm_type in ('DenseGemm', 'Normal') and one_case.get('layout') in ('nn', 'tn', 'tt')
             and get_arch_version() != 89):
-        return False, 'Transposed BF16 dense layouts require M890 (sm_89)'
-    if gemm_type in ('V41fQkvLora', 'V41fWvOProj') and get_arch_version() != 89:
-        return False, f'{gemm_type} requires M890 (sm_89)'
+        return False, 'Transposed BF16 dense layouts require M890'
+    if gemm_type in ('V41fQkvLora', 'V41fWvOProj', 'MegaHC') and get_arch_version() != 89:
+        return False, f'{gemm_type} requires M890'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):
         return False, 'BF16xFP32 requires a supported PPU architecture'
     if (one_case.get('gemm_type') in ('MqaLogits', 'PagedMqaLogits', 'MqaAvgLogits', 'PagedMqaAvgLogits')
@@ -35,10 +35,10 @@ def device_version_supported(one_case):
     sparse_int8 = (one_case.get('gemm_type') in ('SparseMqaLogits', 'PagedSparseMqaLogits')
                    and data_type == torch.int8)
     if sparse_int8 and get_arch_version() != 80:
-        return False, 'INT8 sparse MQA logits requires PPU1.0 (ZW810E, sm_80)'
+        return False, 'INT8 sparse MQA logits requires PPU1.0 (ZW810E)'
     # Some M890P SDKs report ZW-Unknown; use the architecture, as in the kernel dispatch.
     if one_case.get('device') == 'm890p' and get_arch_version() != 89:
-        return False, 'This regression case requires M890P (sm_89)'
+        return False, 'This regression case requires M890P'
     if one_case.get('device') == '810e' and 'ZW810E' not in torch.cuda.get_device_name():
         return False, 'This regression case requires ZW810E'
     if gemm_type == 'Activation':
@@ -49,28 +49,30 @@ def device_version_supported(one_case):
             return False, 'PPU1.0 activation supports only BF16 and INT8_CHANNEL'
     if data_type in ('w4fa16_mma', 'w4fa8_mma', 'w4a8_nvfp4'):
         if get_arch_version() < 89:
-            return False, 'W4 MMA requires PPU1.5 (sm_89) or later'
+            return False, 'W4 MMA requires PPU1.5 or later'
     if gemm_type in ('KGroupedContiguous', 'KGroupedNopad'):
         if get_arch_version() != 89 or 'M890' not in torch.cuda.get_device_name():
-            return False, f'{gemm_type} currently requires Zhenwu M890P (sm_89)'
+            return False, f'{gemm_type} currently requires Zhenwu M890P'
     if (one_case.get('gemm_type') == 'GroupedContiguous'
             and one_case.get('bf16_regression') in ('accumulation', 'layout')
             and get_arch_version() != 89):
-        return False, 'Grouped BF16 regression requires PPU1.5 (sm_89)'
+        return False, 'Grouped BF16 regression requires PPU1.5'
     if one_case.get('gemm_type') == 'MegaMhc':
         arch = get_arch_version()
         if arch not in (80, 89):
-            return False, 'Mega-mHC requires PPU1.0 or PPU1.5'
+            return False, 'Mega-mHC requires 810E or M890'
         if data_type == torch.float8_e4m3fn and arch != 89:
-            return False, 'Mega-mHC FP8 output requires PPU1.5'
+            return False, 'Mega-mHC FP8 output requires M890'
+        if data_type == torch.int8 and arch != 80:
+            return False, 'Mega-mHC INT8 output requires 810E'
         return True, ''
-    # fp4 (mxfp4, ue8m0 scale) GEMM/attention kernels require PPU1.5 (sm_89) or later,
-    # see the PPU0015 ArchTag in csrc/jit_kernels/impls/fp4_gemm.hpp
+    # fp4 (mxfp4, ue8m0 scale) GEMM/attention kernels require PPU1.5 or later,
+    # see the PPU0015 ArchTag in csrc/jit_kernels/impls/ppu0015/fp4_gemm.hpp
     if data_type == torch.uint8 and get_arch_version() < 89:
-        return False, "fp4(mxfp4) requires PPU1.5 (ZW890, sm_89) or later"
-    # fp8 GEMM kernels hang on PPU1.0 (ZW810E), require PPU1.5 (sm_89) or later
+        return False, "fp4(mxfp4) requires PPU1.5 (ZW890) or later"
+    # fp8 GEMM kernels hang on PPU1.0 (ZW810E), require PPU1.5 or later
     if data_type == torch.float8_e4m3fn and get_arch_version() < 89:
-        return False, "fp8 requires PPU1.5 (ZW890, sm_89) or later"
+        return False, "fp8 requires PPU1.5 (ZW890) or later"
     return True, ""
 def device_sync_at_exit():
     if torch.cuda.is_available():
@@ -137,6 +139,7 @@ def call_test_func(gemm_type, func_args):
         "SparseMqaLogits": test_sparse_mqa_logits,
         "PagedSparseMqaLogits": test_sparse_mqa_logits,
         "MegaMhc": test_mega_mhc,
+        "MegaHC": test_mega_hc,
         "BatchGemm": test_batch_gemm,
         "AttentionRegression": run_attention_regression,
         "Preprocess": run_preprocessing_regression,

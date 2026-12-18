@@ -6,7 +6,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/python.h>
 
-#include "../jit_kernels/impls/v41f_wv_o_proj.hpp"
+#include "../jit_kernels/impls/ppu0015/v41f_wv_o_proj.hpp"
 
 namespace deep_gemm::experimental {
 

@@ -18,9 +18,9 @@ struct Bf16GemmRSParams {
 
 #if __HGGC_ARCH__ == 150
 #include <cutlass/gemm/config/gemm_configs.hpp>
-#include <deep_gemm/impls/bf16_gemm_cute_free.cuh>
+#include <deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh>
 #else
-#include <deep_gemm/impls/bf16_gemm_cutlass3.cuh>
+#include <deep_gemm/impls/ppu0010_bf16_gemm_cutlass3.cuh>
 #endif
 
 namespace deep_gemm::gemm_comm {

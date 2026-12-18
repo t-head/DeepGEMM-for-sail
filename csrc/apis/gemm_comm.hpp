@@ -2,9 +2,9 @@
 
 #include <tuple>
 
-#include "../jit_kernels/impls/bf16_gemm_comm.hpp"
-#include "../jit_kernels/impls/fp8_blockwise_gemm_comm.hpp"
-#include "../jit_kernels/impls/fp8_channelwise_gemm_comm.hpp"
+#include "../jit_kernels/impls/ppu0010/bf16_gemm_comm.hpp"
+#include "../jit_kernels/impls/ppu0015/fp8_blockwise_gemm_comm.hpp"
+#include "../jit_kernels/impls/ppu0015/fp8_channelwise_gemm_comm.hpp"
 
 namespace deep_gemm::gemm_comm {
 

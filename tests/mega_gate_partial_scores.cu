@@ -1,4 +1,4 @@
-#include <deep_gemm/epilogue/ppu_mega_gate.cuh>
+#include <deep_gemm/epilogue/ppu0010_mega_gate.cuh>
 #include <cstdio>
 
 using deep_gemm::epilogue::mega_gate::store_checked_scores;

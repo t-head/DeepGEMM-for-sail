@@ -424,7 +424,7 @@ with BF16 scales, use `PreprocessMode.W4A16_INT4`. These modes require
 `fuse_activation=False`. Existing MXFP4-with-BF16-scale data must be
 converted to a supported quantization format and layout before use;
 removing the keyword alone is insufficient. See the
-[preprocessing implementation](csrc/jit_kernels/heuristics/common_preprocess.hpp)
+[preprocessing implementation](csrc/jit_kernels/heuristics/ppu0010/common_preprocess.hpp)
 for the required weight and scale layouts.
 
 #### NVFP4 W4A8 GEMMs (M890)
@@ -843,7 +843,7 @@ for SiTU divisions and post-activation FP8 quantization; `False` uses regular
 FP32 division. Both modes always use native PPU sigmoid and tanh. Input
 pre-dispatch quantization has no `fast_math` argument and is unchanged.
 
-##### SM80 INT8 MegaMoE
+##### PPU 1.0 INT8 MegaMoE
 
 On 810E, `int8_int8_mega_moe` uses per-token activation scales and
 per-channel weight scales. GEMM1 accumulates in INT32 and dequantizes to
@@ -872,6 +872,12 @@ Weight preparation selects the format from the raw weight dtype.
 See [MegaMoE APIs](deep_gemm/mega/__init__.py) for parameter details and
 [test_mega_moe.py](tests/test_mega_moe.py) for a complete example.
 
+#### MegaHC for Qwen on M890
+
+[`deep_gemm.mega_hc`](docs/api/mega_hc.md) fuses four-branch residual updates,
+RMSNorm, mixing and next-gate prediction for BF16 inputs with H=2048 or 2560.
+Pack weights once with `pack_mega_hc_weights` for both decode and prefill.
+
 #### HyperConnection (HC) prenorm GEMM
 
 We provide a HyperConnection (HC) prenorm GEMM that fuses the prenorm square-sum reduction into a TF32 GEMM. Call `deep_gemm.tf32_hc_prenorm_gemm` with a BF16 input `a`, a TF32 weight `b`, and it produces the TF32 output `d` together with the per-row square sum `sqr_sum` used by the subsequent normalization. The K-split configuration is selected automatically based on the K dimension.
@@ -890,7 +896,16 @@ mixing, and RMSNorm with `hc_mult=4` into caller-provided output buffers.
   both pre-mix tensors. Input mixing uses `shifted_prev_mix`, and
   `new_prev_mix` receives the coefficients for the next call.
 
-810E supports BF16 output. M890 supports BF16 and/or FP8 E4M3 output.
+810E supports BF16, per-token INT8, or both. For INT8, pass contiguous
+`y_int8` (INT8, `[T, H]`, 8-byte aligned) and `y_int8_sf` (FP32, `[T, 1]`).
+Each row of the BF16-rounded RMSNorm output uses raw scale `amax / 127` in FP32
+(`amax = max(abs(row))`, with no floor—unlike the test helper
+`deep_gemm.utils.math.per_token_cast_to_int8`'s `1e-4` floor) and an
+independent `127 / amax` multiplier (with exact `2^16` prescaling when
+`127 / amax` overflows FP32), rounded ties-to-even to `[-127, 127]`. A zero row
+produces zero values and `+0.0` scale; a row containing NaN produces zero values
+and NaN scale. Dequantization is `y ≈ y_int8.float() * y_int8_sf`, matching
+downstream `int8_gemm_nt` consumers.
 
 On M890, provide at least one of `y_bf16` or `y_fp8`. FP8 quantization uses the
 BF16-rounded RMSNorm output and requires one of these scale formats:
@@ -1027,7 +1042,7 @@ run an automatic tuning search. On 810E dense BF16, explicit `configs` override
 matching LUT entries; matching entries override automatic dispatch. A parsed
 entry that violates the device's tile, alignment or resource requirements is
 rejected before JIT/launch, just like an invalid explicit configuration. See the
-[LUT loader](csrc/jit_kernels/heuristics/runtime_lut.hpp) for validation rules.
+[LUT loader](csrc/jit_kernels/heuristics/ppu0010/runtime_lut.hpp) for validation rules.
 
 ## Optimizations
 

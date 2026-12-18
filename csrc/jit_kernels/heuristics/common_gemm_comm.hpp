@@ -7,7 +7,7 @@
 #include <utility>
 #include <torch/python.h>
 #include "../../utils/utils.hpp"
-#include "adaptive_tile_selector.hpp"
+#include "ppu0010/adaptive_tile_selector.hpp"
 #include <deep_gemm/gemm_comm/reduce_scatter.cuh>
 
 namespace deep_gemm::gemm_comm {

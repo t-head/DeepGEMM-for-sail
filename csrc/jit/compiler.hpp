@@ -157,11 +157,11 @@ public:
     }
 
     static std::string bf16_gemm_rs_mma_reuse_flag(const std::string& name) {
-        return get_ppu_arch() == AC_PPU0015 && name == "bf16_gemm_rs" ? "-ppu-pref-mma-reuse=true" : "";
+        return get_ppu_arch() == AC_PPU0015 && name == "ppu0015_bf16_gemm_rs" ? "-ppu-pref-mma-reuse=true" : "";
     }
 
     static bool is_fp4_mqa_wide_dsa(const std::string& name) {
-        return name == "attention_mqa_logits_fp4_dsa";
+        return name == "ppu0015_attention_mqa_logits_fp4_dsa";
     }
 
     std::shared_ptr<KernelRuntime> build(const std::string& name, const std::string& code) const {
@@ -296,7 +296,7 @@ public:
             const bool use_warp_interleaving =
                 (name.find("fp8_grouped_deep_gemm") != std::string::npos) ||
                 (name.find("fp8_deep_gemm") != std::string::npos) ||
-                (name == "fp8_blockwise_gemm_rs") ||
+                (name == "ppu0015_fp8_blockwise_gemm_rs") ||
                 (name.find("fp8_blockwise_mega_moe_dispatch_gemm1") != std::string::npos) ||
                 is_blockwise_scatter ||
                 (name.find("mqa_logits") != std::string::npos &&
@@ -319,21 +319,30 @@ public:
                     per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true";
                 per_kernel_flags += " -Xllvm -ppu-pref-fma-reuse=true";
                 // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                if (name != "attention_mqa_logits_fp4" && !is_wide_dsa)
+                if (name != "ppu0015_attention_mqa_logits_fp4" && !is_wide_dsa)
                     per_kernel_flags += " -Xllvm -ppu-pref-mma-reuse=true";
             }
-            if (name == "attention_mqa_logits_fp4" || name == "attention_sparse_mqa_logits_fp4" ||
-                name == "attention_paged_mqa_logits_fp4_grouped") {
+            if (name == "ppu0015_attention_mqa_logits_fp4" || name == "ppu0015_attention_sparse_mqa_logits_fp4" ||
+                name == "ppu0015_attention_paged_mqa_logits_fp4_grouped") {
                 per_kernel_flags += " -Xllvm -ppu-force-vregrr=true";
             }
             if (name.find("w4a16") != std::string::npos || name.find("w4a8_nvfp4") != std::string::npos) {
                 per_kernel_flags += " -Xllvm -sort-copy-before-coalesce";
             }
         } else if (get_ppu_arch() == AC_PPU0010) {
-            if (name.rfind("megamoe_int8_", 0) == 0 or name == "ppu_bf16_mega_gate")
+            if (name.rfind("ppu0010_megamoe_int8_", 0) == 0 or name == "ppu0010_bf16_mega_gate")
                 per_kernel_flags += " -Xllvm -ppu-simt-branch=false";
         }
-        if (name == "ppu_mega_mhc_single")
+        if (name.rfind("ppu0015_mega_hc_", 0) == 0) {
+            // Keep the cooperative launch scheduling flags for Decode. Prefill
+            // uses the SDK scheduler for the independent Norm and GEMM streams.
+            if (name != "ppu0015_mega_hc_decode") per_kernel_flags.clear();
+            per_kernel_flags += " --fmad=false --prec-div=false --prec-sqrt=false"
+                                " -Xllvm -ppu-pref-mma-reuse=true -Xllvm -ppu-blksync-schedule-boundary=false"
+                                " -Xllvm -ppu-enable-rewrite-partial-reg-uses=true"
+                                " -Xllvm -enable-threadIdx-x-div32-always-uniform=true -Xllvm -disable-expensive-opts=true";
+        }
+        if (name == "ppu0015_mega_mhc_single")
             per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true"
                                 " -Xllvm -ppu-pref-fma-reuse=true"
                                 " -Xllvm -ppu-pref-mma-reuse=true";
@@ -407,7 +416,7 @@ public:
                 opts_insert({
                     "--ppu-arch=ppu001",
                 });
-                if (name.find("megamoe_int8_") == 0 or name == "ppu_bf16_mega_gate")
+                if (name.find("ppu0010_megamoe_int8_") == 0 or name == "ppu0010_bf16_mega_gate")
                     opts_insert({"--ppu-tuning-options=-ppu-simt-branch=false"});
             } else if (arch == AC_PPU0015) {
                 opts_insert({
@@ -428,7 +437,7 @@ public:
                 const bool use_warp_interleaving =
                     (name.find("fp8_grouped_deep_gemm") != std::string::npos) ||
                     (name.find("fp8_deep_gemm") != std::string::npos) ||
-                    (name == "fp8_blockwise_gemm_rs") ||
+                    (name == "ppu0015_fp8_blockwise_gemm_rs") ||
                     (name.find("fp8_blockwise_mega_moe_dispatch_gemm1") != std::string::npos) ||
                     is_blockwise_scatter ||
                     (name.find("mqa_logits") != std::string::npos &&
@@ -451,10 +460,10 @@ public:
                         opts_insert({"--ppu-tuning-options=-ppu-reassign-subregs=true"});
                     opts_insert({"--ppu-tuning-options=-ppu-pref-fma-reuse=true"});
                     // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                    if (name != "attention_mqa_logits_fp4" && !is_wide_dsa)
+                    if (name != "ppu0015_attention_mqa_logits_fp4" && !is_wide_dsa)
                         opts_insert({"--ppu-tuning-options=-ppu-pref-mma-reuse=true"});
                 }
-                if (name == "attention_mqa_logits_fp4") {
+                if (name == "ppu0015_attention_mqa_logits_fp4") {
                     opts_insert({"--ppu-tuning-options=-ppu-force-vregrr=true"});
                 }
                 if (name.find("w4a16") != std::string::npos || name.find("w4a8_nvfp4") != std::string::npos) {

@@ -278,9 +278,17 @@ template <uint32_t BlockQ> __device__ __forceinline__ uint32_t fp4_varlen_q_span
     return 1u << fp4_varlen_q_shift<BlockQ>(valid);
 }
 
+// Retain a full KV window for singleton runs while fewer than a warp's
+// worth of full Q tiles are available. Larger grids use two-tile steps.
+template <uint32_t BlockQ>
+__device__ __forceinline__ bool fp4_varlen_full_window(uint32_t nq, uint32_t count) {
+    return nq < warpSize * BlockQ && count == 1 && BlockQ == 4;
+}
+
 // Only CTA boundaries are returned. Scan request cost from the end so a
 // single CTA can find the next request head across tiles with bounded storage.
-template <uint32_t BlockQ, uint32_t SplitKV, uint32_t NumWorkers, uint32_t SingletonCostMultiplier, uint32_t SharedRows, uint32_t NumCUs = 0>
+template <uint32_t BlockQ, uint32_t SplitKV, uint32_t NumWorkers, uint32_t SingletonCostMultiplier,
+          uint32_t SharedRows, uint32_t NumCUs = 0, bool TuneWindows = false>
 __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t *lengths, const uint32_t *indices,
                                                     FP4VarlenCTAStart *metadata, uint32_t *units,
                                                     uint64_t *suffix) {
@@ -289,6 +297,22 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
     // Charge H32 request setup before dividing the remaining work into KV tiles.
     constexpr uint64_t Startup = BlockQ == 4 ? 192 : 0;
     const uint32_t tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    bool streaming = false, bandwidth_bound = false;
+    if constexpr (TuneWindows) {
+        static_assert(BlockQ == 4 && SplitKV == 128);
+        // Each warp samples the same 32 rows. Use live lengths on replay,
+        // since a wide captured table can also serve a short decode. This
+        // estimate affects cost only, never the bounds of a KV split.
+        uint32_t pages = nq ? lengths[uint64_t(lane) * nq / 32] / SplitKV : 0;
+#pragma unroll
+        for (uint32_t mask = 16; mask; mask >>= 1)
+            pages += __shfl_xor_sync(0xffffffffu, pages, mask);
+        // Small grids still benefit from the original per-request costs.
+        // Charge a minimum streaming cost only once enough pages are live.
+        const uint64_t page_samples = uint64_t(pages) * nq;
+        streaming = page_samples >= 32ull * (1u << 16);
+        bandwidth_bound = page_samples >= 32ull * (1u << 20);
+    }
     __shared__ uint64_t warp_cost[Warps], carried_cost;
     __shared__ uint32_t warp_first[Warps], next_run;
     if constexpr (SharedRows > 0) {
@@ -326,12 +350,11 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
             // The largest Q block has at least three queries for H32
             // runs of length >= 3, and two queries for H64 runs of length >= 2.
             const uint32_t count = end - q;
-            const uint32_t shift = count == 1 ? (BlockQ == 4 ? 2u : 1u)
-                : (BlockQ == 4 && count == 2 ? 1u : 0u);
+            const uint32_t shift = fp4_varlen_full_window<BlockQ>(nq, count) ? 2u : (count <= BlockQ / 2 ? 1u : 0u);
             const uint32_t pack = 1u << shift;
             // Each window of up to two Q blocks streams KV once.
             const uint32_t kv_windows = math::ceil_div(count, 2 * BlockQ);
-            uint32_t unit = (count * (shift == 2 ? SingletonCostMultiplier : 1)) + kv_windows;
+            uint32_t unit = (count * (BlockQ == 4 && count == 1 ? SingletonCostMultiplier : 1)) + kv_windows;
             if constexpr (BlockQ == 4) {
                 // A three-query block remaps its spare warp between steps.
                 // Balanced blocks are either all size 3/4, or all size 2/3.
@@ -346,6 +369,8 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
                     unit = 12 * count + (count == 3 ? 9 : 0);
                 }
             }
+            if (streaming)
+                unit = bandwidth_bound ? max(48u, 13u * count) : max(36u, unit);
             unit *= pack;
             const uint32_t splits = math::ceil_div(lengths[end - 1], SplitKV);
             cost = uint64_t((splits + pack - 1) >> shift) * unit + (splits ? Startup : 0);
@@ -407,7 +432,9 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
             constexpr uint32_t TotalWeight = Weight * NumWorkers - Rebate * NumCUs;
             const uint32_t last = worker > FirstLastGroup ? worker - FirstLastGroup : 0;
             const uint32_t assigned = Weight * worker - Rebate * last;
-            target = (total / TotalWeight) * assigned + ((total % TotalWeight) * assigned) / TotalWeight;
+            target = bandwidth_bound
+                ? (total / NumWorkers) * worker + ((total % NumWorkers) * worker) / NumWorkers
+                : (total / TotalWeight) * assigned + ((total % TotalWeight) * assigned) / TotalWeight;
         } else {
             target = (total / NumWorkers) * worker + ((total % NumWorkers) * worker) / NumWorkers;
         }
@@ -440,8 +467,10 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
 }
 
 // Owns worker permutation, request ranges and two-Q-block reuse windows.
-template <uint32_t BlockQ, uint32_t SplitKV, uint32_t BlockKV, uint32_t WorkersPerCU>
+template <uint32_t BlockQ, uint32_t SplitKV, uint32_t BlockKV, uint32_t WorkersPerCU,
+          uint32_t MaxResidentQBlocks = 2>
 struct FP4GroupedPagedScheduler {
+    static_assert(MaxResidentQBlocks == 1 || MaxResidentQBlocks == 2);
     const FP4VarlenCTAStart* starts;
     const uint32_t* indices;
     const uint32_t* lengths;
@@ -462,21 +491,23 @@ struct FP4GroupedPagedScheduler {
             while (run_end < nq && __ldg(indices + run_end) == id) ++run_end;
             const uint32_t count = run_end - q;
             const uint32_t blocks = math::ceil_div(count, BlockQ);
-            const uint32_t base = count / blocks, remainder = count % blocks;
+            // One or two Q blocks can split the run without dynamic division.
+            const uint32_t base = blocks <= 2 ? count >> (blocks - 1) : count / blocks;
+            const uint32_t remainder = count - base * blocks;
             const uint32_t valid = base + (remainder != 0);
             const uint32_t context = __ldg(lengths + run_end - 1);
-            // Q spans are powers of two. Keep the quotient explicit so local
-            // task dispatch cannot turn it into a runtime integer division.
-            const uint32_t pack = BlockQ >> fp4_varlen_q_shift<BlockQ>(valid);
+            // Match the split granularity used by fp4_varlen_metadata.
+            const uint32_t pack = fp4_varlen_full_window<BlockQ>(nq, valid) ? 4u : (valid <= BlockQ / 2 ? 2u : 1u);
             const uint32_t begin = q == first.source_q ? first.kv_split * MathGroups * pack : 0;
             const uint32_t end = q == last.source_q ? last.kv_split * MathGroups * pack
                 : deep_gemm::math::ceil_div(context, BlockKV);
             if (begin < end) {
                 if (blocks > 1 || (BlockQ == 4 && valid == 3)) {
                     uint32_t source = q;
-                    for (uint32_t block = 0; block < blocks; block += 2) {
+                    for (uint32_t block = 0; block < blocks; block += MaxResidentQBlocks) {
                         const uint32_t count0 = base + (block < remainder);
-                        const uint32_t count1 = block + 1 < blocks ? base + (block + 1 < remainder) : 0;
+                        const uint32_t count1 = MaxResidentQBlocks == 2 && block + 1 < blocks
+                            ? base + (block + 1 < remainder) : 0;
                         on_request(FP4VarlenQBlock{source, count0, context, q},
                                    FP4VarlenQBlock{source + count0, count1, context, q}, begin, end);
                         source += count0 + count1;

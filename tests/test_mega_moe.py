@@ -292,7 +292,7 @@ def _process_group(request=None):
         raise RuntimeError("requires a PPU runtime")
     torch.cuda.set_device(int(os.getenv("LOCAL_RANK", "0")))
     if torch.cuda.get_device_capability() not in ((8, 0), (8, 9)):
-        message = "MegaMoE requires PPU SM80 or SM89"
+        message = "MegaMoE requires PPU 1.0 or PPU 1.5"
         if request is not None:
             pytest.skip(message)
         raise RuntimeError(message)
@@ -1068,7 +1068,7 @@ def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=Fal
 def int8_a2_binary(tmp_path_factory):
     device = int(os.getenv("LOCAL_RANK", "0"))
     if not torch.cuda.is_available() or torch.cuda.get_device_capability(device) != (8, 0):
-        pytest.skip("INT8 MegaMoE A2 requires SM80")
+        pytest.skip("INT8 MegaMoE A2 requires PPU0010")
     root = Path(__file__).resolve().parents[1]
     hgcc = (os.environ.get("DG_JIT_HGCC_COMPILER") or os.environ.get("DG_HGCC_COMPILER")
             or Path(deep_gemm.PPU_HOME) / "bin/hgcc")
@@ -1126,7 +1126,7 @@ def test_mega_moe_smoke_grouped_workspace(mega_moe_group):
 
 _INT8_WIDE_TILE = (64, 256, 128, 32, 64, 3)
 _INT8_TILE_RE = re.compile(
-    r"\[(megamoe_int8_(?:gemm1|scatter))\] [^\n]*\n"
+    r"\[(ppu0010_megamoe_int8_(?:gemm1|scatter))\] [^\n]*\n"
     r"tile:\[(\d+),(\d+),(\d+)\] warp:\[(\d+),(\d+)\] stages:(\d+)"
 )
 
@@ -1152,7 +1152,7 @@ def _capture_int8_mega_moe_tiles(call, monkeypatch, capfd, *, sync=True):
         out = capfd.readouterr().out
     tiles = {m.group(1): tuple(int(m.group(i)) for i in range(2, 8))
              for m in _INT8_TILE_RE.finditer(out)}
-    assert "megamoe_int8_gemm1" in tiles and "megamoe_int8_scatter" in tiles, out
+    assert "ppu0010_megamoe_int8_gemm1" in tiles and "ppu0010_megamoe_int8_scatter" in tiles, out
     return tiles
 
 
@@ -1190,7 +1190,7 @@ def test_mega_moe_int8_wide_tile_selection_and_stripes(mega_moe_group, monkeypat
             _set_wide_tile_threshold(monkeypatch, threshold)
             tiles = _capture_int8_mega_moe_tiles(
                 lambda n=tokens_for(em): compile_probe(n), monkeypatch, capfd, sync=False)
-            for stage in ("megamoe_int8_gemm1", "megamoe_int8_scatter"):
+            for stage in ("ppu0010_megamoe_int8_gemm1", "ppu0010_megamoe_int8_scatter"):
                 if expect_wide:
                     assert tiles[stage] == _INT8_WIDE_TILE, (threshold, em, stage, tiles)
                 else:
@@ -1258,8 +1258,8 @@ def test_mega_moe_int8_wide_tile_selection_and_stripes(mega_moe_group, monkeypat
                 short_y, short_l1, short_l2, short_buf,
                 activation=short_case.activation, activation_clamp=short_case.clamp)),
             monkeypatch, capfd, sync=False)
-        assert tiles["megamoe_int8_gemm1"] == _INT8_WIDE_TILE, tiles
-        assert tiles["megamoe_int8_scatter"][1] == 128 and tiles["megamoe_int8_scatter"][2] == 64, tiles
+        assert tiles["ppu0010_megamoe_int8_gemm1"] == _INT8_WIDE_TILE, tiles
+        assert tiles["ppu0010_megamoe_int8_scatter"][1] == 128 and tiles["ppu0010_megamoe_int8_scatter"][2] == 64, tiles
     finally:
         short_buf.destroy()
     _run_mega_moe(short_case, mega_moe_group, reference_tokens=0, edge_cases=True, verbose=False)
@@ -1331,7 +1331,7 @@ def test_mega_moe_int8_mixed_rank_wide_tile(split_sync, mega_moe_group, monkeypa
 
             tiles = _capture_int8_mega_moe_tiles(
                 lambda: _compile_kernels(run_mixed), monkeypatch, capfd, sync=False)
-            local_bn = torch.tensor(tiles["megamoe_int8_scatter"][1], device="cuda", dtype=torch.int64)
+            local_bn = torch.tensor(tiles["ppu0010_megamoe_int8_scatter"][1], device="cuda", dtype=torch.int64)
             all_bns = _all_gather(local_bn).tolist()
             assert set(all_bns) == {128, 256}, (high_parity, split_sync, all_bns)
             assert all_bns[rank] == (256 if is_high else 128), (rank, high_parity, all_bns)
