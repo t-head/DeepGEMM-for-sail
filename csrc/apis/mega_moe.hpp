@@ -299,7 +299,7 @@ static void mega_moe_pre_dispatch(
 }
 
 // Python owns one symmetric allocation; C++ slices it and submits computation.
-static void fp4_fp4_mega_moe(
+static void fp4_fp4_mega_moe_impl(
     const torch::Tensor& y,
     const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
     const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
@@ -314,7 +314,10 @@ static void fp4_fp4_mega_moe(
     const std::optional<float>& activation_alpha_opt,
     const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l1_weights_replicas,
     const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l2_weights_replicas,
-    const std::array<int, 3>& staging_config) {
+    const std::array<int, 3>& staging_config,
+    const std::optional<torch::Tensor>& staged_peer_bases,
+    const std::optional<torch::Tensor>& staged_scratch,
+    const std::optional<torch::Tensor>& shared_out) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
 
@@ -419,6 +422,40 @@ static void fp4_fp4_mega_moe(
     if (arch_major != 8 || arch_minor != 9)
         DG_HOST_UNREACHABLE("FP4 MegaMoE requires SM89 (M890)");
 
+    const bool mega_moe_staged_enabled = mega_moe_staged_env_enabled();
+    const unsigned long long* staged_peer_bases_ptr = nullptr;
+    uint8_t* staged_scratch_ptr = nullptr;
+    if (mega_moe_staged_enabled) {
+        const bool any_staged = staged_peer_bases.has_value() || staged_scratch.has_value();
+        if (any_staged) {
+            TORCH_CHECK(staged_peer_bases.has_value() && staged_scratch.has_value(),
+                        "staged MegaMoE workspace tensors must be provided together");
+            const auto& pb = *staged_peer_bases;
+            TORCH_CHECK(pb.is_cuda() && pb.is_contiguous() && pb.device() == sym_buffer.device() &&
+                        pb.element_size() == 8 && pb.numel() >= 64,
+                        "invalid staged_peer_bases tensor");
+            const auto& sc = *staged_scratch;
+            const auto layout = make_mega_moe_staged_scratch_layout(
+                num_ranks, num_experts_, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden);
+            TORCH_CHECK(sc.is_cuda() && sc.is_contiguous() && sc.device() == sym_buffer.device() &&
+                        sc.scalar_type() == torch::kUInt8 && int64_t(sc.numel()) >= layout.total_bytes,
+                        "invalid staged_scratch tensor");
+            staged_peer_bases_ptr = reinterpret_cast<const unsigned long long*>(pb.data_ptr());
+            staged_scratch_ptr = sc.data_ptr<uint8_t>();
+        }
+    }
+    const void* shared_ptr = nullptr;
+    if (shared_out.has_value()) {
+        TORCH_CHECK(mega_moe_staged_enabled,
+                    "shared_out fusion requires DG_MEGAMOE_STAGED=1");
+        const auto& sh = *shared_out;
+        TORCH_CHECK(sh.is_cuda() && sh.is_contiguous() && sh.device() == sym_buffer.device() &&
+                    sh.scalar_type() == torch::kBFloat16 && sh.dim() == 2 &&
+                    sh.size(0) == num_tokens && sh.size(1) == hidden,
+                    "invalid shared_out tensor");
+        shared_ptr = sh.data_ptr();
+    }
+
     sm89_fp4_fp4_mega_moe(
         y, l1_weights, l2_weights, l1_weights_sf_t, l2_weights_sf_t,
         l1_replicas, l2_replicas,
@@ -426,7 +463,116 @@ static void fp4_fp4_mega_moe(
         sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank,
         num_experts_per_rank_with_replicas, num_tokens, num_topk, hidden, intermediate_hidden,
         activation_clamp, em, activation_kind,
-        situ_beta, situ_linear_beta, activation_alpha, fast_math);
+        situ_beta, situ_linear_beta, activation_alpha, fast_math,
+        staged_peer_bases_ptr, staged_scratch_ptr, shared_ptr);
+}
+
+static void fp4_fp4_mega_moe(
+    const torch::Tensor& y,
+    const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
+    const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
+    const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
+    const torch::Tensor& sym_buffer,
+    const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
+    const int& num_max_tokens_per_rank,
+    const int& num_experts, const int& num_topk,
+    const std::tuple<int, int, int>& recipe, const std::string& activation,
+    const std::optional<float>& activation_clamp_opt, const bool& fast_math,
+    const std::optional<float>& situ_beta_opt, const std::optional<float>& situ_linear_beta_opt,
+    const std::optional<float>& activation_alpha_opt,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l1_weights_replicas,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l2_weights_replicas,
+    const std::array<int, 3>& staging_config) {
+    fp4_fp4_mega_moe_impl(
+        y, l1_weights_tuple, l2_weights_tuple, cumulative_local_expert_recv_stats,
+        sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank, num_experts, num_topk,
+        recipe, activation, activation_clamp_opt, fast_math, situ_beta_opt, situ_linear_beta_opt,
+        activation_alpha_opt, l1_weights_replicas, l2_weights_replicas, staging_config,
+        std::nullopt, std::nullopt, std::nullopt);
+}
+
+static void fp4_fp4_mega_moe_staged(
+    const torch::Tensor& y,
+    const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
+    const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
+    const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
+    const torch::Tensor& sym_buffer,
+    const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
+    const int& num_max_tokens_per_rank,
+    const int& num_experts, const int& num_topk,
+    const std::tuple<int, int, int>& recipe, const std::string& activation,
+    const std::optional<float>& activation_clamp_opt, const bool& fast_math,
+    const std::optional<float>& situ_beta_opt, const std::optional<float>& situ_linear_beta_opt,
+    const std::optional<float>& activation_alpha_opt,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l1_weights_replicas,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l2_weights_replicas,
+    const std::array<int, 3>& staging_config,
+    const torch::Tensor& staged_peer_bases,
+    const torch::Tensor& staged_scratch) {
+    fp4_fp4_mega_moe_impl(
+        y, l1_weights_tuple, l2_weights_tuple, cumulative_local_expert_recv_stats,
+        sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank, num_experts, num_topk,
+        recipe, activation, activation_clamp_opt, fast_math, situ_beta_opt, situ_linear_beta_opt,
+        activation_alpha_opt, l1_weights_replicas, l2_weights_replicas, staging_config,
+        staged_peer_bases, staged_scratch, std::nullopt);
+}
+
+static void fp4_fp4_mega_moe_staged_shared(
+    const torch::Tensor& y,
+    const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
+    const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
+    const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
+    const torch::Tensor& sym_buffer,
+    const std::vector<int64_t>& sym_buffer_ptrs, const int& rank_idx,
+    const int& num_max_tokens_per_rank,
+    const int& num_experts, const int& num_topk,
+    const std::tuple<int, int, int>& recipe, const std::string& activation,
+    const std::optional<float>& activation_clamp_opt, const bool& fast_math,
+    const std::optional<float>& situ_beta_opt, const std::optional<float>& situ_linear_beta_opt,
+    const std::optional<float>& activation_alpha_opt,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l1_weights_replicas,
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l2_weights_replicas,
+    const std::array<int, 3>& staging_config,
+    const torch::Tensor& staged_peer_bases,
+    const torch::Tensor& staged_scratch,
+    const torch::Tensor& shared_out) {
+    fp4_fp4_mega_moe_impl(
+        y, l1_weights_tuple, l2_weights_tuple, cumulative_local_expert_recv_stats,
+        sym_buffer, sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank, num_experts, num_topk,
+        recipe, activation, activation_clamp_opt, fast_math, situ_beta_opt, situ_linear_beta_opt,
+        activation_alpha_opt, l1_weights_replicas, l2_weights_replicas, staging_config,
+        staged_peer_bases, staged_scratch, shared_out);
+}
+
+static std::tuple<int64_t, int64_t, int64_t, int64_t> mega_moe_staged_workspace_sizes(
+    const int& num_ranks, const int& num_experts, const int& num_max_tokens_per_rank,
+    const int& num_topk, const int& hidden, const int& intermediate_hidden) {
+    const auto sym = make_mega_moe_staged_sym_layout(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden);
+    const auto scratch = make_mega_moe_staged_scratch_layout(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden);
+    return {sym.total_bytes, scratch.total_bytes, scratch.copy_ready, scratch.tasks_l1};
+}
+
+static std::string mega_moe_staged_api_support_reason(
+    const int& num_ranks, const int& num_experts_per_rank, const int& num_topk,
+    const int& hidden, const int& intermediate_hidden, const int& num_max_tokens_per_rank,
+    const std::string& activation, const std::optional<float>& activation_clamp,
+    const bool& fast_math, const bool& has_replicas) {
+    std::string reason = mega::mega_moe_staged_support_reason(
+        num_ranks, num_experts_per_rank, num_topk, hidden, intermediate_hidden,
+        num_max_tokens_per_rank, device_runtime->get_num_sms());
+    if (reason.empty() && has_replicas)
+        reason = "separate replica weights are not supported";
+    (void)activation_clamp;
+    (void)fast_math;
+    if (reason.empty() && activation != "swiglu")
+        reason = "only swiglu activation is supported";
+    return reason;
+}
+
+static std::string mega_moe_staged_schedule_reason_py(
+    const int& num_tokens, const int& num_experts_per_rank, const int& num_topk, const int& num_ranks) {
+    return mega::mega_moe_staged_schedule_reason(num_tokens, num_experts_per_rank, num_topk, num_ranks);
 }
 
 static void check_device() {
@@ -807,6 +953,11 @@ static void register_apis(pybind11::module_& m) {
     m.def("bf16_fp4_mega_moe", &bf16_fp4_mega_moe);
     m.def("fp8_fp8_mega_moe", &fp8_fp8_mega_moe);
     m.def("fp4_fp4_mega_moe", &fp4_fp4_mega_moe);
+    m.def("fp4_fp4_mega_moe_staged", &fp4_fp4_mega_moe_staged);
+    m.def("fp4_fp4_mega_moe_staged_shared", &fp4_fp4_mega_moe_staged_shared);
+    m.def("mega_moe_staged_workspace_sizes", &mega_moe_staged_workspace_sizes);
+    m.def("mega_moe_staged_support_reason", &mega_moe_staged_api_support_reason);
+    m.def("mega_moe_staged_schedule_reason", &mega_moe_staged_schedule_reason_py);
     m.def("int8_int8_mega_moe", &int8_int8_mega_moe);
     m.def("mega_moe_pre_dispatch", &mega_moe_pre_dispatch);
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);

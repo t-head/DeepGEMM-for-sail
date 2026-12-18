@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import warnings
 import types
 import weakref
@@ -12,6 +13,47 @@ import torch.distributed as dist
 
 from .. import _C
 from ..utils.math import align, ceil_div
+
+
+def _mega_moe_staged_env_enabled() -> bool:
+    return os.environ.get('DG_MEGAMOE_STAGED') == '1'
+
+
+def _mega_moe_staged_agree_reason(group, num_ranks, local_reason):
+    if num_ranks == 1:
+        return local_reason
+    gathered = [None] * num_ranks
+    dist.all_gather_object(gathered, local_reason, group=group)
+    for reason in gathered:
+        if reason:
+            return reason
+    return None
+
+
+def _mega_moe_staged_dispatch_reason(sym_buffer, num_tokens, activation, activation_clamp, fast_math, has_replicas=False):
+    if not _mega_moe_staged_env_enabled():
+        return 'DG_MEGAMOE_STAGED=1 is not enabled'
+    if sym_buffer.mma_type != 'fp4xfp4':
+        return 'requires fp4xfp4 workspace'
+    reason = _C.mega_moe_staged_support_reason(
+        sym_buffer.num_ranks,
+        sym_buffer.num_experts // sym_buffer.num_ranks,
+        sym_buffer.num_topk,
+        sym_buffer.hidden,
+        sym_buffer.intermediate_hidden,
+        sym_buffer.num_max_tokens_per_rank,
+        activation,
+        activation_clamp,
+        fast_math,
+        has_replicas)
+    if reason:
+        return reason
+    return _C.mega_moe_staged_schedule_reason(
+        num_tokens,
+        sym_buffer.num_experts // sym_buffer.num_ranks,
+        sym_buffer.num_topk,
+        sym_buffer.num_ranks)
+
 
 __all__ = [
     "SymmBuffer", "get_symm_buffer_for_mega_moe", "transform_weights_for_mega_moe",
@@ -129,6 +171,65 @@ class SymmBuffer:
                 raise ValueError(f'MegaMoE view needs {num_bytes} bytes, but base has {base.buffer.nbytes}')
             self.buffer = base.buffer
             self.handle = base.handle
+
+        self.staged_peer_bases = None
+        self.staged_sym = None
+        self.staged_scratch = None
+        self.staged_fallback_reason = None
+        if mma_type == 'fp4xfp4' and _mega_moe_staged_env_enabled():
+            if base is None:
+                dg_ptrs = list(self.handle.buffer_ptrs)
+                dg_reason = None
+                if len(dg_ptrs) != self.num_ranks or any(int(ptr) == 0 for ptr in dg_ptrs):
+                    dg_reason = 'symmetric peer pointer table is incomplete or contains null addresses'
+                dg_reason = _mega_moe_staged_agree_reason(group, self.num_ranks, dg_reason)
+                if dg_reason:
+                    raise RuntimeError(dg_reason)
+            if base is not None:
+                self.staged_peer_bases = getattr(base, 'staged_peer_bases', None)
+                self.staged_sym = getattr(base, 'staged_sym', None)
+                self.staged_scratch = getattr(base, 'staged_scratch', None)
+                self.staged_fallback_reason = getattr(base, 'staged_fallback_reason', None)
+                if self.staged_sym is None and self.staged_fallback_reason is None:
+                    self.staged_fallback_reason = 'base workspace has no staged workspace'
+            else:
+                reason = _C.mega_moe_staged_support_reason(
+                    self.num_ranks, num_experts // self.num_ranks, num_topk,
+                    hidden, intermediate_hidden, num_max_tokens_per_rank,
+                    'swiglu', 10.0, True, False)
+                reason = _mega_moe_staged_agree_reason(group, self.num_ranks, reason)
+                if reason:
+                    self.staged_fallback_reason = reason
+                else:
+                    sym_bytes, scratch_total, cr_off, cr_end = _C.mega_moe_staged_workspace_sizes(
+                        self.num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+                        hidden, intermediate_hidden)
+                    if self.num_ranks > 1:
+                        import torch.distributed._symmetric_memory as symm_mem
+                        staged_sym = symm_mem.empty(sym_bytes, dtype=torch.uint8, device='cuda')
+                        sym_handle = symm_mem.rendezvous(staged_sym, group=group)
+                        staged_sym.zero_()
+                        self.group.barrier()
+                        torch.cuda.synchronize()
+                        ptrs = list(sym_handle.buffer_ptrs)
+                    else:
+                        staged_sym = torch.zeros(sym_bytes, dtype=torch.uint8, device='cuda')
+                        ptrs = [staged_sym.data_ptr()]
+                    local_reason = None
+                    if len(ptrs) != self.num_ranks or any(int(ptr) == 0 for ptr in ptrs):
+                        local_reason = 'symmetric peer pointer table unavailable'
+                    local_reason = _mega_moe_staged_agree_reason(group, self.num_ranks, local_reason)
+                    if local_reason:
+                        self.staged_fallback_reason = local_reason
+                    else:
+                        self.staged_sym = staged_sym
+                        self.staged_peer_bases = torch.tensor(
+                            ptrs + [0] * (64 - len(ptrs)), dtype=torch.uint64, device=self.staged_sym.device)
+                        self.staged_scratch = torch.empty(
+                            scratch_total, dtype=torch.uint8, device=self.staged_sym.device)
+                        if cr_end > cr_off:
+                            self.staged_scratch[cr_off:cr_end].zero_()
+                        torch.cuda.synchronize()
 
         # Create input buffer views
         if mma_type in ('fp4xfp4', 'int8xint8'):
@@ -299,6 +400,7 @@ def fp4_fp4_mega_moe(
     situ_beta: Optional[float] = 4.0,
     situ_linear_beta: Optional[float] = 25.0,
     activation_alpha: Optional[float] = None,
+    shared_out: Optional[torch.Tensor] = None,
 ) -> None:
     """Run W4A4 MegaMoE on the staged workspace inputs.
 
@@ -335,11 +437,16 @@ def fp4_fp4_mega_moe(
             or not isinstance(l1_weights[0], torch.Tensor) or l1_weights[0].ndim != 3
             or l1_weights[0].shape[1] != 2 * sym_buffer.intermediate_hidden):
         raise ValueError(f'l1_weights must match workspace intermediate_hidden={sym_buffer.intermediate_hidden}')
+    if shared_out is not None:
+        if (not isinstance(shared_out, torch.Tensor) or shared_out.dtype != torch.bfloat16 or
+                shared_out.device != y.device or not shared_out.is_contiguous() or
+                shared_out.shape != y.shape):
+            raise ValueError('shared_out must be contiguous BF16 with the same shape and device as y')
     # Match main's SiTU defaults while retaining None as the up-softcap extension.
     if activation != 'situ':
         situ_beta = None if situ_beta == 4.0 else situ_beta
         situ_linear_beta = None if situ_linear_beta == 25.0 else situ_linear_beta
-    _C.fp4_fp4_mega_moe(
+    args = (
         y, l1_weights, l2_weights, cumulative_local_expert_recv_stats, sym_buffer.buffer,
         sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
         sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
@@ -347,6 +454,25 @@ def fp4_fp4_mega_moe(
         situ_beta, situ_linear_beta, activation_alpha,
         l1_weights_replicas, l2_weights_replicas,
         sym_buffer.staging_config)
+    has_replicas = l1_weights_replicas is not None or l2_weights_replicas is not None
+    staged_reason = _mega_moe_staged_dispatch_reason(
+        sym_buffer, y.shape[0], activation, activation_clamp, fast_math, has_replicas)
+    staged_workspace = (
+        sym_buffer.staged_peer_bases is not None and
+        sym_buffer.staged_scratch is not None)
+    if not staged_reason and not staged_workspace:
+        staged_reason = sym_buffer.staged_fallback_reason or 'staged workspace is not allocated'
+    if not staged_reason:
+        if shared_out is not None:
+            _C.fp4_fp4_mega_moe_staged_shared(
+                *args, sym_buffer.staged_peer_bases, sym_buffer.staged_scratch, shared_out)
+        else:
+            _C.fp4_fp4_mega_moe_staged(
+                *args, sym_buffer.staged_peer_bases, sym_buffer.staged_scratch)
+    else:
+        _C.fp4_fp4_mega_moe(*args)
+        if shared_out is not None:
+            y.add_(shared_out)
 
 
 def int8_int8_mega_moe(
