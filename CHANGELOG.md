@@ -11,6 +11,10 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 - **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
   BF16 or FP32 output and optional accumulation. 810E remains NT-only.
 
+- **M890P MXFP4 MegaMoE** pipelines Linear2 scatter and adds optional
+  [split execution](docs/api/mega_moe_split.md) via `set_mega_moe_phase_config`.
+  The default remains a complete forward.
+
 - **Standalone activation** now supports `ActivationMode.SILU_OAI` and
   `QuantMode.INT8_CHANNEL` in both `activation_and_mul` and
   `activation_and_mul_masked`. OAI SwiGLU accepts the optional keyword
