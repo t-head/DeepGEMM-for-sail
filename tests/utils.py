@@ -1880,6 +1880,44 @@ def run_nvfp4_case(args):
                           benchmark=get_benchmark(), ref_backend=get_ref_backend())
 
 
+def _check_batch_invariant_nt(args):
+    from deep_gemm import batch_invariant
+
+    m, n, k = args['m'], args['n'], args['k']
+    if args['data_type'] != torch.bfloat16 or not batch_invariant.supports_nt_shape(n, k):
+        raise ValueError('Batch-invariant replay requires dense BF16 NT with aligned N and K')
+    check = get_acc_check() and not os.environ.get('HGGC_WARM_UP') and deep_gemm.get_compile_mode() != 1
+    # Random BF16 data is intentional. Exactly representable partial sums
+    # would hide the change in reduction order that this regression detects.
+    for seed in ((47, 103) if check else (47,)):
+        generator = torch.Generator().manual_seed(seed)
+        rows = max(256, m + 7) if check else m
+        a = torch.randn(rows, k, generator=generator, dtype=torch.bfloat16).cuda()
+        b = torch.randn(n, k, generator=generator, dtype=torch.bfloat16).cuda()
+        out = a.new_empty((m, n))
+        batch_invariant.bf16_gemm_nt(a[:m], b, out)
+        if not check:
+            return
+        ref = a.new_empty((rows, n))
+        batch_invariant.bf16_gemm_nt(a, b, ref)
+        assert calc_diff(ref, gemm_reference(a, b)) < 0.001
+        assert torch.equal(out.view(torch.int16), ref[:m].view(torch.int16))
+        perm = torch.randperm(rows, generator=generator).cuda()[:m]
+        for idx in (slice(7, 7 + m), perm):
+            batch_invariant.bf16_gemm_nt(a[idx], b, out)
+            assert torch.equal(out.view(torch.int16), ref[idx].view(torch.int16))
+        if args.get('graph_replay'):
+            x = a[:m].clone()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                batch_invariant.bf16_gemm_nt(x, b, out)
+            for idx in (perm, slice(7, 7 + m)):
+                x.copy_(a[idx])
+                out.fill_(float('nan'))
+                graph.replay()
+                assert torch.equal(out.view(torch.int16), ref[idx].view(torch.int16))
+
+
 def test_gemm(args) -> None:
     """Run a dense GEMM case or its explicitly selected regression checks."""
     if args['data_type'] == 'w4a8_nvfp4':
@@ -1892,6 +1930,8 @@ def test_gemm(args) -> None:
     print('Testing GEMM:')
     m, n, k, d = args['m'], args['n'], args['k'], args["data_type"]
     quant_type = args['quant_type'] if 'quant_type' in args else 'block'
+    if args.get('batch_invariant'):
+        return _check_batch_invariant_nt(args)
     regression = args.get('bf16_regression')
     if regression:
         if d != torch.bfloat16 or regression not in ('alignment_cache', 'n1_cu_limit'):

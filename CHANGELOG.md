@@ -8,6 +8,10 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
+- **Batch-invariant BF16 NT on M890** adds
+  `deep_gemm.batch_invariant.bf16_gemm_nt` for contiguous BF16 tensors.
+  It adapts the output tile while keeping one K partition per output.
+
 - **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
   BF16 or FP32 output and optional accumulation. 810E remains NT-only.
 

@@ -61,6 +61,11 @@ DenseGemm,data_type:bf16,layout:tn,m:11,n:23,k:33,accumulate:separate,num_sms:4
 DenseGemm,data_type:bf16,layout:tn,m:8,n:16,k:32,output_alias:input,expect_error:output must not overlap
 DenseGemm,data_type:bf16,layout:tt,m:8,n:16,k:32,output_alias:input,expect_error:output must not overlap
 DenseGemm,data_type:bf16,layout:nn,m:32,n:96,k:256,configs:[20,32,96,64,16,32,2],expect_error:Invalid BF16 tile
+# Batch-invariant NT: small-M GEMV, warp-K reduction and a new N/K with tails.
+DenseGemm,data_type:bf16,m:1,n:2048,k:1024,batch_invariant:1,device:m890p
+DenseGemm,data_type:bf16,m:2,n:2048,k:1024,batch_invariant:1,device:m890p
+DenseGemm,data_type:bf16,m:128,n:2048,k:2048,batch_invariant:1,device:m890p,graph_replay:1
+DenseGemm,data_type:bf16,m:161,n:1544,k:1032,batch_invariant:1,device:m890p
 # Qualified full-CU buffered output plans, including the 144-row M tail.
 DenseGemm,data_type:bf16,m:27280,n:14336,k:3072
 DenseGemm,data_type:bf16,m:27280,n:3072,k:14336
