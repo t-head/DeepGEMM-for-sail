@@ -104,9 +104,13 @@ public:
 
     static bool use_adaptive_rows(const Args& a) {
         const auto& info = a.launch_info;
-        return kIsLinear1 && !a.split_sync && !a.replica_weights.weights && !info.warp_pipeline &&
-               info.block_m == 256 && info.block_n == 256 && info.block_k == 128 &&
-               info.warp_m == 64 && info.warp_n == 64 && info.num_stages == 3 && info.n % 256 == 0;
+        if (a.split_sync || a.replica_weights.weights || info.block_n != 256 || info.block_k != 128 ||
+            info.warp_m != 64 || info.warp_n != 64 || info.num_stages != 3 || info.n % 256 != 0)
+            return false;
+        if constexpr (kIsLinear1)
+            return !info.warp_pipeline && info.block_m == 256;
+        // make_linear2_args halves BM for the warp-specialized scatter pipeline.
+        return info.warp_pipeline && info.block_m == 128;
     }
 
     static std::string generate_impl(const Args& a) {
