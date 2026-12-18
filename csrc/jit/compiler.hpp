@@ -333,7 +333,7 @@ public:
             if (name.rfind("megamoe_int8_", 0) == 0 or name == "ppu_bf16_mega_gate")
                 per_kernel_flags += " -Xllvm -ppu-simt-branch=false";
         }
-        if (name == "ppu_mega_mhc_single")
+        if (name == "ppu_mega_mhc_single" || name == "ppu_mega_mhc_single_shared_add")
             per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true"
                                 " -Xllvm -ppu-pref-fma-reuse=true"
                                 " -Xllvm -ppu-pref-mma-reuse=true";
