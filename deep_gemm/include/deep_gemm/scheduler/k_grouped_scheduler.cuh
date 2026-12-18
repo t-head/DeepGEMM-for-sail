@@ -3,85 +3,115 @@
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/common/types.cuh>
 
+#include <sail/cooperative_groups/scan.h>
+
 namespace deep_gemm {
 
-template <GemmType kGemmType,
-          uint32_t SHAPE_N_,
-          uint32_t BLOCK_M_, uint32_t BLOCK_N_,
-          uint32_t kNumGroups_,
-          uint32_t kNumNBlocks = math::ceil_div(SHAPE_N_, BLOCK_N_),
-          uint32_t kNum1DBlocksPerGroup = 2>
+// Iterate over parent tiles in [first_block, end_block) with a grid-wide
+// stride. A split tail uses the same tile numbering and expert boundaries.
+template <GemmType kGemmType, uint32_t SHAPE_M, uint32_t SHAPE_N,
+          uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumGroups>
 struct KGroupedScheduler {
-    static_assert(is_k_grouped_contiguous(kGemmType), "KGroupedScheduler requires a K-grouped GEMM type");
-
-    static constexpr uint32_t SHAPE_N = SHAPE_N_;
-    static constexpr uint32_t BLOCK_M = BLOCK_M_;
-    static constexpr uint32_t BLOCK_N = BLOCK_N_;
-    static constexpr uint32_t kNumGroups = kNumGroups_;
-    static constexpr uint32_t NUM_N_BLOCKS = kNumNBlocks;
+    static_assert(is_k_grouped_contiguous(kGemmType), "K-grouped GEMM type required");
+    static constexpr uint32_t kBlockM = BLOCK_M;
+    static constexpr uint32_t kBlockN = BLOCK_N;
+    static constexpr uint32_t kMBlocks = math::ceil_div(SHAPE_M, BLOCK_M);
+    static constexpr uint32_t kNBlocks = math::ceil_div(SHAPE_N, BLOCK_N);
+    static constexpr uint32_t kBlocksPerGroup = kMBlocks * kNBlocks;
+    static constexpr uint32_t kTotalBlocks = kNumGroups * kBlocksPerGroup;
 
     const int32_t* grouped_layout;
-    uint32_t current_iter = 0;
-    uint32_t num_blocks;
-    uint32_t num_m_blocks;
+    uint32_t next_block;
+    const uint32_t end_block;
     uint32_t curr_group_idx = 0;
     uint32_t current_shape_k = 0;
     uint32_t current_k_start = 0;
     bool group_loaded = false;
 
-    __device__ __forceinline__ explicit KGroupedScheduler(const int32_t* grouped_layout_, uint32_t shape_m)
-        : grouped_layout(grouped_layout_) {
-        num_m_blocks = math::ceil_div(shape_m, BLOCK_M);
-        num_blocks = kNumGroups * num_m_blocks * NUM_N_BLOCKS;
-    }
-
-    __device__ __forceinline__ void get_swizzled_block_idx(const uint32_t num_m_blocks, int block_idx,
-                                                            uint32_t& m_block_idx, uint32_t& n_block_idx) {
-        constexpr uint32_t num_blocks_per_group = kNumNBlocks * kNum1DBlocksPerGroup;
-        const uint32_t group_idx = block_idx / num_blocks_per_group;
-        const uint32_t first_block_idx = group_idx * kNum1DBlocksPerGroup;
-        const uint32_t in_group_idx = block_idx % num_blocks_per_group;
-        const uint32_t num_blocks_in_group = min(kNum1DBlocksPerGroup, num_m_blocks - first_block_idx);
-        m_block_idx = first_block_idx + in_group_idx % num_blocks_in_group;
-        n_block_idx = in_group_idx / num_blocks_in_group;
-    }
-
-    __device__ __forceinline__ void load_group_bounds(const uint32_t group_idx) {
-        if (group_loaded && curr_group_idx == group_idx) {
-            return;
-        }
-        while (!group_loaded || curr_group_idx < group_idx) {
-            if (group_loaded) {
-                current_k_start += current_shape_k;
-                ++curr_group_idx;
-            }
-            // The caller guarantees valid group bounds and per-group host/device agreement.
-            const uint32_t entry = grouped_layout[curr_group_idx];
-            current_shape_k = kGemmType == GemmType::KGroupedContiguousWithPsumLayout
-                ? entry - current_k_start : entry;
-            group_loaded = true;
-        }
-    }
+    __device__ __forceinline__ KGroupedScheduler(const int32_t* layout, uint32_t first_block, uint32_t end)
+        : grouped_layout(layout), next_block(first_block), end_block(end) {}
 
     __device__ __forceinline__ bool fetch_next_work(uint32_t& group_idx, uint32_t& m_block_idx, uint32_t& n_block_idx) {
-        const uint32_t blocks_per_group = num_m_blocks * NUM_N_BLOCKS;
-        while (true) {
-            const auto next_block_idx = (current_iter++) * gridDim.x + blockIdx.x;
-            if (next_block_idx >= num_blocks) {
-                return false;
-            }
-
-            group_idx = next_block_idx / blocks_per_group;
+        while (next_block < end_block) {
+            const uint32_t block = next_block;
+            next_block += gridDim.x;
+            group_idx = block / kBlocksPerGroup;
             load_group_bounds(group_idx);
-            // beta=1: empty groups keep the existing output and have no work.
-            if (current_shape_k == 0) {
+            // beta=1 leaves the output of empty groups unchanged.
+            if (current_shape_k == 0)
                 continue;
-            }
 
-            const uint32_t block_idx_in_group = next_block_idx - group_idx * blocks_per_group;
-            get_swizzled_block_idx(num_m_blocks, block_idx_in_group, m_block_idx, n_block_idx);
+            get_swizzled_block_idx(block % kBlocksPerGroup, m_block_idx, n_block_idx);
             return true;
         }
+        return false;
+    }
+
+private:
+    __device__ __forceinline__ void get_swizzled_block_idx(
+            uint32_t block, uint32_t& m_block_idx, uint32_t& n_block_idx) {
+        // Traverse N in strips of two M tiles. The last strip may be one tile high.
+        constexpr uint32_t kStripRows = 2;
+        constexpr uint32_t kStripSize = kNBlocks * kStripRows;
+        const uint32_t first_row = block / kStripSize * kStripRows;
+        const uint32_t rows = min(kStripRows, kMBlocks - first_row);
+        const uint32_t offset = block % kStripSize;
+        m_block_idx = first_row + offset % rows;
+        n_block_idx = offset / rows;
+    }
+
+    static constexpr uint32_t kWarpSize = 32;
+    static constexpr bool kUseWarpScan = kNumGroups >= kWarpSize;
+
+    // Each lane holds one group's length and exclusive offset. Groups are
+    // visited in order, so only the last warp of entries needs to be cached.
+    uint32_t scanned_groups = 0;
+    uint32_t scanned_k = 0;
+    uint32_t lane_k = 0;
+    uint32_t lane_begin = 0;
+
+    __device__ __forceinline__ void load_warp_group_bounds(uint32_t group_idx) {
+        namespace cg = sail::cooperative_groups;
+        constexpr uint32_t mask = 0xffffffffu;
+        const uint32_t lane = threadIdx.x % kWarpSize;
+        while (scanned_groups <= group_idx) {
+            const uint32_t idx = scanned_groups + lane;
+            lane_k = idx < kNumGroups ? grouped_layout[idx] : 0;
+            auto warp = cg::tiled_partition<kWarpSize>(cg::this_thread_block());
+            const uint32_t inclusive = cg::inclusive_scan(warp, lane_k);
+            lane_begin = scanned_k + inclusive - lane_k;
+            scanned_k += __shfl_sync(mask, inclusive, kWarpSize - 1);
+            scanned_groups += kWarpSize;
+        }
+        const uint32_t owner = group_idx % kWarpSize;
+        current_k_start = __shfl_sync(mask, lane_begin, owner);
+        current_shape_k = __shfl_sync(mask, lane_k, owner);
+    }
+
+    __device__ __forceinline__ void load_group_bounds(uint32_t group_idx) {
+        if (group_loaded && curr_group_idx == group_idx)
+            return;
+
+        if constexpr (kGemmType == GemmType::KGroupedContiguousWithPsumLayout) {
+            // The layout contains exclusive ends, including repeated ends for empty groups.
+            current_k_start = group_idx == 0 ? 0 : grouped_layout[group_idx - 1];
+            current_shape_k = grouped_layout[group_idx] - current_k_start;
+        } else if constexpr (kUseWarpScan) {
+            load_warp_group_bounds(group_idx);
+        } else {
+            // Walk the length array once, carrying the previous group's end.
+            while (!group_loaded || curr_group_idx < group_idx) {
+                if (group_loaded) {
+                    current_k_start += current_shape_k;
+                    ++curr_group_idx;
+                }
+                current_shape_k = grouped_layout[curr_group_idx];
+                group_loaded = true;
+            }
+            return;
+        }
+        curr_group_idx = group_idx;
+        group_loaded = true;
     }
 };
 

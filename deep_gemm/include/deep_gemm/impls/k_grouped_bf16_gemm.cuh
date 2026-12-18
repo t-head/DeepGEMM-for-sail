@@ -1,6 +1,5 @@
 #pragma once
 
-#include <type_traits>
 #include <cute/arch/copy.hpp>
 
 #include <deep_gemm/common/fused_gemm_common.cuh>
@@ -20,13 +19,12 @@
 namespace deep_gemm {
 using namespace cute;
 
-template <class _SrcT, class _DstT, GemmType kGemmType,
+template <class _SrcT, class _DstT,
           uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t kNumGroups,
           uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t WARP_M, uint32_t WARP_N,
-          uint32_t BLOCK_SIZE, int kNumStages, bool kWithAccumulation>
-__device__ __forceinline__ void bf16_k_grouped_gemm_impl(const KGroupedGemmArgs args) {
-    static_assert(is_k_grouped_contiguous(kGemmType), "K-grouped GEMM type required");
+          uint32_t BLOCK_SIZE, int kNumStages, bool kWithAccumulation, class Scheduler>
+__device__ __forceinline__ void bf16_k_grouped_tiles(const KGroupedGemmArgs args, Scheduler& scheduler) {
     static_assert(kWithAccumulation, "K-grouped wgrad requires beta=1");
     static_assert(SHAPE_M > 0 and SHAPE_N > 0 and kNumGroups > 0, "M, N and groups must be positive");
     static_assert(kNumStages >= 2, "The multistage pipeline requires at least two stages");
@@ -34,11 +32,30 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_impl(const KGroupedGemmArgs 
                   "BLOCK_K must divide the 128-element K-group alignment");
 
     constexpr uint32_t STRIDE_CM = SHAPE_N;
-    constexpr uint32_t STRIDE_CG = SHAPE_M * SHAPE_N;
+    constexpr size_t STRIDE_CG = static_cast<size_t>(SHAPE_M) * SHAPE_N;
 
     using SrcT = typename ToCutlassType<_SrcT>::type;
     using DstT = _DstT;
     using AccT = float;
+
+    // For small C and full 256x256 tiles, prefetch every other line to
+    // reduce contention with the final A/B copies.
+    constexpr uint64_t kSparsePrefetchLimitBytes = 64ull << 20;
+    constexpr uint64_t kOutputElements = static_cast<uint64_t>(SHAPE_M) * SHAPE_N * kNumGroups;
+    constexpr bool kFull256Tiles = BLOCK_M == 256 && BLOCK_N == 256 &&
+                                   SHAPE_M % BLOCK_M == 0 && SHAPE_N % BLOCK_N == 0;
+    constexpr bool kSmallC = kOutputElements <= kSparsePrefetchLimitBytes / sizeof(DstT);
+    constexpr uint32_t kPrefetchStrideBytes = kFull256Tiles && kSmallC ? 256 : 128;
+    constexpr uint32_t kPrefetchElements = kPrefetchStrideBytes / sizeof(DstT);
+    constexpr uint32_t kPrefetchColumns = (BLOCK_N + kPrefetchElements - 1) / kPrefetchElements;
+
+    // A two-stage pipeline with at most one request per thread can issue
+    // half the prefetches one K tile earlier. Nonempty groups have K >= 128.
+    constexpr uint32_t kRequests = BLOCK_M * kPrefetchColumns;
+    constexpr bool kSplitPrefetch = kNumGroups >= 32 && kNumStages == 2 &&
+                                    BLOCK_K < 128 && kRequests <= BLOCK_SIZE;
+    constexpr uint32_t kBatch = kSplitPrefetch ? kRequests / 2 : kRequests;
+
     using TileShape = cute::Shape<cute::Int<BLOCK_M>, cute::Int<BLOCK_N>, cute::Int<BLOCK_K>>;
 #if __HGGC_ARCH__ == 100
     using ArchTag = cutlass::arch::PPU0010;
@@ -55,14 +72,12 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_impl(const KGroupedGemmArgs 
     using WarpTileN = Layout<Shape<Int<kInstN>, Int<BLOCK_N / WARP_N>, Int<WARP_N / kInstN>>,
                              Stride<_1, Int<WARP_N>, Int<kInstN>>>;
     using PermutationMNK = cute::conditional_t<
-        std::is_same_v<ArchTag, cutlass::arch::PPU0015> &&
+        cute::is_same_v<ArchTag, cutlass::arch::PPU0015> &&
         WARP_M % kInstM == 0 && WARP_N % kInstN == 0,
         Tile<WarpTileM, WarpTileN, Underscore>, Tile<Underscore, Underscore, Underscore>>;
     using TiledMma = TiledMMA<MMA_Atom<MmaInst>, WarpLayout, PermutationMNK>;
     static_assert(BLOCK_SIZE == 32 * (BLOCK_M / WARP_M) * (BLOCK_N / WARP_N));
     static_assert(BLOCK_SIZE >= 64, "Split A/B AIU copy requires at least two warps");
-    using TileScheduler = KGroupedScheduler<kGemmType, SHAPE_N, BLOCK_M, BLOCK_N, kNumGroups>;
-
     constexpr uint32_t kSmemASize = smem_a_size(sizeof(SrcT), kNumStages, BLOCK_M, BLOCK_K);
     extern __shared__ __align__(128) uint8_t smem_buffer[];
     SrcT* smem_a = reinterpret_cast<SrcT*>(smem_buffer);
@@ -140,10 +155,13 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_impl(const KGroupedGemmArgs 
     CUTE_STATIC_ASSERT_V(size<2>(tCrA_copy_view) == size<2>(tCrB_copy_view));
     CUTE_STATIC_ASSERT_V(size<2>(tCrA) % size<2>(tCrA_copy_view) == Int<0>{});
 
-    // Block scheduler, following fused_moe_gemm.cuh.
     uint32_t curr_group_idx, m_block_idx, n_block_idx;
-    TileScheduler scheduler(args.grouped_layout, SHAPE_M);
     while (scheduler.fetch_next_work(curr_group_idx, m_block_idx, n_block_idx)) {
+        // Both halves use the same parent swizzle. CTA parity selects the half.
+        if constexpr (BLOCK_M < Scheduler::kBlockM)
+            m_block_idx = 2 * m_block_idx + blockIdx.x % 2;
+        if constexpr (BLOCK_N < Scheduler::kBlockN)
+            n_block_idx = 2 * n_block_idx + blockIdx.x % 2;
         const uint32_t group_k = scheduler.current_shape_k;
         gmem_tiled_copy_A.desc_.dim_h = group_k;
         gmem_tiled_copy_B.desc_.dim_h = group_k;
@@ -216,11 +234,10 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_impl(const KGroupedGemmArgs 
                             gmem_tiled_copy_B, tBgB(_,_,_,k_tile_iter), tBsB(_,_,_,smem_pipe_write), warp_idx);
                     }
                     cp_async_fence();
-                    // Prefetch old C while the remaining K tiles are computed.
-                    constexpr uint32_t kPrefetchElements = 128 / sizeof(DstT);
-                    constexpr uint32_t kPrefetchColumns = (BLOCK_N + kPrefetchElements - 1) / kPrefetchElements;
-                    if (k_tile_count == 0) {
-                        for (uint32_t index = thread_idx; index < BLOCK_M * kPrefetchColumns; index += BLOCK_SIZE) {
+                    // At zero the last A/B copy has already been issued.
+                    if (k_tile_count == 0 || (kSplitPrefetch && k_tile_count == 1)) {
+                        const uint32_t first = kSplitPrefetch && k_tile_count == 0 ? kBatch : 0;
+                        for (uint32_t index = first + thread_idx; index < first + kBatch; index += BLOCK_SIZE) {
                             const uint32_t row = index / kPrefetchColumns;
                             const uint32_t col = (index % kPrefetchColumns) * kPrefetchElements;
                             if (row < num_valid_rows && col < SHAPE_N - blk_n_offset) {
@@ -265,16 +282,42 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_impl(const KGroupedGemmArgs 
             if ((SHAPE_M % BLOCK_M == 0 || num_valid_rows == BLOCK_M) &&
                 (SHAPE_N % BLOCK_N == 0 || SHAPE_N - blk_n_offset >= BLOCK_N) &&
                 (reinterpret_cast<uintptr_t>(c_group) & 15) == 0) {
-                epilogue_no_tsm_float4<SHAPE_N>(
-                    accum, tCcC, c_group, c_row_base, blk_n_offset);
-            } else {
-                epilogue_no_tsm<AccT, DstT, SHAPE_N, BLOCK_N, STRIDE_CM, kWithAccumulation, false>(
-                    accum, tCcC, c_group, c_row_base, num_valid_rows, blk_n_offset);
+                epilogue_no_tsm_float4<SHAPE_N>(accum, tCcC, c_group, c_row_base, blk_n_offset);
+                continue;
             }
-        } else {
-            epilogue_no_tsm<AccT, DstT, SHAPE_N, BLOCK_N, STRIDE_CM, kWithAccumulation, false>(
-                accum, tCcC, c_group, c_row_base, num_valid_rows, blk_n_offset);
         }
+        epilogue_no_tsm<AccT, DstT, SHAPE_N, BLOCK_N, STRIDE_CM, kWithAccumulation, false>(
+            accum, tCcC, c_group, c_row_base, num_valid_rows, blk_n_offset);
+    }
+}
+
+template <class SrcT, class DstT, GemmType kGemmType,
+          uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t kNumGroups,
+          uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
+          uint32_t WARP_M, uint32_t WARP_N,
+          uint32_t BLOCK_SIZE, int kNumStages, bool kWithAccumulation,
+          uint32_t kSplitTailTiles = 0>
+__device__ __forceinline__ void bf16_k_grouped_gemm_impl(const KGroupedGemmArgs args) {
+    using Scheduler = KGroupedScheduler<kGemmType, SHAPE_M, SHAPE_N, BLOCK_M, BLOCK_N, kNumGroups>;
+    constexpr uint32_t kTailStart = Scheduler::kTotalBlocks - kSplitTailTiles;
+    Scheduler full_tiles(args.grouped_layout, blockIdx.x, kTailStart);
+    bf16_k_grouped_tiles<SrcT, DstT, SHAPE_M, SHAPE_N, kNumGroups,
+                         BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N,
+                         BLOCK_SIZE, kNumStages, kWithAccumulation>(args, full_tiles);
+
+    if constexpr (kSplitTailTiles > 0) {
+        static_assert(SHAPE_M % BLOCK_M == 0 && SHAPE_N % BLOCK_N == 0, "Only full tiles can be split");
+        if (blockIdx.x >= 2 * kSplitTailTiles)
+            return;
+
+        // A pair owns one remaining tile. Halve the longer CTA and warp
+        // dimension together to preserve the thread count. Split squares on M.
+        constexpr uint32_t kDivM = BLOCK_M >= BLOCK_N ? 2 : 1;
+        constexpr uint32_t kDivN = BLOCK_N > BLOCK_M ? 2 : 1;
+        Scheduler tail(args.grouped_layout, kTailStart + blockIdx.x / 2, Scheduler::kTotalBlocks);
+        bf16_k_grouped_tiles<SrcT, DstT, SHAPE_M, SHAPE_N, kNumGroups,
+                             BLOCK_M / kDivM, BLOCK_N / kDivN, BLOCK_K, WARP_M / kDivM, WARP_N / kDivN,
+                             BLOCK_SIZE, kNumStages, kWithAccumulation>(args, tail);
     }
 }
 

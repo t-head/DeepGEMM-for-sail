@@ -26,7 +26,7 @@ public:
         int shape_m, shape_n, num_groups;
         int block_m, block_n, block_k;
         int warp_m, warp_n;
-        int num_stages;
+        int num_stages, split_tail_tiles;
         std::string kernel_name;
         bool use_psum_layout;
     };
@@ -53,6 +53,7 @@ constexpr uint32_t BLOCK_K = {};
 constexpr uint32_t WARP_M = {};
 constexpr uint32_t WARP_N = {};
 constexpr uint32_t NUM_STAGES = {};
+constexpr uint32_t SPLIT_TAIL_TILES = {};
 constexpr uint32_t BLOCK_SIZE = 32 * (BLOCK_M / WARP_M) * (BLOCK_N / WARP_N);
 
 extern "C"
@@ -61,7 +62,7 @@ __global__ void {}(const KGroupedGemmArgs args) {{
     bf16_k_grouped_gemm_impl<
         cutlass::bfloat16_t, float, GemmType::{},
         SHAPE_M, SHAPE_N, NUM_GROUPS,
-        BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, BLOCK_SIZE, NUM_STAGES, true
+        BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, BLOCK_SIZE, NUM_STAGES, true, SPLIT_TAIL_TILES
     >(args);
 }}
 
@@ -76,6 +77,7 @@ __global__ void {}(const KGroupedGemmArgs args) {{
             args.launch_info.warp_m,
             args.launch_info.warp_n,
             args.launch_info.num_stages,
+            args.launch_info.split_tail_tiles,
             args.launch_info.kernel_name,
             args.launch_info.use_psum_layout ? "KGroupedContiguousWithPsumLayout" : "KGroupedContiguous");
     }
@@ -99,6 +101,8 @@ static void k_grouped_bf16_gemm_tn_contiguous_impl(
         ? deep_gemm_bf16_common::get_k_grouped_configs(m, n, sum_k, max_k, *ks_cpu, get_num_sms())
         : deep_gemm_bf16_common::get_k_grouped_device_configs(m, n, num_groups, get_num_sms());
     const auto [num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages, _smem_config] = config;
+    // Split-tail candidates admit one CTA per CU, so their grid is num_sms.
+    const int split_tail_tiles = deep_gemm_bf16_common::k_grouped_split_tail_tiles(m, n, num_groups, config);
     const int block_size = 32 * (block_m / warp_m) * (block_n / warp_n);
     const int smem_size = static_cast<int>(gemm_smem_total_size(
         2, num_stages, block_m, block_n, block_k));
@@ -106,7 +110,7 @@ static void k_grouped_bf16_gemm_tn_contiguous_impl(
 
     auto args = Bf16KGroupedRuntime::Args{
         .launch_info = {m, n, num_groups, block_m, block_n, block_k,
-                        warp_m, warp_n, num_stages, kernel_name, use_psum_layout},
+                        warp_m, warp_n, num_stages, split_tail_tiles, kernel_name, use_psum_layout},
         .launch_args = {get_grid_shape(num_sms), dim3(block_size), smem_size},
         .kernel_params = {
             .a_ptr = a.data_ptr(),
