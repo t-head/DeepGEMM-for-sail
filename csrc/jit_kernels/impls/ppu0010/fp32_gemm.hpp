@@ -23,7 +23,7 @@ public:
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu0010_fp32_gemm.cuh>
-extern "C" __global__ void fp32_gemm(deep_gemm::FP32GemmParams p) {{
+extern "C" __global__ void ppu0010_fp32_gemm(deep_gemm::FP32GemmParams p) {{
     deep_gemm::fp32_gemm_nt<{}, {}, {}, {}, {}, {}, {}>(p);
 }}
 )", args.n_per_warp, args.block_warps, args.vectorized ? "true" : "false",
@@ -61,7 +61,7 @@ static void fp32_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         {a.data_ptr<float>(), b.data_ptr<float>(), d.data_ptr<float>(), m, n, k}, npw, warps, vectorized,
         specialize ? 36 : 0, specialize ? 32 : 0, specialize ? 4096 : 0, unroll};
     auto code = FP32GemmRuntime::generate(args);
-    auto runtime = compiler->build("fp32_gemm", code);
+    auto runtime = compiler->build("ppu0010_fp32_gemm", code);
     FP32GemmRuntime::launch(runtime, args);
 }
 

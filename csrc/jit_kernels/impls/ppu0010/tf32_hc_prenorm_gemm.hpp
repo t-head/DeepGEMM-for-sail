@@ -115,7 +115,7 @@ public:
     static std::string generate_impl(const Args&) {
         return R"(
 #include <deep_gemm/impls/ppu0010_tf32_hc_prenorm_gemm.cuh>
-extern "C" __global__ void tf32_hc_round_b(const float* src, float* dst, uint32_t count) {
+extern "C" __global__ void ppu0010_tf32_hc_round_b(const float* src, float* dst, uint32_t count) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         const uint32_t bits = cutlass::NumericConverter<cutlass::tfloat32_t, float>::convert(src[i]).raw();
@@ -204,7 +204,7 @@ static void tf32_hc_prenorm_gemm(const torch::Tensor& lhs, const torch::Tensor& 
         counter = counter_slot;
     }
 
-    const std::string kernel_name = "tf32_hc_prenorm_gemm";
+    const std::string kernel_name = "ppu0010_tf32_hc_prenorm_gemm";
     const auto& args = Tf32HcPrenormGemmRuntime::Args{
         .launch_info = {static_cast<uint32_t>(n), static_cast<uint32_t>(k), static_cast<uint32_t>(block_m),
                         static_cast<uint32_t>(block_n), static_cast<uint32_t>(block_k),
@@ -229,7 +229,7 @@ static void tf32_hc_prenorm_gemm(const torch::Tensor& lhs, const torch::Tensor& 
         if (kernel_variant & 1024u) {
             Tf32HcRoundBRuntime::Args pack_args{{dim3(ceil_div(n * k, 256)), dim3(256), 0}, rhs.data_ptr<float>(), rounded_b.data_ptr<float>(), uint32_t(n * k)};
             const auto& pack_code = Tf32HcRoundBRuntime::generate(pack_args);
-            const auto& pack_runtime = compiler->build("tf32_hc_round_b", pack_code);
+            const auto& pack_runtime = compiler->build("ppu0010_tf32_hc_round_b", pack_code);
             std::lock_guard<std::mutex> lock(tf32_round_b_submit_mutex);
             Tf32HcRoundBRuntime::launch(pack_runtime, pack_args);
             Tf32HcPrenormGemmRuntime::launch(runtime, args);

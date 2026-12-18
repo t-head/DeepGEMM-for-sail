@@ -41,8 +41,8 @@ struct FP8BlockwiseLinear1Params {
 };
 
 using PackedStride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
-using Problem = FP4GemmRuntime::GemmProblemSize;
-using Mode = FP4GemmRuntime::GemmUniversalMode;
+using Problem = PPU0015_FP4GemmRuntime::GemmProblemSize;
+using Mode = PPU0015_FP4GemmRuntime::GemmUniversalMode;
 
 using ScatterScheduler = TileSchedulerArguments;
 
@@ -71,8 +71,8 @@ template <typename Epilogue, typename Scatter> struct ScatterEpilogue {
 struct FP8ChannelwiseLinear2Params {
     Mode mode = Mode::kGemm;
     Problem problem_shape;
-    DenseINT8GemmCutlass3Runtime::MainLoopArguments mainloop;
-    DenseINT8GemmCutlass3Runtime::EpilogueArgs epilogue;
+    PPU0015_DenseINT8GemmCutlass3Runtime::MainLoopArguments mainloop;
+    PPU0015_DenseINT8GemmCutlass3Runtime::EpilogueArgs epilogue;
     cutlass::KernelHardwareInfo hw_info;
     ScatterScheduler scheduler;
     void* workspace = nullptr;
@@ -87,8 +87,8 @@ struct FP8ChannelwiseLinear2Params {
 struct FP8BlockwiseLinear2Params {
     Mode mode = Mode::kGemm;
     Problem problem_shape;
-    FP8GemmRuntime::MainLoopArguments mainloop;
-    ScatterEpilogue<FP8GemmRuntime::EpilogueArgs, BlockScatter> epilogue;
+    PPU0015_FP8GemmRuntime::MainLoopArguments mainloop;
+    ScatterEpilogue<PPU0015_FP8GemmRuntime::EpilogueArgs, BlockScatter> epilogue;
     cutlass::KernelHardwareInfo hw_info;
     struct Scheduler {
         ScatterScheduler base;
@@ -143,7 +143,7 @@ public:
 using Builder = deep_gemm::MegaMoEFp8BlockwiseGemm1Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation({}), {}, {}, {}, {}, {}, {}, {}, {}>;
 static_assert(Builder::shared_memory_bytes() == {}, "MegaMoE shared storage size differs from host");
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_fp8_blockwise_mega_moe_l1<Builder>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_fp8_blockwise_mega_moe_l1<Builder>);
 }}
 )",
                     int(c.fast_math), c.n, tile.block_m, c.num_threads, inputs.input_tokens,
@@ -159,7 +159,7 @@ static void __instantiate_kernel() {{
 using Builder = deep_gemm::MegaMoEFp8ChannelwiseGemm1Kernel<{}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation({}), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
 static_assert(Builder::shared_memory_bytes() == {}, "MegaMoE shared storage size differs from host");
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_fp8_channelwise_mega_moe_l1<Builder>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_fp8_channelwise_mega_moe_l1<Builder>);
 }}
 )",
                     int(c.fast_math), c.num_threads, inputs.input_tokens, inputs.input_scales, inputs.topk_idx,
@@ -187,7 +187,7 @@ static_assert(offsetof(Kernel::Params,scheduler) == {}, "scatter scheduler offse
 static_assert(offsetof(Kernel::Params,workspace) == {}, "scatter workspace offset mismatch");
 static_assert(offsetof(Kernel::Params,signal) == {}, "scatter signal offset mismatch");
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_fp8_blockwise_mega_moe_l2<Builder>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_fp8_blockwise_mega_moe_l2<Builder>);
 }}
 )",
                     c.n, c.k, c.num_groups, c.num_master_groups, c.num_stages, c.block_m, c.scratch_rows,
@@ -212,7 +212,7 @@ static_assert(offsetof(Kernel::Params,scheduler) == {}, "scatter scheduler offse
 static_assert(offsetof(Kernel::Params,workspace) == {}, "scatter workspace offset mismatch");
 static_assert(offsetof(Kernel::Params,signal) == {}, "scatter signal offset mismatch");
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_fp8_fp8_mega_moe_l2<Builder>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_fp8_fp8_mega_moe_l2<Builder>);
 }}
 )",
                     c.use_padded_valid_rows, c.check_packed_routes, c.n, c.k, c.block_m, c.block_n, c.block_k,
@@ -317,8 +317,8 @@ static auto make_fp8_fp8_linear2_args(
     if constexpr (Runtime::kIsBlockwise) {
         p.mainloop = {math::advance_ptr<cutlass::float_e4m3_t>(base, buffer.l2_acts), sa,
                       device_pointer<cutlass::float_e4m3_t>(weight), sb, 4,
-                      math::advance_ptr<float>(base, buffer.l2_scales), FP8GemmRuntime::ScaleConfig::tile_atom_to_shape_SFA(problem),
-                      device_pointer<float>(scale), FP8GemmRuntime::ScaleConfig::tile_atom_to_shape_SFB(problem)};
+                      math::advance_ptr<float>(base, buffer.l2_scales), PPU0015_FP8GemmRuntime::ScaleConfig::tile_atom_to_shape_SFA(problem),
+                      device_pointer<float>(scale), PPU0015_FP8GemmRuntime::ScaleConfig::tile_atom_to_shape_SFB(problem)};
         p.epilogue.base = {{1, 0}, nullptr, sd, output, sd};
         p.epilogue.scatter = {scatter, meta.offsets};
         p.epilogue.base_ptr_D = output;

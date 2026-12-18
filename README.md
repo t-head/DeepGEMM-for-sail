@@ -843,7 +843,7 @@ for SiTU divisions and post-activation FP8 quantization; `False` uses regular
 FP32 division. Both modes always use native PPU sigmoid and tanh. Input
 pre-dispatch quantization has no `fast_math` argument and is unchanged.
 
-##### SM80 INT8 MegaMoE
+##### PPU 1.0 INT8 MegaMoE
 
 On 810E, `int8_int8_mega_moe` uses per-token activation scales and
 per-channel weight scales. GEMM1 accumulates in INT32 and dequantizes to

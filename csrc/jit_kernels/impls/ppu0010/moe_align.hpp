@@ -136,10 +136,10 @@ public:
     // Wrapper name of a phase; also the build name, so the two cannot drift apart
     static std::string symbol_name(const Phase& phase) {
         switch (phase) {
-        case Phase::kCount:   return "moe_align_p1";
-        case Phase::kReduce:  return "moe_align_p2";
-        case Phase::kCumsum:  return "moe_align_p3";
-        case Phase::kScatter: return "moe_align_p4";
+        case Phase::kCount:   return "ppu0010_moe_align_p1";
+        case Phase::kReduce:  return "ppu0010_moe_align_p2";
+        case Phase::kCumsum:  return "ppu0010_moe_align_p3";
+        case Phase::kScatter: return "ppu0010_moe_align_p4";
         }
         DG_HOST_UNREACHABLE("Unknown moe_align phase");
     }
@@ -154,7 +154,7 @@ public:
 namespace deep_gemm {{
 
 extern "C" __launch_bounds__({0}, 1)
-__global__ void moe_align_p1(
+__global__ void ppu0010_moe_align_p1(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
     int32_t* __restrict__ block_counts,
@@ -176,7 +176,7 @@ __global__ void moe_align_p1(
 namespace deep_gemm {{
 
 extern "C" __launch_bounds__({0}, 1)
-__global__ void moe_align_p2(
+__global__ void ppu0010_moe_align_p2(
     const int32_t* __restrict__ block_counts,
     int32_t* __restrict__ expert_cursors,
     int32_t* __restrict__ expert_counts,
@@ -197,7 +197,7 @@ __global__ void moe_align_p2(
 namespace deep_gemm {{
 
 extern "C" __launch_bounds__({0}, 1)
-__global__ void moe_align_p3(
+__global__ void ppu0010_moe_align_p3(
     const int32_t* __restrict__ m_rows,
     int32_t* __restrict__ expert_ids_and_cumsum,
     int32_t* __restrict__ cumsum_out,
@@ -218,7 +218,7 @@ __global__ void moe_align_p3(
 namespace deep_gemm {{
 
 extern "C" __launch_bounds__({0}, 1)
-__global__ void moe_align_p4(
+__global__ void ppu0010_moe_align_p4(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
     int32_t* __restrict__ inv_perm,
@@ -397,7 +397,7 @@ static MoeAlignReturn moe_align_block_size_impl(
                     "moe_align_block_size (C++ JIT): single-block path supports at most ",
                     K0_BLOCK_SIZE, " experts, got ", num_groups);
 
-        const std::string kernel_name = "moe_align_single_block";
+        const std::string kernel_name = "ppu0010_moe_align_single_block";
 
         MoeAlignSingleBlockRuntime::Args args{
             .launch_info = {block_m, num_groups, topk, K0_BLOCK_SIZE, kernel_name},

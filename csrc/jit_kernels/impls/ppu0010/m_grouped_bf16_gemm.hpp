@@ -85,7 +85,7 @@ public:
     static std::string generate_impl(const Args&) {
         return R"(
 #include <deep_gemm/common/exception.cuh>
-extern "C" __global__ void validate_compact_group_ends(const int32_t* ends, int64_t groups, int64_t row_capacity) {
+extern "C" __global__ void ppu0010_validate_compact_group_ends(const int32_t* ends, int64_t groups, int64_t row_capacity) {
     const int64_t group = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (group >= groups) return;
     const int32_t end = ends[group];
@@ -106,7 +106,7 @@ static void validate_compact_group_ends(const torch::Tensor& ends, int64_t row_c
     const auto groups = ends.numel();
     ValidateCompactGroupEndsRuntime::Args args{ends.data_ptr<int32_t>(), groups, row_capacity,
         {dim3(ceil_div<int64_t>(groups, threads)), dim3(threads), 0}};
-    const auto runtime = compiler->build_cached<ValidateCompactGroupEndsRuntime>("validate_compact_group_ends", args);
+    const auto runtime = compiler->build_cached<ValidateCompactGroupEndsRuntime>("ppu0010_validate_compact_group_ends", args);
     ValidateCompactGroupEndsRuntime::launch(runtime, args);
 }
 
@@ -117,7 +117,7 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(const torch::Tensor
                                                              const int& num_groups, std::optional<ConfigTuple> configs,
                                                              const std::optional<torch::Tensor>& c = std::nullopt,
                                                              bool use_psum_layout = false) {
-    using Runtime = BF16GemmCutlass3RuntimeT<cutlass::bfloat16_t, BIsMNMajor, ScalarNoC>;
+    using Runtime = PPU0010_BF16GemmCutlass3RuntimeT<cutlass::bfloat16_t, BIsMNMajor, ScalarNoC>;
     int num_sms = get_num_sms();
     Config cfg;
     if (configs.has_value()) {
@@ -161,10 +161,10 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(const torch::Tensor
                          reinterpret_cast<uintptr_t>(source) % 16 == 0 && n % 8 == 0 &&
                          reinterpret_cast<uintptr_t>(output) % 16 == 0 &&
                          SMSIZE <= device_runtime->get_prop()->sharedMemPerBlockOptin;
-    const char* kernel_name = stage_c ? "bf16_grouped_deep_gemm_contiguous_stage_c" :
-                              with_c  ? "bf16_grouped_deep_gemm_contiguous_add_c" :
-                              ScalarNoC ? "bf16_grouped_deep_gemm_contiguous_scalar" :
-                                        "bf16_grouped_deep_gemm_contiguous";
+    const char* kernel_name = stage_c ? "ppu0015_bf16_grouped_deep_gemm_contiguous_stage_c" :
+                              with_c  ? "ppu0010_bf16_grouped_deep_gemm_contiguous_add_c" :
+                              ScalarNoC ? "ppu0015_bf16_grouped_deep_gemm_contiguous_scalar" :
+                                        "ppu0010_bf16_grouped_deep_gemm_contiguous";
     cutlass::KernelHardwareInfo hw_info;
     hw_info.device_id = 0;
     hw_info.cu_count = num_sms_new;
@@ -307,11 +307,11 @@ static std::pair<int, int> m_grouped_gemm_bf16_bf16_bf16_nt_masked_impl(const to
 
     auto args = BF16GemmCutlass3Runtime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups,
                                                               num_stages, "MGroupedMasked", "Default",
-                                                              "bf16_grouped_deep_gemm_masked", enable_sbo_overlap},
+                                                              "ppu0010_bf16_grouped_deep_gemm_masked", enable_sbo_overlap},
                                               .launch_args = {grid, block, SMSIZE},
                                               .kernel_params = params};
     const auto& code = BF16GemmCutlass3Runtime::generate(args);
-    const auto& runtime = compiler->build("bf16_grouped_deep_gemm_masked", code);
+    const auto& runtime = compiler->build("ppu0010_bf16_grouped_deep_gemm_masked", code);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
     HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
@@ -416,11 +416,11 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
                 return;
             }
             auto args = GemvRuntime::Args{.launch_info = {BlockSize, ThreadPerN, NPerThread, NUM_UNROLL, SWZL_SIZE_M,
-                                                          SMALL_K, "__ppu_bfloat16", "float", "batched_gemvt_kernel"},
+                                                          SMALL_K, "__ppu_bfloat16", "float", "ppu0010_batched_gemvt_kernel"},
                                           .launch_args = {grid, block, 0},
                                           .kernel_params = gemmv_args};
             const auto& code = GemvRuntime::generate(args);
-            const auto& runtime = compiler->build("batched_gemvt_kernel", code);
+            const auto& runtime = compiler->build("ppu0010_batched_gemvt_kernel", code);
             const auto& kernel = runtime->kernel;
             {
                 auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
@@ -465,11 +465,11 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
             dim3 block = BlockSize;
             auto args =
                 GemvRuntime::Args{.launch_info = {BlockSize, ThreadPerN, NPerThread, NUM_UNROLL, SWZL_SIZE_M, SMALL_K,
-                                                  "__ppu_bfloat16", "float", "batched_gemvt_small_k_kernel"},
+                                                  "__ppu_bfloat16", "float", "ppu0010_batched_gemvt_small_k_kernel"},
                                   .launch_args = {grid_x * grid_y, block, 0},
                                   .kernel_params = gemmv_args};
             const auto& code = GemvRuntime::generate(args);
-            const auto& runtime = compiler->build("batched_gemvt_small_k_kernel", code);
+            const auto& runtime = compiler->build("ppu0010_batched_gemvt_small_k_kernel", code);
             const auto& kernel = runtime->kernel;
             {
                 auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
@@ -555,7 +555,7 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
     bool kIsNoPadPreprocessLayout = kNumGroups >= 128;
     if (kIsNoPadPreprocessLayout) {
         uint32_t block_size = std::max(32, next_power_of_two(kNumGroups));
-        auto compute_block_info_args = ComputeBlockInfoKernelRuntime::Args{
+        auto compute_block_info_args = PPU0010_ComputeBlockInfoKernelRuntime::Args{
             // reinterpret_cast<const uint32_t*>(m_rows_tensor.data_ptr<int32_t>())
             .launch_attr_args = {reinterpret_cast<const uint32_t*>(m_rows_tensor.data_ptr<int32_t>()), kNumGroups,
                                  reinterpret_cast<uint32_t*>(
@@ -563,9 +563,9 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
                                          int32_t>())}, // reinterpret_cast<uint32_t*>(block_m_info.data_ptr<int32_t>())
             .launch_args = {1, block_size, 0},
         };
-        const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
-        const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        const auto& code_blockinfo = PPU0010_ComputeBlockInfoKernelRuntime::generate(block_m);
+        const auto& runtime_blockinfo = compiler->build("ppu0010_computeBlockInfoKernel", code_blockinfo);
+        PPU0010_ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
         layout_info = reinterpret_cast<int32_t*>(block_m_info.data_ptr<int32_t>());
     }
     const auto gemm_args = BF16GemmCutlass3Runtime::GemmArguments{
@@ -588,11 +588,11 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_nopad_impl(const torch::Tensor& lhs
         BF16GemmCutlass3Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
     auto args = BF16GemmCutlass3Runtime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups,
                                                               num_stages, "MGroupedNoPad", "Default",
-                                                              "bf16_grouped_deep_gemm_NoPad", false},
+                                                              "ppu0010_bf16_grouped_deep_gemm_NoPad", false},
                                               .launch_args = {grid, block, SMSIZE},
                                               .kernel_params = params};
     const auto& code = BF16GemmCutlass3Runtime::generate(args);
-    const auto& runtime = compiler->build("bf16_grouped_deep_gemm_NoPad", code);
+    const auto& runtime = compiler->build("ppu0010_bf16_grouped_deep_gemm_NoPad", code);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
     HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);

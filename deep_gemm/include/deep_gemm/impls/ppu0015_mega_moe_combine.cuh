@@ -165,7 +165,7 @@ namespace deep_gemm::mega_moe::detail {
 
 template <int TopK, bool Fp8, bool Scaled, int Threads>
 __global__ __launch_bounds__(Threads)
-void sm89_mega_moe_barrier_reduce(
+void ppu0015_mega_moe_barrier_reduce(
         const void* b, const uint64_t* s, const float* w, const int64_t* ids, __ppu_bfloat16* y,
         int t, int h, int c, int e, int st, int sn, int shift, layout::SymBuffer<> sym,
         int r, int ws, layout::RoutedMoESignals* signals) {

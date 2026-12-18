@@ -93,7 +93,7 @@ static void fp8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
 
     static constexpr GemmType kGemmType = GemmType::Batched;
 
-    const auto gemm_args = FP8GemmRuntime::GemmArguments{
+    const auto gemm_args = PPU0015_FP8GemmRuntime::GemmArguments{
         .mode = cutlass::gemm::GemmUniversalMode::kGemm,
         .problem_shape = {m, n, k, groups},
         .mainloopargs = {converted_input_a, stride_A, converted_input_b, stride_B, 4,
@@ -110,15 +110,15 @@ static void fp8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         .scheduler = {(uint32_t)m, nullptr},
         .signal = nullptr};
 
-    FP8GemmRuntime::GemmKernelParams params = FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
+    PPU0015_FP8GemmRuntime::GemmKernelParams params = PPU0015_FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
-    auto args = FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
-                                                     "Batched", "Default", "batch_fp8_deep_gemm", false},
+    auto args = PPU0015_FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
+                                                     "Batched", "Default", "ppu0015_batch_fp8_deep_gemm", false},
                                      .launch_args = {grid, block, SMSIZE},
                                      .kernel_params = params};
 
-    const auto& code = FP8GemmRuntime::generate(args);
-    const auto& runtime = compiler->build("batch_fp8_deep_gemm", code);
+    const auto& code = PPU0015_FP8GemmRuntime::generate(args);
+    const auto& runtime = compiler->build("ppu0015_batch_fp8_deep_gemm", code);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
     HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
@@ -136,7 +136,7 @@ static void fp8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP8GemmRuntime::launch(runtime, args);
+        PPU0015_FP8GemmRuntime::launch(runtime, args);
     }
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
@@ -211,13 +211,13 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         converted_input_a = a.data_ptr<int8_t>();
         converted_input_b = b.data_ptr<int8_t>();
         type_info = "int8_t";
-        kernel_name = "batch_int8_deep_gemm";
+        kernel_name = "ppu0010_batch_int8_deep_gemm";
         profile_type = "int8";
     } else {
         converted_input_a = reinterpret_cast<const void*>(a.data_ptr<at::Float8_e4m3fn>());
         converted_input_b = reinterpret_cast<const void*>(b.data_ptr<at::Float8_e4m3fn>());
         type_info = "cutlass::float_e4m3_t";
-        kernel_name = "batch_fp8_deep_gemm_channelwise";
+        kernel_name = "ppu0015_batch_fp8_deep_gemm_channelwise";
         profile_type = "fp8";
     }
 

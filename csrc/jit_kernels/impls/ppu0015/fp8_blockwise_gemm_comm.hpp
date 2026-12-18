@@ -11,10 +11,10 @@ class Fp8BlockwiseGemmRSRuntime final : public LaunchRuntime<Fp8BlockwiseGemmRSR
   public:
     static constexpr const char* DataType = "fp8";
     static constexpr const char* QuantType = "block";
-    using Args = Fp8GemmRSArgs<FP8GemmRuntime>;
+    using Args = Fp8GemmRSArgs<PPU0015_FP8GemmRuntime>;
 
     static auto compile_key(const Args& args) {
-        return std::make_tuple(FP8GemmRuntime::compile_key({args.launch_info, args.launch_args, args.kernel_params}),
+        return std::make_tuple(PPU0015_FP8GemmRuntime::compile_key({args.launch_info, args.launch_args, args.kernel_params}),
                                args.m, args.rank, args.world,
                                at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
     }
@@ -23,7 +23,7 @@ class Fp8BlockwiseGemmRSRuntime final : public LaunchRuntime<Fp8BlockwiseGemmRSR
         const bool refined_sfb = args.launch_info.block_n == 192;
         return gemm_rs_defines(args) +
                fmt::format("#define DG_GEMM_RS_REFINED_SFB {}\n", int(refined_sfb)) +
-               FP8GemmRuntime::generate_impl({args.launch_info, args.launch_args, args.kernel_params},
+               PPU0015_FP8GemmRuntime::generate_impl({args.launch_info, args.launch_args, args.kernel_params},
                     "deep_gemm/gemm_comm/fp8_blockwise_gemm_comm.cuh", "gemm_comm::Fp8BlockwiseGemmRS",
                     refined_sfb ? "cute::Int<64>" : "cute::Int<128>");
     }
@@ -55,8 +55,8 @@ inline auto launch_blockwise_gemm_rs(const std::pair<torch::Tensor, torch::Tenso
 
     auto gemm_args = make_fp8_dense_gemm_args(lhs, lhs_scales_aligned, rhs, rhs_scales, out, m, n, k, num_sms_new);
     if (refine_sfb) {
-        using LayoutSFA = FP8GemmRuntime::LayoutSFA;
-        using LayoutSFB = FP8GemmRuntime::LayoutSFB;
+        using LayoutSFA = PPU0015_FP8GemmRuntime::LayoutSFA;
+        using LayoutSFB = PPU0015_FP8GemmRuntime::LayoutSFB;
         using Granularity64 = cute::Shape<cute::_1, cute::_64, cute::_128>;
         using Config64 =
             decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<Granularity64, false, true>(Granularity64{}));
@@ -73,11 +73,11 @@ inline auto launch_blockwise_gemm_rs(const std::pair<torch::Tensor, torch::Tenso
     const dim3 block = threads;
     const dim3 grid = get_grid_shape(num_sms_new);
 
-    FP8GemmRuntime::GemmKernelParams params = FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, state.data_ptr());
+    PPU0015_FP8GemmRuntime::GemmKernelParams params = PPU0015_FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, state.data_ptr());
 
     auto args = Fp8BlockwiseGemmRSRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups,
                                                                 num_stages, "Normal", "Default",
-                                                                "fp8_blockwise_gemm_rs", false},
+                                                                "ppu0015_fp8_blockwise_gemm_rs", false},
                                                 .launch_args = {grid, block, smem_size},
                                                 .kernel_params = params};
     args.m = m;

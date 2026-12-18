@@ -5,7 +5,7 @@
 namespace deep_gemm {
 
 template <uint32_t NumRanks>
-__global__ void mega_moe_scatter_sync(layout::MegaMoESignals* signals) {
+__global__ void ppu0010_mega_moe_scatter_sync(layout::MegaMoESignals* signals) {
     const uint32_t generation = signals->preprocess_ready[0] & ~kPreprocessMetadataReadyBit;
     __shared__ uint32_t mask[2];
     comm::rank_barrier<NumRanks, true>(signals->scatter_arrivals, generation, mask);

@@ -275,7 +275,7 @@ CUTLASS_DEVICE void dispatch_handshake(
 namespace deep_gemm::mega_moe::detail {
 
 template <typename Count>
-__global__ void mega_moe_update_recv_stats(const Count* valid, Count* cumulative, int groups) {
+__global__ void ppu0015_mega_moe_update_recv_stats(const Count* valid, Count* cumulative, int groups) {
     const int expert = blockIdx.x * blockDim.x + threadIdx.x;
     if (expert < groups) atomicAdd(cumulative + expert, valid[expert]);
 }

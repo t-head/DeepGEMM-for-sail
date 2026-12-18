@@ -28,7 +28,7 @@
 using namespace deep_gemm_fp8_common;
 namespace deep_gemm {
 
-class ComputeBlockInfoKernelRuntime final : public LaunchRuntime<ComputeBlockInfoKernelRuntime> {
+class PPU0010_ComputeBlockInfoKernelRuntime final : public LaunchRuntime<PPU0010_ComputeBlockInfoKernelRuntime> {
 public:
     struct ComputeBlockInfoArguments {
         const uint32_t* grouped_layout;
@@ -45,7 +45,7 @@ public:
         return fmt::format(
             R"(
 extern "C"
-__global__ void computeBlockInfoKernel(
+__global__ void ppu0010_computeBlockInfoKernel(
     const uint32_t* __restrict__ group_num_list,
     const uint32_t group_num,
     uint32_t* __restrict__ block_info)
@@ -123,7 +123,7 @@ __global__ void computeBlockInfoKernel(
     }
 };
 
-class FP8GemmRuntime final : public LaunchRuntime<FP8GemmRuntime> {
+class PPU0015_FP8GemmRuntime final : public LaunchRuntime<PPU0015_FP8GemmRuntime> {
 public:
     using ScaleGranularityShape = cute::Shape<cute::_1, cute::_128, cute::_128>;
     using ScaleConfig =
@@ -409,12 +409,12 @@ __global__ void {12}(
 
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 
-inline FP8GemmRuntime::GemmArguments make_fp8_dense_gemm_args(
+inline PPU0015_FP8GemmRuntime::GemmArguments make_fp8_dense_gemm_args(
         const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
         const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
         const torch::Tensor& out, int m, int n, int k, int num_sms) {
     using Stride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
-    using ScaleConfig = FP8GemmRuntime::ScaleConfig;
+    using ScaleConfig = PPU0015_FP8GemmRuntime::ScaleConfig;
     const auto shape = cute::make_shape(m, n, k, 1);
     const auto sd = cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(m, n, 1));
     return {
@@ -455,14 +455,14 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     dim3 grid = get_grid_shape(num_sms_new);
     const auto gemm_args = make_fp8_dense_gemm_args(lhs, lhs_scales_aligned, rhs, rhs_scales, out, m, n, k, num_sms_new);
 
-    FP8GemmRuntime::GemmKernelParams params = FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
+    PPU0015_FP8GemmRuntime::GemmKernelParams params = PPU0015_FP8GemmRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
-    auto args = FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
-                                                     "Normal", "Default", "fp8_deep_gemm", false},
+    auto args = PPU0015_FP8GemmRuntime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
+                                                     "Normal", "Default", "ppu0015_fp8_deep_gemm", false},
                                      .launch_args = {grid, block, SMSIZE},
                                      .kernel_params = params};
 
-    const auto& runtime = compiler->build_cached<FP8GemmRuntime>("fp8_deep_gemm", args);
+    const auto& runtime = compiler->build_cached<PPU0015_FP8GemmRuntime>("ppu0015_fp8_deep_gemm", args);
     const auto& kernel = runtime->kernel;
     int blocks_per_cu = 0;
     HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
@@ -474,7 +474,7 @@ static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, 
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        FP8GemmRuntime::launch(runtime, args);
+        PPU0015_FP8GemmRuntime::launch(runtime, args);
     }
 
     char* pEnv_params = std::getenv("show_log");

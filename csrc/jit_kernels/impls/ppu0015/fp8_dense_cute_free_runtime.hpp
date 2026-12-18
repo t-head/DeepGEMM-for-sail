@@ -21,7 +21,7 @@ template <bool kIsBatched = false>
 class DenseFP8CuteFreeRuntimeT final : public LaunchRuntime<DenseFP8CuteFreeRuntimeT<kIsBatched>> {
 public:
     static constexpr const char* kKernelName =
-        kIsBatched ? "batch_fp8_dense_gemm_cute_free" : "fp8_dense_gemm_cute_free";
+        kIsBatched ? "ppu0015_batch_fp8_dense_gemm_cute_free" : "ppu0015_fp8_dense_gemm_cute_free";
 
     struct LaunchInfo : deep_gemm_fp8_cf::Fp8CuteFreeConfig {
         bool is_aligned_n = true;

@@ -128,7 +128,7 @@ __device__ __forceinline__ void quantize_fp4_token(
 // Quantize locally and stage routes for publication during Stage 1.
 template <bool Int8, int Hidden, int TopK, uint32_t NumExperts,
           typename TopkIdx, bool kInputAligned, uint32_t Threads = 256>
-__global__ void mega_moe_pre_dispatch(
+__global__ void ppu0010_mega_moe_pre_dispatch(
     const __ppu_bfloat16* __restrict__ input,    // [num_tokens, Hidden]
     const TopkIdx* __restrict__ topk_ids,       // [num_tokens, topk]
     const float* __restrict__ topk_weights,

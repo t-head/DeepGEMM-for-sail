@@ -106,7 +106,7 @@ inline PreprocessedWeights preprocess_weights_and_scales(
             TORCH_CHECK(weight.is_cuda(), "INT8 fused weights require a PPU device");
             const auto* prop = at::cuda::getDeviceProperties(weight.get_device());
             TORCH_CHECK(prop->major == 8 && (prop->minor == 0 || prop->minor == 9),
-                        "INT8 fused weights require PPU SM80 or SM89");
+                        "INT8 fused weights require PPU 1.0 or 1.5");
             gate_up_group_size = prop->minor == 0 ? 4 : 1;
         }
         return fuse_activation

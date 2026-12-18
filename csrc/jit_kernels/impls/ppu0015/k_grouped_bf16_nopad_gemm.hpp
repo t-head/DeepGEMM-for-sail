@@ -23,7 +23,7 @@ namespace deep_gemm {
 
 class Bf16KGroupedNopadRuntime final : public LaunchRuntime<Bf16KGroupedNopadRuntime> {
 public:
-    static constexpr const char* kKernelName = "bf16_k_grouped_gemm_nopad";
+    static constexpr const char* kKernelName = "ppu0015_bf16_k_grouped_gemm_nopad";
 
     struct LaunchInfo {
         int shape_m, shape_n, num_groups;

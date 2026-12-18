@@ -40,7 +40,7 @@ static bool is_810e_device() {
 // Keep the host stride type in sync with the generated device LayoutB.
 // Existing callers retain packed K-major B through the default specialization.
 template <typename ElementOutput, bool BIsMNMajor = false, bool ScalarNoC = false>
-class BF16GemmCutlass3RuntimeT final : public LaunchRuntime<BF16GemmCutlass3RuntimeT<ElementOutput, BIsMNMajor, ScalarNoC>> {
+class PPU0010_BF16GemmCutlass3RuntimeT final : public LaunchRuntime<PPU0010_BF16GemmCutlass3RuntimeT<ElementOutput, BIsMNMajor, ScalarNoC>> {
 public:
     using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
     using GemmProblemSize = cute::tuple<int32_t, int32_t, int32_t, int32_t>;
@@ -388,10 +388,10 @@ __global__ void {12}(
     }
 };
 
-using BF16GemmCutlass3Runtime = BF16GemmCutlass3RuntimeT<cutlass::bfloat16_t>;
+using BF16GemmCutlass3Runtime = PPU0010_BF16GemmCutlass3RuntimeT<cutlass::bfloat16_t>;
 
 template <typename ElementOutput, bool WithC = false>
-class DenseBF16GemmCuteFreeRuntimeT final : public LaunchRuntime<DenseBF16GemmCuteFreeRuntimeT<ElementOutput, WithC>> {
+class PPU0015_DenseBF16GemmCuteFreeRuntimeT final : public LaunchRuntime<PPU0015_DenseBF16GemmCuteFreeRuntimeT<ElementOutput, WithC>> {
 public:
     using GemmUniversalMode = cutlass::gemm::GemmUniversalMode;
     using GemmProblemSize = cute::tuple<int32_t, int32_t, int32_t, int32_t>;
@@ -566,7 +566,7 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
 // share one kernel per (N, K, stages).
 class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime> {
 public:
-    using Args = DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args;
+    using Args = PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args;
     struct Params {
         const cutlass::bfloat16_t *a, *b;
         cutlass::bfloat16_t* d;
@@ -600,7 +600,7 @@ __global__ void {3}(typename Kernel::Params params) {{
 // in deep_gemm/impls/ppu0010_gemv_dense.cuh -- the two PODs must stay field-for-field
 // identical (same convention as GemvRuntime::GemvtArgs vs gemvt.cuh), since the
 // kernel receives it by value.
-class DenseGemvRuntime final : public LaunchRuntime<DenseGemvRuntime> {
+class PPU0010_DenseGemvRuntime final : public LaunchRuntime<PPU0010_DenseGemvRuntime> {
 public:
     struct GemvDenseArgs {
         int N;
@@ -701,7 +701,7 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
         k_per_thread = k / 32;
     }
 
-    DenseGemvRuntime::GemvDenseArgs params;
+    PPU0010_DenseGemvRuntime::GemvDenseArgs params;
     params.N = n;
     params.K = k;
     params.x_ptr = lhs.data_ptr<at::BFloat16>();
@@ -718,19 +718,19 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
 
     // m == 2 -> dual-accumulator variant; npt == 2 walks two W rows/thread sharing
     // (x0, x1), each block owning block_y * npt rows. Names split so a trace shows npt.
-    std::string kernel_name = m == 1 ? "gemv_dense_bf16"
-                                     : (npt == 2 ? "gemv_dense_m2r2_bf16" : "gemv_dense_m2_bf16");
+    std::string kernel_name = m == 1 ? "ppu0010_gemv_dense_bf16"
+                                     : (npt == 2 ? "ppu0010_gemv_dense_m2r2_bf16" : "ppu0010_gemv_dense_m2_bf16");
     const bool output_fp32 = out.scalar_type() == torch::kFloat;
     if (output_fp32) kernel_name += "_fp32";
     // Bound code growth to short reductions; constant K removes loop bounds
     // and row-stride arithmetic without specializing M/N or changing the ABI.
     const bool staticK = k <= 1024 && is810e;
-    auto args = DenseGemvRuntime::Args{
+    auto args = PPU0010_DenseGemvRuntime::Args{
         .launch_info = {block_x, block_y, k_per_thread, m, npt, kernel_name, output_fp32, staticK, pairLoad, persistent},
         .launch_args = {grid, block, 0},
         .kernel_params = params,
     };
-    const auto& runtime = compiler->build_cached<DenseGemvRuntime>(kernel_name, args);
+    const auto& runtime = compiler->build_cached<PPU0010_DenseGemvRuntime>(kernel_name, args);
     const auto& kernel = runtime->kernel;
 
     static constexpr GemmType kGemmType = GemmType::Normal;
@@ -741,7 +741,7 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
     }
     {
         auto profiling_guard = is810e ? deep_gemm::show_gemm_ut(dg_prof_params) : HgtxRangeGuard{};
-        DenseGemvRuntime::launch(runtime, args);
+        PPU0010_DenseGemvRuntime::launch(runtime, args);
     }
 
     char* pEnv_params = std::getenv("show_log");
@@ -832,7 +832,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     bool enable_sbo_overlap = false;
     auto* output = static_cast<ElementOutput*>(out.data_ptr());
     if (ppu1v5) {
-        using CuteRuntime = DenseBF16GemmCuteFreeRuntimeT<ElementOutput, WithC>;
+        using CuteRuntime = PPU0015_DenseBF16GemmCuteFreeRuntimeT<ElementOutput, WithC>;
         // Dense GEMV fast path (m == 1 or 2): SIMT avoids the tile path's BM=16
         // padding (15/16 lane waste at m==1, 14/16 at m==2). Explicit configs force tile.
         if constexpr (!WithC) {
@@ -937,7 +937,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         // assignment avoids _ovlp_ovlp on re-entry) and compile ONLY that one
         // kernel. Single compilation, single launch.
         std::string cute_free_kernel_name =
-            overlap_on ? "bf16_deep_gemm_cute_free_ovlp" : "bf16_deep_gemm_cute_free";
+            overlap_on ? "ppu0015_bf16_deep_gemm_cute_free_ovlp" : "ppu0015_bf16_deep_gemm_cute_free";
         if constexpr (WithC) cute_free_kernel_name += "_with_c";
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
@@ -989,7 +989,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         // Keep input/mainloop configuration unchanged and specialize only the epilogue.
         auto launch = [&](auto* output) {
             using OutputType = std::remove_pointer_t<decltype(output)>;
-            using Runtime = BF16GemmCutlass3RuntimeT<OutputType>;
+            using Runtime = PPU0010_BF16GemmCutlass3RuntimeT<OutputType>;
             // Standard and custom kernels retain the same shared-memory launch budget.
             const int smem_size = get_smem_size_bf16_810e(block_m, block_n, block_k, warp_m, num_stages);
             const auto gemm_args = typename Runtime::GemmArguments{
@@ -1011,7 +1011,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             auto params = Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
             auto args = typename Runtime::Args{.launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups,
-                                                               num_stages, "Normal", "Default", "bf16_deep_gemm",
+                                                               num_stages, "Normal", "Default", "ppu0010_bf16_deep_gemm",
                                                                enable_sbo_overlap},
                                                .launch_args = {grid, block, smem_size},
                                                .kernel_params = params};
@@ -1023,7 +1023,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             auto code = Runtime::generate(args);
             code += fmt::format("\nstatic_assert(deep_gemm::GemmKernel::SharedStorageSize <= {}, "
                                 "\"BF16 dense launch storage is too small\");\n", smem_size);
-            const auto& runtime = compiler->build("bf16_deep_gemm", code);
+            const auto& runtime = compiler->build("ppu0010_bf16_deep_gemm", code);
             const auto& kernel = runtime->kernel;
             int blocks_per_cu = 0;
             HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, smem_size);
@@ -1092,8 +1092,8 @@ static bool gemv_dense_bf16_810e(const torch::Tensor& a, const torch::Tensor& b,
     bool pairLoad;
     dense_gemv_select_configs_810e(m, k, is810e, bx, by, unroll, pairLoad);
     const bool fp32 = d.scalar_type() == torch::kFloat;
-    const std::string name = fp32 ? "gemv_dense_bf16_fp32_810e" : "gemv_dense_bf16_810e";
-    DenseGemvRuntime::Args args{
+    const std::string name = fp32 ? "ppu0010_gemv_dense_bf16_fp32_810e" : "ppu0010_gemv_dense_bf16_810e";
+    PPU0010_DenseGemvRuntime::Args args{
         {bx, by, unroll, 1, 1, name, fp32, is810e && k <= 1024, pairLoad},
         {dim3(ceil_div(m, by)), dim3(bx, by), 0},
         {m, k, b.data_ptr(), a.data_ptr(), d.data_ptr(), k}};
@@ -1102,14 +1102,14 @@ static bool gemv_dense_bf16_810e(const torch::Tensor& a, const torch::Tensor& b,
         args.launch_info.persistent = true;
         args.launch_args.grid_dim.x = device_runtime->get_num_simt_sms();
     }
-    auto code = DenseGemvRuntime::generate(args);
+    auto code = PPU0010_DenseGemvRuntime::generate(args);
     auto runtime = compiler->build(name, code);
     DgProfParam params;
     if (profiling_enabled())
         params.set_params(GemmType::Normal, false, fp32 ? "bf16_bf16_fp32" : "bf16",
                           1, m, 1, k, 0, nullptr, current_stream());
     auto profilingGuard = show_gemm_ut(params);
-    DenseGemvRuntime::launch(runtime, args);
+    PPU0010_DenseGemvRuntime::launch(runtime, args);
     const char* show_log = std::getenv("show_log");
     if (show_log && isdigit(*show_log)) {
         printf("[DenseGemm_BF16_GemV:]\n");
@@ -1130,7 +1130,7 @@ static void replace_bf16_gemm_source(std::string& code, const std::string& befor
 template <typename Output>
 class BF16GemmDirectRuntime810ET final : public LaunchRuntime<BF16GemmDirectRuntime810ET<Output>> {
 public:
-    using Base = BF16GemmCutlass3RuntimeT<Output>;
+    using Base = PPU0010_BF16GemmCutlass3RuntimeT<Output>;
     using Args = typename Base::Args;
     static std::string generate_impl(const Args& args) {
         // Direct stores its own output. The unused standard scheduler has fixed N/K for JIT reuse.
@@ -1170,7 +1170,7 @@ public:
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu0010_bf16_gemm_cutlass3.cuh>
-extern "C" __global__ void bf16_gemm_split_k_reduce_810e(deep_gemm::BF16GemmSplitKReduceParams810E p) {{
+extern "C" __global__ void ppu0010_bf16_gemm_split_k_reduce_810e(deep_gemm::BF16GemmSplitKReduceParams810E p) {{
     deep_gemm::bf16_gemm_split_k_reduce_impl_810e<{}, {}>(p);
 }}
 )", std::is_same_v<Output, float> ? "float" : "__ppu_bfloat16", args.splits);
@@ -1215,7 +1215,7 @@ static void bf16_gemm_direct_810e(const torch::Tensor& a, const torch::Tensor& b
         .epilogueargs = {{1, 0}, output, sd, output, sd},
         .hw_info = hw, .scheduler = {(uint32_t)m, nullptr}, .signal = nullptr};
     typename Runtime::Args args{
-        .launch_info = {bm, bn, bk, wm, wn, 1, stages, "Normal", "Default", "bf16_gemm_direct_810e", false},
+        .launch_info = {bm, bn, bk, wm, wn, 1, stages, "Normal", "Default", "ppu0010_bf16_gemm_direct_810e", false},
         .launch_args = {dim3(ceil_div(n, bn), ceil_div(m, bm), splits), dim3(threads), smem},
         .kernel_params = Base::to_underlying_arguments_rtc(gemmArgs, splits > 1 ? workspace.data_ptr<float>() : nullptr)};
     if (get_num_tensor_sms_810e() < get_tensor_cu_count_810e()) {
@@ -1224,7 +1224,7 @@ static void bf16_gemm_direct_810e(const torch::Tensor& a, const torch::Tensor& b
         args.launch_args.grid_dim = dim3(std::min<int64_t>(get_num_tensor_sms_810e(), tiles));
     }
     auto code = Runtime::generate(args);
-    auto runtime = compiler->build("bf16_gemm_direct_810e", code);
+    auto runtime = compiler->build("ppu0010_bf16_gemm_direct_810e", code);
     Runtime::launch(runtime, args);
     show_bf16_gemm_launch_810e(args, m, n, k, get_num_tensor_sms_810e());
     if (splits > 1) {
@@ -1234,7 +1234,7 @@ static void bf16_gemm_direct_810e(const torch::Tensor& a, const torch::Tensor& b
             Reduce::launch_args(count),
             {workspace.data_ptr<float>(), output, count}, splits};
         auto reduceCode = Reduce::generate(reduceArgs);
-        auto reduceRuntime = compiler->build("bf16_gemm_split_k_reduce_810e", reduceCode);
+        auto reduceRuntime = compiler->build("ppu0010_bf16_gemm_split_k_reduce_810e", reduceCode);
         Reduce::launch(reduceRuntime, reduceArgs);
     }
 }
@@ -1253,7 +1253,7 @@ static void check_bf16_gemm_grid_810e(const dim3& grid) {
 template <typename Output, bool SplitK>
 class BF16GemmTsmRuntime810ET final : public LaunchRuntime<BF16GemmTsmRuntime810ET<Output, SplitK>> {
 public:
-    using Base = BF16GemmCutlass3RuntimeT<Output>;
+    using Base = PPU0010_BF16GemmCutlass3RuntimeT<Output>;
     // Host-only scheduling options stay outside device Params. Code generation
     // and launch dimensions consume the same values selected by the dispatch heuristic.
     struct Args : Base::Args {
@@ -1376,7 +1376,7 @@ static void bf16_gemm_tsm_impl_810e(const torch::Tensor& a, const torch::Tensor&
                          reinterpret_cast<const cutlass::bfloat16_t*>(b.data_ptr<at::BFloat16>()), sb},
         .epilogueargs = {{1, 0}, output, sd, output, sd},
         .hw_info = hw, .scheduler = {(uint32_t)m, nullptr}, .signal = nullptr};
-    const std::string name = SplitK ? "bf16_gemm_tsm_split_k_810e" : "bf16_gemm_tsm_810e";
+    const std::string name = SplitK ? "ppu0010_bf16_gemm_tsm_split_k_810e" : "ppu0010_bf16_gemm_tsm_810e";
     typename Base::Args baseArgs{
         .launch_info = {bm, bn, bk, wm, wn, 1, stages, "Normal", "Default", name, false},
         .launch_args = {tileOrder == 1 ? dim3(ceil_div(m, bm), ceil_div(n, bn), groups) :
@@ -1434,7 +1434,7 @@ static void bf16_gemm_tsm_810e(const torch::Tensor& a, const torch::Tensor& b, c
     typename Reduce::Args args{Reduce::launch_args(count),
                               {partial.data_ptr<float>(), d.data_ptr(), count}, splits};
     auto code = Reduce::generate(args);
-    auto runtime = compiler->build("bf16_gemm_split_k_reduce_810e", code);
+    auto runtime = compiler->build("ppu0010_bf16_gemm_split_k_reduce_810e", code);
     Reduce::launch(runtime, args);
 }
 
@@ -1562,7 +1562,7 @@ public:
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu0010_bf16_gemm_cutlass3.cuh>
 static_assert(sizeof(deep_gemm::BF16GemmEpilogueParams) == {});
-extern "C" __global__ void bf16_gemm_epilogue(deep_gemm::BF16GemmEpilogueParams p) {{
+extern "C" __global__ void ppu0010_bf16_gemm_epilogue(deep_gemm::BF16GemmEpilogueParams p) {{
     deep_gemm::bf16_gemm_epilogue_impl<{}, {}, {}>(p);
 }}
 )", sizeof(Params), args.fp32 ? "float" : "__ppu_bfloat16",
@@ -1606,7 +1606,7 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
         {product, c ? c->data_ptr() : nullptr, d.data_ptr(), d.numel(), d.size(1), c ? c->stride(0) : 0},
         d.scalar_type() == torch::kFloat};
     const auto code = BF16GemmEpilogueRuntime::generate(args);
-    const auto runtime = compiler->build("bf16_gemm_epilogue", code);
+    const auto runtime = compiler->build("ppu0010_bf16_gemm_epilogue", code);
     BF16GemmEpilogueRuntime::launch(runtime, args);
     record_bf16_output_write(d);
     if (get_env<int>("show_log"))
@@ -1637,7 +1637,7 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
     using Runtime = BF16BufferedOutputRuntime;
     Runtime::Args args{};
     args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
-        "bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
+        "ppu0015_bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
     args.kernel_params.problem_shape = {m,n,k,1};
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;

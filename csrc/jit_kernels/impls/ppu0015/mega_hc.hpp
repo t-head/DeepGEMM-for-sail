@@ -22,7 +22,7 @@
 
 namespace deep_gemm::hc {
 
-class MegaHcRuntime final : public LaunchRuntime<MegaHcRuntime> {
+class PPU0015_MegaHcRuntime final : public LaunchRuntime<PPU0015_MegaHcRuntime> {
 public:
     struct Kernel {
         const char* name;
@@ -38,7 +38,7 @@ public:
     };
 
     static std::string generate_impl(const Kernel& k) {
-        const auto bounds = std::string_view(k.name) == "ppu_mega_hc_up_mix" ? std::string{}
+        const auto bounds = std::string_view(k.name) == "ppu0015_mega_hc_up_mix" ? std::string{}
             : fmt::format("__launch_bounds__({}, {})", k.launch_args.block_dim.x, k.cooperative ? 3 : 1);
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu0015_mega_hc.cuh>
@@ -72,14 +72,14 @@ struct Step {
     bool cooperative;
 
     void run(const Args& a) const {
-        MegaHcRuntime::launch(runtime, MegaHcRuntime::Launch{launch_args, a, cooperative});
+        PPU0015_MegaHcRuntime::launch(runtime, PPU0015_MegaHcRuntime::Launch{launch_args, a, cooperative});
     }
 };
 
 inline Step prepare(const char* name, const std::string& call, dim3 grid, int threads, bool coop = false) {
     static auto compiler = LazyInit<HGCCCompiler>([] { return std::make_shared<HGCCCompiler>(); });
-    MegaHcRuntime::Kernel k{name, call, {grid, dim3(threads), 0}, coop};
-    auto runtime = compiler->build(name, MegaHcRuntime::generate(k));
+    PPU0015_MegaHcRuntime::Kernel k{name, call, {grid, dim3(threads), 0}, coop};
+    auto runtime = compiler->build(name, PPU0015_MegaHcRuntime::generate(k));
     if (coop) {
         // The grid waits on its own producers. Verify the selected kernel
         // can make progress before its first launch, including graph capture.
@@ -108,7 +108,7 @@ inline Prepared prepare_plan(const Plan& plan, int m, int h) {
     if (plan.decode()) {
         const int rows = plan.rows;
         const bool full_tile = rows == m && (plan.pipeline || rows == 128);
-        steps.push_back(prepare("ppu_mega_hc_decode", fmt::format(
+        steps.push_back(prepare("ppu0015_mega_hc_decode", fmt::format(
             "decode<{},{},{},{},{},{},{}>(args)", h, rows, plan.splits, plan.stagger,
             plan.pipeline, full_tile, plan.cache_norm), kDecodeBlocks, plan.decode_threads(), true));
         return result;
@@ -119,16 +119,16 @@ inline Prepared prepare_plan(const Plan& plan, int m, int h) {
     const auto norm_call = fmt::format("prefill_norm<{},{},{},{},{}>(args)", h, plan.norm_warps / groups,
                                        groups, plan.branches_per_group, plan.cache_norm);
     for (auto [count, tile] : plan.chunks) {
-        steps.push_back(prepare("ppu_mega_hc_norm", norm_call, 4 * count / branches, threads));
+        steps.push_back(prepare("ppu0015_mega_hc_norm", norm_call, 4 * count / branches, threads));
         const auto [bm, bn, wm, wn] = down_tile(h, m, tile);
-        steps.push_back(prepare("ppu_mega_hc_down", fmt::format(
+        steps.push_back(prepare("ppu0015_mega_hc_down", fmt::format(
             "split_down<{},{},{},{},{}>(args,{},{})", bm, bn, wm, wn, plan.splits > 1, n, 4 * h),
             dim3(ceil_div(count, bm), ceil_div(n, bn), plan.splits), (bm / wm) * (bn / wn) * 32));
     }
-    steps.push_back(prepare("ppu_mega_hc_act", fmt::format("reduce_act<{}>(args)", n),
+    steps.push_back(prepare("ppu0015_mega_hc_act", fmt::format("reduce_act<{}>(args)", n),
                             ceil_div(m * n / 4, 256), 256));
     const int bm = plan.up_rows;
-    steps.push_back(prepare("ppu_mega_hc_up_mix", fmt::format("prefill_up_mix<{},{},{},{},{}>(args)",
+    steps.push_back(prepare("ppu0015_mega_hc_up_mix", fmt::format("prefill_up_mix<{},{},{},{},{}>(args)",
                             h, bm, plan.stagger, m % bm != 0, plan.pair_up_rows),
                             ceil_div(m, bm) * (h / 32), 256));
     return result;

@@ -180,7 +180,7 @@ static void launch_sparse_mqa_logits_metadata(const torch::Tensor& metadata, tor
     const uint32_t num_max_blocks_cap = get_num_sparse_blocks_bucket(num_max_sparse_blocks);
     // Dynamic smem: the packed merge output (2 × Cap words)
     const int smem_size = static_cast<int>(2 * num_max_blocks_cap * sizeof(uint32_t));
-    const auto kernel_name = "sparse_mqa_logits_metadata";
+    const auto kernel_name = "ppu0010_sparse_mqa_logits_metadata";
     // Small grids have too few query pairs to occupy the device. Split
     // each sorted merge among more threads. For larger grids, reuse the
     // producers across rows to reduce contention on the reservation counter.
@@ -326,7 +326,7 @@ static void launch_fp4_sparse_mqa_logits_impl(
         .warp_kv = kSplitKV * kBlockQ / kNumWarpsPerCTAPPU0015,
         .num_q_stages = kQStages, .num_kv_stages = kKVStages};
     const int smem_size = deep_gemm_mqa_common::get_smem_config(config, 64, 1, 2, true);
-    const auto kernel_name = "attention_sparse_mqa_logits_fp4";
+    const auto kernel_name = "ppu0015_attention_sparse_mqa_logits_fp4";
     const uint32_t page_stride = is_paged ? static_cast<uint32_t>(kv_cache.stride(0)) : 0;
 
     auto args = typename SparseMqaLogitsFP4Runtime::Args{
@@ -489,7 +489,7 @@ static void launch_int8_sparse_mqa_logits_impl(
     const uint32_t num_slots = get_num_sparse_slots();
     const int smem_size = deep_gemm_mqa_common::get_smem_config(config, 128, 1, 2, false) +
                           8 * get_num_sparse_kv_split_bytes(sparse_block_kv);
-    const auto kernel_name = "attention_sparse_mqa_logits_int8";
+    const auto kernel_name = "ppu0010_attention_sparse_mqa_logits_int8";
     const uint32_t page_kv = is_paged ? static_cast<uint32_t>(kv_cache.size(1)) : 0;
     const uint32_t page_stride = is_paged ? static_cast<uint32_t>(kv_cache.stride(0)) : 0;
     auto args = SparseMqaLogitsINT8Runtime::Args{

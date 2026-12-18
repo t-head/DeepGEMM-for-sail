@@ -290,7 +290,7 @@ struct MegaMoEFp8Fp4Gemm1Kernel {
 };
 
 template <typename Builder>
-__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm89_fp8_fp4_mega_moe_l1(
+__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void ppu0015_fp8_fp4_mega_moe_l1(
     layout::SymBuffer<> sb, int tokens, const uint8_t* w, const uint8_t* s, float inv, const uint8_t* rw,
     const uint8_t* rs, float rinv, int masters, __ppu_bfloat16* out, float limit, float alpha,
     float situ_beta, float situ_linear_beta, uint4* gemm2_block_info) {
@@ -436,7 +436,7 @@ __device__ __forceinline__ void w4a8_fused_reduce(const void* buf, int capacity,
 }
 
 template <typename Builder, int FusedTopK = 0, int ReduceSplits = 1, int ReduceGroupThreads = 0>
-__global__ __launch_bounds__(Builder::kNumThreads) void sm89_fp8_fp4_mega_moe_l2(
+__global__ __launch_bounds__(Builder::kNumThreads) void ppu0015_fp8_fp4_mega_moe_l2(
     const cutlass::float_e4m3_t* a, const float* a_scale, const uint8_t* w, const uint8_t* s, float inv,
     const uint8_t* rw, const uint8_t* rs, float rinv, int masters, int32_t* rows, const int32_t* valid,
     const int64_t* routes, __ppu_bfloat16* output, const int64_t* offsets, int capacity, int pool, int self_rank, mega_moe::FusedReduceParams reduce) {

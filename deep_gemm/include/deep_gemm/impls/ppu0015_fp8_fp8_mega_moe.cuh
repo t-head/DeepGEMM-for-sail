@@ -43,7 +43,7 @@ struct MegaMoEFp8ChannelwiseGemm1Kernel {
 };
 
 template <typename Builder>
-__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm89_fp8_channelwise_mega_moe_l1(
+__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void ppu0015_fp8_channelwise_mega_moe_l1(
     layout::SymBuffer<> sb, int rank_idx, int num_tokens, __hg_fp8_e4m3* gemm1_weight, float* gemm1_weight_scale,
     __hg_fp8_e4m3* gemm1_weight_replicas, float* gemm1_weight_scale_replicas, int num_master_experts,
     __ppu_bfloat16* swiglu_output, float activation_clamp, float activation_alpha, float situ_beta, float situ_linear_beta, uint4* gemm2_block_info) {
@@ -88,7 +88,7 @@ struct MegaMoEFp8ChannelwiseGemm2Kernel {
 template <typename Builder>
 __global__
 __launch_bounds__(Builder::kNumThreads,
-                  Builder::kMinBlocks) void sm89_fp8_fp8_mega_moe_l2(typename Builder::Kernel::Params params) {
+                  Builder::kMinBlocks) void ppu0015_fp8_fp8_mega_moe_l2(typename Builder::Kernel::Params params) {
     using Kernel = typename Builder::Kernel;
     extern __shared__ char smem[];
     Kernel op;

@@ -40,7 +40,7 @@ CUTLASS_DEVICE void pre_dispatch_kernel_device(
 namespace deep_gemm::mega_moe::w4a16 {
 
 template <int Hidden, int TopK, int Threads, typename TopkIndex>
-__global__ __launch_bounds__(Threads) void sm89_bf16_fp4_mega_moe_pre_dispatch(
+__global__ __launch_bounds__(Threads) void ppu0015_bf16_fp4_mega_moe_pre_dispatch(
     const __ppu_bfloat16* hidden_states, const TopkIndex* topk_ids, const float* topk_weights,
     __ppu_bfloat16* staged_tokens, int64_t* staged_topk_idx, float* staged_topk_weights, int num_tokens,
     int capacity, int token_blocks, int vector_size) {

@@ -98,7 +98,7 @@ test_core.py options:
   --func {DenseGemm,GroupedContiguous,GroupedMasked,DenseGemm}  target test func
 # Routed MoE correctness and performance tests
 
-MegaMoE supports INT8 on SM80 (ZW810E) and W4A4 on SM89 (ZW-M890P).
+MegaMoE supports INT8 on PPU 1.0 (ZW810E) and W4A4 on PPU 1.5 (ZW-M890P).
 `test_mega_moe.py` contains public-entry correctness and regression tests;
 `bench_mega_moe.py` contains full-pipeline timing and optional W4A4 DeepEP comparisons.
 The benchmark reuses the correctness runner's case table and input/reference

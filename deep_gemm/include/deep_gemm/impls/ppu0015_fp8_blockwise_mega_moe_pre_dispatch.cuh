@@ -48,7 +48,7 @@ __global__ __launch_bounds__(kThreads) void pre_dispatch_kernel(
 namespace deep_gemm::mega_moe::fp8_blockwise {
 
 template <int Hidden, int TopK, typename TopkIndex>
-__global__ __launch_bounds__(256, 1) void sm89_fp8_blockwise_mega_moe_pre_dispatch(
+__global__ __launch_bounds__(256, 1) void ppu0015_fp8_blockwise_mega_moe_pre_dispatch(
     __ppu_bfloat16* hidden_states, const TopkIndex* topk_ids, float* topk_weights, __hg_fp8_e4m3* input_token,
     float* input_scale, int64_t* input_topk_idx, float* input_topk_weights, int num_tokens, int capacity) {
     if (blockIdx.x >= num_tokens) {

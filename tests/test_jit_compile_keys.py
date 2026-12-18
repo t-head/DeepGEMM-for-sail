@@ -92,7 +92,7 @@ int dynamic_checks(const typename Runtime::Args& args) {
 
 template <typename Output, bool WithC = false>
 int bf16_checks() {
-    using Runtime = DenseBF16GemmCuteFreeRuntimeT<Output, WithC>;
+    using Runtime = PPU0015_DenseBF16GemmCuteFreeRuntimeT<Output, WithC>;
     auto args = dense_args<Runtime>();
     args.launch_info.warp_k = 64;
     int count = tile_checks<Runtime>(args) + dynamic_checks<Runtime>(args);
@@ -141,7 +141,7 @@ int bf16_checks() {
 
 template <typename Output>
 int dual_b_checks() {
-    using Runtime = DenseBf16xFp32GemmCuteFreeRuntimeT<Output>;
+    using Runtime = PPU0015_DenseBf16xFp32GemmCuteFreeRuntimeT<Output>;
     typename Runtime::Args args{};
     auto& i = args.launch_info;
     i.block_m = 128; i.block_n = 128; i.block_k = 64;
@@ -289,7 +289,7 @@ int dual_b_lut_checks(std::vector<std::string>* sources = nullptr) {
             throw std::runtime_error("LUT backend eligibility mismatch");
         ++count;
         auto check_codegen = [&](auto output) {
-            using Runtime = DenseBf16xFp32GemmCuteFreeRuntimeT<decltype(output)>;
+            using Runtime = PPU0015_DenseBf16xFp32GemmCuteFreeRuntimeT<decltype(output)>;
             typename Runtime::Args args{};
             args.launch_info = {cfg->bm,cfg->bn,cfg->bk,cfg->wm,cfg->wn,cfg->wk,cfg->stages,
                 "Normal","test_dual_b_lut",cfg->has(EarlyG2S),cfg->has(MmaS2ROverlap),
@@ -321,7 +321,7 @@ int dual_b_lut_checks(std::vector<std::string>* sources = nullptr) {
 }
 
 int int8_checks() {
-    using Runtime = DenseINT8GemmCutlass3Runtime;
+    using Runtime = PPU0015_DenseINT8GemmCutlass3Runtime;
     auto args = dense_args<Runtime>();
     args.type_info = "int8_t"; args.launch_info.warp_k = 64;
     int count = tile_checks<Runtime>(args) + dynamic_checks<Runtime>(args);
@@ -373,7 +373,7 @@ int fp8_cute_free_checks() {
     const auto src = Runtime::generate_impl(args);
     if (src.find(kIsBatched ? "true, true>;" : "true, false>;") == std::string::npos)
         throw std::runtime_error("unexpected kIsBatched template instantiation in FP8 CuteFree codegen");
-    if (src.find(kIsBatched ? "void batch_fp8_dense_gemm_cute_free(" : "void fp8_dense_gemm_cute_free(") == std::string::npos)
+    if (src.find(kIsBatched ? "void ppu0015_batch_fp8_dense_gemm_cute_free(" : "void ppu0015_fp8_dense_gemm_cute_free(") == std::string::npos)
         throw std::runtime_error("FP8 CuteFree kernel name must preserve gemm naming convention");
     ++count;
 
@@ -413,7 +413,7 @@ int fp8_cute_free_checks() {
 }
 
 int fp8_checks() {
-    using Runtime = FP8GemmRuntime;
+    using Runtime = PPU0015_FP8GemmRuntime;
     auto args = dense_args<Runtime>();
     args.launch_info.num_groups = 1;
     args.launch_info.kernel_strategy = "Default";
@@ -435,7 +435,7 @@ int fp8_checks() {
 }
 
 int fp4_checks() {
-    using Runtime = FP4GemmRuntime;
+    using Runtime = PPU0015_FP4GemmRuntime;
     Runtime::Args args{};
     auto& info = args.launch_info;
     info.block_m = 128; info.block_n = 128; info.block_k = 64;
@@ -468,7 +468,7 @@ int fp4_checks() {
 }
 
 int gemv_checks() {
-    using Runtime = DenseGemvRuntime;
+    using Runtime = PPU0010_DenseGemvRuntime;
     int count = 0;
     for (int m : {1, 2}) {
         Runtime::Args args{};
@@ -506,7 +506,7 @@ int gemv_checks() {
 // The 810E runtimes use generated source as their JIT cache key.
 void bf16_notsm_810e_checks() {
     using Element = cutlass::bfloat16_t;
-    using Standard = BF16GemmCutlass3RuntimeT<Element>;
+    using Standard = PPU0010_BF16GemmCutlass3RuntimeT<Element>;
     using Custom = BF16GemmTsmRuntime810ET<Element, false>;
     using SplitK = BF16GemmTsmRuntime810ET<float, true>;
     using Direct = BF16GemmDirectRuntime810ET<Element>;
@@ -521,7 +521,7 @@ void bf16_notsm_810e_checks() {
     };
 
     const auto make_args = [](auto* storage) {
-        using Runtime = BF16GemmCutlass3RuntimeT<std::remove_pointer_t<decltype(storage)>>;
+        using Runtime = PPU0010_BF16GemmCutlass3RuntimeT<std::remove_pointer_t<decltype(storage)>>;
         typename Runtime::Args args{.kernel_params = {.with_tsm = {}}};
         args.launch_info = {64, 128, 32, 32, 32, 1, 2, "Normal", "Default", "test_notsm_810e", false};
         auto& params = args.kernel_params.with_tsm;

@@ -34,7 +34,7 @@ public:
 #include <deep_gemm/impls/ppu_v41f_qkv_lora.cuh>
 static_assert(sizeof(deep_gemm::experimental::V41fQkvRowsArgs) == {});
 extern "C" __global__ __launch_bounds__({})
-void ppu_v41f_qkv_rows(deep_gemm::experimental::V41fQkvRowsArgs args) {{
+void ppu0015_v41f_qkv_rows(deep_gemm::experimental::V41fQkvRowsArgs args) {{
     deep_gemm::experimental::v41f_qkv_rows<{}>(args);
 }}
 )", sizeof(V41fQkvRowsArgs), threads, use_fp32_rows);
@@ -81,7 +81,7 @@ inline void launch_v41f_qkv_rows(const V41fQkvRowsArgs& rows, bool use_fp32_rows
     const V41fQkvRowsRuntime::Args args{
         {dim3(ceil_div<int64_t>(rows.m, kRowsPerCTA)), dim3(kThreads), 0}, rows, use_fp32_rows,
     };
-    const auto& runtime = compiler->build_cached<V41fQkvRowsRuntime>("ppu_v41f_qkv_rows", args);
+    const auto& runtime = compiler->build_cached<V41fQkvRowsRuntime>("ppu0015_v41f_qkv_rows", args);
     if (get_env<int>("show_log", 0))
         log_v41f_row_launch("standalone rows", runtime->kernel, args.launch_args);
     V41fQkvRowsRuntime::launch(runtime, args);
@@ -136,7 +136,7 @@ namespace sail {{ namespace cooperative_groups = ::cooperative_groups; }}
 #include <deep_gemm/impls/ppu_v41f_qkv_lora.cuh>
 static_assert(sizeof(V41fQkvRowsArgs) == {});
 extern "C" __global__ __launch_bounds__(Projection::MaxThreadsPerBlock, 1)
-void ppu_v41f_projection_rows(V41fProjectionArgs projection, V41fQkvRowsArgs rows) {{
+void ppu0015_v41f_projection_rows(V41fProjectionArgs projection, V41fQkvRowsArgs rows) {{
     extern __shared__ char smem[];
     Projection::run(projection, smem);
     sail::cooperative_groups::this_grid().sync();
@@ -153,7 +153,7 @@ using Occ = GemmOccModel<{}, {}, {}, {}, {}, {}, Projection::SharedStorageSize,
                          8, 8, 32, {}, {}, {}, {}, false, 6>;
 extern "C" __global__
 __launch_bounds__(Projection::MaxThreadsPerBlock, Occ::kMinBlocksPerMultiprocessor)
-void ppu_v41f_projection(V41fProjectionArgs projection) {{
+void ppu0015_v41f_projection(V41fProjectionArgs projection) {{
     extern __shared__ char smem[];
     Projection::run(projection, smem);
 }}
@@ -195,7 +195,7 @@ inline void launch_v41f_projection(
          weight.second.data_ptr<float>(), output.data_ptr(), static_cast<int32_t>(input.first.size(0))},
         rows, plan, static_cast<int>(output.size(1)), static_cast<int>(input.first.size(1)), use_fp32_rows,
     };
-    constexpr const char* name = Cooperative ? "ppu_v41f_projection_rows" : "ppu_v41f_projection";
+    constexpr const char* name = Cooperative ? "ppu0015_v41f_projection_rows" : "ppu0015_v41f_projection";
     const auto& runtime = compiler->build_cached<Runtime>(name, args);
     if (is_compile_only())
         return;

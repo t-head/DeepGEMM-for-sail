@@ -88,8 +88,8 @@ template <MegaMoEPhaseKind Stage, int Ranks>
 class GemmRuntime final : public LaunchRuntime<GemmRuntime<Stage, Ranks>> {
 public:
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
-    static constexpr auto kName = kIsLinear1 ? "megamoe_int8_gemm1" : "megamoe_int8_scatter";
-    static constexpr auto kReduceName = "megamoe_int8_reduce";
+    static constexpr auto kName = kIsLinear1 ? "ppu0010_megamoe_int8_gemm1" : "ppu0010_megamoe_int8_scatter";
+    static constexpr auto kReduceName = "ppu0010_megamoe_int8_reduce";
     static constexpr int kRanks = Ranks;
     using Params = std::conditional_t<kIsLinear1,
         INT8GemmCutlass3Runtime::GemmKernelParamsT<Int8GatedEpilogueParams,
@@ -203,7 +203,7 @@ public:
         const bool warp_rows = a.expected_rows >= int64_t(a.launch_args.grid_dim.x) * (a.launch_args.block_dim.x / 32);
         return fmt::format(R"(
 #include <deep_gemm/impls/activation_quant.cuh>
-extern "C" __global__ __launch_bounds__(256) void megamoe_int8_quant(
+extern "C" __global__ __launch_bounds__(256) void ppu0010_megamoe_int8_quant(
         const __ppu_bfloat16* input, int8_t* output, float* scale,
         const uint32_t* rows) {{
     deep_gemm::int8_quant_activated<{},256,{}>(input, output, scale, rows);
@@ -227,10 +227,10 @@ public:
         return fmt::format(R"(
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #include <deep_gemm/impls/ppu0010_int8_mega_moe_dispatch.cuh>
-using Kernel = deep_gemm::sm80::MegaMoECopyKernel<{},{},{},{},{},{},{},{},{}>;
+using Kernel = deep_gemm::ppu0010::MegaMoECopyKernel<{},{},{},{},{},{},{},{},{}>;
 static_assert(Kernel::SharedStorageSize == {});
 static_assert(sizeof(Kernel::Arguments) == {});
-extern "C" __global__ __launch_bounds__({}) void megamoe_int8_dispatch_copy(
+extern "C" __global__ __launch_bounds__({}) void ppu0010_megamoe_int8_dispatch_copy(
         Kernel::Arguments scheduler) {{
     extern __shared__ char smem[];
     Kernel::run(scheduler, smem);
@@ -341,7 +341,7 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
         compute = active_compiler->build(args.kernel_name, Runtime::generate(args));
         const int blocks = get_kernel_occupancy(compute, threads, args.launch_args.smem_size);
         args.launch_args.grid_dim.x = num_sms * blocks;
-        copy = active_compiler->build("megamoe_int8_dispatch_copy", Int8MegaMoECopyRuntime::generate(copy_args));
+        copy = active_compiler->build("ppu0010_megamoe_int8_dispatch_copy", Int8MegaMoECopyRuntime::generate(copy_args));
         get_kernel_occupancy(copy, copy_threads, smem);
         if (cache_plan)
             plans.push_back({key, context, active_compiler, active_compiler->signature,
@@ -352,7 +352,7 @@ static void launch_int8_split_stage1(typename Runtime::Args& args, int num_sms, 
     const auto info = gemm_profile(args, num_sms);
     mega::log_gemm(compute, args.kernel_name, args.launch_args, info, args.launch_args.grid_dim.x / num_sms);
     if (get_env<int>("show_log", 0))
-        printf("[megamoe_int8_dispatch_copy] grid:%d threads:%d smem:%d compute_grid:%u\n",
+        printf("[ppu0010_megamoe_int8_dispatch_copy] grid:%d threads:%d smem:%d compute_grid:%u\n",
                copy_ctas, copy_threads, smem, args.launch_args.grid_dim.x);
     if (args.split_sync)
         mega::launch_dispatch_prepare<true>({
@@ -462,7 +462,7 @@ static void launch_linear1(
         {dim3(num_sms * 4), dim3(256), 0}, buffers.activated.data(base),
         buffers.l2_acts.data<int8_t>(base), buffers.l2_acts_sf.data<float>(base),
         buffers.expert_base.data<uint32_t>(base) + args.groups};
-    auto kernel = compiler->build("megamoe_int8_quant", Int8MegaMoEQuantRuntime::generate(quantization));
+    auto kernel = compiler->build("ppu0010_megamoe_int8_quant", Int8MegaMoEQuantRuntime::generate(quantization));
     const int vector_grid = device_runtime->get_prop()->multiProcessorCount * 4;
     if (vector_grid > quantization.launch_args.grid_dim.x &&
         quantization.expected_rows >= int64_t(vector_grid) * (quantization.launch_args.block_dim.x / 32))

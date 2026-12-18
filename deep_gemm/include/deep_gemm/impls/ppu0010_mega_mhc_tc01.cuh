@@ -18,7 +18,7 @@ __device__ __forceinline__ float2 tc01_bf16_pair(uint32_t bits) {
 }
 
 template<int H, bool StoreInt8>
-__device__ __forceinline__ void ppu_mega_mhc_tc01_store_norm(Args a, int t, const __ppu_bfloat16* u_buffer,
+__device__ __forceinline__ void ppu0010_mega_mhc_tc01_store_norm(Args a, int t, const __ppu_bfloat16* u_buffer,
                                                             const uint4* norm_weight, float inv) {
     const int tid = threadIdx.x;
     constexpr int kElements = 8, kPacks = H / (128 * kElements);
@@ -80,7 +80,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_store_norm(Args a, int t, cons
 }
 
 template<int H, int S, bool RoundB, int Chunk, bool Shifted, bool StoreInt8>
-__device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
+__device__ __forceinline__ void ppu0010_mega_mhc_tc01_prenorm_device(Args a) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
     static_assert(H%1024==0 && (Chunk==512 || Chunk==1024));
     constexpr bool direct_load = StoreInt8 && Chunk == 1024;
@@ -190,7 +190,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_prenorm_device(Args a) {
     }
     if constexpr(Shifted) {
         __syncthreads();
-        ppu_mega_mhc_tc01_store_norm<H, StoreInt8>(a,t,u_buffer,norm_weight,inv);
+        ppu0010_mega_mhc_tc01_store_norm<H, StoreInt8>(a,t,u_buffer,norm_weight,inv);
     }
     if constexpr(RoundB) {
         auto* rounded=reinterpret_cast<uint32_t*>(a.partials+(int64_t)((a.tokens+63)/64)*S*64*P);
@@ -238,7 +238,7 @@ __device__ __forceinline__ void tc01_store_sinkhorn(Args a, int t, float v, floa
 }
 
 template<int H, int Iters, int W, bool Unroll, bool Shifted, bool DeferSinkhorn = false>
-__device__ __forceinline__ float ppu_mega_mhc_tc01_store_coeff(Args a, int t, float v, float v1, float sq, float* pre_mix) {
+__device__ __forceinline__ float ppu0010_mega_mhc_tc01_store_coeff(Args a, int t, float v, float v1, float sq, float* pre_mix) {
     const int lane=threadIdx.x%W;
     if(Shifted || threadIdx.x<32) {
         if(lane>=24) v=0.f;
@@ -267,7 +267,7 @@ __device__ __forceinline__ float ppu_mega_mhc_tc01_store_coeff(Args a, int t, fl
 }
 
 template<int H,int S,int Iters,bool Shifted,bool StoreInt8>
-__device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
+__device__ __forceinline__ void ppu0010_mega_mhc_tc01_coeff_device(Args a) {
     if constexpr(Shifted) {
         constexpr int W=S<32?16:32;
         const int t=blockIdx.x*(128/W)+threadIdx.x/W,lane=threadIdx.x%W;
@@ -279,7 +279,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
             if(lane<24) v+=p[split*64*P+lane];
             if constexpr(W==16) v1+=p[split*64*P+16+lane%8];
         }
-        ppu_mega_mhc_tc01_store_coeff<H,Iters,W,(S<32),true>(a,t,v,v1,p[24],nullptr);
+        ppu0010_mega_mhc_tc01_store_coeff<H,Iters,W,(S<32),true>(a,t,v,v1,p[24],nullptr);
     } else {
         const int t = blockIdx.x, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
         __shared__ float pre[4], sums[4], inv;
@@ -309,7 +309,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
                     v += p[split * 64 * P + lane];
             residual_sq = p[24];
         }
-        v = ppu_mega_mhc_tc01_store_coeff<H, Iters, 32, false, false, StoreInt8>(a, t, v, 0, residual_sq, pre);
+        v = ppu0010_mega_mhc_tc01_store_coeff<H, Iters, 32, false, false, StoreInt8>(a, t, v, 0, residual_sq, pre);
         float sq = 0;
         #pragma unroll
         for(int i = 0; i < H / (128 * 8); ++i) {
@@ -351,7 +351,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
         }
         __syncthreads();
         if constexpr (StoreInt8) load_norm_weight();
-        ppu_mega_mhc_tc01_store_norm<H, StoreInt8>(a, t, u_buffer, norm_weight, inv);
+        ppu0010_mega_mhc_tc01_store_norm<H, StoreInt8>(a, t, u_buffer, norm_weight, inv);
         if constexpr (StoreInt8)
             if (warp == 0)
                 tc01_store_sinkhorn<Iters, 32, false>(a, t, v, 0);
@@ -359,7 +359,7 @@ __device__ __forceinline__ void ppu_mega_mhc_tc01_coeff_device(Args a) {
 }
 
 template<int H, int S, bool RoundB, int Stages>
-__device__ __forceinline__ void ppu_mega_mhc_tc01_device(Args a) {
+__device__ __forceinline__ void ppu0010_mega_mhc_tc01_device(Args a) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
     constexpr int BM=64, BK=64;
     static_assert(H%BK==0 && S>0 && S<=H/BK);

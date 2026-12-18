@@ -18,7 +18,7 @@ template <class Native> class Bf16GemmRSRuntime final : public LaunchRuntime<Bf1
         Bf16GemmRSPhase phase = Bf16GemmRSPhase::Fused;
     };
     static auto compile_key(const Args &args) {
-        if constexpr (std::is_same_v<Native, DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>>) {
+        if constexpr (std::is_same_v<Native, PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>>) {
             return std::make_tuple(Native::compile_key(args), args.m, args.n, args.k, args.rank, args.world, int(args.phase),
                                    args.launch_args.smem_size, is_ppu1v5_device(), args.plan.shared_packets, args.plan.compact_min_m);
         } else {
@@ -41,7 +41,7 @@ template <class Native> class Bf16GemmRSRuntime final : public LaunchRuntime<Bf1
                Native::generate_impl(args, "deep_gemm/gemm_comm/bf16_gemm_comm.cuh", "gemm_comm::Bf16GemmRS");
     }
     static void launch_impl(const KernelHandle &kernel, const LaunchConfigHandle &config, Args args) {
-        if constexpr (std::is_same_v<Native, DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>>) {
+        if constexpr (std::is_same_v<Native, PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>>) {
             const auto& p = args.kernel_params;
             // Shapes and contiguous strides are compiled into the fused kernel.
             const Bf16GemmRSParams params{p.collective_mainloop_params.ptr_A, p.collective_mainloop_params.ptr_B,
@@ -55,7 +55,7 @@ template <class Native> class Bf16GemmRSRuntime final : public LaunchRuntime<Bf1
 };
 
 // The split path resolves both grids before either kernel can run.
-using Bf16GemmRSCuteFreeRuntime = Bf16GemmRSRuntime<DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>>;
+using Bf16GemmRSCuteFreeRuntime = Bf16GemmRSRuntime<PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>>;
 struct Bf16GemmRSLaunchPlan {
     using Launch = GemmCommLaunchPlan<Bf16GemmRSCuteFreeRuntime>;
     Launch producer;
@@ -70,7 +70,7 @@ inline Bf16GemmRSLaunchPlan resolve_bf16_gemm_rs_launch(Bf16GemmRSCuteFreeRuntim
         producer.phase = Bf16GemmRSPhase::PeerShard;
         auto local = producer;
         local.phase = Bf16GemmRSPhase::LocalShard;
-        local.launch_info.kernel_name = "bf16_gemm_rs_local_gemm";
+        local.launch_info.kernel_name = "ppu0015_bf16_gemm_rs_local_gemm";
         auto local_plan = resolve_gemm_rs_launch<Runtime>(std::move(local), tiles);
         TORCH_CHECK(local_plan.args.launch_args.grid_dim.x > 0, "BF16 local GEMM cannot reside");
         return {resolve_gemm_rs_launch<Runtime>(std::move(producer), tiles), std::move(local_plan)};
@@ -100,7 +100,7 @@ inline auto launch_bf16_gemm_rs(const torch::Tensor &a, const torch::Tensor &b, 
     auto *pb = reinterpret_cast<cutlass::bfloat16_t *>(b.data_ptr<at::BFloat16>());
     auto *pd = reinterpret_cast<cutlass::bfloat16_t *>(out.data_ptr<at::BFloat16>());
     if (is_ppu1v5_device()) {
-        using Native = DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>;
+        using Native = PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>;
         const Native::GemmArguments ga{.mode = cutlass::gemm::GemmUniversalMode::kGemm,
                                        .problem_shape = {m, n, k, 1},
                                        .mainloopargs = {pa, sa, pb, sb},
@@ -109,7 +109,7 @@ inline auto launch_bf16_gemm_rs(const torch::Tensor &a, const torch::Tensor &b, 
                                        .scheduler = {(uint32_t)m, (uint32_t)n, (uint32_t)k, nullptr}};
         const auto plan = get_bf16_gemm_rs_kernel_config(selected, m, n, k, world);
         const Native::Args base{
-            .launch_info = {bm, bn, bk, wm, wn, wk, true, stages, "Normal", "Default", "bf16_gemm_rs", false,
+            .launch_info = {bm, bn, bk, wm, wn, wk, true, stages, "Normal", "Default", "ppu0015_bf16_gemm_rs", false,
                             plan.input_overlap, plan.nonpersistent, plan.b_cache_policy},
             .launch_args = {dim3(sms), dim3(plan.launch.threads), plan.launch.smem_size},
             .kernel_params = Native::to_underlying_arguments_rtc(ga, state.data_ptr())};
@@ -120,7 +120,7 @@ inline auto launch_bf16_gemm_rs(const torch::Tensor &a, const torch::Tensor &b, 
         return inspect_or_launch_gemm_rs<Runtime>(producer, launch, producer.args.plan.shared_packets, wk,
                                                   launch_plan.local ? &*launch_plan.local : nullptr);
     }
-    using Native = BF16GemmCutlass3RuntimeT<cutlass::bfloat16_t>;
+    using Native = PPU0010_BF16GemmCutlass3RuntimeT<cutlass::bfloat16_t>;
     const Native::GemmArguments ga{.mode = cutlass::gemm::GemmUniversalMode::kGemm,
                                    .problem_shape = {m, n, k, 1},
                                    .mainloopargs = {pa, sa, pb, sb},
@@ -129,7 +129,7 @@ inline auto launch_bf16_gemm_rs(const torch::Tensor &a, const torch::Tensor &b, 
                                    .scheduler = {(uint32_t)m, nullptr},
                                    .signal = nullptr};
     const auto [tiles, threads, smem_size] = gemm_rs_tile_resources(config).launch_geometry(m, n);
-    const Native::Args base{.launch_info = {bm, bn, bk, wm, wn, 1, stages, "Normal", "Default", "bf16_gemm_rs", false},
+    const Native::Args base{.launch_info = {bm, bn, bk, wm, wn, 1, stages, "Normal", "Default", "ppu0010_bf16_gemm_rs", false},
                             .launch_args = {dim3(sms), dim3(threads), smem_size},
                             .kernel_params = Native::to_underlying_arguments_rtc(ga, state.data_ptr())};
     using Runtime = Bf16GemmRSRuntime<Native>;

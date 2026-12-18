@@ -331,13 +331,13 @@ static void m_grouped_gemm_a8w8_per_channel_nt_contiguous_impl(
         converted_input_a = lhs.data_ptr<int8_t>();
         converted_input_b = rhs.data_ptr<int8_t>();
         type_info = "int8_t";
-        kernel_name = "int8_grouped_deep_gemm_contiguous";
+        kernel_name = "ppu0010_int8_grouped_deep_gemm_contiguous";
         profile_type = "int8";
     } else {
         converted_input_a = reinterpret_cast<const void*>(lhs.data_ptr<at::Float8_e4m3fn>());
         converted_input_b = reinterpret_cast<const void*>(rhs.data_ptr<at::Float8_e4m3fn>());
         type_info = "cutlass::float_e4m3_t";
-        kernel_name = "fp8_grouped_deep_gemm_contiguous";
+        kernel_name = "ppu0015_fp8_grouped_deep_gemm_contiguous";
         profile_type = "fp8";
     }
 
@@ -498,13 +498,13 @@ static std::pair<int, int> m_grouped_gemm_a8w8_per_channel_nt_masked_impl(
         // A8W4 rhs is raw packed INT4 bytes stored as torch.uint8
         converted_input_b = is_a8w4 ? rhs.data_ptr() : rhs.data_ptr<int8_t>();
         type_info = "int8_t";
-        kernel_name = is_a8w4 ? "a8w4_int8_grouped_deep_gemm_masked" : "int8_grouped_deep_gemm_masked";
+        kernel_name = is_a8w4 ? "ppu0010_a8w4_int8_grouped_deep_gemm_masked" : "ppu0010_int8_grouped_deep_gemm_masked";
         profile_type = is_a8w4 ? "w4a8_int8" : "int8";
     } else {
         converted_input_a = reinterpret_cast<const void*>(lhs.data_ptr<at::Float8_e4m3fn>());
         converted_input_b = reinterpret_cast<const void*>(rhs.data_ptr<at::Float8_e4m3fn>());
         type_info = "cutlass::float_e4m3_t";
-        kernel_name = "fp8_grouped_deep_gemm_masked";
+        kernel_name = "ppu0015_fp8_grouped_deep_gemm_masked";
         profile_type = "fp8";
     }
 
@@ -739,7 +739,7 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
             .stride_cn = 1,
         };
         gemv_args.total_blocks = static_cast<int64_t>(m) * (n / n_per_block);
-        const std::string kernel_name = "a8w4_int8_batched_gemvt_kernel";
+        const std::string kernel_name = "ppu0010_a8w4_int8_batched_gemvt_kernel";
         dim3 grid = static_cast<unsigned>(gemv_args.total_blocks);
         dim3 block = a8w4_gemv_config.block_size;
         auto args = A8W4GemvRuntime::Args{.config = a8w4_gemv_config,
@@ -812,11 +812,11 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
                 return;
             }
             auto args = GemvRuntime::Args{.launch_info = {BlockSize, ThreadPerN, NPerThread, NUM_UNROLL, SWZL_SIZE_M,
-                                                          SMALL_K, "int8_t", "int", "batched_gemvt_kernel"},
+                                                          SMALL_K, "int8_t", "int", "ppu0010_batched_gemvt_kernel"},
                                           .launch_args = {grid, block, 0},
                                           .kernel_params = gemmv_args};
             const auto& code = GemvRuntime::generate(args);
-            const auto& runtime = compiler->build("batched_gemvt_kernel", code);
+            const auto& runtime = compiler->build("ppu0010_batched_gemvt_kernel", code);
             const auto& kernel = runtime->kernel;
             {
                 auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
@@ -860,12 +860,12 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
             dim3 grid = grid_x * grid_y;
             dim3 block = BlockSize;
             auto args = GemvRuntime::Args{.launch_info = {BlockSize, ThreadPerN, NPerThread, NUM_UNROLL, SWZL_SIZE_M,
-                                                          SMALL_K, "int8_t", "int", "batched_gemvt_small_k_kernel"},
+                                                          SMALL_K, "int8_t", "int", "ppu0010_batched_gemvt_small_k_kernel"},
                                           .launch_args = {grid_x * grid_y, block, 0},
                                           .kernel_params = gemmv_args};
 
             const auto& code = GemvRuntime::generate(args);
-            const auto& runtime = compiler->build("batched_gemvt_small_k_kernel", code);
+            const auto& runtime = compiler->build("ppu0010_batched_gemvt_small_k_kernel", code);
             const auto& kernel = runtime->kernel;
             {
                 auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
@@ -968,27 +968,27 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
         // A8W4 rhs is raw packed INT4 bytes stored as torch.uint8
         converted_input_b = is_a8w4 ? rhs.data_ptr() : rhs.data_ptr<int8_t>();
         type_info = "int8_t";
-        kernel_name = is_a8w4 ? "a8w4_int8_grouped_deep_gemm_nopad" : "int8_grouped_deep_gemm_nopad";
+        kernel_name = is_a8w4 ? "ppu0010_a8w4_int8_grouped_deep_gemm_nopad" : "ppu0010_int8_grouped_deep_gemm_nopad";
         profile_type = is_a8w4 ? "w4a8_int8" : "int8";
     } else {
         converted_input_a = reinterpret_cast<const void*>(lhs.data_ptr<at::Float8_e4m3fn>());
         converted_input_b = reinterpret_cast<const void*>(rhs.data_ptr<at::Float8_e4m3fn>());
         type_info = "cutlass::float_e4m3_t";
-        kernel_name = "fp8_grouped_deep_gemm_nopad";
+        kernel_name = "ppu0015_fp8_grouped_deep_gemm_nopad";
         profile_type = "fp8";
     }
 
     bool kIsNoPadPreprocessLayout = kNumGroups >= 128;
     if (kIsNoPadPreprocessLayout) {
         uint32_t block_size = std::max(32, next_power_of_two(kNumGroups));
-        auto compute_block_info_args = ComputeBlockInfoKernelRuntime::Args{
+        auto compute_block_info_args = PPU0010_ComputeBlockInfoKernelRuntime::Args{
             .launch_attr_args = {reinterpret_cast<const uint32_t*>(m_rows_tensor.data_ptr<int32_t>()), kNumGroups,
                                  reinterpret_cast<uint32_t*>(block_m_info.data_ptr<int32_t>())},
             .launch_args = {1, block_size, 0},
         };
-        const auto& code_blockinfo = ComputeBlockInfoKernelRuntime::generate(block_m);
-        const auto& runtime_blockinfo = compiler->build("computeBlockInfoKernel", code_blockinfo);
-        ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
+        const auto& code_blockinfo = PPU0010_ComputeBlockInfoKernelRuntime::generate(block_m);
+        const auto& runtime_blockinfo = compiler->build("ppu0010_computeBlockInfoKernel", code_blockinfo);
+        PPU0010_ComputeBlockInfoKernelRuntime::launch(runtime_blockinfo, compute_block_info_args);
         layout_info = block_m_info.data_ptr<int32_t>();
     }
 

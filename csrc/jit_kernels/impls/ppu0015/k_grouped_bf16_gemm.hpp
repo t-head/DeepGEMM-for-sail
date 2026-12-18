@@ -102,7 +102,7 @@ static void k_grouped_bf16_gemm_tn_contiguous_impl(
     const int block_size = 32 * (block_m / warp_m) * (block_n / warp_n);
     const int smem_size = static_cast<int>(gemm_smem_total_size(
         2, num_stages, block_m, block_n, block_k));
-    const std::string kernel_name = "bf16_k_grouped_gemm";
+    const std::string kernel_name = "ppu0015_bf16_k_grouped_gemm";
 
     auto args = Bf16KGroupedRuntime::Args{
         .launch_info = {m, n, num_groups, block_m, block_n, block_k,

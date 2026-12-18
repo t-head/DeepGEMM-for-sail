@@ -48,7 +48,7 @@ namespace deep_gemm {
 // the host-side GemmKernelParams must stay byte-identical to
 // kernel::GemmBf16xFp32Kernel::Params (the kernel receives it by value).
 template <typename ElementOutput>
-class DenseBf16xFp32GemmCuteFreeRuntimeT final : public LaunchRuntime<DenseBf16xFp32GemmCuteFreeRuntimeT<ElementOutput>> {
+class PPU0015_DenseBf16xFp32GemmCuteFreeRuntimeT final : public LaunchRuntime<PPU0015_DenseBf16xFp32GemmCuteFreeRuntimeT<ElementOutput>> {
 public:
     struct GemmKernelParams {
         cutlass::bfloat16_t const* ptr_A;
@@ -440,7 +440,7 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
     cutlass::bfloat16_t* input_b_low = reinterpret_cast<cutlass::bfloat16_t*>(w_low.data_ptr<at::BFloat16>());
     auto* output = static_cast<ElementOutput*>(out.data_ptr());
 
-    using Runtime = DenseBf16xFp32GemmCuteFreeRuntimeT<ElementOutput>;
+    using Runtime = PPU0015_DenseBf16xFp32GemmCuteFreeRuntimeT<ElementOutput>;
 
     typename Runtime::GemmKernelParams hparams;
     hparams.ptr_A = input_a;
@@ -470,7 +470,7 @@ static void bf16xfp32_gemm_cute_free_impl(const torch::Tensor& lhs, const torch:
     DG_HOST_ASSERT(!exact || (grid.x <= output_tiles && (!exact->has(dual_b::OneTile) || grid.x == output_tiles)));
 
     // Output dtype is part of the JIT cache key (separate kernel name).
-    std::string kernel_name = "bf16xfp32_gemm_cute_free";
+    std::string kernel_name = "ppu0015_bf16xfp32_gemm_cute_free";
     if (std::is_same_v<ElementOutput, float>) kernel_name += "_fp32";
     if (packed_dual_n) kernel_name += "_packed_dual_n";
     if (static_router) kernel_name += "_static_router_m" + std::to_string(m);

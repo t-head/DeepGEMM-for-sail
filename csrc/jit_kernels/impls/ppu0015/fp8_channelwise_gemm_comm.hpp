@@ -10,7 +10,7 @@ class Fp8ChannelwiseGemmRSRuntime final : public LaunchRuntime<Fp8ChannelwiseGem
   public:
     static constexpr const char* DataType = "fp8";
     static constexpr const char* QuantType = "channel";
-    using Native = DenseINT8GemmCutlass3Runtime;
+    using Native = PPU0015_DenseINT8GemmCutlass3Runtime;
     struct Args : Native::Args {
         int m, n, k, rank, world, shared_packets;
         bool whole_owner_tiles;
@@ -36,7 +36,7 @@ class Fp8ChannelwiseGemmRSRuntime final : public LaunchRuntime<Fp8ChannelwiseGem
 inline auto make_channelwise_gemm_args(const std::pair<torch::Tensor, torch::Tensor>& a,
                                        const std::pair<torch::Tensor, torch::Tensor>& b, const torch::Tensor& out,
                                        int m, int sms) {
-    using Native = DenseINT8GemmCutlass3Runtime;
+    using Native = PPU0015_DenseINT8GemmCutlass3Runtime;
     using Stride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
     const int n = b.first.size(0), k = b.first.size(1);
     const auto sa = cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(m, k, 1));
@@ -65,7 +65,7 @@ inline auto launch_channelwise_gemm_rs(const std::pair<torch::Tensor, torch::Ten
     const auto [tiles, threads, smem_size] = kernel_config.launch;
     const auto native_args = make_channelwise_gemm_args(a, b, out, m, sms);
     const Runtime::Args args{
-        {{bm, bn, bk, wm, wn, bk, kernel_config.dense_s2_opt, stages, "Normal", "Default", "fp8_channelwise_gemm_rs", false},
+        {{bm, bn, bk, wm, wn, bk, kernel_config.dense_s2_opt, stages, "Normal", "Default", "ppu0015_fp8_channelwise_gemm_rs", false},
          {dim3(sms), dim3(threads), smem_size},
          Runtime::Native::to_underlying_arguments_rtc(native_args, state.data_ptr()),
          "cutlass::float_e4m3_t"},

@@ -192,7 +192,7 @@ template <uint32_t SHAPE_N_, uint32_t SHAPE_K_,
           uint32_t kNumCopyBlocks_ = 0, uint32_t kKTilesPerFlag_ = 0,
           uint32_t kNumTopK_ = 1,
           uint32_t kGroupSpan = 2>
-struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
+struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
     static constexpr uint32_t SHAPE_N = SHAPE_N_;
     static constexpr uint32_t SHAPE_K = SHAPE_K_;
     static constexpr uint32_t BLOCK_M = BLOCK_M_;
@@ -243,7 +243,7 @@ struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
     }
 
 #if defined(__HGGC__)
-    CUTLASS_DEVICE explicit SM89MegaMoEScheduler(Params const& params_, const int warp_group_id = 0)
+    CUTLASS_DEVICE explicit PPU0015_MegaMoEScheduler(Params const& params_, const int warp_group_id = 0)
         : params(params_), current_iter(warp_group_id) {
         num_aligned_m_blocks = math::ceil_div(params_.shape_m, BLOCK_M);
         if constexpr (kIsFusedDispatch) {
@@ -317,9 +317,9 @@ struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
 template <uint32_t N, uint32_t K, uint32_t BlockM, uint32_t BlockN,
           uint32_t Groups, uint32_t Ranks, uint32_t GroupSpan = 2>
 struct RoutedMegaMoEScheduler
-    : SM89MegaMoEScheduler<N, K, BlockM, BlockN, Groups,
+    : PPU0015_MegaMoEScheduler<N, K, BlockM, BlockN, Groups,
                           MegaMoEPhaseKind::Linear2, Ranks, 0, 0, 1, GroupSpan> {
-    using Base = SM89MegaMoEScheduler<N, K, BlockM, BlockN, Groups,
+    using Base = PPU0015_MegaMoEScheduler<N, K, BlockM, BlockN, Groups,
                                     MegaMoEPhaseKind::Linear2, Ranks, 0, 0, 1, GroupSpan>;
     using Params = typename Base::Params;
     static constexpr GemmType GEMM_TYPE = GemmType::MGroupedNoPad;

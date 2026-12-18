@@ -35,14 +35,14 @@ struct ActivationLaunchArgs {
     QuantMode mode = QuantMode::BF16;
 };
 static const char* activation_kernel_name(const ActivationLaunchArgs& args) {
-    if (args.mode == QuantMode::INT8_CHANNEL) return "activation_and_mul_quant_int8";
+    if (args.mode == QuantMode::INT8_CHANNEL) return "ppu0010_activation_and_mul_quant_int8";
     return args.mode == QuantMode::BF16
-        ? ((args.softcap.mode == ActivationMode::SITU) ? "situ_and_mul" : "silu_and_mul")
+        ? ((args.softcap.mode == ActivationMode::SITU) ? "ppu0010_situ_and_mul" : "ppu0010_silu_and_mul")
         : args.mode == QuantMode::FP8_CHANNEL
-            ? ((args.softcap.mode == ActivationMode::SITU) ? "situ_and_mul_quant_fp8" : "silu_and_mul_quant_fp8")
+            ? ((args.softcap.mode == ActivationMode::SITU) ? "ppu0015_situ_and_mul_quant_fp8" : "ppu0015_silu_and_mul_quant_fp8")
             : args.mode == QuantMode::FP8_BLOCK
-                ? ((args.softcap.mode == ActivationMode::SITU) ? "situ_and_mul_quant_fp8_block" : "silu_and_mul_quant_fp8_block")
-                : ((args.softcap.mode == ActivationMode::SITU) ? "situ_and_mul_quant_mx" : "silu_and_mul_quant_mx");
+                ? ((args.softcap.mode == ActivationMode::SITU) ? "ppu0015_situ_and_mul_quant_fp8_block" : "ppu0015_silu_and_mul_quant_fp8_block")
+                : ((args.softcap.mode == ActivationMode::SITU) ? "ppu0015_situ_and_mul_quant_mx" : "ppu0015_silu_and_mul_quant_mx");
 }
 
 static const char* activation_mode_name(QuantMode mode) {

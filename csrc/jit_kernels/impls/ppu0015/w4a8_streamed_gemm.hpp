@@ -50,7 +50,7 @@ class StreamedGatherRuntime final : public LaunchRuntime<StreamedGatherRuntime> 
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu0015_w4a8_streamed_gemm.cuh>
 extern "C" __global__ __launch_bounds__(256)
-void w4a8_streamed_gather(deep_gemm::w4fa8_streamed::GatherParams p) {{
+void ppu0015_w4a8_streamed_gather(deep_gemm::w4fa8_streamed::GatherParams p) {{
     deep_gemm::w4fa8_streamed::gather_body<{}, deep_gemm::w4fa8_streamed::kBlockM, {}>(p, 0);
 }}
 )",
@@ -79,11 +79,11 @@ class StreamedDecodeRuntime final : public LaunchRuntime<StreamedDecodeRuntime> 
         // Reuse the established FP8 compiler options for this integer-to-FP8 decoder.
         const std::string suffix = a.fuse_gather ? "_fused" : "";
         if (a.empty_flat)
-            return (a.skip_fence ? "w4a8_streamed_decode_nonempty_free" : "w4a8_streamed_decode_nonempty_fenced") +
+            return (a.skip_fence ? "ppu0015_w4a8_streamed_decode_nonempty_free" : "ppu0015_w4a8_streamed_decode_nonempty_fenced") +
                    suffix;
         if (!full_n_fast(a))
-            return "w4a8_streamed_decode" + suffix;
-        return (a.skip_fence ? "fp8_deep_gemm_w4a8_tail_decode_fulln" : "fp8_deep_gemm_w4a8_streamed_decode_fulln") +
+            return "ppu0015_w4a8_streamed_decode" + suffix;
+        return (a.skip_fence ? "ppu0015_fp8_deep_gemm_w4a8_tail_decode_fulln" : "ppu0015_fp8_deep_gemm_w4a8_streamed_decode_fulln") +
                suffix;
     }
     static std::string gather_call(const Args& a) {
@@ -149,7 +149,7 @@ static_assert(offsetof(Params, mainloop) == {}, "streamed mainloop ABI mismatch"
 static_assert(offsetof(Params, epilogue) == {}, "streamed epilogue ABI mismatch");
 static_assert(offsetof(Params, scheduler) == {}, "streamed scheduler ABI mismatch");
 extern "C" __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, 1)
-void fp8_grouped_deep_gemm_w4a8_streamed_core(Params params) {{
+void ppu0015_fp8_grouped_deep_gemm_w4a8_streamed_core(Params params) {{
     extern __shared__ char smem[];
     Kernel{{}}(params, smem);
 }}
@@ -342,7 +342,7 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
             pair.decoder = compiler->build(StreamedDecodeRuntime::kernel_name(pair.decode),
                                            StreamedDecodeRuntime::generate(pair.decode));
             pair.gemm =
-                compiler->build("fp8_grouped_deep_gemm_w4a8_streamed_core", StreamedCoreRuntime::generate(pair.core));
+                compiler->build("ppu0015_fp8_grouped_deep_gemm_w4a8_streamed_core", StreamedCoreRuntime::generate(pair.core));
             construct_launch_config(pair.gemm->kernel, context->compute, core_smem, pair.core.launch_args.grid_dim,
                                     pair.core.launch_args.block_dim);
             int blocks = 0;
@@ -352,7 +352,7 @@ static bool run_streamed(const torch::Tensor& a, const torch::Tensor& a_scale, c
             pair.core.launch_args.grid_dim = dim3(num_sms * blocks);
         }
         if (is_fused && !chunk_gather)
-            next.gather = compiler->build("w4a8_streamed_gather", StreamedGatherRuntime::generate(gather_args));
+            next.gather = compiler->build("ppu0015_w4a8_streamed_gather", StreamedGatherRuntime::generate(gather_args));
         // Publish only a complete plan. Capture never enters a compiler or module loader.
         prepared = context->prepared_plans.emplace(key, std::move(next)).first;
     }

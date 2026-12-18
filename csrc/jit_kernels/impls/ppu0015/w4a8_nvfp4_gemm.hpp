@@ -144,7 +144,7 @@ static void run(GemmType type, int expected_m, const torch::Tensor& a,
     TORCH_CHECK(threads <= 1024, "W4A8 tile has too many threads");
     const LaunchInfo info{c, n, k, groups, group_size, a_scale_group, b_scale_block,
         bool(a_scales), bool(global_scale), bool(b_scales), type,
-        "w4a8_nvfp4",
+        "ppu0015_w4a8_nvfp4",
         smem_size(c, group_size, b_scale_block, a_scale_group, k, fused), threads};
     auto fill = [&](auto& p) {
         p.ptr_a = a.data_ptr(); p.ptr_b = b.data_ptr(); p.ptr_scale = s.data_ptr(); p.ptr_d = out.data_ptr();
@@ -169,13 +169,13 @@ static void run(GemmType type, int expected_m, const torch::Tensor& a,
             scratch = at::empty({needed}, rows.options());
             const auto block_size = std::max(32, int(next_power_of_two(uint32_t(groups))));
             TORCH_CHECK(block_size <= 1024, "W4A8 supports at most 1024 no-pad experts");
-            auto args = ComputeBlockInfoKernelRuntime::Args{
+            auto args = PPU0010_ComputeBlockInfoKernelRuntime::Args{
                 .launch_attr_args = {reinterpret_cast<const uint32_t*>(layout), uint32_t(groups),
                     reinterpret_cast<uint32_t*>(scratch.data_ptr<int32_t>())},
                 .launch_args = {1, block_size, 0}};
-            const auto& code = ComputeBlockInfoKernelRuntime::generate(c.block_m);
-            const auto& rt = compiler->build("computeBlockInfoKernel", code);
-            ComputeBlockInfoKernelRuntime::launch(rt,args);
+            const auto& code = PPU0010_ComputeBlockInfoKernelRuntime::generate(c.block_m);
+            const auto& rt = compiler->build("ppu0010_computeBlockInfoKernel", code);
+            PPU0010_ComputeBlockInfoKernelRuntime::launch(rt,args);
             layout = scratch.data_ptr<int32_t>();
         }
         Arguments<TileSchedulerArguments> p{}; fill(p);

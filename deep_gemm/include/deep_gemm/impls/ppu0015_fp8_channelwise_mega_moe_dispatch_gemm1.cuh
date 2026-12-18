@@ -470,7 +470,7 @@ namespace deep_gemm::mega_moe::fp8_channelwise {
 
 template <int Experts, int Width, int Threads, uint64_t MetadataOffset>
 __global__
-__launch_bounds__(Threads, 1) void sm89_fp8_mega_moe_quantize_local_pool(int64_t sb_base, const __ppu_bfloat16* input,
+__launch_bounds__(Threads, 1) void ppu0015_fp8_mega_moe_quantize_local_pool(int64_t sb_base, const __ppu_bfloat16* input,
                                                                          cutlass::float_e4m3_t* output, float* scales) {
     const auto* metadata = reinterpret_cast<const int32_t*>(sb_base + MetadataOffset);
     mega_moe::fp8_channelwise::fp8_mega_moe_quantize_valid_pool_kernel_device<Experts, (Width * 2) / 2>(metadata, input,

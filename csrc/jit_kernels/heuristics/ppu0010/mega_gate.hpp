@@ -136,7 +136,7 @@ inline MegaGateConfig finish_config(MegaGateConfig config, int tokens, int hidde
     return config;
 }
 
-inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int experts, int num_sms,
+inline MegaGateConfig get_ppu0015_mega_gate_config(int tokens, int hidden, int experts, int num_sms,
         int topk, bool single_producer, const mega_gate_layout::KernelArgs& a,
         mega_gate_layout::ScoreFunc score, bool round_logits_to_bf16) {
     const auto& hw = PpuHwParams::instance();
@@ -621,8 +621,8 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
     return finish();
 }
 
-// SM80 derives routing flags once and keeps the BF16 fallback alongside the selected tile.
-struct Sm80GateLayout {
+// PPU0010 derives routing flags once and keeps the BF16 fallback alongside the selected tile.
+struct PPU0010_GateLayout {
     int tokens, hidden, experts, num_sms, topk;
     const mega_gate_layout::KernelArgs& args;
     mega_gate_layout::ScoreFunc score;
@@ -1089,11 +1089,11 @@ struct Sm80GateLayout {
     }
 };
 
-inline MegaGateConfig get_sm80_mega_gate_config(int tokens, int hidden, int experts, int num_sms,
+inline MegaGateConfig get_ppu0010_mega_gate_config(int tokens, int hidden, int experts, int num_sms,
         int topk, const mega_gate_layout::KernelArgs& a, mega_gate_layout::ScoreFunc score) {
     DG_HOST_ASSERT(tokens > 0 and hidden > 0 and experts > 0 and experts <= mega_gate_layout::kMaxRoutedExperts and num_sms > 0);
     DG_HOST_ASSERT(topk >= 0 and topk <= 32);
-    Sm80GateLayout layout{tokens, hidden, experts, num_sms, topk, a, score};
+    PPU0010_GateLayout layout{tokens, hidden, experts, num_sms, topk, a, score};
     return finish_config<80>(layout.select(), tokens, hidden, experts, num_sms, topk,
                              layout.allow_split_full_scores, layout.deterministic);
 }

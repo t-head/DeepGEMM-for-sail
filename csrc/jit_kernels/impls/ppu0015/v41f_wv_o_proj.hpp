@@ -50,7 +50,7 @@ public:
             return fmt::format(R"(
 #include <deep_gemm/impls/v41f_wv_o_proj.cuh>
 extern "C" __global__ __launch_bounds__({12})
-void v41f_wv_o_proj(int m, const void* x, const float* x_scale,
+void ppu0015_v41f_wv_o_proj(int m, const void* x, const float* x_scale,
                    const void* wv, const float* wv_scale, const void* wo, const float* wo_scale,
                    void* mid_bf16, void* mid_fp8, float* mid_scale, void* y) {{
     extern __shared__ __align__(128) char smem[];
@@ -108,8 +108,8 @@ inline const HGCCCompiler& projection_hgcc() {
 
 inline void launch_projection(ProjectionArgs& args, int cus) {
     const auto kernel = get_env<int>("DG_JIT_USE_HGRTC", 0)
-        ? compiler->build_cached<Runtime>("v41f_wv_o_proj", args)
-        : projection_hgcc().build_cached<Runtime>("v41f_wv_o_proj", args);
+        ? compiler->build_cached<Runtime>("ppu0015_v41f_wv_o_proj", args)
+        : projection_hgcc().build_cached<Runtime>("ppu0015_v41f_wv_o_proj", args);
     const int resident = Runtime::resident_blocks_per_cu(kernel->kernel, args.launch_args);
     TORCH_CHECK(resident > 0, "v41f_wv_o_proj: cooperative grid has no resident blocks");
     const auto& plan = args.plan;

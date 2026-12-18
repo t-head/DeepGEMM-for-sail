@@ -184,7 +184,7 @@ struct MegaMoEBf16Fp4Gemm1Kernel {
 };
 
 template <typename Builder>
-__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void sm89_bf16_fp4_mega_moe_l1(
+__global__ __launch_bounds__(Builder::kNumThreads, Builder::kMinBlocks) void ppu0015_bf16_fp4_mega_moe_l1(
     layout::SymBuffer<> sb, int rank_idx, int num_tokens, uint8_t* rhs, uint8_t* rhs_scales, uint8_t* rhs_replicas,
     uint8_t* rhs_replica_scales, int num_master_experts, __ppu_bfloat16* activated, float situ_beta,
     float situ_linear_beta) {
@@ -216,7 +216,7 @@ struct MegaMoEBf16Fp4Gemm2Kernel {
 template <typename Builder>
 __global__
 __launch_bounds__(Builder::kNumThreads,
-                  Builder::kMinBlocks) void sm89_bf16_fp4_mega_moe_l2(typename Builder::Kernel::Params params) {
+                  Builder::kMinBlocks) void ppu0015_bf16_fp4_mega_moe_l2(typename Builder::Kernel::Params params) {
     using Kernel = typename Builder::Kernel;
     extern __shared__ char smem[];
     Kernel op;

@@ -126,7 +126,7 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_fused_impl(
     // Static kernel name (sibling-runtime convention) — the JIT cache key already
     // contains the full generated-code digest, so per-config cache entries are
     // automatic.
-    const std::string kernel_name = "bf16_fused_moe_gemm";
+    const std::string kernel_name = "ppu0010_bf16_fused_moe_gemm";
 
     // Build args
     auto args = Bf16FusedMoeRuntime::Args{
@@ -453,7 +453,7 @@ static void m_grouped_gemm_perchannel_nt_fused_impl(
     // into the generated code, so the code digest in the JIT cache key already
     // distinguishes them. Deliberately dtype-neutral — must not contain "fp8",
     // which the compiler matches by name substring for warp-interleaving flags.
-    const std::string kernel_name = "a8w8_fused_moe_gemm";
+    const std::string kernel_name = "ppu0010_a8w8_fused_moe_gemm";
 
     // Build args (designated initializers cannot name base-class members, so
     // QuantGemmArgs is filled member-by-member)
@@ -551,7 +551,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     const int smem_size = deep_gemm_fp4_common::get_fused_smem_size_fp4(
         num_stages, block_m, block_n, block_k, enable_act_and_quant_fusing);
 
-    const std::string kernel_name = "fp4_fused_moe_gemm";
+    const std::string kernel_name = "ppu0015_fp4_fused_moe_gemm";
     Fp4QuantGemmArgs kernel_params{};
     kernel_params.a_ptr = lhs.data_ptr();
     kernel_params.b_ptr = rhs.data_ptr();
@@ -666,7 +666,7 @@ static void m_grouped_gemm_blkwise_nt_fused_impl(
     // baked into the generated code (hence into the JIT cache-key digest). Still
     // contains the "fp8_deep_gemm" substring so the C++ JIT compiler selects the
     // warp-interleaving flags (compiler matches the 'gemm_fp8' name pattern).
-    const std::string kernel_name = "fp8_deep_gemm_fused_moe_blkwise";
+    const std::string kernel_name = "ppu0015_fp8_deep_gemm_fused_moe_blkwise";
 
     // Build args (designated initializers cannot name base-class members, so
     // QuantGemmArgs is filled member-by-member)

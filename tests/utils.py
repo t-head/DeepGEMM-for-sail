@@ -65,7 +65,7 @@ class MajorTypeAB(Enum):
 def get_arch_version() -> int:
     # Compute capability as a single comparable integer (major * 10 + minor):
     # PPU1.0 (ZW810E) reports 8.0 -> 80, PPU1.5 (ZW890) reports 8.9 -> 89.
-    # Usage: `get_arch_version() >= 89` means "PPU1.5 (sm_89) or later".
+    # Usage: `get_arch_version() >= 89` means "PPU1.5 or later".
     major, minor = torch.cuda.get_device_capability()
     return major * 10 + minor
 
@@ -1033,7 +1033,7 @@ def read_cycle_from_nculog(filename, include_nvfp4_decode=False):
         op = kernel_list[i]
         cycle = cycles_list[i]
         op_cycles[op] = cycle
-        # The C++ JIT names its kernels by dtype tag (e.g. `attention_mqa_logits_int8`), so
+        # The C++ JIT names its kernels by dtype tag (e.g. `ppu0010_attention_mqa_logits_int8`), so
         # include attention and MHC kernels in the totals. Metadata scheduling kernels are
         # reported in `op_cycles` but excluded from the totals.
         is_nvfp4_kernel = include_nvfp4_decode and any(
@@ -1066,7 +1066,7 @@ def clean_casename(name):
 
 def run_cycle_on_device(cases, output_file, dev="gpu", mode="metrics", gpu_id="0"):
     # Kernel filter for the PPU profiler. `attention_` is needed because the C++ JIT emits
-    # `attention_mqa_logits_*` / `attention_paged_mqa_logits_*`, which match none of the other terms.
+    # `ppu00*_attention_mqa_logits_*` / `ppu00*_attention_paged_mqa_logits_*`, which match none of the other terms.
     # Without it the profiler silently reports 0 for these attention kernels.
     ppu_kernel_name = "--kernel-name 'regex:Kernel|device_kernel|batched_gemvt*|gemm*|attention_|mhc|w4a8_nvfp4|dequantize_nvfp4_fp8'"
     output_lines = list()

@@ -81,7 +81,7 @@ using Builder = deep_gemm::MegaMoEFp8Fp4Gemm1Kernel<
     {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
 static_assert(Builder::shared_memory_bytes() == {}, "MegaMoE shared storage size differs from host");
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_fp8_fp4_mega_moe_l1<Builder>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_fp8_fp4_mega_moe_l1<Builder>);
 }}
 )",
                 int(c.fast_math), dispatch.block_m, tile.block_n, dispatch.token_bytes, tile.warp_m, tile.warp_n,
@@ -106,7 +106,7 @@ using Builder = deep_gemm::MegaMoEFp8Fp4Gemm2Kernel<{}, {}, {}, {}, {}, {}, {}, 
 using Kernel = typename Builder::Kernel;
 static_assert(Builder::shared_memory_bytes() == {}, "MegaMoE shared storage size differs from host");
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::sm89_fp8_fp4_mega_moe_l2<Builder, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0015_fp8_fp4_mega_moe_l2<Builder, {}, {}, {}>);
 }}
 )",
                 c.n, c.k, c.block_m, c.block_n, c.warp_m, c.warp_n, c.num_groups, c.num_stages,

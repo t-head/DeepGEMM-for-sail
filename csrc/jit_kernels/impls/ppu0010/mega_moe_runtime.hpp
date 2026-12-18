@@ -18,7 +18,7 @@ namespace deep_gemm::mega {
 
 class MegaMoESyncRuntime final : public LaunchRuntime<MegaMoESyncRuntime> {
 public:
-    static constexpr const char* kName = "mega_moe_scatter_sync";
+    static constexpr const char* kName = "ppu0010_mega_moe_scatter_sync";
     struct Args {
         int num_ranks;
         LaunchArgs launch_args;
@@ -29,7 +29,7 @@ public:
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu0010_mega_moe_sync.cuh>
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_scatter_sync<{}>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0010_mega_moe_scatter_sync<{}>);
 }}
 )", args.num_ranks);
     }
@@ -129,7 +129,7 @@ inline int get_kernel_occupancy(const std::shared_ptr<KernelRuntime>& runtime,
 template <bool Int8>
 class MegaMoEDispatchPrepareRuntime final : public LaunchRuntime<MegaMoEDispatchPrepareRuntime<Int8>> {
 public:
-    static constexpr const char* kName = "mega_moe_dispatch_sync";
+    static constexpr const char* kName = "ppu0010_mega_moe_dispatch_sync";
     using SchedulerArguments = sched::MegaMoESchedulerArgumentsT<std::conditional_t<Int8, float, uint16_t>>;
     struct Args {
         int hidden, intermediate, block_m, groups, ranks, topk;
@@ -144,7 +144,7 @@ public:
 #include <deep_gemm/impls/mega_moe_dispatch.cuh>
 using Kernel = deep_gemm::MegaMoEDispatchPrepare<{},{},{},{},{},{},{},{},{},static_cast<deep_gemm::Stage1RoutePolicy>({})>;
 static_assert(sizeof(Kernel::Arguments) == {});
-extern "C" __global__ __launch_bounds__({}) void mega_moe_dispatch_sync(
+extern "C" __global__ __launch_bounds__({}) void ppu0010_mega_moe_dispatch_sync(
         Kernel::Arguments scheduler, uint32_t num_compute_ctas) {{
     extern __shared__ char smem[];
     Kernel::run(scheduler, smem, num_compute_ctas);
@@ -171,7 +171,7 @@ static void launch_dispatch_prepare(typename MegaMoEDispatchPrepareRuntime<Int8>
 template <bool Int8>
 class MegaMoEPreDispatchRuntime final : public LaunchRuntime<MegaMoEPreDispatchRuntime<Int8>> {
 public:
-    static constexpr const char* kName = "mega_moe_pre_dispatch";
+    static constexpr const char* kName = "ppu0010_mega_moe_pre_dispatch";
     struct Args {
         int hidden, num_topk, num_experts;
         LaunchArgs launch_args;
@@ -190,7 +190,7 @@ public:
 #include <deep_gemm/impls/ppu0010_mega_moe_pre_dispatch.cuh>
 using TopkIdx = {};
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_pre_dispatch<{}, {}, {}, {}, TopkIdx, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::ppu0010_mega_moe_pre_dispatch<{}, {}, {}, {}, TopkIdx, {}, {}>);
 }}
 )", args.topk_idx.scalar_type() == torch::kInt32 ? "int32_t" : "int64_t", Int8,
     args.hidden, args.num_topk, args.num_experts, is_bf16x8_aligned(args.hidden_states), args.launch_args.block_dim.x);
