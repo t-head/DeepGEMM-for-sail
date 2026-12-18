@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <tuple>
 #include <vector>
@@ -50,6 +51,12 @@ inline bool int8_adaptive_enabled(int m, int n, int k) {
 static constexpr int SMEM_SIZE           = 256 * 1024;
 static constexpr int BASE_BLOCK_K        = 64;
 static constexpr int MAX_BLOCK_K         = 512;
+static constexpr std::array<int, 8> WARP_N_CANDIDATES = {16, 32, 48, 64, 80, 96, 112, 128};
+
+// A transposed BF16 operand uses one 64-byte plane or complete 128-byte planes.
+inline bool supports_bf16_swizzle(int width) {
+    return width == 32 || width % 64 == 0;
+}
 
 static constexpr int WE_PER_CU           = 8;
 // Hardware warp limits: a CU hosts at most 64 resident warps, while a single
@@ -245,83 +252,66 @@ struct MemBoundResult {
 };
 
 inline MemBoundResult select_tile_memory_bound(int cutlass_n, int cutlass_m, int cutlass_k,
-                                                int num_sms) {
-    static constexpr std::array<int,4> WN_CANDIDATES_SMALLBM = {16, 32, 48, 64};
-    // BM = m ceil-aligned to a multiple of 16 (MMA tile granularity)
+                                                int num_sms, bool swizzle_m, bool swizzle_n) {
+    const bool transposed = swizzle_m || swizzle_n;
+    // The short axis fits in one tile. Apply its swizzle constraint before choosing warps.
     int block_m = ceil_div(cutlass_m, 16) * 16;
     // BM=144 -> 160 correction
     if (block_m == 144) block_m = 160;
-    // Warp tile M: identity for BM<=112, half for BM>=128
-    int warp_m = (block_m <= 112) ? block_m : block_m / 2;
+    while (swizzle_m && !supports_bf16_swizzle(block_m)) block_m += 16;
+    const bool split_m = swizzle_m && block_m >= 128;
+    const int warp_on_m = block_m < 128 ? 1 : (split_m ? 4 : 2);
+    const int warp_m = block_m / warp_on_m;
 
-    auto achievable_bn = [&](int wn) -> int {
-        return get_max_warp_on_n(block_m, warp_m, wn) * wn;
-    };
-
-    // For BM>=128, WN=16 over-shrinks the warp tile. Drop WN=16.
-    std::vector<int> wn_candidates;
-    if (block_m >= 128) {
-        for (int wn : WN_CANDIDATES_SMALLBM) {
-            if (wn >= 32) wn_candidates.push_back(wn);
-        }
-    } else {
-        for (int wn : WN_CANDIDATES_SMALLBM) {
-            wn_candidates.push_back(wn);
-        }
-    }
-
-    // Step 1: plan_max_bn
+    // Compute the legal BN ceiling for each WN once. An unattainable width
+    // would underestimate the wave count and leave no warp grid for the target.
+    std::array<int, WARP_N_CANDIDATES.size()> caps{};
     int plan_max_bn = 0;
-    for (int wn : wn_candidates) {
-        plan_max_bn = std::max(plan_max_bn, achievable_bn(wn));
+    for (size_t i = 0; i < caps.size(); ++i) {
+        const int wn = WARP_N_CANDIDATES[i];
+        if (!split_m && wn > 64) break;
+        if (block_m >= 128 && wn == 16) continue;
+        int won = get_max_warp_on_n(block_m, warp_m, wn);
+        while (won > 0 && ((swizzle_n && !supports_bf16_swizzle(won * wn)) ||
+                           (transposed && !tile_spill_ok(warp_m, wn, warp_on_m * won))))
+            --won;
+        caps[i] = won * wn;
+        plan_max_bn = std::max(plan_max_bn, caps[i]);
     }
-    if (plan_max_bn == 0) plan_max_bn = 1;  // safety
+    if (plan_max_bn == 0) return {128, 32, 128, 64, 64, 4, 64};
+    const auto waves = ceil_div<int64_t>(cutlass_n, int64_t(num_sms) * plan_max_bn);
+    const int bn_wave_even = ceil_div<int64_t>(cutlass_n, num_sms * waves);
 
-    // Step 2: wave count
-    int m_tiles = ceil_div(cutlass_m, block_m);
-    int tile_max = m_tiles * ceil_div(cutlass_n, plan_max_bn);
-    int wave_upper = ceil_div(tile_max, num_sms);
-    if (wave_upper == 0) wave_upper = 1;
-
-    // Step 3: per-wave BN target
-    int bn_wave_even = ceil_div(m_tiles * cutlass_n, num_sms * wave_upper);
-
-    // Step 4: pick largest WN whose capacity covers bn_wave_even
-    int warp_on_m = block_m / warp_m;
-    int warp_n_result = 32;  // default
-    for (int wn : wn_candidates) {
-        if (achievable_bn(wn) >= bn_wave_even) {
+    // A warp width of 48 can force a larger swizzled BN than a width of 64.
+    // Minimize padding among legal grids. Favor a 4x4 grid on ties for wide M.
+    int warp_n_result = 0, block_n = INT_MAX;
+    for (size_t i = 0; i < caps.size(); ++i) {
+        if (caps[i] < bn_wave_even) continue;
+        const int wn = WARP_N_CANDIDATES[i];
+        int bn = ceil_div(bn_wave_even, wn) * wn;
+        while (swizzle_n && !supports_bf16_swizzle(bn)) bn += wn;
+        // Wide warp tiles only help when they can fill at least a 4x4 grid.
+        if (wn > 64 && bn / wn < 4) continue;
+        if (bn < block_n || (split_m && bn == block_n && bn / wn == warp_on_m)) {
+            block_n = bn;
             warp_n_result = wn;
-            break;
         }
+        if (!transposed) break;
     }
 
-    // Step 5: block_n = ceil-align bn_wave_even to warp_n
-    int block_n = ceil_div(bn_wave_even, warp_n_result) * warp_n_result;
-
-    // Step 6: BK, stages, warp_k — memory-bound policy.
-    // Start BK=64, double BK while stages > 3, up to BK=512.
-    // Memory-bound keeps stages in {2, 3}.
+    // Keep WarpOnK for narrow tiles. Wider transposed loads benefit more
+    // from four stages, including the 192-row tile with four warp rows.
+    const bool deep_pipeline = (swizzle_m && (block_m > 128 || block_n > 32)) || (swizzle_n && block_n > 64);
+    const int max_block_k = deep_pipeline ? 128 : MAX_BLOCK_K;
+    const int min_stages = deep_pipeline ? 4 : 2;
+    const int bytes_per_k = (block_m + block_n) * 2;
     int block_k = BASE_BLOCK_K;
-    int max_stages = 0;
-    while (true) {
-        max_stages = SMEM_SIZE / ((block_m + block_n) * block_k * 2);
-        if (max_stages <= 3 || block_k >= MAX_BLOCK_K) {
-            break;
-        }
+    // Only double BK if two K iterations remain and the pipeline still fits.
+    while (block_k < max_block_k && cutlass_k > 2 * block_k &&
+           min_stages * bytes_per_k * 2 * block_k <= SMEM_SIZE)
         block_k *= 2;
-    }
-
-    // Short-K clamp: avoid BK >> K (heavy K-padding, single K-iteration).
-    while (ceil_div(cutlass_k, block_k) < 2 && block_k > BASE_BLOCK_K) {
-        block_k /= 2;
-    }
-    // Recompute the stages budget with the (possibly shrunk) BK.
-    max_stages = SMEM_SIZE / ((block_m + block_n) * block_k * 2);
-
-    // Cap stages at 3; also bounded by K-iterations.
-    int num_stages = std::min({max_stages, 3, ceil_div(cutlass_k, block_k)});
-    num_stages = std::max(num_stages, 2);
+    const int max_stages = SMEM_SIZE / (bytes_per_k * block_k);
+    const int num_stages = std::max(2, std::min({max_stages, deep_pipeline ? 4 : 3, ceil_div(cutlass_k, block_k)}));
     // Memory-bound region: the only caller allowed to enable WarpOnK.
     int warp_k = get_warp_k(block_m, block_n, block_k, cutlass_k, warp_m, warp_n_result,
                             num_stages, /*allow_warp_on_k=*/true);
@@ -376,7 +366,6 @@ struct ComputeCandidate {
 // conservatively (unproven in the compute-bound path). Illegal BMs yield an
 // empty set.
 inline std::vector<ComputeCandidate> compute_bound_candidates(int block_m) {
-    static constexpr std::array<int, 7> WN_LIST = {32, 48, 64, 80, 96, 112, 128};
     std::vector<ComputeCandidate> cands;
     if (block_m < 128 || block_m == 144 || block_m == 160) return cands;
 
@@ -386,7 +375,8 @@ inline std::vector<ComputeCandidate> compute_bound_candidates(int block_m) {
         int warp_on_m = block_m / wm;
         if (warp_on_m > 8) continue;
 
-        for (int wn : WN_LIST) {
+        for (int wn : WARP_N_CANDIDATES) {
+            if (wn == 16) continue;
             int max_won = get_max_warp_on_n(block_m, wm, wn);
             if (max_won < 1) continue;
 
@@ -488,7 +478,8 @@ inline std::vector<ComputeCandidate> hardcoded_candidates(int block_m) {
     return cands;
 }
 
-inline std::optional<ComputeBoundTile> compute_bound_tile(int block_m, int m, int n, int /*k*/, int num_sms) {
+inline std::optional<ComputeBoundTile> compute_bound_tile(int block_m, int m, int n, int /*k*/, int num_sms,
+                                                          bool swizzle_n) {
     // Flops/bytes ratio R of the makespan cost model (env DG_TILE_COST_RATIO)
     static const double cost_ratio = []() {
         const char* e = std::getenv("DG_TILE_COST_RATIO");
@@ -511,6 +502,7 @@ inline std::optional<ComputeBoundTile> compute_bound_tile(int block_m, int m, in
 
     int m_tiles = ceil_div(m, block_m);
     for (const auto& c : base_cands) {
+        if (swizzle_n && !supports_bf16_swizzle(c.bn)) continue;
         int blocks = m_tiles * ceil_div(n, c.bn);
         int waves = ceil_div(blocks, num_sms);
         double last_util = static_cast<double>(blocks - (waves - 1) * num_sms) / num_sms;
@@ -729,21 +721,18 @@ inline std::optional<Mgt512Tile> select_tile_m_gt_512(int m, int n, int /*k*/,
 using AdaptiveResult = std::tuple<int, int, int, int, int, int, int, int>;
 // (num_sms, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages)
 
-inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms);
+inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms, bool swizzle_m, bool swizzle_n);
 
-inline AdaptiveResult get_adaptive_configs(int m, int n, int k, int num_sms) {
+inline AdaptiveResult get_adaptive_configs(int m, int n, int k, int num_sms,
+                                           bool swizzle_m = false, bool swizzle_n = false) {
     if (n < m) {
-        auto [ns, bm, bn, bk, wm, wn, wk, stages] = get_adaptive_configs_impl(n, m, k, num_sms);
-        // Swap BM<->BN and WM<->WN
-        int new_bm = bn, new_bn = bm;
-        int new_wm = wn, new_wn = wm;
-        int num_tiles = ceil_div(m, new_bm) * ceil_div(n, new_bn);
-        return {std::min(num_tiles, num_sms), new_bm, new_bn, bk, new_wm, new_wn, wk, stages};
+        auto [ns, bm, bn, bk, wm, wn, wk, stages] = get_adaptive_configs_impl(n, m, k, num_sms, swizzle_n, swizzle_m);
+        return {ns, bn, bm, bk, wn, wm, wk, stages};
     }
-    return get_adaptive_configs_impl(m, n, k, num_sms);
+    return get_adaptive_configs_impl(m, n, k, num_sms, swizzle_m, swizzle_n);
 }
 
-inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms) {
+inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms, bool swizzle_m, bool swizzle_n) {
     // NOTE: the old m > 512 && n > 512 hard-code (256x256x64, w64x64, S4) is
     // removed. That region now flows through the same compute-bound cross-BM
     // machinery below, with two region-scoped extensions (see the loop):
@@ -764,7 +753,7 @@ inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms
     if (m <= 160) {
         // Memory-bound path: BM/WM derivation + BN/WN/BK/stages/warp_k
         // co-selection all happen inside select_tile_memory_bound
-        auto res = select_tile_memory_bound(n, m, k, num_sms);
+        auto res = select_tile_memory_bound(n, m, k, num_sms, swizzle_m, swizzle_n);
         int num_tiles = ceil_div(m, res.block_m) * ceil_div(n, res.block_n);
         return {std::min(num_tiles, num_sms), res.block_m, res.block_n, res.block_k,
                 res.warp_m, res.warp_n, res.warp_k, res.num_stages};
@@ -825,7 +814,8 @@ inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms
             int trial_bm = BLOCKM_COMPUTE_CANDIDATES[i];
             if (trial_bm > bm_ceil) continue;
             if (trial_bm < bm_floor) break;  // ladder is scanned descending
-            auto ct = compute_bound_tile(trial_bm, m, n, k, num_sms);
+            // All compute ladder BMs already span complete swizzle planes.
+            auto ct = compute_bound_tile(trial_bm, m, n, k, num_sms, swizzle_n);
             if (!ct.has_value()) continue;
             bool better;
             if (m > 512) {
@@ -851,9 +841,8 @@ inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms
         }
 
         if (!found) {
-            block_m = 256;
-            block_n = 256;
-            warp_m = 64;
+            block_m = block_n = (swizzle_m || swizzle_n) ? 128 : 256;
+            warp_m = block_m / 4;
             warp_n = 64;
             block_k = 64;
             warp_k = 64;
@@ -870,6 +859,9 @@ inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms
             warp_k = get_warp_k(block_m, block_n, block_k, k, warp_m, warp_n, num_stages,
                                 /*allow_warp_on_k=*/false);
         }
+        // Short K does not amortize filling four 64 KiB stages along a swizzled N axis.
+        if (swizzle_n && k <= 2048 && (block_m + block_n) * block_k * 2 >= SMEM_SIZE / 4)
+            num_stages = std::min(num_stages, 3);
     }
 
     int num_tiles = ceil_div(m, block_m) * ceil_div(n, block_n);
