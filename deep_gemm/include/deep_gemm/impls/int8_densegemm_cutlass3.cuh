@@ -34,12 +34,13 @@
 #include <deep_gemm/epilogue/warp_on_k_reduction.cuh>
 
 #include <deep_gemm/scheduler/densegemm_scheduler_cutlass3.cuh>
+#include <type_traits>
 
 using namespace cute;
 
 ////////////////////////////////////////////////////////////////////////////////
 // MainloopPPUAiuA8W8 dispatch policy + CollectiveMma specialization
-// (copied verbatim from int8_gemm_cutlass3.cuh; group GEMM keeps its own copy).
+// Group GEMM keeps its own specialization in int8_gemm_cutlass3.cuh.
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace cutlass::gemm {
@@ -56,6 +57,10 @@ struct MainloopPPUAiuA8W8 {
 } // namespace cutlass::gemm
 
 namespace cutlass::gemm::collective {
+
+struct NoDenseNextTilePrefetch {
+  CUTLASS_DEVICE void operator()() const {}
+};
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -293,13 +298,46 @@ struct CollectiveMma<
   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, hggcStream_t stream, HostAdapter* host_adapter = nullptr) {
     return cutlass::Status::kSuccess;
   }
+  // Initial stages for the next dense tile. The Q_B caller uses only stages0/1
+  // while the previous tile's scales remain in stage2 for K1280/BK128/S4.
+  template<class... Ts>
+  CUTLASS_DEVICE void prefetch_initial_stages(cute::tuple<Ts...> const& inputs,
+                                            int thread_idx, char* smem_buf, int stage = -1) {
+    using namespace cute;
+    SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem_buf);
+    Tensor sA = make_tensor(make_smem_ptr(storage.smem_a.data()), SmemLayoutA{});
+    Tensor sB = make_tensor(make_smem_ptr(storage.smem_b.data()), SmemLayoutB{});
+    Tensor gA = get<0>(inputs);
+    Tensor gB = get<1>(inputs);
+    auto a = gmem_tiled_copy_A.get_slice(thread_idx);
+    auto b = gmem_tiled_copy_B.get_slice(thread_idx);
+    auto ag = a.partition_S(gA);
+    auto as = a.partition_D(sA);
+    auto bg = b.partition_S(gB);
+    auto bs = b.partition_D(sB);
+    auto iter = make_coord_iterator(shape<2>(gA));
+    int count = size<2>(gA);
+    int warp_idx = canonical_warp_idx_sync();
+    CUTLASS_PRAGMA_UNROLL
+    for (int pipe = 0; pipe < 2; ++pipe) {
+      if (count > 0 && (stage < 0 || pipe == stage)) {
+        copy_aiu<SplitAIU>(gmem_tiled_copy_A, ag(_,_,_,*iter), as(_,_,_,pipe),
+                           gmem_tiled_copy_B, bg(_,_,_,*iter), bs(_,_,_,pipe), warp_idx);
+      }
+      // A single stage issued in the K loop uses that iteration's fence.
+      if (stage < 0) cp_async_fence();
+      --count; ++iter;
+    }
+  }
+
   /// Perform a collective-scoped matrix multiply-accumulate
   template <
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
     class KTileIterator,
-    class ResidueMNK
+    class ResidueMNK,
+    class PrefetchCallback = NoDenseNextTilePrefetch
   >
   CUTLASS_DEVICE void
   operator() (
@@ -309,7 +347,8 @@ struct CollectiveMma<
       KTileIterator k_tile_iter, int k_tile_count,
       ResidueMNK residue_mnk,
       int thread_idx,
-      char *smem_buf) {
+      char *smem_buf, bool initialized = false,
+      PrefetchCallback const& prefetch_callback = {}) {
     using namespace cute;
 
     static_assert(is_rmem<FrgTensorD>::value, "D tensor must be rmem resident.");
@@ -386,14 +425,16 @@ struct CollectiveMma<
     // Start async loads for all pipes but the last
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
-      if (k_tile_count > 0) {
-        copy_aiu<SplitAIU>(
-          gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
-          gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
-          warp_idx
-        );
+      if (!initialized || k_pipe >= 2) {
+        if (k_tile_count > 0) {
+          copy_aiu<SplitAIU>(
+            gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
+            gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
+            warp_idx
+          );
+        }
+        cp_async_fence();
       }
-      cp_async_fence();
       --k_tile_count;
       ++k_tile_iter;
     }
@@ -489,6 +530,12 @@ struct CollectiveMma<
       copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
     }
 
+#if defined(DG_Q_B_UNROLL_K3)
+    constexpr bool prefetch_on_drain = CTA_M == 256;
+    static_assert(CTA_K == 128 && DispatchPolicy::Stages == 4);
+#else
+    constexpr bool prefetch_on_drain = false;
+#endif
     auto process_kblock_iterations = [&](int k_block) {
       if (k_block == K_BLOCK_MAX - 1) {
         if constexpr (DenseS2Opt && DispatchPolicy::Stages == 2) {
@@ -542,6 +589,11 @@ CUTLASS_PRAGMA_UNROLL
           copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_,_,_,0), tSsSB(_,_,_,0));
           scaleCopySendDone = true;
         }
+        if constexpr (prefetch_on_drain) {
+          // K8 and K9 have finished reading stages 0 and 1 respectively.
+          // Refill each with the next tile after the barrier above.
+          if (k_tile_count <= -2) prefetch_callback(-2 - k_tile_count);
+        }
         cp_async_fence();
 
         --k_tile_count;
@@ -557,7 +609,12 @@ CUTLASS_PRAGMA_UNROLL
       process_kblock_iterations(k_block);
     }); // for_each
 
+#if defined(DG_Q_B_UNROLL_K3)
+    // Large Q8 Q-B has nine BK128 iterations after the first tile.
+    #pragma unroll 3
+#else
     CUTLASS_PRAGMA_NO_UNROLL
+#endif
     while (k_tile_count > -(DispatchPolicy::Stages)) {
       // Pipeline the outer products with a static for loop.
       //
@@ -567,9 +624,13 @@ CUTLASS_PRAGMA_UNROLL
       }); // for_each
     }
 
-    // TODO: original cutlass3 miss this sync
-    cp_async_wait<0>();
-    __syncthreads();
+    // For the Q-B drain path the wait<2> and barrier at K9 already cover
+    // the scales issued at K6. Leave both next-tile loads in flight.
+    if constexpr (!prefetch_on_drain) {
+      cp_async_wait<0>();
+      __syncthreads();
+      prefetch_callback();
+    }
 
     // if (thread0()) {
     //   print("    gSFA="); print(gSFA); print('\n');
@@ -617,7 +678,8 @@ template <
   class ProblemShape_,
   class CollectiveMainloop_,
   class CollectiveEpilogue_,
-  class TileScheduler_
+  class TileScheduler_,
+  bool PrefetchNext_ = false
 >
 class DenseGemmKernel {
 public:
@@ -750,8 +812,9 @@ public:
     return dim3(MaxThreadsPerBlock, 1, 1);
   }
 
+  template<class OnLast = cutlass::gemm::collective::NoDenseNextTilePrefetch>
   CUTLASS_DEVICE
-  void operator()(Params const& params, char* smem_buf) {
+  void operator()(Params const& params, char* smem_buf, OnLast on_last = {}) {
     using X = Underscore;
     CUTE_STATIC_ASSERT(is_static<TileShape>::value);
 
@@ -775,7 +838,14 @@ public:
 
     uint32_t m_block_idx, n_block_idx;
     constexpr uint32_t L = 1;
-    while (deep_scheduler.fetch_next_work(m_block_idx, n_block_idx)) {
+    // Q_B alone opts in after its host API has checked K1280. Other dense
+    // callers instantiate the original schedule without a device-side branch.
+    constexpr bool overlap_next = PrefetchNext_;
+    bool prefetched = false;
+    bool work_valid = true;
+    uint32_t next_m, next_n;
+    if (overlap_next) work_valid = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
+    while (overlap_next ? work_valid : deep_scheduler.fetch_next_work(m_block_idx, n_block_idx)) {
 
       auto m_coord = m_block_idx;
       auto n_coord = n_block_idx;
@@ -814,6 +884,29 @@ public:
       auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gA));
       int  k_tile_count = size<2>(gA);
 
+      auto prefetch_callback = [&](int stage = -1) {
+        if constexpr (PrefetchNext_) {
+          static_assert(WarpOnK == 1 && CollectiveMainloop::CTA_K == 128 && DispatchPolicy::Stages == 4,
+                        "Q_B prefetch requires the measured non-split BK128/S4 geometry");
+          static_assert(std::is_empty_v<typename CollectiveEpilogue::SharedStorage>,
+                        "Q_B prefetch requires an epilogue without shared storage");
+          // K1280 has ten K tiles, so scales occupy stage 2. Fetch the next
+          // coordinate once even when stages 0 and 1 are issued separately.
+          if (overlap_next) {
+            if (stage <= 0) prefetched = deep_scheduler.fetch_next_work(next_m, next_n);
+            work_valid = prefetched;
+            if (prefetched) {
+              auto next_coord = make_coord(next_m, next_n, _, l_coord);
+              auto next_inputs = collective_mma.load_init(problem_shape_MNKL, next_coord,
+                  params.mainloop, M, offset_m, offset_b, ptr_A, ptr_B);
+              collective_mma.prefetch_initial_stages(next_inputs, thread_idx, smem_buf, stage);
+            } else if (stage != 0) {
+              on_last();
+            }
+          }
+        }
+      };
+
       // Perform the collective scoped MMA
       collective_mma(
         accumulators,
@@ -822,7 +915,7 @@ public:
         k_tile_iter, k_tile_count,
         residue_mnk,
         thread_idx,
-        smem_buf
+        smem_buf, prefetched, prefetch_callback
       );
 
       int warp_idx = canonical_warp_idx_sync();
@@ -859,6 +952,10 @@ public:
           thread_idx,
           (char*)&shared_storage.tensors.epilogue
         );
+      }
+      if (overlap_next) {
+        m_block_idx = next_m;
+        n_block_idx = next_n;
       }
     } // Scheduler work fetch loop
   }

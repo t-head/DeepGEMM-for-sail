@@ -12,6 +12,13 @@
 V41fQkvLora,data_type:fp8,m:32,n:32768
 V41fQkvLora,data_type:fp8,m:129,n:36864,cos_rows:4096,cache_pages:10,slots_per_page:17,page_stride_bytes:8988,eps:1e-5
 V41fQkvLora,data_type:fp8,m:513,n:32768
+V41fQkvLora,data_type:fp8,m:32,n:32768,slots_per_page:17,cache_slot_bytes:512
+V41fQkvLora,data_type:fp8,m:129,n:32768,slots_per_page:17,cache_slot_bytes:512,skip_slot_zero:1
+V41fQkvLora,data_type:fp8,m:256,n:32768,cache_slot_bytes:512,skip_slot_zero:1,packet_q_b:1
+V41fQkvLora,data_type:fp8,m:256,n:36864,cache_slot_bytes:512,skip_slot_zero:1,packet_q_b:1
+V41fQkvLora,data_type:fp8,m:256,n:36864,cache_slot_bytes:512,skip_slot_zero:1,projected_split:1
+V41fQkvLora,data_type:fp8,m:256,n:32768,cache_slot_bytes:512,skip_slot_zero:1,packet_q_b:1,native_q8:1
+V41fQkvLora,data_type:fp8,m:256,n:36864,cache_slot_bytes:512,skip_slot_zero:1,packet_q_b:1,native_q8:1
 
 # ============ V41fWvOProj ============
 # Replay coverage for decode and a prefill tail.
