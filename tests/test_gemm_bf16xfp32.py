@@ -384,9 +384,9 @@ def test_gemm_bf16xfp32_tile_cache_is_not_tensor_cache():
     try:
         # Alternate every selection-key component, then return to the first key
         # with new tensors. Shape/dtype/SM caching must not retain tensor data.
-        cases = [(17, 200, 65, 39, True), (9, 136, 129, 20, False),
-                 (63, 264, 257, 39, False), (17, 200, 65, 20, True),
-                 (17, 200, 65, 39, False), (17, 200, 65, 39, True)]
+        cases = [(17, 200, 65, 36, True), (9, 136, 129, 20, False),
+                 (63, 264, 257, 36, False), (17, 200, 65, 20, True),
+                 (17, 200, 65, 36, False), (17, 200, 65, 36, True)]
         for index, (m, n, k, sms, fp32) in enumerate(cases):
             deep_gemm.set_num_sms(sms)
             x, high, low, scale, gt = _make_case(m, n, k)
@@ -431,6 +431,9 @@ def test_gemm_bf16xfp32_exact_lut_and_explicit_priority(
         m, n, k, use_fp32_output, tile, warp, stages, grid, smem, pipeline,
         static_router, static_stages, split_k, cta_k, k_order, shortcut_disabled, monkeypatch, capfd):
     import ctypes
+    device = torch.get_device_module()
+    if device.get_device_properties(device.current_device()).multi_processor_count < 39:
+        pytest.skip("Exact BF16xFP32 LUT entries require 39 SMs")
     if (int(os.environ.get("DG_JIT_USE_HGRTC", "0")) and not use_fp32_output
             and n == 384 and m != 32768):
         pytest.skip("packed-store LUT configurations require HGRTC validation")
@@ -530,7 +533,7 @@ def test_gemm_bf16xfp32_removed_overrides_are_ignored(mode, use_fp32_output, mon
         return lines
 
     try:
-        deep_gemm.set_num_sms(20 if mode == "whitebox" else 39)
+        deep_gemm.set_num_sms(20 if mode == "whitebox" else 36)
         x, high, low, scale, gt = _make_case(8, 384, 7168)
         baseline = _call_api(api, x, high, low, scale, use_fp32_output)
         _assert_accuracy(baseline, *gt)
