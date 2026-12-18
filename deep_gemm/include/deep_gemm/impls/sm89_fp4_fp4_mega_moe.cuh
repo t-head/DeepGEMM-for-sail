@@ -56,8 +56,17 @@ struct MegaMoEMxfp4Kernel {
         Arch, uint16_t, true, Int<(BM < 16 ? 16 : BM)>, Int<BK / 32>, true, 0, false>;
     using OperandSFB = cutlass::gemm::config::DefaultGemm_AIU_Operand<
         Arch, uint16_t, true, Int<(BN < 16 ? 16 : BN)>, Int<BK / 32>, true, 0, false>;
-    using Mma = TiledMMA<MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>,
-                         Layout<Shape<WarpOnM, WarpOnN, _1>>>;
+    using Atom = MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>;
+    using WarpLayout = Layout<Shape<WarpOnM, WarpOnN, _1>>;
+#if DG_MEGAMOE_L1_REGISTER_QUANT
+    // Each warp owns 64 consecutive gate/up columns (32 activated values).
+    using ContiguousN = Layout<Shape<_16, _4, _4>, Stride<_1, _64, _16>>;
+    // A single warp along N already owns contiguous columns.
+    using Mma = std::conditional_t<BN == 64, TiledMMA<Atom, WarpLayout>,
+        TiledMMA<Atom, WarpLayout, Tile<Int<16 * WarpOnM::value>, ContiguousN, _32>>>;
+#else
+    using Mma = TiledMMA<Atom, WarpLayout>;
+#endif
     using Mainloop = cutlass::gemm::collective::CollectiveMmaScaleFp4<
         cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
         cutlass::float4_t, cutlass::detail::TagToStrideA_t<cutlass::layout::RowMajor>,
@@ -79,7 +88,7 @@ struct MegaMoEMxfp4Kernel {
             ElementD, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing,
             cutlass::FloatRoundStyle::round_to_nearest, float>,
         cutlass::gemm::EpilogueDefault, N % BN == 0, ApplyClamp, kEpilogue,
-        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>>;
+        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>, N>;
     using ScatterEpilogue = epilogue::MegaMoEScatterEpilogue<
         StrideCD, StrideCD, Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
