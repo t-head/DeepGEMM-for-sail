@@ -126,9 +126,10 @@ def check_input_errors():
 def test_v41f_wv_o_proj():
     torch.manual_seed(0)
     check_input_errors()
-    for m in (1, 33, 96, 128, 192, 200, 224, 225, 256, 320, 352, 384, 448, 479, 480, 512, 513,
-              768, 1024, 2049, 3889, 4032, 8064):
-        check_projection(m, graph=m in (1, 128, 224, 256, 320, 384, 448, 480, 512, 768, 2049))
+    for m in (1, 32, 33, 64, 96, 128, 161, 192, 200, 224, 225, 256, 257, 320, 352, 384, 448, 449, 479, 480,
+              512, 513, 768, 769, 832, 1024, 1152, 1921, 2048, 2049, 3889, 4032, 8064):
+        graph = m in (1, 32, 128, 224, 256, 257, 320, 384, 448, 480, 512, 768, 1024, 2048, 2049)
+        check_projection(m, graph=graph)
     with patch.dict(os.environ, {"DG_V41F_WV_O_GENERAL": "1"}):
         check_projection(33)
         check_projection(225)
