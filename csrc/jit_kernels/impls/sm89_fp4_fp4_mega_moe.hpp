@@ -77,7 +77,7 @@ public:
     };
 
     static bool configure_register_quant(Args& a) {
-        if constexpr (!kIsLinear1 || Activation != GatedActivation::SwiGLU)
+        if constexpr (!kIsLinear1)
             return false;
         auto& info = a.launch_info;
         if (a.split_sync || a.replica_weights.weights)
