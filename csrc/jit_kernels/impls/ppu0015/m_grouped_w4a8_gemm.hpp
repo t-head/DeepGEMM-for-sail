@@ -23,7 +23,7 @@
 #include <deep_gemm/common/profiling_interface.cuh>
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
 #include "w4a8_streamed_gemm.hpp"
-#include "fp8_gemm.hpp" // `PPU0010_ComputeBlockInfoKernelRuntime`
+#include "../ppu0010/compute_block_info.hpp"
 
 namespace deep_gemm::w4fa8 {
 static bool is_w4a8_capturing() {

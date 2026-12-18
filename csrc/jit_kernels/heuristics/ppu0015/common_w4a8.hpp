@@ -3,6 +3,7 @@
 #include <string>
 #include "../../../jit/device_runtime.hpp"
 #include <deep_gemm/common/ppu0015_w4a8_arguments.cuh>
+#include <deep_gemm/common/types.cuh>
 #include <tuple>
 #include <vector>
 #include <variant>

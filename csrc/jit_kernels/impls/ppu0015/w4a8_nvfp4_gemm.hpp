@@ -5,6 +5,7 @@
 #include <tuple>
 #include <variant>
 #include "m_grouped_fp8_gemm.hpp"
+#include "../ppu0010/compute_block_info.hpp"
 #include "../ppu0010/fused_moe_gemm.hpp"
 #include "w4a8_nvfp4_decode.hpp"
 #include "../../heuristics/ppu0015/common_nvfp4_w4a8.hpp"

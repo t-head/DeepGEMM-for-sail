@@ -25,6 +25,7 @@
 
 # Quantized GEMM and fused activation.
 /csrc/jit_kernels/impls/ppu*/*fp8_gemm* @chenchu-zs @fangshoujia
+/csrc/jit_kernels/impls/ppu0010/compute_block_info.hpp @chenchu-zs @fangshoujia
 /deep_gemm/include/deep_gemm/impls/*fp8_gemm* @chenchu-zs @tieshengyao
 /csrc/jit_kernels/impls/ppu*/*int8_gemm* @chenchu-zs @tieshengyao
 /deep_gemm/include/deep_gemm/impls/*int8*gemm* @chenchu-zs @tieshengyao

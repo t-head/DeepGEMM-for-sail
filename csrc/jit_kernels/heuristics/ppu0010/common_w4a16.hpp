@@ -8,6 +8,7 @@
 #include <tuple>
 #include <utility>
 #include <torch/torch.h>
+#include <deep_gemm/common/types.cuh>
 
 #include "../../../utils/exception.hpp"
 #include "../../../utils/math.hpp"

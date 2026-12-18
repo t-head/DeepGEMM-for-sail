@@ -16,7 +16,7 @@
 #include "cutlass/kernel_hardware_info.hpp"
 #include "cutlass/gemm/gemm.h"
 #include "util/include/cutlass/util/packed_stride.hpp"
-#include "../ppu0015/fp8_gemm.hpp"
+#include "compute_block_info.hpp"
 #include "bf16_gemm.hpp"
 #include "m_grouped_int8_gemm.hpp"
 

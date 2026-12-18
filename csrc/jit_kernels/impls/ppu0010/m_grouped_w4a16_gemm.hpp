@@ -17,7 +17,7 @@
 #include "../../heuristics/ppu0010/common_w4a16.hpp"
 #include <deep_gemm/common/profiling_interface.cuh>
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
-#include "../ppu0015/fp8_gemm.hpp" // `PPU0010_ComputeBlockInfoKernelRuntime`
+#include "compute_block_info.hpp"
 
 using namespace deep_gemm_w4a16_common;
 namespace deep_gemm {

@@ -22,6 +22,7 @@
 #include "cutlass/detail/blockwise_scale_layout.hpp"
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
+#include "../ppu0010/compute_block_info.hpp"
 #include "../ppu0010/int8_gemm.hpp"
 #include "fp8_gemm.hpp"
 #include "../ppu0010/m_grouped_int8_gemm.hpp"

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "fp4_gemm.hpp"
-#include "fp8_gemm.hpp"
+#include "../ppu0010/compute_block_info.hpp"
 
 using namespace deep_gemm_fp4_common;
 namespace deep_gemm {

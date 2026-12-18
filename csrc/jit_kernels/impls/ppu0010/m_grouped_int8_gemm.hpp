@@ -21,6 +21,7 @@
 #include "util/include/cutlass/util/packed_stride.hpp"
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
+#include "compute_block_info.hpp"
 #include "int8_gemm.hpp"
 
 using namespace deep_gemm_int8;
