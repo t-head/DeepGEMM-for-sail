@@ -294,6 +294,11 @@ ends = counts.cumsum(0, dtype=torch.int32)
 deep_gemm.k_grouped_bf16_gemm_tn_nopad(dy, x, main_grad, ends, main_grad)
 ```
 
+For BF16 overwrite, pass a BF16 destination and omit `c`. This mode requires
+`M` and `N` divisible by 64 and a 16-byte-aligned output. Empty experts are
+written as zero, and each dot product uses FP32 accumulation before rounding
+to BF16. The same compact input layout and exclusive expert ends apply.
+
 #### Fused MoE (with implicit permute)
 
 Unlike the standalone grouped GEMM layouts above (which expect tokens to already be routed and grouped per expert), the fused MoE path takes raw MoE routing results (`topk_ids`) and fuses the token permutation, per-expert block alignment, and grouped GEMM into a single flow. The "with implicit permute" naming distinguishes it from a plain grouped MoE GEMM: the permutation from token order to expert-grouped order is computed and applied inside these kernels, so no separate gather/scatter step is required.
