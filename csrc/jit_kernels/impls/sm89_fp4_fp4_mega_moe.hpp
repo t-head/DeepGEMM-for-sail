@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <cstdio>
+#include <string>
 #include "../../utils/layout.hpp"
 #include <limits>
 #include <string_view>
@@ -10,6 +12,7 @@
 #include <deep_gemm/epilogue/gated_activation.cuh>
 #include "fp4_gemm.hpp"
 #include "mega_moe_runtime.hpp"
+#include "sm89_fp4_fp4_mega_moe_staged.hpp"
 #include "../heuristics/mega_moe.hpp"
 
 namespace deep_gemm::mega {
@@ -286,10 +289,51 @@ static void sm89_fp4_fp4_mega_moe(
     int rank_idx, int num_max_tokens_per_rank,
     int num_experts_per_rank, int num_tokens, int num_topk, int hidden, int intermediate_hidden,
     float activation_clamp, int expected_m, GatedActivation activation,
-    float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math) {
+    float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math,
+    const unsigned long long* staged_peer_bases, uint8_t* staged_scratch,
+    const void* shared_ptr) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
+    const auto num_sms = device_runtime->get_num_sms();
+    const bool mega_moe_staged_requested = mega_moe_staged_env_enabled();
+    if (mega_moe_staged_requested) {
+        std::string fallback_reason = mega_moe_staged_support_reason(
+            num_ranks, num_experts_per_rank, num_topk, hidden, intermediate_hidden,
+            num_max_tokens_per_rank, num_sms);
+        if (fallback_reason.empty() && (l1_replicas.weights != nullptr || l2_replicas.weights != nullptr))
+            fallback_reason = "separate replica weights are not supported";
+        if (fallback_reason.empty() && activation != GatedActivation::SwiGLU)
+            fallback_reason = "only swiglu activation is supported";
+        if (fallback_reason.empty())
+            fallback_reason = mega_moe_staged_schedule_reason(
+                num_tokens, num_experts_per_rank, num_topk, num_ranks);
+        if (fallback_reason.empty() &&
+            (staged_peer_bases == nullptr || staged_scratch == nullptr))
+            fallback_reason = "staged workspace tensors were not provided";
+        if (fallback_reason.empty() &&
+            (l1_weights_sf.scalar_type() != torch::kUInt16 || l1_weights_sf.dim() != 3 ||
+             l2_weights_sf.scalar_type() != torch::kUInt16 || l2_weights_sf.dim() != 3))
+            fallback_reason = "requires preprocessed packed weight scales";
+        if (fallback_reason.empty()) {
+            const float clamp_val = std::isfinite(activation_clamp) ? activation_clamp : -1.0f;
+            launch_mega_moe_staged(
+                base, mega_buffer, l1_weights, l1_weights_sf, l2_weights, l2_weights_sf,
+                cumulative_local_expert_recv_stats, y.data_ptr(),
+                num_tokens, num_ranks, rank_idx, num_experts_per_rank, num_topk,
+                hidden, intermediate_hidden, num_max_tokens_per_rank,
+                staged_peer_bases, staged_scratch,
+                shared_ptr, num_sms, clamp_val);
+            return;
+        }
+        if (shared_ptr != nullptr)
+            DG_HOST_UNREACHABLE("shared_out fusion requires the supported staged MegaMoE path: " + fallback_reason);
+        static bool fallback_logged = false;
+        if (!fallback_logged) {
+            fallback_logged = true;
+            fprintf(stderr, "[deep_gemm] MegaMoE staged fallback: %s\n", fallback_reason.c_str());
+        }
+    }
     const auto config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
-                                            hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms());
+                                            hidden, intermediate_hidden, expected_m, num_sms);
     const auto& l1_config = config.l1;
     const auto& l2_config = config.l2;
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;

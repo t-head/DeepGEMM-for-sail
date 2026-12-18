@@ -164,11 +164,18 @@ public:
         return name == "attention_mqa_logits_fp4_dsa";
     }
 
+    static bool is_mega_moe_staged_kernel(const std::string& name) {
+        return name == "mega_moe_staged_l1" || name == "mega_moe_staged_l2" ||
+               name == "mega_moe_staged_reduce" || name == "mega_moe_staged_reduce_shared";
+    }
+
     std::shared_ptr<KernelRuntime> build(const std::string& name, const std::string& code) const {
         auto kernel_signature = fmt::format("{}$${}$${}$${}", name, signature, flags, code);
         // Include the applied fused BF16 policy so older cubins cannot bypass it.
         if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty())
             kernel_signature += "$$" + option;
+        if (is_mega_moe_staged_kernel(name))
+            kernel_signature += "$$mega_moe_staged_v1";
         const auto dir_path = cache_dir_path / "cache" / fmt::format("kernel.{}.{}", name, get_hex_digest(kernel_signature));
 
         // Hit the runtime cache
@@ -337,6 +344,25 @@ public:
             per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true"
                                 " -Xllvm -ppu-pref-fma-reuse=true"
                                 " -Xllvm -ppu-pref-mma-reuse=true";
+        if (name == "mega_moe_staged_l1" || name == "mega_moe_staged_l2") {
+            per_kernel_flags += " -Xllvm -ppu-blksync-nb-schedule-boundary=true"
+                                " -Xllvm -ppu-reassign-subregs=true"
+                                " -Xllvm -ppu-pref-fma-reuse=true"
+                                " -Xllvm -ppu-pref-mma-reuse=true"
+                                " -Xllvm -sort-copy-before-coalesce"
+                                " -Xllvm -ppu-max-vreg-count=256"
+                                " -Xllvm -ppu-force-warpage=true"
+                                " -Xllvm -ppu-force-vregrr=true"
+                                " --use_fast_math";
+        } else if (name == "mega_moe_staged_reduce" || name == "mega_moe_staged_reduce_shared") {
+            per_kernel_flags += " -Xllvm -ppu-blksync-nb-schedule-boundary=true"
+                                " -Xllvm -ppu-reassign-subregs=true"
+                                " -Xllvm -ppu-pref-fma-reuse=true"
+                                " -Xllvm -ppu-pref-mma-reuse=true"
+                                " -Xllvm -sort-copy-before-coalesce"
+                                " -Xllvm -ppu-max-vreg-count=256"
+                                " --use_fast_math";
+        }
         // Include paths for actlize and DeepGEMM headers
         std::string include_flags;
         for (const auto& path: actlize_include_paths())
