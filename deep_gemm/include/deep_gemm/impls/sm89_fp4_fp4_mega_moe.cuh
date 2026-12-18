@@ -130,7 +130,7 @@ struct MegaMoEMxfp4Kernel {
                 // Copy CTAs join the GEMM1 queue after finishing their own blocks.
                 if (blockIdx.x < CopyBlocks) {
                     mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK>(
-                        scheduler_params, scheduler_params.copy_grouped_layout[0], smem_buf, generation, capacity,
+                        scheduler_params, scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kBlockCount], smem_buf, generation, capacity,
                         [](uint32_t, bool) {});
                 }
                 __ppu_prefetch_KSD((void*)scheduler_params.copy_grouped_layout);
@@ -236,6 +236,15 @@ struct MegaMoEMxfp4Kernel {
                     Epilogue epilogue{output, shared.epilogue};
                     if constexpr (kIsLinear1) {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                        // Join all data and scale writers before the leader's GPU-scope
+                        // release. The consumer acquires the final count before its CTA barrier.
+                        __syncthreads();
+                        if (tid == 0) {
+                            auto* done = scheduler_params.decode_completion(scheduler.curr_global_block_m_idx);
+                            tix::atomic_add_rel(done, 1);
+                        }
+#endif
                     } else if constexpr (WarpPipeline) {
                         epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {

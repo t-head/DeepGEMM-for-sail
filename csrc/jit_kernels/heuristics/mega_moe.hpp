@@ -245,6 +245,48 @@ static MegaMoEL1Config get_l1_config(
     return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
 }
 
+// Keep the fast path limited to the M890P and model configuration benchmarked
+// for decode. Other shapes and CU budgets retain the two-stage implementation.
+static constexpr int kFp4DecodeRanks = 8;
+static bool supports_fp4_decode(const MegaMoEConfig& config, int hidden, int intermediate,
+                                int groups, int topk, int tokens) {
+    const int bm = config.l1.block_m;
+    return config.l1.num_sms == 39 && hidden == 5120 && intermediate == 2304 &&
+           groups == 48 && topk == 6 && tokens > 0 && tokens <= 384 &&
+           bm == config.l2.block_m && (bm == 32 || bm == 64);
+}
+
+static int fp4_scatter_bytes(const MegaMoEPhaseConfig& tile) {
+    return 2 * (tile.block_m / tile.warp_m) * 16 * tile.block_n * static_cast<int>(sizeof(float));
+}
+
+// Both projections share BM, BK, WM and a CTA. Keep the tuned dispatch
+// policy explicit so changing the down projection does not change routing.
+static std::pair<MegaMoEConfig, Stage1RoutePolicy> get_fp4_decode_config(
+    const MegaMoEConfig& base, int packed_k) {
+    struct Tuning {
+        int up_stages, down_bn, down_wn, down_stages, copies;
+        Stage1RoutePolicy routes;
+    };
+    const int bm = base.l1.block_m, sms = base.l1.num_sms;
+    const auto tuning = bm == 64 ? Tuning{3, 256, 64, 3, 4, Stage1RoutePolicy::PerToken}
+        : base.l2.block_n == 128 ? Tuning{2, 128, 32, 3, 8, Stage1RoutePolicy::PerPeer}
+                                 : Tuning{2, 256, 64, 2, 6, Stage1RoutePolicy::PerToken};
+    constexpr int bk = 64, wm = 32;
+    MegaMoEL1Config up{{sms, bm, 256, bk, wm, 64, tuning.up_stages, 0},
+                       tuning.copies, aligned_copy_ktpf(packed_k, bk)};
+    MegaMoEL2Config down{{sms, bm, tuning.down_bn, bk, wm, tuning.down_wn, tuning.down_stages, 0}};
+    // Decode streams scale panels without padding. The two mainloops alias.
+    const auto mainloop_bytes = [](const MegaMoEPhaseConfig& tile) {
+        const int scales = tile.block_k / kFp4PackedBytesPerScale;
+        return tile.num_stages * (tile.block_m + tile.block_n) *
+               (tile.block_k + scales * static_cast<int>(sizeof(uint16_t)));
+    };
+    down.smem_size = std::max(mainloop_bytes(down), fp4_scatter_bytes(down));
+    up.smem_size = std::max(mainloop_bytes(up), down.smem_size);
+    return {{up, down}, tuning.routes};
+}
+
 static MegaMoEL2Config get_l2_config(
     int shape_m, int expected_m, int n, int k, int num_experts_per_rank, int num_sms) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
@@ -260,8 +302,7 @@ static MegaMoEL2Config get_l2_config(
             config.block_k, n, false, false));
     DG_HOST_ASSERT(config.block_n == 128 || config.block_n == 256);
     // Scatter needs two accumulator tiles in addition to the mainloop resource contract.
-    config.smem_size = std::max(config.smem_size, 2 * (config.block_m / config.warp_m) *
-                                16 * config.block_n * static_cast<int>(sizeof(float)));
+    config.smem_size = std::max(config.smem_size, fp4_scatter_bytes(config));
     return {config};
 }
 
