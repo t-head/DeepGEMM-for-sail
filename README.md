@@ -166,6 +166,13 @@ The wrapper accepts only these five arguments and returns BF16 by default
 or FP32 when requested. No external workspace is accepted. The native
 `deep_gemm.bf16xfp32_gemm_nt` additionally accepts optional `configs`.
 
+#### BF16 linear training on M890
+
+`deep_gemm.bf16_linear(x, weight, bias=None)` applies a 2-D BF16 projection
+with first-order autograd. To compute both matrix gradients directly, use
+`dx, dw = deep_gemm.bf16_linear_backward(grad, x, weight)`.
+See the [API contract and replay instructions](docs/api/bf16_linear.md).
+
 #### BF16 and FP8 GEMM + ReduceScatter
 
 `deep_gemm.fp8_gemm_nt_reduce_scatter(lhs, rhs, out, workspace=workspace)` fuses FP8 GEMM and ReduceScatter on M890 with single-host TP1/TP2/TP4/TP8. It infers M/N/K from the inputs and writes the BF16 `[M/TP,N]` shard into the caller's output tensor. FP32 scale shapes select blockwise (A1×128/W128×128) or per-row/per-channel quantization; both share the workspace returned by `deep_gemm.get_workspace_for_gemm_reduce_scatter`.

@@ -3,6 +3,7 @@
 #include "../utils/compatibility.hpp"
 #include "../utils/layout.hpp"
 #include <torch/extension.h>
+#include <torch/csrc/autograd/custom_function.h>
 #include <limits>
 #include <c10/core/DeviceGuard.h>
 #include "../jit_kernels/impls/epilogue_class.hpp"
@@ -10,6 +11,7 @@
 #include "../jit_kernels/impls/ppuxx_layout.hpp"
 
 #include "../jit_kernels/impls/bf16_gemm.hpp"
+#include "../jit_kernels/impls/bf16_linear.hpp"
 #include "../jit_kernels/impls/bf16xfp32_gemm.hpp"
 #include "../jit_kernels/impls/fp32_gemm.hpp"
 #include "../jit_kernels/impls/int8_gemm.hpp"
@@ -100,6 +102,14 @@ static void require_bf16_transpose_support(acArch_t arch) {
     TORCH_CHECK(arch == AC_PPU0015, "BF16 NN, TN and TT require PPU1.5");
 }
 
+static void ensure_bf16_worker_context(int device) {
+    // A backward worker may have a current device but no driver context.
+    HGcontext context = nullptr;
+    DG_HGGC_DRIVER_CHECK(hgCtxGetCurrent(&context));
+    if (!context)
+        DG_HGGC_RUNTIME_CHECK(hggcSetDevice(device));
+}
+
 void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
                   const std::optional<torch::Tensor>& c, const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
@@ -156,6 +166,8 @@ void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::T
     }
     if (arch == AC_PPU_MAX_ARCH)
         DG_HOST_UNREACHABLE("Unsupported architecture");
+    if (arch == AC_PPU0015)
+        ensure_bf16_worker_context(device);
     // Dispatch modes such as allow_mutation_on_saved_tensors must see the write before D changes.
     const bool copy_back = !source && at::isTensorSubclassLike(d) && !is_compile_only();
     const auto out = copy_back ? torch::empty_like(d) : d;
@@ -203,6 +215,136 @@ void bf16_gemm_tn(const torch::Tensor& a,
     require_bf16_transpose_support(get_ppu_arch());
     bf16_gemm_nt(a.transpose(0, 1), b.transpose(0, 1), d, c, compiled_dims, configs);
 }
+
+static int check_linear_inputs(const torch::Tensor& x, const torch::Tensor& weight) {
+    int device;
+    DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&device));
+    for (const auto* t : {&x, &weight}) {
+        TORCH_CHECK(t->dim() == 2, "BF16 Linear requires rank-2 tensors");
+        TORCH_CHECK(t->is_cuda() && t->get_device() == device, "expected the current accelerator");
+        TORCH_CHECK(t->scalar_type() == torch::kBFloat16 && t->is_contiguous(),
+                    "expected contiguous BF16 tensors");
+        TORCH_CHECK(t->size(0) <= INT_MAX - 4096 && t->size(1) <= INT_MAX - 4096,
+                    "BF16 Linear dimensions exceed int32 range");
+    }
+    TORCH_CHECK(x.size(1) == weight.size(1), "incompatible Linear dimensions");
+    require_bf16_transpose_support(get_ppu_arch());
+    ensure_bf16_worker_context(device);
+    return device;
+}
+
+static bool use_linear_tiles(const linear::Projection& p) {
+    return p.supported() && get_num_tensor_sms_810e() == 39 &&
+           device_runtime->get_prop()->multiProcessorCount == 39;
+}
+
+static torch::Tensor bf16_linear_forward(const torch::Tensor& x, const torch::Tensor& weight,
+                                          const std::optional<torch::Tensor>& bias) {
+    const int device = check_linear_inputs(x, weight);
+    const int m = x.size(0), k = x.size(1), n = weight.size(0);
+    if (bias) {
+        TORCH_CHECK(bias->dim() == 1 && bias->size(0) == n && bias->is_contiguous() &&
+                    bias->scalar_type() == torch::kBFloat16 && bias->is_cuda() && bias->get_device() == device,
+                    "expected a contiguous BF16 bias with one element per output channel");
+    }
+    auto out = at::empty({m, n}, x.options());
+
+    const linear::Projection p{m, n, k};
+    const auto input = x.resolve_neg(), w = weight.resolve_neg();
+    auto row = bias ? std::optional(bias->resolve_neg()) : std::nullopt;
+    DgProfParam profile;
+    if (profiling_enabled()) {
+        profile = DgProfParam("Bf16Linear", "bf16");
+        profile.add_params("m", m);
+        profile.add_params("n", n);
+        profile.add_params("k", k);
+        profile.add_params("with_bias", int(row.has_value()));
+        profile.add_params("num_sms", get_num_tensor_sms_810e());
+    }
+    auto guard = show_gemm_ut(profile);
+    if (use_linear_tiles(p)) {
+        const auto plan = linear::forward_plan(p, row.has_value());
+        if (!plan.use_dense(p, row.has_value())) {
+            // Packed loads read two BF16 values. Realign only odd-offset bias views.
+            if (row && reinterpret_cast<uintptr_t>(row->data_ptr()) % alignof(uint32_t))
+                row = row->clone();
+            linear::forward(p, plan, input, w, row, out);
+            return out;
+        }
+    }
+    if (linear::show_log())
+        fmt::print("[DeepGemm] bf16_linear_forward path={} M={} N={} K={} CUs={}\n",
+                   row ? "addmm" : "nt", m, n, k, get_num_tensor_sms_810e());
+    if (row) {
+        // The out variant preserves BF16 under autocast and rounds only once.
+        torch::NoGradGuard guard;
+        at::addmm_out(out, *row, input, w.t());
+        return out;
+    }
+    bf16_gemm_nt(input, w, out, std::nullopt, "nk");
+    return out;
+}
+
+static std::pair<torch::Tensor, torch::Tensor> bf16_linear_backward(
+        const torch::Tensor& grad, const torch::Tensor& x, const torch::Tensor& weight,
+        torch::Tensor* db = nullptr) {
+    const int device = check_linear_inputs(x, weight);
+    const int m = x.size(0), k = x.size(1), n = weight.size(0);
+    TORCH_CHECK(grad.is_cuda() && grad.get_device() == device && grad.is_contiguous() &&
+                grad.scalar_type() == torch::kBFloat16 && grad.dim() == 2 &&
+                grad.size(0) == m && grad.size(1) == n, "expected contiguous BF16 grad[M,N] on the current accelerator");
+
+    auto dx = torch::empty({m, k}, x.options());
+    auto dw = torch::empty({n, k}, weight.options());
+    const auto g = grad.resolve_neg(), a = x.resolve_neg(), b = weight.resolve_neg();
+    const int cus = get_num_tensor_sms_810e();
+    const linear::Projection p{m, n, k};
+    DgProfParam profile;
+    if (profiling_enabled()) {
+        profile = DgProfParam("Bf16LinearBackward", "bf16");
+        profile.add_params("m", m);
+        profile.add_params("n", n);
+        profile.add_params("k", k);
+        profile.add_params("num_sms", cus);
+    }
+    auto guard = show_gemm_ut(profile);
+    if (use_linear_tiles(p)) {
+        linear::backward(p, g, a, b, dx, dw, db);
+    } else {
+        if (linear::show_log())
+            fmt::print("[DeepGemm] bf16_linear_backward path=nn+tn M={} N={} K={} CUs={}\n", m, n, k, cus);
+        bf16_gemm_nn(g, b, dx, std::nullopt, "nk");
+        bf16_gemm_tn(g, a, dw, std::nullopt, "mn");
+    }
+    return {dx, dw};
+}
+
+// Keep short training projections on the autograd engine thread.
+struct ShortLinear : torch::autograd::Function<ShortLinear> {
+    using Context = torch::autograd::AutogradContext;
+    using Grads = torch::autograd::variable_list;
+
+    static torch::Tensor forward(Context* ctx, torch::Tensor x, torch::Tensor weight,
+                                 std::optional<torch::Tensor> bias, torch::Tensor output) {
+        ctx->save_for_backward({x, weight});
+        ctx->saved_data["bias"] = bias && bias->requires_grad();
+        return output.detach();
+    }
+
+    static Grads backward(Context* ctx, Grads grads) {
+        torch::NoGradGuard guard;
+        auto inputs = ctx->get_saved_variables();
+        const auto& grad = grads[0];
+        torch::Tensor db;
+        const bool bias = ctx->saved_data["bias"].toBool();
+        auto [dx, dw] = bf16_linear_backward(grad.contiguous(), inputs[0], inputs[1],
+                                            bias && grad.is_contiguous() ? &db : nullptr);
+        // Packing a strided gradient changes the reduction order for db.
+        if (bias && !db.defined())
+            db = grad.sum(0, false, grad.scalar_type());
+        return {dx, dw, db, {}};
+    }
+};
 
 void bf16_gemm_tt(const torch::Tensor& a,
                   const torch::Tensor& b,
@@ -2182,6 +2324,17 @@ static void register_apis(pybind11::module_& m) {
           py::arg("a"), py::arg("b"), py::arg("d"));
     m.def("bf16_gemm_nt", &bf16_gemm_nt, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
+    m.def("_short_linear", [](torch::Tensor x, torch::Tensor weight, std::optional<torch::Tensor> bias) {
+        // Enqueue the projection before constructing the autograd node.
+        auto out = bf16_linear_forward(x, weight, bias);
+        return ShortLinear::apply(x, weight, bias, out);
+    });
+    m.def("_bf16_linear_forward", &bf16_linear_forward, py::arg("x"), py::arg("weight"),
+          py::arg("bias") = std::nullopt);
+    m.def("_bf16_linear_bias_grad", &linear::bias_grad, py::arg("grad"), py::arg("concurrent") = false);
+    m.def("bf16_linear_backward", [](const torch::Tensor& g, const torch::Tensor& x, const torch::Tensor& w) {
+        return bf16_linear_backward(g, x, w);
+    }, py::arg("grad"), py::arg("x"), py::arg("weight"));
     m.def("bf16_gemm_nn", &bf16_gemm_nn, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
     m.def("bf16_gemm_tn", &bf16_gemm_tn, py::arg("a"), py::arg("b"), py::arg("d"),

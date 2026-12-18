@@ -8,7 +8,7 @@ from utils import parse_deepgemm_string_re, read_cmds_from_file, get_arch_versio
 from utils import test_gemm, test_m_grouped_gemm_contiguous, test_m_grouped_gemm_masked, test_m_grouped_gemm_nopad, test_m_grouped_gemm_fused
 from utils import test_k_grouped_gemm_contiguous, test_k_grouped_gemm_nopad
 from utils import test_hc_prenorm_gemm, test_mqa_logits, test_paged_mqa_logits, test_sparse_mqa_logits, test_mega_mhc, test_mega_gate
-from utils import test_batch_gemm
+from utils import test_batch_gemm, test_bf16_linear, test_bf16_linear_backward
 from utils import get_acc_check, get_benchmark, set_acc_check, set_benchmark
 from utils import judge_device_type, set_ref_backend
 import atexit
@@ -25,7 +25,7 @@ def device_version_supported(one_case):
     if (gemm_type in ('DenseGemm', 'Normal') and one_case.get('layout') in ('nn', 'tn', 'tt')
             and get_arch_version() != 89):
         return False, 'Transposed BF16 dense layouts require M890 (sm_89)'
-    if gemm_type in ('V41fQkvLora', 'V41fWvOProj') and get_arch_version() != 89:
+    if gemm_type in ('V41fQkvLora', 'V41fWvOProj', 'Bf16Linear', 'Bf16LinearBackward') and get_arch_version() != 89:
         return False, f'{gemm_type} requires M890 (sm_89)'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):
         return False, 'BF16xFP32 requires a supported PPU architecture'
@@ -126,6 +126,8 @@ def call_test_func(gemm_type, func_args):
         "GroupedFused" : test_m_grouped_gemm_fused,
         "GroupedMasked": test_m_grouped_gemm_masked,
         "DenseGemm": test_gemm,
+        "Bf16Linear": test_bf16_linear,
+        "Bf16LinearBackward": test_bf16_linear_backward,
         "HcPrenormGemm": test_hc_prenorm_gemm,
         "Normal": test_gemm,
         "MqaLogits": test_mqa_logits,

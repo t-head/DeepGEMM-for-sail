@@ -29,7 +29,8 @@ namespace epilogue {
 //   IsAlignedN: whether N is a multiple of BLOCK_N (eliminates col checks)
 // =============================================================================
 
-template <typename Element, typename CLayoutT, int WARP_M, int WARP_N, bool IsAlignedN, bool UsePackedStore>
+template <typename Element, typename CLayoutT, int WARP_M, int WARP_N, bool IsAlignedN,
+          bool UsePackedStore, bool Linear = false>
 struct Epilogue {
   using ElementOutput = Element;
   using CLayout = CLayoutT;
@@ -60,6 +61,36 @@ struct Epilogue {
       ElemTraits::add_pair(src, lo, hi);
     }
     *reinterpret_cast<PackedType*>(dst) = ElemTraits::cvt_pack(hi, lo);
+  }
+
+  using BiasPairs = PackedType[kMmasPerWarpN][2];
+
+  // Linear has complete N tiles. All row strips consume the same pairs.
+  static __device__ __forceinline__ void load_row_bias(
+      Element const* bias, int n0, int warp_col, int lane, BiasPairs& pairs) {
+    static_assert(UsePackedStore && kAccumPerThread == 8 && kIsAlignedN);
+    const int first = n0 + warp_col * WARP_N + (lane % kThreadsCol) * kColsPerThread;
+    #pragma unroll
+    for (int j = 0; j < kMmasPerWarpN; ++j) {
+      #pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int col = first + j * kMmaN + half * kHalfMmaN;
+        pairs[j][half] = *reinterpret_cast<PackedType const*>(bias + col);
+      }
+    }
+  }
+
+  static __device__ __forceinline__ void add_row_bias(
+      BiasPairs const& pairs, float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
+    #pragma unroll
+    for (auto& row : accum) {
+      #pragma unroll
+      for (int j = 0; j < kMmasPerWarpN; ++j) {
+        #pragma unroll
+        for (int v = 0; v < 4; ++v)
+          ElemTraits::add_pair(pairs[j][v / 2], row[j][2 * v], row[j][2 * v + 1]);
+      }
+    }
   }
 
   /// Store one warp's accumulator tile to global memory D.
@@ -248,8 +279,10 @@ struct Epilogue {
     return odd ? uint2{peer, right} : uint2{left, peer};
   }
 
+ public:
   // C has been added in FP32. The caller guarantees full N tiles and aligned D rows.
   // Keep all lanes in the exchange, including lanes outside an M tail.
+  template <bool Narrow = false>
   static __device__ __forceinline__ void store_bf16_vector(
       int m0, int n0, int warp_row, int warp_col, int lane,
       Element* d, int stride, int m,
@@ -258,6 +291,13 @@ struct Epilogue {
     static_assert(kMmaM == 16 && kMmaN == 16 &&
                   kThreadsCol == 4 && kColsPerThread == 2 && kAccumPerThread == 8);
     static_assert(kMmasPerWarpN % 2 == 0);
+#if defined(__CUDACC_RTC__)
+    if constexpr (Linear) {
+      // HGRTC can lose alternate packed pairs during the Linear lane exchange.
+      store<false>(m0, n0, warp_row, warp_col, lane, d, stride, m, stride, acc);
+      return;
+    }
+#endif
     const int row_origin = m0 + warp_row * WARP_M + lane / 4;
     const int col_origin = n0 + warp_col * WARP_N;
     #pragma unroll
@@ -265,19 +305,47 @@ struct Epilogue {
       #pragma unroll
       for (int half = 0; half < 2; ++half) {
         const int row = row_origin + i * 16 + half * 8;
+        if constexpr (Narrow) {
+          // With bias, avoid the second lane exchange by storing four BF16 values at a time.
+          uint2 packed[kMmasPerWarpN];
+          #pragma unroll
+          for (int j = 0; j < kMmasPerWarpN; ++j)
+            packed[j] = pack_bf16_quartet(acc[i][j], half, lane);
+          if (row < m) {
+            const int col = col_origin + (lane & 2) * 2 + (lane & 1) * 8;
+            auto* dst = reinterpret_cast<uint2*>(d + int64_t(row) * stride + col);
+            #pragma unroll
+            for (int j = 0; j < kMmasPerWarpN; ++j)
+              dst[j * 4] = packed[j];
+          }
+          continue;
+        }
+        // The Linear forward epilogue holds only one MMA row. Pack its
+        // vectors before testing the row bound, keeping all lanes active.
+        constexpr int count = Linear && kMmasPerWarpM == 1 ? kMmasPerWarpN / 2 : 1;
         #pragma unroll
-        for (int j = 0; j < kMmasPerWarpN; j += 2) {
-          const uint2 first = pack_bf16_quartet(acc[i][j], half, lane);
-          const uint2 second = pack_bf16_quartet(acc[i][j + 1], half, lane);
-          const bool upper_atom = (lane & 2) != 0;
-          const uint2 send = upper_atom ? first : second;
-          const uint2 peer{__shfl_xor_sync(0xffffffffu, send.x, 2),
-                           __shfl_xor_sync(0xffffffffu, send.y, 2)};
-          const uint4 value = upper_atom ? uint4{peer.x, peer.y, second.x, second.y}
-                                        : uint4{first.x, first.y, peer.x, peer.y};
-          const int col = col_origin + j * 16 + (lane & 3) * 8;
-          if (row < m)
-            *reinterpret_cast<uint4*>(d + int64_t(row) * stride + col) = value;
+        for (int base = 0; base < kMmasPerWarpN; base += 2 * count) {
+          uint4 packed[count];
+          #pragma unroll
+          for (int v = 0; v < count; ++v) {
+            const int j = base + 2 * v;
+            const uint2 first = pack_bf16_quartet(acc[i][j], half, lane);
+            const uint2 second = pack_bf16_quartet(acc[i][j + 1], half, lane);
+            const bool upper_atom = (lane & 2) != 0;
+            const uint2 send = upper_atom ? first : second;
+            const uint2 peer{__shfl_xor_sync(0xffffffffu, send.x, 2),
+                             __shfl_xor_sync(0xffffffffu, send.y, 2)};
+            const uint4 value = upper_atom ? uint4{peer.x, peer.y, second.x, second.y}
+                                          : uint4{first.x, first.y, peer.x, peer.y};
+            packed[v] = value;
+          }
+          if (row < m) {
+            const int col = col_origin + base * 16 + (lane & 3) * 8;
+            auto* dst = reinterpret_cast<uint4*>(d + int64_t(row) * stride + col);
+            #pragma unroll
+            for (int v = 0; v < count; ++v)
+              dst[v * 4] = packed[v];
+          }
         }
       }
     }

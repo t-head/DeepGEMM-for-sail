@@ -7,6 +7,86 @@
 # True INT8 indexer is supported only on 810E.
 # Sections are split per UT type; append new cases under the matching section.
 
+# ============ Bf16Linear ============
+# Short, balanced and merged tiles, then the independent dense products.
+Bf16Linear,data_type:bf16,m:4289,n:5376,k:14336,random_input:1
+Bf16Linear,data_type:bf16,m:4257,n:5376,k:7168,random_input:1
+Bf16Linear,data_type:bf16,m:33,n:5376,k:7168,random_input:1
+Bf16Linear,data_type:bf16,m:336,n:5120,k:5120,with_bias:1,random_input:1
+Bf16Linear,data_type:bf16,m:337,n:5120,k:5120,with_bias:1,random_input:1
+Bf16Linear,data_type:bf16,m:4161,n:5376,k:14336,random_input:1
+Bf16Linear,data_type:bf16,m:4673,n:5376,k:7168,random_input:1
+Bf16Linear,data_type:bf16,m:4240,n:5376,k:7168,random_input:1
+Bf16Linear,data_type:bf16,m:1281,n:5120,k:5120,with_bias:1,random_input:1
+Bf16Linear,data_type:bf16,m:1408,n:5120,k:13824,with_bias:1,random_input:1
+Bf16Linear,data_type:bf16,m:4097,n:5376,k:7168,random_input:1
+Bf16Linear,data_type:bf16,m:7456,n:5376,k:14336,random_input:1
+Bf16Linear,data_type:bf16,m:2049,n:5120,k:13824,with_bias:1,random_input:1
+Bf16Linear,data_type:bf16,m:2112,n:5120,k:13824,with_bias:1
+Bf16Linear,data_type:bf16,m:64,n:5120,k:5120,with_bias:1,offset_bias:1,graph_replays:2
+Bf16Linear,data_type:bf16,m:1024,n:5120,k:5120,with_bias:1,offset_bias:1,random_input:1
+Bf16Linear,data_type:bf16,m:1024,n:5120,k:5120,with_bias:1,contiguous_grad:1,random_input:1
+Bf16Linear,data_type:bf16,m:96,n:13824,k:5120,with_bias:1,contiguous_grad:1,random_input:1
+Bf16Linear,data_type:bf16,m:31,n:160,k:128,with_bias:1,fp16_autocast:1
+Bf16Linear,data_type:bf16,m:64,n:5120,k:5120,fp16_autocast:1,frozen_weight:1,random_input:1
+Bf16Linear,data_type:bf16,m:32,n:5120,k:5120,with_bias:1,random_input:1
+Bf16Linear,data_type:bf16,m:96,n:7168,k:5376,random_input:1,graph_replays:2
+Bf16Linear,data_type:bf16,m:320,n:13824,k:5120,with_bias:1
+Bf16Linear,data_type:bf16,m:832,n:5120,k:5120,with_bias:1,random_input:1
+Bf16Linear,data_type:bf16,m:1024,n:5120,k:5120,with_bias:1,graph_replays:2
+Bf16Linear,data_type:bf16,m:2049,n:5376,k:7168
+Bf16Linear,data_type:bf16,m:4097,n:5376,k:14336
+Bf16Linear,data_type:bf16,m:137,n:160,k:128,with_bias:1
+Bf16Linear,data_type:bf16,m:128,n:5120,k:5120,num_sms:4
+Bf16Linear,data_type:bf16,m:4096,n:5120,k:5120,with_bias:1,negative:1
+
+# ============ Bf16LinearBackward ============
+# Rectangular projections, a partial reduction, graph replay and NN/TN fallback.
+Bf16LinearBackward,data_type:bf16,m:5121,n:7168,k:5376,random_input:1
+Bf16LinearBackward,data_type:bf16,m:7169,n:7168,k:5376,random_input:1
+Bf16LinearBackward,data_type:bf16,m:4481,n:5376,k:7168,random_input:1
+Bf16LinearBackward,data_type:bf16,m:4737,n:5376,k:7168,random_input:1
+Bf16LinearBackward,data_type:bf16,m:257,n:5120,k:5120,with_bias:1,random_input:1
+Bf16LinearBackward,data_type:bf16,m:907,n:5120,k:5120,with_bias:1,random_input:1
+Bf16LinearBackward,data_type:bf16,m:4161,n:5376,k:7168,random_input:1
+Bf16LinearBackward,data_type:bf16,m:4768,n:5376,k:7168,random_input:1
+Bf16LinearBackward,data_type:bf16,m:4800,n:5376,k:7168,random_input:1
+Bf16LinearBackward,data_type:bf16,m:4097,n:5376,k:7168,random_input:1
+Bf16LinearBackward,data_type:bf16,m:4160,n:5376,k:7168,random_input:1
+Bf16LinearBackward,data_type:bf16,m:4097,n:5120,k:13824,graph_replays:2
+Bf16LinearBackward,data_type:bf16,m:2049,n:5376,k:7168,random_input:1
+Bf16LinearBackward,data_type:bf16,m:2880,n:5376,k:7168,random_input:1
+Bf16LinearBackward,data_type:bf16,m:4097,n:5120,k:13824,random_input:1
+Bf16LinearBackward,data_type:bf16,m:321,n:5376,k:7168,random_input:1
+Bf16LinearBackward,data_type:bf16,m:2048,n:7168,k:5376,random_input:1
+Bf16LinearBackward,data_type:bf16,m:4097,n:5120,k:5120,random_input:1
+Bf16LinearBackward,data_type:bf16,m:513,n:4352,k:4096,worker_thread:1,graph_replays:2
+Bf16LinearBackward,data_type:bf16,m:512,n:5376,k:14336
+Bf16LinearBackward,data_type:bf16,m:1025,n:13824,k:5120
+Bf16LinearBackward,data_type:bf16,m:2049,n:16384,k:4096,worker_thread:1
+Bf16LinearBackward,data_type:bf16,m:32,n:13824,k:5120,worker_thread:1
+Bf16LinearBackward,data_type:bf16,m:64,n:7168,k:5376,random_input:1
+Bf16LinearBackward,data_type:bf16,m:65,n:5376,k:14336
+Bf16LinearBackward,data_type:bf16,m:96,n:7168,k:5376,random_input:1,graph_replays:2
+Bf16LinearBackward,data_type:bf16,m:128,n:5120,k:5120
+Bf16LinearBackward,data_type:bf16,m:129,n:13824,k:5120,random_input:1
+Bf16LinearBackward,data_type:bf16,m:192,n:5376,k:7168
+Bf16LinearBackward,data_type:bf16,m:193,n:5376,k:7168
+Bf16LinearBackward,data_type:bf16,m:512,n:28672,k:5376,random_input:1
+Bf16LinearBackward,data_type:bf16,m:129,n:7168,k:5376
+Bf16LinearBackward,data_type:bf16,m:256,n:13824,k:5120
+Bf16LinearBackward,data_type:bf16,m:257,n:28672,k:5376
+Bf16LinearBackward,data_type:bf16,m:129,n:5120,k:13824
+Bf16LinearBackward,data_type:bf16,m:320,n:5376,k:7168
+Bf16LinearBackward,data_type:bf16,m:384,n:5376,k:14336
+Bf16LinearBackward,data_type:bf16,m:448,n:13824,k:5120
+Bf16LinearBackward,data_type:bf16,m:511,n:4096,k:4096,worker_thread:1
+Bf16LinearBackward,data_type:bf16,m:513,n:4096,k:4096,num_sms:4
+Bf16LinearBackward,data_type:bf16,m:127,n:140,k:257,negative:1,check_contract:1
+Bf16LinearBackward,data_type:bf16,m:0,n:128,k:64
+Bf16LinearBackward,data_type:bf16,m:32,n:64,k:0
+Bf16LinearBackward,data_type:bf16,m:16,n:0,k:128
+
 # ============ V41fQkvLora ============
 # Replay coverage for decode, the cooperative row path on 39 CUs, and a prefill tail.
 V41fQkvLora,data_type:fp8,m:32,n:32768
@@ -33,6 +113,9 @@ DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1,configs:[20,64,64,64,16,16,2]
 
 # --- DenseGemm / bf16 ---
+# Dispatch dX and dW on separate fresh threads with tensors owned by the caller.
+DenseGemm,data_type:bf16,layout:nn,m:512,n:128,k:128,worker_thread:1
+DenseGemm,data_type:bf16,layout:tn,m:128,n:128,k:512,worker_thread:1
 # NN reads a contiguous [K,N] weight, including partial N and K tiles.
 DenseGemm,data_type:bf16,layout:nn,m:113,n:280,k:136,pattern:pipeline
 DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:259,n:264,k:288,accumulate:separate,graph_replays:3

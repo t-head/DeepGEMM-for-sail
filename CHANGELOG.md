@@ -8,6 +8,9 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
+- **M890 BF16 linear training** adds `bf16_linear` with optional bias and
+  first-order autograd, plus `bf16_linear_backward` for joint input and
+  weight gradients on supported projections.
 - **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
   BF16 or FP32 output and optional accumulation. 810E remains NT-only.
 
@@ -29,6 +32,8 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Fixed
 
+- **M890 BF16 dense GEMM** initializes a missing driver context on backward
+  workers before loading or launching a kernel on the current device.
 - Dense BF16 GEMM respects lazy negative inputs, rejects lazy negative
   outputs and tracks writes to the output for PyTorch autograd.
 
