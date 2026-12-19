@@ -8,6 +8,8 @@ inline constexpr int kV41Hidden = 5120;
 inline constexpr int kV41QRank = 1280;
 inline constexpr int kV41KVRank = 512;
 inline constexpr int kV41SlotBytes = 528;
+// Unit-scale E4M3 KV rows (UNIFORM_FP8) store only the 512 payload bytes.
+inline constexpr int kV41UniformFp8SlotBytes = kV41KVRank;
 
 struct V41fProjectionArgs {
     const void* a;

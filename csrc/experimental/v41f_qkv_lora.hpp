@@ -50,13 +50,15 @@ static void v41f_qkv_lora(const ScaledTensor& x, const ScaledTensor& qkv_weight,
     check_dense(cos_sin, {cos_sin.size(0), 64}, torch::kFloat, 4, "cos_sin");
     check_dense(q, {m, n}, torch::kBFloat16, 16, "q");
 
+    const auto slot_bytes = cache.dim() == 4 ? cache.size(3) : 0;
     TORCH_CHECK(cache.device() == x.first.device() && cache.scalar_type() == torch::kUInt8 &&
                 cache.dim() == 4 && cache.size(0) > 0 && cache.size(1) > 0 &&
-                cache.size(2) == 1 && cache.size(3) == kV41SlotBytes &&
-                cache.stride(3) == 1 && cache.stride(1) == kV41SlotBytes &&
-                cache.stride(0) / kV41SlotBytes >= cache.size(1) &&
+                cache.size(2) == 1 &&
+                (slot_bytes == kV41SlotBytes || slot_bytes == kV41UniformFp8SlotBytes) &&
+                cache.stride(3) == 1 && cache.stride(1) == slot_bytes &&
+                cache.stride(0) / slot_bytes >= cache.size(1) &&
                 cache.stride(0) % 4 == 0 && reinterpret_cast<uintptr_t>(cache.data_ptr()) % 4 == 0,
-                "cache must be a [pages, slots_per_page, 1, 528] byte view with aligned pages");
+                "cache must be a [pages, slots_per_page, 1, 528 or 512] byte view with aligned pages");
 
     const auto* properties = at::cuda::getCurrentDeviceProperties();
     const bool tuned = !get_env<int>("DG_V41F_QKV_LORA_GENERAL", 0);

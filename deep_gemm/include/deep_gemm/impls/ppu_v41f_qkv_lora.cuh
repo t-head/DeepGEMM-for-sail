@@ -133,7 +133,7 @@ __device__ __forceinline__ void v41_store_qa(const V41fQkvRowsArgs& args, int ro
     }
 }
 
-template <bool KeepFp32>
+template <bool KeepFp32, bool UniformFp8>
 __device__ __forceinline__ void v41_store_kv(const V41fQkvRowsArgs& args, int row_idx, int lane,
                                             const __ppu_bfloat16* row) {
     const int32_t slot = args.slots[row_idx];
@@ -159,9 +159,13 @@ __device__ __forceinline__ void v41_store_kv(const V41fQkvRowsArgs& args, int ro
             }
         }
     }
-    auto* out = args.cache + page * args.page_stride + int64_t(in_page) * kV41SlotBytes;
-    V41fNormalizedPack<KeepFp32> normalized[kV41KVRank / 256];
-    v41_normalize<kV41KVRank, KeepFp32>(row, static_cast<const __ppu_bfloat16*>(args.kv_norm_weight),
+    constexpr int kSlotBytes = UniformFp8 ? kV41UniformFp8SlotBytes : kV41SlotBytes;
+    auto* out = args.cache + page * args.page_stride + int64_t(in_page) * kSlotBytes;
+    // UNIFORM_FP8 keeps the full-precision normalized row through the RoPE
+    // rotation, then rounds through BF16 before the unit-scale E4M3 cast.
+    constexpr bool kKeepFp32 = KeepFp32 || UniformFp8;
+    V41fNormalizedPack<kKeepFp32> normalized[kV41KVRank / 256];
+    v41_normalize<kV41KVRank, kKeepFp32>(row, static_cast<const __ppu_bfloat16*>(args.kv_norm_weight),
                              normalized, lane, args.eps, 1.f);
     #pragma unroll
     for (int i = 0; i < kV41KVRank / 256; ++i) {
@@ -169,7 +173,7 @@ __device__ __forceinline__ void v41_store_kv(const V41fQkvRowsArgs& args, int ro
         float values[8];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float2 v = v41_normalized_pair<KeepFp32>(normalized[i], j);
+            const float2 v = v41_normalized_pair<kKeepFp32>(normalized[i], j);
             values[2 * j] = v.x;
             values[2 * j + 1] = v.y;
         }
@@ -181,11 +185,28 @@ __device__ __forceinline__ void v41_store_kv(const V41fQkvRowsArgs& args, int ro
                 const float x = values[2 * j], y = values[2 * j + 1];
                 const float c = rope[d], s = rope[d + 32];
                 float2 rotated = make_float2(fmaf(-y, s, x * c), fmaf(x, s, y * c));
-                if constexpr (!KeepFp32)
+                if constexpr (!kKeepFp32)
                     rotated = DG_BF1622FLOAT2(DG_FLOATS2BF162_RN(rotated.x, rotated.y));
                 values[2 * j] = rotated.x;
                 values[2 * j + 1] = rotated.y;
             }
+        }
+
+        auto* payload = reinterpret_cast<uint32_t*>(out + col);
+        if constexpr (UniformFp8) {
+            // Match _kv_norm_rope_fp8_store: round the normalized/rotated row
+            // through the BF16 input dtype, then cast with a fixed scale 1.0.
+            float clamped[8];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 rounded = DG_BF1622FLOAT2(
+                    DG_FLOATS2BF162_RN(values[2 * j], values[2 * j + 1]));
+                clamped[2 * j] = fminf(fmaxf(rounded.x, -448.f), 448.f);
+                clamped[2 * j + 1] = fminf(fmaxf(rounded.y, -448.f), 448.f);
+            }
+            payload[0] = v41_pack_fp8(clamped, 1.f);
+            payload[1] = v41_pack_fp8(clamped + 4, 1.f);
+            continue;
         }
 
         float maximum = 0;
@@ -200,7 +221,6 @@ __device__ __forceinline__ void v41_store_kv(const V41fQkvRowsArgs& args, int ro
         const int exponent = max(static_cast<int>(bits >> 23) - 8 +
                                  static_cast<int>((bits & 0x7fffffu) > 0x600000u), 114);
         const float inverse = __uint_as_float(static_cast<uint32_t>(254 - exponent) << 23);
-        auto* payload = reinterpret_cast<uint32_t*>(out + col);
         payload[0] = v41_pack_fp8(values, inverse);
         payload[1] = v41_pack_fp8(values + 4, inverse);
         if (lane % 4 == 0)
@@ -273,7 +293,7 @@ __device__ __forceinline__ void v41_store_qa_factored(const V41fQkvRowsArgs& arg
     }
 }
 
-template <bool UseFp32>
+template <bool UseFp32, bool UniformFp8 = false>
 __device__ __forceinline__ void v41f_qkv_row(const V41fQkvRowsArgs& args, int row_idx) {
     const auto* row = static_cast<const __ppu_bfloat16*>(args.projected) +
                       int64_t(row_idx) * (kV41QRank + kV41KVRank);
@@ -284,15 +304,15 @@ __device__ __forceinline__ void v41f_qkv_row(const V41fQkvRowsArgs& args, int ro
         else
             v41_store_qa<false>(args, row_idx, lane, row);
     } else {
-        v41_store_kv<UseFp32>(args, row_idx, lane, row + kV41QRank);
+        v41_store_kv<UseFp32, UniformFp8>(args, row_idx, lane, row + kV41QRank);
     }
 }
 
-template <bool UseFp32>
+template <bool UseFp32, bool UniformFp8 = false>
 __device__ __forceinline__ void v41f_qkv_rows(const V41fQkvRowsArgs& args) {
     const int row_idx = blockIdx.x * (blockDim.x / 64) + threadIdx.x / 64;
     if (row_idx < args.m)
-        v41f_qkv_row<UseFp32>(args, row_idx);
+        v41f_qkv_row<UseFp32, UniformFp8>(args, row_idx);
 }
 
 } // namespace deep_gemm::experimental

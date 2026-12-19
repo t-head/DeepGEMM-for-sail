@@ -22,22 +22,23 @@ public:
         LaunchArgs launch_args;
         V41fQkvRowsArgs rows;
         bool use_fp32_rows;
+        bool uniform_fp8;
     };
 
     static auto compile_key(const Args& args) {
-        return std::make_tuple(args.launch_args.block_dim.x, args.use_fp32_rows);
+        return std::make_tuple(args.launch_args.block_dim.x, args.use_fp32_rows, args.uniform_fp8);
     }
 
     static std::string generate_impl(const Args& args) {
-        const auto [threads, use_fp32_rows] = compile_key(args);
+        const auto [threads, use_fp32_rows, uniform_fp8] = compile_key(args);
         return fmt::format(R"(
 #include <deep_gemm/impls/ppu_v41f_qkv_lora.cuh>
 static_assert(sizeof(deep_gemm::experimental::V41fQkvRowsArgs) == {});
 extern "C" __global__ __launch_bounds__({})
 void ppu_v41f_qkv_rows(deep_gemm::experimental::V41fQkvRowsArgs args) {{
-    deep_gemm::experimental::v41f_qkv_rows<{}>(args);
+    deep_gemm::experimental::v41f_qkv_rows<{}, {}>(args);
 }}
-)", sizeof(V41fQkvRowsArgs), threads, use_fp32_rows);
+)", sizeof(V41fQkvRowsArgs), threads, use_fp32_rows, uniform_fp8);
     }
 
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, const Args& args) {
@@ -75,11 +76,12 @@ inline void log_v41f_row_launch(const char* path, const KernelHandle& kernel, co
            path, launch.grid_dim.x, launch.block_dim.x, launch.smem_size, registers, stack_bytes);
 }
 
-inline void launch_v41f_qkv_rows(const V41fQkvRowsArgs& rows, bool use_fp32_rows) {
+inline void launch_v41f_qkv_rows(const V41fQkvRowsArgs& rows, bool use_fp32_rows, bool uniform_fp8) {
     constexpr int kThreads = 128;
     constexpr int kRowsPerCTA = kThreads / 64;
     const V41fQkvRowsRuntime::Args args{
         {dim3(ceil_div<int64_t>(rows.m, kRowsPerCTA)), dim3(kThreads), 0}, rows, use_fp32_rows,
+        uniform_fp8,
     };
     const auto& runtime = compiler->build_cached<V41fQkvRowsRuntime>("ppu_v41f_qkv_rows", args);
     if (get_env<int>("show_log", 0))
@@ -97,6 +99,7 @@ public:
         const V41fProjectionPlan& plan;
         int n, k;
         bool use_fp32_rows;
+        bool uniform_fp8_rows;
     };
 
     static auto compile_key(const Args& args) {
@@ -110,12 +113,14 @@ public:
                                schedule.pipeline == Pipeline::PrefetchAndFuseScaleStore,
                                schedule.packed_scale_multiply, b_cache_policy,
                                args.launch_args.block_dim.x, args.launch_args.smem_size,
-                               Cooperative && args.use_fp32_rows);
+                               Cooperative && args.use_fp32_rows,
+                               Cooperative && args.uniform_fp8_rows);
     }
 
     static std::string generate_impl(const Args& args) {
         const auto [n, k, bm, bn, bk, wm, wn, stages, groups, s2, prefetch, fuse_scale_store,
-                    packed_scale_multiply, b_cache_policy, threads, smem, use_fp32_rows] = compile_key(args);
+                    packed_scale_multiply, b_cache_policy, threads, smem, use_fp32_rows,
+                    uniform_fp8_rows] = compile_key(args);
         auto code = fmt::format(R"(
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/impls/ppu_v41f_qkv_projection.cuh>
@@ -146,9 +151,9 @@ void ppu_v41f_projection_rows(V41fProjectionArgs projection, V41fQkvRowsArgs row
     const int rows_per_cta = blockDim.x / 64;
     for (int row = blockIdx.x * rows_per_cta + threadIdx.x / 64;
          row < rows.m; row += gridDim.x * rows_per_cta)
-        v41f_qkv_row<{}>(rows, row);
+        v41f_qkv_row<{}, {}>(rows, row);
 }}
-)", sizeof(V41fQkvRowsArgs), use_fp32_rows);
+)", sizeof(V41fQkvRowsArgs), use_fp32_rows, uniform_fp8_rows);
         } else {
             const auto& hw = PpuHwParams::instance();
             return code + fmt::format(R"(
@@ -187,7 +192,8 @@ void ppu_v41f_projection(V41fProjectionArgs projection) {{
 template <bool Cooperative = false>
 inline void launch_v41f_projection(
         const ScaledTensor& input, const ScaledTensor& weight, const torch::Tensor& output,
-        const V41fProjectionPlan& plan, const V41fQkvRowsArgs& rows = {}, bool use_fp32_rows = false) {
+        const V41fProjectionPlan& plan, const V41fQkvRowsArgs& rows = {}, bool use_fp32_rows = false,
+        bool uniform_fp8_rows = false) {
     using Runtime = V41fProjectionRuntime<Cooperative>;
     const auto& tile = plan.tile;
     const int threads = (tile.m / tile.warp_m) * (tile.n / tile.warp_n) * 32;
@@ -197,6 +203,7 @@ inline void launch_v41f_projection(
         {input.first.data_ptr(), weight.first.data_ptr(), input.second.data_ptr<float>(),
          weight.second.data_ptr<float>(), output.data_ptr(), static_cast<int32_t>(input.first.size(0))},
         rows, plan, static_cast<int>(output.size(1)), static_cast<int>(input.first.size(1)), use_fp32_rows,
+        uniform_fp8_rows,
     };
     constexpr const char* name = Cooperative ? "ppu_v41f_projection_rows" : "ppu_v41f_projection";
     const auto& runtime = compiler->build_cached<Runtime>(name, args);
@@ -231,6 +238,7 @@ inline HgtxRangeGuard profile_v41f_qkv_lora(int m, int n, const torch::Tensor& c
     params.add_params("cos_rows", cos_sin.size(0));
     params.add_params("cache_pages", cache.size(0));
     params.add_params("slots_per_page", cache.size(1));
+    params.add_params("slot_bytes", cache.size(3));
     params.add_params("page_stride_bytes", cache.stride(0));
     params.add_params("eps", fmt::format("{:.{}g}", eps, std::numeric_limits<float>::max_digits10));
     return show_gemm_ut(params);
@@ -266,13 +274,18 @@ inline void run_v41f_qkv_lora(
     const auto q_a_scale = torch::empty({m, 1}, x.second.options());
     const auto rows = make_v41f_qkv_rows_args(projected, q_norm_weight, kv_norm_weight,
                                             positions, cos_sin, slots, q_a, q_a_scale, cache, eps);
+    const int slot_bytes = static_cast<int>(cache.size(3));
+    TORCH_CHECK(slot_bytes == kV41SlotBytes || slot_bytes == kV41UniformFp8SlotBytes,
+                "cache slot must be 528 (V41_NEW) or 512 (UNIFORM_FP8) bytes");
+    const bool uniform_fp8 = slot_bytes == kV41UniformFp8SlotBytes;
     // At small M the packed BF16 path has lower standalone row latency.
     const bool use_fp32_rows = m > 128;
     if (plan.cooperative_rows) {
-        launch_v41f_projection<true>(x, qkv_weight, projected, plan.projection, rows, use_fp32_rows);
+        launch_v41f_projection<true>(x, qkv_weight, projected, plan.projection, rows, use_fp32_rows,
+                                     uniform_fp8);
     } else {
         launch_v41f_projection(x, qkv_weight, projected, plan.projection);
-        launch_v41f_qkv_rows(rows, use_fp32_rows);
+        launch_v41f_qkv_rows(rows, use_fp32_rows, uniform_fp8);
     }
     launch_v41f_projection({q_a, q_a_scale}, q_b_weight, q, plan.q_b);
 }

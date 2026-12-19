@@ -349,13 +349,24 @@ inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, i
             // Wide vocab-like NT GEMMs: keep the full M extent in one tile when it fits
             // (avoids re-reading the large weight matrix per M tile and enables the
             // streaming B cache policy), with a 256-wide N tile and the measured warp
-            // grids/pipeline from the compact tile table.
+            // grids/pipeline from the compact tile table. Small M (<= 64) gets a
+            // matching BM so decode rows are not padded 2x/4x to BM=128.
             if (get_env<int>("DG_BF16_WIDE_N_TILE", 1) != 0 &&
-                m >= 32 && m <= 1024 && n >= 65536 && k >= 1024) {
-                const int bm = m <= 128 ? 128 : (m <= 192 ? 192 : 256);
-                const int bn = 256, bk = 64, stages = 4;
-                const int wm = bm == 192 ? 48 : 64;
+                m >= 1 && m <= 1024 && n >= 65536 && k >= 1024) {
+                const int bm = m <= 32 ? 32 : (m <= 64 ? 64 : (m <= 128 ? 128 : (m <= 192 ? 192 : 256)));
+                const int bn = 256, bk = 64;
+                const int wm = bm <= 32 ? 16 : (bm <= 64 ? 32 : (bm == 192 ? 48 : 64));
                 const int wn = 64;
+                const int default_stages = bm <= 64 ? 5 : (bm <= 128 ? 4 : 3);
+                // 256 KB SMEM budget; clamp env overrides so every stage choice stays legal.
+                int max_stages = 2;
+                for (int s = 2; s <= 8; ++s) {
+                    if (std::get<0>(get_smem_config(s, k, bm, bn, bk)) <= 262144)
+                        max_stages = s;
+                }
+                const int requested_stages = get_env<int>("DG_BF16_WIDE_N_STAGES", 0);
+                const int stages = requested_stages >= 2
+                    ? std::min(requested_stages, max_stages) : default_stages;
                 return {num_sms, bm, bn, bk, wm, wn, bk, stages};
             }
         }
