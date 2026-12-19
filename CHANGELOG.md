@@ -5,6 +5,9 @@ This document records user-visible changes for formal DeepGEMM-for-sail releases
 DeepGEMM-for-sail maintains its release identifiers independently of the upstream [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM) project.
 
 ## unreleased
+- **MegaMoE pre-dispatch**: optionally reuse staged MXFP4 input with
+  `prequant_x_sf` and scale MXFP4 or INT8 route weights with `topk_scale`.
+  Existing calls retain their original behavior.
 
 ### Added
 

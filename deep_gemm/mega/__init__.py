@@ -264,6 +264,9 @@ def mega_moe_pre_dispatch(
     num_tokens: int,
     group_size: int = 32,
     mma_type: str = "fp4xfp4",
+    *,
+    prequant_x_sf: Optional[torch.Tensor] = None,
+    topk_scale: float = 1.0,
 ) -> None:
     """Prepare BF16 inputs and routes for the selected precision workspace.
 
@@ -273,6 +276,15 @@ def mega_moe_pre_dispatch(
     Input expert IDs can be int32 or int64. The workspace stores them as int64.
     Valid physical expert IDs must be distinct within each token.
 
+    For MXFP4 only, supplying `prequant_x_sf` requires the caller to populate
+    `buf_x[:num_tokens]` with matching packed MXFP4 activations before this call.
+    Pre-dispatch then leaves that payload unchanged and does not read BF16 values
+    from `x` (which must still satisfy the input tensor contract). Supply contiguous
+    E8M0 scales on the workspace device, with a 16-byte-aligned start for nonempty
+    input: uint8 [num_tokens, hidden / 32] or packed uint16 [num_tokens, hidden / 64].
+    `topk_scale` scales valid route weights as they are staged; non-default values
+    are supported by MXFP4 and INT8 workspaces only.
+
     W4A4 and INT8 can also consume inputs staged directly in the workspace.
     Every rank must call compute once per forward, including ranks with zero tokens.
     In Stage 1, sources push route slots, counts and scales. Destinations pull quantized tokens.
@@ -280,7 +292,9 @@ def mega_moe_pre_dispatch(
     _C.mega_moe_pre_dispatch(
         x, topk_idx, topk_weights,
         buf_x, buf_x_sf, buf_topk_idx, buf_topk_weights,
-        num_tokens, group_size, _normalize_mma_type(mma_type))
+        num_tokens, group_size, _normalize_mma_type(mma_type),
+        prequant_x_sf=prequant_x_sf,
+        topk_scale=topk_scale)
 
 
 def _shared_expert_forward(
