@@ -236,15 +236,21 @@ static std::optional<CopyTile> select_fp4_l1_tile(
     const int64_t panels = int64_t(groups) * (n / 256);
     // A 64x128 CTA has four warps and fits six times per CU on 890P.
     // Avoid widening sparse, narrow tiles when the queue is already short.
-    const bool short_queue = panels <= 6LL * base.num_sms;
+    const int64_t grid = 6LL * base.num_sms;
+    const bool short_queue = panels <= grid;
     if (bm == 32 && rows >= (k >= n ? bm / 10 : bm / 8) && rows < bm) {
-        if (short_queue && base.block_n < 256)
+        // BN128 doubles the panel count. For short queues, require
+        // enough live rows to amortize the three-stage load pipeline.
+        // Otherwise fast ranks simply spend the saved time waiting in L2.
+        const bool few_panels = panels <= 2 * grid;
+        if ((short_queue && base.block_n < 256) ||
+            (few_panels && rows < 3 * ceil_div<int64_t>(panels, grid)))
             return std::nullopt;
         // Long K amortizes the larger accumulator. Otherwise narrow N
         // for short queues to keep enough independent dispatch work.
         if (k >= n && rows >= bm / 5)
             return CopyTile{128, 256, 64, 64, 64, 3};
-        const bool narrow = rows < bm / 4 || panels <= 12LL * base.num_sms;
+        const bool narrow = rows < bm / 4 || few_panels;
         return CopyTile{64, narrow ? 128 : 256, 64, 32, 64, 3};
     }
     if (bm == 64 && (k >= n || 3 * rows >= 2 * bm))
