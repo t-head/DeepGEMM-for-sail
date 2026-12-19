@@ -224,6 +224,38 @@ static int select_l1_copy_blocks(
     return best_ncb;
 }
 
+// L1 overlaps dispatch with GEMM. Unlike L2, its K is the packed input
+// width and its N includes both gate and up. Use the same static row
+// estimate, but recompute the copy budget after selecting the tile.
+static std::optional<CopyTile> select_fp4_l1_tile(
+    int expected_m, int n, int k, int groups, int ranks, const MegaMoEPhaseConfig& base) {
+    if (ranks <= 1 || n % 256 || k % 256 || k < 3 * 64)
+        return std::nullopt;
+    const int rows = expected_m - 1;
+    const int bm = base.block_m;
+    const int64_t panels = int64_t(groups) * (n / 256);
+    // A 64x128 CTA has four warps and fits six times per CU on 890P.
+    // Avoid widening sparse, narrow tiles when the queue is already short.
+    const bool short_queue = panels <= 6LL * base.num_sms;
+    if (bm == 32 && rows >= (k >= n ? bm / 10 : bm / 8) && rows < bm) {
+        if (short_queue && base.block_n < 256)
+            return std::nullopt;
+        // Long K amortizes the larger accumulator. Otherwise narrow N
+        // for short queues to keep enough independent dispatch work.
+        if (k >= n && rows >= bm / 5)
+            return CopyTile{128, 256, 64, 64, 64, 3};
+        const bool narrow = rows < bm / 4 || panels <= 12LL * base.num_sms;
+        return CopyTile{64, narrow ? 128 : 256, 64, 32, 64, 3};
+    }
+    if (bm == 64 && (k >= n || 3 * rows >= 2 * bm))
+        return CopyTile{128, 256, 64, 64, 64, 3};
+    // Near the BM256 transition, two BM128 CTAs can cover one BM256
+    // task with less padding on short queues.
+    if (bm == 256 && rows >= bm / 2 && rows < bm / 2 + base.warp_m / 2 && short_queue)
+        return CopyTile{128, 256, 64, 64, 64, 3};
+    return std::nullopt;
+}
+
 static MegaMoEL1Config get_l1_config(
     int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
@@ -234,7 +266,13 @@ static MegaMoEL1Config get_l1_config(
         expert_metadata_smem_bytes(num_experts_per_rank, num_ranks));
     DG_HOST_ASSERT(fused_tile_fits(config, num_ranks, num_experts_per_rank));
 
-    const auto record = select_copy_tile(n, k, num_experts_per_rank, num_ranks, expected_m, config);
+    auto record = select_copy_tile(n, k, num_experts_per_rank, num_ranks, expected_m, config);
+    if (!record) {
+        record = select_fp4_l1_tile(expected_m, n, k, num_experts_per_rank, num_ranks, config);
+        if (record && deep_gemm_lut::get_runtime_config(expected_m, n, k * 2, num_experts_per_rank,
+                GemmType::MegaMoE, deep_gemm_lut::RuntimeLutKind::FP4))
+            record.reset();
+    }
     if (record) {
         const auto& t = *record;
         const MegaMoEPhaseConfig candidate{config.num_sms, t.bm, t.bn, t.bk,
