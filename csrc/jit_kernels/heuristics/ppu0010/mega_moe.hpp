@@ -264,6 +264,20 @@ static MegaMoEPhaseConfig finalize_fp4_l2_tile(MegaMoEPhaseConfig config, int n)
     return config;
 }
 
+static int fp4_l2_reduce_regs(int topk) {
+    // Separate live range after scatter. Fit to an M890P SDK 2.2.1 TopK sweep
+    // with BM64 and WM64x32: TopK 10/12/14/16 used 144/168/192/216 VREGs.
+    // WM32x32 needs only 96/120 at TopK 6/8; let the MMA term set its own floor.
+    // Allocation is in groups of eight and spills above 256 registers.
+    return std::min((24 + 12 * topk) / 8 * 8, 256);
+}
+
+// Eight compute warps need three resident CTAs to hide the short K loop.
+// If the reduce live range alone prevents that, prefer a compact CTA.
+static bool fp4_l2_register_limited(int topk, const PpuHwParams& hw) {
+    return 3 * 8 * fp4_l2_reduce_regs(topk) > hw.total_vreg_per_cu;
+}
+
 // Ordinary MXFP4 L2 only. Each 16x16x64 MMA consumes packed scales directly,
 // so one FP32 accumulator is live (no FP8 blockwise dequant accumulator).
 static auto estimate_fp4_l2_occupancy(const MegaMoEPhaseConfig& tile, int topk,
@@ -275,15 +289,10 @@ static auto estimate_fp4_l2_occupancy(const MegaMoEPhaseConfig& tile, int topk,
     // fragments live (WM64 x WN64 uses 232 VREGs vs 200 at BK64).
     // Apply the measured delta to the MMA lifetime only, before max(reduce).
     const int extra_fragment_regs = 32 * std::max(0, tile.block_k / 64 - 1);
-    // Separate live range after scatter. Fit to an M890P SDK 2.2.1 TopK sweep
-    // with BM64 and WM64x32: TopK 10/12/14/16 used 144/168/192/216 VREGs.
-    // WM32x32 needs only 96/120 at TopK 6/8; let the MMA term set its own floor.
-    // Allocation is in groups of eight and spills above 256 registers.
-    const int reduce_regs = std::min((24 + 12 * topk) / 8 * 8, 256);
     return estimate_gemm_occupancy(
         tile.block_m, tile.block_n, tile.block_k, tile.warp_m, tile.warp_n, tile.block_k,
         tile.smem_size, 4, 4, 32, hw.tsm_per_cu, hw.max_threads_per_cta,
-        hw.max_warps_per_cu, hw.total_vreg_per_cu, false, scale_regs + address_regs + extra_fragment_regs, reduce_regs);
+        hw.max_warps_per_cu, hw.total_vreg_per_cu, false, scale_regs + address_regs + extra_fragment_regs, fp4_l2_reduce_regs(topk));
 }
 
 // Under random distinct TopK routing an expert receives a binomial row count.
@@ -325,32 +334,43 @@ static std::pair<int64_t, int64_t> random_l2_m_blocks(double mean, int bm, int g
     return {estimate(tail), estimate(tail + 1.0)};
 }
 
+// Compare independent N tasks per CU with the two-buffer K loop.
+// Long task queues can absorb shorter prefetch distance on sparse M.
+static bool fp4_l2_long_queue(int groups, int n, int k, int num_sms) {
+    return int64_t(groups) * (n / 256) > int64_t(num_sms) * 2 * ceil_div(k, 64);
+}
+
 // BM recipes are shared with grouped FP4. The enabled L2 search does not use
 // a reference tile, occupancy floor, or an unscored fallback.
 static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4Shape& shape,
                                           int n, int k, int groups, int num_sms,
-                                          int ranks, int tokens, int topk, bool search) {
-    if (!search || tokens <= 0 || groups <= 0 || ranks <= 0 || topk <= 0 || k < 64 || k % 64) {
-        return {finalize_fp4_l2_tile(make_phase_config(deep_gemm_fp4_common::finish_grouped_fp4_config(
-            shape, n, k, num_sms, false, false)), n)};
-    }
-
+                                          int ranks, double em, int topk) {
+    DG_HOST_ASSERT(groups > 0 && ranks > 0 && topk > 0 && k > 0 && k % 32 == 0);
     const auto& hw = PpuHwParams::instance();
     const bool legacy_pipeline = shape.block_m == 256 && shape.block_n == 256;
     const bool tune_scatter = get_env<int>("DG_MEGAMOE_L2_TUNE_SCATTER", 0) != 0;
     const int bm = legacy_pipeline ? 128 : shape.block_m;
-    const double em = double(tokens) * topk / groups;
     const double sigma = std::sqrt(em * (1.0 - std::min(1.0, double(topk) / (groups * double(ranks)))));
     const auto load = random_l2_m_blocks(em, bm, groups, ranks, topk);
     const int64_t blocks = load.first, upper = load.second;
+    const bool long_queue = fp4_l2_long_queue(groups, n, k, num_sms);
+    // A dedicated scatter group costs one resident CTA. Prefer it only
+    // with enough independent N tasks and a sufficiently long K loop.
+    const bool prefer_pipeline = bm == 128 && !legacy_pipeline && ranks > 1 &&
+        n % 256 == 0 && k % 128 == 0 && k >= 3 * 128 && int64_t(groups) * (n / 256) >= num_sms &&
+        !long_queue && !fp4_l2_register_limited(topk, hw);
+    const bool dense = groups * std::exp(-em) < 1.0;
     const double rows = std::min(double(bm), em * groups / blocks);
     const double steady = std::max(0.0, em - sigma);
     const double queued = steady / (steady + bm);
-    using Rank = std::tuple<int64_t, double, int64_t, double, double, int, int, int, int, double, int, int, int>;
+    using Rank = std::tuple<int, int, double, double, int, int, double, int, int64_t, double, int64_t, double, int, int, int, int, int>;
     std::optional<Rank> best;
     MegaMoEL2Config tile{};
     const auto consider = [&](int bn, int bk, int wm, int wn, int stages, bool pipeline) {
-        if (n % bn || bm % wm || bn % wn || k % bk || stages > std::max(2, k / bk))
+        // The public API permits 64 unpacked values in the final K tile.
+        // Retain the grouped packing width for that partial tile.
+        const bool valid_k = k % 64 ? bk == shape.block_k : k % bk == 0;
+        if (n % bn || bm % wm || bn % wn || !valid_k || stages > std::max(2, ceil_div(k, bk)))
             return;
         const int m_warps = bm / wm, n_warps = bn / wn;
         const int warps = m_warps * n_warps;
@@ -392,11 +412,33 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
         const double cost = tasks * (1.0 + exposed) * std::max(memory, compute);
         // Compare A/B reads per output so narrower BN tiles get no size advantage.
         const double reads_per_output = double(fragment_reads) / (bm * bn);
-        // Break equal wave, WE and fragment costs by resident compute warps.
-        const int resident_warps = occ * warps;
-        const Rank rank{upper_waves, idle, waves, we_penalty, reads_per_output, -resident_warps,
-                        std::abs(m_warps - n_warps),
-                        -wm * wn, -wn, cost, -bn, -bk, -stages};
+        // Keep warp aspect ratios within 2:1 and prefer reuse over
+        // packing more small warps. Cover two BK64 transfers in flight.
+        const int aspect = std::max(0, wn - 2 * wm);
+        const bool narrow_m = 3 * em < bm && long_queue;
+        const bool compact = (fp4_l2_register_limited(topk, hw) || narrow_m) && occ >= 4;
+        const int parallelism = compact ? 0 : std::max(0, std::min(2, bm / 32) - m_warps);
+        const bool short_pipeline = compact && wm == 64;
+        const int target = short_pipeline ? 64 : std::max(128, 4096 / bm);
+        // Near a tile boundary even light skew queues another M block.
+        // Keep the short prefetch window as the queue builds up.
+        const int max_distance = (long_queue || em + 2 * std::sqrt(em) >= bm) && !pipeline && bm >= 32 ? 128 : 256;
+        const int distance = std::max({0, target - (stages - 1) * bk, (stages - 1) * bk - max_distance});
+        // Reward a compact launch only when all experts fit in one
+        // wave, or a wider M tile fills two waves of narrower N tasks.
+        const int64_t dense_tasks = int64_t(groups) * (n / bn);
+        const bool single_wave = dense && bm >= 32 && dense_tasks <= grid && upper_waves == 1;
+        const bool two_waves = 3 * (std::floor(em) + 1) <= bm && bm >= 64 && dense_tasks <= 2 * grid &&
+                               dense_tasks > grid && upper_waves == 2;
+        // Leave room for one additional expert block under light skew.
+        // A near-full second wave can otherwise spill into a third.
+        const bool has_reserve = dense_tasks + n / bn <= 2 * grid;
+        const int preferred_bk = prefer_pipeline && pipeline ? 128 : shape.block_k;
+        const Rank rank{int(prefer_pipeline && !pipeline), single_wave ? 0 : two_waves ? (has_reserve ? 1 : 2) : 3,
+                        single_wave || two_waves ? idle : 0.0, single_wave ? we_penalty : 0.0,
+                        int(bn != shape.block_n), aspect + parallelism, reads_per_output,
+                        distance + std::abs(bk - preferred_bk), upper_waves, idle, waves,
+                        cost * we_penalty, -occ * warps, -bn, -bk, -wn, -stages};
         if (!best || rank < *best) {
             best = rank;
             tile = {c, pipeline};
@@ -412,7 +454,7 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
                     consider(bn, bk, wm, wn, stages, false);
         }
     }
-    if (legacy_pipeline || (tune_scatter && bm == 128 && ranks > 1)) {
+    if (legacy_pipeline || prefer_pipeline || (tune_scatter && bm == 128 && ranks > 1)) {
         consider(256, 128, 64, 64, 3, true);
         consider(256, 64, 64, 64, 4, true);
     }
@@ -420,43 +462,76 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
     return tile;
 }
 
-// Return the exclusive search cutoff only when promotion actually succeeds.
-static std::pair<deep_gemm_fp4_common::GroupedFP4Shape, int> select_skew_aware_block_m(
-    int expected_m, int n, int k, int groups, int num_sms, int tokens, int ranks, int topk, int mode) {
+// Grouped FP4 supplies the initial M range. The ratios below are static
+// tuning parameters for the M890P. No routing histogram is available here.
+static auto select_skew_aware_block_m(int expected_m, int n, int k, int groups, int num_sms,
+                                      double em, int topk, int ranks) {
     const auto select = [&](int m) {
         return deep_gemm_fp4_common::select_fp4_block_m(m, n, k, groups, num_sms, false, false, 256, 128);
     };
     const auto shape = select(expected_m);
     const int bm = shape.block_m;
-    if (mode < 2 || mode > 4 || (bm != 32 && bm != 64) || expected_m >= bm)
-        return {shape, 0};
-
-    for (const auto& p : fp4_l2_profiles) {
-        if (p.sms != num_sms || p.ranks != ranks || p.groups != groups ||
-            p.n != n || p.packed_k != k || p.topk != topk)
-            continue;
-        const auto rule = bm == 32 ? p.to64 : p.to128;
-        if (rule.start > 0 && tokens >= rule.start) {
-            const auto next = select(bm);
-            if (next.block_m == 2 * bm)
-                return {next, rule.search_end};
-        }
-        break;
+    if ((bm != 32 && bm != 64) || em <= 0 || expected_m >= bm)
+        return shape;
+    // Discount one standard deviation of distinct-TopK random routing
+    // before estimating overflow, to protect nearly uniform workloads.
+    const double p = std::min(1.0, double(topk) / (groups * double(ranks)));
+    const double steady = em - std::sqrt(em * (1.0 - p));
+    if (steady <= 0 || p == 1.0)
+        return shape;
+    const auto& hw = PpuHwParams::instance();
+    const bool limited = fp4_l2_register_limited(topk, hw);
+    bool exchange = false;
+    if (limited) {
+        // Wider M can reuse a B panel when reduction already limits residency.
+        const double min_rows = bm == 32 ? 3.0 * bm / 8 : 5.0 * bm / 16;
+        if (steady < min_rows)
+            return shape;
+    } else if (shape.block_n != 256) {
+        return shape;
+    } else if (bm == 64) {
+        // Under a geometric load with mean em, q is the probability
+        // of crossing one BM. The first overflow block of each expert
+        // disappears when BM doubles. Require at least one such N task
+        // per CU before trading residency for dedicated scatter warps.
+        const double q = std::exp(-bm * std::log1p(1.0 / em));
+        const double saved_tasks = double(groups) * (n / shape.block_n) * q;
+        if (em < bm / 2 || saved_tasks < num_sms || ranks == 1 ||
+            fp4_l2_long_queue(groups, n, k, num_sms) || k % 128 || k < 3 * 128)
+            return shape;
+    } else if (fp4_l2_long_queue(groups, n, k, num_sms)) {
+        if (steady < bm / 5.0)
+            return shape;
+    } else {
+        // Exchange N for M at constant tile area once half the M rows
+        // are live, or if the wide CTA leaves over half of wave two idle.
+        const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            3, bm, shape.block_n, 32, 64, 64, n, false, false));
+        const auto wide = finalize_fp4_l2_tile({num_sms, bm, shape.block_n, 64, 32, 64, 3, smem}, n);
+        const int occ = estimate_fp4_l2_occupancy(wide, topk, hw).occ;
+        const double tasks_per_cu = double(groups) * n / (shape.block_n * double(num_sms));
+        const bool short_tail = tasks_per_cu > occ && tasks_per_cu < 1.5 * occ;
+        if (k % 128 || !occ || tasks_per_cu <= occ || (!short_tail && em < bm / 2))
+            return shape;
+        exchange = true;
     }
-    return {shape, 0};
+    auto next = select(bm);
+    if (next.block_m != 2 * bm)
+        return shape;
+    if (exchange) {
+        next.block_n = shape.block_n / 2;
+        next.block_k = 128;
+    }
+    return next;
 }
 
-// 0 grouped, 1 search, 2 calibrated BM, 3 calibrated BM + full search,
-// 4 calibrated BM + search only in the measured prefix of a promoted interval.
 static MegaMoEL2Config get_l2_config(
     int expected_m, int n, int k, int groups, int topk, int num_sms, int ranks, int tokens) {
-    int mode = get_env<int>("DG_MEGAMOE_L2_WAVES", 0);
-    if (mode && get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0))
-        mode = 0;
-    const auto [shape, search_end] = select_skew_aware_block_m(
-        expected_m, n, k, groups, num_sms, tokens, ranks, topk, mode);
-    const bool search = mode == 1 || mode == 3 || (mode == 4 && tokens < search_end);
-    return select_fp4_l2_tile(shape, n, k, groups, num_sms, ranks, tokens, topk, search);
+    // Preserve the fractional load separately from the grouped selector's
+    // capacity-clamped floor(em) + 1. Routing counts are not available here.
+    const double em = double(tokens) * topk / groups;
+    const auto shape = select_skew_aware_block_m(expected_m, n, k, groups, num_sms, em, topk, ranks);
+    return select_fp4_l2_tile(shape, n, k, groups, num_sms, ranks, std::max(em, double(topk) / groups), topk);
 }
 
 inline TuningConfig tuning_config(const TuningWorkload& workload) {
@@ -480,8 +555,6 @@ static const MegaMoEConfig& get_mega_moe_config(
     auto key = std::make_tuple(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                                hidden, intermediate_hidden, expected_m, num_sms,
                                num_tokens, num_topk, activation,
-                               get_env<int>("DG_MEGAMOE_L2_WAVES", 0),
-                               get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0),
                                get_env<int>("DG_MEGAMOE_L2_TUNE_SCATTER", 0));
     static thread_local std::map<decltype(key), MegaMoEConfig> cache;
     if (const auto found = cache.find(key); found != cache.end())
