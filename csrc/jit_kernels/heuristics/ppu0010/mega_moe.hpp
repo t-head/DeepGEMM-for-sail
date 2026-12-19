@@ -256,6 +256,11 @@ static std::optional<CopyTile> select_fp4_l1_tile(
     // Avoid widening sparse, narrow tiles when the queue is already short.
     const int64_t grid = 6LL * base.num_sms;
     const bool short_queue = panels <= grid;
+    // A partially filled BM256 computes in 64-row groups. For a short
+    // expert queue, switch once the mean covers two thirds of a group.
+    if (ranks == 32 && groups < ranks && short_queue && n == 4608 && k == 2560 &&
+        base.num_sms == 39 && 3 * rows >= 2 * 64)
+        return CopyTile{256, 256, 128, 64, 64, 3};
     constexpr CopyTile bm128{128, 256, 64, 64, 64, 3};
     if (bm == 32 && rows >= (k >= n ? bm / 10 : bm / 8) && rows < bm) {
         // Keep sparse BN64 when source ranks outnumber local experts.

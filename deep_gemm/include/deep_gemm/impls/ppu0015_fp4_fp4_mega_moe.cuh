@@ -57,8 +57,15 @@ struct MegaMoEMxfp4Kernel {
         Arch, uint16_t, true, Int<(BM < 16 ? 16 : BM)>, Int<BK / 32>, true, 0, false>;
     using OperandSFB = cutlass::gemm::config::DefaultGemm_AIU_Operand<
         Arch, uint16_t, true, Int<(BN < 16 ? 16 : BN)>, Int<BK / 32>, true, 0, false>;
-    using Mma = TiledMMA<MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>,
-                         Layout<Shape<WarpOnM, WarpOnN, _1>>>;
+    static constexpr bool kFastUp = kIsLinear1 && Ranks == 32 && BM == 256 && BN == 256 &&
+        BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N == 4608 && K == 2560 &&
+        Activation == GatedActivation::SwiGLU;
+    using ContiguousN = Layout<Shape<_16, _4, _4>, Stride<_1, _64, _16>>;
+    using Atom = MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>;
+    using WarpLayout = Layout<Shape<WarpOnM, WarpOnN, _1>>;
+    using Mma = std::conditional_t<kFastUp,
+        TiledMMA<Atom, WarpLayout, Tile<Int<16 * (BM / WM)>, ContiguousN, _32>>,
+        TiledMMA<Atom, WarpLayout>>;
     using Mainloop = cutlass::gemm::collective::CollectiveMmaScaleFp4<
         cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
         cutlass::float4_t, cutlass::detail::TagToStrideA_t<cutlass::layout::RowMajor>,
@@ -73,24 +80,28 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline>;
+        WarpPipeline, kFastUp, kFastUp>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
             ElementD, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing,
             cutlass::FloatRoundStyle::round_to_nearest, float>,
         cutlass::gemm::EpilogueDefault, N % BN == 0, ApplyClamp, kEpilogue,
-        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>>;
+        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>, kFastUp>;
+    // This is a wire layout. All ranks must agree even when local M, tile
+    // width, decode fusion or the reduce launch strategy differ.
+    static constexpr bool kTokenMajor = !kIsLinear1 && Ranks == 32 && N == 5120 && TopK == 6;
     using ScatterEpilogue = epilogue::MegaMoEScatterEpilogue<
         StrideCD, StrideCD, Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
-        Ranks, WideScatterOffset, WarpPipeline>;
+        Ranks, WideScatterOffset, WarpPipeline, 0, kTokenMajor ? TopK : 0>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
         Ranks, CopyBlocks, KTilesPerFlag, TopK>;
     struct Kernel {
+        static constexpr bool kTokenMajorScatter = kTokenMajor;
         using ProblemShape = Shape<int, int, int, int>;
         using TileShape = typename Mainloop::TileShape;
         using MainloopArguments = typename Mainloop::ArgumentsBase;
@@ -299,7 +310,7 @@ __device__ __forceinline__ void mega_moe_reduce(
         const layout::SymBuffer<Ranks>& scatter_buffer, uint32_t token_capacity,
         const MegaMoEReduceParams& reduce, uint64_t writer_mask) {
     moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Ranks, Kernel::MaxThreadsPerBlock,
-                        kColumnSplits, kReduceGroupThreads>(
+                        kColumnSplits, kReduceGroupThreads, Kernel::kTokenMajorScatter>(
         scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>(),
         reduce.ids, reduce.weights, static_cast<__ppu_bfloat16*>(reduce.output),
         static_cast<int>(token_capacity), Groups, reduce.tokens, writer_mask);

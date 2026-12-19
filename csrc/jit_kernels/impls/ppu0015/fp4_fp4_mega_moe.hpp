@@ -264,7 +264,7 @@ static auto make_linear2_args(
         .kernel_name = "ppu0015_fp4_fp4_mega_moe_l2",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
-                        .num_sms = config.num_sms,
+                        .num_sms = config.num_sms, .topk = num_topk,
                         .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX,
                         .warp_pipeline = warp_pipeline},
         .launch_args = {dim3(1), dim3(warp_pipeline ? scatter_pipeline::kCtaThreads :
