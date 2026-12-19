@@ -684,6 +684,14 @@ deep_gemm.fp4_fp4_mega_moe(output, l1_weights, l2_weights, buffer)
 
 For UltraEP, pass `l1_weights_replicas` and `l2_weights_replicas` together.
 
+For MXFP4, a producer may write packed activations directly to
+`buffer.x[:num_tokens]` and pass matching contiguous E8M0 scales as
+`prequant_x_sf` on the same device (16-byte aligned for nonempty inputs,
+`uint8 [M,H/32]` or packed `uint16 [M,H/64]`). The BF16 input must still
+have the normal shape and layout; its values are ignored in this mode.
+For MXFP4 and INT8, pass unscaled route weights when using `topk_scale`
+to apply the factor once during staging. Other modes require the default 1.0.
+
 See [test_mega_moe.py](tests/test_mega_moe.py) for a complete example.
 
 ##### FP8, W4A8 and W4A16 MegaMoE
