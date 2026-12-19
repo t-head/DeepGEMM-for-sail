@@ -80,7 +80,7 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline, kFastUp, kFastUp>;
+        WarpPipeline, kFastUp, kFastUp, kFastUp && KTilesPerFlag * BK == K>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -191,12 +191,18 @@ struct MegaMoEMxfp4Kernel {
                     }
                 }
             } else {
+                // PipelineStorage keeps scatter scratch disjoint from the MMA ring.
+                // A prefetched ticket belongs to the next iteration. Only the
+                // producer advances here. The consumer follows its own scheduler.
+                constexpr int ahead = WarpPipeline && !HasReplicas && kTokenMajor &&
+                    K == 1152 && BK == 128 && Stages == 3 ? Stages - 1 : 0;
+                bool warmed = false;
                 #pragma clang loop licm(disable)
                 while (true) {
                     if constexpr (kIsLinear1) {
                         if (!scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
                             break;
-                    } else if (!scheduler.fetch_next_work(m_block, n_block)) {
+                    } else if (!warmed && !scheduler.fetch_next_work(m_block, n_block)) {
                         break;
                     }
                     const uint32_t m = scheduler.curr_problem_m();
@@ -239,7 +245,7 @@ struct MegaMoEMxfp4Kernel {
 
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
-                    auto residue = Mainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf);
+                    auto residue = Mainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf, warmed ? ahead : 0);
                     auto output = epilogue_params;
                     if constexpr (kIsLinear1) {
                         output.ptr_D += scheduler.curr_offset_c();
@@ -258,7 +264,24 @@ struct MegaMoEMxfp4Kernel {
                         }
 #endif
                     } else if constexpr (WarpPipeline) {
-                        epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
+                        const auto current = m_block;
+                        if constexpr (ahead > 0) {
+                            warmed = scheduler.fetch_next_work(m_block, n_block);
+                            if (warmed) {
+                                auto next = mainloop;
+                                next.problem_shape = {scheduler.curr_problem_m(), n, k};
+                                next.ptr_A += scheduler.curr_offset_a();
+                                next.ptr_scale_A += scheduler.curr_offset_mxfp4_scalea();
+                                next.ptr_B += scheduler.curr_offset_b();
+                                next.ptr_scale_B += scheduler.curr_offset_mxfp4_scaleb();
+                                Mainloop::template compute_tile<ahead>(next, ProblemShape{scheduler.curr_problem_m(), n, k, 1},
+                                    make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
+                            }
+                        }
+                        epilogue.produce(TileShape{}, current, accum, tiled_mma, tid, epilogue_smem, m, sequence);
+                        if constexpr (ahead > 0) {
+                            if (!warmed) break;
+                        }
                     } else {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
                             static_cast<uint32_t>(scheduler.problem_index()),

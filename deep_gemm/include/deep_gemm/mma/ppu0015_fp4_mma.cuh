@@ -71,7 +71,8 @@ template <
   uint32_t SfaScaleBlocks_ = 0,
   bool WarpSpecialized_ = false,
   bool AdaptiveRows = false,
-  bool ContiguousN = false>
+  bool ContiguousN = false,
+  bool WholeTile = false>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -424,9 +425,9 @@ struct CollectiveMmaScaleFp4
   }
 
   // Compute one scheduled FP4 tile. The caller owns traversal and the epilogue.
-  template <class ProblemShape, class BlockCoord, class Fragment>
+  template <int Ahead = 0, class ProblemShape, class BlockCoord, class Fragment>
   static CUTLASS_DEVICE auto compute_tile(Params const& params, ProblemShape const& problem,
-      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem) {
+      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem, int warm = 0) {
     CollectiveMmaScaleFp4 mma(params, problem);
 #if defined(DG_MEGAMOE_FP4_DECODE)
     mma.weight_sf_panel = static_cast<int>(get<1>(coord)) * SfbPanels;
@@ -440,11 +441,11 @@ struct CollectiveMmaScaleFp4
         static_cast<uint32_t>(get<0>(problem)) - size<0>(a) * get<0>(coord),
         get<1>(problem) - size<0>(b) * get<1>(coord),
         get<2>(problem) - size<1>(a) * size<2>(a));
-    clear(accumulators);
+    if constexpr (Ahead == 0) clear(accumulators);
     auto run_math = [&](auto mma_rows) {
       constexpr int Rows = decltype(mma_rows)::value;
-      mma.template operator()<Rows>(accumulators, inputs, accumulators,
-          cute::make_coord_iterator(shape<2>(a)), size<2>(a), residue, thread_idx, smem);
+      mma.template operator()<Rows, Ahead>(accumulators, inputs, accumulators,
+          cute::make_coord_iterator(shape<2>(a)), size<2>(a), residue, thread_idx, smem, warm);
     };
     if constexpr (AdaptiveRows) {
       constexpr int NumGroups = decltype(size<1>(accumulators))::value;
@@ -457,7 +458,7 @@ struct CollectiveMmaScaleFp4
   }
 
   /// Perform a collective-scoped matrix multiply-accumulate
-  template <int Rows = BlockM,
+  template <int Rows = BlockM, int Ahead = 0,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
@@ -472,7 +473,7 @@ struct CollectiveMmaScaleFp4
       KTileIterator k_tile_iter, int k_tile_count,
       ResidueMNK residue_mnk,
       int thread_idx,
-      char *smem_buf)
+      char *smem_buf, int warm = 0)
   {
     using namespace cute;
 
@@ -581,8 +582,19 @@ struct CollectiveMmaScaleFp4
     uint32_t ks_cur_stripe = 0;
     int sfa_next_bnd = SfaPartition0KTile;
     uint32_t sfa_cur_partition = 0;
+    if constexpr (WholeTile) {
+      if (warp_idx == 0)
+        deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1u);
+      if (warp_idx == AIU_SFA_WARP) {
+        if (lane_idx < deep_gemm::FusedSfaPartitionLayout::kNumPartitions) {
+          while (deep_gemm::tix::ld_ready_flag_uncached(
+                     params_.sfa_ready_flags + lane_idx) != params_.generation) {}
+        }
+        __syncwarp();
+      }
+    }
     auto wait_stripe = [&]() {
-      if constexpr (SfaScaleBlocks > 0) {
+      if constexpr (SfaScaleBlocks > 0 && !WholeTile) {
         volatile uint32_t* ks_flags = params_.copy_ready_flags;
         const int ks_ktpf = static_cast<int>(params_.copy_k_tiles_per_flag);
         const uint32_t ks_generation = params_.generation;
@@ -639,15 +651,25 @@ struct CollectiveMmaScaleFp4
       }
     };
 
-    // Start async loads for all pipes but the last
+    // Issue the first groups without touching the current accumulators.
+    // The next tile joins them through its normal cp_async_wait and barrier.
+    if constexpr (Ahead) {
+      static_assert(WarpSpecialized_ && Ahead <= DispatchPolicy::Stages);
+      CUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < Ahead; ++i) {
+        copy_to_tsm(i, i, warp_idx);
+        cp_async_fence();
+      }
+      return;
+    }
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (k_tile_count > 0){
         wait_stripe();
-        copy_to_tsm(k_pipe, *k_tile_iter, warp_idx);
+        if (k_pipe >= warm) copy_to_tsm(k_pipe, *k_tile_iter, warp_idx);
         advance_k_tile();
       }
-      cp_async_fence();
+      if (k_pipe >= warm) cp_async_fence();
       --k_tile_count;
     }
 

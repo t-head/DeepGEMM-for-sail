@@ -349,9 +349,15 @@ static MegaMoEL1Config get_l1_config(
             config = candidate;
         }
     }
-    const int k_tiles_per_flag = aligned_copy_ktpf(k, config.block_k);
-    int copy_blocks = select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag);
+    // Size the copy team independently of publication granularity. A
+    // single release saves flags but transfers exactly the same payload.
+    const int stripe = aligned_copy_ktpf(k, config.block_k);
+    int copy_blocks = select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, stripe);
     copy_blocks = adjust_fp4_l1_copy_blocks(config, copy_blocks, expected_m, n, k, num_experts_per_rank, num_ranks);
+    const bool whole_tile = num_ranks == 32 && num_experts_per_rank < num_ranks &&
+        n == 4608 && k == 2560 && config.block_m == 256 && config.block_k == 128 &&
+        expected_m - 1 >= config.block_m / 2;
+    const int k_tiles_per_flag = whole_tile ? k / config.block_k : stripe;
     return {config, copy_blocks, k_tiles_per_flag};
 }
 
@@ -363,7 +369,9 @@ static int fp4_decode_block_m(int tokens, int expected_m, int hidden, int interm
         hidden != 5120 || intermediate != 2304 || topk != 6 || sms != 39)
         return 0;
     const int rows = expected_m - 1;
-    if (3 * rows >= 128)
+    // With fewer experts than ranks and less than one expected row,
+    // even the smallest fused CTA overcomputes sparse expert tails.
+    if (3 * rows >= 128 || (groups < ranks && !rows))
         return 0;
     // More local experts supply independent N panels. Keep the smaller
     // tile for longer, up to half its rows, while that supply is high.
