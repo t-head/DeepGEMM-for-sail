@@ -245,15 +245,16 @@ static MegaMoEL1Config get_l1_config(
     return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
 }
 
-// Keep the fast path limited to the M890P and model configuration benchmarked
-// for decode. Other shapes and CU budgets retain the two-stage implementation.
-static constexpr int kFp4DecodeRanks = 8;
+// The fused decode kernel supports single-node EP8 and cross-machine EP32 on
+// M890P. Other ranks/shapes keep the two-stage implementation.
+static constexpr bool supports_fp4_decode_ranks(int ranks) {
+    return ranks == 8 || ranks == 32;
+}
 static bool supports_fp4_decode(const MegaMoEConfig& config, int hidden, int intermediate,
                                 int groups, int topk, int tokens) {
-    const int bm = config.l1.block_m;
-    return config.l1.num_sms == 39 && hidden == 5120 && intermediate == 2304 &&
-           groups == 48 && topk == 6 && tokens > 0 && tokens <= 384 &&
-           bm == config.l2.block_m && (bm == 32 || bm == 64);
+    return config.l1.num_sms == 39 && hidden == 5120 &&
+           intermediate > 0 && intermediate % 128 == 0 &&
+           groups > 0 && topk > 0 && topk <= 32 && tokens > 0;
 }
 
 static int fp4_scatter_bytes(const MegaMoEPhaseConfig& tile) {
@@ -268,7 +269,8 @@ static std::pair<MegaMoEConfig, Stage1RoutePolicy> get_fp4_decode_config(
         int up_stages, down_bn, down_wn, down_stages, copies;
         Stage1RoutePolicy routes;
     };
-    const int bm = base.l1.block_m, sms = base.l1.num_sms;
+    const int bm = base.l1.block_m <= 32 ? 32 : 64;
+    const int sms = base.l1.num_sms;
     const auto tuning = bm == 64 ? Tuning{3, 256, 64, 3, 4, Stage1RoutePolicy::PerToken}
         : base.l2.block_n == 128 ? Tuning{2, 128, 32, 3, 8, Stage1RoutePolicy::PerPeer}
                                  : Tuning{2, 256, 64, 2, 6, Stage1RoutePolicy::PerToken};

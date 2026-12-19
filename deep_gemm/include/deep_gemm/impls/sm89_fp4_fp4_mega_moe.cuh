@@ -293,15 +293,16 @@ void sm89_fp4_fp4_mega_moe_l1(typename Kernel::MainloopArguments mainloop, typen
 }
 
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
-          int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned>
+          int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned, bool kSeedShared = false>
 __device__ __forceinline__ void mega_moe_reduce(
         const layout::SymBuffer<Ranks>& scatter_buffer, uint32_t token_capacity,
-        const MegaMoEReduceParams& reduce, uint64_t writer_mask) {
+        const MegaMoEReduceParams& reduce, uint64_t writer_mask,
+        const __ppu_bfloat16* shared = nullptr) {
     moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Ranks, Kernel::MaxThreadsPerBlock,
-                        kColumnSplits, kReduceGroupThreads>(
+                        kColumnSplits, kReduceGroupThreads, kSeedShared>(
         scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>(),
         reduce.ids, reduce.weights, static_cast<__ppu_bfloat16*>(reduce.output),
-        static_cast<int>(token_capacity), Groups, reduce.tokens, writer_mask);
+        static_cast<int>(token_capacity), Groups, reduce.tokens, writer_mask, shared);
 }
 
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,

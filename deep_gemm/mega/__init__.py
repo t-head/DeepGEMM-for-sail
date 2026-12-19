@@ -15,7 +15,7 @@ from ..utils.math import align, ceil_div
 
 __all__ = [
     "SymmBuffer", "get_symm_buffer_for_mega_moe", "transform_weights_for_mega_moe",
-    "fp4_fp4_mega_moe", "mega_moe_pre_dispatch",
+    "fp4_fp4_mega_moe", "mega_moe_pre_dispatch", "get_fp4_decode_status",
     "transform_weights_for_fp8_mega_moe", "transform_weights_for_w4a16_mega_moe",
     "fp8_fp8_mega_moe", "bf16_fp4_mega_moe",
     "transform_weights_for_w4a8_mega_moe", "fp8_fp4_mega_moe",
@@ -283,6 +283,47 @@ def mega_moe_pre_dispatch(
         num_tokens, group_size, _normalize_mma_type(mma_type))
 
 
+def _shared_expert_forward(
+    x: torch.Tensor,
+    l1_weights: Tuple[torch.Tensor, torch.Tensor],
+    l2_weights: Tuple[torch.Tensor, torch.Tensor],
+    activation_clamp: Optional[float],
+) -> torch.Tensor:
+    import deep_gemm
+
+    def quant(t: torch.Tensor):
+        xf = t.float()
+        peak = xf.abs().amax(dim=-1, keepdim=True)
+        sf = (peak * (1.0 / 448.0)).to(torch.float32)
+        inv = torch.where(sf > 0, 1.0 / sf, torch.zeros_like(sf))
+        return (xf * inv).to(torch.float8_e4m3fn).contiguous(), sf.contiguous()
+
+    w1, sf1 = l1_weights
+    w2, sf2 = l2_weights
+    rows, hidden = x.shape
+    inter = int(w2.shape[1])
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    if rows == 0:
+        return out
+    q, s = quant(x.contiguous())
+    gu = torch.empty((rows, 2 * inter), dtype=torch.bfloat16, device=x.device)
+    deep_gemm.gemm_fp8_fp8_bf16_nt((q, s), (w1, sf1.reshape(2 * inter, 1)), gu)
+    limit = float(activation_clamp) if (activation_clamp is not None and activation_clamp > 0) else None
+    gate = gu[:, :inter].float()
+    up = gu[:, inter:].float()
+    if limit is not None:
+        gate = gate.clamp(max=limit)
+        up = up.clamp(min=-limit, max=limit)
+    act = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16)
+    q2, s2 = quant(act)
+    deep_gemm.gemm_fp8_fp8_bf16_nt((q2, s2), (w2, sf2.reshape(hidden, 1)), out)
+    return out
+
+
+def get_fp4_decode_status() -> str:
+    return _C.get_fp4_decode_status()
+
+
 def fp4_fp4_mega_moe(
     y: torch.Tensor,
     l1_weights: Tuple[torch.Tensor, torch.Tensor],
@@ -299,6 +340,11 @@ def fp4_fp4_mega_moe(
     situ_beta: Optional[float] = 4.0,
     situ_linear_beta: Optional[float] = 25.0,
     activation_alpha: Optional[float] = None,
+    shared_expert_output: Optional[torch.Tensor] = None,
+    shared_expert_stream: Optional[torch.cuda.Stream] = None,
+    shared_l1_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    shared_l2_weights: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    shared_x: Optional[torch.Tensor] = None,
 ) -> None:
     """Run W4A4 MegaMoE on the staged workspace inputs.
 
@@ -339,14 +385,36 @@ def fp4_fp4_mega_moe(
     if activation != 'situ':
         situ_beta = None if situ_beta == 4.0 else situ_beta
         situ_linear_beta = None if situ_linear_beta == 25.0 else situ_linear_beta
-    _C.fp4_fp4_mega_moe(
+    if (shared_l1_weights is None) != (shared_l2_weights is None):
+        raise ValueError("provide both shared weight banks")
+    if shared_l1_weights is not None:
+        if shared_expert_output is not None:
+            raise ValueError("shared weight banks are exclusive with shared_expert_output")
+        if shared_x is None:
+            raise ValueError("shared weight banks require shared_x with the BF16 token input")
+        if shared_x.shape != y.shape or shared_x.device != y.device or shared_x.dtype != torch.bfloat16:
+            raise ValueError("shared_x must be BF16 [tokens, hidden] on y.device")
+        shared_expert_output = _shared_expert_forward(
+            shared_x, shared_l1_weights, shared_l2_weights, activation_clamp)
+    if shared_expert_output is not None:
+        if (shared_expert_output.shape != y.shape or shared_expert_output.device != y.device
+                or shared_expert_output.dtype != torch.bfloat16):
+            raise ValueError("shared_expert_output must be contiguous BF16 [tokens, hidden] on y.device")
+        if shared_expert_stream is not None:
+            torch.cuda.current_stream(y.device).wait_stream(shared_expert_stream)
+        if not shared_expert_output.is_contiguous() or (
+                y.shape[0] > 0 and shared_expert_output.data_ptr() % 64):
+            shared_expert_output = shared_expert_output.contiguous().clone()
+    used_decode = _C.fp4_fp4_mega_moe(
         y, l1_weights, l2_weights, cumulative_local_expert_recv_stats, sym_buffer.buffer,
         sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
         sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
         tuple(recipe), activation, activation_clamp, fast_math,
         situ_beta, situ_linear_beta, activation_alpha,
         l1_weights_replicas, l2_weights_replicas,
-        sym_buffer.staging_config)
+        sym_buffer.staging_config, shared_expert_output)
+    if shared_expert_output is not None and not used_decode:
+        y.add_(shared_expert_output)
 
 
 def int8_int8_mega_moe(

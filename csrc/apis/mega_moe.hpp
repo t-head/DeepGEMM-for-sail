@@ -299,7 +299,7 @@ static void mega_moe_pre_dispatch(
 }
 
 // Python owns one symmetric allocation; C++ slices it and submits computation.
-static void fp4_fp4_mega_moe(
+static bool fp4_fp4_mega_moe(
     const torch::Tensor& y,
     const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
     const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
@@ -314,7 +314,8 @@ static void fp4_fp4_mega_moe(
     const std::optional<float>& activation_alpha_opt,
     const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l1_weights_replicas,
     const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l2_weights_replicas,
-    const std::array<int, 3>& staging_config) {
+    const std::array<int, 3>& staging_config,
+    const std::optional<torch::Tensor>& shared_expert_output) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
 
@@ -404,6 +405,13 @@ static void fp4_fp4_mega_moe(
         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->numel() == num_experts_per_rank_with_replicas);
         DG_HOST_ASSERT(cumulative_local_expert_recv_stats->is_contiguous());
     }
+    if (shared_expert_output.has_value()) {
+        const auto& shared = *shared_expert_output;
+        TORCH_CHECK(shared.device() == sym_buffer.device() && shared.scalar_type() == torch::kBFloat16 &&
+                    shared.dim() == 2 && shared.size(0) == num_tokens && shared.size(1) == hidden &&
+                    shared.is_contiguous(),
+                    "shared_expert_output must be contiguous BF16 [tokens, hidden] on the workspace device");
+    }
 
     // Check buffer bytes
     const auto num_experts_ = num_experts_per_rank_with_replicas * num_ranks;
@@ -426,7 +434,13 @@ static void fp4_fp4_mega_moe(
         sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank,
         num_experts_per_rank_with_replicas, num_tokens, num_topk, hidden, intermediate_hidden,
         activation_clamp, em, activation_kind,
-        situ_beta, situ_linear_beta, activation_alpha, fast_math);
+        situ_beta, situ_linear_beta, activation_alpha, fast_math,
+        shared_expert_output.has_value() ? &*shared_expert_output : nullptr);
+    return fp4_decode_status() == "hit";
+}
+
+static std::string get_fp4_decode_status() {
+    return fp4_decode_status();
 }
 
 static void check_device() {
@@ -807,6 +821,7 @@ static void register_apis(pybind11::module_& m) {
     m.def("bf16_fp4_mega_moe", &bf16_fp4_mega_moe);
     m.def("fp8_fp8_mega_moe", &fp8_fp8_mega_moe);
     m.def("fp4_fp4_mega_moe", &fp4_fp4_mega_moe);
+    m.def("get_fp4_decode_status", &get_fp4_decode_status);
     m.def("int8_int8_mega_moe", &int8_int8_mega_moe);
     m.def("mega_moe_pre_dispatch", &mega_moe_pre_dispatch);
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);

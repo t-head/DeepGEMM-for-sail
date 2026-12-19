@@ -9,6 +9,7 @@ namespace deep_gemm {
 template <int UpN, int UpK, int DownN, int DownK, int Groups, int Ranks, int TopK,
           int BM, int BN, int BK, int WM, int WN, int Stages, int Copies, int Stripe,
           int Smem, int Parts, int Reducers, int DownBN, int DownWN, int DownStages, Stage1RoutePolicy Routes,
+          bool SharedSeed = false,
           class Up = MegaMoEMxfp4Kernel<UpN, UpK, BM, BN, BK, WM, WN, Groups, Stages, Ranks,
                                        MegaMoEPhaseKind::Linear1, Copies, Stripe, TopK, true, false, false,
                                        GatedActivation::SwiGLU, true, true, false, Routes>,
@@ -20,7 +21,8 @@ void sm89_fp4_mega_moe_decode(
         typename Up::Kernel::MainloopArguments up, typename Up::Kernel::EpilogueParams quant,
         sched::MegaMoESchedulerArguments scheduler, typename Down::Kernel::MainloopArguments down,
         typename Down::Kernel::EpilogueParams scatter, layout::MegaMoESignals* signals,
-        layout::SymBuffer<Ranks> peers, MegaMoEReduceParams reduce) {
+        layout::SymBuffer<Ranks> peers, MegaMoEReduceParams reduce,
+        const __ppu_bfloat16* shared_output) {
     using Tile = typename Down::Kernel::TileShape;
     // Both K dimensions count packed FP4 bytes. SwiGLU halves UpN.
     static_assert(UpK * 2 == DownN && UpN == 4 * DownK);
@@ -73,8 +75,8 @@ void sm89_fp4_mega_moe_decode(
     }
     comm::scatter_release<Ranks>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, DownBN == 256);
     comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation, reinterpret_cast<uint32_t*>(scratch));
-    mega_moe_reduce<typename Down::Kernel, Ranks, TopK, DownN, Groups, Parts, Reducers, true>(
-        peers, scheduler.shape_m / Ranks, reduce, *reinterpret_cast<const uint64_t*>(scratch));
+    mega_moe_reduce<typename Down::Kernel, Ranks, TopK, DownN, Groups, Parts, Reducers, true, SharedSeed>(
+        peers, scheduler.shape_m / Ranks, reduce, *reinterpret_cast<const uint64_t*>(scratch), shared_output);
 }
 
 }  // namespace deep_gemm

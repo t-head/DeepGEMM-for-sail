@@ -439,18 +439,41 @@ __device__ __forceinline__ int4 moe_reduce_load(
 }
 
 template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
-          int kThreads, int kColumnSplits = 1>
+          int kThreads, int kColumnSplits = 1, bool kSeedShared = false>
 __device__ __forceinline__ void moe_reduce_token(
         const __ppu_bfloat16* __restrict__ input,
         __ppu_bfloat16* __restrict__ output,
         const int64_t (&slots)[kTopK], const float (&weights)[kTopK],
-        const bool (&wide_slots)[kTopK], int token, int column_part, unsigned int reduce_thread) {
+        const bool (&wide_slots)[kTopK], int token, int column_part, unsigned int reduce_thread,
+        const __ppu_bfloat16* __restrict__ shared = nullptr) {
     constexpr int kVector = sizeof(int4) / sizeof(__ppu_bfloat16);
     constexpr int kStride = kThreads * kVector;
     constexpr int kColumns = kHidden / kColumnSplits;
     for (int column = column_part * kColumns + reduce_thread * kVector;
          column < (column_part + 1) * kColumns; column += kStride) {
         int4 inputs[kTopK];
+        float accumulator[kVector] = {0.0f};
+        if constexpr (kSeedShared) {
+            const int64_t row = static_cast<int64_t>(token) * kHidden;
+            if constexpr (!kPaired128) {
+                const int4 seed = *reinterpret_cast<const int4*>(shared + row + column);
+                const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&seed);
+                #pragma unroll
+                for (int lane = 0; lane < kVector; ++lane)
+                    accumulator[lane] = __bfloat162float(values[lane]);
+            } else {
+                const int seed_column = column - (threadIdx.x % 32) * 4;
+                const uint2 low = *reinterpret_cast<const uint2*>(shared + row + seed_column);
+                const uint2 high = *reinterpret_cast<const uint2*>(shared + row + seed_column + 128);
+                const auto* low_values = reinterpret_cast<const __ppu_bfloat16*>(&low);
+                const auto* high_values = reinterpret_cast<const __ppu_bfloat16*>(&high);
+                #pragma unroll
+                for (int lane = 0; lane < 4; ++lane) {
+                    accumulator[lane] = __bfloat162float(low_values[lane]);
+                    accumulator[lane + 4] = __bfloat162float(high_values[lane]);
+                }
+            }
+        }
         // The fused GEMM grid has fewer resident warps. Overlap TopK
         // reads before consuming them, preserving the original sum order.
         #pragma unroll
@@ -461,7 +484,6 @@ __device__ __forceinline__ void moe_reduce_token(
             inputs[index] = moe_reduce_load<kPaired128>(
                 input + slots[index] * kHidden + column, wide_slots[index]);
         }
-        float accumulator[kVector] = {0.0f};
         #pragma unroll
         for (int index = 0; index < kTopK; ++index) {
             if constexpr (kCheckInvalid) {
@@ -500,13 +522,14 @@ __device__ __forceinline__ void moe_reduce_token(
 
 // GEMM2 scatter completes peer synchronization before this weighted reduction.
 template <bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
-          int kThreads, int kColumnSplits = 1>
+          int kThreads, int kColumnSplits = 1, bool kSeedShared = false>
 __device__ __forceinline__ void moe_reduce_impl(
         const __ppu_bfloat16* __restrict__ input,
         const int64_t* __restrict__ topk_indices,
         const float* __restrict__ topk_weights,
         __ppu_bfloat16* __restrict__ output,
-        int max_m, int local_experts, int token, int column_part, uint64_t writer_mask, unsigned int reduce_thread) {
+        int max_m, int local_experts, int token, int column_part, uint64_t writer_mask,
+        unsigned int reduce_thread, const __ppu_bfloat16* __restrict__ shared = nullptr) {
     static_assert(kThreads % 32 == 0);
     static_assert(kHidden % kColumnSplits == 0 && (kHidden / kColumnSplits) % 256 == 0,
                   "each column split must contain complete 256-element warp rows");
@@ -535,8 +558,8 @@ __device__ __forceinline__ void moe_reduce_impl(
             weights[index] = __ldg(topk_weights + token * kTopK + index);
             wide_slots[index] = is_wide(expert_ids[index]);
         }
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
-            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kSeedShared>(
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread, shared);
         return;
     }
     #pragma unroll
@@ -556,20 +579,21 @@ __device__ __forceinline__ void moe_reduce_impl(
 
     // Skip invalid slots before loading scatter data, even when their weight is zero.
     if (all_valid) {
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
-            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kSeedShared>(
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread, shared);
     } else {
-        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
-            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
+        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kSeedShared>(
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread, shared);
     }
 }
 
 // Distribute token/column tasks across warp-aligned groups for every operand type.
 template <bool kOutputAligned, int kTopK, int kHidden, int kRanks, int kCtaThreads,
-          int kColumnSplits = 1, int kReduceGroupThreads = 0>
+          int kColumnSplits = 1, int kReduceGroupThreads = 0, bool kSeedShared = false>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
-        __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask) {
+        __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask,
+        const __ppu_bfloat16* shared = nullptr) {
     constexpr int kReduceThreads = kReduceGroupThreads > 0 ? kReduceGroupThreads : kCtaThreads;
     static_assert(kReduceThreads % 32 == 0 && kCtaThreads % kReduceThreads == 0);
     constexpr int kTokenGroups = kCtaThreads / kReduceThreads;
@@ -585,9 +609,9 @@ __device__ __forceinline__ void moe_reduce_dispatch(
     auto reduce = [&](auto paired, uint64_t wide_writers) {
         for (int work = blockIdx.x * kTokenGroups + token_group;
              work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
-            moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits>(
+            moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits, kSeedShared>(
                 input, ids, weights, output, token_capacity, local_experts,
-                work / kColumnSplits, work % kColumnSplits, wide_writers, reduce_thread);
+                work / kColumnSplits, work % kColumnSplits, wide_writers, reduce_thread, shared);
         }
     };
     // The barrier sets unused bits to one. Mask them out so all-BN128 groups get zero.
