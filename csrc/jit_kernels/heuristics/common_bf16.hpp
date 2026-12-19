@@ -346,6 +346,18 @@ inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, i
                 if (m == t.m && n == t.n && k == t.k)
                     return {num_sms, t.bm, t.bn, t.bk, t.wm, t.wn, t.bk, t.stages};
             }
+            // Wide vocab-like NT GEMMs: keep the full M extent in one tile when it fits
+            // (avoids re-reading the large weight matrix per M tile and enables the
+            // streaming B cache policy), with a 256-wide N tile and the measured warp
+            // grids/pipeline from the compact tile table.
+            if (get_env<int>("DG_BF16_WIDE_N_TILE", 1) != 0 &&
+                m >= 32 && m <= 1024 && n >= 65536 && k >= 1024) {
+                const int bm = m <= 128 ? 128 : (m <= 192 ? 192 : 256);
+                const int bn = 256, bk = 64, stages = 4;
+                const int wm = bm == 192 ? 48 : 64;
+                const int wn = 64;
+                return {num_sms, bm, bn, bk, wm, wn, bk, stages};
+            }
         }
     }
     return deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms);

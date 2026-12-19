@@ -248,6 +248,32 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
         const int padded = align(tokens, (experts < e || split_depth > pipeline_depth) ? wave_rows : bm_wave);
         const int warp_budget = groups == 1 ? 3 * max_warps / 4 : max_warps;
         std::pair<int, int> best{};
+        // Prefer an expert panel aligned to kExpertAlignment with a square warp
+        // grid: it avoids cross-group bn < group tiles (e.g. bn=96) that win the
+        // rank by tile area, and keeps K split deep enough for the single-wave regime.
+        if (is_ppu1v5_device() && get_env<int>("DG_MEGA_GATE_BN128_TIEBREAK", 1) != 0 &&
+            groups > 1 && e % group == 0 && tokens > group && tokens <= 2 * group) {
+            const int panel = group;
+            const int panels = e / panel;
+            const int wm_g = std::min(32, panel), wn_g = std::min(32, panel);
+            if (panel % wm_g == 0 && panel % wn_g == 0) {
+                const int warps_g = (panel / wm_g) * (panel / wn_g);
+                for (int sk : {8, 4, 2, 1}) {
+                    if (warps_g > max_warps || hidden % (sk * wave_bk) != 0 ||
+                        hidden / sk < 3 * wave_bk) continue;
+                    const int producers = sk * panels;
+                    if (producers > num_sms) continue;
+                    const auto count = grid(panel, panel, sk);
+                    if (count > num_sms || 4 * count < 2 * num_sms) continue;
+                    const auto smem3 = std::get<0>(
+                        bf16::get_smem_config(3, hidden / sk, panel, panel, wave_bk));
+                    const bool fits3 = smem3 > 0 && smem3 <= budget;
+                    if (!fits3) continue;
+                    if (take(panel, panel, wave_bk, wm_g, wn_g, 1, 3, sk))
+                        return finish();
+                }
+            }
+        }
         for (int bn = group / 2; bn <= 2 * group; bn += 16) {
             if (e % bn) continue;
             for (int sk : {8, 4}) {

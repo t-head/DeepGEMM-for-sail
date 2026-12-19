@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -249,6 +250,41 @@ inline std::optional<DenseExtTile> get_best_fp8_dense_ext_from_lut(int m, int n,
     const auto it = table.find(std::make_tuple(m_aligned, n, k));
     if (it == table.end()) return std::nullopt;
     return it->second;
+}
+
+// 64 KiB SMEM budget: leaves room for two co-resident MegaMoE CTAs (~78 KiB each)
+// from a 256 KiB SM, so a dense FP8 GEMM can overlap the routed MoE kernel.
+inline constexpr int kFp8DenseSmemBudgetBytes = 64 * 1024;
+
+// Generic FP8 dense tile under a shared-memory budget (PPU1.5 / SM89, 39 SM).
+// Prefers an N-panel aligned to 128, the largest M tile that fits two 128-wide
+// stages, and minimal M padding; this covers shapes absent from the large-M LUT
+// and shrinks over-budget LUT tiles to allow co-residency with MegaMoE.
+inline std::optional<DenseExtTile> select_fp8_dense_smem_bounded_tile(
+        int m, int n, int k, int smem_budget_bytes = kFp8DenseSmemBudgetBytes) {
+    if (!deep_gemm::is_ppu1v5_device() || m < 64 || k % 128 != 0) return std::nullopt;
+    constexpr int kBlockK = 128;
+    constexpr int kStages = 2;
+    int block_n = 0;
+    if (n % 128 == 0) block_n = 128;
+    else if (n % 64 == 0) block_n = 64;
+    else return std::nullopt;
+    int best_bm = 0, best_padded = 0;
+    for (int bm : {128, 96, 64}) {
+        const int wm = bm / 2;
+        if (bm % wm != 0 || wm % 16 != 0) continue;
+        const int smem = std::max(bm * block_n * 2, kStages * (bm + block_n) * kBlockK);
+        if (smem > smem_budget_bytes) continue;
+        const int padded = ((m + bm - 1) / bm) * bm;
+        if (best_bm == 0 || padded < best_padded || (padded == best_padded && bm > best_bm)) {
+            best_bm = bm;
+            best_padded = padded;
+        }
+    }
+    if (best_bm == 0) return std::nullopt;
+    const int wm = best_bm / 2;
+    const int wn = (best_bm >= 128 && block_n >= 128) ? 64 : 32;
+    return DenseExtTile{best_bm, block_n, kBlockK, wm, wn, kStages, true};
 }
 
 } // namespace deep_gemm_int8_lut

@@ -1051,12 +1051,40 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         bool from_fp8_ext_lut = false;
         if (!from_runtime_lut && is_ppu1v5_device()) {
             if (lhs.scalar_type() == torch::kFloat8_e4m3fn && num_sms == 39) {
-                if (auto ext = deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(m, n, k)) {
-                    std::tie(bm, bn, bk, wm, wn, nst, dense_s2_opt) = *ext;
-                    warp_k = bk;
-                    ns = num_sms;
-                    sc = deep_gemm_int8::get_smem_config(nst, k, bm, bn, bk, 1);
-                    from_fp8_ext_lut = true;
+                const bool smem_budget_enabled = get_env<int>("DG_FP8_DENSE_SMEM64_BUDGET", 1) != 0;
+                // Medium dense FP8 shapes that share the SM with concurrent MegaMoE
+                // (2 CTAs/SM at ~78KB) are capped to a 64KB shared-memory budget.
+                const bool smem_budget_shape =
+                    smem_budget_enabled && m >= 64 && m <= 1024 &&
+                    n >= 2048 && n <= 8192 && k >= 2048 && k <= 5120 &&
+                    (n % 128 == 0) && (k % 128 == 0);
+                auto ext = deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(m, n, k);
+                if (ext || smem_budget_shape) {
+                    bool use_budget = false;
+                    if (smem_budget_shape) {
+                        if (!ext) {
+                            use_budget = true;
+                        } else {
+                            const int ebm = std::get<0>(*ext), ebn = std::get<1>(*ext);
+                            const int ebk = std::get<2>(*ext), enst = std::get<5>(*ext);
+                            const int ext_smem = std::max(ebm * ebn * 2,
+                                enst * (ebm + ebn) * ebk);
+                            use_budget = ext_smem > deep_gemm_int8_lut::kFp8DenseSmemBudgetBytes;
+                        }
+                    }
+                    if (use_budget) {
+                        if (auto budget = deep_gemm_int8_lut::select_fp8_dense_smem_bounded_tile(
+                                m, n, k, deep_gemm_int8_lut::kFp8DenseSmemBudgetBytes)) {
+                            ext = budget;
+                        }
+                    }
+                    if (ext) {
+                        std::tie(bm, bn, bk, wm, wn, nst, dense_s2_opt) = *ext;
+                        warp_k = bk;
+                        ns = num_sms;
+                        sc = deep_gemm_int8::get_smem_config(nst, k, bm, bn, bk, 1);
+                        from_fp8_ext_lut = true;
+                    }
                 }
             }
             if (!from_fp8_ext_lut && deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {

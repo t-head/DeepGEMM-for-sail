@@ -329,6 +329,21 @@ public:
             if (name.find("w4a16") != std::string::npos || name.find("w4a8_nvfp4") != std::string::npos) {
                 per_kernel_flags += " -Xllvm -sort-copy-before-coalesce";
             }
+            if (name == "ppu_bf16_mega_gate" && get_env<int>("DG_MEGA_GATE_LLVM_FLAGS", 1) != 0) {
+                // Mirrors the TIRx PPU1.5 mega_gate fast-kernel LLVM options.
+                // Diff vs the default PPU1.5 set above: adds the sink/alloca/warpage/vregrr
+                // passes; omits --use_fast_math to preserve sqrtsoftplus score precision and
+                // keeps vreg uncapped (TIRx uses the 255 hardware max for its <=16-warp,
+                // >128KB-smem gate tiles).
+                per_kernel_flags += " -Xllvm -ppu-sink-matrix-addr=true"
+                                    " -Xllvm -ppu-max-alloca-byte-size=320"
+                                    " -Xllvm -ppu-sink-async-addr=true"
+                                    " -Xllvm -ppu-sink-load-addr=true"
+                                    " -Xllvm -ppu-sink-store-addr=true"
+                                    " -Xllvm -ppu-alloca-half-ldst-simplify=true"
+                                    " -Xllvm -ppu-force-warpage=true"
+                                    " -Xllvm -ppu-force-vregrr=true";
+            }
         } else if (get_ppu_arch() == AC_PPU0010) {
             if (name.rfind("megamoe_int8_", 0) == 0 or name == "ppu_bf16_mega_gate")
                 per_kernel_flags += " -Xllvm -ppu-simt-branch=false";
