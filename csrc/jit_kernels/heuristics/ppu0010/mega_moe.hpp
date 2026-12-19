@@ -33,6 +33,17 @@ inline int expected_expert_rows(int tokens, int topk, int groups, int ranks, int
     return std::max<int64_t>(1, std::min(owner_capacity, int64_t(tokens) * topk / groups + 1));
 }
 
+// Both phases can reuse B across more rows when the gate/up queue is
+// moderate and the down projection has more N panels to feed scatter.
+// Only promote the lower third-to-two-thirds band of a BM64 seed.
+static bool prefer_paired_bm128(int rows, int hidden, int intermediate, int groups, int sms) {
+    const int64_t panels = int64_t(groups) * (2 * intermediate / 256);
+    const int64_t grid = 6LL * sms;
+    return 3 * rows >= 64 && 3 * rows < 2 * 64 &&
+           hidden / 256 > 2 * intermediate / 256 && hidden < 4 * intermediate &&
+           panels > grid && panels <= 2 * grid;
+}
+
 enum class MmaKind { BF16, MXFP8FP4, MXFP4 };
 
 static bool is_fp4_mma_type(const std::string& mma_type_str) {
@@ -254,6 +265,8 @@ static std::optional<CopyTile> select_fp4_l1_tile(
         const bool narrow = rows < bm / 4 || few_panels;
         return CopyTile{64, narrow ? 128 : 256, 64, 32, 64, 3};
     }
+    if (bm == 64 && prefer_paired_bm128(rows, 2 * k, n / 2, groups, base.num_sms))
+        return CopyTile{128, 256, 64, 64, 64, 4};
     if (bm == 64 && (k >= n || 3 * rows >= 2 * bm))
         return bm128;
     if (bm == 256 && rows >= bm / 2) {
@@ -569,7 +582,8 @@ static auto select_skew_aware_block_m(int expected_m, int n, int k, int groups, 
         // per CU before trading residency for dedicated scatter warps.
         const double q = std::exp(-bm * std::log1p(1.0 / em));
         const double saved_tasks = double(groups) * (n / shape.block_n) * q;
-        if (em < bm / 2 || saved_tasks < num_sms || ranks == 1 ||
+        const bool paired = prefer_paired_bm128(expected_m - 1, n, 2 * k, groups, num_sms);
+        if ((!paired && (em < bm / 2 || saved_tasks < num_sms)) || ranks == 1 ||
             load.long_queue || k % 128 || k < 3 * 128)
             return shape;
     } else if (load.long_queue) {
