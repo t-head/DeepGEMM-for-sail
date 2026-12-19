@@ -199,4 +199,56 @@ inline std::optional<Tile> get_best_configs_from_lut(int m, int n, int k, GemmTy
     return it->second;
 }
 
+// 7-tuple extended dense tile: (block_m, block_n, block_k, warp_m, warp_n, num_stages, dense_s2_opt).
+// Always runs with warp_k == block_k (WarpOnK=1).
+using DenseExtTile = std::tuple<int, int, int, int, int, int, bool>;
+
+// PPU1.5 (ZW-M890P, 39 SM) FP8-only large-M (M >= 192) PTPC dense GEMM LUT.
+// Strictly isolated from INT8 and small/medium-M (M <= 128) paths; includes non-power-of-2
+// 39-SM wave-aligned tiles (256x192, 256x160, 128x192, 192x128) and DenseS2Opt schedules.
+inline const std::map<std::tuple<int, int, int>, DenseExtTile>& get_fp8_dense_ext_lut_1v5() {
+    static const std::map<std::tuple<int, int, int>, DenseExtTile> table = {
+        // M = 192 (bs=64 draft)
+        {{ 192,  1792,  5120}, {128, 128, 256, 32, 64, 3, false}},
+        {{ 192,  5120,  2304}, { 96, 128, 128, 48, 32, 3, false}},
+        {{ 192,  5120,  8192}, { 96, 128, 128, 48, 32, 3, false}},
+        {{ 192, 32768,  1280}, { 96, 192, 128, 48, 48, 2, true }},
+        // M = 256 (bs=64 verify)
+        {{ 256,  5120,  2304}, {128,  64, 128, 64, 32, 2, true }},
+        {{ 256,  5120,  8192}, {256, 160, 128, 64, 32, 4, false}},
+        {{ 256,  5120, 15360}, {256, 160, 128, 64, 32, 3, false}},
+        {{ 256, 32768,  1280}, {128, 192, 128, 64, 48, 2, true }},
+        {{ 256, 36864,  1280}, {128, 128, 128, 64, 64, 2, true }},
+        // M = 384 (bs=128 draft)
+        {{ 384,  5120,  2304}, {128, 128, 128, 64, 64, 2, true }},
+        {{ 384,  5120,  8192}, {128, 128, 128, 32, 64, 2, true }},
+        {{ 384, 32768,  1280}, {192, 128, 128, 48, 64, 2, true }},
+        // M = 512 (bs=128 verify; 512x5120x8192 & 512x5120x15360 promoted analytically to 256x256 TailSplitK)
+        {{ 512,  5120,  2304}, {128, 192, 128, 64, 48, 2, true }},
+        {{ 512, 32768,  1280}, {256, 128, 128, 64, 64, 2, true }},
+        {{ 512, 36864,  1280}, {256, 128, 128, 64, 64, 2, true }},
+        // M = 768 (bs=256 draft)
+        {{ 768,  1792,  5120}, {256, 160, 128, 64, 32, 3, false}},
+        {{ 768,  5120,  2304}, {128, 128, 128, 32, 64, 2, true }},
+        {{ 768,  5120,  8192}, {256, 192, 128, 64, 48, 3, false}}, // T=81=78+3 TailSplitK
+        {{ 768, 32768,  1280}, {192, 128, 128, 48, 64, 2, true }},
+        // M = 1024 (bs=256 verify; 1024x5120x15360 handled analytically by 256x256 TailSplitK)
+        {{1024,  4096,  1280}, {192, 128, 128, 48, 64, 2, true }},
+        {{1024,  5120,  2304}, {256, 192, 128, 64, 48, 3, false}},
+        {{1024,  5120,  8192}, {256, 192, 128, 64, 48, 3, false}},
+        {{1024, 32768,  1280}, {256, 128, 128, 64, 64, 2, true }},
+        {{1024, 36864,  1280}, {256, 128, 128, 64, 64, 2, true }},
+    };
+    return table;
+}
+
+inline std::optional<DenseExtTile> get_best_fp8_dense_ext_from_lut(int m, int n, int k) {
+    if (!deep_gemm::is_ppu1v5_device() || m < 192) return std::nullopt;
+    const auto& table = get_fp8_dense_ext_lut_1v5();
+    const int m_aligned = ((m + 15) / 16) * 16;
+    const auto it = table.find(std::make_tuple(m_aligned, n, k));
+    if (it == table.end()) return std::nullopt;
+    return it->second;
+}
+
 } // namespace deep_gemm_int8_lut

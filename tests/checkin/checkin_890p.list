@@ -112,6 +112,10 @@ DenseGemm,data_type:fp8,m:48,n:1792,k:5120,quant_type:channel
 DenseGemm,data_type:fp8,m:32,n:2112,k:7168,quant_type:channel
 DenseGemm,data_type:fp8,m:17,n:65,k:256,quant_type:channel
 DenseGemm,data_type:fp8,m:96,n:5120,k:2304,quant_type:channel
+# Large-M FP8 PTPC Cutlass3: Tail-Only Split-K, odd-M/unaligned-even-N tail, and DenseS2Opt.
+DenseGemm,data_type:fp8,m:512,n:5120,k:8192,quant_type:channel
+DenseGemm,data_type:fp8,m:513,n:3336,k:8192,quant_type:channel
+DenseGemm,data_type:fp8,m:256,n:5120,k:2304,quant_type:channel
 
 # --- DenseGemm / fp4 ---
 DenseGemm,data_type:fp4,m:64,n:512,k:512
@@ -307,6 +311,8 @@ BatchGemm,data_type:fp8,groups:16,m:4096,n:1024,k:4096,quant_type:block,expr:bhr
 # Alternate batch output layout (groups=h, m=b, n=d, k=r).
 BatchGemm,data_type:fp8,groups:8,m:32,n:128,k:512,quant_type:channel,expr:bhr,hdr->hbd
 BatchGemm,data_type:fp8,groups:8,m:32,n:128,k:512,quant_type:block,expr:bhr,hdr->hbd
+# Large-M FP8 PTPC BatchDense + Tail-Only Split-K.
+BatchGemm,data_type:fp8,groups:8,m:1024,n:1024,k:4096,quant_type:channel,expr:bhr,hdr->bhd
 
 # ============ GroupedMasked ============
 
