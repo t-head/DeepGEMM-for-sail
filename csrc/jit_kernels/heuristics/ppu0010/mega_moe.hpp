@@ -397,7 +397,12 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
     const bool prefer_pipeline = bm == 128 && !legacy_pipeline && ranks > 1 &&
         n % 256 == 0 && k % 128 == 0 && k >= 3 * 128 && int64_t(groups) * (n / 256) >= num_sms &&
         !long_queue && !fp4_l2_register_limited(topk, hw);
-    const bool dense = groups * std::exp(-em) < 1.0;
+    const double missing = groups * std::exp(-em);
+    const bool dense = missing < 1.0;
+    // Once most experts are active, the extra N tasks of BN128 no
+    // longer help a long queue. Use four N warps and a shorter K step.
+    const bool wide_queue = long_queue && bm == 32 && shape.block_n == 128 &&
+                            missing <= 2.0 && n % 256 == 0 && k % 64 == 0;
     const double rows = std::min(double(bm), em * groups / blocks);
     const double steady = std::max(0.0, em - sigma);
     const double queued = steady / (steady + bm);
@@ -471,10 +476,10 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
         // Leave room for one additional expert block under light skew.
         // A near-full second wave can otherwise spill into a third.
         const bool has_reserve = dense_tasks + n / bn <= 2 * grid;
-        const int preferred_bk = prefer_pipeline && pipeline ? 128 : shape.block_k;
+        const int preferred_bk = prefer_pipeline && pipeline ? 128 : (wide_queue ? 64 : shape.block_k);
         const Rank rank{int(prefer_pipeline && !pipeline), single_wave ? 0 : two_waves ? (has_reserve ? 1 : 2) : 3,
                         single_wave || two_waves ? idle : 0.0, single_wave ? we_penalty : 0.0,
-                        int(bn != shape.block_n), aspect + parallelism, reads_per_output,
+                        int(bn != (wide_queue ? 256 : shape.block_n)), aspect + parallelism, reads_per_output,
                         distance + std::abs(bk - preferred_bk), upper_waves, idle, waves,
                         cost * we_penalty, -occ * warps, -bn, -bk, -wn, -stages};
         if (!best || rank < *best) {
