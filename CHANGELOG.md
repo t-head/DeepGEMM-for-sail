@@ -15,6 +15,10 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 - [MegaHC](docs/api/mega_hc.md) adds `mega_hc` and `pack_mega_hc_weights`
   for Qwen four-branch BF16 decode and prefill on M890.
 
+- **M890P MXFP4 MegaMoE** pipelines Linear2 scatter and adds optional
+  [split execution](docs/api/mega_moe_split.md) via `set_mega_moe_phase_config`.
+  The default remains a complete forward.
+
 - **Standalone activation** now supports `ActivationMode.SILU_OAI` and
   `QuantMode.INT8_CHANNEL` in both `activation_and_mul` and
   `activation_and_mul_masked`. OAI SwiGLU accepts the optional keyword

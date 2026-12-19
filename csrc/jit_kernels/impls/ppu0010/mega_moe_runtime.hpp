@@ -16,6 +16,17 @@
 
 namespace deep_gemm::mega {
 
+struct MegaMoEPhaseRuntimeState {
+    // 0: full fused L1+L2; 7: L1_ONLY (full CUs); 8: L2_SCATTER_ONLY (l2_sms CUs) + scatter_sync; 4: L2_REDUCE_ONLY (full CUs)
+    int phase = 0;
+    int l2_sms = 0;
+};
+
+inline MegaMoEPhaseRuntimeState& mega_moe_phase_state() {
+    static thread_local MegaMoEPhaseRuntimeState state{};
+    return state;
+}
+
 class MegaMoESyncRuntime final : public LaunchRuntime<MegaMoESyncRuntime> {
 public:
     static constexpr const char* kName = "ppu0010_mega_moe_scatter_sync";

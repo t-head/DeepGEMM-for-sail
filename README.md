@@ -686,6 +686,9 @@ For UltraEP, pass `l1_weights_replicas` and `l2_weights_replicas` together.
 
 See [test_mega_moe.py](tests/test_mega_moe.py) for a complete example.
 
+For M890P W4A4, [split execution](docs/api/mega_moe_split.md) optionally separates
+L1, L2 scatter/synchronization and reduction. The default remains a full forward.
+
 ##### FP8, W4A8 and W4A16 MegaMoE
 
 These backends follow the same complete-call and workspace ownership contract.
