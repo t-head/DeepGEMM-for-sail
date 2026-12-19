@@ -35,6 +35,7 @@ SCRIPT_SUITES = {
         BF16XFP32_CHECKIN,
     ],
     'ZW-M890P': [
+        'tests/test_dense_prefetch_dispatch.py',
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py',
         '-P -m pytest -q -s --disable-warnings -x tests/test_core.py::test_bf16_dense_launches',
         BF16XFP32_CHECKIN,
