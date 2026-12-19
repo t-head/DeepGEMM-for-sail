@@ -342,7 +342,7 @@ public:
                                 " -Xllvm -ppu-enable-rewrite-partial-reg-uses=true"
                                 " -Xllvm -enable-threadIdx-x-div32-always-uniform=true -Xllvm -disable-expensive-opts=true";
         }
-        if (name == "ppu0015_mega_mhc_single")
+        if (name == "ppu0015_mega_mhc_single" || name == "ppu0015_mega_mhc_single_shared_add")
             per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true"
                                 " -Xllvm -ppu-pref-fma-reuse=true"
                                 " -Xllvm -ppu-pref-mma-reuse=true";
