@@ -255,6 +255,15 @@ static std::optional<CopyTile> select_fp4_l1_tile(
     }
     if (bm == 64 && (k >= n || 3 * rows >= 2 * bm))
         return CopyTile{128, 256, 64, 64, 64, 3};
+    // With one K publication and a long N queue, two resident BM128
+    // CTAs can hide the short K loop. Leave two Poisson standard
+    // deviations of headroom before preferring the full BM256 tile.
+    if (bm == 256 && rows >= bm / 2 && rows < bm) {
+        const bool single_stripe = aligned_copy_ktpf(k, 64) * 64 >= k;
+        if (single_stripe && panels > int64_t(base.num_sms) * ceil_div(k, 64) &&
+            rows + 2.0 * std::sqrt(double(rows)) <= bm)
+            return CopyTile{128, 256, 64, 64, 64, 4};
+    }
     // Near the BM256 transition, two BM128 CTAs can cover one BM256
     // task with less padding on short queues.
     if (bm == 256 && rows >= bm / 2 && rows < bm / 2 + base.warp_m / 2 && short_queue)
