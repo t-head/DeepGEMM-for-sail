@@ -33,18 +33,22 @@ inline int expected_expert_rows(int tokens, int topk, int groups, int ranks, int
     return std::max<int64_t>(1, std::min(owner_capacity, int64_t(tokens) * topk / groups + 1));
 }
 
-// Both phases can reuse B across more rows when the gate/up queue is
-// moderate and the down projection has more N panels to feed scatter.
-static bool has_moderate_gate_queue(int hidden, int intermediate, int groups, int sms) {
-    const int64_t panels = int64_t(groups) * (2 * intermediate / 256);
-    const int64_t grid = 6LL * sms;
-    return hidden / 256 > 2 * intermediate / 256 && hidden < 4 * intermediate &&
-           panels > grid && panels <= 2 * grid;
-}
-
+// Count waves of a BM64 x BN256 CTA (three per CU) at one M tile
+// per expert. Pair the projections when a short queue has little room
+// for an overflow tile, or when one projection needs an extra wave.
 static bool prefer_paired_bm128(int rows, int hidden, int intermediate, int groups, int sms) {
-    return 3 * rows >= 64 && 3 * rows < 2 * 64 &&
-           has_moderate_gate_queue(hidden, intermediate, groups, sms);
+    constexpr int bm = 64;
+    if (rows < bm / 3 || hidden >= 4 * intermediate || hidden % 256 || (2 * intermediate) % 256)
+        return false;
+    const int64_t gate = int64_t(groups) * (2 * intermediate / 256);
+    const int64_t down = int64_t(groups) * (hidden / 256);
+    const int64_t grid = 3LL * sms;
+    const int64_t shorter = std::min(gate, down);
+    if (shorter < sms || shorter > 4 * grid)
+        return false;
+    // Keep a one-wave queue promoted through the grouped BM64 range.
+    return std::max(gate, down) <= grid ||
+           (3 * rows < 2 * bm && (gate - 1) / grid != (down - 1) / grid);
 }
 
 enum class MmaKind { BF16, MXFP8FP4, MXFP4 };
@@ -254,18 +258,19 @@ static std::optional<CopyTile> select_fp4_l1_tile(
     const bool short_queue = panels <= grid;
     constexpr CopyTile bm128{128, 256, 64, 64, 64, 3};
     if (bm == 32 && rows >= (k >= n ? bm / 10 : bm / 8) && rows < bm) {
-        // BN128 doubles the panel count. For short queues, require
+        // Keep sparse BN64 when source ranks outnumber local experts.
+        // BN128 doubles the BN256 panel count. For short queues, require
         // enough live rows to amortize the three-stage load pipeline.
         // Otherwise fast ranks simply spend the saved time waiting in L2.
         const bool few_panels = panels <= 2 * grid;
-        if ((short_queue && base.block_n < 256) ||
+        if (((short_queue || groups < ranks) && base.block_n < 256) ||
             (few_panels && rows < 3 * ceil_div<int64_t>(panels, grid)))
             return std::nullopt;
         // With one M tile per expert, halving BN doubles the task count
         // but raises residency from four to only six CTAs per CU. Keep
         // the wide tile when sparse rows cannot amortize an extra wave.
         if (base.block_n == 256 && rows <= bm / 4 &&
-            has_moderate_gate_queue(2 * k, n / 2, groups, base.num_sms) &&
+            k * 2 > n && k < n && panels > grid && few_panels &&
             ceil_div<int64_t>(2 * panels, grid) > ceil_div<int64_t>(panels, 4LL * base.num_sms))
             return std::nullopt;
         // Long K amortizes the larger accumulator. Otherwise narrow N
@@ -280,13 +285,15 @@ static std::optional<CopyTile> select_fp4_l1_tile(
     if (bm == 64 && (k >= n || 3 * rows >= 2 * bm))
         return bm128;
     if (bm == 256 && rows >= bm / 2) {
-        // For a single K publication and a long queue, leave two Poisson
-        // standard deviations of headroom before switching to BM256.
-        if (panels > int64_t(base.num_sms) * ceil_div(k, 64) &&
+        // Count both BM128 tiles for a wider gate/up projection, where the
+        // extra panels help cover a single input publication. Leave two
+        // Poisson standard deviations of headroom before switching to BM256.
+        if ((k * 2 < n ? 2 : 1) * panels > int64_t(base.num_sms) * ceil_div(k, 64) &&
             aligned_copy_ktpf(k, 64) * 64 >= k && rows + 2.0 * std::sqrt(double(rows)) <= bm)
             return CopyTile{128, 256, 64, 64, 64, 4};
-        // Two BM128 CTAs reduce padding near the transition on short queues.
-        if (short_queue && rows < bm / 2 + base.warp_m / 2)
+        // Avoid the extra publications when even two M tiles per
+        // expert provide fewer independent copy tasks than source ranks.
+        if (short_queue && 2LL * groups >= ranks && rows < bm / 2 + base.warp_m / 2)
             return bm128;
     }
     return std::nullopt;
@@ -392,7 +399,7 @@ static auto estimate_fp4_l2_occupancy(const MegaMoEPhaseConfig& tile, int topk,
 
 struct FP4L2Load {
     double em, p, sigma;
-    bool long_queue, register_limited;
+    bool long_queue, register_limited, paired = false;
 };
 
 // Under random distinct TopK routing an expert receives a binomial row count.
@@ -450,7 +457,7 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
     // with enough independent N tasks and a sufficiently long K loop.
     const bool prefer_pipeline = bm == 128 && !legacy_pipeline && ranks > 1 &&
         n % 256 == 0 && k % 128 == 0 && k >= 3 * 128 && int64_t(groups) * (n / 256) >= num_sms &&
-        !long_queue && !load.register_limited;
+        !long_queue && (!load.register_limited || load.paired);
     const double missing = groups * std::exp(-em);
     const bool dense = missing < 1.0;
     // Once most experts are active, the extra N tasks of BN128 no
@@ -578,6 +585,10 @@ static auto select_skew_aware_block_m(int expected_m, int n, int k, int groups, 
     if (steady <= 0 || load.p == 1.0)
         return shape;
     bool exchange = false;
+    if (bm == 64 && load.paired) {
+        const auto wider = select(bm);
+        return wider.block_m == 2 * bm ? wider : shape;
+    }
     if (load.register_limited) {
         // Wider M can reuse a B panel when reduction already limits residency.
         const double min_rows = bm == 32 ? 3.0 * bm / 8 : 5.0 * bm / 16;
@@ -592,9 +603,9 @@ static auto select_skew_aware_block_m(int expected_m, int n, int k, int groups, 
         // per CU before trading residency for dedicated scatter warps.
         const double q = std::exp(-bm * std::log1p(1.0 / em));
         const double saved_tasks = double(groups) * (n / shape.block_n) * q;
-        const bool paired = prefer_paired_bm128(expected_m - 1, n, 2 * k, groups, num_sms);
-        if ((!paired && (em < bm / 2 || saved_tasks < num_sms)) || ranks == 1 ||
-            load.long_queue || k % 128 || k < 3 * 128)
+        // A wide down projection can reach the same task savings earlier.
+        const bool enough_rows = em >= bm / 2 || (n >= 8 * k && steady >= bm / 3.0);
+        if (!enough_rows || saved_tasks < num_sms || ranks == 1 || load.long_queue || k % 128 || k < 3 * 128)
             return shape;
     } else if (load.long_queue) {
         if (steady < bm / 5.0)
@@ -631,8 +642,10 @@ static MegaMoEL2Config get_l2_config(
     const double p = std::min(1.0, double(topk) / (groups * double(ranks)));
     // Compare independent N tasks per CU with the two-buffer K loop.
     const bool long_queue = int64_t(groups) * (n / 256) > int64_t(num_sms) * 2 * ceil_div(k, 64);
+    const bool paired = ranks > 1 && !long_queue && k % 128 == 0 && k >= 3 * 128 &&
+                        prefer_paired_bm128(expected_m - 1, n, 2 * k, groups, num_sms);
     const FP4L2Load load{em, p, std::sqrt(em * (1.0 - p)), long_queue,
-                         fp4_l2_register_limited(topk, PpuHwParams::instance())};
+                         fp4_l2_register_limited(topk, PpuHwParams::instance()), paired};
     const auto shape = select_skew_aware_block_m(expected_m, n, k, groups, num_sms, load, topk, ranks, tokens);
     return select_fp4_l2_tile(shape, n, k, groups, num_sms, ranks, load, topk);
 }
