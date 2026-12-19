@@ -7,6 +7,24 @@
 
 namespace deep_gemm::mega {
 
+// OperatorsForge EP8 W4A4 L2 calibration. Counts are tokens per rank.
+// Zero disables promotion or search respectively. Search end is exclusive.
+struct FP4Promotion {
+    int start, search_end;
+};
+
+struct FP4L2Profile {
+    int sms, ranks, groups, n, packed_k, topk;
+    FP4Promotion to64, to128;
+};
+
+inline constexpr FP4L2Profile fp4_l2_profiles[] = {
+    {39, 8,  48, 5120, 1152,  6, {89, 152}, {  0, 0}},
+    {39, 8, 112, 3584, 1536, 16, {35, 134}, {151, 0}},
+    {39, 8,  16, 6144, 1536,  4, {59,   0}, {  0, 0}},
+    {39, 8,  96, 8192, 1024, 10, {31, 172}, {  0, 0}},
+};
+
 enum class Precision { W4A16, W4A8, FP8Channelwise, FP8Blockwise, W4A4 };
 using Tile = std::array<int, 6>; // BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, stages
 
