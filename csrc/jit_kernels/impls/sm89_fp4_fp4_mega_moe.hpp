@@ -355,8 +355,14 @@ static void sm89_fp4_fp4_mega_moe(
         fallback = "token count exceeds workspace capacity";
     else if (num_max_tokens_per_rank < layout::kTokenAlignment)
         fallback = "token capacity is not aligned";
-    else if (!supports_fp4_decode(config, hidden, intermediate_hidden, num_experts_per_rank, num_topk, num_tokens))
+    else if (!supports_fp4_decode_base(config, hidden, intermediate_hidden, num_experts_per_rank, num_topk, num_tokens))
         fallback = "geometry or tile is unsupported";
+    else if (!supports_fp4_decode(config, hidden, intermediate_hidden, num_experts_per_rank, num_topk, num_tokens)) {
+        const int expected_m = fp4_decode_expected_m_per_expert(num_tokens, num_topk, num_experts_per_rank);
+        const int max_avg_m = get_fp4_decode_max_avg_m();
+        fallback = "expected_m_per_expert (" + std::to_string(expected_m) +
+                   ") exceeds bm<=64 decode threshold (" + std::to_string(max_avg_m) + ")";
+    }
     else if (activation != GatedActivation::SwiGLU)
         fallback = "activation is not SwiGLU";
     else if (!std::isfinite(activation_clamp))

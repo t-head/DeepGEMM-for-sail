@@ -250,11 +250,35 @@ static MegaMoEL1Config get_l1_config(
 static constexpr bool supports_fp4_decode_ranks(int ranks) {
     return ranks == 8 || ranks == 32;
 }
-static bool supports_fp4_decode(const MegaMoEConfig& config, int hidden, int intermediate,
-                                int groups, int topk, int tokens) {
+static bool supports_fp4_decode_base(const MegaMoEConfig& config, int hidden, int intermediate,
+                                     int groups, int topk, int tokens) {
     return config.l1.num_sms == 39 && hidden == 5120 &&
            intermediate > 0 && intermediate % 128 == 0 &&
            groups > 0 && topk > 0 && topk <= 32 && tokens > 0;
+}
+
+// Routing density bound for the bm<=64 fused decode tile: at high
+// expected rows per local expert the 2-CTA/SM two-stage path is faster.
+// DG_MEGAMOE_FP4_DECODE_MAX_AVG_M <= 0 disables the cap.
+static int get_fp4_decode_max_avg_m() {
+    return get_env<int>("DG_MEGAMOE_FP4_DECODE_MAX_AVG_M", 90);
+}
+static int fp4_decode_expected_m_per_expert(int tokens, int topk, int groups) {
+    if (tokens <= 0 || topk <= 0 || groups <= 0) return 0;
+    return static_cast<int>((int64_t(tokens) * topk) / groups);
+}
+static bool fp4_decode_avg_m_supported(const MegaMoEConfig& config, int groups, int topk, int tokens) {
+    // The current fused decode tile maps to bm=32/64; only that tile is capped.
+    const int bm = config.l1.block_m <= 32 ? 32 : 64;
+    if (bm > 64) return true;
+    const int max_avg_m = get_fp4_decode_max_avg_m();
+    if (max_avg_m <= 0 || groups <= 0 || topk <= 0 || tokens <= 0) return true;
+    return fp4_decode_expected_m_per_expert(tokens, topk, groups) <= max_avg_m;
+}
+static bool supports_fp4_decode(const MegaMoEConfig& config, int hidden, int intermediate,
+                                int groups, int topk, int tokens) {
+    return supports_fp4_decode_base(config, hidden, intermediate, groups, topk, tokens) &&
+           fp4_decode_avg_m_supported(config, groups, topk, tokens);
 }
 
 static int fp4_scatter_bytes(const MegaMoEPhaseConfig& tile) {
