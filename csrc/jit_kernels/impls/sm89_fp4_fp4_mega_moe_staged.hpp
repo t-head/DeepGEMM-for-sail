@@ -135,12 +135,15 @@ static inline std::string mega_moe_staged_support_reason(
 
 static inline std::string mega_moe_staged_schedule_reason(
     int num_tokens, int num_experts_per_rank, int num_topk, int num_ranks) {
+    // The staged kernels support unequal per-rank token counts (including 0),
+    // so dispatch must not depend on local num_tokens/topk: all ranks in the
+    // collective must select the same staged or non-staged protocol.
+    (void)num_tokens;
+    (void)num_topk;
     if (num_ranks != 4 && num_ranks != 8)
         return "original provider selects split L1/L2 only for EP 4 or 8";
     if (num_experts_per_rank < 40)
         return "original provider selects non-split tile below 40 local experts";
-    if (double(num_tokens) * num_topk / num_experts_per_rank <= 180.0)
-        return "original provider selects small-row schedule (avg rows per local expert <= 180)";
     return {};
 }
 

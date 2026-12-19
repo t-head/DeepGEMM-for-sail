@@ -151,6 +151,79 @@ def run_case(rank: int, l1, l2, buf_orig, buf_staged, tokens: int, cap: int, see
     }
 
 
+def run_case_per_rank(rank: int, tokens: int, l1, l2, buf_orig, buf_staged, cap: int,
+                      seed: int, *, label: str, mixed_shared_none_zero: bool = True):
+    """Per-rank uneven/zero-token parity case; staged dispatch must be collective."""
+    assert 0 <= tokens <= cap
+    device = torch.device("cuda", rank)
+    if tokens:
+        x_raw = (torch.randn(tokens, HIDDEN, device=device, dtype=torch.bfloat16,
+                             generator=torch.Generator(device=device).manual_seed(seed + rank * 31 + tokens)) * 0.5).contiguous()
+        shared = (torch.randn(tokens, HIDDEN, device=device, dtype=torch.bfloat16,
+                              generator=torch.Generator(device=device).manual_seed(seed + 777 + rank * 13 + tokens)) * 0.125).contiguous()
+    else:
+        x_raw = torch.empty(0, HIDDEN, device=device, dtype=torch.bfloat16)
+        shared = torch.empty(0, HIDDEN, device=device, dtype=torch.bfloat16)
+    shared_before = shared.clone()
+    ids, weights = make_routes(tokens, rank, seed, device)
+
+    set_staged_env(False)
+    deep_gemm.mega_moe_pre_dispatch(x_raw, ids, weights, buf_orig.x, buf_orig.x_sf,
+                                    buf_orig.topk_idx, buf_orig.topk_weights, tokens)
+    y_routed_orig = torch.empty(tokens, HIDDEN, device=device, dtype=torch.bfloat16)
+    stats_orig = torch.zeros(LOCAL_EXPERTS, device=device, dtype=torch.int32)
+    deep_gemm.fp4_fp4_mega_moe(
+        y_routed_orig, l1, l2, buf_orig, stats_orig,
+        recipe=(1, 1, 32), activation="swiglu", activation_clamp=CLAMP, fast_math=True)
+    y_final_orig = y_routed_orig.clone()
+    y_final_orig.add_(shared)
+
+    set_staged_env(True)
+    if buf_staged.staged_fallback_reason:
+        raise AssertionError(f"staged workspace unexpectedly fell back: {buf_staged.staged_fallback_reason}")
+    deep_gemm.mega_moe_pre_dispatch(x_raw, ids, weights, buf_staged.x, buf_staged.x_sf,
+                                    buf_staged.topk_idx, buf_staged.topk_weights, tokens)
+    y_routed_cand = torch.empty(tokens, HIDDEN, device=device, dtype=torch.bfloat16)
+    stats_cand = torch.zeros(LOCAL_EXPERTS, device=device, dtype=torch.int32)
+    deep_gemm.fp4_fp4_mega_moe(
+        y_routed_cand, l1, l2, buf_staged, stats_cand,
+        recipe=(1, 1, 32), activation="swiglu", activation_clamp=CLAMP, fast_math=True)
+    y_fused_cand = torch.empty(tokens, HIDDEN, device=device, dtype=torch.bfloat16)
+    stats_fused = torch.zeros(LOCAL_EXPERTS, device=device, dtype=torch.int32)
+    if mixed_shared_none_zero and tokens == 0:
+        deep_gemm.fp4_fp4_mega_moe(
+            y_fused_cand, l1, l2, buf_staged, stats_fused,
+            recipe=(1, 1, 32), activation="swiglu", activation_clamp=CLAMP, fast_math=True)
+    else:
+        deep_gemm.fp4_fp4_mega_moe(
+            y_fused_cand, l1, l2, buf_staged, stats_fused,
+            recipe=(1, 1, 32), activation="swiglu", activation_clamp=CLAMP, fast_math=True,
+            shared_out=shared)
+    set_staged_env(False)
+
+    routed_equal = torch.equal(y_routed_cand, y_routed_orig)
+    fused_equal = torch.equal(y_fused_cand, y_final_orig)
+    stats_equal = torch.equal(stats_cand, stats_orig) and torch.equal(stats_fused, stats_orig)
+    shared_unchanged = torch.equal(shared, shared_before)
+    if not (routed_equal and fused_equal and stats_equal and shared_unchanged):
+        diff = (y_fused_cand.float() - y_final_orig.float()).abs().max().item() if tokens else 0.0
+        raise AssertionError(
+            f"rank={rank} case={label} tokens={tokens} routed_equal={routed_equal} "
+            f"fused_equal={fused_equal} stats_equal={stats_equal} "
+            f"shared_unchanged={shared_unchanged} max_abs={diff}")
+    return {
+        "rank": rank,
+        "case": label,
+        "tokens": tokens,
+        "cap": cap,
+        "routed_bit_equal": routed_equal,
+        "fused_bit_equal": fused_equal,
+        "stats_equal": stats_equal,
+        "shared_unchanged": shared_unchanged,
+        "output_sum": float(y_fused_cand.float().sum().item()) if tokens else 0.0,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cap", type=int, default=16384)
@@ -188,6 +261,15 @@ def main():
     results = []
     for tokens in args.tokens:
         results.append(run_case(rank, l1, l2, buf_orig, buf_staged, tokens, args.cap, args.seed))
+    uneven_cases = [
+        ("uneven_mixed_shared_none_zero", [16384, 0, 128, 4096, 0, 512, 16384, 1]),
+        ("all_zero", [0] * EP_SIZE),
+    ]
+    for label, counts in uneven_cases:
+        tokens = counts[rank]
+        results.append(run_case_per_rank(
+            rank, tokens, l1, l2, buf_orig, buf_staged, args.cap, args.seed,
+            label=label, mixed_shared_none_zero=True))
     for result in results:
         print(json.dumps(result), flush=True)
     dist.barrier()
