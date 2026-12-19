@@ -35,13 +35,16 @@ inline int expected_expert_rows(int tokens, int topk, int groups, int ranks, int
 
 // Both phases can reuse B across more rows when the gate/up queue is
 // moderate and the down projection has more N panels to feed scatter.
-// Only promote the lower third-to-two-thirds band of a BM64 seed.
-static bool prefer_paired_bm128(int rows, int hidden, int intermediate, int groups, int sms) {
+static bool has_moderate_gate_queue(int hidden, int intermediate, int groups, int sms) {
     const int64_t panels = int64_t(groups) * (2 * intermediate / 256);
     const int64_t grid = 6LL * sms;
-    return 3 * rows >= 64 && 3 * rows < 2 * 64 &&
-           hidden / 256 > 2 * intermediate / 256 && hidden < 4 * intermediate &&
+    return hidden / 256 > 2 * intermediate / 256 && hidden < 4 * intermediate &&
            panels > grid && panels <= 2 * grid;
+}
+
+static bool prefer_paired_bm128(int rows, int hidden, int intermediate, int groups, int sms) {
+    return 3 * rows >= 64 && 3 * rows < 2 * 64 &&
+           has_moderate_gate_queue(hidden, intermediate, groups, sms);
 }
 
 enum class MmaKind { BF16, MXFP8FP4, MXFP4 };
@@ -257,6 +260,13 @@ static std::optional<CopyTile> select_fp4_l1_tile(
         const bool few_panels = panels <= 2 * grid;
         if ((short_queue && base.block_n < 256) ||
             (few_panels && rows < 3 * ceil_div<int64_t>(panels, grid)))
+            return std::nullopt;
+        // With one M tile per expert, halving BN doubles the task count
+        // but raises residency from four to only six CTAs per CU. Keep
+        // the wide tile when sparse rows cannot amortize an extra wave.
+        if (base.block_n == 256 && rows <= bm / 4 &&
+            has_moderate_gate_queue(2 * k, n / 2, groups, base.num_sms) &&
+            ceil_div<int64_t>(2 * panels, grid) > ceil_div<int64_t>(panels, 4LL * base.num_sms))
             return std::nullopt;
         // Long K amortizes the larger accumulator. Otherwise narrow N
         // for short queues to keep enough independent dispatch work.
