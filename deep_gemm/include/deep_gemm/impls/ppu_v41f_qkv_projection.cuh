@@ -9,16 +9,93 @@
 #include <deep_gemm/layout/v41f_qkv_lora.cuh>
 #include <deep_gemm/scheduler/densegemm_scheduler_cutlass3.cuh>
 
+namespace cute {
+
+template <class NumBitsPerTMA, typename Element, bool Trans, int CUBE_H, int CUBE_W, bool Swzl = true>
+struct PPU0015_AIU_LOAD_RT_V41F {
+  static_assert(sizeof_bits<Element>::value == 8 && Swzl && !Trans,
+                "PPU0015_AIU_LOAD_RT_V41F supports 8-bit non-transposed swizzled loads");
+  static constexpr int swzl_mode = CUBE_W == 128 ? 0 : 1;
+
+  CUTE_HOST_DEVICE static void copy(void* smem_ptr, const void* gmem_ptr, AiuDesc desc,
+                                    int coord_w, int coord_h, int coord_n = 0) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    uint64_t tensor_stride_w = desc.stride_w;
+    uint64_t tensor_stride_n = tensor_stride_w * desc.dim_h;
+    asm volatile(
+      "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b8"
+      "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
+      :: "r"(smem_ptr), "l"(gmem_ptr),
+         "r"(desc.dim_w), "r"(desc.dim_h), "r"(1),
+         "r"(CUBE_W), "r"(CUBE_H), "r"(1),
+         "l"(tensor_stride_w), "l"(tensor_stride_n),
+         "r"(coord_w), "r"(coord_h), "r"(0),
+         "r"(swzl_mode));
+#else
+    CUTE_INVALID_CONTROL_PATH("Support for AIU_LOAD_RT requires PPU0015");
+#endif
+  }
+};
+
+template <class NumBitsPerAIU, typename Element, bool Trans, int CUBE_H, int CUBE_W, bool Swzl>
+struct Copy_Traits<PPU0015_AIU_LOAD_RT_V41F<NumBitsPerAIU, Element, Trans, CUBE_H, CUBE_W, Swzl>> {
+  using ThrID = Layout<_1>;
+  using SrcLayout = Layout<Shape<_1, NumBitsPerAIU>>;
+  using DstLayout = Layout<Shape<_1, NumBitsPerAIU>>;
+  using RefLayout = SrcLayout;
+
+  AiuDesc desc_;
+
+  template <class Coord, int... Is>
+  CUTE_HOST_DEVICE constexpr void copy_unpack_(void* dst_ptr, const void* src_ptr,
+                                               Coord const& src_coord, seq<Is...>) const {
+    PPU0015_AIU_LOAD_RT_V41F<NumBitsPerAIU, Element, Trans, CUBE_H, CUBE_W, Swzl>::copy(
+        dst_ptr, src_ptr, desc_, get<Is>(src_coord)...);
+  }
+
+  template <class TS, class SLayout, class TD, class DLayout>
+  CUTE_HOST_DEVICE friend constexpr void copy_unpack(Copy_Traits const& traits,
+                                                     Tensor<TS, SLayout> const& src,
+                                                     Tensor<TD, DLayout>& dst) {
+    static_assert(is_smem<TD>::value, "Expected smem dst for AIU_LOAD_RT");
+    if constexpr (is_mix_iterator<typename TS::iterator>::value) {
+      traits.copy_unpack_(cute::raw_pointer_cast(dst.data()), src.data().ptr_.get(),
+                          src.data().coord_, tuple_seq<decltype(src.data().coord_)>{});
+    } else {
+      traits.copy_unpack_(cute::raw_pointer_cast(dst.data()), traits.desc_.gmem_ptr,
+                          src.data().coord_, tuple_seq<decltype(src.data().coord_)>{});
+    }
+  }
+};
+
+} // namespace cute
+
 namespace deep_gemm::experimental {
 
 using namespace cute;
+
+template <class TiledCopy, int Policy>
+struct V41fAiuCopyWithPolicy {
+  static_assert(Policy == 1, "Policy 3 requires a cute::PPU0015_AIU_LOAD TiledCopy");
+  using type = TiledCopy;
+};
+
+template <class NumBits, typename Element, bool Trans, int H, int W, bool Swzl,
+          class LayoutTV, class TilerMN>
+struct V41fAiuCopyWithPolicy<
+    cute::TiledCopy<cute::Copy_Atom<cute::PPU0015_AIU_LOAD<NumBits, Element, Trans, H, W, Swzl>, Element>,
+                    LayoutTV, TilerMN>, 3> {
+  using type = cute::TiledCopy<
+      cute::Copy_Atom<cute::PPU0015_AIU_LOAD_RT_V41F<NumBits, Element, Trans, H, W, Swzl>, Element>,
+      LayoutTV, TilerMN>;
+};
 
 // Both projections use the same NT FP8 pipeline with statically known N/K.
 // The scheduler distributes output tiles. The projection owns all stage
 // transitions and converts FP32 accumulators to the caller's BF16 output.
 template <int FixedN, int FixedK, int BM, int BN, int BK, int WM, int WN,
           int Stages, int MGroup, bool DenseS2Opt, bool PrefetchNextTile,
-          bool StoreScaled, bool PackFp32Scale>
+          bool StoreScaled, bool PackFp32Scale, int BCachePolicy = 1>
 class V41fProjection {
   using X = Underscore;
   using ElementA = cutlass::float_e4m3_t;
@@ -50,7 +127,7 @@ class V41fProjection {
   using SmemCopyAtomA = typename OperandA::SmemCopyAtom;
   using SmemCopyAtomB = typename OperandB::SmemCopyAtom;
   using GmemTiledCopyA = typename OperandA::GmemTiledCopy;
-  using GmemTiledCopyB = typename OperandB::GmemTiledCopy;
+  using GmemTiledCopyB = typename V41fAiuCopyWithPolicy<typename OperandB::GmemTiledCopy, BCachePolicy>::type;
 
   static_assert(rank(SmemLayoutAtomA{}) == 2, "SmemLayoutAtom must be rank 2 (M/N, K)");
   static_assert((size<0>(TileShape{}) % size<0>(SmemLayoutAtomA{})) == 0, "SmemLayoutAtom must evenly divide tile shape.");
