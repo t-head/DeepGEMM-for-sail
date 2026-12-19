@@ -262,6 +262,25 @@ static std::optional<CopyTile> select_fp4_l1_tile(
     return std::nullopt;
 }
 
+// Sparse dispatch can leave the slowest rank waiting for input even if
+// average GEMM time improves. Cap extra copy CTAs at one per local expert.
+static int adjust_fp4_l1_copy_blocks(const MegaMoEPhaseConfig& tile, int blocks, int expected_m,
+                                     int n, int k, int groups, int ranks) {
+    const int rows = expected_m - 1;
+    if (ranks <= 1 || rows < 2)
+        return blocks;
+    // When there are few experts, avoid serializing the first publication
+    // for two experts on one CTA. Limit the copy count to a quarter of the CU count.
+    if (groups <= tile.num_sms / 4 && tile.block_n <= 128 && tile.block_m <= 64 &&
+        3 * rows <= tile.block_m)
+        return std::max(blocks, groups);
+    if (k >= n && tile.block_m == 128 && rows <= tile.block_m / 8) {
+        const int warps = (tile.block_m / tile.warp_m) * (tile.block_n / tile.warp_n);
+        return std::max(blocks, std::min({warps, groups, tile.num_sms - 1}));
+    }
+    return blocks;
+}
+
 static MegaMoEL1Config get_l1_config(
     int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
@@ -289,7 +308,9 @@ static MegaMoEL1Config get_l1_config(
         }
     }
     const int k_tiles_per_flag = aligned_copy_ktpf(k, config.block_k);
-    return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
+    int copy_blocks = select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag);
+    copy_blocks = adjust_fp4_l1_copy_blocks(config, copy_blocks, expected_m, n, k, num_experts_per_rank, num_ranks);
+    return {config, copy_blocks, k_tiles_per_flag};
 }
 
 static MegaMoEPhaseConfig finalize_fp4_l2_tile(MegaMoEPhaseConfig config, int n) {
