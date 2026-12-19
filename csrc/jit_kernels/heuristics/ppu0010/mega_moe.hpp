@@ -346,6 +346,14 @@ static MegaMoEL2Config get_l2_config(
         config = {num_sms, bm, bn, bk, wm, wn, stages,
             std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
                 stages, bm, bn, wm, wn, bk, n, false, false))};
+    } else if (n == 5120 && k == 1152 && num_experts_per_rank >= 24 && config.block_n == 256 &&
+        ((expected_m > 0 && expected_m <= 64) || (expected_m >= 96 && expected_m <= 160))) {
+        const auto t = expected_m <= 64 ? CopyTile{64, 256, 64, 32, 64, 4}
+                                        : CopyTile{256, 256, 128, 64, 64, 3};
+        const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            t.stages, t.bm, t.bn, t.wm, t.wn, t.bk, n, false, false));
+        if (smem <= 256 * 1024)
+            config = {config.num_sms, t.bm, t.bn, t.bk, t.wm, t.wn, t.stages, smem};
     }
     // Scatter uses b32x2 bulk stores for BN128 and b32x4 for BN256.
     // The owner protocol lets each reader match its writer's layout.

@@ -99,6 +99,11 @@ CASES = (
     MegaMoECase("deepseek_v4_flash", 4096, 2048, 256, 6, 4096, tokens=MODEL_TOKENS, clamp=10.0, worlds=(4,)),
     MegaMoECase("deepseek_v41_flash", 5120, 2304, 384, 6, 4096,
                 tokens=MODEL_TOKENS, clamp=10.0, worlds=(8, 16)),
+    # Match the local Verify and Draft workloads of EP64 on eight devices.
+    MegaMoECase("flash_verify_7_local", 5120, 2304, 56, 6, 1024,
+                tokens=(64, 256, 1024), clamp=10.0, worlds=(8,), routing="random"),
+    MegaMoECase("flash_draft_3_local", 5120, 2304, 24, 3, 1024,
+                tokens=(48, 192, 768), clamp=10.0, worlds=(8,), routing="random"),
     MegaMoECase("glm52", 6144, 2048, 256, 8, 4096, tokens=MODEL_TOKENS, worlds=(8,)),
     MegaMoECase("kimi_k3", 3584, 3072, 896, 16, 4096, tokens=MODEL_TOKENS, activation="situ", worlds=(8, 16),
                 situ_beta=4., situ_linear_beta=25.),
@@ -805,6 +810,41 @@ def mega_moe_smoke(mega_moe_group, request):
                               options=options, pipeline=pipeline, reference=reference)
     finally:
         buffer.destroy()
+
+
+@pytest.mark.parametrize("mega_moe_smoke", [
+    CASES[0],
+    # EP2: 24 local experts, expected_m = 33 * 6 // 24 + 1 = 9 on rank 0.
+    # The other rank has no local input but still processes remote routes.
+    MegaMoECase("flash_bm64", 5120, 2304, 48, 6, 256, worlds=(2,), clamp=10.0),
+], indirect=True, ids=["w4a4", "flash_bm64"])
+def test_mega_moe_smoke_split_phases(mega_moe_smoke):
+    sample = mega_moe_smoke
+    with pytest.raises(RuntimeError, match="Invalid MegaMoE phase"):
+        deep_gemm.set_mega_moe_phase_config(1)
+    with pytest.raises(RuntimeError, match="SM budget"):
+        deep_gemm.set_mega_moe_phase_config(8, 0)
+    with pytest.raises(RuntimeError, match="SM budget"):
+        deep_gemm.set_mega_moe_phase_config(8, torch.cuda.get_device_properties(sample.x.device).multi_processor_count + 1)
+    reference = sample.pipeline().clone()
+
+    def split_pipeline():
+        _pre_dispatch(sample.x, sample.ids, sample.weights, sample.buffer)
+        sample.y.fill_(float("nan"))
+        try:
+            for phase, sms in ((7, 0), (8, min(24, deep_gemm.get_num_sms())), (4, 0)):
+                deep_gemm.set_mega_moe_phase_config(phase, sms)
+                deep_gemm.fp4_fp4_mega_moe(sample.y, sample.w1, sample.w2, sample.buffer, **sample.options)
+        finally:
+            deep_gemm.set_mega_moe_phase_config()
+        return sample.y
+
+    assert torch.equal(reference.view(torch.int16), split_pipeline().view(torch.int16))
+    assert torch.equal(reference.view(torch.int16), sample.pipeline().view(torch.int16))
+    if sample.case.name == "flash_bm64":
+        _check_mega_moe(sample.case, sample.x, 33, split_pipeline, sample.reference,
+                        workspace=sample.buffer, edge_cases=True, routing_ids=sample.ids,
+                        routing_weights=sample.weights, verbose=False)
 
 
 @_smoke_precisions

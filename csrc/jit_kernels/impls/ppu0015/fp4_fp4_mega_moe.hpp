@@ -56,6 +56,8 @@ public:
         bool has_linear_beta = true;
         bool fast_math = true;
         Stage1RoutePolicy routes = Stage1RoutePolicy::PerToken;
+        bool l2_overlap_prologue = false;
+        int l2_pipeline_slots = 0;
     };
 
     struct Args {
@@ -84,11 +86,13 @@ public:
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
+        const auto l2_extra_targs = kIsLinear1 ? std::string{} :
+            fmt::format(", {}, {}", info.l2_overlap_prologue, info.l2_pipeline_slots);
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #include <deep_gemm/impls/ppu0015_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}){}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -105,7 +109,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes),
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), l2_extra_targs,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -147,6 +151,9 @@ static void launch_gemm(typename Runtime::Args& args, int expected_m) {
     const auto& info = args.launch_info;
     const auto name = args.kernel_name;
     const auto runtime = compiler->build(name, Runtime::generate(args));
+    if (!Runtime::kIsLinear1 && std::string_view(name) == kReduceKernelName) {
+        args.launch_args.smem_size = 0;
+    }
     const int blocks = get_kernel_occupancy(runtime, args.launch_args.block_dim.x, args.launch_args.smem_size);
     args.launch_args.grid_dim.x = info.num_sms * blocks;
     if constexpr (Runtime::kIsLinear1) {
@@ -249,23 +256,39 @@ static auto make_linear2_args(
     const torch::Tensor& l2_weights, const torch::Tensor& l2_weights_sf,
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     int32_t* masked_m, const layout::TokenSrcMetadata* src_info, const layout::SymBuffer<Ranks>& scatter_buffer,
-    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, MegaMoEL2Config config) {
+    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, MegaMoEL2Config config,
+    int expected_m = 0) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
-    const bool warp_pipeline = config.block_m == 256 && config.block_n == 256;
-    if (warp_pipeline) {
-        config.block_m = 128;
+    const bool use_l2_pipeline = n == 5120 && k == 1152;
+    const bool small_wp = use_l2_pipeline &&
+        config.block_m == 64 && config.block_n == 256 && config.block_k == 64 &&
+        config.warp_m == 32 && config.warp_n == 64 && config.num_stages == 4;
+    const bool big_wp = config.block_m == 256 && config.block_n == 256;
+    const bool warp_pipeline = small_wp || big_wp;
+    int l2_pipeline_slots = 0;
+    if (small_wp) {
+        l2_pipeline_slots = 2;
         config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
             config.num_stages, config.block_m, config.block_n, config.warp_m,
-            config.warp_n, config.block_k, n, false, false)) + 3 * 32 * 256 * 2;
+            config.warp_n, config.block_k, n, false, false)) + l2_pipeline_slots * 32 * 256 * 2;
+    } else if (big_wp) {
+        config.block_m = 128;
+        l2_pipeline_slots = (use_l2_pipeline && expected_m > 0 && expected_m <= 300) ? 4 : 3;
+        config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            config.num_stages, config.block_m, config.block_n, config.warp_m,
+            config.warp_n, config.block_k, n, false, false)) + l2_pipeline_slots * 32 * 256 * 2;
     }
+    const bool l2_overlap_prologue = use_l2_pipeline && warp_pipeline && (ceil_div(k, config.block_k) > config.num_stages);
     return typename Runtime::Args{
         .kernel_name = "ppu0015_fp4_fp4_mega_moe_l2",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
                         .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX,
-                        .warp_pipeline = warp_pipeline},
+                        .warp_pipeline = warp_pipeline,
+                        .l2_overlap_prologue = l2_overlap_prologue,
+                        .l2_pipeline_slots = l2_pipeline_slots},
         .launch_args = {dim3(1), dim3(warp_pipeline ? scatter_pipeline::kCtaThreads :
             (config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, m, l2_acts, l2_acts_sf, l2_weights, l2_weights_sf),
@@ -288,12 +311,24 @@ static void ppu0015_fp4_fp4_mega_moe(
     float activation_clamp, int expected_m, GatedActivation activation,
     float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
-    const auto& config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
-                                             hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
-                                             num_tokens, num_topk, activation);
+    const auto& phase_cfg = mega_moe_phase_state();
+    const int phase = phase_cfg.phase;
+    const int full_sms = (phase == 4 || phase == 7 || phase == 8)
+        ? device_runtime->get_prop()->multiProcessorCount
+        : device_runtime->get_num_sms();
+    const auto config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
+                                            hidden, intermediate_hidden, expected_m, full_sms,
+                                            num_tokens, num_topk, activation);
     const auto& l1_config = config.l1;
-    const auto& l2_config = config.l2;
+    MegaMoEL2Config l2_config = config.l2;
+    if (phase == 8) {
+        // Phase state follows the host thread, not the current device.
+        TORCH_CHECK(phase_cfg.l2_sms > 0 && phase_cfg.l2_sms <= full_sms,
+                    "Invalid L2 SM budget ", phase_cfg.l2_sms, " for launch device with ", full_sms, " SMs");
+        l2_config.num_sms = phase_cfg.l2_sms;
+    }
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
+    const bool l2_split_sync = (phase == 4 || phase == 8) || split_sync;
 
     auto scheduler = make_mega_moe_scheduler<uint16_t>(mega_buffer, base, num_ranks * num_max_tokens_per_rank);
     auto* masked_m = scheduler.grouped_layout;
@@ -313,20 +348,37 @@ static void ppu0015_fp4_fp4_mega_moe(
         scatter_buffer.base += mega_buffer.scatter_storage.offset;
         auto l2_args = make_linear2_args<Ranks>(
             l2_acts, l2_acts_sf, compact_m, l2_weights, l2_weights_sf, l2_replicas, num_experts_per_rank,
-            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, l2_config);
+            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, l2_config,
+            expected_m);
         l2_args.reduce_ids = mega_buffer.topk_idx.data<int64_t>(base);
         l2_args.reduce_weights = mega_buffer.topk_weights.data<float>(base);
         l2_args.reduce_output = y.data_ptr();
         l2_args.tokens = num_tokens;
         l2_args.topk = num_topk;
-        l2_args.split_sync = split_sync;
+        l2_args.split_sync = l2_split_sync;
+
+        if (phase == 4) {
+            l2_args.launch_info.num_sms = full_sms;
+            l2_args.kernel_name = kReduceKernelName;
+            launch_gemm<Linear2Runtime>(l2_args, expected_m);
+            return;
+        }
+        if (phase == 8) {
+            launch_gemm<Linear2Runtime>(l2_args, expected_m);
+            launch_scatter_sync(num_ranks, signals);
+            return;
+        }
 
         launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
                               l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
                               l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync);
-        if (split_sync) {
+        if (phase == 7) {
+            return;
+        }
+        if (l2_split_sync) {
             launch_gemm<Linear2Runtime>(l2_args, expected_m);
             launch_scatter_sync(num_ranks, signals);
+            l2_args.launch_info.num_sms = full_sms;
             l2_args.kernel_name = kReduceKernelName;
         }
         launch_gemm<Linear2Runtime>(l2_args, expected_m);
