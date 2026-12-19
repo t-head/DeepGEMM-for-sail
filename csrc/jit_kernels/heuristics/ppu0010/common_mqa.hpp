@@ -98,6 +98,11 @@ static std::pair<unsigned, unsigned> get_mqa_logits_grid(
                 best_splits = s;
             }
         }
+        // Keep the wide kernel and QKVGrid. For very few Q blocks use
+        // one full resident wave and at least eight KV tiles per split.
+        if (config.wide_dsa && q_grid <= 2 && config.kv_partitions >= 1024 && capacity >= q_grid) {
+            best_splits = std::min<uint64_t>(capacity / q_grid, config.kv_partitions / 8);
+        }
         return {static_cast<unsigned>(q_grid), static_cast<unsigned>(best_splits)};
     }
     const uint64_t q_workers = std::min(capacity, std::max(uint64_t{1}, q_blocks));
@@ -531,6 +536,12 @@ static MqaLogitsConfig get_best_configs(torch::ScalarType qk_dtype, int seq_len_
         if (config.wide_dsa) {
             config.kv_partitions = std::max(1, ceil_div(kv_span, config.block_kv));
             config.schedule = MqaLogitsSchedule::QKVGrid;
+        } else if (is_compressed && seq_len_k >= 1024 && seq_len_k < 8192 &&
+                   seq_len_q <= 8 * config.block_q &&
+                   (num_heads == 32 || num_heads == 64) && logits_dtype == torch::kBFloat16) {
+            config.balance_output_tiles = true;
+            config.kv_partitions = ceil_div(seq_len_k, config.block_kv);
+            config.schedule = MqaLogitsSchedule::OutputTiles;
         }
     } else {
         config.num_q_stages = 1;

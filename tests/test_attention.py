@@ -239,7 +239,12 @@ def test_fp4_mqa_compressed_boundaries():
     base_ends[4:4] = [1028, 1026, 1030, 1029]
     wide_starts = [3, 7, 5, 9, 11, 6, 13, 2, 0, 63, 64, 65, 511, 512, 8191, 8192, 1023, 1024, 8189]
     wide_ends = [8705, 8709, 8710, 8707, 8708, 8706, 8710, 8709, 0, 64, 65, 8257, 512, 8448, 8711, 8711, 1024, 1031, 8711]
-    for label, starts, ends in (('short', base_starts, base_ends), ('wide', wide_starts, wide_ends)):
+    # Partial Q and KV tiles with unaligned starts; all three probes see >= 75% of K.
+    tile_starts = [1 + 2 * (i % 13) for i in range(17)]
+    tile_ends = [4099 - (i * 17 % 101) for i in range(17)]
+    for label, starts, ends in (('short', base_starts, base_ends), ('wide', wide_starts, wide_ends),
+                                ('output_tiles', tile_starts, tile_ends),
+                                ('small_q_long_kv', [0] * 16, [131072] * 16)):
         nq, nk, dim = len(starts), max(ends), 128
         ks = torch.tensor(starts, device='cuda', dtype=torch.int32)
         ke = torch.tensor(ends, device='cuda', dtype=torch.int32)
