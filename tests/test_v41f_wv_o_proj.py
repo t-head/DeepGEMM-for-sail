@@ -41,7 +41,8 @@ def check_projection(m, *, graph=False, check_accuracy=True, benchmark=False):
     def prepare():
         x = make_pair((m, 8, 4096))
         if m > 1:
-            x[1][-1].zero_()
+            # Keep a nonzero last row to exercise partial tiles.
+            x[1][-2].zero_()
         # Pass the active slice of a caller-owned capacity buffer.
         storage = torch.full((m + 1, 5120), 7, device="cuda", dtype=torch.bfloat16)
         y = storage[:m]
@@ -57,7 +58,7 @@ def check_projection(m, *, graph=False, check_accuracy=True, benchmark=False):
             diff = calc_diff(out, ref)
             assert diff < 1e-5, f"M={m}, calc_diff={diff:.6g}"
         if m > 1:
-            assert torch.count_nonzero(out[-1]).item() == 0
+            assert torch.count_nonzero(out[-2]).item() == 0
 
     x, storage, y, _ = prepare()
     if check_accuracy:
@@ -126,15 +127,19 @@ def check_input_errors():
 def test_v41f_wv_o_proj():
     torch.manual_seed(0)
     check_input_errors()
-    for m in (1, 33, 96, 128, 192, 200, 224, 225, 256, 320, 352, 384, 448, 479, 480, 512, 513,
-              768, 1024, 2049, 3889, 4032, 8064):
-        check_projection(m, graph=m in (1, 128, 224, 256, 320, 384, 448, 480, 512, 768, 2049))
+    for m in (1, 32, 33, 64, 96, 128, 161, 192, 200, 224, 225, 256, 257, 320, 352, 384, 448, 449, 479, 480,
+              512, 513, 768, 769, 832, 1024, 1152, 1921, 2048, 2049, 3889, 4032, 4095, 4096, 4097, 8064,
+              8192, 8193, 8448, 12288, 16384, 32768, 65536):
+        graph = m in (1, 32, 128, 224, 256, 257, 320, 384, 448, 480, 512, 768, 1024, 2048, 2049,
+                      4096, 4097, 8192, 8448)
+        check_projection(m, graph=graph)
     with patch.dict(os.environ, {"DG_V41F_WV_O_GENERAL": "1"}):
         check_projection(33)
         check_projection(225)
         check_projection(384)
         check_projection(385, graph=True)
         check_projection(3889)
+        check_projection(8192)
 
 
 @_test_filter(lambda: is_ppu1v5_device())
