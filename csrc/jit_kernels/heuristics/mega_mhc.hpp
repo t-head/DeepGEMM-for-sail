@@ -28,6 +28,7 @@ struct MegaMhcConfig {
     int tc01_stages = 2;
     bool store_fp4 = false;
     bool store_int8 = false;
+    bool block_residual_load = false;
 };
 
 struct MegaMhcPlan {
@@ -106,7 +107,7 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
                                        bool tc01, bool store_bf16, bool store_fp8,
                                        int shared_sf_block_m, bool per_token_fp8,
                                        int physical_sms, bool shifted, bool store_fp4 = false,
-                                       bool store_int8 = false) {
+                                       bool store_int8 = false, bool has_shared_expert = false) {
     const int sms = tc01 && !shifted ? std::min(num_sms, tensor_cu_count) : num_sms;
     DG_HOST_ASSERT(t > 0 and sms > 0);
     if (tc01) {
@@ -223,6 +224,9 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
             c.shifted = true;
             c.stream_chunk = 0;
             c.compact_k = true;
+            // With fused shared add, the warp-local prefetch regresses the full
+            // 256-row Verify tile. Keep the CTA-wide load for that shape.
+            c.block_residual_load = t == 256 && has_shared_expert && store_fp8 && per_token_fp8;
             plan.launch_args = {dim3(hm_groups, hm_splits), dim3(128), 0};
             plan.num_sms = sms;
             plan.num_counters = hm_groups + 4;
