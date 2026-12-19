@@ -276,6 +276,43 @@ static auto make_linear2_args(
         .scatter_buffer = scatter_buffer, .replica_weights = replicas};
 }
 
+template <int Ranks>
+struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime<Ranks>> {
+    struct Args {
+        const char* kernel_name;
+        LaunchArgs launch_args;
+        typename GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks>::Args up;
+        typename GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>::Args down;
+    };
+
+    static std::string generate_impl(const Args& a) {
+        const auto& t = a.up.launch_info;
+        const auto& d = a.down.launch_info;
+        const auto r = select_reduce_config(a.down.tokens, d.n,
+                                            a.launch_args.block_dim.x, t.num_sms);
+        return fmt::format(R"(
+#define DG_MEGAMOE_OWNER_MODE 1
+#define DG_MEGAMOE_FP4_DECODE 1
+#include <deep_gemm/impls/ppu0015_fp4_mega_moe_decode.cuh>
+static void __instantiate_kernel() {{
+    auto ptr = &deep_gemm::ppu0015_fp4_mega_moe_decode<{}, {}, {}, {}, {}, {}, {},
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+        {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
+}}
+)", t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
+            t.block_m, t.block_n, t.block_k, t.warp_m, t.warp_n, t.num_stages,
+            t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads,
+            d.block_n, d.warp_n, d.num_stages, static_cast<int>(t.routes));
+    }
+
+    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& a) {
+        const auto& d = a.down;
+        MegaMoEReduceParams reduce{d.reduce_ids, d.reduce_weights, d.reduce_output, d.tokens};
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.up.mainloop, a.up.epilogue, a.up.scheduler,
+                                           d.mainloop, d.epilogue, d.signals, d.scatter_buffer, reduce));
+    }
+};
+
 static void ppu0015_fp4_fp4_mega_moe(
     const torch::Tensor& y,
     const torch::Tensor& l1_weights, const torch::Tensor& l2_weights,
@@ -289,12 +326,22 @@ static void ppu0015_fp4_fp4_mega_moe(
     float activation_clamp, int expected_m, GatedActivation activation,
     float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
-    const auto& config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
+    auto config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                                              hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
                                              num_tokens, num_topk, activation);
+    const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
+    const int decode_bm = get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) && !split_sync &&
+        activation == GatedActivation::SwiGLU && std::isfinite(activation_clamp) && fast_math &&
+        !l1_replicas.weights && !l2_replicas.weights && is_bf16x8_aligned(y.data_ptr()) &&
+        num_max_tokens_per_rank >= layout::kTokenAlignment &&
+        int64_t(num_topk) * num_max_tokens_per_rank * hidden <= UINT32_MAX
+        ? fp4_decode_block_m(num_tokens, expected_m, hidden, intermediate_hidden,
+                             num_experts_per_rank, num_ranks, num_topk, config.l1.num_sms) : 0;
+    const bool decode = decode_bm && mega_buffer.fits_decode_metadata(decode_bm);
+    if (decode)
+        config = get_fp4_decode_config(config.l1.num_sms, hidden / 2, decode_bm);
     const auto& l1_config = config.l1;
     const auto& l2_config = config.l2;
-    const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
 
     auto scheduler = make_mega_moe_scheduler<uint16_t>(mega_buffer, base, num_ranks * num_max_tokens_per_rank);
     auto* masked_m = scheduler.grouped_layout;
@@ -322,6 +369,19 @@ static void ppu0015_fp4_fp4_mega_moe(
         l2_args.topk = num_topk;
         l2_args.split_sync = split_sync;
 
+        if (decode) {
+            auto up = make_linear1_args<Ranks, GatedActivation::SwiGLU>(
+                l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
+                compact_m, num_topk, scheduler, signals, activation_clamp, l1_config, fast_math);
+            up.launch_info.routes = Stage1RoutePolicy::PerToken;
+            // launch_mega_moe_kernel multiplies this base grid by measured occupancy.
+            up.launch_args.grid_dim.x = l1_config.num_sms;
+            const MegaMoEGemmProfile profile{"fp4", num_experts_per_rank, static_cast<int>(scheduler.shape_m),
+                                              up.launch_info.n, up.launch_info.k, expected_m, l1_config};
+            launch_mega_moe_kernel<Fp4DecodeRuntime<Ranks>, false, -1>(
+                {"ppu0015_fp4_mega_moe_decode", up.launch_args, up, l2_args}, profile);
+            return;
+        }
         launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
                               l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
                               l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync);

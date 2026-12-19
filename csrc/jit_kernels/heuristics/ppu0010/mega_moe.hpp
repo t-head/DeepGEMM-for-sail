@@ -350,6 +350,34 @@ static MegaMoEL1Config get_l1_config(
     return {config, copy_blocks, k_tiles_per_flag};
 }
 
+// Opt-in specialization for the validated FP4 decode geometry. Use only
+// rank-local shapes and the same uniform-load estimate as the two projections.
+static int fp4_decode_block_m(int tokens, int expected_m, int hidden, int intermediate,
+                              int groups, int ranks, int topk, int sms) {
+    if (tokens <= 0 || tokens > 512 || ranks < 8 || ranks > 32 || groups * ranks != 384 ||
+        hidden != 5120 || intermediate != 2304 || topk != 6 || sms != 39)
+        return 0;
+    const int rows = expected_m - 1;
+    if (3 * rows >= 128)
+        return 0;
+    // More local experts supply independent N panels. Keep the smaller
+    // tile for longer, up to half its rows, while that supply is high.
+    return rows < std::min(64 / 2, groups) ? 64 : 128;
+}
+
+// The projections reuse the same CTA and shared memory. SFB streams
+// without padding, but SFA keeps its usual bank-conflict padding.
+static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int bm) {
+    constexpr int bn = 256, bk = 64, wn = 64, stages = 3;
+    const int wm = bm / 2;
+    const auto [sfa, tail] = deep_gemm_fp4_common::get_sf_per_stage_size(bm, bk);
+    constexpr int sfb = bn * (bk / kFp4PackedBytesPerScale) * sizeof(uint16_t);
+    const int mainloop = stages * ((bm + bn) * bk + sfa + sfb) - tail;
+    const int scatter = 2 * (bm / wm) * 16 * bn * int(sizeof(float));
+    const MegaMoEPhaseConfig tile{sms, bm, bn, bk, wm, wn, stages, std::max(mainloop, scatter)};
+    return {{tile, 4, aligned_copy_ktpf(packed_k, bk)}, {tile, false}};
+}
+
 static MegaMoEPhaseConfig finalize_fp4_l2_tile(MegaMoEPhaseConfig config, int n) {
     // Scatter uses b32x2 bulk stores for BN128 and b32x4 for BN256.
     // The owner protocol lets each reader match its writer's layout.
