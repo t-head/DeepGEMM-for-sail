@@ -583,14 +583,16 @@ struct CollectiveMmaScaleFp4
     int sfa_next_bnd = SfaPartition0KTile;
     uint32_t sfa_cur_partition = 0;
     if constexpr (WholeTile) {
-      if (warp_idx == 0)
-        deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1u);
-      if (warp_idx == AIU_SFA_WARP) {
-        if (lane_idx < deep_gemm::FusedSfaPartitionLayout::kNumPartitions) {
-          while (deep_gemm::tix::ld_ready_flag_uncached(
-                     params_.sfa_ready_flags + lane_idx) != params_.generation) {}
+      if (!warm) {
+        if (warp_idx == 0)
+          deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1u);
+        if (warp_idx == AIU_SFA_WARP) {
+          if (lane_idx < deep_gemm::FusedSfaPartitionLayout::kNumPartitions) {
+            while (deep_gemm::tix::ld_ready_flag_uncached(
+                       params_.sfa_ready_flags + lane_idx) != params_.generation) {}
+          }
+          __syncwarp();
         }
-        __syncwarp();
       }
     }
     auto wait_stripe = [&]() {
@@ -654,7 +656,7 @@ struct CollectiveMmaScaleFp4
     // Issue the first groups without touching the current accumulators.
     // The next tile joins them through its normal cp_async_wait and barrier.
     if constexpr (Ahead) {
-      static_assert(WarpSpecialized_ && Ahead <= DispatchPolicy::Stages);
+      static_assert((WarpSpecialized_ || WholeTile) && Ahead <= DispatchPolicy::Stages);
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < Ahead; ++i) {
         copy_to_tsm(i, i, warp_idx);

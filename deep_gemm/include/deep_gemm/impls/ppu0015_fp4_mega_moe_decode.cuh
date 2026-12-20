@@ -9,9 +9,10 @@ namespace deep_gemm {
 template <int UpN, int UpK, int DownN, int DownK, int Groups, int Ranks, int TopK,
           int BM, int BN, int BK, int WM, int WN, int Stages, int Copies, int Stripe,
           int Smem, int Parts, int Reducers, int DownBN, int DownWN, int DownStages, Stage1RoutePolicy Routes,
+          GatedActivation Activation, bool ApplyClamp, bool HasLinearBeta,
           class Up = MegaMoEMxfp4Kernel<UpN, UpK, BM, BN, BK, WM, WN, Groups, Stages, Ranks,
-                                       MegaMoEPhaseKind::Linear1, Copies, Stripe, TopK, true, false, false,
-                                       GatedActivation::SwiGLU, true, true, false, Routes>,
+                                       MegaMoEPhaseKind::Linear1, Copies, Stripe, TopK, ApplyClamp, false, false,
+                                       Activation, HasLinearBeta, true, false, Routes>,
           class Down = MegaMoEMxfp4Kernel<DownN, DownK, BM, DownBN, BK, WM,
                                          DownWN, Groups, DownStages, Ranks,
                                          MegaMoEPhaseKind::Linear2, 0, 0, TopK>>
@@ -22,7 +23,7 @@ void ppu0015_fp4_mega_moe_decode(
         typename Down::Kernel::EpilogueParams scatter, layout::MegaMoESignals* signals,
         layout::SymBuffer<Ranks> peers, MegaMoEReduceParams reduce) {
     using Tile = typename Down::Kernel::TileShape;
-    // Both K dimensions count packed FP4 bytes. SwiGLU halves UpN.
+    // Both K dimensions count packed FP4 bytes. Gated activation halves UpN.
     static_assert(UpK * 2 == DownN && UpN == 4 * DownK);
     static_assert(BM >= 32 && BN == 256 && BK == 64);
     static_assert(Up::Kernel::SharedStorageSize <= Smem && Down::Kernel::SharedStorageSize <= Smem);

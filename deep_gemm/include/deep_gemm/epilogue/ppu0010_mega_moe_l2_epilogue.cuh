@@ -19,10 +19,11 @@
 namespace deep_gemm::epilogue {
 
 // Keep both 128-column halves together so mixed BN128/BN256 ranks can
-// share the same token-major buffer. XOR permutes four 256-column blocks.
+// share the same token-major buffer. XOR stays within complete groups of 256-column panels.
 template <int TopK>
 CUTLASS_DEVICE uint64_t scatter_offset(uint32_t token, uint32_t slot, uint32_t column, uint32_t width) {
-    return (uint64_t(token) * TopK + slot) * width + (column ^ ((token & 3u) << 8));
+    const uint32_t mask = width % 1024 == 0 ? 3u : width % 512 == 0 ? 1u : 0u;
+    return (uint64_t(token) * TopK + slot) * width + (column ^ ((token & mask) << 8));
 }
 
 // The selected epilogue is the single source of scatter mode and rank count.

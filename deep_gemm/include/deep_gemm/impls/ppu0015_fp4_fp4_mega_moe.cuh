@@ -58,8 +58,7 @@ struct MegaMoEMxfp4Kernel {
     using OperandSFB = cutlass::gemm::config::DefaultGemm_AIU_Operand<
         Arch, uint16_t, true, Int<(BN < 16 ? 16 : BN)>, Int<BK / 32>, true, 0, false>;
     static constexpr bool kFastUp = kIsLinear1 && Ranks == 32 && BM == 256 && BN == 256 &&
-        BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N == 4608 && K == 2560 &&
-        Activation == GatedActivation::SwiGLU;
+        BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N % BN == 0 && K % BK == 0;
     using ContiguousN = Layout<Shape<_16, _4, _4>, Stride<_1, _64, _16>>;
     using Atom = MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>;
     using WarpLayout = Layout<Shape<WarpOnM, WarpOnN, _1>>;
@@ -80,7 +79,7 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline, kFastUp, kFastUp, kFastUp && KTilesPerFlag * BK == K>;
+        WarpPipeline, kFastUp, kFastUp, kFastUp && KTilesPerFlag * BK >= K>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -90,7 +89,7 @@ struct MegaMoEMxfp4Kernel {
         GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>, kFastUp>;
     // This is a wire layout. All ranks must agree even when local M, tile
     // width, decode fusion or the reduce launch strategy differ.
-    static constexpr bool kTokenMajor = !kIsLinear1 && Ranks == 32 && N == 5120 && TopK == 6;
+    static constexpr bool kTokenMajor = !kIsLinear1 && Ranks == 32 && N % 512 == 0;
     using ScatterEpilogue = epilogue::MegaMoEScatterEpilogue<
         StrideCD, StrideCD, Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
@@ -194,13 +193,16 @@ struct MegaMoEMxfp4Kernel {
                 // PipelineStorage keeps scatter scratch disjoint from the MMA ring.
                 // A prefetched ticket belongs to the next iteration. Only the
                 // producer advances here. The consumer follows its own scheduler.
+                // A single prefetched K stage overlaps the register-only epilogue.
+                // The monolithic publication lets it acquire both A and scales once.
+                constexpr int look = kFastUp && KTilesPerFlag * BK >= K && !HasReplicas ? 1 : 0;
                 constexpr int ahead = WarpPipeline && !HasReplicas && kTokenMajor &&
-                    K == 1152 && BK == 128 && Stages == 3 ? Stages - 1 : 0;
+                    BK == 128 && Stages == 3 && K >= Stages * BK && K % BK == 0 ? Stages - 1 : look;
                 bool warmed = false;
                 #pragma clang loop licm(disable)
                 while (true) {
                     if constexpr (kIsLinear1) {
-                        if (!scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
+                        if (!warmed && !scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
                             break;
                     } else if (!warmed && !scheduler.fetch_next_work(m_block, n_block)) {
                         break;
@@ -208,41 +210,44 @@ struct MegaMoEMxfp4Kernel {
                     const uint32_t m = scheduler.curr_problem_m();
                     const auto shape = ProblemShape{m, n, k, 1};
                     const auto coord = make_coord(m_block, n_block, _, 0);
-                    typename Mainloop::Params tile{};
-                    tile.problem_shape = {m, n, k};
-                    tile.dA = mainloop.dA;
-                    tile.dB = mainloop.dB;
-                    tile.dSFA = mainloop.dSFA;
-                    tile.dSFB = mainloop.dSFB;
-                    if constexpr (kIsLinear1) {
-                        const uint64_t base_m = scheduler.curr_cumsum_m;
-                        tile.ptr_A = reinterpret_cast<const typename Mainloop::ElementA*>(fp4 + base_m * K);
-                        const auto sfa_base_m = FusedSfaPartitionLayout::row_offset(base_m, scheduler.problem_index());
-                        tile.ptr_scale_A = sfa + sfa_base_m * ((K + 31u) / 32u);
-                        get<1>(tile.dSFA) = FusedSfaPartitionLayout::align_rows(m);
-                        tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx;
-                        tile.generation = generation;
-                        tile.copy_k_tiles_per_flag = KTilesPerFlag;
-                        tile.sfa_ready_flags = signals->preprocess_ready + 1 +
-                            static_cast<uint32_t>(scheduler.problem_index()) * FusedSfaPartitionLayout::kNumPartitions;
-                    } else {
-                        tile.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
-                        tile.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
-                    }
-                    if constexpr (HasReplicas) {
-                        int expert = scheduler.problem_index();
-                        const bool is_replica = expert >= replicas.num_master_experts;
-                        if (is_replica) expert -= replicas.num_master_experts;
-                        const auto* weights = is_replica
-                            ? reinterpret_cast<const typename Mainloop::ElementB*>(replicas.weights) : mainloop.ptr_B;
-                        const auto* scales = is_replica ? replicas.scales : mainloop.ptr_scale_B;
-                        tile.ptr_B = weights + static_cast<int64_t>(expert) * N * K;
-                        tile.ptr_scale_B = scales + static_cast<int64_t>(expert) * N * math::ceil_div(K, 32);
-                    } else {
-                        tile.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
-                        tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
-                    }
-
+                    auto operands = [&](uint32_t rows) {
+                        typename Mainloop::Params tile{};
+                        tile.problem_shape = {rows, n, k};
+                        tile.dA = mainloop.dA;
+                        tile.dB = mainloop.dB;
+                        tile.dSFA = mainloop.dSFA;
+                        tile.dSFB = mainloop.dSFB;
+                        if constexpr (kIsLinear1) {
+                            const uint64_t base_m = scheduler.curr_cumsum_m;
+                            tile.ptr_A = reinterpret_cast<const typename Mainloop::ElementA*>(fp4 + base_m * K);
+                            const auto sfa_base_m = FusedSfaPartitionLayout::row_offset(base_m, scheduler.problem_index());
+                            tile.ptr_scale_A = sfa + sfa_base_m * ((K + 31u) / 32u);
+                            get<1>(tile.dSFA) = FusedSfaPartitionLayout::align_rows(rows);
+                            tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx;
+                            tile.generation = generation;
+                            tile.copy_k_tiles_per_flag = KTilesPerFlag;
+                            tile.sfa_ready_flags = signals->preprocess_ready + 1 +
+                                static_cast<uint32_t>(scheduler.problem_index()) * FusedSfaPartitionLayout::kNumPartitions;
+                        } else {
+                            tile.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
+                            tile.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
+                        }
+                        if constexpr (HasReplicas) {
+                            int expert = scheduler.problem_index();
+                            const bool is_replica = expert >= replicas.num_master_experts;
+                            if (is_replica) expert -= replicas.num_master_experts;
+                            const auto* weights = is_replica
+                                ? reinterpret_cast<const typename Mainloop::ElementB*>(replicas.weights) : mainloop.ptr_B;
+                            const auto* scales = is_replica ? replicas.scales : mainloop.ptr_scale_B;
+                            tile.ptr_B = weights + static_cast<int64_t>(expert) * N * K;
+                            tile.ptr_scale_B = scales + static_cast<int64_t>(expert) * N * math::ceil_div(K, 32);
+                        } else {
+                            tile.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
+                            tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
+                        }
+                        return tile;
+                    };
+                    auto tile = operands(m);
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
                     auto residue = Mainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf, warmed ? ahead : 0);
@@ -253,7 +258,19 @@ struct MegaMoEMxfp4Kernel {
                     }
                     Epilogue epilogue{output, shared.epilogue};
                     if constexpr (kIsLinear1) {
+                        if constexpr (look > 0) {
+                            warmed = scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf));
+                            if (warmed) {
+                                const uint32_t rows = scheduler.curr_problem_m();
+                                auto next = operands(rows);
+                                Mainloop::template compute_tile<look>(next, ProblemShape{rows, n, k, 1},
+                                    make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
+                            }
+                        }
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+                        if constexpr (look > 0) {
+                            if (!warmed) break;
+                        }
 #if defined(DG_MEGAMOE_FP4_DECODE)
                         // Join all data and scale writers before the leader's GPU-scope
                         // release. The consumer acquires the final count before its CTA barrier.

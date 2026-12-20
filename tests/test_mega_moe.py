@@ -1096,15 +1096,20 @@ def test_mega_moe(case, fast_math, mega_moe_group):
                   fast_math=fast_math)
 
 
+@pytest.mark.parametrize("model", [
+    next(c for c in CASES if c.name == "deepseek_v41_flash"),
+    next(c for c in CASES if c.name == "kimi_k3"),
+    MegaMoECase("mini_m3", 6144, 3072, 128, 4, 1024, activation="swiglu_oai", activation_alpha=1.702, clamp=7.0),
+    MegaMoECase("qwen4_max", 8192, 2048, 768, 10, 1024),
+], ids=lambda c: c.name)
 @torch.inference_mode()
-def test_fp4_mega_moe_decode_graph(mega_moe_group, monkeypatch):
+def test_fp4_mega_moe_decode_graph(model, mega_moe_group, monkeypatch):
     """Exercise graph replays, including ranks crossing the one-kernel cutoff."""
-    model = next(c for c in CASES if c.name == "deepseek_v41_flash")
     world = mega_moe_group.size()
     if world not in (8, 16, 32):
         pytest.skip("FP4 decode requires EP8, EP16 or EP32")
     case = replace(model, worlds=(8, 16, 32), routing="random",
-                   tokens=(8, 32, 64, 128, 192, 256, 384, 512, 1024))
+                   tokens=(1, 8, 32, 64, 128, 192, 256, 384, 512, 1024))
     case.require_world()
     rng = torch.Generator(device="cuda").manual_seed(20261212 + dist.get_rank())
     local = case.experts // mega_moe_group.size()
@@ -1142,7 +1147,8 @@ def test_fp4_mega_moe_decode_graph(mega_moe_group, monkeypatch):
             def forward():
                 _pre_dispatch(x, ids, weights, buffer)
                 deep_gemm.fp4_fp4_mega_moe(y, w1, w2, buffer, activation=case.activation,
-                                           activation_clamp=case.clamp, fast_math=True)
+                                           activation_clamp=case.clamp, activation_alpha=case.activation_alpha,
+                                           fast_math=True)
                 return y
 
             # Collect all references first. Eager calls between replays could refresh stale slots.

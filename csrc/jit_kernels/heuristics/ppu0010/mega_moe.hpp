@@ -242,6 +242,14 @@ static int select_l1_copy_blocks(
     return best_ncb;
 }
 
+// A 256-row tile can retire in 64-row groups. Start at two thirds of
+// one group. A longer packed input than gate/up projection increases the
+// cost of reloading a panel, so use the wider tile proportionally earlier.
+static bool prefer_fp4_wide_up(int rows, int gate_up, int hidden, int groups, int ranks) {
+    return ranks == 32 && groups < ranks && gate_up % 256 == 0 && hidden % 512 == 0 &&
+           3LL * rows * std::max(gate_up, hidden) >= 2LL * 64 * gate_up;
+}
+
 // L1 overlaps dispatch with GEMM. Unlike L2, its K is the packed input
 // width and its N includes both gate and up. Use the same static row
 // estimate, but recompute the copy budget after selecting the tile.
@@ -256,10 +264,7 @@ static std::optional<CopyTile> select_fp4_l1_tile(
     // Avoid widening sparse, narrow tiles when the queue is already short.
     const int64_t grid = 6LL * base.num_sms;
     const bool short_queue = panels <= grid;
-    // A partially filled BM256 computes in 64-row groups. For a short
-    // expert queue, switch once the mean covers two thirds of a group.
-    if (ranks == 32 && groups < ranks && short_queue && n == 4608 && k == 2560 &&
-        base.num_sms == 39 && 3 * rows >= 2 * 64)
+    if (prefer_fp4_wide_up(rows, n, 2 * k, groups, ranks))
         return CopyTile{256, 256, 128, 64, 64, 3};
     constexpr CopyTile bm128{128, 256, 64, 64, 64, 3};
     if (bm == 32 && rows >= (k >= n ? bm / 10 : bm / 8) && rows < bm) {
@@ -355,34 +360,36 @@ static MegaMoEL1Config get_l1_config(
     int copy_blocks = select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, stripe);
     copy_blocks = adjust_fp4_l1_copy_blocks(config, copy_blocks, expected_m, n, k, num_experts_per_rank, num_ranks);
     const bool whole_tile = num_ranks == 32 && num_experts_per_rank < num_ranks &&
-        n == 4608 && k == 2560 && config.block_m == 256 && config.block_k == 128 &&
-        expected_m - 1 >= config.block_m / 2;
-    const int k_tiles_per_flag = whole_tile ? k / config.block_k : stripe;
+        config.block_m == 256 && config.block_n == 256 && config.block_k == 128 &&
+        expected_m - 1 >= config.block_m / 4;
+    const int k_tiles_per_flag = whole_tile ? ceil_div(k, 512) * (512 / config.block_k) : stripe;
     return {config, copy_blocks, k_tiles_per_flag};
 }
 
-// Opt-in specialization for the validated FP4 decode geometry. Use only
-// rank-local shapes and the same uniform-load estimate as the two projections.
+// The shared CTA needs complete 256-column tiles for both projections
+// and 64-byte packed K tiles. Keep the uniform estimate rank-local.
 static int fp4_decode_block_m(int tokens, int expected_m, int hidden, int intermediate,
                               int groups, int ranks, int topk, int sms) {
     if (tokens <= 0 || tokens > 512 || ranks < 8 || ranks > 32 ||
-        hidden != 5120 || intermediate != 2304 || topk != 6 || sms != 39)
+        hidden % 512 != 0 || intermediate % 128 != 0 || intermediate < 384 || topk > 16 || sms <= 4)
         return 0;
     const int rows = expected_m - 1;
-    // With fewer experts than ranks and less than one expected row,
-    // even the smallest fused CTA overcomputes sparse expert tails.
-    if (3 * rows >= 128 || (groups < ranks && !rows))
+    if (3 * rows >= 128 || prefer_fp4_wide_up(rows, 2 * intermediate, hidden, groups, ranks))
         return 0;
-    // More local experts supply independent N panels. Keep the smaller
-    // tile for longer, up to half its rows, while that supply is high.
-    return rows < std::min(64 / 2, groups) ? 64 : 128;
+    // An almost empty expert needs only one M warp. With a longer queue,
+    // avoid reading a wide down projection for too many short M panels.
+    if (!rows && groups < ranks)
+        return 32;
+    const int reuse = std::max(1, ceil_div(hidden, intermediate));
+    const int threshold = groups < ranks ? ceil_div(32, reuse) : 32;
+    return rows < std::min(threshold, groups) ? 64 : 128;
 }
 
 // The projections reuse the same CTA and shared memory. SFB streams
 // without padding, but SFA keeps its usual bank-conflict padding.
 static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int bm) {
     constexpr int bn = 256, bk = 64, wn = 64, stages = 3;
-    const int wm = bm / 2;
+    const int wm = std::max(32, bm / 2);
     const auto [sfa, tail] = deep_gemm_fp4_common::get_sf_per_stage_size(bm, bk);
     constexpr int sfb = bn * (bk / kFp4PackedBytesPerScale) * sizeof(uint16_t);
     const int mainloop = stages * ((bm + bn) * bk + sfa + sfb) - tail;
