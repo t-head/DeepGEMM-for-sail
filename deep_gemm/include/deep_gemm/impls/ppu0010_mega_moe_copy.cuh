@@ -75,11 +75,10 @@ __device__ __forceinline__ void st_bulk_global(int4* ptr, const int4& v) {
     __ppu_global_stbl_bulk_b32x4(ptr, *reinterpret_cast<const uint4*>(&v));
 }
 
-// Pick the largest row window that fits 16 loads per warp.
-__device__ __host__ inline constexpr uint32_t pbulk_row_depth(uint32_t cpr) {
-    constexpr uint32_t kMaxBulkLoadsPerWarp = 16;
+// Pick the largest row window that fits the warp load budget.
+__device__ __host__ inline constexpr uint32_t pbulk_row_depth(uint32_t cpr, uint32_t max_loads) {
     uint32_t rows = 1;
-    while (cpr != 0 && rows * 2u * cpr <= kMaxBulkLoadsPerWarp) rows *= 2u;
+    while (cpr != 0 && rows * 2u * cpr <= max_loads) rows *= 2u;
     return rows;
 }
 
@@ -156,8 +155,7 @@ __device__ __forceinline__ void copy_bulk_window(
     });
 }
 
-template <bool UseRemote, uint32_t ChunksPerRow, bool HalfLastWave = false,
-          uint32_t RowDepth = pbulk_row_depth(ChunksPerRow)>
+template <bool UseRemote, uint32_t ChunksPerRow, bool HalfLastWave, uint32_t RowDepth>
 __device__ __forceinline__ void copy_bulk_rows(
     const uint64_t* row_addr, int4* block_dst,
     uint32_t local_row_offset, uint32_t local_row_count, uint32_t rows_total, uint32_t pitch,
@@ -180,7 +178,7 @@ __device__ __forceinline__ void copy_bulk_rows(
 }
 
 template <uint32_t FullStripeChunks, uint32_t LastStripeChunks, bool HalfLastStripe,
-          uint32_t BlockM, uint32_t NumRanks>
+          uint32_t MaxLoads, uint32_t BlockM, uint32_t NumRanks>
 __device__ __forceinline__ void copy_rank_rows(
     const CopyRankMetadataShared<BlockM, NumRanks>& metadata,
     int4* block_dst, uint32_t local_source_rank,
@@ -206,6 +204,7 @@ __device__ __forceinline__ void copy_rank_rows(
     auto copy_stripe = [&](auto cpr_tag, auto half_tag) {
         constexpr uint32_t kChunksPerRow = decltype(cpr_tag)::value;
         constexpr bool kHalfLastWave = decltype(half_tag)::value;
+        constexpr uint32_t depth = pbulk_row_depth(kChunksPerRow, MaxLoads);
 
         // Let small copies overlap; split larger copies by rows and stripe width.
         constexpr uint32_t kLocalLoadsPerWarp = 16;
@@ -241,7 +240,7 @@ __device__ __forceinline__ void copy_rank_rows(
         if (warp < warps_remote) {
             uint32_t row = warp;
             copy_bulk_rows<
-                true, kChunksPerRow, kHalfLastWave>(
+                true, kChunksPerRow, kHalfLastWave, depth>(
                     metadata.row_addr, block_dst,
                     local_row_offset, rows_local, rows_remote, pitch,
                     col_base, lane, warps_remote, row);
@@ -253,7 +252,7 @@ __device__ __forceinline__ void copy_rank_rows(
             warp < local_warp_begin + warps_local) {
             uint32_t row = warp - local_warp_begin;
             copy_bulk_rows<
-                false, kChunksPerRow, kHalfLastWave>(
+                false, kChunksPerRow, kHalfLastWave, depth>(
                     metadata.row_addr, block_dst,
                     local_row_offset, rows_local, rows_local, pitch,
                     col_base, lane, warps_local, row);
@@ -270,7 +269,7 @@ __device__ __forceinline__ void copy_rank_rows(
 template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t BlockK,
           uint32_t KTilesPerFlag, uint32_t ShapeK, uint32_t NumThreads,
-          uint32_t TopK, class SchedulerArguments, class BeforePublish>
+          uint32_t TopK, uint32_t MaxLoads = 16, class SchedulerArguments, class BeforePublish>
 __device__ void run_copy_block(
     const SchedulerArguments& sched, uint32_t total_m_blocks,
     char* smem_buf, uint32_t generation, uint32_t capacity, BeforePublish before_publish)
@@ -324,7 +323,7 @@ __device__ void run_copy_block(
                 kStripeVectors,
                 kRowVectors - stripe_col_start);
             copy_rank_rows<
-                kFullStripeChunks, kFinalStripeChunks, kHalfLastStripe>(
+                kFullStripeChunks, kFinalStripeChunks, kHalfLastStripe, MaxLoads>(
                     shared_rank_metadata,
                     local_block_dst, sched.sym_buffer.rank_idx,
                     stripe_int4s,

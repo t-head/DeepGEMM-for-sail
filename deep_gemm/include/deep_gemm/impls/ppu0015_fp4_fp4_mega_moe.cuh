@@ -156,7 +156,10 @@ struct MegaMoEMxfp4Kernel {
 
                 // Copy CTAs join the GEMM1 queue after finishing their own blocks.
                 if (blockIdx.x < CopyBlocks) {
-                    mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK>(
+                    // A whole-panel copy can keep more remote reads in flight.
+                    // Cap live int4 payloads at 96 registers per lane.
+                    constexpr int loads = kFastUp && KTilesPerFlag * BK >= K ? 24 : 16;
+                    mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK, loads>(
                         scheduler_params, scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kBlockCount], smem_buf, generation, capacity,
                         [](uint32_t, bool) {});
                 }
