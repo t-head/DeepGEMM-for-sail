@@ -95,6 +95,8 @@ CASES = (
                 activation="swiglu_oai", activation_alpha=0.25, clamp=1.0),
     MegaMoECase("smoke_compact", 2048, 256, 2, 2, 32, tokens=(31, 32),
                 worlds=(2,), routing="random"),
+    # Round-robin routing gives each expert four remote rows, then five.
+    MegaMoECase("smoke_remote_copy", 2048, 512, 256, 8, 160, tokens=(128, 160), worlds=(2,)),
     MegaMoECase("deepseek_v4_pro", 7168, 3072, 384, 6, 8192, tokens=MODEL_TOKENS, clamp=10.0, worlds=(8,)),
     MegaMoECase("deepseek_v4_flash", 4096, 2048, 256, 6, 4096, tokens=MODEL_TOKENS, clamp=10.0, worlds=(4,)),
     MegaMoECase("deepseek_v41_flash", 5120, 2304, 384, 6, 4096,

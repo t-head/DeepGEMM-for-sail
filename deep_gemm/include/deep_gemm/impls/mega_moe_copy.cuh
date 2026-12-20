@@ -226,6 +226,10 @@ __device__ __forceinline__ void copy_rank_rows(
                  min(num_warps, max(1u,
                      (rows_local * kChunksPerRow + kLocalLoadsPerWarp - 1) /
                      kLocalLoadsPerWarp)));
+            // Single-stripe rows cannot overlap later stripes with GEMM.
+            // Use spare warps to shorten partial remote batches.
+            if (pitch <= capacity_int4s && rows_remote * kChunksPerRow % kRemoteLoadsPerWarp != 0)
+                warps_remote = max(warps_remote, num_warps - warps_local);
         } else if (rows_local == 0) {
             warps_remote = num_warps;
             warps_local = 0;
