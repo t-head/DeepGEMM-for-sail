@@ -81,7 +81,7 @@ public:
 
         // Match the routed CTA's warp count. Limit the FP8 pipeline to the
         // same shared-memory residency class whenever the input is short.
-        void configure_shared(const SharedFP8Params& params, int n, int k) {
+        void configure_shared(const SharedFP8Params& params, int n, int k, bool decode) {
             shared = params;
             shared_n = n;
             shared_k = k;
@@ -89,6 +89,8 @@ public:
             const int n_warps = std::min(warps, 4);
             const int m_warps = warps / n_warps;
             shared_wm = params.rows > 32 * m_warps && warps >= 8 ? 64 : 32;
+            if (decode && params.rows <= 16 * m_warps)
+                shared_wm = 16;
             shared_wn = warps <= 4 || params.rows <= 32 ? 32 : 64;
             shared_m_tile = m_warps * shared_wm;
             shared_n_tile = n_warps * shared_wn;
@@ -279,7 +281,7 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         if (shared_up.a)
-            args.configure_shared(shared_up, down.shared_k * 2, down.shared_n);
+            args.configure_shared(shared_up, down.shared_k * 2, down.shared_n, decode);
         if (decode) {
             args.launch_args.smem_size = std::max(args.launch_args.smem_size, down.launch_args.smem_size);
             args.launch_info.routes = Stage1RoutePolicy::PerToken;
@@ -457,7 +459,7 @@ static void ppu0015_fp4_fp4_mega_moe(
                          activation_clamp, activation_alpha, situ_beta, situ_linear_beta};
             l2_args.configure_shared({shared_up.quantized, static_cast<const uint8_t*>(w2.data_ptr()),
                 shared_up.output_scale, sf2.data_ptr<float>(), mega_buffer.shared_output.data(base),
-                nullptr, nullptr, shared_up.rows, control}, hidden, w2.size(1));
+                nullptr, nullptr, shared_up.rows, control}, hidden, w2.size(1), decode);
         }
 
         launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
