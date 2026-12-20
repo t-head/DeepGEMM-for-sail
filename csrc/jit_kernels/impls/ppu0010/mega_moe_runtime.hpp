@@ -184,7 +184,7 @@ public:
         float* weights;
         uint32_t num_tokens, capacity;
         float* shared_scales;
-        int32_t* shared_rows;
+        SharedFP8Control* shared_control;
         uint8_t* shared_input;
     };
 
@@ -204,7 +204,7 @@ static void __instantiate_kernel() {{
         if (args.shared_input) {
             DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.hidden_states, args.topk_idx.data_ptr(),
                 args.topk_weights, args.data, args.scales, args.ids, args.weights, args.num_tokens, args.capacity,
-                args.shared_scales, args.shared_rows, args.shared_input));
+                args.shared_scales, args.shared_control, args.shared_input));
             return;
         }
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.hidden_states, args.topk_idx.data_ptr(),
@@ -217,14 +217,14 @@ template <bool Int8>
 static void mega_moe_pre_dispatch_impl(
     const torch::Tensor& hidden_states, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
     const torch::Tensor& data, const torch::Tensor& scales, const torch::Tensor& ids, const torch::Tensor& weights,
-    int num_experts, float* shared_scales = nullptr, int32_t* shared_rows = nullptr, uint8_t* shared_input = nullptr) {
+    int num_experts, float* shared_scales = nullptr, SharedFP8Control* shared_control = nullptr, uint8_t* shared_input = nullptr) {
     using Runtime = MegaMoEPreDispatchRuntime<Int8>;
     const int hidden = hidden_states.size(1), num_topk = topk_idx.size(1);
     const int threads = Int8 ? 256 : fp4_pre_dispatch_threads(hidden);
     typename Runtime::Args args{hidden, num_topk, num_experts,
         {dim3(1), dim3(threads), 0}, hidden_states.data_ptr(), topk_idx, topk_weights.data_ptr<float>(),
         data.data_ptr(), scales.data_ptr(), ids.data_ptr<int64_t>(), weights.data_ptr<float>(),
-        static_cast<uint32_t>(hidden_states.size(0)), static_cast<uint32_t>(data.size(0)), shared_scales, shared_rows, shared_input};
+        static_cast<uint32_t>(hidden_states.size(0)), static_cast<uint32_t>(data.size(0)), shared_scales, shared_control, shared_input};
     const auto runtime = compiler->build(Runtime::kName, Runtime::generate(args));
     constexpr uint32_t padding_routes_per_cta = 1024;
     args.launch_args.grid_dim.x = args.num_tokens +

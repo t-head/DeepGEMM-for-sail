@@ -4,6 +4,7 @@
 #include <hggc_bf16.h>
 #if DG_MEGAMOE_SHARED_INPUT
 #include <hggc_fp8.h>
+#include <deep_gemm/common/shared_fp8_params.cuh>
 #endif
 #include <cutlass/numeric_conversion.h>
 
@@ -169,12 +170,12 @@ __global__ void ppu0010_mega_moe_pre_dispatch(
     uint8_t* data, void* scales, int64_t* ids, float* weights,
     uint32_t num_tokens, uint32_t capacity
 #if DG_MEGAMOE_SHARED_INPUT
-    , float* shared_scales, int32_t* shared_rows, uint8_t* shared_input
+    , float* shared_scales, SharedFP8Control* shared_control, uint8_t* shared_input
 #endif
     ) {
 #if DG_MEGAMOE_SHARED_INPUT
     static_assert(!Int8);
-    if (blockIdx.x == 0 && threadIdx.x == 0) *shared_rows = num_tokens;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *shared_control = {num_tokens, 0, 0};
 #endif
 
     static_assert(Hidden >= 1024 && Hidden % 512 == 0);

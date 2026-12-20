@@ -29,7 +29,6 @@ struct MegaMoESharedFP8 {
     static constexpr int MaxThreadsPerBlock = Cfg::ThreadNum;
     static constexpr int SharedStorageSize = sizeof(typename Mainloop::SharedStorage);
 
-
     template<class Accum>
     __device__ static void store(const Params& p, int rows, int mb, int nb, Accum& accum) {
         using namespace cute;
@@ -124,20 +123,46 @@ struct MegaMoESharedFP8 {
         __syncthreads();
     }
 
+    static constexpr uint32_t cols = (N + BN - 1) / BN;
+    static constexpr uint32_t warps = MaxThreadsPerBlock / 32;
+
+    template<int CopyBlocks>
+    __device__ static uint32_t producers(uint32_t rows) {
+        return min(gridDim.x - CopyBlocks, ((rows + BM - 1) / BM) * cols);
+    }
+
+    template<int CopyBlocks>
+    __device__ static uint32_t quantizers(uint32_t rows) {
+        return min(producers<CopyBlocks>(rows), (rows + warps - 1) / warps);
+    }
+
+    __device__ static void wait_for(const uint32_t* counter, uint32_t count) {
+        if (threadIdx.x == 0)
+            while (tix::ld_acq(counter) != count) {}
+        __syncthreads();
+    }
+
     template<int CopyBlocks = 0>
-    __device__ static void run(const Params& p, uint32_t rows, char* smem) {
+    __device__ static void run(const Params& p, uint32_t rows, char* smem, uint32_t quant_blocks = 0) {
         using namespace cute;
         if (blockIdx.x < CopyBlocks) return;
-        constexpr uint32_t cols = (N + BN - 1) / BN;
         const uint32_t mtiles = (rows + BM - 1) / BM;
         const uint32_t total = mtiles * cols;
         const auto ticket_for = [&](uint32_t ordinal) {
-            if constexpr (Linear1)
+            if constexpr (Linear1) {
+#if DG_MEGAMOE_FP4_DECODE
+                return blockIdx.x - CopyBlocks + ordinal * (gridDim.x - CopyBlocks);
+#else
                 return (blockIdx.x - CopyBlocks) * 2 + (ordinal / 2) * 2 * (gridDim.x - CopyBlocks) + ordinal % 2;
-            else
+#endif
+            } else
                 return gridDim.x - 1 - blockIdx.x + ordinal * gridDim.x;
         };
         if (ticket_for(0) >= total) return;
+#if DG_MEGAMOE_FP4_DECODE
+        if constexpr (!Linear1)
+            wait_for(&p.control->quant_ready, quant_blocks);
+#endif
         const auto tile_for = [&](uint32_t ticket) {
             const uint32_t first_m = (ticket / (8 * cols)) * 8;
             const uint32_t offset = ticket % (8 * cols);
@@ -189,6 +214,21 @@ struct MegaMoESharedFP8 {
         // Routed work reuses this storage after the shared pipeline retires.
         cp_async_wait<0>();
         __syncthreads();
+#if DG_MEGAMOE_FP4_DECODE
+        if constexpr (Linear1) {
+            // Only active W1 writers publish. Other CTAs keep processing routed work.
+            comm::fence_route_writes();
+            if (threadIdx.x == 0) tix::atomic_add_rel(&p.control->up_ready, 1);
+            const uint32_t worker = blockIdx.x - CopyBlocks;
+            const uint32_t workers = quantizers<CopyBlocks>(rows);
+            if (worker < workers) {
+                wait_for(&p.control->up_ready, producers<CopyBlocks>(rows));
+                quantize(p, rows, worker, workers);
+                comm::fence_route_writes();
+                if (threadIdx.x == 0) tix::atomic_add_rel(&p.control->quant_ready, 1);
+            }
+        }
+#endif
     }
 
     __device__ static void finish_linear1(const Params& p, uint32_t rows, layout::MegaMoESignals* signals) {
@@ -197,10 +237,13 @@ struct MegaMoESharedFP8 {
         __syncwarp();
         if ((threadIdx.x & 31) == 0) __ppu_threadfence_system_uncache();
         comm::grid_sync(*signals, gridDim.x, blockIdx.x, threadIdx.x);
-        // Each warp owns a complete row; no inter-warp reduction is needed.
-        constexpr uint32_t warps = MaxThreadsPerBlock / 32;
+        quantize(p, rows, blockIdx.x, gridDim.x);
+    }
+
+    __device__ static void quantize(const Params& p, uint32_t rows, uint32_t worker, uint32_t workers) {
+        // Each warp owns a complete row.
         const uint32_t warp = cutlass::canonical_warp_idx_sync();
-        for (uint32_t first = blockIdx.x * warps; first < rows; first += gridDim.x * warps) {
+        for (uint32_t first = worker * warps; first < rows; first += workers * warps) {
             const uint32_t row = first + warp;
             if (row < rows) {
                 constexpr int Width = N / 2;

@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include <deep_gemm/common/math.cuh>
+#include <deep_gemm/common/shared_fp8_params.cuh>
 #include <deep_gemm/layout/ppu0010_dispatch_layout.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 
@@ -152,7 +153,7 @@ struct MegaMoEBufferLayout {
             shared_l2_acts = allocate(elements);
             shared_l2_sf = allocate(int64_t(capacity) * sizeof(float));
             shared_output = allocate(int64_t(capacity) * hidden * sizeof(uint16_t));
-            shared_control = allocate(sizeof(int32_t));
+            shared_control = allocate(sizeof(SharedFP8Control));
         }
         bytes = math::constexpr_align<int64_t>(bytes, 256);
         // INT8 computes activations in FP32, then stores BF16 rows for quantization.

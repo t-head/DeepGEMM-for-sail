@@ -10,6 +10,7 @@ template <int UpN, int UpK, int DownN, int DownK, int Groups, int Ranks, int Top
           int BM, int BN, int BK, int WM, int WN, int Stages, int Copies, int Stripe,
           int Smem, int Parts, int Reducers, int DownBN, int DownWN, int DownStages, Stage1RoutePolicy Routes,
           GatedActivation Activation, bool ApplyClamp, bool HasLinearBeta,
+          class SharedUp = void, class SharedDown = void,
           class Up = MegaMoEMxfp4Kernel<UpN, UpK, BM, BN, BK, WM, WN, Groups, Stages, Ranks,
                                        MegaMoEPhaseKind::Linear1, Copies, Stripe, TopK, ApplyClamp, false, false,
                                        Activation, HasLinearBeta, true, false, Routes>,
@@ -21,7 +22,11 @@ void ppu0015_fp4_mega_moe_decode(
         typename Up::Kernel::MainloopArguments up, typename Up::Kernel::EpilogueParams quant,
         sched::MegaMoESchedulerArguments scheduler, typename Down::Kernel::MainloopArguments down,
         typename Down::Kernel::EpilogueParams scatter, layout::MegaMoESignals* signals,
-        layout::SymBuffer<Ranks> peers, MegaMoEReduceParams reduce) {
+        layout::SymBuffer<Ranks> peers, MegaMoEReduceParams reduce
+#if DG_MEGAMOE_HAS_SHARED
+        , SharedFP8Params local_up, SharedFP8Params local_down
+#endif
+        ) {
     using Tile = typename Down::Kernel::TileShape;
     // Both K dimensions count packed FP4 bytes. Gated activation halves UpN.
     static_assert(UpK * 2 == DownN && UpN == 4 * DownK);
@@ -29,7 +34,20 @@ void ppu0015_fp4_mega_moe_decode(
     static_assert(Up::Kernel::SharedStorageSize <= Smem && Down::Kernel::SharedStorageSize <= Smem);
     extern __shared__ char scratch[];
     const auto generation = comm::next_dispatch_generation(scheduler.sym_buffer);
+#if DG_MEGAMOE_HAS_SHARED
+    static_assert(SharedUp::SharedStorageSize <= Smem && SharedDown::SharedStorageSize <= Smem);
+    static_assert(SharedUp::MaxThreadsPerBlock == Up::Kernel::MaxThreadsPerBlock &&
+                  SharedDown::MaxThreadsPerBlock == Down::Kernel::MaxThreadsPerBlock);
+    const auto rows_shared = min(local_up.rows, local_up.control->rows);
+    typename Up::Kernel op;
+    op.template operator()<SharedUp>(up, quant, scheduler, signals, scratch, {}, generation,
+                                     nullptr, &local_up, rows_shared);
+    // First CTAs leaving the routed up queue can already compute local W2.
+    // scatter_release joins these stores before the final reduce.
+    SharedDown::run(local_down, rows_shared, scratch, SharedUp::template quantizers<Copies>(rows_shared));
+#else
     typename Up::Kernel{}(up, quant, scheduler, signals, scratch, {}, generation);
+#endif
 
     const int tid = threadIdx.x;
     static_assert(Up::Kernel::MaxThreadsPerBlock == Down::Kernel::MaxThreadsPerBlock);
@@ -75,7 +93,11 @@ void ppu0015_fp4_mega_moe_decode(
     comm::scatter_release<Ranks>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, DownBN == 256);
     comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation, reinterpret_cast<uint32_t*>(scratch));
     mega_moe_reduce<typename Down::Kernel, Ranks, TopK, DownN, Groups, Parts, Reducers, true>(
-        peers, scheduler.shape_m / Ranks, reduce, *reinterpret_cast<const uint64_t*>(scratch));
+        peers, scheduler.shape_m / Ranks, reduce, *reinterpret_cast<const uint64_t*>(scratch)
+#if DG_MEGAMOE_HAS_SHARED
+        , static_cast<const __ppu_bfloat16*>(local_down.output), rows_shared
+#endif
+        );
 }
 
 }  // namespace deep_gemm

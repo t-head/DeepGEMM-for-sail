@@ -360,7 +360,7 @@ void ppu0015_fp4_fp4_mega_moe_l1(typename Kernel::MainloopArguments mainloop, ty
     Kernel op;
     const auto generation = comm::next_dispatch_generation(scheduler.sym_buffer);
 #if DG_MEGAMOE_HAS_SHARED
-    const auto rows = min(local.rows, static_cast<uint32_t>(*local.valid_rows));
+    const auto rows = min(local.rows, local.control->rows);
     op.template operator()<Shared>(mainloop, epilogue, scheduler, signals, smem, replicas, generation, nullptr, &local, rows);
     Shared::finish_linear1(local, rows, signals);
 #else
@@ -396,7 +396,7 @@ void ppu0015_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, ty
     const uint32_t generation = __ldbl(signals->preprocess_ready) & ~kPreprocessMetadataReadyBit;
     Kernel op;
 #if DG_MEGAMOE_HAS_SHARED
-    const auto rows = min(local.rows, static_cast<uint32_t>(*local.valid_rows));
+    const auto rows = min(local.rows, local.control->rows);
     Shared::run(local, rows, smem);
 #endif
     op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
@@ -424,7 +424,7 @@ void ppu0015_fp4_fp4_mega_moe_reduce(layout::SymBuffer<Ranks> scatter_buffer, ui
     mega_moe_reduce<Kernel, Ranks, TopK, Hidden, Groups, kColumnSplits, kReduceGroupThreads, kOutputAligned>(
         scatter_buffer, token_capacity, reduce, signals->scatter_writer_mask
 #if DG_MEGAMOE_HAS_SHARED
-        , static_cast<const __ppu_bfloat16*>(local.output), min(local.rows, static_cast<uint32_t>(*local.valid_rows))
+        , static_cast<const __ppu_bfloat16*>(local.output), min(local.rows, local.control->rows)
 #endif
         );
 }

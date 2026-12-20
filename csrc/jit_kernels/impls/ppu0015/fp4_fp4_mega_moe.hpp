@@ -96,6 +96,13 @@ public:
             const int bytes = (shared_m_tile + shared_n_tile) * shared_k_tile * 4;
             launch_args.smem_size = std::max<int>(launch_args.smem_size, bytes);
         }
+
+        std::string shared_kernel_type() const {
+            return fmt::format("deep_gemm::MegaMoESharedFP8<{}, {}, {}, {}, {}, {}, {}, {}, "
+                               "static_cast<deep_gemm::GatedActivation>({}), {}>",
+                               shared_n, shared_k, shared_m_tile, shared_n_tile, shared_k_tile,
+                               shared_wm, shared_wn, kIsLinear1, static_cast<int>(Activation), launch_info.fast_math);
+        }
     };
 
     static std::string generate_impl(const Args& a) {
@@ -110,13 +117,11 @@ public:
         std::string shared_type;
         if (a.shared_n) {
             shared_type = fmt::format(R"(
-using SharedKernel = deep_gemm::MegaMoESharedFP8<{}, {}, {}, {}, {}, {}, {}, {}, static_cast<deep_gemm::GatedActivation>({}), {}>;
+using SharedKernel = {};
 static_assert(sizeof(SharedKernel::Params) == {});
 static_assert(SharedKernel::MaxThreadsPerBlock == Kernel::MaxThreadsPerBlock);
 static_assert(SharedKernel::SharedStorageSize <= {});
-)", a.shared_n, a.shared_k, a.shared_m_tile, a.shared_n_tile, a.shared_k_tile,
-                a.shared_wm, a.shared_wn, kIsLinear1, static_cast<int>(Activation), info.fast_math,
-                sizeof(SharedFP8Params), a.launch_args.smem_size);
+)", a.shared_kernel_type(), sizeof(SharedFP8Params), a.launch_args.smem_size);
             kernel_args += ", SharedKernel";
         }
         return fmt::format(R"(
@@ -273,7 +278,10 @@ static void launch_linear1(
 
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
+        if (shared_up.a)
+            args.configure_shared(shared_up, down.shared_k * 2, down.shared_n);
         if (decode) {
+            args.launch_args.smem_size = std::max(args.launch_args.smem_size, down.launch_args.smem_size);
             args.launch_info.routes = Stage1RoutePolicy::PerToken;
             // Both projections share the grid and the activation-specific epilogue ABI.
             args.launch_args.grid_dim.x = config.num_sms;
@@ -283,8 +291,6 @@ static void launch_linear1(
                 {"ppu0015_fp4_mega_moe_decode", args.launch_args, args, down}, profile);
             return;
         }
-        if (shared_up.a)
-            args.configure_shared(shared_up, down.shared_k * 2, down.shared_n);
         args.split_sync = down.split_sync;
         launch_gemm<Runtime>(args, expected_m);
     };
@@ -346,7 +352,10 @@ struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime<Ranks, Activation
         const auto& d = a.down.launch_info;
         const auto r = select_reduce_config(a.down.tokens, d.n,
                                             a.launch_args.block_dim.x, t.num_sms);
+        const auto shared_types = a.up.shared_n
+            ? fmt::format(", {}, {}", a.up.shared_kernel_type(), a.down.shared_kernel_type()) : std::string{};
         return fmt::format(R"(
+#define DG_MEGAMOE_HAS_SHARED {}
 #define DG_MEGAMOE_OWNER_MODE 1
 #define DG_MEGAMOE_FP4_DECODE 1
 #include <deep_gemm/impls/ppu0015_fp4_mega_moe_decode.cuh>
@@ -354,20 +363,24 @@ static void __instantiate_kernel() {{
     auto ptr = &deep_gemm::ppu0015_fp4_mega_moe_decode<{}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}),
-        static_cast<deep_gemm::GatedActivation>({}), {}, {}>;
+        static_cast<deep_gemm::GatedActivation>({}), {}, {}{}>;
 }}
-)", t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
+)", int(a.up.shared_n > 0), t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
             t.block_m, t.block_n, t.block_k, t.warp_m, t.warp_n, t.num_stages,
             t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads,
             d.block_n, d.warp_n, d.num_stages, static_cast<int>(t.routes),
-            static_cast<int>(Activation), t.apply_clamp, t.has_linear_beta);
+            static_cast<int>(Activation), t.apply_clamp, t.has_linear_beta, shared_types);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& a) {
         const auto& d = a.down;
         MegaMoEReduceParams reduce{d.reduce_ids, d.reduce_weights, d.reduce_output, d.tokens};
-        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.up.mainloop, a.up.epilogue, a.up.scheduler,
-                                           d.mainloop, d.epilogue, d.signals, d.scatter_buffer, reduce));
+        auto launch = [&](auto... extra) {
+            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.up.mainloop, a.up.epilogue, a.up.scheduler,
+                                               d.mainloop, d.epilogue, d.signals, d.scatter_buffer, reduce, extra...));
+        };
+        if (a.up.shared_n) launch(a.up.shared, d.shared);
+        else launch();
     }
 };
 
@@ -390,7 +403,7 @@ static void ppu0015_fp4_fp4_mega_moe(
                                              hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
                                              num_tokens, num_topk, activation);
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
-    const int decode_bm = get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) && !shared_l1 && !split_sync && fast_math &&
+    const int decode_bm = get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) && !split_sync && fast_math &&
         !l1_replicas.weights && !l2_replicas.weights && is_bf16x8_aligned(y.data_ptr()) &&
         num_max_tokens_per_rank >= layout::kTokenAlignment &&
         int64_t(num_topk) * num_max_tokens_per_rank * hidden <= UINT32_MAX
@@ -436,15 +449,15 @@ static void ppu0015_fp4_fp4_mega_moe(
         if (shared_l1) {
             const auto& [w1, sf1] = *shared_l1;
             const auto& [w2, sf2] = *shared_l2;
-            const auto* rows = mega_buffer.shared_control.data<int32_t>(base);
+            auto* control = mega_buffer.shared_control.data<SharedFP8Control>(base);
             shared_up = {mega_buffer.shared_l1_acts.data(base), static_cast<const uint8_t*>(w1.data_ptr()),
                          mega_buffer.shared_l1_sf.data<float>(base), sf1.data_ptr<float>(),
                          mega_buffer.shared_activated.data(base), mega_buffer.shared_l2_acts.data(base),
-                         mega_buffer.shared_l2_sf.data<float>(base), static_cast<uint32_t>(num_tokens), rows,
+                         mega_buffer.shared_l2_sf.data<float>(base), static_cast<uint32_t>(num_tokens), control,
                          activation_clamp, activation_alpha, situ_beta, situ_linear_beta};
             l2_args.configure_shared({shared_up.quantized, static_cast<const uint8_t*>(w2.data_ptr()),
                 shared_up.output_scale, sf2.data_ptr<float>(), mega_buffer.shared_output.data(base),
-                nullptr, nullptr, shared_up.rows, rows}, hidden, w2.size(1));
+                nullptr, nullptr, shared_up.rows, control}, hidden, w2.size(1));
         }
 
         launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,

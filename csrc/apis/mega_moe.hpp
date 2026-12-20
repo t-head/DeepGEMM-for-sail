@@ -314,7 +314,7 @@ static void mega_moe_pre_dispatch(
         check_mega_moe_buffer(buffer, b);
         float* shared_scales = nullptr;
         uint8_t* shared_input = nullptr;
-        int32_t* shared_control = nullptr;
+        SharedFP8Control* shared_control = nullptr;
         if (shared_x_sf) {
             auto* base = buffer.data_ptr<uint8_t>();
             TORCH_CHECK(shared_x_sf->device() == x.device() && shared_x_sf->scalar_type() == torch::kFloat32 &&
@@ -324,7 +324,7 @@ static void mega_moe_pre_dispatch(
                         "shared_x_sf must be the local shared_l1_acts_sf view of this workspace");
             shared_scales = shared_x_sf->data_ptr<float>();
             shared_input = b.shared_l1_acts.data(base);
-            shared_control = b.shared_control.data<int32_t>(base);
+            shared_control = b.shared_control.data<SharedFP8Control>(base);
         }
         mega_moe_pre_dispatch_impl<false>(x, topk_idx, topk_weights, buf_x, buf_x_sf, buf_topk_idx,
                                           buf_topk_weights, experts, shared_scales, shared_control, shared_input);
