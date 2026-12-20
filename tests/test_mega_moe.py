@@ -222,7 +222,8 @@ def _reference_activation(projection, case):
 
 
 def _reference_mega_moe(case, source, ids, weights, l1_weights_raw, l2_weights_raw,
-                        num_tokens, checked, *, quantization_aware=True, projection_dtype=torch.float32):
+                        num_tokens, checked, *, quantization_aware=True, projection_dtype=torch.float32,
+                        round_combined_output=True):
     """Independent distributed MoE reference with format-specific quantization.
 
     INT8 uses FP32 projection and activation arithmetic, then stores the result in BF16.
@@ -272,7 +273,7 @@ def _reference_mega_moe(case, source, ids, weights, l1_weights_raw, l2_weights_r
         expected.view(-1, c.hidden).index_add_(0, src * checked + tok, y)
     dist.all_reduce(expected)
     result = expected[rank_idx, :min(num_tokens, checked)]
-    return result.bfloat16() if quantization_aware else result
+    return result.bfloat16() if quantization_aware and round_combined_output else result
 
 
 def _relative_l2(actual, expected):
@@ -343,11 +344,11 @@ def _compile_kernels(*calls):
         deep_gemm.set_compile_mode(previous)
 
 
-def _pre_dispatch(source, ids, weights, buffer):
+def _pre_dispatch(source, ids, weights, buffer, *, shared_x_sf=None):
     deep_gemm.mega_moe_pre_dispatch(
         source, ids, weights, buffer.x, buffer.x_sf, buffer.topk_idx, buffer.topk_weights,
         num_tokens=source.shape[0], group_size=0 if buffer.mma_type == "int8xint8" else 32,
-        mma_type=buffer.mma_type)
+        mma_type=buffer.mma_type, shared_x_sf=shared_x_sf)
 
 
 def _check_workspace_options(case, group):
@@ -387,7 +388,7 @@ def _check_workspace_options(case, group):
                ({"hidden": case.hidden + 1}, "hidden"),
                ({"num_topk": 33}, "topk"),
                ({"num_max_tokens_per_rank": 0}, "capacity must be positive")]
-    invalid.append(({"num_shared_experts": 1}, "shared experts"))
+    invalid.append(({"num_shared_experts": -1 if case.precision == "w4a4" else 1}, "shared experts"))
     for legacy in ({"gemm1_block_n": 256}, {"gemm1_block_k": 128}, {"config_override": {}},
                    {"gemm1_config": (64, 256, 128, 32, 64, 3)},
                    {"gemm2_config": (64, 256, 128, 32, 64, 3)}):
@@ -596,7 +597,7 @@ def _capture_pipeline(pipeline, *, warmup=None):
 
 
 def _check_graph_replay(pipeline, expected, *, input_tensor=None, routing_weights=None, routing_ids=None,
-                       check_reference=None, num_experts=None):
+                       check_reference=None, num_experts=None, inactive_routes_zero=True):
     """Recycle state through public calls with changing inputs and routes."""
     graph, result = _capture_pipeline(pipeline)
 
@@ -627,7 +628,7 @@ def _check_graph_replay(pipeline, expected, *, input_tensor=None, routing_weight
         torch.cuda.synchronize()
         assert replayed.isfinite().all(), "recycled routes read an unproduced slot"
         torch.testing.assert_close(replayed, eager, rtol=0, atol=0)
-        if expect_zero:
+        if expect_zero and inactive_routes_zero:
             assert torch.count_nonzero(replayed) == 0, "inactive routes must produce exact zeros"
         if check_reference is not None:
             check_reference(replayed)
@@ -682,7 +683,7 @@ def _check_mega_moe(case, source, requested, pipeline, reference, *, check=True,
                 reference_tokens=0, max_diff=MAX_DIFF, max_relative_l2=None,
                 replicas=False, edge_cases=False, verbose=True,
                 routing_weights=None, routing_ids=None, workspace=None,
-                high_precision_reference=None):
+                high_precision_reference=None, inactive_routes_zero=True):
     """Check a complete forward, then reuse its workspace with graph replay."""
     rank, world, count = dist.get_rank(), dist.get_world_size(), source.shape[0]
     _compile_kernels(pipeline)
@@ -731,7 +732,7 @@ def _check_mega_moe(case, source, requested, pipeline, reference, *, check=True,
         if edge_cases:
             _check_graph_replay(pipeline, actual, input_tensor=source, routing_weights=routing_weights,
                                routing_ids=routing_ids, check_reference=check_reference,
-                               num_experts=case.experts)
+                               num_experts=case.experts, inactive_routes_zero=inactive_routes_zero)
             report["correctness"]["changed_routes_reference_checked"] = True
             if world > 1:
                 report["correctness"]["cross_rank_visibility_checked"] = True
@@ -792,7 +793,7 @@ def mega_moe_smoke(mega_moe_group, request):
 
     def pipeline(stats=None, *, workspace=buffer, **overrides):
         _pre_dispatch(x, routed_ids, routed_weights, workspace)
-        _mega_moe_entry(case)(y, w1, w2, workspace, stats, **{**options, **overrides})
+        _mega_moe_entry(case)(y, w1, w2, workspace, cumulative_local_expert_recv_stats=stats, **{**options, **overrides})
         return y
 
     def reference(checked, clamp=case.clamp):
@@ -814,7 +815,7 @@ def test_mega_moe_smoke_api(mega_moe_smoke, mega_moe_group):
     transform = deep_gemm.transform_weights_for_mega_moe
     with pytest.raises(TypeError, match="weight, scale"):
         transform(sample.w1_raw[0], sample.w2_raw)
-    with pytest.raises(ValueError, match="weight or scale rank"):
+    with pytest.raises(ValueError, match="weight or scale rank|rank-2"):
         transform((sample.w1_raw[0][0], sample.w1_raw[1]), sample.w2_raw)
     scale_dtype = torch.float64 if sample.case.precision == "int8_channelwise" else torch.float32
     with pytest.raises(TypeError, match="FP32 channel scales|raw uint8 scales"):
@@ -846,6 +847,46 @@ def test_mega_moe_fp4_mma_aliases(mega_moe_smoke, mega_moe_group, mma_type, fact
                     sample.x.shape[0], 32, mma_type)
             deep_gemm.fp4_fp4_mega_moe(sample.y, sample.w1, sample.w2, buffer, **sample.options)
             torch.testing.assert_close(sample.y, expected, rtol=0, atol=0)
+    finally:
+        buffer.destroy()
+
+
+@pytest.mark.parametrize("mega_moe_smoke", [CASES[0]], indirect=True, ids=["w4a4"])
+@pytest.mark.parametrize("split_sync", (0, 1))
+def test_mega_moe_smoke_shared(mega_moe_smoke, mega_moe_group, monkeypatch, split_sync):
+    """Local valid rows receive shared output even when all routed IDs are masked."""
+    monkeypatch.setenv("DG_MEGAMOE_SPLIT_SYNC", str(split_sync))
+    sample, case = mega_moe_smoke, mega_moe_smoke.case
+    width = 2 * case.intermediate
+    rng = torch.Generator(device="cuda").manual_seed(7)
+    def fp8(x):
+        sf = x.float().abs().amax(-1, keepdim=True).clamp_min(1e-10) / 448.
+        return (x.float() / sf).clamp(-448, 448).to(torch.float8_e4m3fn), sf
+    def unpack(pair):
+        return pair[0].float() * pair[1]
+    raw1 = fp8(torch.randn(2 * width, case.hidden, device="cuda", generator=rng) * .5)
+    raw2 = fp8(torch.randn(case.hidden, width, device="cuda", generator=rng) * .125)
+    shared1, shared2 = deep_gemm.transform_weights_for_mega_moe(raw1, raw2)
+    buffer = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, case.topk,
+                                 case.hidden, case.intermediate, num_shared_experts=2)
+    ids = torch.full_like(sample.ids, -1)
+    y = torch.empty((33, case.hidden), device="cuda", dtype=torch.bfloat16)
+    try:
+        for count in (len(sample.x), min(3, len(sample.x)), 0):
+            y.fill_(float("nan"))
+            deep_gemm.mega_moe_pre_dispatch(
+                sample.x[:count], ids[:count], sample.weights[:count],
+                buffer.x, buffer.x_sf, buffer.topk_idx, buffer.topk_weights,
+                num_tokens=count, group_size=32, mma_type="fp4xfp4",
+                shared_x_sf=buffer.shared_l1_acts_sf)
+            deep_gemm.fp4_fp4_mega_moe(y, sample.w1, sample.w2, buffer, shared_l1_weights=shared1,
+                                       shared_l2_weights=shared2, **sample.options)
+            if count:
+                x = unpack(fp8(sample.x[:count]))
+                act = _reference_activation(x @ unpack(raw1).T, case).bfloat16()
+                expected = unpack(fp8(act)) @ unpack(raw2).T
+                assert float(calc_diff(y[:count], expected.bfloat16())) < MAX_DIFF
+            assert torch.count_nonzero(y[count:]) == 0
     finally:
         buffer.destroy()
 

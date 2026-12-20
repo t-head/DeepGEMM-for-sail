@@ -20,6 +20,9 @@
 #include <deep_gemm/impls/ppu0015_fp4_mega_moe_dispatch.cuh>
 #include <deep_gemm/impls/mega_moe_dispatch.cuh>
 #include <deep_gemm/comm/barrier.cuh>
+#if DG_MEGAMOE_HAS_SHARED
+#include <deep_gemm/impls/ppu0015_mega_moe_shared_fp8.cuh>
+#endif
 
 namespace deep_gemm {
 using namespace cute;
@@ -122,10 +125,15 @@ struct MegaMoEMxfp4Kernel {
         static constexpr int SharedStorageSize = cute::max(static_cast<int>(sizeof(SharedStorage)),
             kIsLinear1 ? expert_metadata_smem_bytes(Groups, Ranks) : 0);
 
+        template <class Shared = void>
         CUTLASS_DEVICE void operator()(MainloopArguments mainloop, const EpilogueParams& epilogue_params,
                                       const SchedulerParams& scheduler_params, layout::MegaMoESignals* signals,
                                       char* smem_buf, const MegaMoEReplicaWeights& replicas, uint32_t generation,
-                                      const layout::SymBuffer<Ranks>* scatter_buffer = nullptr) {
+                                      const layout::SymBuffer<Ranks>* scatter_buffer = nullptr
+#if DG_MEGAMOE_HAS_SHARED
+                                      , const SharedFP8Params* local = nullptr, uint32_t rows = 0
+#endif
+                                      ) {
             if constexpr (kIsLinear1) {
                 static_assert(expert_metadata_smem_bytes(Groups, Ranks) <= SharedStorageSize,
                               "dispatch preprocess must fit the GEMM shared allocation");
@@ -144,6 +152,11 @@ struct MegaMoEMxfp4Kernel {
                         scheduler_params, scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kBlockCount], smem_buf, generation, capacity,
                         [](uint32_t, bool) {});
                 }
+#if DG_MEGAMOE_HAS_SHARED
+                // Copy CTAs publish routed inputs while compute CTAs run the local projection.
+                if constexpr (!std::is_void_v<Shared>)
+                    Shared::template run<CopyBlocks>(*local, rows, smem_buf);
+#endif
                 __ppu_prefetch_KSD((void*)scheduler_params.copy_grouped_layout);
             } else {
                 int warp = cutlass::canonical_warp_idx_sync();
@@ -334,54 +347,86 @@ struct MegaMoEMxfp4Kernel {
                   "invalid fused dispatch resources");
 };
 
-template <typename Kernel>
+template <typename Kernel, class Shared = void>
 __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 void ppu0015_fp4_fp4_mega_moe_l1(typename Kernel::MainloopArguments mainloop, typename Kernel::EpilogueParams epilogue,
                               typename Kernel::SchedulerParams scheduler, layout::MegaMoESignals* signals,
-                              MegaMoEReplicaWeights replicas) {
+                              MegaMoEReplicaWeights replicas
+#if DG_MEGAMOE_HAS_SHARED
+                              , SharedFP8Params local
+#endif
+                              ) {
     extern __shared__ char smem[];
     Kernel op;
-    op(mainloop, epilogue, scheduler, signals, smem, replicas, comm::next_dispatch_generation(scheduler.sym_buffer));
+    const auto generation = comm::next_dispatch_generation(scheduler.sym_buffer);
+#if DG_MEGAMOE_HAS_SHARED
+    const auto rows = min(local.rows, static_cast<uint32_t>(*local.valid_rows));
+    op.template operator()<Shared>(mainloop, epilogue, scheduler, signals, smem, replicas, generation, nullptr, &local, rows);
+    Shared::finish_linear1(local, rows, signals);
+#else
+    op(mainloop, epilogue, scheduler, signals, smem, replicas, generation);
+#endif
 }
 
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
           int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned>
 __device__ __forceinline__ void mega_moe_reduce(
         const layout::SymBuffer<Ranks>& scatter_buffer, uint32_t token_capacity,
-        const MegaMoEReduceParams& reduce, uint64_t writer_mask) {
+        const MegaMoEReduceParams& reduce, uint64_t writer_mask,
+        const __ppu_bfloat16* shared_output = nullptr, uint32_t shared_rows = 0) {
     moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Ranks, Kernel::MaxThreadsPerBlock,
                         kColumnSplits, kReduceGroupThreads, Kernel::kTokenMajorScatter>(
         scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>(),
         reduce.ids, reduce.weights, static_cast<__ppu_bfloat16*>(reduce.output),
-        static_cast<int>(token_capacity), Groups, reduce.tokens, writer_mask);
+        static_cast<int>(token_capacity), Groups, reduce.tokens, writer_mask, shared_output, shared_rows);
 }
 
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
-          int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned>
+          int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned, class Shared = void>
 __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 void ppu0015_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, typename Kernel::EpilogueParams epilogue,
                               typename Kernel::SchedulerParams scheduler, layout::MegaMoESignals* signals,
                               layout::SymBuffer<Ranks> scatter_buffer, MegaMoEReduceParams reduce,
-                              MegaMoEReplicaWeights replicas) {
+                              MegaMoEReplicaWeights replicas
+#if DG_MEGAMOE_HAS_SHARED
+                              , SharedFP8Params local
+#endif
+                              ) {
     extern __shared__ char smem[];
     const uint32_t generation = __ldbl(signals->preprocess_ready) & ~kPreprocessMetadataReadyBit;
     Kernel op;
+#if DG_MEGAMOE_HAS_SHARED
+    const auto rows = min(local.rows, static_cast<uint32_t>(*local.valid_rows));
+    Shared::run(local, rows, smem);
+#endif
     op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
     if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
         comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation,
                                         reinterpret_cast<uint32_t*>(smem));
         mega_moe_reduce<Kernel, Ranks, TopK, Hidden, Groups, kColumnSplits, kReduceGroupThreads, kOutputAligned>(
-            scatter_buffer, epilogue.token_capacity, reduce, *reinterpret_cast<const uint64_t*>(smem));
+            scatter_buffer, epilogue.token_capacity, reduce, *reinterpret_cast<const uint64_t*>(smem)
+#if DG_MEGAMOE_HAS_SHARED
+            , static_cast<const __ppu_bfloat16*>(local.output), rows
+#endif
+            );
     }
 }
 
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
-          int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned>
+          int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned, class Shared = void>
 __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 void ppu0015_fp4_fp4_mega_moe_reduce(layout::SymBuffer<Ranks> scatter_buffer, uint32_t token_capacity,
-                                  const layout::MegaMoESignals* signals, MegaMoEReduceParams reduce) {
+                                  const layout::MegaMoESignals* signals, MegaMoEReduceParams reduce
+#if DG_MEGAMOE_HAS_SHARED
+                                  , SharedFP8Params local
+#endif
+                                  ) {
     mega_moe_reduce<Kernel, Ranks, TopK, Hidden, Groups, kColumnSplits, kReduceGroupThreads, kOutputAligned>(
-        scatter_buffer, token_capacity, reduce, signals->scatter_writer_mask);
+        scatter_buffer, token_capacity, reduce, signals->scatter_writer_mask
+#if DG_MEGAMOE_HAS_SHARED
+        , static_cast<const __ppu_bfloat16*>(local.output), min(local.rows, static_cast<uint32_t>(*local.valid_rows))
+#endif
+        );
 }
 
 }  // namespace deep_gemm

@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include <hggc_bf16.h>
+#if DG_MEGAMOE_SHARED_INPUT
+#include <hggc_fp8.h>
+#endif
 #include <cutlass/numeric_conversion.h>
 
 #include <deep_gemm/common/api_builtin.cuh>
@@ -78,7 +81,14 @@ __device__ __forceinline__ void quantize_int8_token(
 // Quantize one FP4 row and pack its UE8M0 scales.
 template <int Hidden, uint32_t Threads, bool kInputAligned>
 __device__ __forceinline__ void quantize_fp4_token(
-    const __ppu_bfloat16* row, int2* fp4, uint32_t* scales) {
+    const __ppu_bfloat16* row, int2* fp4, uint32_t* scales
+#if DG_MEGAMOE_SHARED_INPUT
+    , float* shared_scale, uint4* shared_input
+#endif
+    ) {
+#if DG_MEGAMOE_SHARED_INPUT
+    float row_max = 1e-10f;
+#endif
     const uint32_t tid = threadIdx.x, lane = tid % 32;
     constexpr int kChunks = Hidden / 16;
     constexpr int kBlockThreads = Threads;
@@ -105,6 +115,9 @@ __device__ __forceinline__ void quantize_fp4_token(
             max2 = __hmax2(max2, __habs2(values[j]));
         }
         __ppu_bfloat16 amax = __hmax(max2.x, max2.y);
+#if DG_MEGAMOE_SHARED_INPUT
+        row_max = fmaxf(row_max, DG_BF162FLOAT(amax));
+#endif
         amax = __hmax(amax, __shfl_xor_sync(0xffffffffu, amax, 1, 2));
         __ppu_bfloat16 scale;
         uint8_t exponent;
@@ -123,6 +136,27 @@ __device__ __forceinline__ void quantize_fp4_token(
         }
         __stbl(fp4 + chunk, packed);
     }
+#if DG_MEGAMOE_SHARED_INPUT
+    // Include the route warp in the reduction, with a neutral contribution.
+    __shared__ float warp_max[Threads / 32];
+    const float sf = tix::block_reduce_max<Threads>(row_max, warp_max, 1e-10f) / 448.0f;
+    if (tid == 0) *shared_scale = sf;
+    const float inv = 1.0f / sf;
+    #pragma unroll
+    for (int it = 0; it < kIterations; ++it) {
+        const int chunk = it * kQuantThreads + tid;
+        if (tid >= kQuantThreads || chunk >= kChunks) continue;
+        uint4 packed;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const auto pair = reinterpret_cast<const __ppu_bfloat162*>(&raw[it][j / 4])[j % 4];
+            const float2 x = DG_BF1622FLOAT2(pair);
+            reinterpret_cast<uint16_t*>(&packed)[j] = __hg_cvt_float2_to_fp8x2(
+                make_float2(x.x * inv, x.y * inv), __HG_SATFINITE, __HG_E4M3);
+        }
+        shared_input[chunk] = packed;
+    }
+#endif
 }
 
 // Quantize locally and stage routes for publication during Stage 1.
@@ -133,7 +167,15 @@ __global__ void ppu0010_mega_moe_pre_dispatch(
     const TopkIdx* __restrict__ topk_ids,       // [num_tokens, topk]
     const float* __restrict__ topk_weights,
     uint8_t* data, void* scales, int64_t* ids, float* weights,
-    uint32_t num_tokens, uint32_t capacity) {
+    uint32_t num_tokens, uint32_t capacity
+#if DG_MEGAMOE_SHARED_INPUT
+    , float* shared_scales, int32_t* shared_rows, uint8_t* shared_input
+#endif
+    ) {
+#if DG_MEGAMOE_SHARED_INPUT
+    static_assert(!Int8);
+    if (blockIdx.x == 0 && threadIdx.x == 0) *shared_rows = num_tokens;
+#endif
 
     static_assert(Hidden >= 1024 && Hidden % 512 == 0);
     static_assert(TopK >= 1 && TopK <= 32 && NumExperts > 0);
@@ -162,7 +204,11 @@ __global__ void ppu0010_mega_moe_pre_dispatch(
     } else {
         quantize_fp4_token<Hidden, Threads, kInputAligned>(
             row, reinterpret_cast<int2*>(data) + uint64_t(token) * (Hidden / 16),
-            static_cast<uint32_t*>(scales) + uint64_t(token) * (Hidden / 128));
+            static_cast<uint32_t*>(scales) + uint64_t(token) * (Hidden / 128)
+#if DG_MEGAMOE_SHARED_INPUT
+            , shared_scales + token, reinterpret_cast<uint4*>(shared_input) + uint64_t(token) * (Hidden / 16)
+#endif
+            );
     }
 }
 

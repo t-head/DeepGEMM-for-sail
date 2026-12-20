@@ -456,7 +456,8 @@ __device__ __forceinline__ void moe_reduce_token(
         const __ppu_bfloat16* __restrict__ input,
         __ppu_bfloat16* __restrict__ output,
         const int64_t (&slots)[kTopK], const float (&weights)[kTopK],
-        const bool (&wide_slots)[kTopK], int token, int column_part, unsigned int reduce_thread) {
+        const bool (&wide_slots)[kTopK], int token, int column_part, unsigned int reduce_thread,
+        const __ppu_bfloat16* shared_output = nullptr) {
     constexpr int kVector = sizeof(int4) / sizeof(__ppu_bfloat16);
     constexpr int kStride = kThreads * kVector;
     constexpr int kColumns = kHidden / kColumnSplits;
@@ -476,6 +477,23 @@ __device__ __forceinline__ void moe_reduce_token(
             inputs[index] = moe_reduce_load<kPaired128>(input + offset, wide_slots[index]);
         }
         float accumulator[kVector] = {0.0f};
+        if (shared_output) {
+            // Local W2 writes contiguous columns even for paired BN128 scatter.
+            const auto* src = shared_output + int64_t(token) * kHidden + column;
+            int4 local;
+            if constexpr (kPaired128) {
+                src -= (threadIdx.x % 32) * 4;
+                auto* halves = reinterpret_cast<int2*>(&local);
+                halves[0] = __ldg(reinterpret_cast<const int2*>(src));
+                halves[1] = __ldg(reinterpret_cast<const int2*>(src + 128));
+            } else {
+                local = __ldg(reinterpret_cast<const int4*>(src));
+            }
+            const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&local);
+            #pragma unroll
+            for (int lane = 0; lane < kVector; ++lane)
+                accumulator[lane] = DG_BF162FLOAT(values[lane]);
+        }
         #pragma unroll
         for (int index = 0; index < kTopK; ++index) {
             if constexpr (kCheckInvalid) {
@@ -520,7 +538,8 @@ __device__ __forceinline__ void moe_reduce_impl(
         const int64_t* __restrict__ topk_indices,
         const float* __restrict__ topk_weights,
         __ppu_bfloat16* __restrict__ output,
-        int max_m, int local_experts, int token, int column_part, uint64_t writer_mask, unsigned int reduce_thread) {
+        int max_m, int local_experts, int token, int column_part, uint64_t writer_mask, unsigned int reduce_thread,
+        const __ppu_bfloat16* shared_output = nullptr) {
     static_assert(kThreads % 32 == 0);
     static_assert(kHidden % kColumnSplits == 0 && (kHidden / kColumnSplits) % 256 == 0,
                   "each column split must contain complete 256-element warp rows");
@@ -550,7 +569,7 @@ __device__ __forceinline__ void moe_reduce_impl(
             wide_slots[index] = is_wide(expert_ids[index]);
         }
         moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kTokenMajor>(
-            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread, shared_output);
         return;
     }
     #pragma unroll
@@ -571,10 +590,10 @@ __device__ __forceinline__ void moe_reduce_impl(
     // Skip invalid slots before loading scatter data, even when their weight is zero.
     if (all_valid) {
         moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kTokenMajor>(
-            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread, shared_output);
     } else {
         moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kTokenMajor>(
-            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread, shared_output);
     }
 }
 
@@ -583,7 +602,8 @@ template <bool kOutputAligned, int kTopK, int kHidden, int kRanks, int kCtaThrea
           int kColumnSplits = 1, int kReduceGroupThreads = 0, bool kTokenMajor = false>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
-        __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask) {
+        __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask,
+        const __ppu_bfloat16* shared_output = nullptr, uint32_t shared_rows = 0) {
     constexpr int kReduceThreads = kReduceGroupThreads > 0 ? kReduceGroupThreads : kCtaThreads;
     static_assert(kReduceThreads % 32 == 0 && kCtaThreads % kReduceThreads == 0);
     constexpr int kTokenGroups = kCtaThreads / kReduceThreads;
@@ -601,7 +621,8 @@ __device__ __forceinline__ void moe_reduce_dispatch(
              work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
             moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits, kTokenMajor>(
                 input, ids, weights, output, token_capacity, local_experts,
-                work / kColumnSplits, work % kColumnSplits, wide_writers, reduce_thread);
+                work / kColumnSplits, work % kColumnSplits, wide_writers, reduce_thread,
+                work / kColumnSplits < shared_rows ? shared_output : nullptr);
         }
     };
     // The barrier sets unused bits to one. Mask them out so all-BN128 groups get zero.
