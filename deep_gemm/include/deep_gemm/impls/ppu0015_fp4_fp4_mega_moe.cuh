@@ -62,10 +62,18 @@ struct MegaMoEMxfp4Kernel {
         Arch, uint16_t, true, Int<(BN < 16 ? 16 : BN)>, Int<BK / 32>, true, 0, false>;
     static constexpr bool kFastUp = kIsLinear1 && Ranks == 32 && BM == 256 && BN == 256 &&
         BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N % BN == 0 && K % BK == 0;
+    // The short decode kernel shares the 64-column warp epilogue but
+    // keeps its own queue, completion counter and scale publication.
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    static constexpr bool kRegisterQuant = kIsLinear1 && BM == 128 && BN == 256 &&
+        WM == 64 && WN == 64 && N % BN == 0 && N > 2 * K;
+#else
+    static constexpr bool kRegisterQuant = kFastUp;
+#endif
     using ContiguousN = Layout<Shape<_16, _4, _4>, Stride<_1, _64, _16>>;
     using Atom = MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>;
     using WarpLayout = Layout<Shape<WarpOnM, WarpOnN, _1>>;
-    using Mma = std::conditional_t<kFastUp,
+    using Mma = std::conditional_t<kRegisterQuant,
         TiledMMA<Atom, WarpLayout, Tile<Int<16 * (BM / WM)>, ContiguousN, _32>>,
         TiledMMA<Atom, WarpLayout>>;
     using Mainloop = cutlass::gemm::collective::CollectiveMmaScaleFp4<
@@ -82,14 +90,14 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline, kFastUp, kFastUp, kFastUp && KTilesPerFlag * BK >= K>;
+        WarpPipeline, kFastUp, kRegisterQuant, kFastUp && KTilesPerFlag * BK >= K>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
             ElementD, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing,
             cutlass::FloatRoundStyle::round_to_nearest, float>,
         cutlass::gemm::EpilogueDefault, N % BN == 0, ApplyClamp, kEpilogue,
-        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>, kFastUp>;
+        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>, kRegisterQuant>;
     // This is a wire layout. All ranks must agree even when local M, tile
     // width, decode fusion or the reduce launch strategy differ.
     static constexpr bool kTokenMajor = !kIsLinear1 && Ranks == 32 && N % 512 == 0;
