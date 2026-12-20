@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 import torch.distributed as dist
 import deep_gemm as dg
-from test_mega_moe import (CASES, _process_group, _make_weights, _make_routes,
+from test_mega_moe import (CASES, FP4_DECODE_CASES, _process_group, _make_weights, _make_routes,
                           _reference_mega_moe, _reference_activation, _check_mega_moe,
                           _capture_pipeline, calc_diff)
 
@@ -38,7 +38,8 @@ def shared_reference(case, x, w1, w2):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--case', choices=[c.name for c in CASES], default='smoke_swiglu')
+    cases = {c.name: c for c in (*CASES, *FP4_DECODE_CASES)}
+    parser.add_argument('--case', choices=cases, default='smoke_swiglu')
     parser.add_argument('--tokens', type=int, default=33)
     parser.add_argument('--shared', type=int, default=1)
     parser.add_argument('--invalid-routes', action='store_true')
@@ -46,7 +47,7 @@ def main():
     if args.tokens < 0 or args.shared < 0:
         parser.error('--tokens and --shared must be nonnegative')
     with _process_group() as group:
-        case = replace(next(c for c in CASES if c.name == args.case),
+        case = replace(cases[args.case],
                        capacity=max(16, args.tokens), worlds=(1, 2, 4, 8, 16, 32, 64), routing='random')
         if case.experts % dist.get_world_size():
             parser.error('the number of experts must be divisible by EP')

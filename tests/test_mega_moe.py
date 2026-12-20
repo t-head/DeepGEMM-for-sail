@@ -107,6 +107,13 @@ CASES = (
 )
 
 
+FP4_DECODE_CASES = (
+    next(c for c in CASES if c.name == "deepseek_v41_flash"),
+    next(c for c in CASES if c.name == "kimi_k3"),
+    MegaMoECase("mini_m3", 6144, 3072, 128, 4, 1024, activation="swiglu_oai", activation_alpha=1.702, clamp=7.0),
+    MegaMoECase("qwen4_max", 8192, 2048, 768, 10, 1024),
+)
+
 # Both formats use the same public pipeline, distributed checks and Graph replay.
 INT8_CASES = tuple(replace(case, name=case.name + "_int8", precision="int8_channelwise")
                    for case in CASES if case.name.startswith("smoke"))
@@ -1137,12 +1144,7 @@ def test_mega_moe(case, fast_math, mega_moe_group):
                   fast_math=fast_math)
 
 
-@pytest.mark.parametrize("model", [
-    next(c for c in CASES if c.name == "deepseek_v41_flash"),
-    next(c for c in CASES if c.name == "kimi_k3"),
-    MegaMoECase("mini_m3", 6144, 3072, 128, 4, 1024, activation="swiglu_oai", activation_alpha=1.702, clamp=7.0),
-    MegaMoECase("qwen4_max", 8192, 2048, 768, 10, 1024),
-], ids=lambda c: c.name)
+@pytest.mark.parametrize("model", FP4_DECODE_CASES, ids=lambda c: c.name)
 @torch.inference_mode()
 def test_fp4_mega_moe_decode_graph(model, mega_moe_group, monkeypatch):
     """Exercise graph replays, including ranks crossing the one-kernel cutoff."""
