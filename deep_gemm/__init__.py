@@ -261,6 +261,7 @@ from .mega import (
     transform_weights_for_mega_moe,
     fp4_fp4_mega_moe,
     mega_moe_pre_dispatch,
+    set_mega_moe_phase_config,
     get_fp4_decode_status,
     transform_weights_for_fp8_mega_moe, transform_weights_for_w4a16_mega_moe,
     fp8_fp8_mega_moe, bf16_fp4_mega_moe,

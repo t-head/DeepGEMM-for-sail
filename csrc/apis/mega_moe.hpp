@@ -990,6 +990,12 @@ static void register_apis(pybind11::module_& m) {
     m.def("bf16_fp4_mega_moe", &bf16_fp4_mega_moe);
     m.def("fp8_fp8_mega_moe", &fp8_fp8_mega_moe);
     m.def("fp4_fp4_mega_moe", &fp4_fp4_mega_moe);
+    m.def("set_mega_moe_phase_config", [](int phase, int l2_sms) {
+        TORCH_CHECK(phase == 0 || phase == 7 || phase == 8 || phase == 4, "Invalid MegaMoE phase");
+        TORCH_CHECK(phase == 8 ? l2_sms > 0 && l2_sms <= device_runtime->get_prop()->multiProcessorCount
+                               : l2_sms == 0, "Only L2 scatter accepts a positive SM budget");
+        mega_moe_phase_state() = {phase, l2_sms};
+    }, pybind11::arg("phase") = 0, pybind11::arg("l2_sms") = 0);
     m.def("get_fp4_decode_status", &get_fp4_decode_status);
     m.def("fp4_fp4_mega_moe_staged", &fp4_fp4_mega_moe_staged);
     m.def("fp4_fp4_mega_moe_staged_shared", &fp4_fp4_mega_moe_staged_shared);
