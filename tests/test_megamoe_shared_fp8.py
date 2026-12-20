@@ -38,14 +38,18 @@ def shared_reference(case, x, w1, w2):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--case', default='smoke_swiglu')
+    parser.add_argument('--case', choices=[c.name for c in CASES], default='smoke_swiglu')
     parser.add_argument('--tokens', type=int, default=33)
     parser.add_argument('--shared', type=int, default=1)
     parser.add_argument('--invalid-routes', action='store_true')
     args = parser.parse_args()
+    if args.tokens < 0 or args.shared < 0:
+        parser.error('--tokens and --shared must be nonnegative')
     with _process_group() as group:
         case = replace(next(c for c in CASES if c.name == args.case),
                        capacity=max(16, args.tokens), worlds=(1, 2, 4, 8, 16, 32, 64), routing='random')
+        if case.experts % dist.get_world_size():
+            parser.error('the number of experts must be divisible by EP')
         case.require_world()
         rank, world = dist.get_rank(), dist.get_world_size()
         rng = torch.Generator(device='cuda').manual_seed(20261016 + rank)
@@ -65,9 +69,7 @@ def main():
         b = dg.SymmBuffer(group, case.experts, case.capacity, case.topk, case.hidden,
                           case.intermediate, num_shared_experts=args.shared)
         y = torch.empty_like(x)
-        def run():
-            dg.mega_moe_pre_dispatch(x, ids, weights, b.x, b.x_sf, b.topk_idx, b.topk_weights,
-                num_tokens=len(x), shared_x_sf=b.shared_l1_acts_sf if args.shared else None)
+        def compute():
             dg.fp4_fp4_mega_moe(y=y, l1_weights=w1, l2_weights=w2, sym_buffer=b,
                 shared_l1_weights=s1, shared_l2_weights=s2,
                 activation=case.activation, activation_clamp=case.clamp,
@@ -75,6 +77,12 @@ def main():
                 situ_linear_beta=case.situ_linear_beta if case.activation=='situ' else 25.,
                 activation_alpha=case.activation_alpha)
             return y
+
+        def run():
+            dg.mega_moe_pre_dispatch(x, ids, weights, b.x, b.x_sf, b.topk_idx, b.topk_weights,
+                num_tokens=len(x), shared_x_sf=b.shared_l1_acts_sf if args.shared else None)
+            return compute()
+
         def reference(checked):
             routed = _reference_mega_moe(case, x, ids, weights, raw1, raw2, len(x), checked,
                                          round_combined_output=not args.shared)
@@ -105,7 +113,10 @@ def main():
             report['num_shared_experts'] = args.shared
             report['shared_precision'] = 'fp8_channelwise'
             if args.shared and len(x):
-                run(); torch.cuda.synchronize()
+                first = run().clone()
+                y.fill_(float('nan'))
+                torch.testing.assert_close(compute(), first, rtol=0, atol=0)
+                report['staged_reuse_checked'] = True
                 expected, sf = quantize(x)
                 actual_sf = b.shared_l1_acts_sf[:len(x)]
                 torch.testing.assert_close(actual_sf, sf, rtol=1e-6, atol=0)

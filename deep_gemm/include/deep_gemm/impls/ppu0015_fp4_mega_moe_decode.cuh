@@ -91,6 +91,14 @@ void ppu0015_fp4_mega_moe_decode(
         ep(shape, Tile{}, coord, acc, mma, residue, tid, scratch, state.problem_index(), state.curr_offset_m(), peers);
     }
     comm::scatter_release<Ranks>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, DownBN == 256);
+#if DG_MEGAMOE_HAS_SHARED
+    // All local W2 readers have left the queue. Compute may run again on
+    // the same staged inputs without another pre-dispatch.
+    if (blockIdx.x == 0 && tid == 0) {
+        local_up.control->up_ready = 0;
+        local_up.control->quant_ready = 0;
+    }
+#endif
     comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation, reinterpret_cast<uint32_t*>(scratch));
     mega_moe_reduce<typename Down::Kernel, Ranks, TopK, DownN, Groups, Parts, Reducers, true>(
         peers, scheduler.shape_m / Ranks, reduce, *reinterpret_cast<const uint64_t*>(scratch)
