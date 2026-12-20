@@ -149,13 +149,10 @@ struct MegaMoESharedFP8 {
         const uint32_t mtiles = (rows + BM - 1) / BM;
         const uint32_t total = mtiles * cols;
         const auto ticket_for = [&](uint32_t ordinal) {
-            if constexpr (Linear1) {
-#if DG_MEGAMOE_FP4_DECODE
+            // Give every available CTA one tile before issuing a second.
+            if constexpr (Linear1)
                 return blockIdx.x - CopyBlocks + ordinal * (gridDim.x - CopyBlocks);
-#else
-                return (blockIdx.x - CopyBlocks) * 2 + (ordinal / 2) * 2 * (gridDim.x - CopyBlocks) + ordinal % 2;
-#endif
-            } else
+            else
                 return gridDim.x - 1 - blockIdx.x + ordinal * gridDim.x;
         };
         if (ticket_for(0) >= total) return;
