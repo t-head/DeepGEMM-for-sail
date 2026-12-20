@@ -365,7 +365,7 @@ static MegaMoEL1Config get_l1_config(
 // rank-local shapes and the same uniform-load estimate as the two projections.
 static int fp4_decode_block_m(int tokens, int expected_m, int hidden, int intermediate,
                               int groups, int ranks, int topk, int sms) {
-    if (tokens <= 0 || tokens > 512 || ranks < 8 || ranks > 32 || groups * ranks != 384 ||
+    if (tokens <= 0 || tokens > 512 || ranks < 8 || ranks > 32 ||
         hidden != 5120 || intermediate != 2304 || topk != 6 || sms != 39)
         return 0;
     const int rows = expected_m - 1;
