@@ -445,6 +445,63 @@ static auto estimate_fp4_l2_occupancy(const MegaMoEPhaseConfig& tile, int topk,
         hw.max_warps_per_cu, hw.total_vreg_per_cu, false, scale_regs + address_regs + extra_fragment_regs, fp4_l2_reduce_regs(topk));
 }
 
+// Shared and routed GEMMs occupy disjoint lifetimes in the same CTA.
+// Keep the routed thread count (including scatter warps), and rank candidates
+// by retained residency before considering FP8 work. No per-tile driver calls.
+static MegaMoEPhaseConfig select_shared_fp8_tile(const MegaMoEPhaseConfig& routed, int warps,
+                                                int topk, int rows, int n, int k, int copies,
+                                                const PpuHwParams& hw) {
+    const auto fp4 = estimate_fp4_l2_occupancy(routed, topk, hw);
+    // The compiler can use fewer registers than estimated, especially on
+    // decode. Do not consume an extra SMEM residency slot on that assumption.
+    const int slots = std::min(fp4.smem_occ, hw.max_warps_per_cu / warps);
+    const int target = std::max(1, std::min(slots, fp4.we_per_cu * fp4.warps_per_we / warps));
+    MegaMoEPhaseConfig best{};
+    std::tuple<int, int, int64_t, int> best_rank{};
+    // The overlap prologue uses a fixed four-stage ring. K is in bytes for FP4
+    // and in FP8 elements for the local projection.
+    constexpr int stages = 4;
+    const auto consider = [&](int nw, int wm, int wn, int bk) {
+        const int bm = (warps / nw) * wm, bn = nw * wn;
+        if (bm > 256 || (bk == 128 && (k % bk || k < stages * bk))) return;
+        const int bytes = std::max(routed.smem_size, (bm + bn) * bk * stages);
+        // One accumulator plus operand fragments and scale/address registers.
+        constexpr int scale_and_address_regs = 8;
+        const auto fused = estimate_gemm_occupancy(
+            bm, bn, bk, wm, wn, bk, bytes, 8, 8, 32, hw.tsm_per_cu, hw.max_threads_per_cta,
+            hw.max_warps_per_cu, hw.total_vreg_per_cu, false, scale_and_address_regs, fp4.vreg_per_warp);
+        const int occ = std::min(target, fused.occ);
+        if (!occ) return;
+        const int grid = routed.num_sms * occ - copies;
+        if (grid <= 0) return;
+        // Traffic per K step plus the cost of the last partial wave. Larger
+        // tiles reuse operands, smaller tiles distribute short projections.
+        const int64_t tasks = int64_t(ceil_div(std::max(rows, 1), bm)) * ceil_div(n, bn);
+        const int64_t waves = (tasks + grid - 1) / grid;
+        const int64_t work = (tasks + waves * grid) * (bm + bn);
+        const auto rank = std::make_tuple(-occ, -std::min(slots, fused.smem_occ), work, -bk);
+        if (!best.block_m || rank < best_rank) {
+            best_rank = rank;
+            best = {routed.num_sms, bm, bn, bk, wm, wn, stages, bytes};
+        }
+    };
+    const int nw = std::gcd(warps, 4);
+    for (int wm : {16, 32, 64})
+        for (int wn : {32, 64})
+            for (int bk : {64, 128})
+                consider(nw, wm, wn, bk);
+
+    // A narrow routed tile can admit more CTAs than even the smallest
+    // four-N-warp panel. Repartition the same threads before losing a slot.
+    if (int64_t(best.smem_size) * slots > hw.tsm_per_cu && warps % 2 == 0) {
+        consider(2, 16, 32, 64);
+        if (int64_t(best.smem_size) * slots > hw.tsm_per_cu)
+            consider(2, 16, 16, 64);
+    }
+    DG_HOST_ASSERT(best.block_m > 0);
+    return best;
+}
+
 struct FP4L2Load {
     double em, p, sigma;
     bool long_queue, register_limited, paired = false;

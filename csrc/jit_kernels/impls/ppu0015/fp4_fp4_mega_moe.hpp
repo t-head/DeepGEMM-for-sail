@@ -76,34 +76,25 @@ public:
         bool split_sync = false;
         SharedFP8Params shared{};
         int shared_n = 0, shared_k = 0;
-        int shared_m_tile = 0, shared_n_tile = 0, shared_k_tile = 0;
-        int shared_wm = 0, shared_wn = 0;
+        MegaMoEPhaseConfig shared_tile{};
 
-        // Match the routed CTA's warp count. Limit the FP8 pipeline to the
-        // same shared-memory residency class whenever the input is short.
         void configure_shared(const SharedFP8Params& params, int n, int k, bool decode) {
             shared = params;
             shared_n = n;
             shared_k = k;
-            const int warps = launch_args.block_dim.x / 32;
-            const int n_warps = std::min(warps, 4);
-            const int m_warps = warps / n_warps;
-            shared_wm = params.rows > 32 * m_warps && warps >= 8 ? 64 : 32;
-            if (decode && params.rows <= 16 * m_warps)
-                shared_wm = 16;
-            shared_wn = warps <= 4 || params.rows <= 32 ? 32 : 64;
-            shared_m_tile = m_warps * shared_wm;
-            shared_n_tile = n_warps * shared_wn;
-            shared_k_tile = warps == 16 && params.rows >= 256 && k % 128 == 0 ? 128 : 64;
-            const int bytes = (shared_m_tile + shared_n_tile) * shared_k_tile * 4;
-            launch_args.smem_size = std::max<int>(launch_args.smem_size, bytes);
+            const auto& t = launch_info;
+            const MegaMoEPhaseConfig routed{t.num_sms, t.block_m, t.block_n, t.block_k,
+                                           t.warp_m, t.warp_n, t.num_stages, int(launch_args.smem_size)};
+            shared_tile = select_shared_fp8_tile(routed, launch_args.block_dim.x / 32,
+                kIsLinear1 && !decode ? 0 : t.topk, params.rows, n, k, t.copy_blocks, PpuHwParams::instance());
+            launch_args.smem_size = shared_tile.smem_size;
         }
 
         std::string shared_kernel_type() const {
             return fmt::format("deep_gemm::MegaMoESharedFP8<{}, {}, {}, {}, {}, {}, {}, {}, "
                                "static_cast<deep_gemm::GatedActivation>({}), {}>",
-                               shared_n, shared_k, shared_m_tile, shared_n_tile, shared_k_tile,
-                               shared_wm, shared_wn, kIsLinear1, static_cast<int>(Activation), launch_info.fast_math);
+                               shared_n, shared_k, shared_tile.block_m, shared_tile.block_n, shared_tile.block_k,
+                               shared_tile.warp_m, shared_tile.warp_n, kIsLinear1, static_cast<int>(Activation), launch_info.fast_math);
         }
     };
 

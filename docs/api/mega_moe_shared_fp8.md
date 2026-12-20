@@ -64,9 +64,28 @@ For eligible decode shapes, local FP8 GEMM1 uses the non-copy CTAs. Only
 CTAs with a valid FP8 tile increment the ready count. A subset quantizes whole
 rows and publishes a second count. CTAs leaving the routed GEMM1 queue can
 then run shared GEMM2 before fetching their routed GEMM2 work. The existing
-scatter barrier joins all output writers. The FP8 warp tile uses 16 rows
-when one such panel per M warp covers the local input. The selection uses
-the input shape and CTA size and requires no expert load statistics.
+scatter barrier joins all output writers. Both projections use the routed CTA size.
+
+## Choosing a local FP8 tile
+
+The host runs `select_shared_fp8_tile` independently for each projection.
+It uses the local input shape and the selected routed launch. It has no
+routing histogram, model identifier or per-candidate driver query. The FP8
+mainloop has a four-stage ring. The FP4 and FP8 phases reuse storage, so
+the allocation is the larger of the two requirements. The FP4 register
+estimate and the channelwise FP8 estimate also describe separate lifetimes.
+
+Rank candidates first by predicted resident CTAs, then by the SMEM limit
+even when registers appear to limit occupancy. This protects kernels where
+the compiler uses fewer registers than predicted. The CTA size includes
+scatter warps on the pipelined down projection. If a four-warp N split
+cannot keep the SMEM budget, try a smaller N split with the same threads.
+
+For a candidate with G available CTAs and P tiles, the traffic score is
+(P + ceil(P / G) × G) × (BM + BN). The second term charges for a partial
+last wave. Exclude copy CTAs from G on the up projection. Prefer a larger
+aligned K step on a tie. This score ranks tiles within a projection. The
+driver checks the compiled kernel's occupancy at launch.
 
 The benchmark reports fused, serial and routed-only GPU traces. Compare like
 metrics within the same run. The serial branch adds input quantization, FP8
