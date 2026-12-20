@@ -55,10 +55,20 @@ paths. Split synchronization uses the staged path.
 export DG_MEGAMOE_FP4_DECODE=1
 launch=(torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port=31861)
 "${launch[@]}" tests/test_megamoe_shared_fp8.py --case deepseek_v41_flash --tokens 32 --shared 1
-"${launch[@]}" tests/bench_mega_moe.py --case deepseek_v41_flash --ep 32 \
-    --num-tokens 8 32 64 128 1024 --routing random --num-shared-experts 1 \
-    --reference-tokens 8 --baseline serial --stage-timing
+for model in deepseek_v41_flash kimi_k3 mini_m3 qwen4_max; do
+    "${launch[@]}" tests/bench_mega_moe.py --case "$model" --ep 32 \
+        --num-tokens 1 2 3 4 8 16 32 64 91 128 256 512 1024 \
+        --routing random --num-shared-experts 1 --reference-tokens 8 \
+        --baseline serial --stage-timing
+done
 ```
+
+For this eager benchmark compare `routed_only_stage_timing`,
+`baseline.stage_timing` and `stage_timing` within each JSON result. Average
+`full_us_by_rank` for the trace metric. The separate event timer reports a
+median of rank maxima. It includes host submission gaps in eager mode.
+Use `--reference-tokens 0` to check all rows. To exercise staged execution
+on the same shapes, set `DG_MEGAMOE_FP4_DECODE=0` on all ranks.
 
 For eligible decode shapes, local FP8 GEMM1 uses the non-copy CTAs. Only
 CTAs with a valid FP8 tile increment the ready count. A subset quantizes whole
@@ -86,6 +96,15 @@ For a candidate with G available CTAs and P tiles, the traffic score is
 last wave. Exclude copy CTAs from G on the up projection. Prefer a larger
 aligned K step on a tie. This score ranks tiles within a projection. The
 driver checks the compiled kernel's occupancy at launch.
+
+Each compute CTA takes one W1 tile before any CTA takes a second tile.
+In staged execution, quantization can overlap routed W1 when the local
+rows fit one M tile, the W1 tiles fit one compute wave, and at most half
+of the writers are needed for quantization. For a projection of width N,
+there are ceil(N / BN) writers and ceil(rows / warps per CTA) workers
+in this case. Only workers wait for the active writers. Larger projections
+retain the end-of-stage barrier so an early wait cannot occupy most CTAs.
+Single-kernel decode uses the readiness counters for both projections.
 
 The benchmark reports fused, serial and routed-only GPU traces. Compare like
 metrics within the same run. The serial branch adds input quantization, FP8
@@ -117,3 +136,52 @@ the remaining 50 Flash decode cases. Qwen T1024 improved for two of five
 inputs, with a median reduction of −0.54%. These measurements isolate the
 benefit of fusing the local expert. They use replay routing and synthetic
 weights and do not estimate end-to-end model latency.
+
+### Resource-aware FP8 replay at 30d0c12
+
+This run used four M890P nodes, eight ranks per node at 1300 MHz, and the
+13 sizes listed above. The OperatorsForge EP32 worker replayed the five Zipf
+distributions per size from the model's TP1 BF16 case list with one synthetic
+shared expert (weight seed 20261022). Each path reused the same input and
+routing. The random CLI above checks the three paths with different routes.
+The results below include pre-dispatch and use one profiled graph replay.
+
+| Model | Routed µs | Serial µs | Fused µs | Reduction vs serial | Overhead vs routed | Faster than serial |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash | 470.03 | 518.79 | 496.36 | 4.32% | 5.60% | 65/65 |
+| Kimi K3 | 637.19 | 693.59 | 676.74 | 2.43% | 6.21% | 62/65 |
+| MiniMax M3 | 329.11 | 404.76 | 381.44 | 5.76% | 15.90% | 63/65 |
+| Qwen4 Max | 788.87 | 857.58 | 821.30 | 4.23% | 4.11% | 56/65 |
+| All | 556.30 | 618.68 | 593.96 | 4.00% | 6.77% | 246/260 |
+
+The 240 decode cases saved 4.71% against serial. The 20 prefill cases
+covered only T1024 and saved 2.77%. Routed-only took longer than serial
+for Flash T1 at Zipf 0.8 and Qwen T512 at Zipf 2.6. Keeping those samples
+gives the table above. Excluding both gives a 4.02% reduction and 7.19%
+overhead. All 260 launches preserved the routed grid and passed the
+0.003 tolerance across 32 ranks (maximum calc_diff 0.001120).
+Equal grid sizes alone cannot establish equal tensor core utilization.
+
+At T1024 Kimi saved 57.57 µs in Stage1 and spent 48.03 µs more in Stage2
+than serial. The FP8 down projection has 56 tiles for 39 CTAs. Flash has
+80 for 39. The latter leaves just two tiles in the last wave. Those counts
+describe the FP8 work only. CTAs can also execute routed work.
+
+### Follow-up on routed work inside both paths
+
+A separate routed-only comparison against 30d0c12 screened 160 cases.
+For wide, aligned single-kernel up projections, aaaa0a8 uses a contiguous
+N layout to quantize the 64×64 warp output directly in registers.
+The affected 20 Kimi cases at T32, T64, T91 and T128 saved 1.55% in aggregate.
+For whole-panel FP4 copies, c4198cd budgets 24 int4 loads per lane. Rows
+of five or six 512-byte chunks use four rows per window, matching the
+32-load experiment. Eight-chunk rows retain the original two-row window.
+The experiment saved 1.44% over 20 Flash cases at T128 through T1024 and
+0.86% over 30 MiniMax cases at T64 through T1024.
+
+The c4198cd three-path replay covered those 70 affected cases. Mean
+routed, serial and fused times were 718.29, 810.07 and 783.12 µs.
+Fusion saved 3.33% against serial and cost 9.03% over routed. It won
+67 of 70 comparisons with unchanged grids and maximum calc_diff 0.000244.
+This subset has a different workload mix from the 260-case run. The two
+replays do not replace the full four-model routed-only comparison.
