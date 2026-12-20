@@ -52,10 +52,23 @@ struct MegaMoEMxfp4Kernel {
         Arch, cutlass::float4_t, false, Int<BM>, Int<BK>, false>;
     using OperandB = cutlass::gemm::config::DefaultGemm_AIU_Operand<
         Arch, cutlass::float4_t, false, Int<BN>, Int<BK>, true>;
-    using OperandSFA = cutlass::gemm::config::DefaultGemm_AIU_Operand<
-        Arch, uint16_t, true, Int<(BM < 16 ? 16 : BM)>, Int<BK / 32>, true, 0, false>;
-    using OperandSFB = cutlass::gemm::config::DefaultGemm_AIU_Operand<
-        Arch, uint16_t, true, Int<(BN < 16 ? 16 : BN)>, Int<BK / 32>, true, 0, false>;
+    static constexpr int kScaleCols = BK / 32;
+    template <int Rows>
+    using PanelScale = cutlass::gemm::config::DefaultGemm_AIU_Operand<
+        Arch, uint16_t, true, Int<cute::max(Rows, 16)>, Int<kScaleCols>, true, 0, false>;
+
+    // Merge when the busier scale warp saves at least one AIU load per MMA K step.
+    static constexpr int kMaxPanelLoads = cute::max(PanelScale<BM>::InstNum, PanelScale<BN>::InstNum);
+    static constexpr bool kUseLinearScales = kIsLinear1 && kMaxPanelLoads > kScaleCols;
+
+    template <int Rows>
+    struct LinearScale {
+        using Load = PPU0015_AIU_LOAD<Int<Rows * kScaleCols * 16>, uint16_t, true, kScaleCols, Rows, false>;
+        using SmemLayoutAtom = Layout<Shape<Int<Rows>, Int<kScaleCols>>>;
+        using GmemTiledCopy = decltype(make_tiled_copy(
+            Copy_Atom<Load, uint16_t>{}, Layout<Shape<_1, _1>, cute::Stride<_1, _1>>{}, SmemLayoutAtom{}));
+    };
+
     using Atom = MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>;
     using WarpLayout = Layout<Shape<WarpOnM, WarpOnN, _1>>;
 #if DG_MEGAMOE_L1_REGISTER_QUANT
@@ -67,7 +80,8 @@ struct MegaMoEMxfp4Kernel {
 #else
     using Mma = TiledMMA<Atom, WarpLayout>;
 #endif
-    using Mainloop = cutlass::gemm::collective::CollectiveMmaScaleFp4<
+    template <class OperandSFA, class OperandSFB>
+    using MainloopFor = cutlass::gemm::collective::CollectiveMmaScaleFp4<
         cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
         cutlass::float4_t, cutlass::detail::TagToStrideA_t<cutlass::layout::RowMajor>,
         cutlass::float4_t, cutlass::detail::TagToStrideB_t<cutlass::layout::ColumnMajor>, Mma,
@@ -82,6 +96,10 @@ struct MegaMoEMxfp4Kernel {
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
         WarpPipeline, AdaptiveRows>;
+
+    template <int Rows>
+    using ScaleOperand = std::conditional_t<kUseLinearScales, LinearScale<Rows>, PanelScale<Rows>>;
+    using Mainloop = MainloopFor<ScaleOperand<BM>, ScaleOperand<BN>>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -111,6 +129,8 @@ struct MegaMoEMxfp4Kernel {
         union OverlaidStorage {
             typename Mainloop::SharedStorage mainloop;
             typename Epilogue::SharedStorage epilogue;
+            // Fused dispatch still uses the host's padded shared memory budget.
+            typename MainloopFor<PanelScale<BM>, PanelScale<BN>>::SharedStorage dispatch;
         };
         struct PipelineStorage {
             typename Mainloop::SharedStorage mainloop;
@@ -136,11 +156,22 @@ struct MegaMoEMxfp4Kernel {
                 prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
                     scheduler_params, signals, smem_buf, generation, capacity);
 
-                // Copy CTAs join the GEMM1 queue after finishing their own blocks.
-                if (blockIdx.x < CopyBlocks) {
-                    mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK>(
-                        scheduler_params, scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kBlockCount], smem_buf, generation, capacity,
-                        [](uint32_t, bool) {});
+                // Keep the original SFA assignments. Borrow compute CTAs after SFA
+                // when the copy passes outnumber the ideal GEMM waves.
+                if (blockIdx.x < CopyBlocks + 2) {
+                    const uint32_t blocks = scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kBlockCount];
+                    uint32_t extra = 0;
+                    if (blocks > CopyBlocks &&
+                        uint64_t((blocks - 1) / CopyBlocks) * gridDim.x >= uint64_t(blocks) * Scheduler::kNumNBlocks) {
+                        // The second helper must remove another pass.
+                        extra = 1 + (gridDim.x > CopyBlocks + 1 &&
+                            (blocks - 1) / (CopyBlocks + 2) < (blocks - 1) / (CopyBlocks + 1));
+                    }
+                    if (blockIdx.x < CopyBlocks + extra) {
+                        mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK>(
+                            scheduler_params, blocks, smem_buf, generation, capacity,
+                            [](uint32_t, bool) {}, extra);
+                    }
                 }
                 __ppu_prefetch_KSD((void*)scheduler_params.copy_grouped_layout);
             } else {

@@ -152,7 +152,7 @@ struct MegaMoEBufferLayout {
 
 private:
     __host__ __device__ constexpr Buffer allocate(int64_t size, int64_t alignment = 256) {
-        bytes = math::constexpr_align(bytes, alignment);
+        bytes = math::constexpr_align<uint64_t>(bytes, alignment);
         Buffer result{bytes, size};
         bytes += size;
         return result;
