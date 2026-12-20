@@ -20,7 +20,7 @@ struct MegaMoESharedFP8NativeConfig : mega_moe::fp8_channelwise::Gemm1MmaConfig<
         typename OperandB::GmemTiledCopy, typename OperandB::SmemLayoutAtom, typename OperandB::SmemCopyAtom, cute::identity>;
 };
 template<int N, int K, int BM, int BN, int BlockK, int WM, int WN, bool Linear1,
-         GatedActivation Activation, bool FastMath>
+         GatedActivation Activation, bool FastMath, bool EarlyQuant>
 struct MegaMoESharedFP8 {
     using Params = SharedFP8Params;
     using Cfg = MegaMoESharedFP8NativeConfig<BM, BN, WM, WN, BlockK>;
@@ -211,8 +211,7 @@ struct MegaMoESharedFP8 {
         // Routed work reuses this storage after the shared pipeline retires.
         cp_async_wait<0>();
         __syncthreads();
-#if DG_MEGAMOE_FP4_DECODE
-        if constexpr (Linear1) {
+        if constexpr (Linear1 && EarlyQuant) {
             // Only active W1 writers publish. Other CTAs keep processing routed work.
             comm::fence_route_writes();
             if (threadIdx.x == 0) tix::atomic_add_rel(&p.control->up_ready, 1);
@@ -221,14 +220,17 @@ struct MegaMoESharedFP8 {
             if (worker < workers) {
                 wait_for(&p.control->up_ready, producers<CopyBlocks>(rows));
                 quantize(p, rows, worker, workers);
+#if DG_MEGAMOE_FP4_DECODE
+                // Only the single-kernel path can consume FP8 before L1 exits.
                 comm::fence_route_writes();
                 if (threadIdx.x == 0) tix::atomic_add_rel(&p.control->quant_ready, 1);
+#endif
             }
         }
-#endif
     }
 
     __device__ static void finish_linear1(const Params& p, uint32_t rows, layout::MegaMoESignals* signals) {
+        if constexpr (EarlyQuant) return;
         // Join all N tiles before computing a whole-row scale. All CTA writers
         // release data before the local grid barrier, including copy CTAs.
         __syncwarp();

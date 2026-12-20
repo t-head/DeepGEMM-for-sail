@@ -77,6 +77,7 @@ public:
         SharedFP8Params shared{};
         int shared_n = 0, shared_k = 0;
         MegaMoEPhaseConfig shared_tile{};
+        bool early_quant = false;
 
         void configure_shared(const SharedFP8Params& params, int n, int k, bool decode) {
             shared = params;
@@ -88,13 +89,22 @@ public:
             shared_tile = select_shared_fp8_tile(routed, launch_args.block_dim.x / 32,
                 kIsLinear1 && !decode ? 0 : t.topk, params.rows, n, k, t.copy_blocks, PpuHwParams::instance());
             launch_args.smem_size = shared_tile.smem_size;
+            if constexpr (kIsLinear1) {
+                // Overlap row quantization only when W1 fits one compute wave
+                // and at least half its writers can go straight to routed work.
+                const int writers = ceil_div(n, shared_tile.block_n);
+                const int workers = ceil_div(int(params.rows), int(launch_args.block_dim.x / 32));
+                early_quant = decode || (int(params.rows) <= shared_tile.block_m &&
+                    writers <= t.num_sms - t.copy_blocks && 2 * workers <= writers);
+            }
         }
 
         std::string shared_kernel_type() const {
             return fmt::format("deep_gemm::MegaMoESharedFP8<{}, {}, {}, {}, {}, {}, {}, {}, "
-                               "static_cast<deep_gemm::GatedActivation>({}), {}>",
+                               "static_cast<deep_gemm::GatedActivation>({}), {}, {}>",
                                shared_n, shared_k, shared_tile.block_m, shared_tile.block_n, shared_tile.block_k,
-                               shared_tile.warp_m, shared_tile.warp_n, kIsLinear1, static_cast<int>(Activation), launch_info.fast_math);
+                               shared_tile.warp_m, shared_tile.warp_n, kIsLinear1, static_cast<int>(Activation),
+                               launch_info.fast_math, early_quant);
         }
     };
 

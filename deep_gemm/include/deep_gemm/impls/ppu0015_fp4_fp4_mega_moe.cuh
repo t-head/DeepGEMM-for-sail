@@ -397,6 +397,8 @@ void ppu0015_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, ty
     Kernel op;
 #if DG_MEGAMOE_HAS_SHARED
     const auto rows = min(local.rows, local.control->rows);
+    // L1 has retired all quantizers. Compute may reuse a staged input.
+    if (blockIdx.x == 0 && threadIdx.x == 0) local.control->up_ready = 0;
     Shared::run(local, rows, smem);
 #endif
     op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
