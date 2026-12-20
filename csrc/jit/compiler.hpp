@@ -336,7 +336,7 @@ public:
             if (name.find("w4a16") != std::string::npos || name.find("w4a8_nvfp4") != std::string::npos) {
                 per_kernel_flags += " -Xllvm -sort-copy-before-coalesce";
             }
-            if (name == "ppu_bf16_mega_gate" && get_env<int>("DG_MEGA_GATE_LLVM_FLAGS", 1) != 0) {
+            if (name == "ppu_bf16_mega_gate" && get_env<int>("DG_MEGA_GATE_LLVM_FLAGS", 0) != 0) {
                 // Mirrors the TIRx PPU1.5 mega_gate fast-kernel LLVM options.
                 // Diff vs the default PPU1.5 set above: adds the sink/alloca/warpage/vregrr
                 // passes; omits --use_fast_math to preserve sqrtsoftplus score precision and

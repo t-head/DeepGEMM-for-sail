@@ -1051,7 +1051,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         bool from_fp8_ext_lut = false;
         if (!from_runtime_lut && is_ppu1v5_device()) {
             if (lhs.scalar_type() == torch::kFloat8_e4m3fn && num_sms == 39) {
-                const bool smem_budget_enabled = get_env<int>("DG_FP8_DENSE_SMEM64_BUDGET", 1) != 0;
+                const bool smem_budget_enabled = get_env<int>("DG_FP8_DENSE_SMEM64_BUDGET", 0) != 0;
                 // Medium dense FP8 shapes that share the SM with concurrent MegaMoE
                 // (2 CTAs/SM at ~78KB) are capped to a 64KB shared-memory budget.
                 const bool smem_budget_shape =

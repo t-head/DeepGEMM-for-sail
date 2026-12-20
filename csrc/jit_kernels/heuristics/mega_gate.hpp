@@ -251,7 +251,7 @@ inline MegaGateConfig get_sm89_mega_gate_config(int tokens, int hidden, int expe
         // Prefer an expert panel aligned to kExpertAlignment with a square warp
         // grid: it avoids cross-group bn < group tiles (e.g. bn=96) that win the
         // rank by tile area, and keeps K split deep enough for the single-wave regime.
-        if (is_ppu1v5_device() && get_env<int>("DG_MEGA_GATE_BN128_TIEBREAK", 1) != 0 &&
+        if (is_ppu1v5_device() && get_env<int>("DG_MEGA_GATE_BN128_TIEBREAK", 0) != 0 &&
             groups > 1 && e % group == 0 && tokens > group && tokens <= 2 * group) {
             const int panel = group;
             const int panels = e / panel;
