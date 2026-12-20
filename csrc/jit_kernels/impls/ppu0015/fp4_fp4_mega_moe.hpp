@@ -396,17 +396,16 @@ static void ppu0015_fp4_fp4_mega_moe(
                                              hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
                                              num_tokens, num_topk, activation);
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
-    const int decode_bm = get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) && !split_sync && fast_math &&
+    bool decode = false;
+    if (get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) && !split_sync && fast_math &&
         !l1_replicas.weights && !l2_replicas.weights && is_bf16x8_aligned(y.data_ptr()) &&
         num_max_tokens_per_rank >= layout::kTokenAlignment &&
-        int64_t(num_topk) * num_max_tokens_per_rank * hidden <= UINT32_MAX
-        ? fp4_decode_block_m(num_tokens, expected_m, hidden, intermediate_hidden,
-                             num_experts_per_rank, num_ranks, num_topk, config.l1.num_sms) : 0;
-    bool decode = false;
-    if (decode_bm && mega_buffer.fits_decode_metadata(decode_bm)) {
-        auto candidate = get_fp4_decode_config(config.l1.num_sms, hidden / 2, decode_bm);
-        if (fused_tile_fits(candidate.l1, num_ranks, num_experts_per_rank)) {
-            config = candidate;
+        int64_t(num_topk) * num_max_tokens_per_rank * hidden <= UINT32_MAX) {
+        const auto candidate = get_fp4_decode_config(num_tokens, expected_m, hidden, intermediate_hidden,
+            num_experts_per_rank, num_ranks, num_topk, config.l1.num_sms);
+        if (candidate && mega_buffer.fits_decode_metadata(candidate->l1.block_m) &&
+            fused_tile_fits(candidate->l1, num_ranks, num_experts_per_rank)) {
+            config = *candidate;
             decode = true;
         }
     }

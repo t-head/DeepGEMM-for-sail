@@ -57,12 +57,20 @@ void ppu0015_fp4_mega_moe_decode(
     sched::IndexedMegaMoEBlocks metadata{scheduler.copy_grouped_layout,
                                          static_cast<uint32_t>(scheduler.copy_grouped_layout[MegaMoEBlockTable::kBlockCount])};
     const sched::MegaMoEWorkQueue queue{scheduler.decode_queue(), reinterpret_cast<uint32_t*>(scratch)};
+    // A short M panel often has less than a full wave of down tiles.
+    // Assign that wave directly and reserve the counter for overflow.
+    bool first = BM == 32;
     #pragma clang loop licm(disable)
     while (true) {
         __syncthreads();
-        queue.prime(tid);
+        uint32_t ticket = blockIdx.x;
+        if (!first) {
+            queue.prime(tid);
+            ticket = (BM == 32 ? gridDim.x : 0) + queue.current();
+        }
+        first = false;
         uint32_t m_block, n_block;
-        if (!state.template select_work<BM, Scheduler::kNumNBlocks>(queue.current(), m_block, n_block, metadata))
+        if (!state.template select_work<BM, Scheduler::kNumNBlocks>(ticket, m_block, n_block, metadata))
             break;
         const int rows = state.curr_problem_m();
         typename Down::Mainloop::Params tile = down;

@@ -366,19 +366,25 @@ static MegaMoEL1Config get_l1_config(
     return {config, copy_blocks, k_tiles_per_flag};
 }
 
+static bool fp4_l2_register_limited(int topk, const PpuHwParams& hw);
+
 // The shared CTA needs complete 256-column tiles for both projections
 // and 64-byte packed K tiles. Keep the uniform estimate rank-local.
 static int fp4_decode_block_m(int tokens, int expected_m, int hidden, int intermediate,
-                              int groups, int ranks, int topk, int sms) {
+                              int groups, int ranks, int topk, int sms, bool reuse_up) {
     if (tokens <= 0 || tokens > 512 || ranks < 8 || ranks > 32 ||
         hidden % 512 != 0 || intermediate % 128 != 0 || intermediate < 384 || topk > 16 || sms <= 4)
         return 0;
     const int rows = expected_m - 1;
-    if (3 * rows >= 128 || prefer_fp4_wide_up(rows, 2 * intermediate, hidden, groups, ranks))
+    // A wide up projection can cover the copies while the register-bound
+    // down projection gains little from running in a separate grid.
+    if (3 * rows >= (reuse_up ? 256 : 128) ||
+        (!reuse_up && prefer_fp4_wide_up(rows, 2 * intermediate, hidden, groups, ranks)))
         return 0;
     // An almost empty expert needs only one M warp. With a longer queue,
     // avoid reading a wide down projection for too many short M panels.
-    if (!rows && groups < ranks)
+    const auto panels = int64_t(groups) * (std::max(hidden, 2 * intermediate) / 256);
+    if ((!rows && groups < ranks) || (3 * rows < 16 && panels <= 3LL * sms))
         return 32;
     const int reuse = std::max(1, ceil_div(hidden, intermediate));
     const int threshold = groups < ranks ? ceil_div(32, reuse) : 32;
@@ -387,7 +393,13 @@ static int fp4_decode_block_m(int tokens, int expected_m, int hidden, int interm
 
 // The projections reuse the same CTA and shared memory. SFB streams
 // without padding, but SFA keeps its usual bank-conflict padding.
-static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int bm) {
+static std::optional<MegaMoEConfig> get_fp4_decode_config(int tokens, int expected_m, int hidden,
+        int intermediate, int groups, int ranks, int topk, int sms) {
+    const bool reuse_up = 2LL * intermediate > hidden && fp4_l2_register_limited(topk, PpuHwParams::instance());
+    const int bm = fp4_decode_block_m(tokens, expected_m, hidden, intermediate, groups, ranks, topk, sms, reuse_up);
+    if (!bm) return std::nullopt;
+    // Keep two more CTAs on the wide projection when the K copy is short.
+    const int copies = reuse_up && bm == 128 ? 2 : 4;
     constexpr int bn = 256, bk = 64, wn = 64, stages = 3;
     const int wm = std::max(32, bm / 2);
     const auto [sfa, tail] = deep_gemm_fp4_common::get_sf_per_stage_size(bm, bk);
@@ -395,7 +407,7 @@ static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int bm) {
     const int mainloop = stages * ((bm + bn) * bk + sfa + sfb) - tail;
     const int scatter = 2 * (bm / wm) * 16 * bn * int(sizeof(float));
     const MegaMoEPhaseConfig tile{sms, bm, bn, bk, wm, wn, stages, std::max(mainloop, scatter)};
-    return {{tile, 4, aligned_copy_ktpf(packed_k, bk)}, {tile, false}};
+    return MegaMoEConfig{{tile, copies, aligned_copy_ktpf(hidden / 2, bk)}, {tile, false}};
 }
 
 static MegaMoEPhaseConfig finalize_fp4_l2_tile(MegaMoEPhaseConfig config, int n) {
