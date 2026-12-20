@@ -320,29 +320,23 @@ public:
           });
         };
 
-        if constexpr (ActivationOp::kKind == deep_gemm::GatedActivation::SiTU) {
-          for_each_fragment([&](auto, auto, const auto& input, auto& output) {
-            output = ActivationOp::apply(input[0], input[1], params.activation);
-          });
-        } else {
-          // Issue all sigmoids before the dependent multiplies.
-          ElementAccumulator sigmoid_accums[WARP_ITER_N_NUM][MMA_N];
-          ElementAccumulator mul_accums[WARP_ITER_N_NUM][MMA_N];
-          for_each_fragment([&](auto warp_iter_n, auto mma_n, const auto& input, auto&) {
-            const auto gate = ActivationOp::prepare_gate(input[0], params.activation);
-            if constexpr (kApplySwigluLimit)
-              mul_accums[warp_iter_n][mma_n] = gate;
-            sigmoid_accums[warp_iter_n][mma_n] = ActivationOp::sigmoid(gate, params.activation);
-          });
-          for_each_fragment([&](auto warp_iter_n, auto mma_n, const auto& input, auto&) {
-            const auto gate = kApplySwigluLimit ? mul_accums[warp_iter_n][mma_n] : input[0];
-            mul_accums[warp_iter_n][mma_n] = ActivationOp::gate_times_sigmoid(
-                gate, sigmoid_accums[warp_iter_n][mma_n], params.activation);
-          });
-          for_each_fragment([&](auto warp_iter_n, auto mma_n, const auto& input, auto& output) {
-            output = ActivationOp::multiply_up(mul_accums[warp_iter_n][mma_n], input[1], params.activation);
-          });
-        }
+        // Issue all sigmoids before the dependent multiplies.
+        ElementAccumulator sigmoid_accums[WARP_ITER_N_NUM][MMA_N];
+        ElementAccumulator mul_accums[WARP_ITER_N_NUM][MMA_N];
+        for_each_fragment([&](auto warp_iter_n, auto mma_n, const auto& input, auto&) {
+          const auto gate = ActivationOp::prepare_gate(input[0], params.activation);
+          if constexpr (kApplySwigluLimit)
+            mul_accums[warp_iter_n][mma_n] = gate;
+          sigmoid_accums[warp_iter_n][mma_n] = ActivationOp::sigmoid(gate, params.activation);
+        });
+        for_each_fragment([&](auto warp_iter_n, auto mma_n, const auto& input, auto&) {
+          const auto gate = kApplySwigluLimit ? mul_accums[warp_iter_n][mma_n] : input[0];
+          mul_accums[warp_iter_n][mma_n] = ActivationOp::gate_times_sigmoid(
+              gate, sigmoid_accums[warp_iter_n][mma_n], params.activation);
+        });
+        for_each_fragment([&](auto warp_iter_n, auto mma_n, const auto& input, auto& output) {
+          output = ActivationOp::multiply_up(mul_accums[warp_iter_n][mma_n], input[1], params.activation);
+        });
       });
     });
 
