@@ -2,6 +2,7 @@
 
 #include "../utils/compatibility.hpp"
 #include <torch/extension.h>
+#include <c10/core/DeviceGuard.h>
 
 #include <limits>
 #include <mutex>
@@ -11,6 +12,7 @@
 #include "../jit_kernels/impls/mqa_logits.hpp"
 #include "../jit_kernels/impls/paged_mqa_logits.hpp"
 #include "../jit_kernels/impls/sparse_mqa_logits.hpp"
+#include "fp4_physical_union_schedule.hpp"
 
 namespace deep_gemm::attention {
 
@@ -910,9 +912,86 @@ torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const std::pair<torch::Tensor, tor
     return logits.slice(1, 0, num_output_tokens);
 }
 
+// Four consecutive queries share an eight-token physical block union. Inputs are
+// built together on device by the grouped plan and the physical-union publisher.
+// Scores beyond a group's union length are unspecified.
+torch::Tensor fp4_physical_union_mqa_logits(const std::pair<torch::Tensor, torch::Tensor>& q,
+                                             const torch::Tensor& kv, const torch::Tensor& weights,
+                                             const torch::Tensor& blocks, const torch::Tensor& lengths,
+                                             const torch::Tensor& owners, const torch::Tensor& schedule) {
+    const auto& [packed, sf] = q;
+    TORCH_CHECK(packed.is_cuda(), "physical-union MXFP4 requires device tensors");
+    const c10::DeviceGuard guard(packed.device());
+    check_indexer_arch(torch::kInt8, true);
+    for (const auto* tensor : {&sf, &kv, &weights, &blocks, &lengths, &owners, &schedule})
+        TORCH_CHECK(tensor->device() == packed.device(), "physical-union tensors must share a device");
+    auto require_shape = [](const torch::Tensor& tensor, torch::ScalarType dtype, at::IntArrayRef shape) {
+        TORCH_CHECK(tensor.scalar_type() == dtype && tensor.sizes() == shape && tensor.is_contiguous(),
+                    "unexpected physical-union tensor shape, dtype or strides: ", tensor.sizes());
+    };
+    require_shape(packed, torch::kInt8, {1024, 1, 32, 64});
+    require_shape(sf, torch::kInt32, {1024, 1, 32});
+    require_shape(weights, torch::kBFloat16, {1024, 32});
+    require_shape(blocks, torch::kInt32, {256, 8192});
+    require_shape(lengths, torch::kInt32, {1024, 1});
+    require_shape(owners, torch::kInt32, {1024});
+    const int num_sms = get_num_sms();
+    // Match the grouped MXFP4 metadata plan produced for this fixed shape.
+    const auto config = deep_gemm_mqa_common::get_paged_mqa_config(
+        1, 128, 32, 64, torch::kInt8, true, true, 1024, num_sms);
+    const int workers_per_cu = config.tile.tb_per_cu;
+    const int workers = workers_per_cu * num_sms;
+    TORCH_CHECK(schedule.scalar_type() == torch::kInt32 && schedule.is_contiguous() &&
+                schedule.dim() == 2 && schedule.size(1) == 2,
+                "physical-union schedule must match the H32 grouped MXFP4 worker plan");
+    const int64_t schedule_start = fp4_physical_union_schedule_start(schedule.size(0), num_sms, workers_per_cu);
+    TORCH_CHECK(schedule_start >= 0,
+                "physical-union schedule must contain its H32 grouped MXFP4 fallback plan");
+    const auto* schedule_ptr = static_cast<const uint32_t*>(schedule.data_ptr()) + 2 * schedule_start;
+    TORCH_CHECK(kv.scalar_type() == torch::kUInt8 && kv.dim() == 4 &&
+                kv.size(0) > 0 && kv.size(0) <= UINT32_MAX / 16 && kv.size(1) == 128 &&
+                kv.size(2) == 1 && kv.size(3) == 68 && kv.stride(1) == 68 && kv.stride(3) == 1 &&
+                kv.stride(0) >= 128 * 68 && kv.stride(0) % 128 == 0,
+                "physical-union cache requires aligned 128-token MXFP4 pages");
+    check_sparse_mqa_alignment(packed, "q");
+    check_sparse_mqa_alignment(sf, "q scales");
+    check_sparse_mqa_alignment(weights, "weights");
+    check_sparse_mqa_alignment(kv, "kv");
+    auto logits = torch::empty({1024, 65536}, packed.options().dtype(torch::kBFloat16));
+    struct UnionArguments {
+        PagedMqaLogitsFP4Arguments<uint32_t> base;
+        uint32_t physical_block_limit;
+    };
+    const auto* bytes = kv.data_ptr<uint8_t>();
+    UnionArguments params{{packed.data_ptr(), static_cast<const uint32_t*>(sf.data_ptr()), bytes,
+        reinterpret_cast<const uint32_t*>(bytes + 128 * 64), weights.data_ptr(), 1024, 65536,
+        static_cast<uint64_t>(kv.stride(0)), 8192, static_cast<const uint32_t*>(lengths.data_ptr()),
+        logits.data_ptr(), static_cast<const uint32_t*>(blocks.data_ptr()),
+        schedule_ptr, static_cast<const uint32_t*>(owners.data_ptr())},
+        static_cast<uint32_t>(kv.size(0) * 16)};
+    const deep_gemm_mqa_common::PagedTile tile{1, 2, 128, 64, true, workers_per_cu};
+    const int smem_size = deep_gemm_mqa_common::get_paged_smem_config(
+        tile, 128, 32, 64, 1, 2, true, true, true);
+    constexpr int num_threads = 4 * (128 / 64) * 32;
+    using Runtime = PagedMqaLogitsRuntime<UnionArguments>;
+    constexpr char name[] = "attention_paged_mqa_logits_fp4_physical_union";
+    const Runtime::Args args{
+        {"deep_gemm/impls/fp4_paged_mqa_logits.cuh", "PPUPagedMqaLogitsFP4PhysicalUnion",
+         "uint8_t", "float", "__ppu_bfloat16", "__ppu_bfloat16", 4, 32, 64, 128, 128, 64, 64,
+         1, 2, true, "deep_gemm::kScaleModeWeights", smem_size, num_threads, name,
+         ", " + std::to_string(workers_per_cu)},
+        LaunchArgs{dim3(workers), dim3(num_threads), smem_size}, params};
+    auto runtime = compiler->build(name, Runtime::generate(args));
+    Runtime::launch(runtime, args);
+    return logits;
+}
+
 }
 
 static void register_apis(pybind11::module_& m) {
+    m.def("fp4_physical_union_mqa_logits", &fp4_physical_union_mqa_logits,
+          py::arg("q"), py::arg("kv"), py::arg("weights"), py::arg("blocks"),
+          py::arg("lengths"), py::arg("owners"), py::arg("schedule"));
     m.def("int8_mqa_avg_logits", &int8_mqa_avg_logits, py::arg("q"), py::arg("kv"),
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"), py::arg("max_seqlen_k"));
     m.def("int8_paged_mqa_avg_logits", &int8_paged_mqa_avg_logits, py::arg("q"), py::arg("fused_kv_cache"),

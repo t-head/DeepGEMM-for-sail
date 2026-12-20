@@ -190,13 +190,15 @@ static PagedTile get_fp4_varlen_tile(int num_heads, int page_kv, int rows, int n
 // NOTES: the M extent is `split_kv` (all math warp groups), not `block_kv` -- verified against
 // `SharedStorageSize`, and the generated code carries a `static_assert` to keep it honest.
 static int get_paged_smem_config(const PagedTile& tile, int block_n, int num_heads, int head_dim,
-                                 int qk_element_size, int weights_element_size, bool is_fp4, bool grouped = false) {
+                                 int qk_element_size, int weights_element_size, bool is_fp4, bool grouped = false,
+                                 bool physical_union = false) {
     const int block_m = tile.split_kv;
     const int smem_q = block_n * head_dim * tile.stage_q * qk_element_size;
     const int smem_k = block_m * head_dim * tile.stage_k * qk_element_size;
     const int smem_k_scale = block_m * tile.stage_k * 4;
-    // Grouped FP4 caches only Q stage 0 scales.
-    const int smem_q_scale = is_fp4 ? block_n * (grouped ? 1 : tile.stage_q) * 4 : 0;
+    // Grouped FP4 caches only Q stage 0 scales. The physical-union kernel
+    // reads scales from global memory and keeps a four-word placeholder.
+    const int smem_q_scale = is_fp4 ? (physical_union ? 16 : block_n * (grouped ? 1 : tile.stage_q) * 4) : 0;
     // Match kDirectGroupedWeights. H32 and H64 both use 128 query/head rows.
     const int smem_weight = is_fp4 && grouped && num_heads == 32 && tile.stage_q == 1
         ? 16 : block_n * tile.stage_q * weights_element_size;
