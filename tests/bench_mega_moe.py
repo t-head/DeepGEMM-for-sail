@@ -41,7 +41,7 @@ if __name__ == "__main__":
 import deep_gemm
 from deep_gemm.testing import calc_diff
 from test_mega_moe import (
-    CASES, INT8_CASES, MAX_DIFF, _check_mega_moe,
+    CASES, FP4_DECODE_CASES, INT8_CASES, MAX_DIFF, _check_mega_moe,
     _make_routes, _make_weights, _mega_moe_entry, _pre_dispatch, _process_group, _reference_mega_moe,
     _relative_l2, _transform_weights,
 )
@@ -642,6 +642,8 @@ def main(argv=None, *, cases=None):
             cases = precision_cases
         else:
             cases = (*CASES, *INT8_CASES)
+            if selection.precision != "int8_channelwise":
+                cases += tuple(c for c in FP4_DECODE_CASES if c not in cases)
     if selection.precision in ("w4a4", "int8_channelwise"):
         cases = tuple(replace(c, precision=selection.precision)
                       for c in cases if c.precision in ("w4a4", "int8_channelwise"))
