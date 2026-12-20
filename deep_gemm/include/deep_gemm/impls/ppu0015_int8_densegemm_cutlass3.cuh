@@ -298,8 +298,20 @@ struct CollectiveMma<
   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, hggcStream_t stream, HostAdapter* host_adapter = nullptr) {
     return cutlass::Status::kSuccess;
   }
-  // Initial stages for the next dense tile. The Q_B caller uses only stages0/1
-  // while the previous tile's scales remain in stage2 for K1280/BK128/S4.
+#if defined(DG_Q_B_PREFILL)
+  static constexpr bool Prefill = CTA_M == 256;
+  static constexpr bool PairedPrefill = DG_Q_B_PREFILL == 2;
+  static constexpr bool PrefillQ8 = Prefill && DG_Q_B_PREFILL_Q8;
+  static constexpr bool FullQ8Prefill = PrefillQ8 && !DG_Q_B_MASKED_Q8;
+#else
+  static constexpr bool Prefill = false;
+  static constexpr bool PairedPrefill = false;
+  static constexpr bool PrefillQ8 = false;
+  static constexpr bool FullQ8Prefill = false;
+#endif
+
+  // During the Q-B drain, stage 2 holds the scales. Prefill also reuses
+  // stage 3, freed one K tile before stages 0 and 1.
   template<class... Ts>
   CUTLASS_DEVICE void prefetch_initial_stages(cute::tuple<Ts...> const& inputs,
                                             int thread_idx, char* smem_buf, int stage = -1) {
@@ -317,9 +329,9 @@ struct CollectiveMma<
     auto bs = b.partition_D(sB);
     auto iter = make_coord_iterator(shape<2>(gA));
     int count = size<2>(gA);
-    int warp_idx = canonical_warp_idx_sync();
+    int warp_idx = Prefill ? thread_idx / 32 : canonical_warp_idx_sync();
     CUTLASS_PRAGMA_UNROLL
-    for (int pipe = 0; pipe < 2; ++pipe) {
+    for (int pipe = 0; pipe < (Prefill ? 4 : 2); ++pipe) {
       if (count > 0 && (stage < 0 || pipe == stage)) {
         copy_aiu<SplitAIU>(gmem_tiled_copy_A, ag(_,_,_,*iter), as(_,_,_,pipe),
                            gmem_tiled_copy_B, bg(_,_,_,*iter), bs(_,_,_,pipe), warp_idx);
@@ -395,6 +407,8 @@ struct CollectiveMma<
     Tensor cSFA = get<2, 1>(load_inputs);
     Tensor cSFB = get<3, 1>(load_inputs);
 
+    // Keep the runtime count on masked tiles where it benchmarks faster.
+    if constexpr (FullQ8Prefill) k_tile_count = 1280 / CTA_K;
     int last_stage = k_tile_count % DispatchPolicy::Stages;
     ElementScale * scale_a_smem_ptr = reinterpret_cast<ElementScale*>(tAsA(_,_,_,last_stage).data().get());
     ElementScale * scale_b_smem_ptr = reinterpret_cast<ElementScale*>(tBsB(_,_,_,last_stage).data().get());
@@ -426,7 +440,8 @@ struct CollectiveMma<
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (!initialized || k_pipe >= 2) {
-        if (k_tile_count > 0) {
+        // Preserve the commit order even for stages filled by the previous tile.
+        if (k_tile_count > 0 && !(initialized && (PrefillQ8 || (Prefill && k_pipe == 3)))) {
           copy_aiu<SplitAIU>(
             gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
             gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
@@ -521,16 +536,24 @@ struct CollectiveMma<
 
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
-      // Wait until our first prefetched tile is loaded in
-      cp_async_wait<DispatchPolicy::Stages-1>();
-      __syncthreads();
+      // For steady-state prefill, the preceding tile already waited for stage 0.
+      if (!Prefill || !initialized) {
+        cp_async_wait<DispatchPolicy::Stages-1>();
+        __syncthreads();
+      }
 
       // Prefetch the first rmem from the first k-tile
+#if defined(DG_Q_B_PREFILL) && DG_Q_B_PREFILL_Q8
+      // Issue the weight fragment before the activation fragment.
+      copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
+      copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
+#else
       copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
       copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
+#endif
     }
 
-#if defined(DG_Q_B_UNROLL_K3)
+#if defined(DG_Q_B_PREFILL) || defined(DG_Q_B_UNROLL_K3)
     constexpr bool prefetch_on_drain = CTA_M == 256;
     static_assert(CTA_K == 128 && DispatchPolicy::Stages == 4);
 #else
@@ -549,8 +572,46 @@ struct CollectiveMma<
 
       // Load A, B shmem->regs for k_block+1
       auto k_block_next = (k_block + Int<1>{}) % K_BLOCK_MAX;  // static
-      copy(smem_tiled_copy_A, tCsA_p(_,_,k_block_next), tCrA_copy_view(_,_,k_block_next));
-      copy(smem_tiled_copy_B, tCsB_p(_,_,k_block_next), tCrB_copy_view(_,_,k_block_next));
+#if defined(DG_Q_B_PREFILL) && DG_Q_B_PREFILL_Q8
+      if constexpr (FullQ8Prefill) {
+        static_assert(CTA_M == 256 && CTA_N == 256 && CTA_K == 128);
+        static_assert(sizeof(ElementA) == 1 && sizeof(ElementB) == 1);
+        CUTE_STATIC_ASSERT_V(size<1>(tCrA_copy_view) == Int<4>{});
+        CUTE_STATIC_ASSERT_V(size<1>(tCrB_copy_view) == Int<4>{});
+        CUTE_STATIC_ASSERT_V(size<2>(tCrA_copy_view) == Int<4>{});
+        // TSM addresses use 16-byte units. In this 4x4 warp grid, warps
+        // start 16 rows apart, each fragment advances 64 rows and a
+        // K32 step advances two units. B uses the transposed swizzle.
+        constexpr uint32_t stage_stride = CTA_M * CTA_K / 16;
+        constexpr uint32_t fragment_stride = 64 * CTA_K / 16;
+        // Load the upper A fragments first to stagger their reads with B.
+        // The odd schedule computes the signed warp offset independently
+        // of the base. Combining these expressions changes the HGGC schedule.
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < 4; ++i) {
+          const int tile = i ^ (PairedPrefill ? 2 : 3);
+          const uint32_t start = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(storage.smem_a.data()) / 16);
+          const uint32_t addr = PairedPrefill
+              ? start + (warp_idx & 3) * CTA_K + smem_pipe_read * stage_stride + k_block_next * 2
+              : start + ((warp_idx & 3) * int(CTA_K) + smem_pipe_read * stage_stride + k_block_next * 2);
+          auto* dst = reinterpret_cast<int*>(tCrA_copy_view(_, tile, k_block_next).data());
+          cute::PPU0015_TSM_LD_SWZL_IMPL<ElementA, false, false>{}(dst, addr + tile * fragment_stride, 1, 64, 0);
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int tile = 0; tile < 4; ++tile) {
+          const uint32_t start = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(storage.smem_b.data()) / 16);
+          const uint32_t addr = PairedPrefill
+              ? start + (warp_idx >> 2) * CTA_K + smem_pipe_read * stage_stride + k_block_next * 2
+              : start + ((warp_idx >> 2) * int(CTA_K) + smem_pipe_read * stage_stride + k_block_next * 2);
+          auto* dst = reinterpret_cast<int*>(tCrB_copy_view(_, tile, k_block_next).data());
+          cute::PPU0015_TSM_LD_SWZL_IMPL<ElementB, false, false>{}(dst, addr + tile * fragment_stride, 64, 1, 0);
+        }
+      } else
+#endif
+      {
+        copy(smem_tiled_copy_A, tCsA_p(_,_,k_block_next), tCrA_copy_view(_,_,k_block_next));
+        copy(smem_tiled_copy_B, tCsB_p(_,_,k_block_next), tCrB_copy_view(_,_,k_block_next));
+      }
 
 CUTLASS_PRAGMA_UNROLL
       for (int k_loop = 0; k_loop < K_ATOM_PER_COPY; k_loop++) {
@@ -590,9 +651,12 @@ CUTLASS_PRAGMA_UNROLL
           scaleCopySendDone = true;
         }
         if constexpr (prefetch_on_drain) {
-          // K8 and K9 have finished reading stages 0 and 1 respectively.
-          // Refill each with the next tile after the barrier above.
-          if (k_tile_count <= -2) prefetch_callback(-2 - k_tile_count);
+          // Refill only after the last shared read and its barrier. K7
+          // releases stage 3, K8 and K9 release stages 0 and 1.
+          if (k_tile_count <= (Prefill ? -1 : -2)) {
+            const int stage = -2 - k_tile_count;
+            prefetch_callback(Prefill ? (stage & 3) : stage);
+          }
         }
         cp_async_fence();
 
@@ -605,23 +669,29 @@ CUTLASS_PRAGMA_UNROLL
       }
     };
 
-    for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
-      process_kblock_iterations(k_block);
-    }); // for_each
-
-#if defined(DG_Q_B_UNROLL_K3)
-    // Large Q8 Q-B has nine BK128 iterations after the first tile.
-    #pragma unroll 3
-#else
-    CUTLASS_PRAGMA_NO_UNROLL
-#endif
-    while (k_tile_count > -(DispatchPolicy::Stages)) {
-      // Pipeline the outer products with a static for loop.
-      //
-      // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
-      for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
+    const auto step_k = [&]() {
+      for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
         process_kblock_iterations(k_block);
-      }); // for_each
+      });
+    };
+    step_k();
+    if constexpr (Prefill) {
+      // Q-B has ten BK128 steps. Peel K7-K9 to isolate the next tile's
+      // refills. Paired masked tiles run faster with the existing
+      // BF16 schedule, which peels only K9.
+      constexpr int drain = (FullQ8Prefill || (PrefillQ8 && !PairedPrefill)) ? 7 : 9;
+      #pragma unroll 2
+      for (int k = 1; k < drain; ++k) step_k();
+      #pragma unroll
+      for (int k = drain; k < 10; ++k) step_k();
+    } else {
+#if defined(DG_Q_B_UNROLL_K3)
+      #pragma unroll 3
+#else
+      CUTLASS_PRAGMA_NO_UNROLL
+#endif
+      while (k_tile_count > -DispatchPolicy::Stages)
+        step_k();
     }
 
     // For the Q-B drain path the wait<2> and barrier at K9 already cover
@@ -643,18 +713,33 @@ CUTLASS_PRAGMA_UNROLL
     copy(smem_tiled_copy_ScaleB, tCsSB_p(_,Int<0>{},_), tCrSB_copy_view(_,Int<0>{},_));
 
     // dequantize
+#if defined(DG_Q_B_PREFILL) && DG_Q_B_PREFILL_Q8
+    // Traverse all M and N fragments of one component before advancing to the next.
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < cute::size<0>(accum); ++i) {
+      CUTLASS_PRAGMA_UNROLL
+      for (int n = 0; n < cute::size<2>(accum); ++n) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int m = 0; m < cute::size<1>(accum); ++m) {
+#else
     CUTLASS_PRAGMA_UNROLL
     for (int n = 0; n < cute::size<2>(accum); ++n) {
       CUTLASS_PRAGMA_UNROLL
       for (int m = 0; m < cute::size<1>(accum); ++m) {
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < cute::size<0>(accum); ++i) {
+#endif
           accum(i,m,n) = mma_acc(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
         }
       }
     }
 
+    // K8 and K9 committed the next tile's stages 0 and 1. Wait for 0
+    // before the scale-read barrier, leaving 1 in flight. Stage 2 can now
+    // overlap the FP8 epilogue. Its commit stays in the next prologue.
+    if constexpr (Prefill) cp_async_wait<1>();
     __syncthreads();
+    if constexpr (PrefillQ8) prefetch_callback(2);
     // if(thread0()) {
     //   printf("    mainloop with a8w8, mma_acc[0] = %.4f, tCrSA[0] = %.8f, accum[0] = %.8f\n",
     //     (float)mma_acc[0], tCrSA(0,0,0), accum[0]);
@@ -891,9 +976,10 @@ public:
           static_assert(std::is_empty_v<typename CollectiveEpilogue::SharedStorage>,
                         "Q_B prefetch requires an epilogue without shared storage");
           // K1280 has ten K tiles, so scales occupy stage 2. Fetch the next
-          // coordinate once even when stages 0 and 1 are issued separately.
+          // coordinate once on the first refill of the next tile.
           if (overlap_next) {
-            if (stage <= 0) prefetched = deep_scheduler.fetch_next_work(next_m, next_n);
+            if (CollectiveMainloop::Prefill ? stage == 3 : stage <= 0)
+              prefetched = deep_scheduler.fetch_next_work(next_m, next_n);
             work_valid = prefetched;
             if (prefetched) {
               auto next_coord = make_coord(next_m, next_n, _, l_coord);

@@ -39,6 +39,7 @@ public:
         int tail_factor;
         bool full_rows;
         bool short_tail;
+        int prefill_alignment;  // 0 for the existing plan, otherwise guaranteed M tiles per group.
 
         bool unroll_k() const {
             const auto m = cute::get<0>(kernel_params.problem_shape);
@@ -61,7 +62,8 @@ public:
         return std::tuple_cat(Base::compile_key(args.base),
                               std::make_tuple(args.native_q8, args.packet_store, args.prefetch_next,
                                               args.split_index, args.tail_factor, args.full_rows,
-                                              args.unroll_k(), args.vector_rope(), args.single_tile(), args.short_tail));
+                                              args.unroll_k(), args.vector_rope(), args.single_tile(), args.short_tail,
+                                              args.prefill_alignment));
     }
 
     static std::string generate_impl(const Args& args) {
@@ -81,8 +83,16 @@ public:
             args.native_q8 ? "true" : "false", args.packet_store ? "true" : "false",
             args.split_index ? "true" : "false", (args.full_rows || args.short_tail) ? "true" : "false",
             args.vector_rope() ? "true" : "false", args.single_tile() ? "true" : "false"));
-        if (args.unroll_k())
+        if (args.prefill_alignment) {
+            // Short tails run separately. Only 129..255 remaining rows
+            // require predication in the 256-row FP8 mainloop.
+            const bool masked_q8 = args.native_q8 && !args.full_rows && !args.short_tail;
+            code.insert(0, fmt::format("#define DG_Q_B_PREFILL {}\n#define DG_Q_B_PREFILL_Q8 {}\n"
+                                       "#define DG_Q_B_MASKED_Q8 {}\n",
+                                       args.prefill_alignment, int(args.native_q8), int(masked_q8)));
+        } else if (args.unroll_k()) {
             code.insert(0, "#define DG_Q_B_UNROLL_K3 1\n");
+        }
         return code;
     }
 
@@ -186,6 +196,14 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
     const bool use_prefetch_next =
         packet && (m >= 192 || partial_q8) && bm == 256 && bn == 256 && bk == 128 &&
         wm == 64 && wn == 64 && stages == 4;
+    // The full-tile scheduler excludes the last short Q8 tile. Key the JIT
+    // by the guaranteed M grouping, so different lengths can reuse one kernel.
+    int prefill_alignment = 0;
+    if (tuned && !configs && !split_index && num_sms == 39 && use_prefetch_next &&
+        m >= 2048 && (!native_q8 || aligned_q8)) {
+        const int rows = short_tail ? m / bm : ceil_div(m, bm);
+        prefill_alignment = rows % 2 == 0 ? 2 : 1;
+    }
     Runtime::Args args{
         base,
         {get_grid_shape(ns), dim3((bm / wm) * (bn / wn) * 32), std::get<0>(smem)},
@@ -197,7 +215,7 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
         native_q8, packet,
         use_prefetch_next,
         split_index,
-        tail_factor, use_prefetch_next && full_q8, short_tail};
+        tail_factor, use_prefetch_next && full_q8, short_tail, prefill_alignment};
     const auto& runtime = compiler->build_cached<Runtime>(name, args);
     if (is_compile_only())
         return;

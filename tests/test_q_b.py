@@ -36,7 +36,11 @@ def check_outputs(weights, m, configs=None):
         a.view(torch.uint8)[0].zero_()
     reference = torch.empty(m, 32768, device='cuda', dtype=torch.bfloat16)
     raw = torch.empty_like(reference)
-    native = torch.empty_like(reference, dtype=torch.float8_e4m3fn)
+    # Keep a guard row immediately after the last valid FP8 packet.
+    storage = torch.empty(m + 1, 32768, device='cuda', dtype=torch.float8_e4m3fn)
+    native = storage[:m]
+    guard = storage[-1].view(torch.uint8)
+    guard.fill_(0xA5)
     positions = (torch.arange(m, device='cuda') % 4).int()
     angle = torch.arange(128, device='cuda').float().view(4, 32) * .013
     cache = torch.cat((angle.cos(), angle.sin()), -1).contiguous()
@@ -52,7 +56,7 @@ def check_outputs(weights, m, configs=None):
     assert torch.equal(raw.view(torch.int16), reference.view(torch.int16))
     if not m:
         return
-    if m in (49, 65, 128, 129, 255, 256, 257, 385, 512, 513, 640, 641, 1024, 1025):
+    if m in (49, 65, 128, 129, 255, 256, 257, 385, 512, 513, 640, 641, 1024, 1025, 2049):
         # An offset view is contiguous but cannot use float4 RoPE loads.
         shifted = cache.new_empty(cache.numel() + 1)[1:].view_as(cache).copy_(cache)
         other = torch.empty_like(native)
@@ -61,6 +65,7 @@ def check_outputs(weights, m, configs=None):
     # Covers both ends of large M without a multi-GB CPU reference allocation.
     rows = torch.tensor(sorted(set(range(min(m, 8))) | set(range(max(0, m - 8), m))), device='cuda')
     def check_native():
+        assert (guard == 0xA5).all()
         expected = rope_reference(reference.index_select(0, rows), positions.index_select(0, rows), cache)
         actual = native.view(torch.uint8).index_select(0, rows).cpu()
         assert torch.equal(actual, expected.view(torch.uint8))
@@ -69,6 +74,7 @@ def check_outputs(weights, m, configs=None):
     with torch.cuda.graph(graph):
         candidate()
     a.copy_((-a.float()).to(a.dtype))
+    positions.add_(1).remainder_(cache.size(0))
     original(); graph.replay(); torch.cuda.synchronize()
     assert torch.equal(raw.view(torch.int16), reference.view(torch.int16))
     check_native()
@@ -81,8 +87,9 @@ class TestQB(unittest.TestCase):
         cls.weights = make_weights()
 
     def test_outputs_and_graph_reuse(self):
+        # Cover both M groupings with full, short and masked prefill tails.
         for m in [0, 1, 17, 48, 49, 64, 65, 96, 97, 128, 129, 255, 257, 384, 385, 512,
-                  513, 640, 641, 1024, 1025, 1537, 8192]:
+                  513, 640, 641, 1024, 1025, 1537, 2047, 2048, 2049, 2176, 2177, 2304, 2305, 2433, 8192]:
             with self.subTest(m=m):
                 check_outputs(self.weights, m)
 
@@ -90,7 +97,7 @@ class TestQB(unittest.TestCase):
         sms = torch.cuda.get_device_properties(0).multi_processor_count
         config = (sms, 256, 256, 128, 64, 64, 4, (262144, 128, 0))
         # Switch between full and masked rows with the same S4 geometry.
-        for m in [512, 256, 257, 768, 1024, 1025, 512]:
+        for m in [512, 256, 257, 768, 1024, 1025, 2048, 512]:
             with self.subTest(m=m):
                 check_outputs(self.weights, m, config)
 

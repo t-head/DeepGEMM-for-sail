@@ -26,9 +26,17 @@ struct FullRoundsScheduler : Scheduler {
             return;
         }
         // Main Q spans exactly 128 N tiles. Pair adjacent M tiles for B
-        // reuse at small M, leaving an odd final row in linear order.
+        // reuse, leaving an odd final row in linear order.
         constexpr uint32_t cols = 32768 / Scheduler::BLOCK_N;
         const uint32_t row = id / cols;
+#if defined(DG_Q_B_PREFILL)
+        // With an odd number of full Q8 tiles along M, only the last one
+        // is unpaired. Select between two column indices, avoiding a variable shift.
+        constexpr bool odd_q8 = DG_Q_B_PREFILL == 1 && Output::kNativeQ8 && Output::kFullRows;
+        const bool paired = DG_Q_B_PREFILL == 2 ||
+            (odd_q8 ? row + 1u != rows : (row | 1u) < rows);
+#else
+        constexpr bool odd_q8 = false;
         if constexpr (Output::kVectorRope && !Output::kSingleTile) {
             if (rows == 2) {
                 // The first 22 of 39 workers have a seventh tile. Pair M
@@ -40,8 +48,13 @@ struct FullRoundsScheduler : Scheduler {
             }
         }
         const bool paired = (row | 1u) < rows && (!Output::kFullRows || rows < 8);
+#endif
         m = paired ? ((row & ~1u) | (id & 1u)) : row;
-        n = (id >> int(paired)) % cols;
+        n = odd_q8 ? (paired ? id / 2 : id) : (id >> int(paired)) % cols;
+#if defined(DG_Q_B_PREFILL)
+        // Keep the 16 RoPE columns clear of short waves on the 39-CU grid.
+        n = (n + cols - (Output::kNativeQ8 ? 104 : 39)) % cols;
+#else
         if constexpr (Output::kFullRows || Output::kVectorRope) {
             // Rotate the 16 RoPE columns off the split tail on 39 CUs.
             // At M=1024 the second pair skips the 5*2 tail workers.
@@ -50,6 +63,7 @@ struct FullRoundsScheduler : Scheduler {
                 n = (n + cols - shift) % cols;
             }
         }
+#endif
     }
 
     CUTLASS_DEVICE bool fetch_next_work(uint32_t& m, uint32_t& n) {

@@ -14,9 +14,24 @@ CUTLASS_HOST_DEVICE constexpr int projected_column(int column) {
            ((column & 0xc0) >> 4) | ((column & 8) >> 2) | (column & 1);
 }
 
+CUTLASS_DEVICE float2 round_bf16(float a, float b) {
+#if defined(DG_Q_B_PREFILL)
+    // Packing zero into the low lane leaves the rounded BF16 in the
+    // high half of an FP32 word, avoiding a shift and mask per pair.
+    auto round_one = [](float x) {
+        auto pair = DG_FLOATS2BF162_RN(0.f, x);
+        float out;
+        __builtin_memcpy(&out, &pair, sizeof(out));
+        return out;
+    };
+    return {round_one(a), round_one(b)};
+#else
+    return DG_BF1622FLOAT2(DG_FLOATS2BF162_RN(a, b));
+#endif
+}
+
 CUTLASS_DEVICE float2 rotate_bf16(float a, float b, float cs, float sn) {
-    return DG_BF1622FLOAT2(DG_FLOATS2BF162_RN(
-        fmaf(a, cs, -b * sn), fmaf(a, sn, b * cs)));
+    return round_bf16(fmaf(a, cs, -b * sn), fmaf(a, sn, b * cs));
 }
 
 CUTLASS_DEVICE float2 rotate_bf16(float a, float b, const float* rope, int pair) {
@@ -39,6 +54,13 @@ template<bool NativeQ8, bool PacketStore, int BlockM, int BlockN, bool SplitInde
          bool FullRows = false, bool VectorRope = false, bool SingleTile = false>
 class Epilogue {
 public:
+#if defined(DG_Q_B_PREFILL)
+    static constexpr bool kPrefillQ8 = DG_Q_B_PREFILL_Q8;
+    static constexpr bool kMaskedPrefill = DG_Q_B_MASKED_Q8;
+#else
+    static constexpr bool kPrefillQ8 = false;
+    static constexpr bool kMaskedPrefill = false;
+#endif
     static_assert(!SplitIndex || 32768 % BlockN == 0);
     static constexpr bool kNativeQ8 = NativeQ8;
     static constexpr bool kSplitIndex = SplitIndex;
@@ -76,10 +98,17 @@ public:
         }
         if constexpr (PacketStore) {
             static_assert(BlockN == 256, "Q_B packet store requires N256");
-            if (NativeQ8 && get<1>(block) * BlockN >= 28672)
+            // The masked prefill variant only needs row checks on the final M tile.
+            const bool full_tile = kMaskedPrefill && BlockM == 256 && get<0>(residue) >= BlockM;
+            if (NativeQ8 && get<1>(block) * BlockN >= 28672) {
+                if (full_tile)
+                    return packet<true, true>(problem, shape, block, accum, mma, residue, tid);
                 packet<true>(problem, shape, block, accum, mma, residue, tid);
-            else
+            } else {
+                if (full_tile)
+                    return packet<false, true>(problem, shape, block, accum, mma, residue, tid);
                 packet<false>(problem, shape, block, accum, mma, residue, tid);
+            }
         } else {
             scatter(problem, shape, block, accum, mma, residue, tid);
         }
@@ -118,7 +147,7 @@ private:
         }
     }
 
-    template<bool Rope, class Problem, class Block, class Coord, class Engine,
+    template<bool Rope, bool AllRows = FullRows, class Problem, class Block, class Coord, class Engine,
              class Layout, class Mma, class Residue>
     CUTLASS_DEVICE void packet(Problem problem, Block block_shape, Coord block,
         Tensor<Engine, Layout> const& accum, Mma mma, Residue residue, int tid) {
@@ -127,6 +156,12 @@ private:
         static_assert(size<2>(c) == 4 && size<2>(shape<0>(c)) == 2,
                       "Q_B packet weight layout requires WN64 with four N fragments");
         auto [bm, bn, bk, bl] = block;
+        // The masked 256-row specialization has 129..255 live rows on its final tile.
+        // Each M fragment spans 64 rows, so the first two are always valid.
+        // Split tiles use a smaller BlockM and still check every row.
+        const auto valid_row = [&](int wm, int row) {
+            return AllRows || (kMaskedPrefill && BlockM == 256 && wm < 2) || row < get<0>(residue);
+        };
         // The first row of every scheduled tile is valid. Masked lanes can
         // read that position early, but never store an out-of-range packet.
         constexpr bool preload_positions = FullRows || (VectorRope && !SingleTile);
@@ -137,18 +172,34 @@ private:
                 CUTLASS_PRAGMA_UNROLL
                 for (int mm = 0; mm < size<1>(shape<0>(c)); ++mm) {
                     int r = get<0>(c(make_coord(Int<0>{}, mm, Int<0>{}), wm, Int<0>{}));
-                    positions[wm][mm] = p.positions[bm * BlockM + (FullRows || r < get<0>(residue) ? r : 0)];
+                    positions[wm][mm] = p.positions[bm * BlockM + (valid_row(wm, r) ? r : 0)];
                 }
             }
         }
+        // For complete RoPE tiles, keep the first packet of each M fragment
+        // until the second is ready. This overlaps table reads with stores.
+        constexpr bool defer_stores = kPrefillQ8 && Rope && AllRows;
+        constexpr int fragments = size<1>(c);
+        uint4 pending[fragments];
+        uint4* target[fragments];
+#if defined(DG_Q_B_PREFILL)
+        // Walk all warp fragments for each row within the MMA atom.
+        CUTLASS_PRAGMA_UNROLL
+        for (int mm = 0; mm < size<1>(shape<0>(c)); ++mm) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int wm = 0; wm < size<1>(c); ++wm) {
+#else
         CUTLASS_PRAGMA_UNROLL
         for (int wm = 0; wm < size<1>(c); ++wm) {
             CUTLASS_PRAGMA_UNROLL
             for (int mm = 0; mm < size<1>(shape<0>(c)); ++mm) {
+#endif
                 int local_row = get<0>(c(make_coord(Int<0>{}, mm, Int<0>{}), wm, Int<0>{}));
-                if (FullRows || local_row < get<0>(residue)) {
+                if (valid_row(wm, local_row)) {
                     int row = local_row + bm * BlockM;
-                    int column = projected_column(get<1>(c(make_coord(Int<0>{}, mm, Int<0>{}), wm, Int<0>{})) + bn * BlockN);
+                    const int local_col = get<1>(c(make_coord(Int<0>{}, mm, Int<0>{}), wm, Int<0>{}));
+                    const int column = kPrefillQ8 ? projected_column(local_col) + bn * BlockN
+                                                  : projected_column(local_col + bn * BlockN);
                     uint4 q8, bf16_low, bf16_high;
                     float4 cosines[2], sines[2];
                     if constexpr (Rope && VectorRope) {
@@ -158,12 +209,16 @@ private:
                         const int first = ((column / 1024) * 16 - 448) / 2;
                         CUTLASS_PRAGMA_UNROLL
                         for (int i = 0; i < 2; ++i) {
-                            cosines[i] = *reinterpret_cast<const float4*>(angles + first + 4 * i);
-                            sines[i] = *reinterpret_cast<const float4*>(angles + first + 4 * i + 32);
+                            const auto* cs = reinterpret_cast<const float4*>(angles + first + 4 * i);
+                            const auto* sn = reinterpret_cast<const float4*>(angles + first + 4 * i + 32);
+                            // Only the masked FP8 store path also uses a read-only sine load.
+                            cosines[i] = kPrefillQ8 ? __ldg(cs) : *cs;
+                            sines[i] = kMaskedPrefill && !AllRows ? __ldg(sn) : *sn;
                         }
                     }
                     CUTLASS_PRAGMA_UNROLL
-                    for (int wn = 0; wn < 4; ++wn) {
+                    for (int f = 0; f < 4; ++f) {
+                        const int wn = kPrefillQ8 ? 3 - f : f;
                         auto in0 = *reinterpret_cast<cutlass::Array<float, 2> const*>(
                             accum(make_coord(_, mm, Int<0>{}), wm, wn).data());
                         auto in1 = *reinterpret_cast<cutlass::Array<float, 2> const*>(
@@ -176,8 +231,13 @@ private:
                             words[(wn & 1) * 2] = *reinterpret_cast<uint32_t*>(bf0.data());
                             words[(wn & 1) * 2 + 1] = *reinterpret_cast<uint32_t*>(bf1.data());
                         } else {
+#if defined(DG_Q_B_PREFILL)
+                            auto a = round_bf16(in0[0], in0[1]);
+                            auto b = round_bf16(in1[0], in1[1]);
+#else
                             float2 a{float(bf0[0]), float(bf0[1])};
                             float2 b{float(bf1[0]), float(bf1[1])};
+#endif
                             if constexpr (Rope && VectorRope) {
                                 const auto cs = cosines[wn / 2], sn = sines[wn / 2];
                                 a = rotate_bf16(a.x, a.y, wn & 1 ? cs.z : cs.x, wn & 1 ? sn.z : sn.x);
@@ -194,13 +254,24 @@ private:
                     }
                     auto output = reinterpret_cast<uint4*>(p.ptr_D + int64_t(row) * 32768 + column);
                     if constexpr (NativeQ8) {
-                        output[0] = q8;
+                        if constexpr (defer_stores) {
+                            if (mm) *target[wm] = pending[wm];
+                            target[wm] = output;
+                            pending[wm] = q8;
+                        } else {
+                            output[0] = q8;
+                        }
                     } else {
                         output[0] = bf16_low;
                         output[1] = bf16_high;
                     }
                 }
             }
+        }
+        if constexpr (defer_stores) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int wm = 0; wm < fragments; ++wm)
+                *target[wm] = pending[wm];
         }
     }
 
