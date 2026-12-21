@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef DG_MEGAMOE_L1_REGISTER_QUANT
+#define DG_MEGAMOE_L1_REGISTER_QUANT 0
+#endif
+
 #include <cutlass/cutlass.h>
 #include <cutlass/gemm/dispatch_policy.hpp>
 #include <cutlass/epilogue/collective/detail.hpp>
@@ -35,7 +39,8 @@ template <
       kEpilogueVariant == deep_gemm::EpilogueType::SiluAndMulStepPostQuantFp4
           ? deep_gemm::GatedActivation::SwiGLUStep : deep_gemm::GatedActivation::SwiGLU,
       kApplySwigluLimit>,
-  int StaticN = 0
+  int StaticN = 0,
+  bool RegisterQuant = (DG_MEGAMOE_L1_REGISTER_QUANT != 0)
 >
 class EpilogueSiluAndMulPostQuant: public DefaultEpilogueNoTsm<StrideC_, StrideD_, ThreadEpilogueOp_, EpilogueSchedule_, IsAlignedN>{
 public:
@@ -210,7 +215,7 @@ public:
     // ((WARP_ITER_M_NUM, WARP_ON_M, (2, 8)), (WARP_ITER_N_NUM, WARP_ON_N, (2, 4))), RowMajor with padding in row
     constexpr int BlockNAct = BlockN / 2; // Row length for silu_and_mul
 
-#if DG_MEGAMOE_L1_REGISTER_QUANT
+    if constexpr (RegisterQuant) {
     // Requires contiguous 64-column N ownership in the L1 MMA and SFB loads.
     // One quartet of lanes now covers one complete 32-value MXFP4 group.
     static_assert(!IsNBoundary && (BlockN == 64 || BlockN == 256) && kOutElemsPerByte == 4);
@@ -280,8 +285,7 @@ public:
         }
       });
     });
-    return;
-#endif
+    } else {
     constexpr int act_layout_stride_mma_n = 4;  // across 4 threads T0/T1/T2/T3
     constexpr int act_layout_stride_warp_n = 8; // 8 values in each warp row
     constexpr int act_layout_stride_warp_iter_n = WARP_ON_N * act_layout_stride_warp_n; // across tiled_mma_m
@@ -478,6 +482,7 @@ public:
       smem_act_tensor_ptr_iter += quant_layout_stride_warp_iter_m;
       gD_ptr_iter += out_quant_layout_stride_warp_iter_m;
       scale_row += WARP_NUM;
+    }
     }
   }
 

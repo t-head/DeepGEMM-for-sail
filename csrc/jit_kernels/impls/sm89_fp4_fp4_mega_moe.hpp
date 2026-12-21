@@ -361,6 +361,9 @@ struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime<Ranks, SharedSeed
         const auto& d = a.down.launch_info;
         const auto r = select_reduce_config(a.down.tokens, d.n,
                                             a.launch_args.block_dim.x, t.num_sms);
+        const bool up_register_quant = get_env<int>("DG_MEGAMOE_FP4_DECODE_REG_QUANT", 1) != 0 &&
+            t.n % 128 == 0 && t.n % t.block_n == 0 &&
+            t.block_n == 256 && t.warp_n == 64 && t.block_k == 64;
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE 1
 #define DG_MEGAMOE_FP4_DECODE 1
@@ -368,13 +371,13 @@ struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime<Ranks, SharedSeed
 static void __instantiate_kernel() {{
     auto ptr = &deep_gemm::sm89_fp4_mega_moe_decode<{}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}>;
+        {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}>;
 }}
 )", t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
             t.block_m, t.block_n, t.block_k, t.warp_m, t.warp_n, t.num_stages,
             t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads,
             d.block_n, d.warp_n, d.num_stages, static_cast<int>(t.routes),
-            SharedSeed ? "true" : "false");
+            SharedSeed ? "true" : "false", up_register_quant ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& a) {
@@ -463,6 +466,7 @@ static void sm89_fp4_fp4_mega_moe(
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
     const bool l2_split_sync = (phase == 4 || phase == 8) || split_sync;
     const bool wide_offsets = int64_t(num_topk) * num_max_tokens_per_rank * l2_weights.size(1) > UINT32_MAX;
+    const int decode_bm = fp4_decode_bm();
     std::string fallback;
     if (!get_env<int>("DG_MEGAMOE_FP4_DECODE", 0))
         fallback = "DG_MEGAMOE_FP4_DECODE is disabled";
@@ -498,13 +502,15 @@ static void sm89_fp4_fp4_mega_moe(
         fallback = "output is not 16-byte aligned";
     else if (shared_output != nullptr && !is_bf16x8_aligned(shared_output->data_ptr()))
         fallback = "shared output is not 16-byte aligned";
-    else if (!mega_buffer.fits_decode_metadata(config.l1.block_m <= 32 ? 32 : 64))
+    else if (!mega_buffer.fits_decode_metadata(decode_bm))
         fallback = "decode completion metadata does not fit the block table";
     const bool decode = fallback.empty();
     fp4_decode_status() = decode ? "hit" : ("fallback: " + fallback);
     Stage1RoutePolicy routes = Stage1RoutePolicy::PerToken;
-    if (decode)
+    if (decode) {
         std::tie(config, routes) = get_fp4_decode_config(config, l1_weights.size(2));
+        l2_config = config.l2;
+    }
     const auto& l1_config = config.l1;
 
     auto scheduler = make_mega_moe_scheduler<uint16_t>(mega_buffer, base, num_ranks * num_max_tokens_per_rank);
