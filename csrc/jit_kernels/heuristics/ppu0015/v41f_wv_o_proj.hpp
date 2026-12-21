@@ -59,13 +59,16 @@ inline ProjectionPlan select_plan(int m, int cus, bool enable_tuning) {
     const bool o_192rows = tuned && m > 2176 && m <= 2304;
     const bool group_o_columns = tuned && m > 3888 && m <= 3936;
     const bool wide_o_group = tuned && m >= 8064 && m <= 8448;
-    const bool packed_amax = full_o_wave && m >= 480 && m <= 512;
+    const bool extended_quant = enable_tuning && extended;
+    const bool packed_amax = extended_quant ||
+        (full_o_wave && ((m >= 480 && m <= 512) || (m >= 4032 && m <= 4096)));
     // With enough rows, a full warp per row improves the quantization
     // phase on the 512-thread tiles that split the Wv tail.
     const bool warp_quant = packed_amax || wide_o_group ||
         (full_o_wave && ((m >= 960 && m <= 1024) || (m >= 4032 && m <= 4096)));
     // Eight quantization rows per CTA cover this M range in one pass.
-    const int quant_row_threads = single_wv_row_tile ? 64 : (warp_quant ? 32 : 128);
+    // Wide extended tiles quantize one row per warp with packed BF16 amax.
+    const int quant_row_threads = extended_quant ? 32 : (single_wv_row_tile ? 64 : (warp_quant ? 32 : 128));
     const bool split_o_tail = (m > 1280 && m <= 1344) ||
                               (m > 1792 && !row_fringe && !o_192rows && !group_o_columns);
     const bool split_wv_tail = (m > 768 && m <= 1024) || (full_o_wave && m > 512 && m <= 768) ||

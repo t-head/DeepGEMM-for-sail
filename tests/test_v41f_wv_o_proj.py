@@ -145,6 +145,26 @@ def test_v41f_wv_o_proj_m160():
             check_projection(160, graph=True)
 
 
+@_test_filter(lambda: is_ppu1v5_device())
+def test_v41f_wv_o_proj_boundaries():
+    for general in ("0", "1"):
+        torch.manual_seed(0)
+        with patch.dict(os.environ, {"DG_V41F_WV_O_GENERAL": general}):
+            for m in (4031, 4032, 4096, 4160, 4161, 8192, 16384):
+                check_projection(m)
+
+
+@_test_filter(lambda: is_ppu1v5_device())
+def test_v41f_wv_o_proj_boundaries_graph():
+    for general in ("0", "1"):
+        torch.manual_seed(0)
+        with patch.dict(os.environ, {"DG_V41F_WV_O_GENERAL": general}):
+            for m in (4096, 4161, 16384):
+                check_projection(m, graph=True)
+
+
 if __name__ == "__main__":
     test_v41f_wv_o_proj()
     test_v41f_wv_o_proj_m160()
+    test_v41f_wv_o_proj_boundaries()
+    test_v41f_wv_o_proj_boundaries_graph()
