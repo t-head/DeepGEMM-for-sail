@@ -1098,5 +1098,75 @@ inline MegaGateConfig get_ppu0010_mega_gate_config(int tokens, int hidden, int e
                              layout.allow_split_full_scores, layout.deterministic);
 }
 
+struct MegaGateTwoPassConfig {
+    static constexpr int block_m = 192, block_k = 64, warp_m = 48, p1_threads = 512;
+    bool enabled = false;
+    int block_n = 192, warp_n = 48;
+    int stages = 4, num_split_k = 1, smem_size = 0, p1_grid = 0, p2_warps = 8;
+};
+
+inline MegaGateTwoPassConfig try_get_ppu0015_twopass_config(
+        int tokens, int hidden, int experts, int num_sms, int physical_num_sms, int topk,
+        bool single_producer, const mega_gate_layout::KernelArgs& a,
+        mega_gate_layout::ScoreFunc score, bool round_logits_to_bf16) {
+    MegaGateTwoPassConfig cfg{};
+    const bool deterministic = heuristics_runtime->get_deterministic_algorithms() || single_producer;
+    // Pass-2 launches a full-grid warp-per-token kernel; stay on 1-pass under restricted CU budgets.
+    if (deterministic || a.image_token_mask || a.fix_routing_mask || a.force_random ||
+        a.routing.num_shared_experts != 0 || num_sms != physical_num_sms || num_sms < 36 ||
+        hidden % 128 != 0 || topk < 1 || topk > 16 || tokens < 448 || tokens > 1024 ||
+        (round_logits_to_bf16 && score != mega_gate_layout::kSoftmaxScore))
+        return cfg;
+
+    // Select Pass-1 N-tile for deep-H, wide-E medium/large-batch decode shapes where decoupling
+    // 30..36-CTA Pass-1 GEMM from full-chip 39-CU warp-level Pass-2 beats cooperative 1-pass.
+    int bn = 0;
+    if (score == mega_gate_layout::kSqrtSoftplusScore) {
+        if (experts == 384 && a.bias && hidden >= 4096)
+            bn = 192;
+    } else if (score == mega_gate_layout::kSigmoidScore) {
+        if (experts == 256 && hidden >= 7168 && tokens >= 480 && tokens <= 512)
+            bn = 128;
+        else if (experts == 384 && ((hidden >= 7168 && tokens >= 768) ||
+                                    (hidden >= 5120 && tokens > 768)))
+            bn = 192;
+    } else if (score == mega_gate_layout::kSoftmaxScore) {
+        if (experts == 768 && hidden >= 7168)
+            bn = 256;
+    }
+    if (bn == 0)
+        return cfg;
+
+    const auto& hw = PpuHwParams::instance();
+    const int m_tiles = ceil_div(tokens, cfg.block_m);
+    const int groups = experts / bn;
+    const int sk = std::min(6, num_sms / (m_tiles * groups));
+    if (sk < 2 || cfg.p1_threads > hw.max_threads_per_cta)
+        return cfg;
+
+    const int split_k_len = ceil_div(hidden / cfg.block_k, sk) * cfg.block_k;
+    int st = 4;
+    int smem = std::get<0>(deep_gemm_bf16_common::get_smem_config(st, split_k_len, cfg.block_m, bn, cfg.block_k));
+    while (st > 2 && smem > hw.tsm_per_cu)
+        smem = std::get<0>(deep_gemm_bf16_common::get_smem_config(--st, split_k_len, cfg.block_m, bn, cfg.block_k));
+    if (smem > hw.tsm_per_cu)
+        return cfg;
+
+    cfg.enabled = true;
+    cfg.block_n = bn; cfg.warp_n = bn / 4;
+    cfg.stages = st; cfg.num_split_k = sk; cfg.smem_size = smem; cfg.p1_grid = m_tiles * groups * sk;
+    cfg.p2_warps = tokens <= 576 ? 4 : 8;
+    if (get_env<int>("DG_PRINT_CONFIGS", 0)) {
+        const char* sc_name = score == mega_gate_layout::kSigmoidScore ? "sigmoid" :
+                              score == mega_gate_layout::kSoftmaxScore ? "softmax" : "sqrtsp";
+        print_mega_gate_config_once(fmt::format(
+            "MegaGateConfig(tokens={}, hidden={}, experts={}, topk={}, deterministic=0): "
+            "MegaGateTwoPass(tile={}x{}x{}, warp={}x{}, stages={}, split_k={}, threads={}, smem={}, sms={}, p2=1W{}, score={})",
+            tokens, hidden, experts, topk, cfg.block_m, cfg.block_n, cfg.block_k, cfg.warp_m, cfg.warp_n,
+            cfg.stages, cfg.num_split_k, cfg.p1_threads, cfg.smem_size, cfg.p1_grid, cfg.p2_warps, sc_name));
+    }
+    return cfg;
+}
+
 } // namespace mega_gate
 } // namespace deep_gemm

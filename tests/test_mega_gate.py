@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -214,15 +215,142 @@ def check_correctness(inputs: dict[str, Any], outputs: dict[str, torch.Tensor | 
                       use_shared_as_routed: bool = False,
                       num_topk: int = NUM_TOPK,
                       num_shared_experts: int = NUM_SHARED_EXPERTS,
-                      num_repeats: int = 10) -> float:
+                      num_repeats: int = 10,
+                      scoring_func: str = 'sqrtsoftplus',
+                      round_logits_to_bf16: bool = False) -> float:
     logits = run_reference_gemm(inputs)
-    run_mega_gate(inputs, outputs, use_shared_as_routed, num_topk=num_topk, num_shared_experts=num_shared_experts)
-    weight_diff = check_topk_weights(inputs, outputs, logits, inputs['mask'], num_topk=num_topk)
+    run_mega_gate(inputs, outputs, use_shared_as_routed, num_topk=num_topk,
+                  num_shared_experts=num_shared_experts, scoring_func=scoring_func,
+                  round_logits_to_bf16=round_logits_to_bf16)
+    if round_logits_to_bf16:
+        # Validate Top-K selection and per-row weights across ALL active rows under the BF16 rounding
+        # envelope [logits - eps, logits + eps], and enforce strict <1e-11 weight accuracy on rows
+        # whose selected logits are rounding-stable.
+        active = (inputs['mask'] if inputs['mask'] is not None
+                  else torch.ones((logits.shape[0],), dtype=torch.bool, device='cuda'))
+        logical = outputs['unmapped_topk_idx']
+        if logical is None:
+            logical = outputs['topk_idx'][:, :num_topk]
+            pmap = inputs['to_physical_map']
+            if pmap is not None:
+                logical = torch.where(logical < pmap.shape[0], logical, logical - pmap.shape[0])
+        if (~active).any():
+            assert torch.all(outputs['topk_idx'][~active] == -1).item()
+            assert torch.all(outputs['topk_weights'][~active] == 0).item()
+            if outputs['unmapped_topk_idx'] is not None:
+                assert torch.all(outputs['unmapped_topk_idx'][~active] == -1).item()
+
+        weight_diff = 0.0
+        if active.any():
+            act_idx = logical[active]
+            assert torch.all((act_idx >= 0) & (act_idx < logits.shape[1])).item()
+            sorted_idx = act_idx.sort(dim=1).values
+            assert torch.all(sorted_idx[:, 1:] != sorted_idx[:, :-1]).item()
+
+            eps = 2e-5 + 1e-5 * logits.abs()
+            bf16_logits = logits.bfloat16().float()
+            bf16_lo = (logits - eps).bfloat16().float()
+            bf16_hi = (logits + eps).bfloat16().float()
+            lo = bf16_lo[active].double()
+            hi = bf16_hi[active].double()
+            use_unbiased = scoring_func == 'softmax' and inputs['bias'] is None and inputs['image_token_mask'] is None
+
+            if use_unbiased:
+                rank_lo, rank_hi = lo, hi
+                full_ref = bf16_logits[active].gather(1, act_idx).softmax(dim=-1) * ROUTED_SCALING_FACTOR
+            else:
+                bias = (inputs['bias'] if inputs['bias'] is not None
+                        else torch.zeros((logits.shape[1],), dtype=torch.float32, device='cuda'))
+                if inputs['image_token_mask'] is not None:
+                    bias = torch.where(inputs['image_token_mask'][:, None], inputs['image_bias'], bias)[active]
+                row_max = hi.amax(dim=-1, keepdim=True)
+                exp_lo = (lo - row_max).exp()
+                exp_hi = (hi - row_max).exp()
+                sum_lo = exp_lo.sum(dim=-1, keepdim=True)
+                sum_hi = exp_hi.sum(dim=-1, keepdim=True)
+                # Componentwise sharp softmax bounds over [lo, hi]:
+                # min_i at (lo_i, hi_{-i}), max_i at (hi_i, lo_{-i}).
+                denom_hi = sum_hi - exp_hi + exp_lo
+                denom_lo = sum_lo - exp_lo + exp_hi
+                p_lo = torch.where(denom_hi > 0, exp_lo / torch.where(denom_hi > 0, denom_hi, torch.ones_like(denom_hi)),
+                                   torch.zeros_like(exp_lo))
+                p_hi = torch.where(denom_lo > 0, exp_hi / torch.where(denom_lo > 0, denom_lo, torch.ones_like(denom_lo)),
+                                   torch.ones_like(exp_hi))
+                rank_lo = p_lo + bias.double()
+                rank_hi = p_hi + bias.double()
+                full_ref = normalized_weights(bf16_logits[active].softmax(dim=-1).gather(1, act_idx),
+                                              sigmoid=True, scale=ROUTED_SCALING_FACTOR)
+
+            sel_hi_min = rank_hi.gather(1, act_idx).min(dim=1).values
+            unsel_lo_max = rank_lo.scatter(1, act_idx, float('-inf')).max(dim=1).values
+            rank_tol = 1e-5 + 1e-5 * torch.maximum(sel_hi_min.abs(), unsel_lo_max.abs())
+            assert torch.all(unsel_lo_max <= sel_hi_min + rank_tol).item(), \
+                f'BF16 top-k selection outside rounding envelope: {(unsel_lo_max - sel_hi_min).max().item()=}'
+
+            # Per-row weight envelope from the selected experts' BF16 rounding intervals.
+            sel_lo = lo.gather(1, act_idx)
+            sel_hi = hi.gather(1, act_idx)
+            sel_max = sel_hi.amax(dim=-1, keepdim=True)
+            sel_e_lo = (sel_lo - sel_max).exp()
+            sel_e_hi = (sel_hi - sel_max).exp()
+            sel_sum_lo = sel_e_lo.sum(dim=-1, keepdim=True)
+            sel_sum_hi = sel_e_hi.sum(dim=-1, keepdim=True)
+            sel_denom_hi = sel_sum_hi - sel_e_hi + sel_e_lo
+            sel_denom_lo = sel_sum_lo - sel_e_lo + sel_e_hi
+            w_lo = torch.where(sel_denom_hi > 0,
+                               sel_e_lo / torch.where(sel_denom_hi > 0, sel_denom_hi, torch.ones_like(sel_denom_hi)),
+                               torch.zeros_like(sel_e_lo)) * ROUTED_SCALING_FACTOR
+            w_hi = torch.where(sel_denom_lo > 0,
+                               sel_e_hi / torch.where(sel_denom_lo > 0, sel_denom_lo, torch.ones_like(sel_denom_lo)),
+                               torch.ones_like(sel_e_hi)) * ROUTED_SCALING_FACTOR
+            may_underflow = torch.zeros((act_idx.shape[0], 1), dtype=torch.bool, device='cuda')
+            if not use_unbiased:
+                may_underflow = (sel_lo - row_max <= -75.0).any(dim=1, keepdim=True)
+                if may_underflow.any():
+                    s_lo = p_lo.gather(1, act_idx)
+                    s_lo = torch.where(s_lo >= 1.2e-38, s_lo, torch.zeros_like(s_lo))
+                    s_hi = p_hi.gather(1, act_idx)
+                    s_sum_lo = s_lo.sum(dim=-1, keepdim=True)
+                    s_sum_hi = s_hi.sum(dim=-1, keepdim=True)
+                    s_denom_hi = torch.where(s_lo > 0, s_sum_hi - s_hi + s_lo, torch.ones_like(s_lo))
+                    s_denom_lo = torch.where(s_hi > 0, s_sum_lo - s_lo + s_hi, torch.ones_like(s_hi))
+                    uw_lo = torch.where(s_lo > 0, s_lo / s_denom_hi,
+                                        torch.zeros_like(s_lo)) * ROUTED_SCALING_FACTOR
+                    uw_hi = torch.where(s_hi > 0, s_hi / s_denom_lo,
+                                        torch.zeros_like(s_hi)) * ROUTED_SCALING_FACTOR
+                    w_lo = torch.where(may_underflow, uw_lo, w_lo)
+                    w_hi = torch.where(may_underflow, uw_hi, w_hi)
+
+            actual_w = outputs['topk_weights'][active, :num_topk].double()
+            w_tol = 1e-5 * max(1.0, abs(ROUTED_SCALING_FACTOR))
+            w_err = torch.maximum(w_lo - actual_w, actual_w - w_hi).clamp(min=0.0)
+            assert torch.all(w_err <= w_tol).item(), \
+                f'BF16 top-k weights outside per-row rounding envelope: {w_err.max().item()=}'
+            no_uf = ~may_underflow.squeeze(1)
+            if no_uf.any():
+                sum_err = (actual_w[no_uf].sum(dim=1) - ROUTED_SCALING_FACTOR).abs()
+                assert torch.all(sum_err <= w_tol).item(), \
+                    f'BF16 top-k weight sum mismatch: {sum_err.max().item()=}'
+
+            stable = (sel_lo == sel_hi).all(dim=1) & no_uf
+            if stable.any():
+                weight_diff = float(calc_diff(
+                    outputs['topk_weights'][active, :num_topk][stable], full_ref[stable]))
+                assert weight_diff < 1e-11, f'{weight_diff=}'
+            else:
+                weight_diff = float(w_err.max().item())
+            if outputs['topk_weights'].shape[1] > num_topk:
+                assert torch.all(outputs['topk_weights'][active, num_topk:] == 1.0).item()
+    else:
+        weight_diff = check_topk_weights(inputs, outputs, logits, inputs['mask'],
+                                         num_topk=num_topk, scoring_func=scoring_func)
 
     # The split reduction is order-fixed, so every launch must be bitwise identical
     expected = {name: tensor.clone() for name, tensor in outputs.items() if tensor is not None}
     for _ in range(num_repeats):
-        run_mega_gate(inputs, outputs, use_shared_as_routed, num_topk=num_topk, num_shared_experts=num_shared_experts)
+        run_mega_gate(inputs, outputs, use_shared_as_routed, num_topk=num_topk,
+                      num_shared_experts=num_shared_experts, scoring_func=scoring_func,
+                      round_logits_to_bf16=round_logits_to_bf16)
         for name, tensor in expected.items():
             assert_bitwise_equal(outputs[name], tensor, name)
     return weight_diff
@@ -249,9 +377,10 @@ def test_mega_gate() -> None:
         outputs = make_outputs(inputs)
         weight_diff = check_correctness(inputs, outputs)
 
-        fused_t = bench_kineto(
+        fused_t = sum(bench_kineto(
             lambda: run_mega_gate(inputs, outputs),
-            'mega_gate', suppress_kineto_output=True)
+            ('ppu0010_bf16_mega_gate ', 'ppu0015_bf16_mega_gate_p1 ', 'ppu0015_bf16_mega_gate_p2 '),
+            suppress_kineto_output=True))
         num_flops = 2 * num_tokens * num_routed_experts * hidden
         num_bytes = count_bytes(*inputs.values(), *outputs.values())
         print(f' > Perf (m={num_tokens:6}, n={num_routed_experts:4}, k={hidden:4}, topk={NUM_TOPK}): '
@@ -663,6 +792,227 @@ def test_mega_gate_sigmoid_infinite_logits() -> None:
         deep_gemm.use_deterministic_algorithms(False)
 
 
+def _assert_mega_gate_dispatch(fn, *, expect_twopass: bool, label: str) -> None:
+    if int(os.environ.get('DG_USE_PPU_TOOLS', '0')):
+        return
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    keys = [ev.key for ev in prof.key_averages()]
+    has_p1 = any('ppu0015_bf16_mega_gate_p1' in k for k in keys)
+    has_p2 = any('ppu0015_bf16_mega_gate_p2' in k for k in keys)
+    has_1p = any('ppu0010_bf16_mega_gate' in k for k in keys)
+    if expect_twopass:
+        assert has_p1 and has_p2 and not has_1p, f'{label}: expected 2-pass kernels, saw {keys}'
+    else:
+        assert has_1p and not has_p1 and not has_p2, f'{label}: expected 1-pass kernel, saw {keys}'
+
+
+@torch.no_grad()
+def test_mega_gate_twopass() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip('two-pass MegaGate requires M890 with >= 36 physical CUs')
+    physical_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    if get_arch_version() != 89 or physical_sms < 36:
+        pytest.skip('two-pass MegaGate requires M890 with >= 36 physical CUs')
+    torch.manual_seed(17)
+
+    orig_sms = deep_gemm.get_num_sms()
+    deep_gemm.set_num_sms(physical_sms)
+    deep_gemm.use_deterministic_algorithms(False)
+    try:
+        # Exercise 2-pass across sqrtsoftplus (E=384), sigmoid (E=256/384), and softmax (E=768,
+        # both unbiased and biased with/without BF16 logit rounding), including 1W4/1W8 boundaries,
+        # odd-T tails, non-finite masked rows, unaligned bias slices, physical map, and strided unmapped outputs.
+        for num_tokens, hidden, experts, topk, scoring, with_bias, round_bf16, with_pmap, with_unmapped in (
+            (448,  5120, 384,  6, 'sqrtsoftplus', True,  False, False, False),
+            (449,  5120, 384,  6, 'sqrtsoftplus', True,  False, False, False),
+            (512,  5120, 384,  6, 'sqrtsoftplus', True,  False, False, False),
+            (515,  5120, 384,  6, 'sqrtsoftplus', True,  False, True,  True),
+            (576,  5120, 384,  6, 'sqrtsoftplus', True,  False, False, True),
+            (768,  5120, 384,  6, 'sqrtsoftplus', True,  False, True,  False),
+            (771,  5120, 384,  6, 'sqrtsoftplus', True,  False, False, False),
+            (1024, 5120, 384,  6, 'sqrtsoftplus', True,  False, True,  True),
+            (480,  7168, 256,  8, 'sigmoid',      True,  False, False, False),
+            (511,  7168, 256,  8, 'sigmoid',      True,  False, True,  True),
+            (512,  7168, 256,  8, 'sigmoid',      False, False, False, True),
+            (800,  5120, 384,  8, 'sigmoid',      True,  False, False, False),
+            (768,  7168, 384,  8, 'sigmoid',      False, False, True,  True),
+            (1024, 7168, 384,  8, 'sigmoid',      True,  False, True,  True),
+            (448,  8192, 768, 10, 'softmax',      False, True,  False, False),
+            (512,  8192, 768, 10, 'softmax',      True,  True,  False, True),
+            (515,  8192, 768, 10, 'softmax',      False, False, True,  True),
+            (768,  8192, 768, 10, 'softmax',      True,  False, False, True),
+            (1024, 8192, 768, 10, 'softmax',      False, True,  True,  True),
+            (1024, 8192, 768, 10, 'softmax',      True,  True,  True,  True),
+            (1024, 8192, 768, 10, 'softmax',      True,  False, False, False),
+        ):
+            inputs = make_inputs(num_tokens, hidden, experts, with_mask=True, with_bias=with_bias,
+                                 with_physical_map=with_pmap)
+            masked_idx = (~inputs['mask']).nonzero().flatten()
+            if masked_idx.numel() > 0:
+                inputs['x'][masked_idx[0::2]] = float('nan')
+                inputs['x'][masked_idx[1::2]] = float('inf')
+            if with_bias:
+                bias_buf = torch.empty((experts + 1,), dtype=torch.float32, device='cuda')
+                bias_buf[1:].copy_(inputs['bias'])
+                inputs['bias'] = bias_buf[1:]
+            outputs = make_outputs(inputs, num_topk=topk, with_unmapped_topk_idx=with_unmapped)
+            if with_unmapped:
+                unmapped_buf = torch.empty((num_tokens, topk + 3), dtype=torch.int64, device='cuda')
+                outputs['unmapped_topk_idx'] = unmapped_buf[:, :topk]
+            check_correctness(inputs, outputs, num_topk=topk, num_shared_experts=0,
+                              scoring_func=scoring, round_logits_to_bf16=round_bf16)
+            _assert_mega_gate_dispatch(
+                lambda: run_mega_gate(inputs, outputs, num_topk=topk, num_shared_experts=0,
+                                      scoring_func=scoring, round_logits_to_bf16=round_bf16),
+                expect_twopass=True,
+                label=f'eager_{scoring}_T{num_tokens}_E{experts}_bias{int(with_bias)}_bf16{int(round_bf16)}')
+
+        # Extreme bias values trigger exact fallback (prefix > 32 or |bias| >= 1e30) on both 1W4 and 1W8.
+        for num_tokens in (512, 1024):
+            for bval in (1e8, -1e8, -1e35):
+                inputs = make_inputs(num_tokens, 5120, 384, with_physical_map=False)
+                inputs['bias'].fill_(bval)
+                check_correctness(inputs, make_outputs(inputs, num_topk=6), num_topk=6, num_shared_experts=0)
+
+        # Mixed fast-path and fallback warps within the same CTA must use isolated per-warp SMEM.
+        fast_experts = torch.tensor([0, 4, 8, 12, 16, 20], device='cuda')
+        for num_tokens in (512, 1024):
+            for invert in (False, True):
+                mix_in = make_inputs(num_tokens, 5120, 384, with_physical_map=False)
+                mix_in['x'].zero_()
+                mix_in['weight'].zero_()
+                mix_in['bias'].zero_()
+                mix_in['weight'][fast_experts, 0] = 16.0
+                fast_rows = (torch.arange(num_tokens, device='cuda') % 2) == (0 if invert else 1)
+                mix_in['x'][fast_rows, 0] = 1.0
+                mix_out = make_outputs(mix_in, num_topk=6)
+                ids, weights = run_mega_gate(mix_in, mix_out, num_topk=6, num_shared_experts=0)
+                if not invert:
+                    _assert_mega_gate_dispatch(
+                        lambda: run_mega_gate(mix_in, mix_out, num_topk=6, num_shared_experts=0),
+                        expect_twopass=True, label=f'mixed_fast_fallback_T{num_tokens}')
+                assert torch.equal(ids[~fast_rows], torch.arange(6, device='cuda').expand((~fast_rows).sum(), -1))
+                assert torch.equal(ids[fast_rows], fast_experts.expand(fast_rows.sum(), -1))
+                torch.testing.assert_close(weights, torch.full_like(weights, ROUTED_SCALING_FACTOR / 6),
+                                           rtol=1e-6, atol=1e-6)
+
+        # Sigmoid 2-pass preserves +/-inf logit semantics (sigmoid(+inf)=1, sigmoid(-inf)=0).
+        inf_inp = make_inputs(512, 7168, 256, with_physical_map=False)
+        magnitude = float(2**64)
+        inf_inp['x'].zero_()
+        inf_inp['weight'].zero_()
+        inf_inp['bias'].zero_()
+        inf_inp['bias'][:8] = 2.0
+        inf_inp['x'][0, 0], inf_inp['x'][1, 0] = magnitude, -magnitude
+        inf_inp['weight'][:, 0] = -magnitude
+        inf_inp['weight'][:4, 0] = magnitude
+        inf_ids, inf_w = run_mega_gate(inf_inp, make_outputs(inf_inp, num_topk=8),
+                                       num_topk=8, num_shared_experts=0, scoring_func='sigmoid')
+        assert torch.equal(inf_ids[:2].sort(dim=1).values, torch.arange(8, device='cuda').expand(2, -1))
+        pos = torch.stack((inf_ids[0] < 4, inf_ids[1] >= 4))
+        torch.testing.assert_close(inf_w[:2], pos.float() * (ROUTED_SCALING_FACTOR / 4), rtol=0, atol=0)
+
+        # Exact BF16 midpoint rounding after Split-K reduction + negative-logit tie-breaking on 2-pass softmax E=768.
+        for num_tokens in (512, 1024):
+            gate = make_inputs(num_tokens, 8192, 768, with_bias=False, with_physical_map=False)
+            x, w = gate['x'].zero_(), gate['weight'].zero_()
+            x[:, :2] = 1
+            w[:, 0] = -2
+            w[-11:-1, 0] = -1
+            w[-2, 1] = 2**-9
+            w[-2, -1] = w[-3, -1] = 2**-10
+            w[-1, -1] = 1.5
+            out = make_outputs(gate, num_topk=10)
+            opts = dict(num_topk=10, num_shared_experts=0, scoring_func='softmax',
+                        round_logits_to_bf16=True, routed_scaling_factor=1.0)
+            for last in (1, 0):
+                x[:, -1] = last
+                ids, weights = run_mega_gate(gate, out, **opts)
+                winners = list(range(768 - 11, 768 - 1))
+                ref_l = torch.full((10,), -1.0, device='cuda')
+                if last:
+                    winners = [767, 766, *winners[:8]]
+                    ref_l[0], ref_l[1] = -0.5, -1.0 + 2**-8
+                torch.testing.assert_close(ids, torch.tensor(winners, device='cuda').expand_as(ids))
+                torch.testing.assert_close(weights, ref_l.softmax(0).expand_as(weights))
+
+        # CUDA Graph capture + replay with updated inputs across sqrtsoftplus, sigmoid, and softmax 2-pass paths.
+        for num_tokens, hidden, experts, topk, scoring, with_bias, round_bf16 in (
+            (512, 5120, 384, 6, 'sqrtsoftplus', True, False),
+            (1024, 5120, 384, 6, 'sqrtsoftplus', True, False),
+            (512, 7168, 256, 8, 'sigmoid', True, False),
+            (1024, 8192, 768, 10, 'softmax', False, True),
+            (1024, 8192, 768, 10, 'softmax', True, True),
+        ):
+            g_inputs = make_inputs(num_tokens, hidden, experts, with_mask=True, with_bias=with_bias,
+                                   with_physical_map=False)
+            g_out_graph = make_outputs(g_inputs, num_topk=topk)
+            g_stream = torch.cuda.Stream()
+            g_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(g_stream):
+                run_mega_gate(g_inputs, g_out_graph, num_topk=topk, num_shared_experts=0,
+                              scoring_func=scoring, round_logits_to_bf16=round_bf16)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=g_stream):
+                    run_mega_gate(g_inputs, g_out_graph, num_topk=topk, num_shared_experts=0,
+                                  scoring_func=scoring, round_logits_to_bf16=round_bf16)
+            torch.cuda.current_stream().wait_stream(g_stream)
+
+            def _replay_once() -> None:
+                g_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(g_stream):
+                    graph.replay()
+                torch.cuda.current_stream().wait_stream(g_stream)
+
+            _assert_mega_gate_dispatch(
+                _replay_once, expect_twopass=True,
+                label=f'graph_{scoring}_T{num_tokens}_bias{int(with_bias)}_bf16{int(round_bf16)}')
+
+            for replay_seed in (101, 202):
+                torch.manual_seed(replay_seed)
+                g_inputs['x'].normal_()
+                if g_inputs['bias'] is not None:
+                    g_inputs['bias'].normal_()
+                g_inputs['mask'].copy_(torch.rand((num_tokens,), device='cuda') >= 0.25)
+                g_inputs['mask'][0] = True
+                g_out_graph['topk_idx'].fill_(-99)
+                g_out_graph['topk_weights'].fill_(float('nan'))
+                _replay_once()
+                g_out_eager = make_outputs(g_inputs, num_topk=topk)
+                check_correctness(g_inputs, g_out_eager, num_topk=topk, num_shared_experts=0,
+                                  num_repeats=0, scoring_func=scoring, round_logits_to_bf16=round_bf16)
+                assert_bitwise_equal(g_out_graph['topk_idx'], g_out_eager['topk_idx'],
+                                     f'graph_topk_idx_{scoring}_{num_tokens}_{replay_seed}')
+                assert_bitwise_equal(g_out_graph['topk_weights'], g_out_eager['topk_weights'],
+                                     f'graph_topk_weights_{scoring}_{num_tokens}_{replay_seed}')
+
+        # Any restricted SM budget (< physical_num_sms) falls back cleanly to 1-Pass.
+        for restricted in (max(1, physical_sms - 1), min(32, physical_sms)):
+            deep_gemm.set_num_sms(restricted)
+            for num_tokens in (512, 1024):
+                inputs = make_inputs(num_tokens, 5120, 384, with_physical_map=False)
+                outputs = make_outputs(inputs, num_topk=6)
+                check_correctness(inputs, outputs, num_topk=6, num_shared_experts=0)
+                _assert_mega_gate_dispatch(
+                    lambda: run_mega_gate(inputs, outputs, num_topk=6, num_shared_experts=0),
+                    expect_twopass=False, label=f'restricted_sms{restricted}_T{num_tokens}')
+
+        # Deterministic mode also falls back cleanly to 1-Pass even with the full SM budget.
+        deep_gemm.set_num_sms(physical_sms)
+        deep_gemm.use_deterministic_algorithms(True)
+        det_inputs = make_inputs(512, 5120, 384, with_physical_map=False)
+        det_outputs = make_outputs(det_inputs, num_topk=6)
+        check_correctness(det_inputs, det_outputs, num_topk=6, num_shared_experts=0)
+        _assert_mega_gate_dispatch(
+            lambda: run_mega_gate(det_inputs, det_outputs, num_topk=6, num_shared_experts=0),
+            expect_twopass=False, label='deterministic_T512')
+    finally:
+        deep_gemm.set_num_sms(orig_sms)
+        deep_gemm.use_deterministic_algorithms(False)
+
+
 if __name__ == '__main__':
     test_mega_gate_sigmoid_bn288()
     test_mega_gate_sigmoid_routing_controls()
@@ -670,4 +1020,8 @@ if __name__ == '__main__':
     test_mega_gate_sigmoid_infinite_logits()
     test_mega_gate_scoring_modes()
     test_mega_gate_api_contract()
+    try:
+        test_mega_gate_twopass()
+    except pytest.skip.Exception as exc:
+        print(f'test_mega_gate_twopass skipped: {exc}')
     test_mega_gate()

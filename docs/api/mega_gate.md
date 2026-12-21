@@ -1,7 +1,8 @@
 # PPU MegaGate API
 
 `deep_gemm.bf16_mega_gate` fuses a BF16 gate GEMM, scoring and MoE top-k
-routing in one kernel on PPU1.0 (810E) and PPU1.5 (M890).
+routing on PPU1.0 (810E) and PPU1.5 (M890), using a single kernel by default
+and an internal two-pass specialization for eligible M890 shapes.
 It takes token features `x [T,H]` and router weights `weight [E,H]`,
 accumulates `x @ weight.T` in FP32, and returns expert IDs and routing weights.
 
@@ -128,6 +129,33 @@ when an unselected expert has a much larger logit.
 - Fixed routing requires a populated `unmapped_topk_idx`. For active fixed
   tokens, provide K distinct routed logical IDs in `[0,E)`.
 - A zero-token call returns empty outputs of shape `[0,K+S]`.
+
+## Execution path and workspace
+
+By default, `bf16_mega_gate` launches a single fused kernel
+(`ppu0010_bf16_mega_gate`) on both PPU1.0 (810E) and PPU1.5 (M890).
+
+On PPU1.5 (M890), when the full physical CU budget is active
+(`get_num_sms() == multiProcessorCount >= 36`) and deterministic mode is
+disabled (`use_deterministic_algorithms(False)`), eligible non-shared shapes
+(`448 <= T <= 1024`, `1 <= K <= 16`, `H % 128 == 0`, `S == 0`, without
+`image_token_mask`, `fix_routing_mask`, or `force_random`) automatically
+dispatch a non-cooperative two-pass specialization
+(`ppu0015_bf16_mega_gate_p1` followed by `ppu0015_bf16_mega_gate_p2`):
+
+- `sqrtsoftplus` with `bias`: `E == 384`, `H >= 4096`.
+- `sigmoid`: `E == 256`, `H >= 7168`, `480 <= T <= 512`; or `E == 384`,
+  `H >= 7168`, `T >= 768`; or `E == 384`, `H >= 5120`, `T > 768`.
+- `softmax` (with or without `bias` and `round_logits_to_bf16`): `E == 768`,
+  `H >= 7168`.
+
+The two-pass path preserves the API and output semantics above and allocates a
+transient FP32 partial-sum buffer of shape `[T * split_k * E]` on the active
+stream via PyTorch's caching allocator (released when the call returns;
+CUDA Graph capture records the private-pool allocation and replays safely with
+updated inputs). Restricted CU budgets (`get_num_sms() < multiProcessorCount`)
+and `use_deterministic_algorithms(True)` always fall back to the single-kernel
+path.
 
 ## Example
 

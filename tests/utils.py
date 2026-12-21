@@ -4493,7 +4493,10 @@ def test_mega_gate(args):
     else:
         print('Passed without acc_check\n')
     if get_benchmark():
-        elapsed = bench_kineto(test_func, 'mega_gate', suppress_kineto_output=True)
+        elapsed = sum(bench_kineto(
+            test_func,
+            ('ppu0010_bf16_mega_gate ', 'ppu0015_bf16_mega_gate_p1 ', 'ppu0015_bf16_mega_gate_p2 '),
+            suppress_kineto_output=True))
         print(f' > MegaGate (T={t}, H={h}, E={e}, topk={topk}): {elapsed * 1e6:.3f} us')
 
 

@@ -156,8 +156,10 @@ public:
         return runtime;
     }
 
-    static std::string bf16_gemm_rs_mma_reuse_flag(const std::string& name) {
-        return get_ppu_arch() == AC_PPU0015 && name == "ppu0015_bf16_gemm_rs" ? "-ppu-pref-mma-reuse=true" : "";
+    static std::string ppu0015_mma_reuse_flag(const std::string& name) {
+        return get_ppu_arch() == AC_PPU0015 &&
+            (name == "ppu0015_bf16_gemm_rs" || name == "ppu0015_bf16_mega_gate_p1")
+            ? "-ppu-pref-mma-reuse=true" : "";
     }
 
     static bool is_fp4_mqa_wide_dsa(const std::string& name) {
@@ -166,8 +168,8 @@ public:
 
     std::shared_ptr<KernelRuntime> build(const std::string& name, const std::string& code) const {
         auto kernel_signature = fmt::format("{}$${}$${}$${}", name, signature, flags, code);
-        // Include the applied fused BF16 policy so older cubins cannot bypass it.
-        if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty())
+        // Include the applied per-kernel MMA reuse policy so older cubins cannot bypass it.
+        if (const auto option = ppu0015_mma_reuse_flag(name); !option.empty())
             kernel_signature += "$$" + option;
         const auto dir_path = cache_dir_path / "cache" / fmt::format("kernel.{}.{}", name, get_hex_digest(kernel_signature));
 
@@ -306,7 +308,7 @@ public:
                 const bool is_bf16_cute_free = name.find("bf16_deep_gemm_cute_free") != std::string::npos;
                 if (is_bf16_cute_free) {
                     per_kernel_flags += " -Xllvm -ppu-pref-mma-reuse=true";
-                } else if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty()) {
+                } else if (const auto option = ppu0015_mma_reuse_flag(name); !option.empty()) {
                     per_kernel_flags += " -Xllvm " + option;
                 }
             } else {
@@ -446,7 +448,7 @@ public:
                     opts_insert({
                         "--ppu-tuning-options=-ppu-simt-branch=false",
                     });
-                    if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty())
+                    if (const auto option = ppu0015_mma_reuse_flag(name); !option.empty())
                         opts_insert({"--ppu-tuning-options=" + option});
                 } else {
                     const bool is_wide_dsa = is_fp4_mqa_wide_dsa(name);
