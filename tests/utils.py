@@ -2048,20 +2048,73 @@ def _check_k_grouped_bf16_bad_ends(ks, capacities, m, n, *, warm_up):
         print(f"{name} trapped at synchronize and the worker exited normally", flush=True)
 
 
-def _check_k_grouped_nopad_graph(groups, m, n, capacity, seed):
+def _check_k_grouped_bf16_overwrite_output(out, a, b, counts):
+    ref_device = "cpu" if get_ref_backend() == "host" else "cuda"
+    expected = torch.empty(out.shape, device=ref_device, dtype=torch.bfloat16)
+    saved_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        start = 0
+        for group, count in enumerate(counts):
+            end = start + count
+            if count:
+                left = a[start:end].to(device=ref_device, dtype=torch.float32)
+                right = b[start:end].to(device=ref_device, dtype=torch.float32)
+                expected[group].copy_(left.T @ right)
+            else:
+                expected[group].zero_()
+                assert torch.count_nonzero(out[group]).item() == 0, "empty BF16 expert was not zeroed"
+            start = end
+        assert torch.isfinite(out).all()
+        assert calc_diff(out.to(ref_device), expected) < 0.001
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = saved_tf32
+
+
+def _benchmark_k_grouped_bf16_overwrite(launch, m, n, rows):
+    if rows == 0:
+        print("Benchmark skipped: empty operation has no GEMM FLOPs")
+        return
+    for _ in range(5):
+        launch()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    events = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+              for _ in range(20)]
+    rounds = []
+    for _ in range(3):
+        for start, end in events:
+            start.record()
+            graph.replay()
+            end.record()
+        torch.cuda.synchronize()
+        samples = [start.elapsed_time(end) * 1000 for start, end in events]
+        if any(t <= 0 for t in samples):
+            raise RuntimeError("Nonpositive GPU event timing")
+        rounds.append(statistics.median(samples))
+    us = statistics.median(rounds)
+    print(f" > Performance (deepgemm BF16 overwrite, m={m}, n={n}, sum_k={rows}, 60 samples): "
+          f"{us:.3f} us | throughput: {2 * m * n * rows / us / 1e6:.3f} TFLOPS")
+
+
+def _check_k_grouped_nopad_graph(groups, m, n, capacity, seed, *, bf16_output=False):
     torch.manual_seed(seed)
     a = torch.empty((capacity, m), device="cuda", dtype=torch.bfloat16)
     b = torch.empty((capacity, n), device="cuda", dtype=torch.bfloat16)
-    d = torch.empty((groups, m, n), device="cuda", dtype=torch.float32)
+    dtype = torch.bfloat16 if bf16_output else torch.float32
+    d = torch.empty((groups, m, n), device="cuda", dtype=dtype)
     ends = torch.zeros(groups, device="cuda", dtype=torch.int32)
     padded_gemm = deep_gemm.k_grouped_bf16_gemm_tn_contiguous
 
     def nopad():
-        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, d, ends, d)
+        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, d, ends, c=None if bf16_output else d)
 
     if not get_acc_check() or os.environ.get("HGGC_WARM_UP") or deep_gemm.get_compile_mode() == 1:
         nopad()
-        padded_gemm(a, b, d, None, ends, d, use_psum_layout=True)
+        if not bf16_output:
+            padded_gemm(a, b, d, None, ends, d, use_psum_layout=True)
         return
 
     # Warm the capacity-selected kernel before capture. All-zero ends avoid
@@ -2076,7 +2129,7 @@ def _check_k_grouped_nopad_graph(groups, m, n, capacity, seed):
     with torch.cuda.graph(graph):
         nopad()
 
-    expected = torch.empty_like(d)
+    expected = None if bf16_output else torch.empty_like(d)
     mixed = [0] * groups
     boundary_counts = (1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511)
     stride = max(1, groups // (len(boundary_counts) + 1))
@@ -2093,6 +2146,12 @@ def _check_k_grouped_nopad_graph(groups, m, n, capacity, seed):
         for x in (a, b):
             x[:rows].normal_(std=0.125)
             x[rows:].fill_(float("nan"))
+        if bf16_output:
+            d.fill_(float("nan"))
+            graph.replay()
+            _check_k_grouped_bf16_overwrite_output(d, a, b, counts)
+            print(f"Nopad K BF16 overwrite graph capacity={capacity}, route={route}, rows={rows}: passed")
+            continue
         d.fill_(0.25)
         empty = [group for group, count in enumerate(counts) if count == 0]
         if empty:
@@ -2311,12 +2370,17 @@ def _test_k_grouped_bf16(args, *, nopad):
         raise ValueError("groups, m, n and k must be integers")
     if groups <= 0 or min(m, n, sum_k) < 0 or max(groups, m, n, sum_k) > 2**31 - 1:
         raise ValueError("Invalid K-grouped dimensions")
+    bf16_output = bool(args.get("bf16_output"))
+    if bf16_output and (not nopad or args.get("separate_c") or min(m, n) <= 0 or m % 64 or n % 64):
+        raise ValueError("BF16 overwrite requires KGroupedNopad, M/N divisible by 64 and c=None")
     if args.get("graph_replay"):
         if (not nopad or args.get("separate_c")
                 or sum_k == 0 or min(m, n) == 0 or m % 8 or n % 8):
             raise ValueError("KGroupedNopad graph replay requires positive capacity, M/N divisible by 8, "
-                             "and aliased C/D")
-        _check_k_grouped_nopad_graph(groups, m, n, sum_k, args.get("seed", 0))
+                             "and aliased C/D in FP32 mode")
+        if bf16_output and get_benchmark():
+            raise ValueError("Run BF16 overwrite benchmarks without graph_replay:1 to time the specified workload")
+        _check_k_grouped_nopad_graph(groups, m, n, sum_k, args.get("seed", 0), bf16_output=bf16_output)
         return
     k_alignment = 1 if nopad else 128
     distribution = args.get("distribution", "uniform")
@@ -2364,26 +2428,18 @@ def _test_k_grouped_bf16(args, *, nopad):
         a[begin + logical:begin + physical].zero_()
         b[begin + logical:begin + physical].zero_()
         begin += physical
-    if args.get("bf16_output"):
-        if not nopad or separate_c or min(m, n) <= 0 or m % 64 or n % 64:
-            raise ValueError("BF16 overwrite requires KGroupedNopad, M/N divisible by 64 and c=None")
-        ends = torch.tensor(ks, device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    if bf16_output:
+        ends = _wgrad_expert_ends(ks)
         out = torch.empty((groups, m, n), device="cuda", dtype=torch.bfloat16)
-        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, out, ends)
+
+        def overwrite():
+            deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, out, ends, c=None)
+
+        overwrite()
         if _acc_check:
-            ref_device = "cpu" if get_ref_backend() == "host" else "cuda"
-            saved_tf32 = torch.backends.cuda.matmul.allow_tf32
-            try:
-                torch.backends.cuda.matmul.allow_tf32 = False
-                expected = torch.stack([
-                    (left.float().T @ right.float()).bfloat16()
-                    for left, right in zip(a[:sum_k].to(ref_device).split(ks),
-                                           b[:sum_k].to(ref_device).split(ks), strict=True)
-                ])
-                assert torch.isfinite(out).all()
-                assert calc_diff(out.to(ref_device), expected) < 0.001
-            finally:
-                torch.backends.cuda.matmul.allow_tf32 = saved_tf32
+            _check_k_grouped_bf16_overwrite_output(out, a, b, ks)
+        if get_benchmark():
+            _benchmark_k_grouped_bf16_overwrite(overwrite, m, n, sum(logical_ks))
         return
 
     initial = torch.randn((groups, m, n), device="cuda", dtype=torch.float32)

@@ -121,3 +121,26 @@ using the median of two passes per build.
 | 2560 | 640 | 32 | moderate | 748.7 | 744.1 | 1.01× |
 | 2048 | 512 | 8 | r736-like | 872.8 | 871.3 | 1.00× |
 | 2560 | 512 | 32 | aligned | 972.6 | 969.8 | 1.00× |
+
+### BF16 overwrite runner
+
+The standard runner captures the BF16 overwrite path when the case specifies
+both `bf16_output:1` and `graph_replay:1`. The check-in case updates the input
+and device expert offsets between replays and checks that empty experts
+write zeros.
+
+```bash
+python tests/run_deep_gemm.py --require_supported \
+  --format 'KGroupedNopad,data_type:bf16,groups:3,m:64,n:64,k:130,bf16_output:1,graph_replay:1'
+```
+
+For timing, pass a fixed workload to `--benchmark`. The runner warms up the
+direct BF16 call and reports GPU-event latency over 60 CUDA Graph replays.
+Throughput counts `2 × M × N × logical routed rows`. Empty workloads print a
+timing skip. The correctness-only `graph_replay:1` mode exercises multiple
+routes, while `--benchmark` uses the specified fixed route.
+
+```bash
+python tests/run_deep_gemm.py --require_supported --benchmark \
+  --format 'KGroupedNopad,data_type:bf16,groups:6,m:256,n:256,k:338,distribution:[0,1,65,0,257,15],a_capacity:383,b_capacity:447,bf16_output:1'
+```
