@@ -59,7 +59,10 @@ inline ProjectionPlan select_plan(int m, int cus, bool enable_tuning) {
     const bool o_192rows = tuned && m > 2176 && m <= 2304;
     const bool group_o_columns = tuned && m > 3888 && m <= 3936;
     const bool wide_o_group = tuned && m >= 8064 && m <= 8448;
-    const bool packed_amax = full_o_wave && m >= 480 && m <= 512;
+    // Packed BF16 amax only pays off on the largest prefill tiles;
+    // smaller sizes keep the existing quantization plan.
+    const bool packed_amax = (enable_tuning && m > 8192) ||
+        (full_o_wave && m >= 480 && m <= 512);
     // With enough rows, a full warp per row improves the quantization
     // phase on the 512-thread tiles that split the Wv tail.
     const bool warp_quant = packed_amax || wide_o_group ||
