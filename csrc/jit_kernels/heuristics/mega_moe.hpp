@@ -353,7 +353,7 @@ static bool supports_fp4_decode_base(const MegaMoEConfig& config, int hidden, in
                                      int groups, int topk, int tokens) {
     return config.l1.num_sms == 39 && hidden == 5120 &&
            intermediate > 0 && intermediate % 128 == 0 &&
-           groups > 0 && topk > 0 && topk <= 32 && tokens > 0;
+           groups > 0 && topk > 0 && topk <= 32 && tokens >= 0;
 }
 
 // Routing density bound for the bm<=64 fused decode tile: at high
@@ -366,12 +366,19 @@ static int fp4_decode_expected_m_per_expert(int tokens, int topk, int groups) {
     if (tokens <= 0 || topk <= 0 || groups <= 0) return 0;
     return static_cast<int>((int64_t(tokens) * topk) / groups);
 }
-static int fp4_decode_bm() {
+static double fp4_decode_avg_m(int groups, int topk, int tokens) {
+    if (tokens <= 0 || topk <= 0 || groups <= 0) return 0.0;
+    return static_cast<double>(int64_t(tokens) * topk) / groups;
+}
+static int fp4_decode_bm(int groups, int topk, int tokens, bool prefer_non_staged = false) {
     const int forced = get_env<int>("DG_MEGAMOE_FP4_DECODE_BM", 0);
-    return forced > 0 ? forced : 64;
+    if (forced > 0) return forced;
+    if (prefer_non_staged)
+        return fp4_decode_avg_m(groups, topk, tokens) > 32.0 ? 128 : 64;
+    return 64;
 }
 static bool fp4_decode_avg_m_supported(const MegaMoEConfig& config, int groups, int topk, int tokens) {
-    const int bm = fp4_decode_bm();
+    const int bm = fp4_decode_bm(groups, topk, tokens);
     if (bm > 64) return true;
     const int max_avg_m = get_fp4_decode_max_avg_m();
     if (max_avg_m <= 0 || groups <= 0 || topk <= 0 || tokens <= 0) return true;
@@ -390,12 +397,13 @@ static int fp4_scatter_bytes(const MegaMoEPhaseConfig& tile) {
 // Both projections share BM, BK, WM and a CTA. Keep the tuned dispatch
 // policy explicit so changing the down projection does not change routing.
 static std::pair<MegaMoEConfig, Stage1RoutePolicy> get_fp4_decode_config(
-    const MegaMoEConfig& base, int packed_k) {
+    const MegaMoEConfig& base, int packed_k, int groups = 0, int topk = 0, int tokens = 0,
+    bool prefer_non_staged = false) {
     struct Tuning {
         int up_stages, down_bn, down_wn, down_stages, copies;
         Stage1RoutePolicy routes;
     };
-    const int bm = fp4_decode_bm();
+    const int bm = fp4_decode_bm(groups, topk, tokens, prefer_non_staged);
     const int sms = base.l1.num_sms;
     const auto tuning = bm >= 64 ? Tuning{3, 256, 64, 3, 4, Stage1RoutePolicy::PerToken}
         : base.l2.block_n == 128 ? Tuning{2, 128, 32, 3, 8, Stage1RoutePolicy::PerPeer}
