@@ -366,9 +366,12 @@ static int fp4_decode_expected_m_per_expert(int tokens, int topk, int groups) {
     if (tokens <= 0 || topk <= 0 || groups <= 0) return 0;
     return static_cast<int>((int64_t(tokens) * topk) / groups);
 }
+static int fp4_decode_bm() {
+    const int forced = get_env<int>("DG_MEGAMOE_FP4_DECODE_BM", 0);
+    return forced > 0 ? forced : 64;
+}
 static bool fp4_decode_avg_m_supported(const MegaMoEConfig& config, int groups, int topk, int tokens) {
-    // The current fused decode tile maps to bm=32/64; only that tile is capped.
-    const int bm = config.l1.block_m <= 32 ? 32 : 64;
+    const int bm = fp4_decode_bm();
     if (bm > 64) return true;
     const int max_avg_m = get_fp4_decode_max_avg_m();
     if (max_avg_m <= 0 || groups <= 0 || topk <= 0 || tokens <= 0) return true;
@@ -392,20 +395,26 @@ static std::pair<MegaMoEConfig, Stage1RoutePolicy> get_fp4_decode_config(
         int up_stages, down_bn, down_wn, down_stages, copies;
         Stage1RoutePolicy routes;
     };
-    const int bm = base.l1.block_m <= 32 ? 32 : 64;
+    const int bm = fp4_decode_bm();
     const int sms = base.l1.num_sms;
-    const auto tuning = bm == 64 ? Tuning{3, 256, 64, 3, 4, Stage1RoutePolicy::PerToken}
+    const auto tuning = bm >= 64 ? Tuning{3, 256, 64, 3, 4, Stage1RoutePolicy::PerToken}
         : base.l2.block_n == 128 ? Tuning{2, 128, 32, 3, 8, Stage1RoutePolicy::PerPeer}
                                  : Tuning{2, 256, 64, 2, 6, Stage1RoutePolicy::PerToken};
-    constexpr int bk = 64, wm = 32;
+    constexpr int bk = 64;
+    const int wm = bm == 128 ? 64 : 32;
     MegaMoEL1Config up{{sms, bm, 256, bk, wm, 64, tuning.up_stages, 0},
                        tuning.copies, aligned_copy_ktpf(packed_k, bk, 16)};
     MegaMoEL2Config down{{sms, bm, tuning.down_bn, bk, wm, tuning.down_wn, tuning.down_stages, 0}};
     // Decode streams scale panels without padding. The two mainloops alias.
+    // The union still reserves the padded PanelScale SFA layout (64-row panels).
     const auto mainloop_bytes = [](const MegaMoEPhaseConfig& tile) {
         const int scales = tile.block_k / kFp4PackedBytesPerScale;
-        return tile.num_stages * (tile.block_m + tile.block_n) *
-               (tile.block_k + scales * static_cast<int>(sizeof(uint16_t)));
+        const auto [sfa_per_stage, invalid_sfa] =
+            deep_gemm_fp4_common::get_sf_per_stage_size(tile.block_m, tile.block_k);
+        const int activations = tile.num_stages * (tile.block_m + tile.block_n) * tile.block_k;
+        const int sfa = tile.num_stages * sfa_per_stage - invalid_sfa;
+        const int sfb = tile.num_stages * tile.block_n * scales * static_cast<int>(sizeof(uint16_t));
+        return activations + sfa + sfb;
     };
     down.smem_size = std::max(mainloop_bytes(down), fp4_scatter_bytes(down));
     up.smem_size = std::max(mainloop_bytes(up), down.smem_size);

@@ -10,12 +10,17 @@ template <int UpN, int UpK, int DownN, int DownK, int Groups, int Ranks, int Top
           int BM, int BN, int BK, int WM, int WN, int Stages, int Copies, int Stripe,
           int Smem, int Parts, int Reducers, int DownBN, int DownWN, int DownStages, Stage1RoutePolicy Routes,
           bool SharedSeed = false,
+          bool UpRegisterQuant = false,
           class Up = MegaMoEMxfp4Kernel<UpN, UpK, BM, BN, BK, WM, WN, Groups, Stages, Ranks,
                                        MegaMoEPhaseKind::Linear1, Copies, Stripe, TopK, true, false, false,
-                                       GatedActivation::SwiGLU, true, true, false, Routes>,
+                                       GatedActivation::SwiGLU, true, true, false, Routes,
+                                       false, false, 0, UpRegisterQuant>,
           class Down = MegaMoEMxfp4Kernel<DownN, DownK, BM, DownBN, BK, WM,
                                          DownWN, Groups, DownStages, Ranks,
-                                         MegaMoEPhaseKind::Linear2>>
+                                         MegaMoEPhaseKind::Linear2,
+                                         0, 0, 1, false, false, false,
+                                         GatedActivation::SwiGLU, true, true, false,
+                                         Stage1RoutePolicy::PerToken, false, false, 0, false>>
 __global__ __launch_bounds__((BM / WM) * (BN / WN) * 32, 1)
 void sm89_fp4_mega_moe_decode(
         typename Up::Kernel::MainloopArguments up, typename Up::Kernel::EpilogueParams quant,

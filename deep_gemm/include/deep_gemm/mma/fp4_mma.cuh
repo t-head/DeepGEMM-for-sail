@@ -2,6 +2,10 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-attributes"
 
+#ifndef DG_MEGAMOE_L1_REGISTER_QUANT
+#define DG_MEGAMOE_L1_REGISTER_QUANT 0
+#endif
+
 #include <cutlass/cutlass.h>
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/math.cuh>
@@ -70,7 +74,8 @@ template <
   deep_gemm::FP4DynamicTileId kDynamicTileId = deep_gemm::FP4DynamicTileId::Disabled,
   uint32_t SfaScaleBlocks_ = 0,
   bool WarpSpecialized_ = false,
-  bool AdaptiveRows = false>
+  bool AdaptiveRows = false,
+  bool RegisterQuant = (DG_MEGAMOE_L1_REGISTER_QUANT != 0)>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -113,6 +118,7 @@ struct CollectiveMmaScaleFp4
   using ThrLayoutVMNK = typename TiledMma::ThrLayoutVMNK;
   static constexpr int warp_on_m = size<1>(ThrLayoutVMNK{});
   static constexpr int warp_on_n = size<2>(ThrLayoutVMNK{});
+  static constexpr bool kRegisterQuant = RegisterQuant;
 
   static_assert(rank(SmemLayoutAtomA{}) == 2, "SmemLayoutAtom must be rank 2 (M/N, K)");
   static_assert((size<0>(TileShape{}) % size<0>(SmemLayoutAtomA{})) == 0, "SmemLayoutAtom must evenly divide tile shape.");
@@ -734,12 +740,12 @@ struct CollectiveMmaScaleFp4
     int base_offset_sfa = 0;
     int base_offset_sfb = 0;
     cal_ldmat_offset(base_offset_sfa, SmemLayoutSFA{}, lane_idx, warp_m_idx, Int<warp_iter_num_sfa>{}, Int<warp_iter_stride_sfa>{});
-#if DG_MEGAMOE_L1_REGISTER_QUANT
-    // Match the four consecutive 16-column B fragments owned by this warp.
-    cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx * 4, Int<4>{}, Int<16>{});
-#else
-    cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
-#endif
+    if constexpr (RegisterQuant) {
+      // Match the four consecutive 16-column B fragments owned by this warp.
+      cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx * 4, Int<4>{}, Int<16>{});
+    } else {
+      cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
+    }
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
       // Wait until our first prefetched tile is loaded in

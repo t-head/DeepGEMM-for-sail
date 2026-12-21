@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef DG_MEGAMOE_L1_REGISTER_QUANT
+#define DG_MEGAMOE_L1_REGISTER_QUANT 0
+#endif
+
 // Include this first to select the Actlize epilogue parameter layout.
 #include <accutlass.hpp>
 #include <cstdint>
@@ -25,6 +29,24 @@
 namespace deep_gemm {
 using namespace cute;
 
+template <bool RegisterQuant, bool IsBN64, class MmaAtom, class WarpLayout, int WarpOnM>
+struct MegaMoEMmaSelector {
+    using Type = TiledMMA<MmaAtom, WarpLayout>;
+};
+
+template <class MmaAtom, class WarpLayout, int WarpOnM>
+struct MegaMoEMmaSelector<true, false, MmaAtom, WarpLayout, WarpOnM> {
+    // Each warp owns 64 consecutive gate/up columns (32 activated values).
+    using ContiguousN = Layout<Shape<_16, _4, _4>, Stride<_1, _64, _16>>;
+    using Type = TiledMMA<MmaAtom, WarpLayout,
+        Tile<Int<16 * WarpOnM>, ContiguousN, _32>>;
+};
+
+template <class MmaAtom, class WarpLayout, int WarpOnM>
+struct MegaMoEMmaSelector<true, true, MmaAtom, WarpLayout, WarpOnM> {
+    using Type = TiledMMA<MmaAtom, WarpLayout>;
+};
+
 template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           int Groups, int Stages, int Ranks, MegaMoEPhaseKind Stage,
           int CopyBlocks = 0, int KTilesPerFlag = 0,
@@ -34,7 +56,8 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
           Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, bool AdaptiveRows = false,
-          bool L2OverlapPrologue = false, int L2PipelineSlots = 0>
+          bool L2OverlapPrologue = false, int L2PipelineSlots = 0,
+          bool RegisterQuant = (DG_MEGAMOE_L1_REGISTER_QUANT != 0)>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -76,15 +99,8 @@ struct MegaMoEMxfp4Kernel {
 
     using Atom = MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>;
     using WarpLayout = Layout<Shape<WarpOnM, WarpOnN, _1>>;
-#if DG_MEGAMOE_L1_REGISTER_QUANT
-    // Each warp owns 64 consecutive gate/up columns (32 activated values).
-    using ContiguousN = Layout<Shape<_16, _4, _4>, Stride<_1, _64, _16>>;
-    // A single warp along N already owns contiguous columns.
-    using Mma = std::conditional_t<BN == 64, TiledMMA<Atom, WarpLayout>,
-        TiledMMA<Atom, WarpLayout, Tile<Int<16 * WarpOnM::value>, ContiguousN, _32>>>;
-#else
-    using Mma = TiledMMA<Atom, WarpLayout>;
-#endif
+    using Mma = typename MegaMoEMmaSelector<
+        RegisterQuant, BN == 64, Atom, WarpLayout, WarpOnM::value>::Type;
     template <class OperandSFA, class OperandSFB>
     using MainloopFor = cutlass::gemm::collective::CollectiveMmaScaleFp4<
         cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
@@ -100,7 +116,7 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline, AdaptiveRows>;
+        WarpPipeline, AdaptiveRows, RegisterQuant>;
 
     template <int Rows>
     using ScaleOperand = std::conditional_t<kUseLinearScales, LinearScale<Rows>, PanelScale<Rows>>;
@@ -116,7 +132,7 @@ struct MegaMoEMxfp4Kernel {
             ElementD, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing,
             cutlass::FloatRoundStyle::round_to_nearest, float>,
         cutlass::gemm::EpilogueDefault, N % BN == 0, ApplyClamp, kEpilogue,
-        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>, N>;
+        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>, N, RegisterQuant>;
     using ScatterEpilogue = epilogue::MegaMoEScatterEpilogue<
         StrideCD, StrideCD, Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
