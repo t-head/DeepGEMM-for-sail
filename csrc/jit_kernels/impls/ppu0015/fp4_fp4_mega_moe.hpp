@@ -260,7 +260,8 @@ static auto make_linear2_args(
     int expected_m = 0) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
-    const bool use_l2_pipeline = n == 5120 && k == 1152 && num_experts_per_rank >= 24;
+    const bool use_l2_pipeline = n == 5120 && k == 1152 &&
+        num_experts_per_rank >= get_env<int>("DG_MEGAMOE_L2_PIPELINE_MIN_EXPERTS", 14);
     const bool small_wp = use_l2_pipeline &&
         config.block_m == 64 && config.block_n == 256 && config.block_k == 64 &&
         config.warp_m == 32 && config.warp_n == 64 && config.num_stages == 4;
