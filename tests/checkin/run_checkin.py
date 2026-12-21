@@ -55,7 +55,12 @@ SCRIPT_SUITES = {
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_routing_controls '
         'tests/test_mega_gate.py::test_mega_gate_softmax_routing_controls '
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_partial_scores '
-        'tests/test_mega_gate.py::test_mega_gate_api_contract',
+        'tests/test_mega_gate.py::test_mega_gate_api_contract '
+        'tests/test_mega_gate.py::test_mega_gate_vlm_image_mask '
+        'tests/test_mega_gate.py::test_mega_gate_low_smem_generic_routing '
+        'tests/test_mega_gate.py::test_mega_gate_low_smem_config_budget '
+        'tests/test_mega_gate.py::test_mega_gate_low_smem_cuda_graph_replay '
+        'tests/test_mega_gate.py::test_mega_gate_low_smem_partial_rows',
     ],
     'ZW-M890P-GemmAG': [
         f'-m torch.distributed.run --standalone --nproc-per-node={tp} '

@@ -5,6 +5,7 @@
 #include <deep_gemm/layout/mega_gate.cuh>
 #include <numeric>
 #include <mutex>
+#include <optional>
 #include <unordered_set>
 #include "common_bf16.hpp"
 #include "../runtime.hpp"
@@ -154,6 +155,43 @@ inline MegaGateConfig get_ppu0015_mega_gate_config(int tokens, int hidden, int e
     const int items = plain_softmax && !round_logits_to_bf16 ? 3 : 8;
     const bool deterministic = heuristics_runtime->get_deterministic_algorithms() || single_producer;
     const bool can_split = !deterministic && hidden >= 2048 && hidden % 128 == 0;
+    // For compact expert panels with split-K, select a half-group tile that fits one wave
+    // while leaving SM shared memory for a concurrent shared-expert GEMM.
+    const int max_smem_kb = get_env<int>("DG_MEGA_GATE_MAX_SMEM_KB", 0);
+    const int low_smem_budget = max_smem_kb > 0 ? std::min(budget, max_smem_kb * 1024) : budget / 2;
+    if (get_env<int>("DG_MEGA_GATE_LOW_SMEM_TILE", 0) != 0 && !deterministic && can_split &&
+        !wide && !single_producer && full_scores && !round_logits_to_bf16 &&
+        experts == e && (e % group) == 0) {
+        constexpr int bn = group / 2, bk = 128, wm = 16, wn = 16, stages = 3;
+        const int min_count = ceil_div(num_sms, 2);
+        const auto try_low_smem = [&](int sk, int m_tiles) -> std::optional<MegaGateConfig> {
+            if (hidden % (sk * bk) != 0) return std::nullopt;
+            const int producers = sk * (e / bn);
+            if (producers <= 0 || producers > num_sms) return std::nullopt;
+            const int count = m_tiles * producers;
+            if (count < min_count || count > num_sms) return std::nullopt;
+            const int bm = align(ceil_div(tokens, m_tiles), 16);
+            if (bm < 16 || bm > group || ceil_div(tokens, bm) != m_tiles) return std::nullopt;
+            const auto smem = checked_tile_smem<89>(hidden, bm, bn, bk, wm, wn, 1, stages, sk);
+            if (std::get<0>(smem) <= 0 || std::get<0>(smem) > low_smem_budget) return std::nullopt;
+            return finish_config<89>({{num_sms, bm, bn, bk, wm, wn, stages, smem},
+                                      sk, 1, padded_experts_for_tile(experts, bn), 0},
+                                     tokens, hidden, experts, num_sms, topk, full_scores, deterministic);
+        };
+        for (int sk : {2, 4})
+            if (auto candidate = try_low_smem(sk, 2)) return *candidate;
+        for (int sk : {2, 4}) {
+            if (hidden % (sk * bk) != 0) continue;
+            const int producers = sk * (e / bn);
+            if (producers <= 0 || producers > num_sms) continue;
+            const int lo = std::max(1, ceil_div(min_count, producers));
+            const int hi = num_sms / producers;
+            for (int m_tiles = lo; m_tiles <= hi; ++m_tiles) {
+                if (m_tiles == 2) continue;
+                if (auto candidate = try_low_smem(sk, m_tiles)) return *candidate;
+            }
+        }
+    }
     const TileGrid grid{tokens, experts};
     const auto rows = [&](int producers, int step = 32, int resident = 1) {
         return align(ceil_div(tokens, std::max(1, resident * num_sms / producers)), step);
