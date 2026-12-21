@@ -5,6 +5,8 @@
 #include <limits>
 #include <optional>
 
+#include "../../../utils/system.hpp"
+
 namespace deep_gemm_fp8_cf {
 
 struct Fp8CuteFreeConfig {
@@ -60,9 +62,12 @@ inline std::optional<Fp8CuteFreeConfig> make_fp8_cute_free_config(
 // Select Cute-Free FP8 PTPC config for dense (G == 1) small/medium-M Decode shapes.
 // When `require_tail_safe` is set (odd N or 2B-aligned D), all in-scope M <= 128 shapes stay on
 // Cute-Free's scalar-safe epilogue instead of falling back to Cutlass3's 32-bit vector store.
+// Extended-M single-wave tiles are opt-in via DG_FP8_CUTE_FREE_MED_M=1 (default 0).
 inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
     int m, int n, int k, int num_sms, int physical_sms, bool require_tail_safe = false) {
-    if (m <= 0 || m > 128 || n < 64 || k < 128 || (k % 128) != 0 || physical_sms <= 0) return std::nullopt;
+    if (m <= 0 || n < 64 || k < 128 || (k % 128) != 0 || physical_sms <= 0) return std::nullopt;
+    const bool enable_extended_m = deep_gemm::get_env<int>("DG_FP8_CUTE_FREE_MED_M", 0) != 0;
+    if (m > 128 && !enable_extended_m) return std::nullopt;
 
     const bool restricted_sm = (num_sms > 0 && num_sms < physical_sms);
     const bool tail_safe = ((n & 1) != 0) || require_tail_safe;
@@ -126,11 +131,33 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         return pick(64, 128, 128, 32, 32, 3);
     }
 
-    // Medium-M (64 < M <= 128): short-K shapes where nonpersistent BN=64 beats Cutlass3,
-    // plus a tail-safe fallback whenever odd N or 2B-aligned output prevents 32-bit stores.
-    if (n >= 4096 && n <= 7168 && k >= 2048 && k <= 3072)
-        return pick((m <= 96) ? 96 : 128, 64, 128, 32, 32, (m <= 96) ? 4 : 3);
-    if (tail_safe) return pick((m <= 96) ? 96 : 128, 64, 128, 32, 32, 3);
+    // Medium/extended-M (M > 64): short-K shapes keep the nonpersistent BN=64 tiling.
+    // Opt-in single-wave tiles (DG_FP8_CUTE_FREE_MED_M=1) are gated purely by hardware
+    // feasibility: tiles_m * tiles_n fits one physical-SM wave with an SM utilization floor.
+    // Default 0 preserves the existing Cutlass3 path. Keep the scalar-safe fallback for
+    // tail-unsafe outputs at M <= 128.
+    const int bm = (m <= 96) ? 96 : 128;
+    if (m <= 128 && n >= 4096 && n <= 7168 && k >= 2048 && k <= 3072)
+        return pick(bm, 64, 128, 32, 32, (m <= 96) ? 4 : 3);
+    if (enable_extended_m && !tail_safe && m > 64) {
+        const int tiles_m = cf_ceil_div(m, bm);
+        for (int bn : {128, 144, 160}) {
+            if ((n % bn) != 0) continue;
+            const int64_t total_tiles = static_cast<int64_t>(tiles_m) * cf_ceil_div(n, bn);
+            if (total_tiles > physical_sms || total_tiles * 2 < physical_sms) continue;
+            int wm = 32, wn = 16;
+            for (int cand : {64, 48, 32, 16}) {
+                if ((bn % cand) != 0) continue;
+                // 512-thread WN32 fills the CTA better than 256-thread WN64 and
+                // shortens the Shared W1 -> SiLU -> W2 chain at M=128.
+                if (bm == 128 && bn == 128 && cand == 64) continue;
+                const int warps = (bm / wm) * (bn / cand);
+                if (warps >= 8 || cand == 16) { wn = cand; break; }
+            }
+            if (auto c = pick(bm, bn, 128, wm, wn, 4)) return c;
+        }
+    }
+    if (m <= 128 && tail_safe) return pick(bm, 64, 128, 32, 32, 3);
     return std::nullopt;
 }
 
