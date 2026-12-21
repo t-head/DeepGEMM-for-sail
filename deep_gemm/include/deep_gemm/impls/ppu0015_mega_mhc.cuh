@@ -3907,9 +3907,6 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
     float acc[12] = {}, sq[2] = {}, usq[2] = {};
 
     uint4 x_preload[2];
-#ifdef DG_MHC_SHARED_ADD
-    uint4 shared_preload[2];
-#endif
     auto load_x = [&](int k_col) {
         #pragma unroll
         for (int xp = 0; xp < 2; ++xp) {
@@ -3919,9 +3916,14 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
                 ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_col + k_off)
                 : make_uint4(0, 0, 0, 0);
 #ifdef DG_MHC_SHARED_ADD
-            shared_preload[xp] = (!TailRows || t < tokens)
-                ? *reinterpret_cast<const uint4*>(shared_row_base[xp] + k_col + k_off)
-                : make_uint4(0, 0, 0, 0);
+            if (!TailRows || t < tokens) {
+                const uint4 s = *reinterpret_cast<const uint4*>(shared_row_base[xp] + k_col + k_off);
+                auto* routed_pair = reinterpret_cast<__ppu_bfloat162*>(&x_preload[xp]);
+                const auto* shared_pair = reinterpret_cast<const __ppu_bfloat162*>(&s);
+                #pragma unroll
+                for (int pair = 0; pair < 4; ++pair)
+                    routed_pair[pair] = __hadd2(routed_pair[pair], shared_pair[pair]);
+            }
 #endif
         }
     };
@@ -3944,15 +3946,6 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
             const int row = warp * 16 + part * 8 + (lane >> 2);
             const int off = (row % ResidualRows) * K + (k_off ^ (((row >> 1) & 3) * 8));
             uint4 x_cur = x_preload[part];
-#ifdef DG_MHC_SHARED_ADD
-            {
-                auto* routed_pair = reinterpret_cast<__ppu_bfloat162*>(&x_cur);
-                const auto* shared_pair = reinterpret_cast<const __ppu_bfloat162*>(&shared_preload[part]);
-                #pragma unroll
-                for (int pair = 0; pair < 4; ++pair)
-                    routed_pair[pair] = __hadd2(routed_pair[pair], shared_pair[pair]);
-            }
-#endif
             const float* pre_f = reinterpret_cast<const float*>(&res_pre[part]);
             const float* post_f = reinterpret_cast<const float*>(&res_post[part]);
             const float* comb_f = reinterpret_cast<const float*>(res_comb[part]);
