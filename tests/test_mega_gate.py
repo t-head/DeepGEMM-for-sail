@@ -1,6 +1,9 @@
 # Ported from DeepGEMM 5081f851 (MIT); backend and architecture gate adapted for PPU.
+from contextlib import contextmanager
 import os
+import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +25,24 @@ NUM_TOPK = 6
 NUM_SHARED_EXPERTS = 1
 ROUTED_SCALING_FACTOR = 1.5
 VLLM_NUM_EXTRA_EXPERTS = 32
+
+
+@contextmanager
+def _env_vars(**values: str | None):
+    saved = {name: os.environ.get(name) for name in values}
+    try:
+        for name, value in values.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 GATE_CONFIGS = (
     (64, 2, 6), (72, 1, 6), (96, 2, 6), (108, 2, 6), (128, 2, 6), (144, 2, 6),
@@ -214,15 +235,20 @@ def check_correctness(inputs: dict[str, Any], outputs: dict[str, torch.Tensor | 
                       use_shared_as_routed: bool = False,
                       num_topk: int = NUM_TOPK,
                       num_shared_experts: int = NUM_SHARED_EXPERTS,
-                      num_repeats: int = 10) -> float:
+                      num_repeats: int = 10,
+                      scoring_func: str = 'sqrtsoftplus',
+                      **gate_kwargs: Any) -> float:
     logits = run_reference_gemm(inputs)
-    run_mega_gate(inputs, outputs, use_shared_as_routed, num_topk=num_topk, num_shared_experts=num_shared_experts)
-    weight_diff = check_topk_weights(inputs, outputs, logits, inputs['mask'], num_topk=num_topk)
+    run_mega_gate(inputs, outputs, use_shared_as_routed, num_topk=num_topk,
+                  num_shared_experts=num_shared_experts, scoring_func=scoring_func, **gate_kwargs)
+    weight_diff = check_topk_weights(inputs, outputs, logits, inputs['mask'], num_topk=num_topk,
+                                     scoring_func=scoring_func)
 
     # The split reduction is order-fixed, so every launch must be bitwise identical
     expected = {name: tensor.clone() for name, tensor in outputs.items() if tensor is not None}
     for _ in range(num_repeats):
-        run_mega_gate(inputs, outputs, use_shared_as_routed, num_topk=num_topk, num_shared_experts=num_shared_experts)
+        run_mega_gate(inputs, outputs, use_shared_as_routed, num_topk=num_topk,
+                      num_shared_experts=num_shared_experts, scoring_func=scoring_func, **gate_kwargs)
         for name, tensor in expected.items():
             assert_bitwise_equal(outputs[name], tensor, name)
     return weight_diff
@@ -450,6 +476,26 @@ def test_mega_gate_scoring_modes() -> None:
 
 @test_filter(lambda: get_arch_major() >= 8)
 @torch.no_grad()
+def test_mega_gate_vlm_image_mask() -> None:
+    torch.manual_seed(3)
+    # DSV4.1 VLM routing passes image_bias + image_token_mask at decode (128) and prefill (16384).
+    for num_tokens, num_routed_experts, num_topk, with_mask in (
+        (128, 384, 6, False), (128, 384, 6, True), (128, 128, 3, False),
+        (16384, 384, 6, False), (16384, 384, 6, True),
+    ):
+        inputs = make_inputs(num_tokens, 5120, num_routed_experts, with_bias=True,
+                             with_image_bias=True, with_mask=with_mask, with_physical_map=True)
+        outputs = make_outputs(inputs, num_topk=num_topk, with_unmapped_topk_idx=True)
+        check_correctness(inputs, outputs, num_topk=num_topk)
+
+    # Decode BS=128 config with image mask and no physical map.
+    inputs = make_inputs(128, 5120, 384, with_bias=True, with_image_bias=True,
+                         with_mask=True, with_physical_map=False)
+    check_correctness(inputs, make_outputs(inputs, with_unmapped_topk_idx=True))
+
+
+@test_filter(lambda: get_arch_major() >= 8)
+@torch.no_grad()
 def test_mega_gate_sigmoid_bn288() -> None:
     inputs = make_inputs(4097, 4096, 288, with_mask=True, with_physical_map=False)
     inputs['x'].random_(-4, 5)
@@ -663,11 +709,345 @@ def test_mega_gate_sigmoid_infinite_logits() -> None:
         deep_gemm.use_deterministic_algorithms(False)
 
 
+@test_filter(lambda: get_arch_major() >= 8)
+@torch.no_grad()
+def test_mega_gate_low_smem_generic_routing() -> None:
+    torch.manual_seed(11)
+    cases = []
+    # VLM masked routing: image_token_mask + valid mask + bias + sqrt_softplus.
+    for tokens in (32, 64, 72, 96, 128, 192, 256, 512):
+        cases.append(dict(tokens=tokens, hidden=5120, experts=384, topk=6,
+                          with_bias=True, with_image_bias=True, with_mask=True,
+                          with_physical_map=tokens != 72, scoring_func='sqrtsoftplus'))
+    # General plain-text MoE routing: no image_token_mask, no valid mask.
+    plain_cases = [
+        (384, 128, True, 'softmax'),
+        (384, 96, False, 'softmax'),
+        (384, 128, True, 'sigmoid'),
+        (384, 72, False, 'sigmoid'),
+        (384, 96, True, 'sqrtsoftplus'),
+        (384, 72, False, 'sqrtsoftplus'),
+        (256, 128, True, 'softmax'),
+        (256, 128, True, 'sigmoid'),
+        (256, 96, True, 'sqrtsoftplus'),
+        (128, 128, True, 'softmax'),
+        (128, 128, True, 'sigmoid'),
+        (128, 72, True, 'sqrtsoftplus'),
+    ]
+    for experts, tokens, with_bias, scoring_func in plain_cases:
+        cases.append(dict(tokens=tokens, hidden=5120, experts=experts, topk=6,
+                          with_bias=with_bias, with_image_bias=False, with_mask=False,
+                          with_physical_map=False, scoring_func=scoring_func))
+    for tokens in (32, 64, 96, 128, 192, 256, 512):
+        for experts in (128, 256, 384):
+            if experts == 384 or tokens in (72, 96, 128):
+                continue
+            cases.append(dict(tokens=tokens, hidden=5120, experts=experts, topk=6,
+                              with_bias=True, with_image_bias=False, with_mask=False,
+                              with_physical_map=False, scoring_func='softmax'))
+
+    for idx, case in enumerate(cases):
+        tokens, hidden, experts = case['tokens'], case['hidden'], case['experts']
+        topk = case['topk']
+        scoring_func = case['scoring_func']
+        inputs = make_inputs(
+            tokens, hidden, experts,
+            with_bias=case['with_bias'], with_image_bias=case['with_image_bias'],
+            with_mask=case['with_mask'], with_physical_map=case['with_physical_map'])
+        if not case['with_image_bias']:
+            assert inputs['image_token_mask'] is None
+        if not case['with_mask']:
+            assert inputs['mask'] is None
+        logits = run_reference_gemm(inputs)
+        mode_outputs = {}
+        for mode in ('0', '1'):
+            with _env_vars(DG_MEGA_GATE_LOW_SMEM_TILE=mode):
+                outputs = make_outputs(inputs, num_topk=topk, with_unmapped_topk_idx=True)
+                run_mega_gate(inputs, outputs, num_topk=topk, scoring_func=scoring_func)
+                torch.cuda.synchronize()
+                repeat = make_outputs(inputs, num_topk=topk, with_unmapped_topk_idx=True)
+                run_mega_gate(inputs, repeat, num_topk=topk, scoring_func=scoring_func)
+                torch.cuda.synchronize()
+            for name in ('topk_idx', 'topk_weights', 'unmapped_topk_idx'):
+                assert_bitwise_equal(outputs[name], repeat[name], f'{name} env={mode}')
+            check_topk_weights(inputs, outputs, logits, inputs['mask'], num_topk=topk,
+                               scoring_func=scoring_func)
+            assert torch.isfinite(outputs['topk_weights']).all()
+            mode_outputs[mode] = outputs
+        off, on = mode_outputs['0'], mode_outputs['1']
+        assert torch.equal(on['topk_idx'], off['topk_idx']), f'Route mismatch {case}'
+        torch.testing.assert_close(on['topk_weights'], off['topk_weights'], rtol=1e-4, atol=1e-5)
+        if case['with_image_bias'] or case['with_mask'] or case['with_physical_map']:
+            assert torch.equal(on['unmapped_topk_idx'], off['unmapped_topk_idx'])
+
+
+_LOW_SMEM_TOKENS = (32, 64, 96, 128, 192, 256, 512)
+_LOW_SMEM_EXPERTS = (128, 256, 384)
+_MEGA_GATE_CONFIG_CASES = tuple(
+    (f'plain_t{tokens}_e{experts}', tokens, 5120, experts, 6,
+     True, False, False, 'softmax')
+    for tokens in _LOW_SMEM_TOKENS for experts in _LOW_SMEM_EXPERTS
+) + (
+    ('plain_t4096_e384', 4096, 5120, 384, 6, True, False, False, 'softmax'),
+    ('vlm_t128_e384', 128, 5120, 384, 8, True, True, True, 'sqrtsoftplus'),
+    ('plain_t65_e384', 65, 5120, 384, 6, True, False, False, 'softmax'),
+    ('plain_t97_e384', 97, 5120, 384, 6, True, False, False, 'softmax'),
+)
+
+
+def _expected_low_smem_config(tokens: int, hidden: int, experts: int, num_sms: int,
+                              max_smem_kb: int = 0):
+    group = 128
+    e = ((experts + group - 1) // group) * group
+    bn, bk, wm, wn, stages = group // 2, 128, 16, 16, 3
+    budget = 256 * 1024
+    low_budget = min(budget, max_smem_kb * 1024) if max_smem_kb > 0 else budget // 2
+
+    def ceil_div(a, b):
+        return (a + b - 1) // b
+
+    def align(a, b):
+        return ceil_div(a, b) * b
+
+    min_count = ceil_div(num_sms, 2)
+
+    def try_candidate(sk, m_tiles):
+        if hidden % (sk * bk) != 0:
+            return None
+        producers = sk * (e // bn)
+        if producers <= 0 or producers > num_sms:
+            return None
+        count = m_tiles * producers
+        if count < min_count or count > num_sms:
+            return None
+        bm = align(ceil_div(tokens, m_tiles), 16)
+        if bm < 16 or bm > group or ceil_div(tokens, bm) != m_tiles:
+            return None
+        smem = max(bm * bn * 2, stages * (bm + bn) * bk * 2)
+        if smem <= 0 or smem > low_budget:
+            return None
+        return dict(tile=(bm, bn, bk), warp=(wm, wn), stages=stages, split_k=sk,
+                    threads=(bm // wm) * (bn // wn) * 32, smem=smem,
+                    sms=min(num_sms, count))
+
+    for sk in (2, 4):
+        candidate = try_candidate(sk, 2)
+        if candidate is not None:
+            return candidate
+    for sk in (2, 4):
+        if hidden % (sk * bk) != 0:
+            continue
+        producers = sk * (e // bn)
+        if producers <= 0 or producers > num_sms:
+            continue
+        lo = max(1, ceil_div(min_count, producers))
+        hi = num_sms // producers
+        for m_tiles in range(lo, hi + 1):
+            if m_tiles == 2:
+                continue
+            candidate = try_candidate(sk, m_tiles)
+            if candidate is not None:
+                return candidate
+    return None
+
+
+def _run_mega_gate_config_probe() -> None:
+    with torch.no_grad():
+        for _, tokens, hidden, experts, topk, bias, image_bias, mask, scoring_func in _MEGA_GATE_CONFIG_CASES:
+            inputs = make_inputs(tokens, hidden, experts, with_bias=bias,
+                                 with_image_bias=image_bias, with_mask=mask,
+                                 with_physical_map=image_bias)
+            outputs = make_outputs(inputs, num_topk=topk, with_unmapped_topk_idx=True)
+            run_mega_gate(inputs, outputs, num_topk=topk, scoring_func=scoring_func)
+        torch.cuda.synchronize()
+
+
+@test_filter(lambda: get_arch_major() >= 8)
+@torch.no_grad()
+def test_mega_gate_low_smem_config_budget() -> None:
+    script = str(Path(__file__).resolve())
+    base_env = {**os.environ, 'DG_PRINT_CONFIGS': '1'}
+    for name in ('DG_MEGA_GATE_LOW_SMEM_TILE', 'DG_MEGA_GATE_MAX_SMEM_KB', 'HGGC_WARM_UP'):
+        base_env.pop(name, None)
+    pattern = re.compile(
+        r'MegaGateConfig\(tokens=(\d+), hidden=(\d+), experts=(\d+), topk=(\d+), deterministic=(\d+)\): '
+        r'MegaGateConfig\(tile=(\d+)x(\d+)x(\d+), warp=(\d+)x(\d+), stages=(\d+), split_k=(\d+), '
+        r'warp_k=(\d+), threads=(\d+), smem=(\d+), sms=(\d+)\)'
+    )
+
+    def probe(extra: dict[str, str]):
+        env = {**base_env, **extra}
+        out = subprocess.run(
+            [sys.executable, '-u', script, '--probe-config'],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout
+        recs = {}
+        for match in pattern.finditer(out):
+            values = tuple(map(int, match.groups()))
+            tokens, hidden, experts, topk = values[:4]
+            recs[(tokens, hidden, experts, topk)] = dict(
+                tile=values[5:8], warp=values[8:10], stages=values[10], split_k=values[11],
+                threads=values[13], smem=values[14], sms=values[15],
+            )
+        return recs, out
+
+    recs_unset, out_unset = probe({})
+    recs_zero, _ = probe({'DG_MEGA_GATE_LOW_SMEM_TILE': '0'})
+    assert recs_unset == recs_zero, f'Default low-SMEM tile is not disabled:\n{out_unset}'
+
+    recs_auto, out_auto = probe({'DG_MEGA_GATE_LOW_SMEM_TILE': '1'})
+    recs_kb0, _ = probe({'DG_MEGA_GATE_LOW_SMEM_TILE': '1', 'DG_MEGA_GATE_MAX_SMEM_KB': '0'})
+    recs_kb128, _ = probe({'DG_MEGA_GATE_LOW_SMEM_TILE': '1', 'DG_MEGA_GATE_MAX_SMEM_KB': '128'})
+    recs_kb32, out_kb32 = probe({'DG_MEGA_GATE_LOW_SMEM_TILE': '1', 'DG_MEGA_GATE_MAX_SMEM_KB': '32'})
+    assert recs_auto == recs_kb0 == recs_kb128
+    assert recs_kb32 == recs_unset, f'Small SMEM budget did not fall back:\n{out_kb32}'
+
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    keys = {(tokens, hidden, experts, topk) for _, tokens, hidden, experts, topk, *_ in _MEGA_GATE_CONFIG_CASES}
+    assert set(recs_auto) == keys, f'Missing config records:\n{out_auto}'
+    for name, tokens, hidden, experts, topk, *_ in _MEGA_GATE_CONFIG_CASES:
+        key = (tokens, hidden, experts, topk)
+        auto, off = recs_auto[key], recs_unset[key]
+        expected = _expected_low_smem_config(tokens, hidden, experts, num_sms)
+        if expected is None:
+            assert auto == off, f'{name} expected fallback, got {auto}'
+        else:
+            assert auto == expected, f'{name} expected {expected}, got {auto}'
+
+    def cfg(tokens, experts, topk=6):
+        return recs_auto[(tokens, 5120, experts, topk)]
+
+    assert cfg(128, 384) == dict(tile=(64, 64, 128), warp=(16, 16), stages=3, split_k=2,
+                                 threads=512, smem=98304, sms=24)
+    assert cfg(128, 256) == dict(tile=(64, 64, 128), warp=(16, 16), stages=3, split_k=4,
+                                 threads=512, smem=98304, sms=32)
+    assert cfg(128, 384, topk=8) == cfg(128, 384)
+    for tokens in (32, 64, 96, 128, 192, 256):
+        assert cfg(tokens, 384) != recs_unset[(tokens, 5120, 384, 6)]
+    assert cfg(512, 384) == recs_unset[(512, 5120, 384, 6)]
+    assert cfg(512, 256) == recs_unset[(512, 5120, 256, 6)]
+    assert cfg(4096, 384) == recs_unset[(4096, 5120, 384, 6)]
+    assert cfg(65, 384) == dict(tile=(48, 64, 128), warp=(16, 16), stages=3, split_k=2,
+                                threads=(48 // 16) * (64 // 16) * 32, smem=86016, sms=24)
+    assert cfg(97, 384) == dict(tile=(64, 64, 128), warp=(16, 16), stages=3, split_k=2,
+                                threads=(64 // 16) * (64 // 16) * 32, smem=98304, sms=24)
+
+
+def _refresh_mega_gate_inputs(inputs: dict[str, Any], seed: int) -> None:
+    gen = torch.Generator(device='cuda').manual_seed(seed)
+    hidden = inputs['x'].shape[1]
+    inputs['x'].copy_(torch.randn(inputs['x'].shape, device='cuda', dtype=torch.bfloat16, generator=gen))
+    inputs['weight'].copy_(
+        torch.randn(inputs['weight'].shape, device='cuda', dtype=torch.bfloat16, generator=gen).mul_(hidden ** -0.5))
+    if inputs['bias'] is not None:
+        inputs['bias'].copy_(torch.randn(inputs['bias'].shape, dtype=torch.float32, device='cuda', generator=gen))
+    if inputs['image_bias'] is not None:
+        inputs['image_bias'].copy_(torch.randn(inputs['image_bias'].shape, dtype=torch.float32, device='cuda', generator=gen))
+    if inputs['mask'] is not None:
+        mask = torch.rand(inputs['mask'].shape, device='cuda', generator=gen) >= 0.25
+        mask[0] = True
+        inputs['mask'].copy_(mask)
+    if inputs['image_token_mask'] is not None:
+        inputs['image_token_mask'].copy_(torch.rand(inputs['image_token_mask'].shape, device='cuda', generator=gen) < 0.5)
+
+
+def _check_mega_gate_graph_replay(inputs: dict[str, Any], num_topk: int, scoring_func: str,
+                                  low_smem: str, seed_base: int) -> None:
+    with _env_vars(DG_MEGA_GATE_LOW_SMEM_TILE=low_smem):
+        outputs = make_outputs(inputs, num_topk=num_topk, with_unmapped_topk_idx=True)
+        launch = lambda: run_mega_gate(inputs, outputs, num_topk=num_topk, scoring_func=scoring_func)
+        _refresh_mega_gate_inputs(inputs, seed_base)
+        launch(); torch.cuda.synchronize()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            launch()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            launch()
+        torch.cuda.synchronize()
+
+        for seed in (seed_base + 1, seed_base + 2):
+            _refresh_mega_gate_inputs(inputs, seed)
+            outputs['topk_idx'].fill_(-2)
+            outputs['topk_weights'].fill_(float('nan'))
+            if outputs['unmapped_topk_idx'] is not None:
+                outputs['unmapped_topk_idx'].fill_(-2)
+            graph.replay(); torch.cuda.synchronize()
+            check_topk_weights(inputs, outputs, run_reference_gemm(inputs), inputs['mask'],
+                               num_topk=num_topk, scoring_func=scoring_func)
+            eager = make_outputs(inputs, num_topk=num_topk, with_unmapped_topk_idx=True)
+            run_mega_gate(inputs, eager, num_topk=num_topk, scoring_func=scoring_func)
+            torch.cuda.synchronize()
+            assert_bitwise_equal(outputs['topk_idx'], eager['topk_idx'], 'topk_idx')
+            assert_bitwise_equal(outputs['topk_weights'], eager['topk_weights'], 'topk_weights')
+            assert_bitwise_equal(outputs['unmapped_topk_idx'], eager['unmapped_topk_idx'], 'unmapped_topk_idx')
+
+
+@test_filter(lambda: get_arch_major() >= 8)
+@torch.no_grad()
+def test_mega_gate_low_smem_cuda_graph_replay() -> None:
+    torch.manual_seed(17)
+    graph_cases = [
+        ('vlm_low_smem', 128, 384, 6, True, True, True, 'sqrtsoftplus', '1', 1500),
+        ('vlm_default', 128, 384, 6, True, True, True, 'sqrtsoftplus', '0', 1510),
+        ('plain_softmax_low_smem', 128, 384, 6, True, False, False, 'softmax', '1', 1520),
+        ('plain_sigmoid_e256_low_smem', 128, 256, 6, True, False, False, 'sigmoid', '1', 1530),
+        ('plain_softmax_e128_low_smem', 128, 128, 6, True, False, False, 'softmax', '1', 1540),
+        ('plain_tokens_32_low_smem', 32, 384, 6, True, False, False, 'softmax', '1', 1550),
+        ('plain_tokens_64_low_smem', 64, 384, 6, True, False, False, 'softmax', '1', 1560),
+        ('plain_tokens_96_low_smem', 96, 384, 6, True, False, False, 'softmax', '1', 1570),
+        ('plain_tokens_192_low_smem', 192, 384, 6, True, False, False, 'softmax', '1', 1580),
+        ('plain_tokens_256_low_smem', 256, 384, 6, True, False, False, 'softmax', '1', 1590),
+        ('plain_tokens_512_low_smem', 512, 384, 6, True, False, False, 'softmax', '1', 1600),
+    ]
+    for _, tokens, experts, topk, bias, image_bias, mask, scoring_func, low_smem, seed in graph_cases:
+        inputs = make_inputs(tokens, 5120, experts, with_bias=bias, with_image_bias=image_bias,
+                             with_mask=mask, with_physical_map=image_bias)
+        _check_mega_gate_graph_replay(inputs, topk, scoring_func, low_smem, seed)
+
+
+@test_filter(lambda: get_arch_major() >= 8)
+@torch.no_grad()
+def test_mega_gate_low_smem_partial_rows() -> None:
+    torch.manual_seed(19)
+    for tokens in (64, 65, 96, 97, 128):
+        inputs = make_inputs(tokens, 5120, 384, with_bias=True, with_physical_map=False)
+        logits = run_reference_gemm(inputs)
+        mode_outputs = {}
+        for low_smem in ('0', '1'):
+            with _env_vars(DG_MEGA_GATE_LOW_SMEM_TILE=low_smem):
+                outputs = make_outputs(inputs, num_topk=6, with_unmapped_topk_idx=True)
+                run_mega_gate(inputs, outputs, num_topk=6, scoring_func='softmax')
+                torch.cuda.synchronize()
+                repeat = make_outputs(inputs, num_topk=6, with_unmapped_topk_idx=True)
+                run_mega_gate(inputs, repeat, num_topk=6, scoring_func='softmax')
+                torch.cuda.synchronize()
+            for name in ('topk_idx', 'topk_weights', 'unmapped_topk_idx'):
+                assert_bitwise_equal(outputs[name], repeat[name], f'{name} tokens={tokens} low_smem={low_smem}')
+            check_topk_weights(inputs, outputs, logits, None, num_topk=6, scoring_func='softmax')
+            assert torch.isfinite(outputs['topk_weights']).all()
+            mode_outputs[low_smem] = outputs
+        off, on = mode_outputs['0'], mode_outputs['1']
+        assert torch.equal(on['topk_idx'], off['topk_idx']), f'Route mismatch tokens={tokens}'
+        torch.testing.assert_close(on['topk_weights'], off['topk_weights'], rtol=1e-4, atol=1e-5)
+        assert torch.equal(on['unmapped_topk_idx'], off['unmapped_topk_idx'])
+
+
 if __name__ == '__main__':
+    if '--probe-config' in sys.argv:
+        _run_mega_gate_config_probe()
+        raise SystemExit(0)
+    test_mega_gate_vlm_image_mask()
     test_mega_gate_sigmoid_bn288()
     test_mega_gate_sigmoid_routing_controls()
     test_mega_gate_softmax_routing_controls()
     test_mega_gate_sigmoid_infinite_logits()
     test_mega_gate_scoring_modes()
     test_mega_gate_api_contract()
+    test_mega_gate_low_smem_generic_routing()
+    test_mega_gate_low_smem_config_budget()
+    test_mega_gate_low_smem_cuda_graph_replay()
+    test_mega_gate_low_smem_partial_rows()
     test_mega_gate()
