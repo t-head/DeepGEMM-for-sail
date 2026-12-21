@@ -34,6 +34,8 @@ def _mega_moe_staged_agree_reason(group, num_ranks, local_reason):
 
 
 def _mega_moe_staged_dispatch_reason(sym_buffer, num_tokens, activation, activation_clamp, fast_math, has_replicas=False):
+    if os.environ.get('DG_MEGAMOE_FP4_PREFER_STAGED') == '0':
+        return 'DG_MEGAMOE_FP4_PREFER_STAGED=0'
     if not _mega_moe_staged_env_enabled():
         return 'DG_MEGAMOE_STAGED=1 or DG_MEGAMOE_FP4_STAGED=1 is not enabled'
     if sym_buffer.mma_type != 'fp4xfp4':

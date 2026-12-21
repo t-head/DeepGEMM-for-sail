@@ -411,7 +411,8 @@ static void sm89_fp4_fp4_mega_moe(
     const void* staged_shared_ptr) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_sms = device_runtime->get_num_sms();
-    const bool mega_moe_staged_requested = mega_moe_staged_env_enabled();
+    const bool prefer_non_staged = get_env<int>("DG_MEGAMOE_FP4_PREFER_STAGED", 1) == 0;
+    const bool mega_moe_staged_requested = !prefer_non_staged && mega_moe_staged_env_enabled();
     if (mega_moe_staged_requested) {
         std::string fallback_reason = mega_moe_staged_support_reason(
             num_ranks, num_experts_per_rank, num_topk, hidden, intermediate_hidden,
@@ -466,9 +467,9 @@ static void sm89_fp4_fp4_mega_moe(
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
     const bool l2_split_sync = (phase == 4 || phase == 8) || split_sync;
     const bool wide_offsets = int64_t(num_topk) * num_max_tokens_per_rank * l2_weights.size(1) > UINT32_MAX;
-    const int decode_bm = fp4_decode_bm();
+    const int decode_bm = fp4_decode_bm(num_experts_per_rank, num_topk, num_tokens, prefer_non_staged);
     std::string fallback;
-    if (!get_env<int>("DG_MEGAMOE_FP4_DECODE", 0))
+    if (!prefer_non_staged && !get_env<int>("DG_MEGAMOE_FP4_DECODE", 0))
         fallback = "DG_MEGAMOE_FP4_DECODE is disabled";
     else if (!supports_fp4_decode_ranks(num_ranks))
         fallback = "rank count is not 8 or 32";
@@ -484,7 +485,7 @@ static void sm89_fp4_fp4_mega_moe(
         fallback = "token capacity is not aligned";
     else if (!supports_fp4_decode_base(config, hidden, intermediate_hidden, num_experts_per_rank, num_topk, num_tokens))
         fallback = "geometry or tile is unsupported";
-    else if (!supports_fp4_decode(config, hidden, intermediate_hidden, num_experts_per_rank, num_topk, num_tokens)) {
+    else if (!prefer_non_staged && !supports_fp4_decode(config, hidden, intermediate_hidden, num_experts_per_rank, num_topk, num_tokens)) {
         const int expected_m = fp4_decode_expected_m_per_expert(num_tokens, num_topk, num_experts_per_rank);
         const int max_avg_m = get_fp4_decode_max_avg_m();
         fallback = "expected_m_per_expert (" + std::to_string(expected_m) +
@@ -508,7 +509,8 @@ static void sm89_fp4_fp4_mega_moe(
     fp4_decode_status() = decode ? "hit" : ("fallback: " + fallback);
     Stage1RoutePolicy routes = Stage1RoutePolicy::PerToken;
     if (decode) {
-        std::tie(config, routes) = get_fp4_decode_config(config, l1_weights.size(2));
+        std::tie(config, routes) = get_fp4_decode_config(
+            config, l1_weights.size(2), num_experts_per_rank, num_topk, num_tokens, prefer_non_staged);
         l2_config = config.l2;
     }
     const auto& l1_config = config.l1;
