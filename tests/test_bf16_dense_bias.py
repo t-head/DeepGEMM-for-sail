@@ -20,6 +20,25 @@ def test_row_bias_pipeline(m, n, k):
     check_row_bias(m, n, k)
 
 
+@pytest.mark.parametrize("offset", [0, 1])
+def test_bf16_row_bias_pair_alignment(offset):
+    """Check both halves of each pair, M tails and cancellation before rounding."""
+    m, n, k = 1025, 5120, 512
+    a = torch.zeros((m, k), device="cuda", dtype=torch.bfloat16)
+    b = a.new_zeros((n, k))
+    a[:, :2] = 1
+    columns = torch.arange(n, device=a.device)
+    b[:, 0] = 256 + 2 * (columns % 31)
+    b[:, 1] = (1 + columns % 3).float() * .25
+    storage = a.new_empty(n + offset)
+    bias = storage[offset:].view(1, n)
+    bias.copy_(-b[:, 0])
+    d = a.new_empty((m, n))
+    dg.bf16_gemm_nt(a, b, d, c=bias)
+    assert torch.equal(d, b[:, 1].expand_as(d))
+    assert torch.equal(bias[0], -b[:, 0])
+
+
 def test_bf16_alias_and_empty_k():
     """Checks empty-K bias broadcast, in-place accumulation, and rejection of
     partial aliasing.

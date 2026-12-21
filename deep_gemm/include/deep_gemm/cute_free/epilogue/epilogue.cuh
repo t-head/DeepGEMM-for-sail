@@ -71,6 +71,28 @@ struct Epilogue {
       int n_offset, int warp_col, int lane, int max_col, Element const* bias,
       float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
     const int first = n_offset + warp_col * WARP_N + (lane % kThreadsCol) * kColsPerThread;
+    // A contiguous BF16 view can start at an odd element offset. Only
+    // vectorize full N tiles with a naturally aligned bias pointer.
+    if constexpr (IsAlignedN && std::is_same_v<Element, cutlass::bfloat16_t>) {
+      static_assert(kColsPerThread == 2 && kAccumPerThread == 8);
+      if (reinterpret_cast<uintptr_t>(bias) % alignof(PackedType) == 0) {
+        #pragma unroll
+        for (int ni = 0; ni < kMmasPerWarpN; ++ni) {
+          #pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const int col = first + ni * kMmaN + h * kHalfMmaN;
+            const auto pair = *reinterpret_cast<PackedType const*>(bias + col);
+            #pragma unroll
+            for (int mi = 0; mi < kMmasPerWarpM; ++mi) {
+              float* x = &accum[mi][ni][4 * h];
+              ElemTraits::add_pair(pair, x[0], x[1]);
+              ElemTraits::add_pair(pair, x[2], x[3]);
+            }
+          }
+        }
+        return;
+      }
+    }
     #pragma unroll
     for (int ni = 0; ni < kMmasPerWarpN; ++ni) {
       #pragma unroll
