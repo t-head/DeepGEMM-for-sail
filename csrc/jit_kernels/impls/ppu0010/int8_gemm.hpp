@@ -696,9 +696,16 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         return;
     }
     int num_sms = get_num_sms();
+    std::optional<deep_gemm_int8_lut::SharedFp8Tile> shared_ext_tile;
+    if (is_ppu1v5_device() && !configs.has_value() && !has_c &&
+        lhs.scalar_type() == torch::kFloat8_e4m3fn) {
+        const auto [arch_major, arch_minor] = device_runtime->get_arch_pair();
+        if (arch_major == 8 && arch_minor == 9 && num_sms == 39)
+            shared_ext_tile = deep_gemm_int8_lut::get_best_fp8_shared_ext_from_lut(m, n, k);
+    }
 
     if (is_ppu1v5_device() && !configs.has_value() && !has_c &&
-        lhs.scalar_type() == torch::kFloat8_e4m3fn &&
+        lhs.scalar_type() == torch::kFloat8_e4m3fn && !shared_ext_tile.has_value() &&
         !deep_gemm_lut::get_runtime_config(
             m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value() &&
         try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
@@ -721,7 +728,12 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             m, n, k, 1, num_sms, GemmType::Normal, 256, lut_kind, &from_runtime_lut);
         int warp_k = bk;  // default: WarpOnK=1
         bool dense_s2_opt = false;
-        if (!from_runtime_lut && is_ppu1v5_device() &&
+        if (shared_ext_tile.has_value() && !from_runtime_lut) {
+            std::tie(bm, bn, bk, wm, wn, nst, dense_s2_opt) = *shared_ext_tile;
+            warp_k = bk;
+            ns = num_sms;
+            sc = deep_gemm_int8::get_smem_config(nst, k, bm, bn, bk, 1);
+        } else if (!from_runtime_lut && is_ppu1v5_device() &&
             deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {
             dense_s2_opt = true;
             // warp_k remains = block_k (WarpOnK=1 for INT8; adaptive warp_k TODO)

@@ -199,4 +199,28 @@ inline std::optional<Tile> get_best_configs_from_lut(int m, int n, int k, GemmTy
     return it->second;
 }
 
+// Exact-shape shared-expert FP8 dense tiles: (block_m, block_n, block_k,
+// warp_m, warp_n, num_stages, dense_s2_opt). Kept separate so
+// DG_FP8_SHARED_LUT_TUNE=0 restores the default selection for A/B.
+// M < 256 and all W2 shapes keep the default heuristic; only these W1 shapes win.
+using SharedFp8Tile = std::tuple<int, int, int, int, int, int, bool>;
+
+inline const std::map<std::tuple<int, int, int>, SharedFp8Tile>& get_fp8_shared_dense_lut_1v5() {
+    static const std::map<std::tuple<int, int, int>, SharedFp8Tile> table = {
+        {{256, 4608, 5120}, {128, 128, 128, 32, 64, 3, false}},
+        {{320, 4608, 5120}, {160, 128, 128, 32, 64, 3, false}},
+    };
+    return table;
+}
+
+inline std::optional<SharedFp8Tile> get_best_fp8_shared_ext_from_lut(int m, int n, int k) {
+    if (!deep_gemm::is_ppu1v5_device() || deep_gemm::get_env<int>("DG_FP8_SHARED_LUT_TUNE", 1) == 0)
+        return std::nullopt;
+    if (m < 128 || (k % 128) != 0) return std::nullopt;
+    const auto& table = get_fp8_shared_dense_lut_1v5();
+    const auto it = table.find(std::make_tuple(m, n, k));
+    if (it == table.end()) return std::nullopt;
+    return it->second;
+}
+
 } // namespace deep_gemm_int8_lut
