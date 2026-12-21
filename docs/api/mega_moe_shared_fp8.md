@@ -185,3 +185,42 @@ Fusion saved 3.33% against serial and cost 9.03% over routed. It won
 67 of 70 comparisons with unchanged grids and maximum calc_diff 0.000244.
 This subset has a different workload mix from the 260-case run. The two
 replays do not replace the full four-model routed-only comparison.
+
+### Scheduling short shared up projections
+
+After a compute CTA publishes its own routes, it can execute local W1
+while CTA 0 builds the expert layout. Assign W1 tiles and their quantizers
+from the highest CTA index down so the low indices can start reshaping
+routed input scales. Copy CTAs stay out of the local projection. This
+uses the existing early quantization condition and requires split sync
+to be off. The other W1 schedules and W2 keep their previous ordering.
+
+A paired EP32 replay compared this schedule with the fused kernel at
+72c23d6. Each model used five Zipf inputs per size at 1, 4, 16, 32, 64,
+91, 128, 256 and 1024 tokens per rank. The first seven sizes qualified
+in this sample. The table reports full GPU kernel time for those inputs.
+
+| Model | Previous µs | Earlier W1 µs | Reduction | Faster cases |
+| --- | ---: | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash | 235.39 | 230.80 | 1.95% | 27/35 |
+| Kimi K3 | 397.88 | 386.73 | 2.80% | 34/35 |
+| MiniMax M3 | 198.74 | 187.70 | 5.55% | 35/35 |
+| Qwen4 Max | 339.22 | 330.39 | 2.60% | 27/35 |
+| All eligible | 292.81 | 283.91 | 3.04% | 123/140 |
+
+The 100 eligible single-kernel cases saved 4.66% in aggregate. For the
+40 eligible staged cases, Stage1 including pre-dispatch took 173.27 µs
+before and 168.21 µs after. Stage2 rose from 222.46 to 225.66 µs, leaving
+a 0.47% full reduction. The other 40 inputs used the same schedule in
+both paths and measured 0.69% slower in the second path. Including those
+inputs gives a 0.64% reduction across all 180 cases. All paired fused
+outputs matched elementwise on 32 ranks. One timed replay per input
+limits conclusions about small differences.
+
+An independent three-path replay of the final patch used all 13 sizes listed
+above. Routed, serial and fused averages were 554.00, 617.85 and 586.31 µs.
+Fusion saved 5.10% against serial and added 5.83% over routed. It won all
+240 decode cases (6.59% aggregate reduction) and 16 of 20 T1024 cases
+(2.57% reduction). The largest regression against serial was 0.95% on
+Kimi T1024. The fused grid matched the routed grid throughout. Maximum
+calc_diff was 0.001120 across the 260 cases and 32 ranks.

@@ -123,6 +123,8 @@ struct MegaMoESharedFP8 {
         __syncthreads();
     }
 
+    // Short W1 can use the metadata wait. Keep long projections behind SFA.
+    static constexpr bool kOverlapDispatch = Linear1 && EarlyQuant && !DG_MEGAMOE_SPLIT_SYNC;
     static constexpr uint32_t cols = (N + BN - 1) / BN;
     static constexpr uint32_t warps = MaxThreadsPerBlock / 32;
 
@@ -148,12 +150,12 @@ struct MegaMoESharedFP8 {
         if (blockIdx.x < CopyBlocks) return;
         const uint32_t mtiles = (rows + BM - 1) / BM;
         const uint32_t total = mtiles * cols;
+        // Early W1 and its quantizers start opposite the low-ID SFA workers.
+        // W2 already uses descending CTA order.
+        const uint32_t worker = Linear1 && !kOverlapDispatch
+            ? blockIdx.x - CopyBlocks : gridDim.x - 1 - blockIdx.x;
         const auto ticket_for = [&](uint32_t ordinal) {
-            // Give every available CTA one tile before issuing a second.
-            if constexpr (Linear1)
-                return blockIdx.x - CopyBlocks + ordinal * (gridDim.x - CopyBlocks);
-            else
-                return gridDim.x - 1 - blockIdx.x + ordinal * gridDim.x;
+            return worker + ordinal * (gridDim.x - CopyBlocks);
         };
         if (ticket_for(0) >= total) return;
 #if DG_MEGAMOE_FP4_DECODE
@@ -215,7 +217,6 @@ struct MegaMoESharedFP8 {
             // Only active W1 writers publish. Other CTAs keep processing routed work.
             comm::fence_route_writes();
             if (threadIdx.x == 0) tix::atomic_add_rel(&p.control->up_ready, 1);
-            const uint32_t worker = blockIdx.x - CopyBlocks;
             const uint32_t workers = quantizers<CopyBlocks>(rows);
             if (worker < workers) {
                 wait_for(&p.control->up_ready, producers<CopyBlocks>(rows));

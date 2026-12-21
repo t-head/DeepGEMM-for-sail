@@ -151,6 +151,12 @@ struct MegaMoEMxfp4Kernel {
                 if constexpr (!DG_MEGAMOE_SPLIT_SYNC)
                     publish_stage1_routes<Scheduler, MaxThreadsPerBlock, SharedStorageSize, Routes, true>(
                         scheduler_params, smem_buf, generation, capacity);
+#if DG_MEGAMOE_HAS_SHARED
+                // Local FP8 inputs are ready. After publishing its own routes a compute
+                // CTA can run short W1 while CTA 0 builds the expert layout.
+                if constexpr (Shared::kOverlapDispatch)
+                    Shared::template run<CopyBlocks>(*local, rows, smem_buf);
+#endif
                 prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
                     scheduler_params, signals, smem_buf, generation, capacity);
 
@@ -165,7 +171,7 @@ struct MegaMoEMxfp4Kernel {
                 }
 #if DG_MEGAMOE_HAS_SHARED
                 // Copy CTAs publish routed inputs while compute CTAs run the local projection.
-                if constexpr (!std::is_void_v<Shared>)
+                if constexpr (!Shared::kOverlapDispatch)
                     Shared::template run<CopyBlocks>(*local, rows, smem_buf);
 #endif
                 __ppu_prefetch_KSD((void*)scheduler_params.copy_grouped_layout);
