@@ -98,9 +98,10 @@ static std::pair<unsigned, unsigned> get_mqa_logits_grid(
                 best_splits = s;
             }
         }
-        // Keep the wide kernel and QKVGrid. For very few Q blocks use
-        // one full resident wave and at least eight KV tiles per split.
-        if (config.wide_dsa && q_grid <= 2 && config.kv_partitions >= 1024 && capacity >= q_grid) {
+        // On M890P the 32-split cap leaves a 78-CTA wave underfilled for
+        // one or two Q blocks. At ~64K keys, allow up to one wave while
+        // keeping at least eight KV tiles per split.
+        if (config.wide_dsa && q_grid <= 2 && config.kv_partitions >= 512 && capacity >= q_grid) {
             best_splits = std::min<uint64_t>(capacity / q_grid, config.kv_partitions / 8);
         }
         return {static_cast<unsigned>(q_grid), static_cast<unsigned>(best_splits)};
@@ -536,7 +537,7 @@ static MqaLogitsConfig get_best_configs(torch::ScalarType qk_dtype, int seq_len_
         if (config.wide_dsa) {
             config.kv_partitions = std::max(1, ceil_div(kv_span, config.block_kv));
             config.schedule = MqaLogitsSchedule::QKVGrid;
-        } else if (is_compressed && seq_len_k >= 1024 && seq_len_k < 8192 &&
+        } else if (is_compressed && seq_len_k >= 2048 && seq_len_k < 8192 &&
                    seq_len_q <= 8 * config.block_q &&
                    (num_heads == 32 || num_heads == 64) && logits_dtype == torch::kBFloat16) {
             config.balance_output_tiles = true;
