@@ -1096,6 +1096,65 @@ def test_mega_moe(case, fast_math, mega_moe_group):
                   fast_math=fast_math)
 
 
+@pytest.mark.parametrize("topk", [6, 4], ids=["sliced", "fallback"])
+def test_mega_moe_ep8_l2_scatter(topk, mega_moe_group):
+    # 52 expert slots per rank. Include partial tiles and vary weights between
+    # graph replays to exercise the per-slice publication protocol.
+    case = MegaMoECase("ep8_l2_scatter", 5120, 2304, 416, topk, 4096,
+                       tokens=(1, 1024, 2048, 4093, 4096), clamp=10.0, worlds=(8,), routing="random")
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, reference_tokens=8, edge_cases=True, verbose=False)
+
+
+def test_mega_moe_ep8_generation_wrap(mega_moe_group):
+    """A Top-4 view must retire old slice notifications before Top-6 reuses generation 2."""
+    case = MegaMoECase("ep8_wrap", 5120, 2304, 416, 6, 4096, worlds=(8,), routing="random")
+    case.require_world()
+    if int(os.getenv("DG_MEGAMOE_SPLIT_SYNC", "0")):
+        pytest.skip("split synchronization has no slice notifications")
+    rng = torch.Generator(device="cuda").manual_seed(20261222 + dist.get_rank())
+    x = torch.randn((4096, 5120), device="cuda", dtype=torch.bfloat16, generator=rng) * .5
+    ids = _make_routes(case, len(x), rng)
+    weights = torch.rand((len(x), 6), device="cuda", generator=rng).softmax(-1)
+    up, down, _ = _transform_weights(_make_weights(52, 4608, 5120, .5, rng),
+                                     _make_weights(52, 5120, 2304, .125, rng), case.activation)
+    base = deep_gemm.SymmBuffer(mega_moe_group, 416, 4096, 6, 5120, 2304)
+    alias = deep_gemm.SymmBuffer(mega_moe_group, 416, 4096, 4, 5120, 2304, base=base)
+
+    def forward(buf):
+        k = buf.num_topk
+        _pre_dispatch(x, ids[:, :k].contiguous(), weights[:, :k].contiguous(), buf)
+        y = torch.full_like(x, float("nan"))
+        deep_gemm.fp4_fp4_mega_moe(y, up, down, buf, activation="swiglu", activation_clamp=10.)
+        return y
+
+    try:
+        _compile_kernels(lambda: forward(base), lambda: forward(alias))
+        dist.barrier()
+        expected = forward(base)
+        forward(base)
+        # MegaMoESignals has 128 prefix bytes followed by 64 dispatch words.
+        # Advance only the ordinary scatter bank, as repeated Top-4 calls would.
+        offset = 128 // 4 + 64
+        flags = base.buffer.view(torch.int32).flatten()[offset:offset + 40].view(5, 8)
+        limit = (1 << 27) - 1
+        dist.barrier()
+        assert ((flags >> 1) == 2).all()
+        flags[0].fill_(((limit - 1) << 1) | 1)
+        dist.barrier()
+        forward(alias)
+        dist.barrier()
+        assert ((flags[0] >> 1) == limit).all()
+        assert (flags[1:] == 0).all(), "stale slice generation before wrap"
+        actual = forward(base)
+        dist.barrier()
+        assert ((flags >> 1) == 2).all()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        alias.destroy()
+        base.destroy()
+
+
 @pytest.mark.parametrize("linear_beta", [0.25, None], ids=["capped", "uncapped"])
 def test_mega_moe_situ_softcap(linear_beta, mega_moe_group):
     smoke = next(c for c in CASES if c.name == "smoke_situ")
