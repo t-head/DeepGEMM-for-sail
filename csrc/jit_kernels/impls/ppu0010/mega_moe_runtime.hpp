@@ -272,6 +272,15 @@ inline void launch_profiled(const std::shared_ptr<KernelRuntime>& runtime,
     }
     auto profiling_guard = deep_gemm::show_gemm_ut(profile);
     Runtime::launch(runtime, args);
+    if (phase_timing) {
+        DG_HGGC_RUNTIME_CHECK(hggcEventRecord(stop, current_stream()));
+        DG_HGGC_RUNTIME_CHECK(hggcEventSynchronize(stop));
+        float milliseconds = 0;
+        DG_HGGC_RUNTIME_CHECK(hggcEventElapsedTime(&milliseconds, start, stop));
+        printf("[phase-timing] %s %.6f\n", args.kernel_name, milliseconds);
+        DG_HGGC_RUNTIME_CHECK(hggcEventDestroy(stop));
+        DG_HGGC_RUNTIME_CHECK(hggcEventDestroy(start));
+    }
 }
 
 inline void log_gemm(const std::shared_ptr<KernelRuntime>& runtime, const char* name,
@@ -317,3 +326,10 @@ inline void launch_mega_moe_kernel(typename Runtime::Args args, const MegaMoEGem
 }
 
 } // namespace deep_gemm::mega
+    const bool phase_timing = get_env<int>("DG_MEGAMOE_PHASE_TIMING", 0) != 0;
+    hggcEvent_t start = nullptr, stop = nullptr;
+    if (phase_timing) {
+        DG_HGGC_RUNTIME_CHECK(hggcEventCreate(&start));
+        DG_HGGC_RUNTIME_CHECK(hggcEventCreate(&stop));
+        DG_HGGC_RUNTIME_CHECK(hggcEventRecord(start, current_stream()));
+    }
