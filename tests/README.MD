@@ -224,6 +224,18 @@ torchrun --standalone --nproc-per-node=8 tests/bench_mega_moe.py \
   --reference-tokens 8
 ```
 
+The explicit staged W4A4 path (`fp4_fp4_mega_moe_staged`, workspace
+`SymmBuffer(..., enable_staged=True)` and `supports_fp4_fp4_mega_moe_staged`)
+has its own EP8 parity suite and interleaved CUDA Graph A/B benchmark:
+
+```bash
+torchrun --standalone --nproc-per-node=8 tests/test_mega_moe_staged.py --suite all
+torchrun --standalone --nproc-per-node=8 -m pytest -q -s tests/test_mega_moe_staged.py
+torchrun --standalone --nproc-per-node=8 tests/bench_mega_moe_staged.py \
+  --shapes dsv41,flash --tokens 512 1024 2048 4096 8192 16384 32768 \
+  --routing balanced skewed --repeat 20
+```
+
 EP16 uses two nodes of eight devices: set `--nnodes=2`, `--node-rank=0/1`,
 `--master-addr` and `--master-port` consistently. Enable the appropriate
 symmetric-memory fabric transport and use idle devices on every rank.
