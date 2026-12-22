@@ -1105,6 +1105,15 @@ entry that violates the device's tile, alignment or resource requirements is
 rejected before JIT/launch, just like an invalid explicit configuration. See the
 [LUT loader](csrc/jit_kernels/heuristics/ppu0010/runtime_lut.hpp) for validation rules.
 
+On M890, dense BF16 GEMM with BF16 output and no `c` selects tiles by
+layout, wave count and matrix dimensions. Explicit `configs` and matching
+external NT entries take precedence over the [built-in exceptions](csrc/jit_kernels/heuristics/ppu0015/bf16_dense_lut.hpp).
+The built-in entries and adaptive wave selection require a ZW-M890P
+running with all 39 physical CUs. General tuned tiles require 16-byte-aligned
+inputs and output and the full CU budget of the device. The compact
+NT tile (224 × 256) also supports reduced CU budgets when the regular and
+compact grids both need four waves.
+
 ## Optimizations
 
 We indicate the techniques excluded from ACTLIZE with 🐳.

@@ -51,9 +51,13 @@ template <typename Element,
           int WARP_M, int WARP_N, int WARP_K, int STAGES,
           bool DenseS2Opt, bool OverlapPrologue, class BlockSync = DefaultBlockSync,
           bool UseCPrefetchPipeline = false, typename COutput = Element,
-          bool PrefetchCInPrologue = false>
+          bool PrefetchCInPrologue = false, int UnrollLoadWarps = 0>
 struct Mainloop {
   static_assert(!PrefetchCInPrologue || UseCPrefetchPipeline, "C prefill requires paired A/B stages");
+  static constexpr bool kUnrollRing = UnrollLoadWarps != 0;
+  static constexpr int kLoadWarps = kUnrollRing ? UnrollLoadWarps : 1;
+  static_assert(!kUnrollRing || (!UseCPrefetchPipeline && !OverlapPrologue));
+  static_assert(kLoadWarps <= (BLOCK_M / WARP_M) * (BLOCK_N / WARP_N));
   // ---- Constants derived from the MMA atom + tile config ----
   static constexpr int kMmaM = MmaAtom::kMmaM;
   static constexpr int kMmaN = MmaAtom::kMmaN;
@@ -139,16 +143,36 @@ struct Mainloop {
     cutlass::platform::conditional_t<UseCPrefetchPipeline, CPrefetchParams, EmptyCPrefetchParams> c;
   };
 
+  // Preserve the single-warp predicate on the rolling path.
+  static __device__ __forceinline__ bool loads_ab(int warp_id) {
+    return kUnrollRing ? warp_id < kLoadWarps : warp_id == 0;
+  }
+
   static __device__ __forceinline__ void load_ab(
       Element* a, Element* b, Params const& p, int m, int n, int k) {
-    if constexpr (S2RAtomA::kTrans)
-      G2SAtomA::load(a, p.ptr_A, p.K, p.lda, k, m);
-    else
-      G2SAtomA::load(a, p.ptr_A, p.M, p.lda, m, k);
-    if constexpr (S2RAtomB::kTrans)
-      G2SAtomB::load(b, p.ptr_B, p.K, p.ldb, k, n);
-    else
-      G2SAtomB::load(b, p.ptr_B, p.N, p.ldb, n, k);
+    const auto load_a = [&]() {
+      if constexpr (S2RAtomA::kTrans)
+        G2SAtomA::load(a, p.ptr_A, p.K, p.lda, k, m);
+      else
+        G2SAtomA::load(a, p.ptr_A, p.M, p.lda, m, k);
+    };
+    const auto load_b = [&]() {
+      if constexpr (S2RAtomB::kTrans)
+        G2SAtomB::load(b, p.ptr_B, p.K, p.ldb, k, n);
+      else
+        G2SAtomB::load(b, p.ptr_B, p.N, p.ldb, n, k);
+    };
+    // Both issue warps participate in the same stage fence, wait and block barrier.
+    if constexpr (kLoadWarps == 2) {
+      if (threadIdx.x < 32) load_a();
+      else load_b();
+    } else if constexpr (kUnrollRing) {
+      load_b();
+      load_a();
+    } else {
+      load_a();
+      load_b();
+    }
   }
 
   // Number of k_pairs: each pair does 2 consecutive k_steps, matching cutlass3's
@@ -194,6 +218,8 @@ struct Mainloop {
       Element* slot, Params const& params, int m_offset, int n_offset) {
     constexpr int strip = 128 / sizeof(COutput);
     constexpr int strips_per_slot = (BLOCK_M + BLOCK_N) * BLOCK_K * sizeof(Element) / (BLOCK_M * 128);
+    constexpr bool kFullFP32Ring = cutlass::platform::is_same_v<COutput, float> &&
+        BLOCK_K == 64 && STAGES == 4 && STAGES * strips_per_slot * strip == BLOCK_N;
     // HGRTC 2.2 crashes on a device-local declaration in the prefetch lambda.
     int first_col;
     if constexpr (PrefetchCInPrologue) {
@@ -206,7 +232,7 @@ struct Mainloop {
     #pragma unroll
     for (int i = 0; i < strips_per_slot; ++i) {
       const int col = first_col + i * strip;
-      if (col < BLOCK_N)
+      if (kFullFP32Ring || col < BLOCK_N)
         epilogue::SharedCTile<COutput, BLOCK_M, strip>::template load_async<(BLOCK_N % strip != 0)>(
             destination + i * strip * BLOCK_M, params.c.source,
             params.M, params.N, m_offset, n_offset + col, n_offset + BLOCK_N);
@@ -235,7 +261,7 @@ struct Mainloop {
       BlockSync::join_input_stage();
     }
     if (issue_g2s) {
-      if (warp_id == 0) {
+      if (loads_ab(warp_id)) {
         load_ab(g2s_smem_a, g2s_smem_b, params, m_offset, n_offset, k_offset_next);
       }
     }
@@ -564,7 +590,7 @@ struct Mainloop {
       int s_start = OverlapPrologue ? 1 : 0;
       #pragma unroll
       for (int s = s_start; s < STAGES && k_tile_to_load < total_k_tiles; ++s) {
-        if (warp_id == 0) {
+        if (loads_ab(warp_id)) {
           const int slot = UseCPrefetchPipeline ? (first_stage + s) % STAGES : s;
           load_ab(a_slot(smem, slot), b_slot(smem, slot), params, m_offset, n_offset, k_tile_to_load * BLOCK_K);
         }
@@ -589,21 +615,35 @@ struct Mainloop {
     uint32_t a_reg[2][kMmasPerWarpM][4];
     uint32_t b_reg[2][kMmasPerWarpN][4];
 
-    for (int k_iter = 0; k_iter < total_k_tiles; ++k_iter) {
-      bool issue_g2s = (k_tile_to_load < total_k_tiles);
-      int next_read_stage = (read_stage + 1 >= STAGES) ? 0 : read_stage + 1;
-
-      mma_tile(read_stage, warp_row, warp_col, warp_k, smem, accum,
-               warp_id, issue_g2s,
-               a_slot(smem, read_stage), b_slot(smem, read_stage),
-               params, m_offset, n_offset, k_tile_to_load * BLOCK_K,
-               /*skip_preload=*/ (k_iter > 0),
-               /*next_stage=*/ next_read_stage,
-               a_reg, b_reg);
+    const auto step = [&](int stage, int load, int k_iter, bool issue_g2s, int next) {
+      mma_tile(stage, warp_row, warp_col, warp_k, smem, accum,
+               warp_id, issue_g2s, a_slot(smem, stage), b_slot(smem, stage),
+               params, m_offset, n_offset, load * BLOCK_K, k_iter > 0, next, a_reg, b_reg);
       progress.progress();
+    };
 
-      if (issue_g2s) ++k_tile_to_load;
-      if (++read_stage >= STAGES) read_stage = 0;
+    // Folding the rolling loop into a one-step unroll increases HGCC
+    // spills on wide NT tiles.
+    if constexpr (kUnrollRing) {
+      for (int base = 0; base < total_k_tiles; base += STAGES) {
+        #pragma unroll
+        for (int stage = 0; stage < STAGES; ++stage) {
+          const int k_iter = base + stage;
+          if (k_iter >= total_k_tiles) break;
+          const int load = k_iter + STAGES;
+          step(stage, load, k_iter, load < total_k_tiles, stage + 1 == STAGES ? 0 : stage + 1);
+          // HGCC changes the unrolled schedule if this load update is elided.
+          if (load < total_k_tiles) ++k_tile_to_load;
+        }
+      }
+    } else {
+      for (int k_iter = 0; k_iter < total_k_tiles; ++k_iter) {
+        const bool issue_g2s = k_tile_to_load < total_k_tiles;
+        const int next = read_stage + 1 >= STAGES ? 0 : read_stage + 1;
+        step(read_stage, k_tile_to_load, k_iter, issue_g2s, next);
+        if (issue_g2s) ++k_tile_to_load;
+        if (++read_stage >= STAGES) read_stage = 0;
+      }
     }
 
     cutlass::arch::cp_async_wait<0>();

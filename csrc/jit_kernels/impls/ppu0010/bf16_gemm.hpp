@@ -449,6 +449,9 @@ public:
         int b_cache_policy = 1;
         bool prefetch_c_in_prologue = false;
         DenseBf16Layout layout{};
+        bool vector_d = false;
+        int group_m = 2;  // Zero selects direct (M, N) grid coordinates.
+        int unroll_load_warps = 0;
     };
 
     struct GemmArguments {
@@ -513,7 +516,8 @@ public:
         auto key = std::make_tuple(info.gemm_type, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, use_packed_store, info.kernel_name, info.overlap_prologue,
-                               info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major);
+                               info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major,
+                               info.vector_d, info.group_m, info.unroll_load_warps);
         if constexpr (WithC)
             return std::tuple_cat(key, std::make_tuple(info.prefetch_c_in_prologue));
         else
@@ -560,10 +564,11 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
             std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             use_packed_store ? "true" : "false",
             info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
-            info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
-                             : kRowBias ? fmt::format(", {}, {}", info.layout.a_m_major, info.layout.b_n_major)
-                             : fmt::format(", {}, {}, {}, {}", WithC, WithC && info.prefetch_c_in_prologue,
-                                           info.layout.a_m_major, info.layout.b_n_major),
+            info.layout.nt() && !info.vector_d && info.group_m == 2 && !info.unroll_load_warps
+                ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
+                : kRowBias ? fmt::format(", {}, {}", info.layout.a_m_major, info.layout.b_n_major)
+                : fmt::format(", {}, {}, {}, {}, {}, {}, {}", WithC, WithC && info.prefetch_c_in_prologue,
+                              info.layout.a_m_major, info.layout.b_n_major, info.vector_d, info.group_m, info.unroll_load_warps),
             kRowBias ? ", const deep_gemm::Kernel::ElementOutput* bias" : "",
             kRowBias ? ", bias" : "",
             kSplitKPartial ? bf16_bias::kPartialOffsets : "");
@@ -790,7 +795,50 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
 }
 
 // 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
-using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
+using ConfigTuple = deep_gemm_bf16_common::ConfigResult;
+using DenseBf16Config = std::tuple<int, int, int, int, int, int, int, int, std::tuple<int, int, int>>;
+
+template <bool RowBias, bool TN = false>
+static bool bf16_gemm_buffered(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
+        int m, int n, int k, const std::optional<ConfigTuple>& configs, const cutlass::bfloat16_t* row_bias);
+
+static DenseBf16Config select_bf16_tile(const hggcDeviceProp& prop, int m, int n, int k, int sms, dense_lut::Tile t,
+                                        const DenseBf16Config& base, bool nn, bool wave, int& options) {
+    using namespace dense_lut;
+    const auto& [ns, bm, bn, bk, wm, wn, wk, stages, sc] = base;
+    const int tiles = ceil_div(m, t.bm) * ceil_div(n, t.bn);
+    const int base_tiles = ceil_div(m, bm) * ceil_div(n, bn);
+    // Replace a wave tile only when a single NT wave can fill more CUs.
+    if (wave && (tiles > sms || tiles <= base_tiles)) return base;
+    // Wider M tiles add no CU coverage in one wave. Avoid wider N warps when the last one is partial.
+    if ((t.options & Swizzled) && base_tiles <= sms && bn == t.bn &&
+        (bm < t.bm || (wn < t.wn && n % t.wn))) return base;
+    int warp_k = t.bk;
+    if (bk != wk) {
+        // Reuse the K partition, including each warp's slice, to preserve the reduction order.
+        if (bm != t.bm || bn != t.bn) return base;
+        t.bk = bk;
+        warp_k = wk;
+        const int max_stages = prop.sharedMemPerBlockOptin / (2 * (bm + bn) * bk);
+        t.stages = std::min(t.stages, max_stages);
+    }
+    const auto smem = deep_gemm_bf16_common::get_smem_config(t.stages, k, t.bm, t.bn, t.bk);
+    const int threads = (t.bm / t.wm) * (t.bn / t.wn) * (t.bk / warp_k) * prop.warpSize;
+    const size_t bytes = std::get<0>(smem);
+    if (threads > prop.maxThreadsPerBlock || bytes > prop.sharedMemPerBlockOptin) return base;
+    const int slots = std::min(int(prop.sharedMemPerMultiprocessor / bytes), prop.maxThreadsPerMultiProcessor / threads);
+    if (!slots || ((t.options & (SingleWave | Direct | Swizzled)) && tiles > sms * slots)) return base;
+    if (nn) {
+        const int base_slots = prop.sharedMemPerMultiprocessor / std::get<0>(sc);
+        const int base_waves = ceil_div(base_tiles, ns * base_slots);
+        const int waves = ceil_div(tiles, sms * slots);
+        // NN tiles must save a wave to justify extra padding.
+        if (waves > base_waves || (waves == base_waves && 1LL * tiles * t.bm * t.bn > 1LL * base_tiles * bm * bn))
+            return base;
+    }
+    options = t.options;
+    return {sms, t.bm, t.bn, t.bk, t.wm, t.wn, warp_k, t.stages, smem};
+}
 
 // The wide-N NT tile override is measured on pure NT GEMM only: WithC
 // accumulation and row-bias epilogues keep the general selector.
@@ -813,7 +861,8 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     }
     const int num_sms = get_num_tensor_sms_810e();
     const bool ppu1v5 = is_ppu1v5_device();
-    const bool limited = ppu1v5 && num_sms < device_runtime->get_prop()->multiProcessorCount;
+    const auto prop = ppu1v5 ? device_runtime->get_prop() : nullptr;
+    const bool limited = ppu1v5 && num_sms < prop->multiProcessorCount;
     if constexpr (kAllowGemv) {
         if (n == 1 && layout.nt() && !configs.has_value() && ppu1v5 &&
             gemv_dense_bf16(rhs, lhs, out, 1, m, k, true, source))
@@ -821,27 +870,62 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     }
     static constexpr GemmType kGemmType = GemmType::Normal;
 
-    using Config = std::tuple<int, int, int, int, int, int, int, int, std::tuple<int, int, int>>;
-
-    Config cfg;
+    constexpr bool bf16_output = std::is_same_v<ElementOutput, cutlass::bfloat16_t>;
+    const bool adaptive = Variant == Bf16GemmVariant::kDefault && bf16_output && ppu1v5 && !configs &&
+        deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k);
+    const bool allow_wave = adaptive && !limited && is_full_m890p(num_sms);
+    const bool aligned = adaptive && is_bf16x8_aligned(lhs.data_ptr()) &&
+        is_bf16x8_aligned(rhs.data_ptr()) && is_bf16x8_aligned(out.data_ptr());
+    const bool tune_dense = aligned && !limited;
+    // Compact NT has its own CU budget check, including reduced budgets.
+    const bool compact = aligned && layout.nt() && buffered_output_use_compact_tile(m, n, k, num_sms) &&
+        buffered_output_shape_stages(m, n, k);
+    const bool tn = layout.a_m_major && layout.b_n_major;
+    const bool aligned_fp32_c = WithC && std::is_same_v<ElementOutput, float> && !limited &&
+        (reinterpret_cast<uintptr_t>(source) | reinterpret_cast<uintptr_t>(out.data_ptr())) % 16 == 0;
+    const bool tune_tn = tn && (tune_dense || aligned_fp32_c);
+    const auto tile = !configs && (tune_dense || tune_tn) && !compact
+        ? select_tuned_bf16_tile(m, n, k, num_sms, layout, prop->l2CacheSize, WithC) : std::nullopt;
+    const bool buffered_nt = tune_dense && layout.nt() && !tile && buffered_output_automatic(m, n, k);
+    const auto fixed = layout.nt() && (tile || buffered_nt || compact)
+        ? get_runtime_bf16_config(m, n, k, 1, num_sms, kGemmType) : configs;
+    DenseBf16Config cfg;
     bool use_memory_policies = false;
-    const bool allow_wave = Variant == Bf16GemmVariant::kDefault && !WithC &&
-        std::is_same_v<ElementOutput, cutlass::bfloat16_t> && ppu1v5 && !limited && is_full_m890p(num_sms);
-    if (configs.has_value()) {
-        // Explicit config path: unpack the 8-element public tuple and force warp_k = block_k;
-        // adaptive selection is not re-evaluated here.
-        auto [ns, bm, bn, bk, wm, wn, nst, smem] = *configs;
+    int options = 0;
+    if (fixed) {
+        auto [ns, bm, bn, bk, wm, wn, nst, smem] = *fixed;
         if (!ppu1v5)
             smem = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, /*warp_k=*/bk, nst, smem);
-    } else if (!layout.nt()) {
-        // The dense LUT and GEMV specializations describe packed K-major inputs only.
-        auto [ns, bm, bn, bk, wm, wn, wk, stages] = select_transposed_bf16_tile(m, n, k, num_sms, layout, WithC, limited, allow_wave);
-        cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, wk, stages,
-            deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk));
+    } else if (compact) {
+        cfg = {num_sms, 224, 256, 64, 112, 32, 64, 4, deep_gemm_bf16_common::get_smem_config(4, k, 224, 256, 64)};
+    } else if (tile || !layout.nt()) {
+        if (tune_dense && tn && buffered_output_automatic(m, n, k, true) &&
+            bf16_gemm_buffered<false, true>(lhs, rhs, out, m, n, k, configs, nullptr)) return;
+        const auto wave = allow_wave && !layout.a_m_major
+            ? select_bf16_wave_tile(m, n, k, num_sms, layout.nt()) : std::nullopt;
+        auto [ns, bm, bn, bk, wm, wn, wk, stages] = wave ? *wave : layout.nt()
+            ? select_dense_bf16_tile(m, n, k, num_sms)
+            : select_transposed_bf16_tile(m, n, k, num_sms, layout, WithC, limited, tune_tn);
+        // Preserve the short-K three-stage path after the final wave selection.
+        const bool short_ring = allow_wave && !wave && stages > 3 &&
+            ((layout.nt() && bm == 128 && bn == 256 && bk == 64 && k <= 1024) ||
+             (layout.b_n_major && k <= 2048 && (bm + bn) * bk * 2 >= deep_gemm_adaptive::SMEM_SIZE / 4 &&
+              ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn) <= num_sms));
+        if (short_ring) stages = 3;
+        cfg = {ns, bm, bn, bk, wm, wn, wk, stages, deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk)};
+        options = layout.nt() ? dense_lut::AdaptiveMemory : 0;
+        if (tile && (!wave || layout.nt()) && !short_ring)
+            cfg = select_bf16_tile(*prop, m, n, k, num_sms, *tile, cfg, !layout.a_m_major && layout.b_n_major,
+                                   wave.has_value(), options);
+        if (options && !memory_policies_enabled())
+            options &= ~(dense_lut::AdaptiveMemory | dense_lut::Direct | dense_lut::Swizzled);
+        use_memory_policies = options & dense_lut::AdaptiveMemory;
     } else {
-        int selected_warp_k = 0;
+        if (buffered_nt && bf16_gemm_buffered<false>(lhs, rhs, out, m, n, k, configs, nullptr)) return;
+        // Keep untuned NT on the shared selector, including its wide-N policy.
         bool from_runtime_lut = false;
+        int selected_warp_k = 0;
         auto best = deep_gemm_bf16_common::get_best_configs(
             m, n, k, 1, num_sms, kGemmType, 256, &from_runtime_lut, &selected_warp_k,
             deep_gemm_bf16_common::DenseBf16Policy{allow_wave, wide_n_nt_allowed<CuteRuntime>()});
@@ -921,7 +1005,6 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         bool overlap_on = (waves > 3) && (k <= 2048);
         MemoryExecutionPolicy memory_policy;
         if (use_memory_policies) {
-            const auto prop = device_runtime->get_prop();
             memory_policy = get_memory_execution_policy(m, n, block_m, block_n,
                 num_sms_new, blocks_per_cu, num_sms, prop->multiProcessorCount);
         }
@@ -983,9 +1066,11 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         typename CuteRuntime::GemmKernelParams params =
             CuteRuntime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
-        const bool nonpersistent = memory_policy.nonpersistent;
+        const bool direct = options & dense_lut::Direct;
+        const bool nonpersistent = memory_policy.nonpersistent || direct || (options & dense_lut::Swizzled);
         DG_HOST_ASSERT(!nonpersistent || !overlap_on);
-        dim3 grid_cute_free(nonpersistent ? num_tiles : std::min(num_tiles, blocks_per_wave));
+        dim3 grid_cute_free = direct ? dim3(tiles_m, tiles_n)
+                                     : dim3(nonpersistent ? num_tiles : std::min(num_tiles, blocks_per_wave));
 
         // Step 3: build the kernel name for the matching variant (explicit '='
         // assignment avoids _ovlp_ovlp on re-entry) and compile ONLY that one
@@ -993,10 +1078,16 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         std::string cute_free_kernel_name =
             overlap_on ? "ppu0015_bf16_deep_gemm_cute_free_ovlp" : "ppu0015_bf16_deep_gemm_cute_free";
         if constexpr (WithC) cute_free_kernel_name += "_with_c";
+        const bool vector_d = options & dense_lut::VectorD;
+        const int group_m = direct ? 0 : (options & dense_lut::GroupM1 ? 1 : 2);
+        int load_warps = 0;
+        if (!overlap_on)
+            load_warps = options & dense_lut::ParallelLoads ? 2 : (options & dense_lut::BFirst ? 1 : 0);
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
-                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout},
+                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout,
+                            vector_d, group_m, load_warps},
             .launch_args = {grid, block_cute_free, smem_cute_free},
             .kernel_params = params,
         };
@@ -1031,9 +1122,12 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
 
             printf("[DenseGemm_BF16_CuteFree:]\n");
             if (!layout.nt()) printf("layout:%s\n", layout.name());
+            if (vector_d) printf("force_vector_d:1\n");
+            if (group_m == 1) printf("m_group:1\n");
+            if (load_warps) printf("unroll_load_warps:%d\n", load_warps);
             printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
             printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-                   grid_cute_free.x);
+                   grid_cute_free.x * grid_cute_free.y);
             printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n,
                    block_k, warp_m, warp_n, warp_k, num_stages);
             printf("SMSIZE:%d, vreg:%d, stack:%d\n", smem_cute_free, int(numRegs), int(localSize));
@@ -1676,22 +1770,21 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
         c ? d.copy_(*c) : d.zero_();
 }
 
-// Keep the retained strategy out of the legacy dispatcher's stack frame and
-// shortcut cache. The caller checks output dtype and handles C accumulation.
-template <bool RowBias = false, bool TN = false>
+// Row bias enters directly from bf16_bias::launch, before dense selection.
+template <bool RowBias, bool TN>
 [[gnu::noinline]] static bool bf16_gemm_buffered(const torch::Tensor& a, const torch::Tensor& b,
         const torch::Tensor& d, int m, int n, int k, const std::optional<ConfigTuple>& configs,
-        const cutlass::bfloat16_t* row_bias = nullptr) {
-    if (configs.has_value() ||
-        (reinterpret_cast<uintptr_t>(a.data_ptr()) | reinterpret_cast<uintptr_t>(b.data_ptr()) |
-         reinterpret_cast<uintptr_t>(d.data_ptr())) % 16 != 0 ||
-        !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
-        return false;
+        const cutlass::bfloat16_t* row_bias) {
+    if constexpr (RowBias) {
+        if (configs || !is_bf16x8_aligned(a.data_ptr()) || !is_bf16x8_aligned(b.data_ptr()) ||
+            !is_bf16x8_aligned(d.data_ptr()) || !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k)) return false;
+        if (deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
+                                              deep_gemm_lut::RuntimeLutKind::BF16)) return false;
+    }
     const auto prop = device_runtime->get_prop();
     const int ring_stages = buffered_output_stages(m, n, k, get_num_tensor_sms_810e(),
         prop->multiProcessorCount, std::string(prop->name) == "ZW-M890P", true, TN);
-    if (!ring_stages || (!TN && deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
-                                                           deep_gemm_lut::RuntimeLutKind::BF16))) return false;
+    if (!ring_stages) return false;
     using Runtime = BF16BufferedOutputRuntime<RowBias>;
     typename Runtime::Args args{};
     args.wide = !RowBias && !TN && wide_nt_pipeline(m, n, k);
@@ -1832,15 +1925,8 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         bf16_gemm_810e(a, b, d, m, n, k, configs);
     else if (d.scalar_type() == torch::kFloat)
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs, nullptr, layout);
-    else {
-        if (layout.a_m_major && layout.b_n_major && buffered_output_shape_stages(m, n, k, true) &&
-            buffered_output_automatic(m, n, k, true) &&
-            bf16_gemm_buffered<false, true>(a, b, d, m, n, k, configs)) return;
-        if (layout.nt() && buffered_output_shape_stages(m, n, k) &&
-            buffered_output_automatic(m, n, k) &&
-            bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
+    else
         bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, nullptr, layout);
-    }
 }
 
 } // namespace deep_gemm
