@@ -323,9 +323,28 @@ skips correctness and replay checks.
 The old `test_mega_moe.py ... --benchmark` command forwards to the benchmark
 entry and preserves the existing token/capacity aliases and timing arguments.
 
-Tile and copy-CTA selection lives in `csrc/jit_kernels/heuristics/ppu0010/mega_moe.hpp`.
+INT8 MegaMoE tile policy lives in
+`csrc/jit_kernels/heuristics/ppu0010/common_int8.hpp`; MegaMoE-specific
+constraints and copy-CTA selection live in
+`csrc/jit_kernels/heuristics/ppu0010/mega_moe.hpp`.
 Tile selection is internal; workspace constructors do not expose GEMM1/GEMM2
 tile overrides. Normal benchmark commands require no tuning overrides.
+
+For debugging only, PPU0010 INT8 MegaMoE accepts
+`DG_MEGAMOE_INT8_L1_TILE` and `DG_MEGAMOE_INT8_L2_TILE`. Each value contains
+six comma-separated fields in this order: `BM,BN,BK,WM,WN,stages`. Zero keeps
+the heuristic value for that field. Malformed values are ignored atomically;
+valid syntax is followed by the normal tile/resource validation. For example,
+this temporarily restores the stock production GEMM1 tile while keeping the
+heuristic L2 selection:
+
+```bash
+DG_MEGAMOE_INT8_L1_TILE='256,128,128,64,64,2' python tests/bench_mega_moe.py ...
+```
+
+Unset the variables (or run in a clean environment) to restore the default
+heuristic. These controls affect only the selected PPU0010 INT8 phase and are
+not a public API or a persistent tuning mechanism.
 The public calling example and workspace reuse contract are in the main README.
 
 # W4A8 correctness and performance tests
