@@ -154,9 +154,10 @@ Metadata is opaque; do not construct or modify its internal format.
 
 On M890, metadata generated with MXFP4 DSA indices schedules consecutive
 request runs together. Metadata is an int32 tensor with two columns.
-On 39 CUs, H32 page64 returns 235 rows for up to four queries. For larger
-inputs, one scan builds five- and six-CTA schedules in 313 rows, fitting
-the existing `8 * num_sms + 1` buffer. Page64 estimates work from the
+At full CU budget, H32 page64 uses six CTAs per CU for up to four
+queries. For larger inputs, one scan builds both the five- and six-CTA
+schedules in `8 * num_sms + 1` rows (313 rows on 39 CUs).
+Page64 estimates work from the
 query count and the table width capped at the output range. When the table
 covers that range, resizing the KV pool alone cannot change the schedule.
 For shorter tables, the six-CTA grid normally requires at least one pool
@@ -165,9 +166,10 @@ row spans two to eight KV rotations, one page per Q tile suffices.
 Long streams on the six-CTA grid can keep a full Q block in registers and
 reuse KV for one additional row in the same request.
 
-H32 page128 uses six CTAs per CU for
-power-of-two query counts from 32 through 4096 and five otherwise.
-H64 uses three. Single schedules have `num_sms * tb_per_cu + 1` rows.
+At full CU budget, H32 page128 uses six CTAs per CU for power-of-two
+query counts from 32 through 4096. Other H32 configurations, including
+reduced CU budgets, use five. H64 uses three. Single schedules have
+`num_sms * tb_per_cu + 1` rows.
 For a reusable buffer, copy and pass only the slice matching the returned
 shape. Regenerate metadata when query counts, request groups or lengths
 change, and recapture graphs after upgrading. The page table and cache
@@ -424,7 +426,12 @@ Empty windows do not read page-table entries.
 `indices[q]` is a request ID used for query pairing, not a row index into a
 request-level page table: expand the page table to one row per flattened Q.
 
-Adjacent queries in the same contiguous request-ID run are paired. Paired
+On M890, P128 Block8 keeps dense prefixes merged. For scattered IDs,
+the builder uses sampled overlap and the last wave to choose between
+merging pairs and scheduling individual queries. Both schedules process
+every valid candidate.
+
+The merge schedule pairs adjacent queries within each request-ID run. Paired
 queries must have the **same logical-to-physical page mapping**: metadata
 resolves their merged blocks using the first query's page-table row.
 Request IDs may recur in separate runs such as `0,1,0`; pairing does not
