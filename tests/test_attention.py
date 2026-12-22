@@ -244,6 +244,8 @@ def test_fp4_mqa_compressed_boundaries():
     tile_ends = [4099 - (i * 17 % 101) for i in range(17)]
     for label, starts, ends in (('short', base_starts, base_ends), ('wide', wide_starts, wide_ends),
                                 ('output_tiles', tile_starts, tile_ends),
+                                ('output_tiles_min', [0] * 17, [2048] * 17),
+                                ('small_q_64k', [0] * 16, [65536] * 16),
                                 ('small_q_long_kv', [0] * 16, [131072] * 16)):
         nq, nk, dim = len(starts), max(ends), 128
         ks = torch.tensor(starts, device='cuda', dtype=torch.int32)
