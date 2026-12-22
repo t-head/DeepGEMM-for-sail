@@ -162,7 +162,8 @@ static void launch_gemm(typename Runtime::Args& args, int expected_m) {
         {info.num_sms, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n,
          info.num_stages, args.launch_args.smem_size}};
     launch_profiled<Runtime>(runtime, args, profile);
-    log_gemm(runtime, name, args.launch_args, profile, blocks);
+    const char* specialization = Runtime::kIsLinear1 ? (info.pair_tail ? " pair_tail:1" : " pair_tail:0") : "";
+    log_gemm(runtime, name, args.launch_args, profile, blocks, specialization);
 }
 
 template <int Ranks, GatedActivation Activation>

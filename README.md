@@ -696,6 +696,10 @@ before their shared computation starts. Routing changes on graph replay
 affect which work items share weights without requiring another kernel
 launch or a host read of the routing counts.
 
+With `show_log=1`, the Stage1 launch record reports `pair_tail:1` for the
+paired specialization and `pair_tail:0` for the regular schedule. The
+number of experts that actually share weights depends on the routing counts.
+
 See [test_mega_moe.py](tests/test_mega_moe.py) for a complete example.
 
 ##### FP8, W4A8 and W4A16 MegaMoE

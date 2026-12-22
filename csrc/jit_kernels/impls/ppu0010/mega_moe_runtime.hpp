@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <limits>
 #include <type_traits>
 #include <torch/extension.h>
@@ -275,16 +276,18 @@ inline void launch_profiled(const std::shared_ptr<KernelRuntime>& runtime,
 }
 
 inline void log_gemm(const std::shared_ptr<KernelRuntime>& runtime, const char* name,
-                     const LaunchArgs& launch, const MegaMoEGemmProfile& info, int blocks_per_sm) {
+                     const LaunchArgs& launch, const MegaMoEGemmProfile& info, int blocks_per_sm,
+                     const char* specialization = "") {
     if (!info.data_type || !get_env<int>("show_log", 0))
         return;
     const auto [registers, stack_bytes] = get_kernel_resources(runtime);
     const auto& tile = info.tile;
-    printf("[%s] groups:%d problem:[%d,%d,%d] num_sms:%d blocks_per_sm:%d grid:%u\n"
+    printf("[%s] groups:%d problem:[%d,%d,%d] num_sms:%d blocks_per_sm:%d grid:%u%s\n"
            "tile:[%d,%d,%d] warp:[%d,%d] stages:%d smem:%d vreg:%d stack:%d\n",
         name, info.groups, info.m, info.n, info.k, tile.num_sms,
-        blocks_per_sm, launch.grid_dim.x, tile.block_m, tile.block_n, tile.block_k,
+        blocks_per_sm, launch.grid_dim.x, specialization, tile.block_m, tile.block_n, tile.block_k,
         tile.warp_m, tile.warp_n, tile.num_stages, launch.smem_size, registers, stack_bytes);
+    std::fflush(stdout);
 }
 
 // Cooperative kernels compile their grid size into the barrier protocol.

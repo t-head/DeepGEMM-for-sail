@@ -1096,15 +1096,26 @@ def test_mega_moe(case, fast_math, mega_moe_group):
                   fast_math=fast_math)
 
 
-@pytest.mark.parametrize("hidden", [3072, 4608], ids=["one_stripe", "multiple_stripes"])
-def test_mega_moe_smoke_paired_fp4_l1(mega_moe_group, hidden):
+@pytest.mark.parametrize("hidden, split_sync, expect_pair", [
+    pytest.param(3072, False, True, id="one_stripe"),
+    pytest.param(4608, False, False, id="multiple_stripes"),
+    pytest.param(3072, True, False, id="split_sync"),
+])
+def test_mega_moe_smoke_paired_fp4_l1(mega_moe_group, hidden, split_sync, expect_pair, capfd, monkeypatch):
     """Compare changing expert tails with the same data on the standard path."""
     rank, world = dist.get_rank(), dist.get_world_size()
     groups, topk, tokens = 16, 4, 512
     case = MegaMoECase("routed_l1", hidden, 1536, groups * world, topk, 2 * tokens,
-                       activation="situ", situ_beta=4., situ_linear_beta=25., worlds=(2, 4, 8))
+                       activation="situ", situ_beta=4., situ_linear_beta=25., worlds=(2, 4, 8, 16, 32, 64))
     case.require_world()
-    device = torch.accelerator.current_accelerator()
+    # Pairing needs copy workers and more than one wave of Stage1 tiles.
+    if expect_pair and not 3 < deep_gemm.get_num_sms() < groups * (2 * case.intermediate // 256):
+        pytest.skip("device cannot exercise pairing with this Stage1 grid")
+    monkeypatch.setenv("DG_MEGAMOE_SPLIT_SYNC", str(int(split_sync)))
+    buf = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, topk,
+                               hidden, case.intermediate, activation=case.activation, mma_type=case.mma_type)
+    device = buf.buffer.device
+    backend = getattr(torch, device.type)
     rng = torch.Generator(device=device).manual_seed(71 + rank)
     x = torch.randn(case.capacity, hidden, dtype=torch.bfloat16, device=device, generator=rng) * .5
     w1 = _make_weights(groups, 2 * case.intermediate, hidden, .5, rng)
@@ -1117,8 +1128,6 @@ def test_mega_moe_smoke_paired_fp4_l1(mega_moe_group, hidden):
     balanced = torch.arange(tokens * topk, device=device).view(tokens, topk) % groups + owner * groups
     ids[:tokens].copy_(balanced)
     y = torch.empty_like(x)
-    buf = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, topk,
-                               hidden, case.intermediate, activation=case.activation, mma_type=case.mma_type)
 
     def run(count):
         _pre_dispatch(x[:count], ids[:count], weights[:count], buf)
@@ -1126,12 +1135,26 @@ def test_mega_moe_smoke_paired_fp4_l1(mega_moe_group, hidden):
                                    situ_beta=case.situ_beta, situ_linear_beta=case.situ_linear_beta)
         return y[:count]
 
+    def check_launches(expected):
+        lines = capfd.readouterr().out.splitlines()
+        launches = [line for line in lines if line.startswith("[ppu0015_fp4_fp4_mega_moe_l1]")]
+        assert launches and all(f"pair_tail:{int(expected)}" in line.split() for line in launches), lines
+        return launches[-1]
+
     graph = None
     try:
         # Doubling the physical extent with masked rows takes the ordinary
         # dispatch path while retaining the same inputs and numerical contract.
         _compile_kernels(lambda: run(tokens), lambda: run(case.capacity))
-        graph, result = _capture_pipeline(lambda: run(tokens))
+        capfd.readouterr()
+        with monkeypatch.context() as env:
+            env.setenv("show_log", "1")
+            graph, result = _capture_pipeline(lambda: run(tokens))
+            captured = check_launches(expect_pair)
+            run(case.capacity)
+            regular = check_launches(False)
+        print(captured, regular, sep="\n")
+
         for tail in (0, 1, 16, 32, 33, "second", "hot", "empty", "restore"):
             ids[:tokens].copy_(balanced)
             if tail == "second":
@@ -1162,7 +1185,7 @@ def test_mega_moe_smoke_paired_fp4_l1(mega_moe_group, hidden):
             ids.fill_(-1)
         count = 0 if rank == 0 else tokens
         actual = run(count).clone()
-        torch.accelerator.synchronize()
+        backend.synchronize(device)
         dist.barrier()
         torch.testing.assert_close(actual, run(case.capacity)[:count], rtol=0, atol=0)
 
@@ -1172,7 +1195,7 @@ def test_mega_moe_smoke_paired_fp4_l1(mega_moe_group, hidden):
         graph.replay()
         torch.testing.assert_close(result.clone(), run(case.capacity)[:tokens], rtol=0, atol=0)
     finally:
-        torch.accelerator.synchronize()
+        backend.synchronize(device)
         del graph
         buf.destroy()
 
