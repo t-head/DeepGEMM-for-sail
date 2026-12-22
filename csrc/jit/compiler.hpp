@@ -289,9 +289,20 @@ public:
 
         // Per-kernel scheduling options.
         std::string per_kernel_flags;
+        const bool is_mega_mhc_decode_or_fn =
+            (name == "ppu0015_mega_mhc_decode" || name == "ppu0015_mega_mhc_fn_bf16");
+        const bool is_mega_mhc_large_tsm = (name == "ppu0015_mega_mhc_large_tsm");
+        const bool is_mega_mhc_single = (name == "ppu0015_mega_mhc_single");
+        const bool is_mega_mhc_tuned =
+            is_mega_mhc_decode_or_fn || is_mega_mhc_large_tsm || is_mega_mhc_single;
         if (get_ppu_arch() == AC_PPU0015) {
-            per_kernel_flags = " -Xllvm -ppu-patch-fence-ppu=false -Xllvm -wno-loop-miss-transform"
-                               " -Xllvm -ppu-cg-to-kp1=true -Xllvm -ppu-fix-uninit=true";
+            // Mega-mHC kernels explicitly initialize all live accumulators and
+            // predicated fragments; disabling -ppu-fix-uninit avoids redundant
+            // zero-init instructions inside tight split-K loops and prevents
+            // extra VGPR pressure / local spills at high occupancy.
+            per_kernel_flags = std::string(" -Xllvm -ppu-patch-fence-ppu=false -Xllvm -wno-loop-miss-transform"
+                                           " -Xllvm -ppu-cg-to-kp1=true -Xllvm -ppu-fix-uninit=") +
+                               (is_mega_mhc_tuned ? "false" : "true");
             const bool is_blockwise_scatter = name.find("fp8_blockwise_mega_moe_scatter") != std::string::npos;
             const bool use_warp_interleaving =
                 (name.find("fp8_grouped_deep_gemm") != std::string::npos) ||
@@ -342,10 +353,23 @@ public:
                                 " -Xllvm -ppu-enable-rewrite-partial-reg-uses=true"
                                 " -Xllvm -enable-threadIdx-x-div32-always-uniform=true -Xllvm -disable-expensive-opts=true";
         }
-        if (name == "ppu0015_mega_mhc_single")
-            per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true"
-                                " -Xllvm -ppu-pref-fma-reuse=true"
-                                " -Xllvm -ppu-pref-mma-reuse=true";
+        if (is_mega_mhc_tuned) {
+            per_kernel_flags += " -Xllvm -enable-threadIdx-x-div32-always-uniform=true";
+            if (is_mega_mhc_large_tsm || is_mega_mhc_single) {
+                // Disable -ppu-blksync-schedule-boundary so HGCC can schedule
+                // independent address/ALU instructions across CTA sync points
+                // to hide AIU/MMA latency while keeping explicit barrier order.
+                per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true"
+                                    " -Xllvm -ppu-enable-rewrite-partial-reg-uses=true"
+                                    " -Xllvm -ppu-blksync-schedule-boundary=false";
+                if (is_mega_mhc_large_tsm) {
+                    per_kernel_flags += " -Xllvm -ppu-force-vregrr=true";
+                } else {
+                    per_kernel_flags += " -Xllvm -ppu-pref-fma-reuse=true"
+                                        " -Xllvm -ppu-pref-mma-reuse=true";
+                }
+            }
+        }
         // Include paths for actlize and DeepGEMM headers
         std::string include_flags;
         for (const auto& path: actlize_include_paths())

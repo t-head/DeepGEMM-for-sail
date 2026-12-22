@@ -51,6 +51,18 @@ __device__ __inline__ uint32_t ld_shared_u32(const uint32_t* ptr) {
     return ret;
 }
 
+__device__ __forceinline__ uint4 ld_shared_v4(uint32_t addr) {
+    uint4 v;
+    asm volatile("ppu.ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr));
+    return v;
+}
+
+__device__ __forceinline__ void st_shared_v4(uint32_t addr, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
+    asm volatile("ppu.st.shared.v4.u32 [%0], {%1, %2, %3, %4};\n"
+                 :: "r"(addr), "r"(x), "r"(y), "r"(z), "r"(w));
+}
+
 __device__ __forceinline__ void red_add_rel_sys(
         int32_t* address, int32_t value) {
     asm volatile("ppu.atom.add.release.sys.global.s32 _, [%0], %1;"
@@ -108,6 +120,11 @@ __device__ __forceinline__ void st_global_wt_u32(void* dst, uint32_t v) {
 __device__ __forceinline__ void st_global_cs_v4(void* dst, uint4 v) {
     asm volatile("ppu.st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                  :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+}
+
+__device__ __forceinline__ void st_global_cs_v2(void* dst, uint2 v) {
+    asm volatile("ppu.st.global.cs.v2.u32 [%0], {%1,%2};"
+                 :: "l"(dst), "r"(v.x), "r"(v.y));
 }
 
 __device__ __forceinline__ void st_global_cs_u32(void* dst, uint32_t v) {
