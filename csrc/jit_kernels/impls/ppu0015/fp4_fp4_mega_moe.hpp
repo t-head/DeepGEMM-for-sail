@@ -306,16 +306,31 @@ static auto make_linear2_args(
     const torch::Tensor& l2_weights, const torch::Tensor& l2_weights_sf,
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     int32_t* masked_m, const layout::TokenSrcMetadata* src_info, const layout::SymBuffer<Ranks>& scatter_buffer,
-    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, const MegaMoEL2Config& config) {
+    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, MegaMoEL2Config config,
+    int num_tokens, bool split_sync) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
+    const bool wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX;
+    // The three-slot scatter ring is independent of the MMA stage count.
+    // Keep the existing tile and launch unchanged for ineligible peers.
+    const bool warp_pipeline = Ranks == 8 && num_experts_per_rank == 52 && num_topk == 6 &&
+        n == 5120 && k == 1152 && num_tokens >= 32768 && !split_sync && !replicas.weights && !wide_offsets &&
+        (config.block_m == 256 || config.block_m == 128) && config.block_n == 256 &&
+        config.block_k == 128 && config.warp_m == 64 && config.warp_n == 64 && config.num_stages == 3;
+    if (warp_pipeline) {
+        config.block_m = 128;
+        config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            config.num_stages, config.block_m, config.block_n, config.warp_m,
+            config.warp_n, config.block_k, n, false, false)) + 3 * 32 * 256 * 2;
+    }
     return typename Runtime::Args{
         .kernel_name = "ppu0015_fp4_fp4_mega_moe_l2",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
-                        .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX},
-        .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
+                        .wide_offsets = wide_offsets, .warp_pipeline = warp_pipeline},
+        .launch_args = {dim3(1), dim3(warp_pipeline ? scatter_pipeline::kCtaThreads :
+            (config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, m, l2_acts, l2_acts_sf, l2_weights, l2_weights_sf),
         .epilogue = {.src_info = src_info, .masked_m = masked_m,
                      .token_capacity = static_cast<uint32_t>(num_max_tokens_per_rank)},
@@ -361,7 +376,8 @@ static void ppu0015_fp4_fp4_mega_moe(
         scatter_buffer.base += mega_buffer.scatter_storage.offset;
         auto l2_args = make_linear2_args<Ranks>(
             l2_acts, l2_acts_sf, compact_m, l2_weights, l2_weights_sf, l2_replicas, num_experts_per_rank,
-            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, l2_config);
+            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, l2_config,
+            num_tokens, split_sync);
         l2_args.reduce_ids = mega_buffer.topk_idx.data<int64_t>(base);
         l2_args.reduce_weights = mega_buffer.topk_weights.data<float>(base);
         l2_args.reduce_output = y.data_ptr();
