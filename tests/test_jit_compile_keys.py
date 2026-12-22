@@ -23,6 +23,7 @@ CPP_SOURCE = r'''
 #include "jit_kernels/impls/ppu0015/fp4_gemm.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_gemm.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_dense_cute_free_runtime.hpp"
+#include "jit_kernels/impls/ppu0015/v41f_qkv_lora.hpp"
 
 #include <stdexcept>
 #include <vector>
@@ -582,6 +583,115 @@ void bf16_notsm_810e_checks() {
     expect_epilogue(Standard::generate_impl(args),
                     "GroupedBf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm, GroupedCStage, SHAPE_N>");
 }
+
+template <bool Cooperative>
+int check_v41f_policy_runtime(const deep_gemm::experimental::V41fProjectionPlan& plan,
+                              int n, int k, bool use_fp32_rows) {
+    using Runtime = deep_gemm::experimental::V41fProjectionRuntime<Cooperative>;
+    const auto& tile = plan.tile;
+    const int threads = (tile.m / tile.warp_m) * (tile.n / tile.warp_n) * 32;
+    auto make_args = [&](int m) {
+        deep_gemm::experimental::V41fProjectionArgs proj{};
+        proj.m = m;
+        deep_gemm::experimental::V41fQkvRowsArgs rows{};
+        if constexpr (Cooperative) rows.m = m;
+        return typename Runtime::Args{
+            {dim3(plan.num_sms), dim3(threads), plan.smem},
+            proj, rows, plan, n, k, use_fp32_rows};
+    };
+
+    const auto a_m1 = make_args(1);
+    const auto a_bm_prev = make_args(tile.m - 1);
+    const auto a_bm = make_args(tile.m);
+    const auto a_bm1 = make_args(tile.m + 1);
+    const auto a_bm2 = make_args(tile.m + 2);
+    const auto a_m0 = make_args(0);
+
+    const auto k_m1 = Runtime::compile_key(a_m1);
+    const auto k_bm_prev = Runtime::compile_key(a_bm_prev);
+    const auto k_bm = Runtime::compile_key(a_bm);
+    const auto k_bm1 = Runtime::compile_key(a_bm1);
+    const auto k_bm2 = Runtime::compile_key(a_bm2);
+    const auto k_m0 = Runtime::compile_key(a_m0);
+
+    const auto s_m1 = Runtime::generate_impl(a_m1);
+    const auto s_bm_prev = Runtime::generate_impl(a_bm_prev);
+    const auto s_bm = Runtime::generate_impl(a_bm);
+    const auto s_bm1 = Runtime::generate_impl(a_bm1);
+    const auto s_bm2 = Runtime::generate_impl(a_bm2);
+    const auto s_m0 = Runtime::generate_impl(a_m0);
+
+    if (std::get<13>(k_m1) != 3 || std::get<13>(k_bm_prev) != 3 || std::get<13>(k_bm) != 3 ||
+        std::get<13>(k_bm1) != 1 || std::get<13>(k_m0) != 1)
+        throw std::runtime_error("v41f b_cache_policy tuple entry mismatch");
+    if (k_bm == k_bm1 || s_bm == s_bm1)
+        throw std::runtime_error("v41f M=bm and M=bm+1 must produce distinct keys and sources");
+    if (k_m1 != k_bm || s_m1 != s_bm || k_bm_prev != k_bm || s_bm_prev != s_bm)
+        throw std::runtime_error("v41f changes within policy 3 must preserve key and source");
+    if (k_bm1 != k_bm2 || s_bm1 != s_bm2 || k_bm1 != k_m0 || s_bm1 != s_m0)
+        throw std::runtime_error("v41f changes within policy 1 must preserve key and source");
+    if (s_bm.find(", 3>;") == std::string::npos || s_bm1.find(", 1>;") == std::string::npos)
+        throw std::runtime_error("v41f generated V41fProjection policy template argument missing");
+    return 5;
+}
+
+int v41f_qkv_lora_checks() {
+    using namespace deep_gemm::experimental;
+    constexpr int kWAWidth = kV41QRank + kV41KVRank;
+    int count = 0;
+
+    // Exercise standalone and cooperative runtimes on explicit architecture-independent plans.
+    const auto fixed_wa = make_v41f_projection_plan(kV41Hidden, 39, {32, 32, 256, 32, 16, 3}, {});
+    const auto fixed_wb = make_v41f_projection_plan(kV41QRank, 39, {64, 128, 128, 32, 32, 3}, {});
+    const auto fixed_coop = make_v41f_projection_plan(
+        kV41Hidden, 39, {128, 128, 256, 32, 32, 3},
+        {V41fProjectionSchedule::Pipeline::PrefetchAndFuseScaleStore});
+    count += check_v41f_policy_runtime<false>(fixed_wa, kWAWidth, kV41Hidden, false);
+    count += check_v41f_policy_runtime<false>(fixed_wb, 32768, kV41QRank, false);
+    count += check_v41f_policy_runtime<true>(fixed_coop, kWAWidth, kV41Hidden, true);
+
+    auto policy_of = [](const V41fProjectionPlan& plan, int m, int n, int k, bool coop) {
+        const auto& tile = plan.tile;
+        const int threads = (tile.m / tile.warp_m) * (tile.n / tile.warp_n) * 32;
+        V41fProjectionArgs proj{};
+        proj.m = m;
+        V41fQkvRowsArgs rows{};
+        if (coop) {
+            rows.m = m;
+            using R = V41fProjectionRuntime<true>;
+            typename R::Args a{{dim3(plan.num_sms), dim3(threads), plan.smem}, proj, rows, plan, n, k, m > 128};
+            return std::get<13>(R::compile_key(a));
+        }
+        using R = V41fProjectionRuntime<false>;
+        typename R::Args a{{dim3(plan.num_sms), dim3(threads), plan.smem}, proj, rows, plan, n, k, false};
+        return std::get<13>(R::compile_key(a));
+    };
+
+    // Deterministic independent w_a / w_b gating across 3/3, 1/3, and 1/1 regimes.
+    if (policy_of(fixed_wa, 32, kWAWidth, kV41Hidden, false) != 3 ||
+        policy_of(fixed_wb, 32, 32768, kV41QRank, false) != 3 ||
+        policy_of(fixed_wa, 64, kWAWidth, kV41Hidden, false) != 1 ||
+        policy_of(fixed_wb, 64, 32768, kV41QRank, false) != 3 ||
+        policy_of(fixed_wa, 128, kWAWidth, kV41Hidden, false) != 1 ||
+        policy_of(fixed_wb, 128, 32768, kV41QRank, false) != 1)
+        throw std::runtime_error("v41f explicit independent w_a/w_b gating mismatch");
+
+    // Verify planner-selected tiles match the single-M-tile policy rule across architectures/LUTs.
+    for (const auto [m, cus, expect_coop] : {
+             std::tuple{32, 39, false},
+             std::tuple{64, 39, false},
+             std::tuple{256, 39, true},
+             std::tuple{256, 38, false}}) {
+        const auto plan = select_v41f_qkv_plan(m, 32768, cus, true, true);
+        const int expect_wa = (m > 0 && m <= plan.projection.tile.m) ? 3 : 1;
+        const int expect_wb = (m > 0 && m <= plan.q_b.tile.m) ? 3 : 1;
+        if (plan.cooperative_rows != expect_coop ||
+            policy_of(plan.projection, m, kWAWidth, kV41Hidden, plan.cooperative_rows) != expect_wa ||
+            policy_of(plan.q_b, m, 32768, kV41QRank, false) != expect_wb)
+            throw std::runtime_error("v41f planner-derived policy mismatch");
+    }
+    return count + 5;
+}
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -608,6 +718,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fp4", fp4_checks);
     m.def("gemv", gemv_checks);
     m.def("bf16_notsm_810e", bf16_notsm_810e_checks);
+    m.def("v41f_qkv_lora", v41f_qkv_lora_checks);
 }
 '''
 
@@ -728,6 +839,9 @@ static_assert(!std::is_same_v<deep_gemm::config_0::Kernel, deep_gemm::config_11:
         if 'ZW810E' not in torch.cuda.get_device_name():
             self.skipTest('requires an 810E device')
         self.native.bf16_notsm_810e()
+
+    def test_v41f_qkv_lora(self):
+        self.assertGreater(self.native.v41f_qkv_lora(), 0)
 
 
 if __name__ == '__main__':
