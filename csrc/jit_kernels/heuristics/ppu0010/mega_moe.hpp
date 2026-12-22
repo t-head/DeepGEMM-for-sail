@@ -16,6 +16,7 @@
 #include <deep_gemm/epilogue/gated_activation.cuh>
 
 #include <deep_gemm/layout/ppu0015_routed_moe.cuh>
+#include <deep_gemm/scheduler/ppu0015_mega_moe_fp4_tiles.cuh>
 #include "../ppu0015/common_fp8.hpp"
 #include "common_int8.hpp"
 #include "common_w4a16.hpp"
@@ -54,6 +55,7 @@ struct MegaMoEPhaseConfig {
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
+    bool pair_tail = false;
 };
 
 static constexpr int fp4_pre_dispatch_threads(int hidden) {
@@ -245,6 +247,36 @@ static MegaMoEL1Config get_l1_config(
     return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
 }
 
+// A single K stripe lets both A panels wait on their own copy flags before
+// sharing B. Select a single tile using the uniform host estimate, never the
+// workspace capacity or the device-side counts. Keep tuned copy budgets intact.
+static std::optional<MegaMoEL1Config> select_paired_fp4_l1(
+    const MegaMoEL1Config& base, int n, int k, int groups, int ranks, int tokens, int topk) {
+    using Rows = sched::Fp4L1Rows;
+    constexpr int bm = Rows::kCompact, bn = 256, bk = 64, warp = 64, stages = 4;
+    if (ranks < 2 || base.num_sms <= 3 || n % bn || k % 256 ||
+        int64_t(groups) * (n / bn) <= base.num_sms)
+        return std::nullopt;
+    const int stripe = aligned_copy_ktpf(k, bk);
+    if (k / bk > stripe) return std::nullopt;
+
+    // Near the first M boundary, a full panel and at most one quarter
+    // panel share the weight traffic of a single 256-row tile.
+    const int64_t routed = int64_t(tokens) * topk;
+    if (routed < int64_t(groups) * bm || routed > int64_t(groups) * (bm + Rows::kTail))
+        return std::nullopt;
+    const int expected_m = static_cast<int>(routed / groups) + 1;
+    int bytes = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        stages, bm, bn, warp, warp, bk, n, false, false));
+    constexpr auto tail_sf = deep_gemm_fp4_common::get_sf_per_stage_size(Rows::kTail, bk);
+    bytes = ceil_div(bytes, 128) * 128 + stages * (Rows::kTail * bk + tail_sf.first) - tail_sf.second;
+    const MegaMoEPhaseConfig tile{base.num_sms, bm, bn, bk, warp, warp, stages, bytes};
+    if (!fused_tile_fits(tile, ranks, groups) ||
+        bytes + sizeof(uint32_t) > deep_gemm_fp4_common::kPpuSmemCapacity / 2)
+        return std::nullopt;
+    return MegaMoEL1Config{tile, select_l1_copy_blocks(expected_m, n, k, groups, tile, stripe), stripe, true};
+}
+
 static MegaMoEL2Config get_l2_config(
     int shape_m, int expected_m, int n, int k, int num_experts_per_rank, int num_sms,
     const std::optional<Tile>& tile = std::nullopt) {
@@ -290,10 +322,10 @@ static const char* gated_activation_name(GatedActivation activation) {
 static const MegaMoEConfig& get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
     int hidden, int intermediate_hidden, int expected_m, int num_sms,
-    int num_tokens, int num_topk, GatedActivation activation) {
+    int num_tokens, int num_topk, GatedActivation activation, bool allow_paired_l1) {
     auto key = std::make_tuple(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                                hidden, intermediate_hidden, expected_m, num_sms,
-                               num_tokens, num_topk, activation);
+                               num_tokens, num_topk, activation, allow_paired_l1);
     static thread_local std::map<decltype(key), MegaMoEConfig> cache;
     if (const auto found = cache.find(key); found != cache.end())
         return found->second;
@@ -311,6 +343,11 @@ static const MegaMoEConfig& get_mega_moe_config(
     };
     if (const int pull = tuning.gemm1.pull_ctas.value_or(0); pull > 0 && pull < num_sms)
         config.l1.copy_blocks = pull;
+    else if (allow_paired_l1 && activation == GatedActivation::SiTU) {
+        if (auto paired = select_paired_fp4_l1(config.l1, intermediate_hidden * 2, hidden / 2,
+                                                num_experts_per_rank, num_ranks, num_tokens, num_topk))
+            config.l1 = *paired;
+    }
     return cache.emplace(std::move(key), config).first->second;
 }
 
