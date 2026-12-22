@@ -193,9 +193,9 @@ static void launch_mqa_logits(const std::string& include_header, const std::stri
     int blocks_per_cu = 0;
     hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, runtime->kernel, num_threads, smem_size);
     const uint64_t capacity = static_cast<uint64_t>(num_sms) * blocks_per_cu;
-    const auto [grid_x, grid_y] = deep_gemm_mqa_common::get_mqa_logits_grid(
+    const auto grid_dim = deep_gemm_mqa_common::get_mqa_logits_grid(
         config, kernel_params.seq_len_q, kernel_params.seq_len_k, capacity);
-    args.launch_args.grid_dim = dim3(grid_x, grid_y, 1);
+    args.launch_args.grid_dim = grid_dim;
 
     // Report the configuration before launch so it remains visible even
     // when the launch itself fails
@@ -217,7 +217,7 @@ static void launch_mqa_logits(const std::string& include_header, const std::stri
             printf("ThreadblockShape[%d, %d], WarpShape[%d, %d], kNumQStages:%d, kNumKVStages:%d\n", config.block_kv,
                    config.block_qh, config.warp_kv, config.warp_qh, config.num_q_stages, config.num_kv_stages);
             printf("num_sms:%d, max_blocks_per_cu:%d, threadblock_count:%d, num_threads:%d\n", num_sms, blocks_per_cu,
-                   static_cast<int>(args.launch_args.grid_dim.x * args.launch_args.grid_dim.y), num_threads);
+                   static_cast<int>(grid_dim.x * grid_dim.y * grid_dim.z), num_threads);
         } else {
             printf("[mqa_logits:]\n");
             printf("kNumHeads:%d, kHeadDim:%d, seq_len_q:%u, seq_len_k:%u, stride_k:%llu\n", num_heads, head_dim,

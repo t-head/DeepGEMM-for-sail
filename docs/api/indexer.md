@@ -154,7 +154,7 @@ Metadata is opaque; do not construct or modify its internal format.
 On M890, metadata generated with MXFP4 DSA indices schedules consecutive
 request runs together. The returned int32 tensor has shape
 `[num_sms * tb_per_cu + 1, 2]` with a single schedule and an end sentinel.
-On 39 CUs, H32 uses six CTAs per CU on page64 and on page128 with
+At full CU budget, H32 uses six CTAs per CU on page64 and on page128 with
 power-of-two query counts from 32 through 4096. All other H32 plans
 use five. H64 uses three. The largest grouped MXFP4 schedule is therefore
 235 rows on 39 CUs, within an `8 * num_sms + 1` allocation (313 rows).
@@ -392,7 +392,12 @@ Empty windows do not read page-table entries.
 `indices[q]` is a request ID used for query pairing, not a row index into a
 request-level page table: expand the page table to one row per flattened Q.
 
-Adjacent queries in the same contiguous request-ID run are paired. Paired
+On M890, P128 Block8 keeps dense prefixes merged. For scattered IDs,
+the builder uses sampled overlap and the last wave to choose between
+merging pairs and scheduling individual queries. Both schedules process
+every valid candidate.
+
+The merge schedule pairs adjacent queries within each request-ID run. Paired
 queries must have the **same logical-to-physical page mapping**: metadata
 resolves their merged blocks using the first query's page-table row.
 Request IDs may recur in separate runs such as `0,1,0`; pairing does not

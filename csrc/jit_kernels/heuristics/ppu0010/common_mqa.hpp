@@ -72,7 +72,7 @@ static int get_num_threads(const MqaLogitsConfig& config) {
     return (config.block_qh / config.warp_qh) * (config.block_kv / config.warp_kv) * 32;
 }
 
-static std::pair<unsigned, unsigned> get_mqa_logits_grid(
+static dim3 get_mqa_logits_grid(
         const MqaLogitsConfig& config, uint64_t seq_len_q, uint64_t seq_len_k, uint64_t capacity) {
     DG_HOST_ASSERT(capacity > 0);
     if (config.schedule == MqaLogitsSchedule::PersistentQ)
@@ -89,10 +89,21 @@ static std::pair<unsigned, unsigned> get_mqa_logits_grid(
         const uint64_t max_splits = std::min<uint64_t>(
             32, std::max<uint64_t>(1, std::min(key_tiles, static_cast<uint64_t>(config.kv_partitions) / 8)));
         uint64_t best_splits = 1;
+        // Two single-ring CTAs can share one KV split on irregular Q spans.
+        const uint64_t rings = config.wide_dsa && config.block_kv == config.warp_kv ? 2 : 1;
+        const uint64_t resident = capacity;
+        capacity = ceil_div(capacity, rings);
+        // A CU budget limits the grid, not physical CTA placement. Use
+        // uniform KV splits when logical waves differ from resident waves.
+        const bool balance_tail = config.wide_dsa && config.balance_output_tiles && q_grid >= capacity &&
+                                  key_tiles <= static_cast<uint64_t>(config.kv_partitions) && get_num_sms() == get_sm_count();
+        // Charge the KV pipeline startup once per split.
+        const double cta_cost = 4.0 + (balance_tail ? config.num_kv_stages : 0);
+        uint64_t best_waves = 0;
         double best_cost = 1e30;
         for (uint64_t s = 1; s <= max_splits; ++s) {
             const uint64_t waves = ceil_div(q_grid * s, capacity);
-            const double cost = static_cast<double>(waves) * (static_cast<double>(config.kv_partitions) / s + 4.0);
+            const double cost = static_cast<double>(waves) * (static_cast<double>(config.kv_partitions) / s + cta_cost);
             if (cost < best_cost) {
                 best_cost = cost;
                 best_splits = s;
@@ -104,7 +115,36 @@ static std::pair<unsigned, unsigned> get_mqa_logits_grid(
         if (config.wide_dsa && q_grid <= 2 && config.kv_partitions >= 512 && capacity >= q_grid) {
             best_splits = std::min<uint64_t>(capacity / q_grid, config.kv_partitions / 8);
         }
-        return {static_cast<unsigned>(q_grid), static_cast<unsigned>(best_splits)};
+        if (balance_tail) {
+            const uint64_t full = q_grid / capacity;
+            const uint64_t tail = q_grid % capacity;
+            const uint64_t tiles = config.kv_partitions;
+            if (!tail) return {static_cast<unsigned>(q_grid * rings), 1};
+            // Keep uniform slices for a partial Q tile following one full
+            // wave. Account for the longest slice over every candidate wave.
+            const bool uniform_tail = full == 1 && seq_len_q % config.block_q != 0;
+            for (uint64_t extra = 1; extra <= max_splits && full + extra <= 65535; ++extra) {
+                const uint64_t pieces = extra * capacity / tail;
+                // With complementary slices the second wave fills the gaps in
+                // the first. Additional waves cannot reduce that work.
+                const bool pair = !uniform_tail && extra == 2;
+                const auto span = pair ? ceil_div(tiles * tail, capacity) : extra * ceil_div(tiles, pieces);
+                const double cost = full * (tiles + cta_cost) + span + extra * cta_cost;
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_waves = full + extra;
+                }
+                if (pair || pieces >= max_splits) break;
+            }
+            if (best_waves)
+                return {static_cast<unsigned>(capacity * rings), static_cast<unsigned>(best_waves)};
+        }
+        // Pack the residual Q wave only if its KV slices fill the grid exactly.
+        // Z lets skewed requests keep the same uniform partition at replay.
+        if (rings > 1 && q_blocks > resident && seq_len_q % config.block_q == 0 &&
+            (q_blocks % resident) * rings * best_splits == resident && ceil_div(q_blocks, resident) <= 65535)
+            return dim3(resident, ceil_div(q_blocks, resident), rings * best_splits);
+        return dim3(q_grid * rings, best_splits);
     }
     const uint64_t q_workers = std::min(capacity, std::max(uint64_t{1}, q_blocks));
     const uint64_t key_tiles = ceil_div(seq_len_k, static_cast<uint64_t>(config.block_kv));
@@ -154,7 +194,7 @@ struct FP4PagedVarlenConfig {
 
     // Keep eight math warps per CTA for both supported head counts: H32
     // uses split128, H64 split256. The default tiles fit five/three
-    // resident blocks respectively. The 39-CU H32 override below uses six.
+    // resident blocks respectively. The H32 override below uses six.
     static constexpr uint32_t split_kv(uint32_t num_heads) {
         return kMathWarps * kWarpKV * num_heads / kQueryHeadRows;
     }
@@ -167,11 +207,11 @@ struct FP4PagedVarlenConfig {
     static constexpr uint32_t kSingletonCostMultiplier = 2;
 };
 
-static PagedTile get_fp4_varlen_tile(int num_heads, int page_kv, int rows, int num_sms) {
+static PagedTile get_fp4_varlen_tile(bool tune_h32, int num_heads, int page_kv, int rows, int num_sms) {
     using Config = FP4PagedVarlenConfig;
     // The builder has no KV cache or page table. Pick one grid using only
     // arguments shared by metadata and compute, including during graph replay.
-    if (num_sms == kM890PIndexerCUs && num_heads == 32) {
+    if (tune_h32) {
         // The P128 single-stage plan is calibrated for power-of-two VERIFY
         // grids from 8 to 1024 four-row requests. Six workers leave room
         // for two in-flight pairs of KV pages.
@@ -325,8 +365,11 @@ static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_head
     const int mma_heads = std::max(16, num_heads);
     const int query_tiles = ceil_div(next_n, mma_heads / num_heads);
     PagedTile tile;
+    // The six-worker grouped plan targets a full device. With a reduced
+    // CU budget, keep the two-Q-stage plan for reuse across query tiles.
+    const bool tune_h32 = grouped && is_fp4 && num_heads == 32 && num_sms == get_sm_count();
     if (grouped and is_fp4) {
-        tile = get_fp4_varlen_tile(num_heads, page_kv, query_rows, num_sms);
+        tile = get_fp4_varlen_tile(tune_h32, num_heads, page_kv, query_rows, num_sms);
     } else if (not is_fp4 and qk_dtype == torch::kInt8 and num_heads <= 8) {
         tile = get_int8_avg_paged_tile();
     } else if (is_fp8_h8 or (is_fp4 and num_heads == 8)) {
@@ -338,7 +381,7 @@ static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_head
         tile = get_paged_mqa_logits_tile(query_tiles, mma_heads, head_dim, c10::elementSize(qk_dtype), is_fp4);
     }
     PagedMqaConfig config{tile, next_n, query_tiles, mma_heads, grouped, is_fp8_h8};
-    if (is_fp4 && grouped && num_heads == 32 && page_kv == 128 && num_sms == kM890PIndexerCUs) {
+    if (tune_h32 && page_kv == 128) {
         const int workers = num_sms * tile.tb_per_cu;
         if (tile.stage_q == 1) {
             if (query_rows > workers)
@@ -525,19 +568,37 @@ static MqaLogitsConfig get_best_configs(torch::ScalarType qk_dtype, int seq_len_
 
     if (is_fp4) {
         // FP4 DSA is BF16-only with H32/H64; AVG returned above.
-        // Compressed DSA uses a wide 512x128 8-stage batched tile (2x KV reuse)
-        // with a 2D (q_block, kv_split) grid; uncompressed retains the 256x256 tile.
+        // Uncompressed logits retain the original 256x256 tile.
         config.warp_qh = 64;
         config.warp_kv = 64;
         config.num_q_stages = 1;
         const int kv_span = std::min(seq_len_k, max_seqlen_k);
-        config.wide_dsa = is_compressed && kv_span >= 8192 &&
+        constexpr int wide_qh = 512;
+        const bool long_kv = kv_span >= 8192;
+        // Short KV lists need two resident waves to amortize the wide tile.
+        // H64 balances output tiles without changing its head reduction.
+        const int wave_rows = get_mqa_q_rows_per_wave(wide_qh / num_heads, num_sms, 2);
+        // In short packed H64 extensions, a Q tile crossing a request
+        // boundary can span both KV windows. Keep the narrower main tile.
+        const bool packed_prefix = num_heads == 64 && kv_span < seq_len_k && seq_len_q < seq_len_k;
+        const bool balance = (!packed_prefix || seq_len_k >= 8192) &&
+            ((long_kv && num_heads == 32) || seq_len_q >= (long_kv ? 1 : 2) * wave_rows);
+        config.wide_dsa = is_compressed && (balance || long_kv) &&
                           logits_dtype == torch::kBFloat16 && (num_heads == 32 || num_heads == 64);
-        config.block_qh = config.wide_dsa ? 512 : 256;
+        config.block_qh = config.wide_dsa ? wide_qh : 256;
         config.block_q = config.block_qh / num_heads;
         config.block_kv = config.wide_dsa ? 128 : 256;
         config.num_kv_stages = config.wide_dsa ? 8 : 3;
         if (config.wide_dsa) {
+            // Uniform KV splits on a reduced grid also benefit from the
+            // balanced K-copy layout when H64 has less than one Q wave.
+            config.balance_output_tiles = balance || num_sms < get_sm_count();
+            if (balance && num_heads == 32) {
+                // At two full waves of four CTAs per CU, split the KV rings.
+                const bool single_ring = long_kv && seq_len_q > 4 * wave_rows;
+                if (single_ring) config.block_kv = config.warp_kv;
+                config.num_kv_stages = single_ring ? config.block_qh / config.warp_qh - 2 : 10;
+            }
             config.kv_partitions = std::max(1, ceil_div(kv_span, config.block_kv));
             config.schedule = MqaLogitsSchedule::QKVGrid;
         } else if (is_compressed && seq_len_k >= 2048 && seq_len_k < 8192 &&

@@ -26,7 +26,12 @@ inline constexpr uint32_t kNumTbPerCuPPU0015 = 7;
 inline constexpr uint32_t kNumWarpsPerCTAPPU0015 = 8;
 inline constexpr uint32_t kContiguousFlag = 0x80000000u;
 
-// Metadata buffer layout (all little-endian u32 words), produced by the metadata kernel:
+// P128 independent rows use the same buffer capacity. The split count
+// cannot reach UINT32_MAX under the Q and TopK limits. This tag is followed
+// by the rest of MetadataHeader, uint32 IDs[Q, TopK] and uint32 counts[Q].
+inline constexpr uint32_t kRowSchedule = UINT32_MAX;
+
+// Merged metadata buffer layout (all little-endian u32 words):
 //   [0, 16)                       MetadataHeader
 //   [16, 16 + S * sizeof(KVSplit))  one KVSplit per split: KVSplitHeader + KVBlockInfo[blocks_per_split]
 //   [schedule offset)             one ScheduleEntry per (wave, slot): [wave * kNumSlots + slot]
