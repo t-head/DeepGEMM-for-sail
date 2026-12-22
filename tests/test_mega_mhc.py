@@ -7,6 +7,7 @@ import torch
 import deep_gemm
 from deep_gemm import bench_kineto
 from deep_gemm.testing import assert_bitwise_equal, calc_diff
+from deep_gemm.testing.bench import suppress_stdout_stderr
 
 
 def _sinkhorn_reference(value: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
@@ -254,17 +255,25 @@ def benchmark_case(inputs, outputs):
     if int(os.environ.get('DG_USE_PPU_TOOLS', 0)):
         print(' > Benchmark skipped (DG_USE_PPU_TOOLS=1)', flush=True)
         return
-    kernel_names = 'ppu0015_mega_mhc'
     if torch.cuda.get_device_capability() == (8, 0):
         # Match the column separator so the main phase excludes pre/finish.
         kernel_names = ('ppu0010_mega_mhc_tc01_pre ', 'ppu0010_mega_mhc_tc01 ',
                         'ppu0010_mega_mhc_tc01_finish ')
+    else:
+        with suppress_stdout_stderr(), torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            deep_gemm.mega_mhc(**inputs, **outputs)
+            torch.cuda.synchronize()
+        kernel_names = tuple(sorted({
+            f'{e.key.split("(")[0]} ' for e in prof.key_averages()
+            if 'ppu0015_mega_mhc' in e.key
+        }))
+        assert kernel_names, 'No Mega-mHC kernel found'
     t = bench_kineto(lambda: deep_gemm.mega_mhc(**inputs, **outputs),
                      kernel_names, suppress_kineto_output=True)
     if isinstance(t, tuple):
         assert all(phase_t > 0 for phase_t in t), f'Missing Mega-mHC phase timing: {t}'
         t = sum(t)
-    assert t > 0, 'No Mega-mHC kernel timing found'
     tokens, hidden = inputs['x'].shape
     output = ('int8' if 'y_int8' in outputs else
               ('fp8+fp4' if 'y_fp4' in outputs else 'fp8') if 'y_fp8' in outputs else
@@ -367,6 +376,10 @@ def check_graph(warmup=False, mode='shifted', *, tokens=None, hidden=None):
         with torch.cuda.stream(stream):
             deep_gemm.mega_mhc(**larger_inputs, **larger_outputs)
         stream.synchronize()
+        larger_ref = mhc_reference(**larger_inputs)
+        for name, value in logical_outputs(larger_outputs).items():
+            assert torch.isfinite(value).all(), (growth_tokens, name)
+            assert calc_diff(value, larger_ref[name]) < 5e-5, (growth_tokens, name)
         cases.append((num_tokens, inputs, outputs, stream, graph))
     for seed in (2027, 2028):
         expected = []
@@ -752,7 +765,7 @@ def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
             check_int8_boundaries()
             check_int8_graph('shifted', 5120)
         for layout in layouts:
-            shifted_tokens = (1, 64, 65, 153, 200, 512, 520, 529, 624, 1016, 1024, 1025, 1248,
+            shifted_tokens = (1, 16, 47, 48, 64, 65, 80, 95, 96, 153, 200, 257, 288, 512, 520, 529, 624, 1016, 1024, 1025, 1248,
                               3834, 4095, 4096, 5334, 8192, 8193, 9984, 10321, 32768)
             if arch != (8, 0):
                 shifted_tokens += (65536, 65537) + ((131072,) if layout == 'token_fp4' else ())
