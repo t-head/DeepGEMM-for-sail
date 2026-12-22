@@ -218,7 +218,7 @@ static void launch_linear1(
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     uint8_t* l2_acts, uint16_t* l2_acts_sf, int compact_m, int num_topk,
     const sched::MegaMoESchedulerArguments& scheduler, layout::MegaMoESignals* signals,
-    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool decode,
+    const MegaMoEL1Config& config, bool fast_math, int expected_m, std::optional<Stage1RoutePolicy> decode,
     const typename GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>::Args& down) {
     auto launch = [&](auto activation_tag) {
         constexpr auto kind = decltype(activation_tag)::value;
@@ -234,7 +234,7 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         if (decode) {
-            args.launch_info.routes = Stage1RoutePolicy::PerToken;
+            args.launch_info.routes = *decode;
             // Both projections share the grid and the activation-specific epilogue ABI.
             args.launch_args.grid_dim.x = config.num_sms;
             const MegaMoEGemmProfile profile{"fp4", num_experts_per_rank, static_cast<int>(scheduler.shape_m),
@@ -346,18 +346,21 @@ static void ppu0015_fp4_fp4_mega_moe(
                                              hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
                                              num_tokens, num_topk, activation);
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
-    const int decode_bm = get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) && !split_sync && fast_math &&
+    const bool allow_decode = get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) && !split_sync && fast_math &&
         !l1_replicas.weights && !l2_replicas.weights && is_bf16x8_aligned(y.data_ptr()) &&
         num_max_tokens_per_rank >= layout::kTokenAlignment &&
-        int64_t(num_topk) * num_max_tokens_per_rank * hidden <= UINT32_MAX
+        int64_t(num_topk) * num_max_tokens_per_rank * hidden <= UINT32_MAX;
+    const int rr_rows = allow_decode ? fp4_rr_panel_rows(num_tokens, num_topk, num_experts_per_rank,
+        num_ranks, get_env<int>("DG_MEGAMOE_RR_LOGICAL_EXPERTS", 0)) : 0;
+    const int decode_bm = allow_decode
         ? fp4_decode_block_m(num_tokens, expected_m, hidden, intermediate_hidden,
-                             num_experts_per_rank, num_ranks, num_topk, config.l1.num_sms) : 0;
-    bool decode = false;
+                             num_experts_per_rank, num_ranks, num_topk, config.l1.num_sms, rr_rows) : 0;
+    std::optional<Stage1RoutePolicy> decode;
     if (decode_bm && mega_buffer.fits_decode_metadata(decode_bm)) {
-        auto candidate = get_fp4_decode_config(config.l1.num_sms, hidden / 2, decode_bm);
+        auto candidate = get_fp4_decode_config(config.l1.num_sms, hidden / 2, decode_bm, num_experts_per_rank, rr_rows);
         if (fused_tile_fits(candidate.l1, num_ranks, num_experts_per_rank)) {
             config = candidate;
-            decode = true;
+            decode = rr_rows > config.l1.warp_m ? Stage1RoutePolicy::PerPeer : Stage1RoutePolicy::PerToken;
         }
     }
     const auto& l1_config = config.l1;

@@ -366,20 +366,33 @@ static MegaMoEL1Config get_l1_config(
     return {config, copy_blocks, k_tiles_per_flag};
 }
 
+// Equal-length cyclic routing sends at most ceil(T * TopK / E) rows per
+// source to each logical expert. Splitting replicas cannot raise that bound.
+// Only use this hint for explicitly declared round-robin traffic.
+static int fp4_rr_panel_rows(int tokens, int topk, int groups, int ranks, int logical) {
+    constexpr int panel = 64;
+    if (tokens <= 0 || topk <= 0 || logical < topk || ranks <= 0 ||
+        logical % ranks || logical / ranks > groups)
+        return 0;
+    const int64_t per_source = ceil_div<int64_t>(int64_t(tokens) * topk, logical);
+    return per_source <= panel / ranks ? static_cast<int>(per_source * ranks) : 0;
+}
+
 // The shared CTA needs complete 256-column tiles for both projections
 // and 64-byte packed K tiles. Keep the uniform estimate rank-local.
 static int fp4_decode_block_m(int tokens, int expected_m, int hidden, int intermediate,
-                              int groups, int ranks, int topk, int sms) {
+                              int groups, int ranks, int topk, int sms, int rr_rows) {
     if (tokens <= 0 || tokens > 512 || ranks < 8 || ranks > 32 ||
         hidden % 512 != 0 || intermediate % 128 != 0 || intermediate < 384 || topk > 16 || sms <= 4)
         return 0;
     const int rows = expected_m - 1;
-    if (3 * rows >= 128 || prefer_fp4_wide_up(rows, 2 * intermediate, hidden, groups, ranks))
-        return 0;
-    // An almost empty expert needs only one M warp. With a longer queue,
-    // avoid reading a wide down projection for too many short M panels.
     if (!rows && groups < ranks)
         return 32;
+    if (rr_rows)
+        return 64;
+    if (3 * rows >= 128 || prefer_fp4_wide_up(rows, 2 * intermediate, hidden, groups, ranks))
+        return 0;
+    // Avoid reading a wide down projection for too many short M panels.
     const int reuse = std::max(1, ceil_div(hidden, intermediate));
     const int threshold = groups < ranks ? ceil_div(32, reuse) : 32;
     return rows < std::min(threshold, groups) ? 64 : 128;
@@ -387,7 +400,7 @@ static int fp4_decode_block_m(int tokens, int expected_m, int hidden, int interm
 
 // The projections reuse the same CTA and shared memory. SFB streams
 // without padding, but SFA keeps its usual bank-conflict padding.
-static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int bm) {
+static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int bm, int groups, int rr_rows) {
     constexpr int bn = 256, bk = 64, wn = 64, stages = 3;
     const int wm = std::max(32, bm / 2);
     const auto [sfa, tail] = deep_gemm_fp4_common::get_sf_per_stage_size(bm, bk);
@@ -395,7 +408,18 @@ static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int bm) {
     const int mainloop = stages * ((bm + bn) * bk + sfa + sfb) - tail;
     const int scatter = 2 * (bm / wm) * 16 * bn * int(sizeof(float));
     const MegaMoEPhaseConfig tile{sms, bm, bn, bk, wm, wn, stages, std::max(mainloop, scatter)};
-    return {{tile, 4, aligned_copy_ktpf(packed_k, bk)}, {tile, false}};
+    int copies = 4, stripe = aligned_copy_ktpf(packed_k, bk);
+    if (rr_rows && bm == 64) {
+        // Short panels amortize one release. For fuller panels, allow MMA
+        // to start after 1 KiB per row. The ready counter has three bits.
+        const bool whole = rr_rows <= wm;
+        const int min_bytes = whole ? packed_k : std::max(1024, ceil_div(packed_k, 7));
+        stripe = ceil_div(min_bytes, 512) * (512 / bk);
+        // Target three short panels or two full panels per copy CTA.
+        // Beyond six CTAs simultaneous peer reads hurt the compute queue.
+        copies = std::min({6, sms - 1, ceil_div(groups, whole ? 3 : 2)});
+    }
+    return {{tile, copies, stripe}, {tile, false}};
 }
 
 static MegaMoEPhaseConfig finalize_fp4_l2_tile(MegaMoEPhaseConfig config, int n) {
