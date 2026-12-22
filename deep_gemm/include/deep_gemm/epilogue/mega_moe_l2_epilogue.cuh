@@ -352,6 +352,25 @@ private:
                              token_info.token_idx) * N;
                     }
 
+#if defined(DG_MEGAMOE_PAIRED_SCATTER) && DG_MEGAMOE_PAIRED_SCATTER
+                    // All tiles on this rank must use the same bulk-store width.
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int part = 0; part < kSmemN / 128; ++part) {
+                        const auto* source = &shared_accumulator_stage(row, part * 128 + (thread_idx % 32) * 4);
+                        const float4 values = *reinterpret_cast<const float4*>(source);
+                        const __ppu_bfloat162 low =
+                            __floats2bfloat162_rn(values.x, values.y);
+                        const __ppu_bfloat162 high =
+                            __floats2bfloat162_rn(values.z, values.w);
+                        const uint2 packed = {
+                            *reinterpret_cast<const uint32_t*>(&low),
+                            *reinterpret_cast<const uint32_t*>(&high)};
+                        if (destination_rank == scatter_buffer.rank_idx)
+                            __ppu_global_stbl_bulk_b32x2(destination + part * 128, packed);
+                        else
+                            __ppu_remote_store_bulk_volatile_b32x2(destination + part * 128, packed);
+                    }
+#else
                     const auto* source = &shared_accumulator_stage(row, column);
                     if constexpr (kVector == 8) {
                         union {
@@ -387,6 +406,7 @@ private:
                         else
                             __ppu_remote_store_bulk_volatile_b32x2(destination, packed);
                     }
+#endif
                     if constexpr (kScatterWaitKiB > 0)
                         pending_remote |= destination_rank != scatter_buffer.rank_idx;
                 }

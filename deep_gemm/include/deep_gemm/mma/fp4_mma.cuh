@@ -69,7 +69,9 @@ template <
   class SmemLayoutAtomSFB_,
   deep_gemm::FP4DynamicTileId kDynamicTileId = deep_gemm::FP4DynamicTileId::Disabled,
   uint32_t SfaScaleBlocks_ = 0,
-  bool WarpSpecialized_ = false>
+  bool WarpSpecialized_ = false,
+  bool ContiguousWarpN = false,
+  bool PairedCopy = false>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -566,6 +568,8 @@ struct CollectiveMmaScaleFp4
             ks_loaded_k >= ks_next_bnd) {
           const uint32_t stripe_ready = ks_cur_stripe + 1;
           deep_gemm::comm::wait_copy_stripe(ks_flags, ks_generation, stripe_ready);
+          if constexpr (PairedCopy)
+            deep_gemm::comm::wait_copy_stripe(ks_flags + 1, ks_generation, stripe_ready);
           ++ks_cur_stripe;
           ks_next_bnd += ks_ktpf;
         }
@@ -706,7 +710,13 @@ struct CollectiveMmaScaleFp4
     int base_offset_sfa = 0;
     int base_offset_sfb = 0;
     cal_ldmat_offset(base_offset_sfa, SmemLayoutSFA{}, lane_idx, warp_m_idx, Int<warp_iter_num_sfa>{}, Int<warp_iter_stride_sfa>{});
-    cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
+    if constexpr (ContiguousWarpN) {
+      // SFB follows the four consecutive 16-column fragments of B.
+      static_assert(size<1>(TileShape{}) == 64 * warp_on_n);
+      cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx * 4, Int<4>{}, Int<16>{});
+    } else {
+      cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
+    }
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
       // Wait until our first prefetched tile is loaded in

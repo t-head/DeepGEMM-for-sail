@@ -251,8 +251,9 @@ static constexpr int kFp4DecodeRanks = 8;
 static bool supports_fp4_decode(const MegaMoEConfig& config, int hidden, int intermediate,
                                 int groups, int topk, int tokens) {
     const int bm = config.l1.block_m;
-    return config.l1.num_sms == 39 && hidden == 5120 && intermediate == 2304 &&
-           groups == 48 && topk == 6 && tokens > 0 && tokens <= 384 &&
+    const bool supported_shape = (hidden == 5120 && intermediate == 2304 && topk == 6) ||
+                                 (hidden == 7168 && intermediate == 5120 && topk == 4);
+    return config.l1.num_sms == 39 && supported_shape && groups == 48 && tokens > 0 && tokens <= 384 &&
            bm == config.l2.block_m && (bm == 32 || bm == 64);
 }
 

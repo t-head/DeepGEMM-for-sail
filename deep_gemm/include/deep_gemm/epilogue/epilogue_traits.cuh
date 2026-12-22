@@ -12,9 +12,10 @@ enum class EpilogueType {
     Default,
     SiluAndMulPostQuantFp4,
     SiluAndMulStepPostQuantFp4,    // STEP Models
+    SiluAndMulOaiPostQuantFp4,
 };
 
-inline constexpr const char* EpilogueTypeS[] = { "Default", "SiluAndMulPostQuantFp4", "SiluAndMulStepPostQuantFp4"};
+inline constexpr const char* EpilogueTypeS[] = { "Default", "SiluAndMulPostQuantFp4", "SiluAndMulStepPostQuantFp4", "SiluAndMulOaiPostQuantFp4"};
 
 template <EpilogueType T>
 struct EpilogueTraits {
@@ -52,6 +53,9 @@ struct EpilogueTraits<EpilogueType::SiluAndMulPostQuantFp4> {
 };
 
 template <>
+struct EpilogueTraits<EpilogueType::SiluAndMulOaiPostQuantFp4>: EpilogueTraits<EpilogueType::SiluAndMulPostQuantFp4> {};
+
+template <>
 struct EpilogueTraits<EpilogueType::SiluAndMulStepPostQuantFp4>: EpilogueTraits<EpilogueType::SiluAndMulPostQuantFp4> {};
 
 // The fused activation + mxfp4 post-quant epilogue is shared by every activation variant
@@ -60,7 +64,8 @@ struct EpilogueTraits<EpilogueType::SiluAndMulStepPostQuantFp4>: EpilogueTraits<
 // the in-epilogue activation math differs
 __device__ __host__ constexpr bool is_act_and_quant_fused(EpilogueType t) {
     return t == EpilogueType::SiluAndMulPostQuantFp4
-        || t == EpilogueType::SiluAndMulStepPostQuantFp4;
+        || t == EpilogueType::SiluAndMulStepPostQuantFp4
+        || t == EpilogueType::SiluAndMulOaiPostQuantFp4;
 }
 
 } // namespace deep_gemm

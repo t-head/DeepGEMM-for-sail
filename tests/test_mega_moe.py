@@ -102,6 +102,8 @@ CASES = (
     MegaMoECase("kimi_k3", 3584, 3072, 896, 16, 4096, tokens=MODEL_TOKENS, activation="situ", worlds=(8, 16),
                 situ_beta=4., situ_linear_beta=25.),
     MegaMoECase("qwen38_2_4t", 8192, 2048, 512, 10, 4096, tokens=MODEL_TOKENS, worlds=(8, 16)),
+    MegaMoECase("minimax_m3_w4a4", 7168, 5120, 384, 4, 4096, tokens=(32, 64, 128, 256, 384),
+                activation="swiglu_oai", clamp=7.0, worlds=(8,), routing="random"),
     MegaMoECase("mimo_v26_pro", 6144, 2048, 384, 8, 8192, tokens=(*MODEL_TOKENS, 8192), worlds=(8,)),
 )
 

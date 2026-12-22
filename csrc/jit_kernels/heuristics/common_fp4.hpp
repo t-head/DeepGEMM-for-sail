@@ -796,6 +796,7 @@ inline DynamicTileLaunchConst dynamic_tile_launch_const(const std::string& dynam
 inline EpilogueType get_epilogue_type(const std::string& activation_type) {
     static const std::map<std::string, EpilogueType> kActivationTypes = {
         {"silu_and_mul",      EpilogueType::SiluAndMulPostQuantFp4},
+        {"silu_and_mul_oai", EpilogueType::SiluAndMulOaiPostQuantFp4},
         {"silu_and_mul_step", EpilogueType::SiluAndMulStepPostQuantFp4},
     };
     const auto it = kActivationTypes.find(activation_type);

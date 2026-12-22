@@ -32,8 +32,14 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           bool WarpPipeline = false,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
-          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken>
+          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, bool RegisterQuant = false,
+          bool DynamicL1 = false, bool PairedCopy = false>
 struct MegaMoEMxfp4Kernel {
+    // Pair only within an expert. The second ticket must exist, but may be partial.
+    static __device__ __forceinline__ bool has_m_pair(uint32_t m_block, int rows) {
+        return (m_block | 1u) * BM < static_cast<uint32_t>(rows);
+    }
+
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
@@ -56,8 +62,16 @@ struct MegaMoEMxfp4Kernel {
         Arch, uint16_t, true, Int<(BM < 16 ? 16 : BM)>, Int<BK / 32>, true, 0, false>;
     using OperandSFB = cutlass::gemm::config::DefaultGemm_AIU_Operand<
         Arch, uint16_t, true, Int<(BN < 16 ? 16 : BN)>, Int<BK / 32>, true, 0, false>;
-    using Mma = TiledMMA<MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>,
-                         Layout<Shape<WarpOnM, WarpOnN, _1>>>;
+    static_assert(!RegisterQuant || (kIsLinear1 && (BN == 128 || BN == 256) && WN == 64 && N % BN == 0));
+    static_assert(!DynamicL1 || (RegisterQuant && (BM == 32 || BM == 64) && BN == 256 && WM == 32 && !HasReplicas));
+    static_assert(!PairedCopy || (RegisterQuant && (BM == 64 || BM == 128) && BN == 128));
+    using Atom = MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>;
+    using WarpLayout = Layout<Shape<WarpOnM, WarpOnN, _1>>;
+    // Keep all 32 activated values of one MXFP4 group in the same warp.
+    using ContiguousN = Layout<Shape<_16, WarpOnN, _4>, Stride<_1, _64, _16>>;
+    using Mma = std::conditional_t<RegisterQuant,
+        TiledMMA<Atom, WarpLayout, Tile<Int<16 * WarpOnM::value>, ContiguousN, _32>>,
+        TiledMMA<Atom, WarpLayout>>;
     using Mainloop = cutlass::gemm::collective::CollectiveMmaScaleFp4<
         cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
         cutlass::float4_t, cutlass::detail::TagToStrideA_t<cutlass::layout::RowMajor>,
@@ -72,14 +86,14 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline>;
+        WarpPipeline, RegisterQuant, PairedCopy>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
             ElementD, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing,
             cutlass::FloatRoundStyle::round_to_nearest, float>,
         cutlass::gemm::EpilogueDefault, N % BN == 0, ApplyClamp, kEpilogue,
-        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>>;
+        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>, RegisterQuant ? N : 0>;
     using ScatterEpilogue = epilogue::MegaMoEScatterEpilogue<
         StrideCD, StrideCD, Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
@@ -225,6 +239,34 @@ struct MegaMoEMxfp4Kernel {
                         tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
                     }
 
+                    if constexpr (DynamicL1) {
+                        if (has_m_pair(m_block, m)) {
+                            using Hot = MegaMoEMxfp4Kernel<N, K, 2 * BM, BN / 2, BK, WM, WN, Groups, Stages, Ranks,
+                                Stage, CopyBlocks, KTilesPerFlag, TopK, ApplyClamp, WideScatterOffset,
+                                false, Activation, kHasLinearBeta, FastMath, false, Routes, true, false, true>;
+                            static_assert(Hot::Kernel::MaxThreadsPerBlock == MaxThreadsPerBlock);
+                            static_assert(Hot::Kernel::SharedStorageSize <= SharedStorageSize);
+                            using HotTile = typename Hot::Kernel::TileShape;
+                            const auto hot_coord = make_coord(m_block / 2, 2 * n_block + (m_block & 1), _, 0);
+                            typename Hot::Mainloop::Params h{
+                                {tile.problem_shape, tile.ptr_A, tile.dA, tile.ptr_B, tile.dB,
+                                 tile.ptr_scale_A, tile.dSFA, tile.ptr_scale_B, tile.dSFB},
+                                tile.copy_ready_flags - (m_block & 1), generation, KTilesPerFlag, tile.sfa_ready_flags};
+                            typename Hot::Mma mma;
+                            auto acc = partition_fragment_C(mma, take<0, 2>(HotTile{}));
+                            auto residue = Hot::Mainloop::compute_tile(h, shape, hot_coord, acc, tid, smem_buf);
+                            auto output = epilogue_params;
+                            output.ptr_D += scheduler.curr_offset_c();
+                            output.ptr_SFD += scheduler.curr_offset_c_scales();
+                            typename Hot::Epilogue ep{output, shared.epilogue};
+                            ep(shape, HotTile{}, hot_coord, acc, mma, residue, tid, epilogue_smem);
+                            // Each original counter now covers half of the output columns.
+                            __syncthreads();
+                            if (tid == 0)
+                                tix::atomic_add_rel(scheduler_params.decode_completion(scheduler.curr_global_block_m_idx), 1);
+                            continue;
+                        }
+                    }
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
                     auto residue = Mainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf);

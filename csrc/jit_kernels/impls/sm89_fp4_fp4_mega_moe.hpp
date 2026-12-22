@@ -278,33 +278,40 @@ static auto make_linear2_args(
         .scatter_buffer = scatter_buffer, .replica_weights = replicas};
 }
 
-template <int Ranks>
-struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime<Ranks>> {
+template <int Ranks, GatedActivation Activation>
+struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime<Ranks, Activation>> {
     struct Args {
         const char* kernel_name;
         LaunchArgs launch_args;
-        typename GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks>::Args up;
+        typename GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks, Activation>::Args up;
         typename GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>::Args down;
     };
 
     static std::string generate_impl(const Args& a) {
         const auto& t = a.up.launch_info;
         const auto& d = a.down.launch_info;
+        const bool register_quant = get_env<int>("DG_MEGAMOE_L1_REGISTER_QUANT", 0) != 0 &&
+            t.block_n == 256 && t.warp_n == 64 && t.n % t.block_n == 0;
+        const bool dynamic_l1 = register_quant && (t.block_m == 32 || t.block_m == 64) && t.warp_m == 32 &&
+            get_env<int>("DG_MEGAMOE_L1_DYNAMIC_TILE", 0) != 0;
         const auto r = select_reduce_config(a.down.tokens, d.n,
                                             a.launch_args.block_dim.x, t.num_sms);
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE 1
 #define DG_MEGAMOE_FP4_DECODE 1
+#define DG_MEGAMOE_PAIRED_SCATTER {}
 #include <deep_gemm/impls/sm89_fp4_mega_moe_decode.cuh>
 static void __instantiate_kernel() {{
     auto ptr = &deep_gemm::sm89_fp4_mega_moe_decode<{}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
+        {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), deep_gemm::GatedActivation::{}, {}, {}>;
 }}
-)", t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
+)", int(dynamic_l1), t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
             t.block_m, t.block_n, t.block_k, t.warp_m, t.warp_n, t.num_stages,
             t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads,
-            d.block_n, d.warp_n, d.num_stages, static_cast<int>(t.routes));
+            d.block_n, d.warp_n, d.num_stages, static_cast<int>(t.routes),
+            Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU",
+            register_quant, dynamic_l1);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& a) {
@@ -335,7 +342,8 @@ static void sm89_fp4_fp4_mega_moe(
     const bool decode = num_ranks == kFp4DecodeRanks && get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) &&
         !split_sync && !wide_offsets && num_max_tokens_per_rank >= layout::kTokenAlignment &&
         supports_fp4_decode(config, hidden, intermediate_hidden, num_experts_per_rank, num_topk, num_tokens) &&
-        activation == GatedActivation::SwiGLU && std::isfinite(activation_clamp) && fast_math &&
+        (activation == GatedActivation::SwiGLU || activation == GatedActivation::SwiGLUOAI) &&
+        std::isfinite(activation_clamp) && fast_math &&
         !l1_replicas.weights && !l2_replicas.weights && is_bf16x8_aligned(y.data_ptr()) &&
         mega_buffer.fits_decode_metadata(config.l1.block_m);
     Stage1RoutePolicy routes = Stage1RoutePolicy::PerToken;
@@ -371,15 +379,23 @@ static void sm89_fp4_fp4_mega_moe(
 
         if constexpr (Ranks == kFp4DecodeRanks) {
             if (decode) {
-                auto up = make_linear1_args<Ranks, GatedActivation::SwiGLU>(
-                    l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
-                    compact_m, num_topk, scheduler, signals, activation_clamp, l1_config, fast_math, routes);
-                // launch_mega_moe_kernel multiplies this base grid by measured occupancy.
-                up.launch_args.grid_dim.x = l1_config.num_sms;
-                const MegaMoEGemmProfile profile{"fp4", num_experts_per_rank, static_cast<int>(scheduler.shape_m),
-                                                  up.launch_info.n, up.launch_info.k, expected_m, l1_config};
-                launch_mega_moe_kernel<Fp4DecodeRuntime<Ranks>, false, -1>(
-                    {"sm89_fp4_mega_moe_decode", up.launch_args, up, l2_args}, profile);
+                auto launch = [&](auto tag, auto params) {
+                    constexpr auto Kind = decltype(tag)::value;
+                    auto up = make_linear1_args<Ranks, Kind>(
+                        l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
+                        compact_m, num_topk, scheduler, signals, params, l1_config, fast_math, routes);
+                    // launch_mega_moe_kernel multiplies this base grid by measured occupancy.
+                    up.launch_args.grid_dim.x = l1_config.num_sms;
+                    const MegaMoEGemmProfile profile{"fp4", num_experts_per_rank, static_cast<int>(scheduler.shape_m),
+                                                      up.launch_info.n, up.launch_info.k, expected_m, l1_config};
+                    launch_mega_moe_kernel<Fp4DecodeRuntime<Ranks, Kind>, false, -1>(
+                        {"sm89_fp4_mega_moe_decode", up.launch_args, up, l2_args}, profile);
+                };
+                if (activation == GatedActivation::SwiGLUOAI)
+                    launch(std::integral_constant<GatedActivation, GatedActivation::SwiGLUOAI>{},
+                           GatedActivationOp<GatedActivation::SwiGLUOAI>::Params{activation_clamp, activation_alpha});
+                else
+                    launch(std::integral_constant<GatedActivation, GatedActivation::SwiGLU>{}, activation_clamp);
                 return;
             }
         }
