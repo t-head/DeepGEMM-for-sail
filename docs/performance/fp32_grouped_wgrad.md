@@ -163,3 +163,22 @@ The no-pad BF16 modes share the existing `Bf16KGroupedNopadRuntime`,
 `KGroupedNopadGemmArgs`, launch, and profiling code. Tile selection and the
 device epilogues handle the output mode. The device pipeline uses CuTe's
 compile-time boolean tags so both the HGCC and HGRTC paths can parse it.
+
+The merged runtime passed all 16 contract checks, BF16 and FP32 graph
+replay, and the BF16 timing smoke test on M890P with SDK 2.2.0-663c22.
+The local build used vendor Torch compatibility changes outside the PR.
+
+A packed FP32 boundary replay used G=16, M=2048, N=640 and the same operand
+addresses, expert ends, and initialized gradients within each pair. Each
+kernel produced bitwise-equal results across the capacity boundary.
+
+| Routed rows | Capacity 32,767 | Capacity 32,768 |
+| ---: | ---: | ---: |
+| 133 | 19.48 µs | 20.05 µs |
+| 32,752 | 502.20 µs | 370.44 µs |
+
+Values are medians of seven CUDA Graph timing rounds, with twenty replays
+per round and alternating capacity order.
+
+HGRTC compile-and-run also passed for BF16 overwrite and FP32 accumulation at
+K=17, M=N=128, with precompiled headers enabled and disabled.
