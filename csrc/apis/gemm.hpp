@@ -157,6 +157,10 @@ void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::T
     }
     // Check overlap on the original storage before resolving lazy signs, including C = -D at K=0.
     const auto source = c && c->is_neg() ? std::optional(c->resolve_neg()) : c;
+    if (arch == AC_PPU0015 && layout.nt() && source && bf16_bias::is_row_bias(*source, d) &&
+        !is_compile_only())
+        TORCH_CHECK(!d.is_inference() || c10::InferenceMode::is_enabled(),
+                    "Inplace update to inference tensor outside InferenceMode is not allowed.");
     if (k == 0) {
         bf16_gemm_empty(d, source);
         return;

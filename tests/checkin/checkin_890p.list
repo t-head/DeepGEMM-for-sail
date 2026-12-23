@@ -114,6 +114,13 @@ DenseGemm,data_type:bf16,m:4096,n:2048,k:256
 DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:256
 DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:257
 DenseGemm,data_type:bf16,m:256,n:5120,k:5120,accumulate:separate,c_broadcast:1
+# NN wave-selection coverage for HGRTC/PCH accuracy.
+DenseGemm,data_type:bf16,layout:nn,m:128,n:5376,k:7168
+DenseGemm,data_type:bf16,layout:nn,m:1025,n:4096,k:4096
+# Short-K tile and stage-cap coverage.
+DenseGemm,data_type:bf16,m:1025,n:2048,k:1024
+DenseGemm,data_type:bf16,layout:nn,m:1025,n:1024,k:2048
+DenseGemm,data_type:bf16,layout:tn,m:2048,n:1024,k:1025
 
 # --- DenseGemm / int8 ---
 # Small M with N/K tails, retained from the legacy shape sweep.

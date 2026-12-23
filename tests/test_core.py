@@ -102,6 +102,14 @@ def test_bf16_small_k_launches(tmp_path):
     assert log.count("ThreadblockShape[128, 256, 64], WarpShape[64, 32, 64], num_stages:3") == 1, log
     assert log.count("ThreadblockShape[256, 256, 64], WarpShape[64, 64, 64], num_stages:3") == 1, log
 
+    # Functional pass with the independent reference checker enabled.
+    accurate_env = dict(env)
+    accurate_env.pop("show_log", None)
+    accurate = subprocess.run([sys.executable, runner, "--caselist", cases, "--require_supported"],
+                              env=accurate_env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True)
+    assert accurate.returncode == 0, accurate.stdout
+
 
 def test_bf16_buffered_launches(tmp_path):
     import subprocess
@@ -131,6 +139,13 @@ def test_bf16_buffered_launches(tmp_path):
         assert ('ThreadblockShape[160, 256, 64], WarpShape[80, 32, 64]' in log) == bool(adaptive), log
         assert log.count('[DenseGemm_BF16_Buffered:] problem:[4096,2048,257]') == adaptive, log
 
+        accurate_env = dict(env)
+        accurate_env.pop("show_log", None)
+        accurate = subprocess.run([sys.executable, runner, "--caselist", cases, "--require_supported"],
+                                  env=accurate_env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True)
+        assert accurate.returncode == 0, accurate.stdout
+
 
 def test_bf16_buffered_offsets(monkeypatch):
     if not is_ppu1v5_device():
@@ -147,6 +162,13 @@ def test_bf16_buffered_offsets(monkeypatch):
         b = torch.randn((n, k) if layout == 'nt' else (k, n), device='cuda', dtype=a.dtype)
         expected = torch.empty(m, n, device='cuda', dtype=a.dtype)
         gemm(a, b, expected)
+        if layout == 'nt':
+            reference = (a.float() @ b.float().T).to(expected.dtype)
+        elif layout == 'nn':
+            reference = (a.float() @ b.float()).to(expected.dtype)
+        else:
+            reference = (a.float().T @ b.float()).to(expected.dtype)
+        assert calc_diff(expected, reference) < 1e-3
         for offset in (1, 8):
             buf = torch.full((m * n + 16,), -123, device='cuda', dtype=a.dtype)
             out = buf[offset:offset + m * n].view(m, n)

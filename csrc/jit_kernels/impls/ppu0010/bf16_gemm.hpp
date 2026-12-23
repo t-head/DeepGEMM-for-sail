@@ -1759,9 +1759,6 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         }
     }
     const bool has_row_bias = ppu1v5 && layout.nt() && c && bf16_bias::is_row_bias(*c, d);
-    if (has_row_bias && !is_compile_only())
-        TORCH_CHECK(!d.is_inference() || c10::InferenceMode::is_enabled(),
-                    "Inplace update to inference tensor outside InferenceMode is not allowed.");
     // Record the original output and C even when accumulation needs an FP32 temporary.
     auto guard = [&] {
         if (!ppu1v5 || !profiling_enabled() || is_compile_only()) return HgtxRangeGuard{};

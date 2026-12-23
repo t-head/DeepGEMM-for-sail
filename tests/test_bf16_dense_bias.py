@@ -212,9 +212,10 @@ def test_transposed_matrix_c(layout):
 
 
 @pytest.mark.parametrize("expanded", [False, True])
-def test_inference_output(expanded):
+@pytest.mark.parametrize("k", [0, 512])
+def test_inference_output(expanded, k):
     """Reject writes to inference tensors before launching the row-bias kernel."""
-    a = torch.zeros((128, 512), device="cuda", dtype=torch.bfloat16)
+    a = torch.zeros((128, k), device="cuda", dtype=torch.bfloat16)
     b = torch.zeros_like(a)
     bias = a.new_ones((1, 128))
     if expanded:
