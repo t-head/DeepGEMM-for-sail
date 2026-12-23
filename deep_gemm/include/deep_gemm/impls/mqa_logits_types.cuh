@@ -5,6 +5,9 @@
 // MQA types shared by host configuration, dump/replay and device kernels.
 namespace deep_gemm {
 
+// FP4 indexer tuning is calibrated for the full M890P grid.
+inline constexpr int kM890PIndexerCUs = 39;
+
 // ============================================================
 // Scale mode: selects what the kernel's `weights` argument slot carries
 // and how it is applied in the epilogue

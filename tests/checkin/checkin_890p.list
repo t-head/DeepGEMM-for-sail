@@ -20,6 +20,7 @@ V41fWvOProj,data_type:fp8,m:128
 V41fWvOProj,data_type:fp8,m:2049
 
 # ============ DenseGemm ============
+DenseFused,data_type:bf16,variant:dense_bf16_bias,m:1,n:1024,k:1024
 
 # --- DenseGemm / BF16xFP32 representative cases ---
 # Decode, prefill, a small aligned GEMM, and explicit config with both output types.
@@ -33,6 +34,42 @@ DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:
 DenseGemm,data_type:bf16xfp32,m:8,n:384,k:7168,scale:0.00390625,use_fp32_output:1,configs:[20,64,64,64,16,16,2]
 
 # --- DenseGemm / bf16 ---
+# Small M, swapped axes with a K tail, and a narrow TN tile with WarpOnK.
+DenseGemm,data_type:bf16,layout:nn,m:8,n:4096,k:4096
+DenseGemm,data_type:bf16,layout:tn,m:8,n:4096,k:4096
+DenseGemm,data_type:bf16,layout:tt,m:4097,n:8,k:4097
+DenseGemm,data_type:bf16_bf16_fp32,layout:tn,m:8,n:1024,k:4096,accumulate:separate,graph_replays:2
+# Wide N tests the register limit and warp widths spanning multiple swizzle planes.
+DenseGemm,data_type:bf16,layout:nn,m:96,n:24576,k:512
+DenseGemm,data_type:bf16_bf16_fp32,layout:tn,m:128,n:16384,k:1025,accumulate:alias
+# NN reads a contiguous [K,N] weight, including partial N and K tiles.
+DenseGemm,data_type:bf16,layout:nn,m:113,n:280,k:136,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:259,n:264,k:288,accumulate:separate,graph_replays:3
+# NN dgrad can fit in one wave by widening M or N on a 39-CU M890.
+DenseGemm,data_type:bf16,layout:nn,m:600,n:4096,k:12288
+DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:675,n:4096,k:1024
+# TT transposes the A fragments, including a partial M tile and odd N.
+DenseGemm,data_type:bf16,layout:tt,m:280,n:113,k:136,pattern:pipeline
+# TN supports unpadded K and FP32 weight-gradient accumulation.
+DenseGemm,data_type:bf16_bf16_fp32,layout:tn,m:264,n:520,k:257,accumulate:alias,check_contract:1,graph_replays:3
+# TN with a wide N tile and a square tile.
+DenseGemm,data_type:bf16,layout:tn,m:32,n:7168,k:8192
+DenseGemm,data_type:bf16,layout:tn,m:96,n:4096,k:4096
+# Reuse the same tile across layouts, with 48-wide warps crossing 64-element planes.
+DenseGemm,data_type:bf16,layout:nn,m:197,n:211,k:257,configs:[20,192,192,64,48,48,3]
+DenseGemm,data_type:bf16,layout:tn,m:197,n:211,k:257,configs:[20,192,192,64,48,48,3]
+DenseGemm,data_type:bf16,layout:tt,m:197,n:211,k:257,configs:[20,192,192,64,48,48,3]
+# Only the K-major operand can use a 96-wide strip.
+DenseGemm,data_type:bf16,layout:nn,m:1536,n:256,k:4096,accumulate:alias,pattern:pipeline
+DenseGemm,data_type:bf16_bf16_fp32,layout:tt,m:256,n:1536,k:7168,accumulate:separate,pattern:pipeline
+DenseGemm,data_type:bf16,layout:tn,m:37,n:137,k:73,accumulate:separate,pattern:rounding,c_stride:144
+DenseGemm,data_type:bf16,layout:nn,m:1,n:264,k:513
+DenseGemm,data_type:bf16_bf16_fp32,layout:tt,m:136,n:1,k:257,accumulate:alias
+DenseGemm,data_type:bf16,layout:tn,m:11,n:23,k:0,accumulate:separate
+DenseGemm,data_type:bf16,layout:tn,m:11,n:23,k:33,accumulate:separate,num_sms:4
+DenseGemm,data_type:bf16,layout:tn,m:8,n:16,k:32,output_alias:input,expect_error:output must not overlap
+DenseGemm,data_type:bf16,layout:tt,m:8,n:16,k:32,output_alias:input,expect_error:output must not overlap
+DenseGemm,data_type:bf16,layout:nn,m:32,n:96,k:256,configs:[20,32,96,64,16,32,2],expect_error:Invalid BF16 tile
 # Qualified full-CU buffered output plans, including the 144-row M tail.
 DenseGemm,data_type:bf16,m:27280,n:14336,k:3072
 DenseGemm,data_type:bf16,m:27280,n:3072,k:14336
@@ -76,6 +113,12 @@ DenseGemm,data_type:fp8,m:64,n:2112,k:7168,quant_type:block
 DenseGemm,data_type:fp8,m:64,n:2112,k:7168,quant_type:channel
 DenseGemm,data_type:fp8,m:2048,n:4096,k:7168
 DenseGemm,data_type:fp8,m:2048,n:4096,k:7168,quant_type:channel
+# Cute-Free FP8 PTPC small/medium-M representatives (BM=32/48/96, BN=32 BK=256, 2-stage, odd-N scalar epilogue).
+DenseGemm,data_type:fp8,m:32,n:4608,k:5120,quant_type:channel
+DenseGemm,data_type:fp8,m:48,n:1792,k:5120,quant_type:channel
+DenseGemm,data_type:fp8,m:32,n:2112,k:7168,quant_type:channel
+DenseGemm,data_type:fp8,m:17,n:65,k:256,quant_type:channel
+DenseGemm,data_type:fp8,m:96,n:5120,k:2304,quant_type:channel
 
 # --- DenseGemm / fp4 ---
 DenseGemm,data_type:fp4,m:64,n:512,k:512
@@ -430,23 +473,26 @@ GroupedContiguous,data_type:fp8,groups:4,m:128,n:512,k:1024,quant_type:channel
 
 # ============ KGroupedContiguous ============
 
-# BF16 TN, FP32 beta=1; exercise in-place and separate-C accumulation.
-KGroupedContiguous,data_type:bf16,groups:4,m:32,n:32,k:512,distribution:[128,128,128,128]
-KGroupedContiguous,data_type:bf16,groups:14,m:3072,n:3584,k:65536,distribution:[4736,4736,4736,4736,4736,4736,4736,4736,4608,4608,4608,4608,4608,4608]
-KGroupedContiguous,data_type:bf16,groups:14,m:3584,n:3072,k:65536,distribution:[12288,8064,6272,5376,4736,4096,3712,3584,3328,3072,2944,2816,2688,2560],separate_c:1
+# Refined K pipeline with a small warp tile.
+KGroupedContiguous,data_type:bf16,groups:1,m:128,n:128,k:512,distribution:[512]
 
-# Empty groups (leading/interior/trailing) keep existing output; all-zero K is handled by early_return.
-KGroupedContiguous,data_type:bf16,groups:6,m:128,n:128,k:256,distribution:[0,128,0,0,128,0]
-KGroupedContiguous,data_type:bf16,groups:6,m:128,n:128,k:256,distribution:[0,128,0,0,128,0],separate_c:1
-KGroupedContiguous,data_type:bf16,groups:3,m:128,n:128,k:0,distribution:[0,0,0]
+# Warp scan across a group boundary, with separate C.
+KGroupedContiguous,data_type:bf16,groups:33,m:128,n:128,k:2688,distribution:[128,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2048,512],separate_c:1
+
+# Split the final wave with an empty group between nonempty tiles.
+KGroupedContiguous,data_type:bf16,groups:14,m:512,n:512,k:6656,distribution:[512,512,512,512,512,512,512,512,512,512,512,0,512,512]
+
+# Partial tiles, unequal capacities and leading/interior/trailing empty groups.
+KGroupedContiguous,data_type:bf16,groups:5,m:136,n:72,k:384,distribution:[0,128,0,256,0],a_capacity:511,b_capacity:640
+
+# Host-known zero K returns C without launching GEMM.
 KGroupedContiguous,data_type:bf16,groups:3,m:128,n:128,k:0,distribution:[0,0,0],separate_c:1
 
-# Unequal capacities have NaN tails; psum cases test CPU lengths, None and [].
-KGroupedContiguous,data_type:bf16,groups:3,m:136,n:72,k:384,distribution:[128,0,256],a_capacity:511,b_capacity:640
+# Prefix layout with padded inputs; tests CPU lengths, None and [].
 KGroupedContiguous,data_type:bf16,groups:3,m:136,n:72,k:256,distribution:[128,0,128],logical_ks:[2,0,1],a_capacity:512,b_capacity:384,use_psum_layout:1,separate_c:1
+
+# Device-only prefix layout with all empty groups and nonzero capacity.
 KGroupedContiguous,data_type:bf16,groups:3,m:136,n:72,k:0,distribution:[0,0,0],a_capacity:128,b_capacity:256,use_psum_layout:1
-KGroupedContiguous,data_type:bf16,groups:3,m:128,n:128,k:384,distribution:[128,0,256],a_capacity:512,b_capacity:640,use_psum_layout:1
-KGroupedContiguous,data_type:bf16,groups:3,m:256,n:256,k:384,distribution:[128,0,256],a_capacity:512,b_capacity:640,use_psum_layout:1
 
 # ============ KGroupedNopad ============
 
@@ -550,6 +596,9 @@ PagedMqaLogits,data_type:fp4,batch_size:8,next_n:1,num_heads:32,head_dim:128,is_
 PagedMqaLogits,data_type:fp4,batch_size:1,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0],context_lens:[0],page_kv:64,max_context_len:256
 PagedMqaLogits,data_type:fp4,batch_size:6,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,0,0,0],context_lens:[131072,131071,65537,0,131069,131073],page_kv:128,max_context_len:131584
 PagedMqaLogits,data_type:fp4,batch_size:7,next_n:1,num_heads:64,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,1,1,1,1],context_lens:[257,0,4097,128,129,63,4096],page_kv:64,max_context_len:4608
+# H32 single-tile P64 with mixed requests and full Q tiles on P128.
+PagedMqaLogits,data_type:fp4,batch_size:4,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,1,1,2],context_lens:[129,1,65,0],page_kv:64,max_context_len:256
+PagedMqaLogits,data_type:fp4,batch_size:32,next_n:1,num_heads:32,head_dim:128,is_varlen:1,varlen_indices:[0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,6,6,6,6,7,7,7,7],context_lens:[65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536,65536],page_kv:128,max_context_len:65536
 
 # ============ MqaAvgLogits ============
 
@@ -610,6 +659,9 @@ SparseMqaLogits,data_type:fp4,seq_len_q:2,seq_len_kv:0,num_heads:32,head_dim:128
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:1,seq_len_kv:0,sparse_block_kv:8,num_max_sparse_blocks:4,check_metadata:1
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:313,seq_len_kv:1023,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,check_metadata:1
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:512,seq_len_kv:65536,num_heads:32,head_dim:128,sparse_block_kv:16,num_max_sparse_blocks:128,check_metadata:1
+# P128 block-8 gathers with two and three KV stages on M890P.
+PagedSparseMqaLogits,data_type:fp4,seq_len_q:9,seq_len_kv:639,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,page_kv:128,check_metadata:1
+PagedSparseMqaLogits,data_type:fp4,seq_len_q:313,seq_len_kv:1023,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,page_kv:128,check_metadata:1
 
 # ============ Preprocess ============
 
@@ -635,6 +687,40 @@ Activation,data_type:bf16,activation:situ,quant_mode:MXFP4,reorder_scale:0
 Activation,data_type:bf16,activation:silu_step,quant_mode:BF16
 Activation,data_type:bf16,activation:silu_step,quant_mode:FP8_CHANNEL
 Activation,data_type:bf16,activation:silu_step,quant_mode:MXFP4
+Activation,data_type:bf16,activation:silu_oai,quant_mode:BF16
+Activation,data_type:bf16,activation:silu_oai,quant_mode:INT8_CHANNEL,activation_alpha:0.25
+Activation,data_type:bf16,activation:silu_oai,quant_mode:FP8_CHANNEL
+Activation,data_type:bf16,activation:silu_oai,quant_mode:FP8_BLOCK
+Activation,data_type:bf16,activation:silu_oai,quant_mode:MXFP4
+Activation,data_type:bf16,activation:silu_oai,quant_mode:MXFP8
 
 # ============ MoE align routing regression ============
 MoeAlign,data_type:bf16,case:invalid_routes
+
+# MegaHC packing, gate reuse, graph lifetime, prefill tails and overlap.
+MegaHC,data_type:bf16,case:pack,hidden:2048
+MegaHC,data_type:bf16,case:pack,hidden:2560,refresh:1
+MegaHC,data_type:bf16,case:pack,hidden:2560,cpu:1,refresh:1
+MegaHC,data_type:bf16,m:6,hidden:2560,flat:1,rmsnorm_eps:1e-5,case:graph
+MegaHC,data_type:bf16,m:24,hidden:2560,flat:1,case:interface_graph
+MegaHC,data_type:bf16,m:24,hidden:2560,case:chain
+MegaHC,data_type:bf16,m:16,hidden:2048
+MegaHC,data_type:bf16,m:32,hidden:2048
+MegaHC,data_type:bf16,m:33,hidden:2048,case:graph
+MegaHC,data_type:bf16,m:512,hidden:2048,case:graph
+MegaHC,data_type:bf16,m:51,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:64,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:64,hidden:2048,case:graph
+MegaHC,data_type:bf16,m:65,hidden:2560
+MegaHC,data_type:bf16,m:96,hidden:2560,flat:1,case:graph
+MegaHC,data_type:bf16,m:118,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:127,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:128,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:128,hidden:2560,case:chain
+MegaHC,data_type:bf16,m:128,hidden:2560,num_sms:20
+MegaHC,data_type:bf16,m:129,hidden:2560
+MegaHC,data_type:bf16,m:129,hidden:2048,flat:1
+MegaHC,data_type:bf16,m:1025,hidden:2560,num_sms:20,rmsnorm_eps:0.125
+MegaHC,data_type:bf16,m:1025,hidden:2560,case:chain
+MegaHC,data_type:bf16,m:8192,hidden:2560,case:graph
+MegaHC,data_type:bf16,m:14977,hidden:2048,case:graph

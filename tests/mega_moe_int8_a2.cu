@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     check(hggcSetDevice(std::atoi(argv[1])));
     Batch host{};
     host.rows = Rows;
-    std::fill_n(host.input, Capacity * Columns, __float2bfloat16(0.0f));
+    std::fill_n(host.input, Capacity * Columns, __ppu_bfloat16(0.0f));
     std::fill_n(host.output, Capacity * Columns, Unwritten);
     std::fill_n(host.scales, Capacity, -1.0f);
     int8_t expected[Capacity * Columns]{};
@@ -51,13 +51,25 @@ int main(int argc, char** argv) {
     float scales[Capacity];
     for (int row = 0; row < Capacity; ++row) {
         const bool zero = row % 3 == 1;
-        scales[row] = row >= Rows ? -1.0f : (zero ? 1.0e-10f / 127.0f : 1.0f);
+        scales[row] = row >= Rows ? -1.0f : (zero ? 1.0e-10f * (1.0f / 127.0f) : 1.0f);
         if (zero || row >= Rows)
             continue;
+        // 9 * (1/127) and 9 / 127 differ by one FP32 ULP.
+        if (row % 3 == 2) {
+            scales[row] = 9.0f * (1.0f / 127.0f);
+            const int start = row * Columns;
+            host.input[start] = __ppu_bfloat16(9.0f);
+            host.input[start + 1] = __ppu_bfloat16(4.5f);
+            host.input[start + 2] = __ppu_bfloat16(-4.5f);
+            expected[start] = 127;
+            expected[start + 1] = 64;
+            expected[start + 2] = -64;
+            continue;
+        }
         // Alternate the peak between the head and tail to exercise the amax reduction.
         const int start = row * Columns + (row % 2 ? 0 : Columns - Width);
         for (int i = 0; i < Width; ++i)
-            host.input[start + i] = __float2bfloat16(Values[i]);
+            host.input[start + i] = __ppu_bfloat16(Values[i]);
         std::copy_n(Codes, Width, expected + start);
     }
 

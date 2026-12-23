@@ -1,10 +1,20 @@
 # DeepGEMM PR check-in caselist for Zhenwu 810E
 # Run with: python tests/run_deep_gemm.py --caselist tests/checkin/checkin_810e.list
 # Minimal per-type correctness set: each gemm type / dtype keeps a small number of
-# representative shapes only. FP4/FP8 and W4A16 MXFP4 MMA require 890P.
+# representative shapes only. FP4/FP8 GEMM and W4A16 MXFP4 MMA require 890P.
 # W4A16 INT4 and MXFP4 VALU paths are covered on both 810E and 890P.
 # MQA coverage focuses on INT8, plus one BF16 smoke case.
 # Sections are split per UT type; append new cases under the matching section.
+
+# ============ Standalone activation (dense and masked) ============
+Activation,data_type:bf16,activation:silu,quant_mode:BF16
+Activation,data_type:bf16,activation:silu,quant_mode:INT8_CHANNEL
+Activation,data_type:bf16,activation:silu_step,quant_mode:BF16
+Activation,data_type:bf16,activation:silu_step,quant_mode:INT8_CHANNEL
+Activation,data_type:bf16,activation:situ,quant_mode:BF16
+Activation,data_type:bf16,activation:situ,quant_mode:INT8_CHANNEL
+Activation,data_type:bf16,activation:silu_oai,quant_mode:BF16
+Activation,data_type:bf16,activation:silu_oai,quant_mode:INT8_CHANNEL
 
 # ============ DenseGemm ============
 
@@ -66,7 +76,8 @@ DenseGemm,data_type:bf16,m:7,n:16,k:128,device:810e,output_alias:input,expect_er
 DenseGemm,data_type:bf16,m:7,n:16,k:128,device:810e,accumulate:separate,c_stride:32,num_sms:1
 
 # NoTSM: M/N tails in the custom kernel, split-K partials, and standard short-K writes.
-DenseGemm,data_type:bf16,m:127,n:136,k:128,device:810e,check_api:1
+# The same valid NT buffers must be rejected by the three M890-only entry points.
+DenseGemm,data_type:bf16,m:127,n:136,k:128,device:810e,check_api:1,check_contract:1
 DenseGemm,data_type:bf16,m:512,n:48,k:4096,device:810e,check_api:1
 DenseGemm,data_type:bf16,m:1024,n:4096,k:64,device:810e,num_sms:1
 
@@ -256,6 +267,10 @@ MegaMhc,data_type:bf16,m:65,hidden:4096,mode:normal,case:layout
 MegaMhc,data_type:bf16,m:129,hidden:7168,mode:normal,num_sms:1,case:layout
 MegaMhc,data_type:bf16,m:1024,hidden:4096,mode:normal,case:interface_graph
 MegaMhc,data_type:bf16,m:4096,hidden:7168,mode:normal
+MegaMhc,data_type:int8,m:65
+MegaMhc,data_type:int8,m:65,store_bf16:0
+MegaMhc,data_type:int8,m:513
+MegaMhc,data_type:int8,m:129,hidden:7168,mode:normal,store_bf16:0
 
 # ============ INT8 AVG MQA (H4/H8, BF16) ============
 MqaAvgLogits,data_type:int8,seq_len_q:129,seq_len_kv:1025,num_heads:4,head_dim:128,logits_dtype:bf16,compressed_logits:1

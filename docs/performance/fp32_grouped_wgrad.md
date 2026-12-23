@@ -144,3 +144,10 @@ routes, while `--benchmark` uses the specified fixed route.
 python tests/run_deep_gemm.py --require_supported --benchmark \
   --format 'KGroupedNopad,data_type:bf16,groups:6,m:256,n:256,k:338,distribution:[0,1,65,0,257,15],a_capacity:383,b_capacity:447,bf16_output:1'
 ```
+
+### Upstream merge
+
+The merge with upstream main at `a80f571` adopts its architecture-specific
+include paths. The compact wgrad host launcher and tile policy now live under
+`ppu0015` beside the existing no-pad wgrad implementation. The performance
+tables above retain their original comparison baseline at `5d6bf81`.

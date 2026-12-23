@@ -3,6 +3,7 @@
 #include <deep_gemm/common/exception.cuh>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/tix/utils.cuh>
+#include <deep_gemm/impls/mqa_logits_types.cuh>
 #include <deep_gemm/impls/sparse_mqa_logits_layout.cuh>
 
 // Sparse MQA logits metadata kernel, ported from open-source DeepGEMM 26/09
@@ -12,24 +13,15 @@
 // physical resolution). Both layouts balance split ranges across compute grid slots.
 //
 // Per Q block (kBlockQ = 2 paired tokens), one CTA:
-//   1. merge-path partitions the two tokens' sorted sparse index rows (read straight from global;
-//      with unaligned ks, block ids are rescaled into logical token offsets on the fly) and dedups
+//   1. merge-path partitions the two tokens' sorted sparse index rows (for
+//      unaligned ks, block ids are rescaled into logical token offsets on the fly) and dedups
 //      the union, packing each merged KV block as two 16-bit (slot index | present bit) fields,
 //   2. compacts via a CTA exclusive prefix sum and atomically reserves the block's KV-split range,
 //   3. writes KVSplitHeader + KVBlockInfo (physical block id + per-token slot offsets), padding the
 //      last partial split with invalid slots,
 // and the last CTA (release-incremented counter + acquire load) builds the schedule table.
-// Splits are divided evenly across grid slots, cut at Q-block
-// boundaries, and padded to whole waves.
-//
-// Note: logical index values are read straight from the global source rows (no shared-memory
-// staging); only the packed merge output crosses threads, via dynamic shared memory around
-// `__syncthreads()`.
-//
-// Differences vs upstream: no CDP/PDL (plain launch), shared-memory `atomicMax` replaced by a
-// plain reduce (and paged wave balancing by warp histograms without shared atomics), PPU
-// atomics/acquire via `ppu.*` asm, and logical index values read straight from global (no smem
-// staging).
+// Long merges stage rows in shared memory. The last CTA reuses that space
+// to schedule adjacent P128 groups with similar costs on the same KV ranges.
 
 namespace deep_gemm::sparse_mqa_logits {
 
@@ -90,27 +82,105 @@ __device__ __forceinline__ uint32_t cta_exclusive_sum_u32(const uint32_t value, 
     return warp_sums[warp_idx] + inclusive - value;
 }
 
+// Schedule nearby Q groups on the same fraction of their own KV lists.
+// Compact nonempty group heads in row order using the finished merge buffer.
+// Short, skewed or oversized schedules stay on the balanced path.
+template <uint32_t kNumSlots, uint32_t kNumThreads>
+__device__ __forceinline__ bool schedule_paged_groups(
+    ScheduleEntry* schedule, const QBlockInfo* infos, const uint32_t* indices,
+    uint32_t rows, uint32_t splits, uint32_t* heads, uint32_t capacity,
+    uint32_t* warp_sums, uint32_t* heights) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t first = rows * tid / kNumThreads, last = rows * (tid + 1) / kNumThreads;
+    uint32_t count = 0, shortest = ~0u, longest = 0;
+    for (uint32_t q = first; q < last; ++q) {
+        const uint32_t n = infos[q].num_kv_splits;
+        if (n) {
+            ++count;
+            shortest = min(shortest, n);
+            longest = max(longest, n);
+        }
+    }
+    uint32_t groups;
+    uint32_t offset = cta_exclusive_sum_u32<kNumThreads>(count, warp_sums, groups);
+    if (!groups || groups == rows || groups > capacity)
+        return false;
+    const uint32_t avg = splits / groups;
+    if (!__syncthreads_and(shortest >= max(16u, avg * 3 / 4) && longest <= avg * 5 / 4))
+        return false;
+    for (uint32_t q = first; q < last; ++q)
+        if (infos[q].num_kv_splits)
+            heads[offset++] = q;
+    __syncthreads();
+
+    // A 3/4-row request has two groups, a 5/6-row request three. This
+    // hint only changes placement, including for mixed request lengths.
+    const bool triples = groups % 3 == 0 &&
+        (groups * 5 == rows * 3 || (groups * 2 == rows && indices[0] == indices[5]));
+    const uint32_t lanes = triples ? 3u : 2u;
+    const uint32_t columns = kNumSlots / lanes;
+    const uint32_t bundles = math::ceil_div(groups, lanes);
+    // A column intersects at most one partial bundle beyond its rounded
+    // width. Keep the same padded allocation bound as balanced scheduling.
+    if (math::ceil_div(bundles, columns) + 1 > math::ceil_div(splits, kNumSlots))
+        return false;
+    for (uint32_t slot = tid; slot < kNumSlots; slot += kNumThreads) {
+        // Put six tasks (three pairs or two triples) on each CU. Assign
+        // the seventh round separately, leaving one idle slot for pairs.
+        constexpr uint32_t rounds = kNumTbPerCuPPU0015 - 1;
+        static_assert(rounds % 6 == 0);
+        const uint32_t cu = slot % kM890PIndexerCUs, round = slot / kM890PIndexerCUs;
+        const uint32_t task = round == rounds / 2 ? rounds * kM890PIndexerCUs + cu
+                                                 : rounds * cu + round - (round > rounds / 2);
+        const uint32_t col = task / lanes;
+        const uint32_t begin = bundles * col, end = begin + bundles;
+        uint32_t wave = 0;
+        for (uint32_t b = begin / columns; b * columns < end; ++b) {
+            const uint32_t g = b * lanes + task % lanes;
+            if (g >= groups)
+                break;
+            const uint32_t q = heads[g];
+            const auto info = infos[q];
+            // Adjacent columns use identical integer cuts, so every split
+            // is covered once even when the two lists have different sizes.
+            const auto cut = [&](uint32_t pos) {
+                return info.kv_split_base + (pos - b * columns) * info.num_kv_splits / columns;
+            };
+            const uint32_t start = cut(max(begin, b * columns));
+            const uint32_t stop = cut(min(end, (b + 1) * columns));
+            if (start < stop) {
+                const bool paired = q + 1 < rows && indices[q] == indices[q + 1];
+                schedule[wave++ * kNumSlots + slot] = ScheduleEntry(start, stop, q, paired ? kBlockQ : 1u);
+            }
+        }
+        heights[slot] = wave;
+    }
+    return true;
+}
+
 // Divide `total` KV splits evenly across grid slots, then cut each range at Q-block boundaries.
 // `smem_max_entries[kNumSlots]` is per-thread scratch for the wave-count reduction.
 template <uint32_t kNumKVBlocksPerSplit, uint32_t kNumSlots, uint32_t kNumThreads, bool kIsPaged = false>
 __device__ __forceinline__ uint32_t build_balanced_schedule(
     ScheduleEntry* schedule_entries, const KVSplit<kNumKVBlocksPerSplit>* kv_splits,
     const QBlockInfo* q_block_infos, const uint32_t num_q_tokens, const uint32_t total_kv_splits,
-    uint32_t* smem_num_waves, uint32_t* smem_max_entries) {
+    uint32_t* smem_num_waves, uint32_t* smem_max_entries, bool scheduled, bool fixed_width) {
     const uint32_t tid = threadIdx.x;
-
-    if (tid == 0)
-        *smem_num_waves = 1;
-    __syncthreads();
 
     // Schedule slots need not fit in one CTA: each thread can own multiple
     // independent columns without increasing the metadata merge CTA size.
-    for (uint32_t slot = tid; slot < kNumSlots; slot += kNumThreads) {
+    for (uint32_t slot = tid; !scheduled && slot < kNumSlots; slot += kNumThreads) {
         uint32_t num_slot_entries = 0;
-        uint32_t kv_split_idx = static_cast<uint32_t>(
-            (static_cast<uint64_t>(total_kv_splits) * slot + kNumSlots - 1) / kNumSlots);
-        const uint32_t kv_split_end = static_cast<uint32_t>(
-            (static_cast<uint64_t>(total_kv_splits) * (slot + 1) + kNumSlots - 1) / kNumSlots);
+        // Fixed-width cuts avoid splitting a Q pair across extra waves on
+        // short lists. Both plans assign at most ceil(total / slots) splits.
+        const auto cut = [&](uint32_t i) {
+            if (fixed_width)
+                return min(i * math::ceil_div(total_kv_splits, kNumSlots), total_kv_splits);
+            return static_cast<uint32_t>(
+                (static_cast<uint64_t>(total_kv_splits) * i + kNumSlots - 1) / kNumSlots);
+        };
+        uint32_t kv_split_idx = cut(slot);
+        const uint32_t kv_split_end = cut(slot + 1);
         while (kv_split_idx < kv_split_end) {
             const auto& split_header = kv_splits[kv_split_idx].header;
             const uint32_t q_token_base = split_header.q_token_base;
@@ -132,11 +202,17 @@ __device__ __forceinline__ uint32_t build_balanced_schedule(
         smem_max_entries[slot] = num_slot_entries;
     }
     __syncthreads();
-    if (tid == 0) {
+    // Reduce the column heights in one warp. The empty case still needs a padded wave.
+    if (tid < 32) {
         uint32_t max_entries = 1;
-        for (uint32_t slot_idx = 0; slot_idx < kNumSlots; ++slot_idx)
+        #pragma unroll
+        for (uint32_t slot_idx = tid; slot_idx < kNumSlots; slot_idx += 32)
             max_entries = max(max_entries, smem_max_entries[slot_idx]);
-        *smem_num_waves = max_entries;
+        #pragma unroll
+        for (uint32_t delta = 16; delta; delta >>= 1)
+            max_entries = max(max_entries, __shfl_down_sync(0xffffffffu, max_entries, delta));
+        if (tid == 0)
+            *smem_num_waves = max_entries;
     }
     __syncthreads();
 
@@ -159,6 +235,8 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     const uint32_t* sparse_kv_block_indices, const uint32_t num_max_sparse_blocks,
     uint8_t* metadata, uint8_t* workspace) {
     constexpr uint32_t kNumKVBlocksPerSplit = kSplitKV / SPARSE_BLOCK_KV;
+    constexpr bool kTuned = SPARSE_BLOCK_KV == 8 && kNumSlots == kM890PIndexerCUs * kNumTbPerCuPPU0015;
+    constexpr bool kPagedP128 = kTuned && kIsPaged && PAGE_KV == 128;
     constexpr uint32_t kNumMergedBlocksCap = kBlockQ * kNumMaxBlocksCap;
     constexpr uint32_t kNumKVBlocksPerThread = (kNumMergedBlocksCap + kNumThreads - 1) / kNumThreads;
     DG_STATIC_ASSERT(not kIsPaged or (PAGE_KV > 0 and PAGE_KV % SPARSE_BLOCK_KV == 0), "Invalid page shape");
@@ -184,10 +262,27 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     } q_block;
 
     uint32_t q_token_idx = blockIdx.x * (kIsPaged ? 1u : kBlockQ);
+    if constexpr (!kIsPaged && kTuned) {
+        // Interleave 32 ranges of Q pairs to mix short and long prefill windows.
+        constexpr uint32_t kRanges = 32;
+        const uint32_t range = blockIdx.x % kRanges;
+        const uint32_t begin = range * (gridDim.x / kRanges) + min(range, gridDim.x % kRanges);
+        q_token_idx = (begin + blockIdx.x / kRanges) * kBlockQ;
+    }
     // The first warp caches the previous claim's run start. Claims increase
     // monotonically within each CTA; no state survives a launch/graph replay.
     uint32_t cached_q_token_idx = 0;
     uint32_t cached_request_q_token_base = 0;
+    const auto next_paged_query = [&]() {
+        if (num_q_tokens <= gridDim.x)
+            return num_q_tokens;
+        // With short lists, an odd stride alternates even and odd rows without atomics.
+        if constexpr (kPagedP128 && kNumMaxBlocksCap <= 1024) {
+            if (gridDim.x == kNumSlots)
+                return q_token_idx + gridDim.x;
+        }
+        return gridDim.x + atomic_add_relaxed_global_u32(&workspace_state->next_q_offset, 1u);
+    };
     while (true) {
         if constexpr (kIsPaged) {
             if (tid < 32) {
@@ -221,7 +316,7 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
                     if ((q_token_idx - request_q_token_base) % kBlockQ != 0) {
                         if (tid == 0) {
                             q_block_infos[q_token_idx] = QBlockInfo(0, 0);
-                            q_token_idx = gridDim.x + atomic_add_relaxed_global_u32(&workspace_state->next_q_offset, 1u);
+                            q_token_idx = next_paged_query();
                         }
                         q_token_idx = __shfl_sync(0xffffffffu, q_token_idx, 0);
                         continue;
@@ -266,12 +361,32 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
         const uint32_t num_kv_blocks_in_q0 = q_block.num_kv_blocks[0];
         const uint32_t num_kv_blocks_in_q1 = q_block.num_kv_blocks[1];
 
+        // Strictly increasing rows with the same start and consecutive endpoints
+        // must share the complete shorter prefix. An empty row needs no merge.
+        const auto* row0 = sparse_kv_block_indices + uint64_t(q_token_base) * num_max_sparse_blocks;
+        const auto* row1 = row0 + num_max_sparse_blocks;
+        const uint32_t common = min(num_kv_blocks_in_q0, num_kv_blocks_in_q1);
+        const bool consecutive = kTuned && !kUseUnalignedKs && common && row0[0] == row1[0] &&
+            row0[common - 1] == row0[0] + common - 1 && row1[common - 1] == row0[common - 1];
+        // Identical runs can share slot offsets. Paged addressing needs full, aligned pages.
+        const bool same_run = consecutive && num_kv_blocks_in_q0 == num_kv_blocks_in_q1 &&
+            (!kIsPaged || (kPagedP128 && common % kNumKVBlocksPerSplit == 0 && row0[0] % kNumKVBlocksPerSplit == 0));
+        const bool direct = kTuned && (!common || consecutive);
+
         // Partition the two sorted logical index lists.
-        const uint32_t num_input_kv_blocks = num_kv_blocks_in_q0 + num_kv_blocks_in_q1;
+        const uint32_t num_input_kv_blocks = direct ? 0 : num_kv_blocks_in_q0 + num_kv_blocks_in_q1;
         const uint32_t merge_begin = tid * num_input_kv_blocks / kNumThreads;
         const uint32_t merge_end = (tid + 1) * num_input_kv_blocks / kNumThreads;
         uint32_t lo = max(merge_begin, num_kv_blocks_in_q1) - num_kv_blocks_in_q1;
         uint32_t hi = min(merge_begin, num_kv_blocks_in_q0);
+        // Try the midpoint first. Equal IDs from Q0 precede Q1.
+        if constexpr (kTuned && !kUseUnalignedKs) {
+            const uint32_t i = (lo + hi) / 2;
+            const uint32_t j = merge_begin - i;
+            if (lo < hi && row1[j - 1] < row0[i] &&
+                (!i || j == num_kv_blocks_in_q1 || row0[i - 1] <= row1[j]))
+                lo = hi = i;
+        }
         while (lo < hi) {
             const uint32_t q0_slot_idx = (lo + hi) / 2;
             const uint32_t q1_slot_idx = merge_begin - q0_slot_idx;
@@ -285,6 +400,16 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
                 lo = q0_slot_idx + 1;
             else
                 hi = q0_slot_idx;
+        }
+        // Stage only valid prefixes for long serial walks on the aligned grid.
+        constexpr bool kStageRows = kTuned && !kUseUnalignedKs &&
+            (!kIsPaged || kPagedP128) && kNumThreads == 256 && kNumKVBlocksPerThread >= 16;
+        if (kStageRows && !direct) {
+            for (uint32_t i = tid; i < num_kv_blocks_in_q0; i += kNumThreads)
+                smem_dynamic[i] = row0[i];
+            for (uint32_t i = tid; i < num_kv_blocks_in_q1; i += kNumThreads)
+                smem_dynamic[kNumMaxBlocksCap + i] = row1[i];
+            __syncthreads();
         }
         uint32_t q0_slot_idx = lo;
         uint32_t q1_slot_idx = merge_begin - lo;
@@ -312,15 +437,21 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
         uint32_t packed_slots_in_thread[kNumKVBlocksPerThread];
         for (uint32_t merged_offset_in_thread = 0; merged_offset_in_thread < kNumKVBlocksPerThread; ++merged_offset_in_thread) {
             if (num_remaining_inputs == 0)
-                continue;
-            const uint32_t q0_logical = q0_slot_idx < num_kv_blocks_in_q0 ?
-                get_sparse_logical_block_value<kUseUnalignedKs, SPARSE_BLOCK_KV>(
-                    sparse_kv_block_indices, cu_seq_len_k_start, q_token_base,
-                    num_max_sparse_blocks, q0_slot_idx) : ~0u;
-            const uint32_t q1_logical = q1_slot_idx < num_kv_blocks_in_q1 ?
-                get_sparse_logical_block_value<kUseUnalignedKs, SPARSE_BLOCK_KV>(
-                    sparse_kv_block_indices, cu_seq_len_k_start, q_token_base + 1,
-                    num_max_sparse_blocks, q1_slot_idx) : ~0u;
+                break;
+            // Tuned merges have two nonempty rows. Clamp the load when a cursor reaches the end.
+            const auto peek = [&](uint32_t row, uint32_t slot, uint32_t count) {
+                if constexpr (kStageRows || kPagedP128) {
+                    const auto* data = kStageRows ? smem_dynamic + (row - q_token_base) * kNumMaxBlocksCap
+                                                  : sparse_kv_block_indices + uint64_t(row) * num_max_sparse_blocks;
+                    const uint32_t id = data[min(slot, count - 1)];
+                    return slot < count ? id : ~0u;
+                } else {
+                    return slot < count ? get_sparse_logical_block_value<kUseUnalignedKs, SPARSE_BLOCK_KV>(
+                        sparse_kv_block_indices, cu_seq_len_k_start, row, num_max_sparse_blocks, slot) : ~0u;
+                }
+            };
+            const uint32_t q0_logical = peek(q_token_base, q0_slot_idx, num_kv_blocks_in_q0);
+            const uint32_t q1_logical = peek(q_token_base + 1, q1_slot_idx, num_kv_blocks_in_q1);
             const bool in_q0 = q0_logical <= q1_logical;
             const bool in_q1 = q1_logical <= q0_logical;
             // Carry a final duplicate into the next partition
@@ -335,9 +466,17 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
         DG_DEVICE_ASSERT(num_remaining_inputs == 0);
 
         // Compact merged blocks and reserve their KV-split range
-        uint32_t num_merged_kv_blocks;
-        const uint32_t merged_kv_block_base = cta_exclusive_sum_u32<kNumThreads>(
-            num_merged_kv_blocks_in_thread, warp_sums, num_merged_kv_blocks);
+        uint32_t num_merged_kv_blocks = max(num_kv_blocks_in_q0, num_kv_blocks_in_q1);
+        uint32_t merged_kv_block_base = 0;
+        if (!direct)
+            merged_kv_block_base = cta_exclusive_sum_u32<kNumThreads>(
+                num_merged_kv_blocks_in_thread, warp_sums, num_merged_kv_blocks);
+        else if (!same_run) {
+            for (uint32_t i = tid; i < num_merged_kv_blocks; i += kNumThreads)
+                packed_slots_by_merged_kv_block[i] =
+                    pack_slot(min(i, num_kv_blocks_in_q0), i < num_kv_blocks_in_q0) |
+                    (pack_slot(min(i, num_kv_blocks_in_q1), i < num_kv_blocks_in_q1) << kNumSparseSlotBits);
+        }
         const uint32_t num_kv_splits_in_q_block = math::ceil_div(num_merged_kv_blocks, kNumKVBlocksPerSplit);
         if (tid == 0) {
             q_block.kv_split_base = num_kv_splits_in_q_block == 0 ? 0 :
@@ -354,8 +493,33 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
         __syncthreads();
 
         const uint32_t kv_split_base = q_block.kv_split_base;
-        // Keep split writes inline to avoid captured-lambda codegen issues.
-        for (uint32_t merged_kv_block_idx = tid; merged_kv_block_idx < num_merged_kv_blocks; merged_kv_block_idx += kNumThreads) {
+        if (same_run) {
+            constexpr uint32_t both = (1u << kNumSparseSlotBits) | 1u;
+            for (uint32_t i = tid * 2; i < common; i += kNumThreads * 2) {
+                auto& split = kv_splits[kv_split_base + i / kNumKVBlocksPerSplit];
+                const uint32_t offset = i % kNumKVBlocksPerSplit;
+                const uint32_t id = row0[0] + i;
+                uint32_t addr = id * SPARSE_BLOCK_KV;
+                if constexpr (kIsPaged) {
+                    const uint32_t page = id / kNumKVBlocksPerSplit;
+                    DG_DEVICE_ASSERT(page < block_table_width);
+                    addr = block_table[uint64_t(q_token_base) * block_table_stride + page] * kNumKVBlocksPerSplit + offset;
+                }
+                if (kIsPaged || i + 1 < common) {
+                    const uint4 pair = make_uint4(addr, offset * both, addr + (kIsPaged ? 1 : SPARSE_BLOCK_KV), (offset + 1) * both);
+                    __builtin_memcpy(&split.kv_block_infos[offset], &pair, sizeof(pair));
+                } else {
+                    // Leave the next slot to the padding loop.
+                    split.kv_block_infos[offset] = KVBlockInfo(addr, offset, offset);
+                }
+                if (offset == 0) {
+                    const uint32_t count = kIsPaged ? kNumKVBlocksPerSplit : min(kNumKVBlocksPerSplit, common - i);
+                    split.header = KVSplitHeader(q_token_base, count, count == kNumKVBlocksPerSplit, i, i);
+                }
+            }
+        }
+        const uint32_t merge_count = same_run ? 0 : num_merged_kv_blocks;
+        for (uint32_t merged_kv_block_idx = tid; merged_kv_block_idx < merge_count; merged_kv_block_idx += kNumThreads) {
             const uint32_t kv_split_offset = merged_kv_block_idx / kNumKVBlocksPerSplit;
             const uint32_t kv_split_idx = kv_split_base + kv_split_offset;
             const uint32_t kv_block_idx_in_split = merged_kv_block_idx % kNumKVBlocksPerSplit;
@@ -441,11 +605,11 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
             pad_block.packed_slot_offsets =
                 kInvalidSparseSlot | (kInvalidSparseSlot << kNumSparseSlotBits);
         }
-        if (tid == 0) {
-            q_token_idx = kIsPaged ? gridDim.x + atomic_add_relaxed_global_u32(&workspace_state->next_q_offset, 1u)
-                                   : q_token_idx + gridDim.x * kBlockQ;
-        }
+        if (kIsPaged && tid == 0)
+            q_token_idx = next_paged_query();
         __syncthreads();
+        if constexpr (!kIsPaged)
+            break;
     }
 
     // The last CTA acquires all producer writes and builds the schedule
@@ -462,11 +626,24 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
 
     const uint32_t total_kv_splits = workspace_state->num_kv_splits;
     const auto schedule_entries = reinterpret_cast<ScheduleEntry*>(kv_splits + total_kv_splits);
-    // At most ceil(total_kv_splits / kNumSlots) entries fit in any column,
-    // so padding to num_waves still fits the existing metadata allocation.
+    bool scheduled = false;
+    if constexpr (kPagedP128 && kNumMaxBlocksCap >= 256) {
+        // Each group spans at most two rows. Limit the scan to twice the scratch capacity.
+        if (num_q_tokens >= 128 && num_q_tokens <= 2 * kNumMergedBlocksCap &&
+            block_table_width >= 128 && total_kv_splits >= 2 * kNumSlots) {
+            __syncthreads();  // All lanes have read the last-CTA flag in warp_sums.
+            scheduled = schedule_paged_groups<kNumSlots, kNumThreads>(
+                schedule_entries, q_block_infos, indices, num_q_tokens, total_kv_splits,
+                smem_dynamic, kNumMergedBlocksCap, warp_sums, smem_max_entries);
+        }
+    }
+    // Keep balanced cuts while the excess fits on one CU or costs at most
+    // one split per Q pair. Fixed widths would leave too many slots idle.
+    const bool fixed_width = kPagedP128 && num_q_tokens < warpSize &&
+        total_kv_splits > kNumSlots + max(kNumTbPerCuPPU0015, math::ceil_div(num_q_tokens, kBlockQ));
     const uint32_t num_waves = build_balanced_schedule<kNumKVBlocksPerSplit, kNumSlots, kNumThreads, kIsPaged>(
         schedule_entries, kv_splits, q_block_infos, num_q_tokens, total_kv_splits, &smem_num_waves,
-        smem_max_entries);
+        smem_max_entries, scheduled, fixed_width);
     if (tid == 0) {
         const auto header = reinterpret_cast<MetadataHeader*>(metadata);
         header->num_kv_splits = total_kv_splits;

@@ -6,27 +6,27 @@
 #include <limits>
 #include <c10/core/DeviceGuard.h>
 #include "../jit_kernels/impls/epilogue_class.hpp"
-#include "../jit_kernels/impls/fp8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/fp8_gemm.hpp"
 #include "../jit_kernels/impls/ppuxx_layout.hpp"
 
-#include "../jit_kernels/impls/bf16_gemm.hpp"
-#include "../jit_kernels/impls/bf16xfp32_gemm.hpp"
-#include "../jit_kernels/impls/fp32_gemm.hpp"
-#include "../jit_kernels/impls/int8_gemm.hpp"
-#include "../jit_kernels/impls/m_grouped_bf16_gemm.hpp"
-#include "../jit_kernels/impls/m_grouped_fp8_gemm.hpp"
-#include "../jit_kernels/impls/m_grouped_int8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/bf16_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/bf16xfp32_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/fp32_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/int8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/m_grouped_bf16_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/m_grouped_fp8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/m_grouped_int8_gemm.hpp"
 // #include "layout.hpp"
-#include "../jit_kernels/impls/fp4_gemm.hpp"
-#include "../jit_kernels/impls/m_grouped_fp4_gemm.hpp"
-#include "../jit_kernels/impls/fused_moe_gemm.hpp"
-#include "../jit_kernels/impls/k_grouped_bf16_gemm.hpp"
-#include "../jit_kernels/impls/k_grouped_bf16_nopad_gemm.hpp"
-#include "../jit_kernels/impls/bf16_compact_wgrad.hpp"
-#include "../jit_kernels/impls/moe_align.hpp"
-#include "../jit_kernels/impls/m_grouped_w4a16_gemm.hpp"
-#include "../jit_kernels/impls/m_grouped_w4a8_gemm.hpp"
-#include "../jit_kernels/impls/nvfp4_w4a8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/fp4_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/m_grouped_fp4_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/fused_moe_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/k_grouped_bf16_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/k_grouped_bf16_nopad_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/bf16_compact_wgrad.hpp"
+#include "../jit_kernels/impls/ppu0010/moe_align.hpp"
+#include "../jit_kernels/impls/ppu0010/m_grouped_w4a16_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/m_grouped_w4a8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/w4a8_nvfp4_gemm.hpp"
 #include "../jit_kernels/impls/ppuxx_acblaslt.hpp"
 
 namespace deep_gemm::gemm {
@@ -96,58 +96,85 @@ static int check_k_grouped_args(const std::optional<std::vector<int>>& ks_cpu,
     return sum_k_if_ks_cpu_missing;
 }
 
-void bf16_gemm_nt(const torch::Tensor& a,
-                  const torch::Tensor& b,
-                  const torch::Tensor& d,
-                  const std::optional<torch::Tensor>& c,
-                  const std::string& compiled_dims,
+// Check named entries before transpose views can turn their inputs into packed NT.
+static void require_bf16_transpose_support(acArch_t arch) {
+    TORCH_CHECK(arch == AC_PPU0015, "BF16 NN, TN and TT require PPU1.5");
+}
+
+void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
+                  const std::optional<torch::Tensor>& c, const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     TORCH_CHECK(a.dim() == 2 && b.dim() == 2 && d.dim() == 2, "BF16 dense GEMM requires rank-2 tensors");
     // Host tile/grid calculations add up to 511 before division in int32.
     for (auto size : {a.size(0), a.size(1), b.size(0), b.size(1), d.size(0), d.size(1)})
         TORCH_CHECK(size <= std::numeric_limits<int>::max() - 511, "BF16 dense GEMM dimensions exceed int32 tile range");
-    TORCH_CHECK(a.size(1) <= std::numeric_limits<int>::max() - 4096,
+    // Logical A[M,K] and B[N,K] may each be a packed transpose view.
+    const auto [m, k] = get_shape<2>(a);
+    const auto [n, k_] = get_shape<2>(b);
+    const auto [m_, n_] = get_shape<2>(d);
+    TORCH_CHECK(k <= std::numeric_limits<int>::max() - 4096,
                 "BF16 dense GEMM K exceeds the int32 K-loop range");
-    const auto& [m, k] = get_shape<2>(a);
-    const auto& [n, k_] = get_shape<2>(b);
-    const auto& [m_, n_] = get_shape<2>(d);
-
     DG_HOST_ASSERT(m == m_ and n == n_ and k == k_);
     TORCH_CHECK(a.scalar_type() == torch::kBFloat16, "lhs must be BF16");
     TORCH_CHECK(b.scalar_type() == torch::kBFloat16, "rhs must be BF16");
     TORCH_CHECK(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat,
                 "out must be BF16 or FP32");
-    TORCH_CHECK(a.is_contiguous(), "lhs must be contiguous");
-    TORCH_CHECK(b.is_contiguous(), "rhs must be contiguous");
+    // AIU uses the physical row width as its leading dimension.
+    TORCH_CHECK(a.is_non_overlapping_and_dense(), "lhs must be contiguous or a packed transpose");
+    TORCH_CHECK(b.is_non_overlapping_and_dense(), "rhs must be contiguous or a packed transpose");
+    // Empty and size-one dimensions may have arbitrary strides even in contiguous tensors.
+    const DenseBf16Layout layout{!a.is_contiguous(), !b.is_contiguous()};
     TORCH_CHECK(d.is_contiguous(), "out must be contiguous");
+    TORCH_CHECK(!d.is_neg(), "BF16 dense output must not be a lazy negative view");
     TORCH_CHECK(b.device() == a.device() && d.device() == a.device(),
                 "GEMM tensors must be on the same accelerator");
     int device;
     DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&device));
     TORCH_CHECK(a.get_device() == device, "GEMM tensors must be on the current accelerator");
+    const auto arch = get_ppu_arch();
+    if (!layout.nt())
+        require_bf16_transpose_support(arch);
     TORCH_CHECK(is_contiguous_output_disjoint(d, a) && is_contiguous_output_disjoint(d, b),
                 "GEMM output must not overlap an input");
     if (c.has_value()) {
-        TORCH_CHECK(c->sizes() == d.sizes(), "C and D must have the same shape");
+        if (arch == AC_PPU0015 && c->sizes() != d.sizes()) {
+            TORCH_CHECK(c->dim() == 2 && c->size(0) == 1 && c->size(1) == n &&
+                        (!d.numel() || c->data_ptr() != d.data_ptr()), "C must have shape [1, N] or the shape of D");
+            TORCH_CHECK(layout.nt(), "BF16 row bias requires contiguous NT inputs");
+            TORCH_CHECK(c->is_contiguous(), "Row bias must be contiguous");
+        } else {
+            TORCH_CHECK(c->sizes() == d.sizes(), "C and D must have the same shape");
+        }
         TORCH_CHECK(c->scalar_type() == d.scalar_type(), "C and D must have the same dtype");
         TORCH_CHECK(c->device() == d.device(), "C and D must be on the same device");
-        check_major_type_cd(c.value());
+    }
+    if (m == 0 || n == 0) return;
+    if (c) {
+        if (!c->is_contiguous()) check_major_type_cd(*c);
         TORCH_CHECK(c->data_ptr() != d.data_ptr() || c->strides() == d.strides(),
                     "C and D sharing the same address must have the same strides");
         TORCH_CHECK(c->data_ptr() == d.data_ptr() || is_contiguous_output_disjoint(d, *c),
                     "BF16 GEMM C/D must be disjoint or exactly aliased");
     }
-    if (m == 0 || n == 0) return;
+    // Check overlap on the original storage before resolving lazy signs, including C = -D at K=0.
+    const auto source = c && c->is_neg() ? std::optional(c->resolve_neg()) : c;
     if (k == 0) {
-        bf16_gemm_empty(d, c);
+        bf16_gemm_empty(d, source);
         return;
     }
-    const auto arch_major = device_runtime->get_arch_major();
-    if (arch_major == 8) {
-        bf16_gemm(a, b, d, m, n, k, configs, c);
-    } else {
+    if (arch == AC_PPU_MAX_ARCH)
         DG_HOST_UNREACHABLE("Unsupported architecture");
-    }
+    // Dispatch modes such as allow_mutation_on_saved_tensors must see the write before D changes.
+    const bool copy_back = !source && at::isTensorSubclassLike(d) && !is_compile_only();
+    const auto out = copy_back ? torch::empty_like(d) : d;
+    if (a.is_neg() || b.is_neg())
+        bf16_gemm(a.resolve_neg(), b.resolve_neg(), out, m, n, k, configs, source, layout);
+    else
+        bf16_gemm(a, b, out, m, n, k, configs, source, layout);
+    if (copy_back)
+        d.copy_(out);
+    else if (!source)
+        record_bf16_output_write(d);
 }
 
 void gemm_fp32_fp32_fp32_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
@@ -171,7 +198,9 @@ void bf16_gemm_nn(const torch::Tensor& a,
                   const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
-    DG_HOST_UNREACHABLE("BF16 NN layout is not supported: kernel does not support non-NT layouts due to performance concerns");
+    require_bf16_transpose_support(get_ppu_arch());
+    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
+    bf16_gemm_nt(a, b.transpose(0, 1), d, c, compiled_dims, configs);
 }
 
 void bf16_gemm_tn(const torch::Tensor& a,
@@ -180,7 +209,9 @@ void bf16_gemm_tn(const torch::Tensor& a,
                   const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
-    DG_HOST_UNREACHABLE("BF16 TN layout is not supported: kernel does not support non-NT layouts due to performance concerns");
+    require_bf16_transpose_support(get_ppu_arch());
+    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
+    bf16_gemm_nt(a.transpose(0, 1), b.transpose(0, 1), d, c, compiled_dims, configs);
 }
 
 void bf16_gemm_tt(const torch::Tensor& a,
@@ -189,7 +220,9 @@ void bf16_gemm_tt(const torch::Tensor& a,
                   const std::optional<torch::Tensor>& c,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
-    DG_HOST_UNREACHABLE("BF16 TT layout is not supported: kernel does not support non-NT layouts due to performance concerns");
+    require_bf16_transpose_support(get_ppu_arch());
+    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
+    bf16_gemm_nt(a.transpose(0, 1), b, d, c, compiled_dims, configs);
 }
 
 // -----------------------------------------------------------------------------
@@ -280,7 +313,7 @@ void int8_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     if (early_return(m, n, k, d, c)) return;
     const auto arch_major = device_runtime->get_arch_major();
     if (arch_major == 8) {
-        int8_gemm(a.first, a.second, b.first, b.second, d, m, n, k, configs);
+        int8_gemm(a.first, a.second, b.first, b.second, d, m, n, k, configs, c.has_value());
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -2193,9 +2226,9 @@ static void register_apis(pybind11::module_& m) {
     m.def("bf16_gemm_nn", &bf16_gemm_nn, py::arg("a"), py::arg("b"), py::arg("d"),
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
     m.def("bf16_gemm_tn", &bf16_gemm_tn, py::arg("a"), py::arg("b"), py::arg("d"),
-          py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
+          py::arg("c") = std::nullopt, py::arg("compiled_dims") = "mn", py::arg("configs") = std::nullopt);
     m.def("bf16_gemm_tt", &bf16_gemm_tt, py::arg("a"), py::arg("b"), py::arg("d"),
-          py::arg("c") = std::nullopt, py::arg("compiled_dims") = "nk", py::arg("configs") = std::nullopt);
+          py::arg("c") = std::nullopt, py::arg("compiled_dims") = "mn", py::arg("configs") = std::nullopt);
     // BF16 x FP32 dense GEMM
     m.def("bf16xfp32_gemm_nt", &bf16xfp32_gemm_nt, py::arg("x"), py::arg("w_high"),
           py::arg("w_low"), py::arg("scale"), py::arg("use_fp32_output") = false,

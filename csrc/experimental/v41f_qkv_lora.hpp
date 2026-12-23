@@ -6,7 +6,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAFunctions.h>
 
-#include "../jit_kernels/impls/v41f_qkv_lora.hpp"
+#include "../jit_kernels/impls/ppu0015/v41f_qkv_lora.hpp"
 
 namespace deep_gemm::experimental {
 

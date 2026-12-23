@@ -1,8 +1,8 @@
 #pragma once
 
 #include "common_bf16_gemm_comm.hpp"
-#include "common_fp8_blockwise_gemm_comm.hpp"
-#include "common_fp8_channelwise_gemm_comm.hpp"
+#include "ppu0015/common_fp8_blockwise_gemm_comm.hpp"
+#include "ppu0015/common_fp8_channelwise_gemm_comm.hpp"
 
 namespace deep_gemm::gemm_comm {
 

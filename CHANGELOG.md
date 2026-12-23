@@ -6,6 +6,36 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ## unreleased
 
+### Added
+
+- **810E Mega-mHC**: supports per-token INT8 output in shifted and normal modes.
+
+- **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
+  BF16 or FP32 output and optional accumulation. 810E remains NT-only.
+- [MegaHC](docs/api/mega_hc.md) adds `mega_hc` and `pack_mega_hc_weights`
+  for Qwen four-branch BF16 decode and prefill on M890.
+
+- **Standalone activation** now supports `ActivationMode.SILU_OAI` and
+  `QuantMode.INT8_CHANNEL` in both `activation_and_mul` and
+  `activation_and_mul_masked`. OAI SwiGLU accepts the optional keyword
+  `activation_alpha` (default `1.702`). INT8 output includes one FP32 scale
+  per token. 810E supports all four activations with BF16 or INT8 output.
+  M890 supports all four with all six output modes.
+  See [standalone gated activation](README.md#standalone-gated-activation-810e-and-m890).
+
+### Changed
+
+- **INT8 MegaMoE** now rounds GEMM2 input codes to the nearest integer
+  with ties to even. The previous release truncated toward zero.
+  Post-activation quantization also uses a per-row multiplier in place of
+  per-element division, which can change FP32 scales and codes near rounding
+  boundaries. BF16 activation scratch and input pre-dispatch are unchanged.
+
+### Fixed
+
+- Dense BF16 GEMM respects lazy negative inputs, rejects lazy negative
+  outputs and tracks writes to the output for PyTorch autograd.
+
 ## 1.1.0+v1.2.0
 
 ### Changed
@@ -484,3 +514,7 @@ This is the first formal public release of DeepGEMM for PPU. The version identif
 - Provides `develop.sh` for in-tree development builds and `install.sh` for wheel-based installation.
 - Packages the JIT headers, ACTLIZE dependencies, and shipped tuning configurations with the Python package.
 - Provides format- and caselist-driven correctness and profiling tools for dense, grouped, fused MoE, and attention workloads.
+
+## BF16 GEMM row bias on Zhenwu M890P
+
+- `bf16_gemm_nt` accepts a contiguous row bias of shape `[1, N]` and adds it in FP32 before output conversion.

@@ -18,10 +18,11 @@ from torch.utils.cpp_extension import load_inline
 # Keep the native checks with their Python runner; no production test bindings.
 CPP_SOURCE = r'''
 // Exercise the actual host code generators, without compiling or launching GEMMs.
-#include "jit_kernels/impls/bf16_gemm.hpp"
-#include "jit_kernels/impls/bf16xfp32_gemm.hpp"
-#include "jit_kernels/impls/fp4_gemm.hpp"
-#include "jit_kernels/impls/fp8_gemm.hpp"
+#include "jit_kernels/impls/ppu0010/bf16_gemm.hpp"
+#include "jit_kernels/impls/ppu0010/bf16xfp32_gemm.hpp"
+#include "jit_kernels/impls/ppu0015/fp4_gemm.hpp"
+#include "jit_kernels/impls/ppu0015/fp8_gemm.hpp"
+#include "jit_kernels/impls/ppu0015/fp8_dense_cute_free_runtime.hpp"
 
 #include <stdexcept>
 #include <vector>
@@ -89,9 +90,12 @@ int dynamic_checks(const typename Runtime::Args& args) {
     return count;
 }
 
-template <typename Output, bool WithC = false>
+template <typename Output, Bf16GemmVariant Variant = Bf16GemmVariant::kDefault>
 int bf16_checks() {
-    using Runtime = DenseBF16GemmCuteFreeRuntimeT<Output, WithC>;
+    using Runtime = PPU0015_DenseBF16GemmCuteFreeRuntimeT<Output, Variant>;
+    constexpr bool kWithC = Variant == Bf16GemmVariant::kWithC;
+    constexpr bool kRowBias = Variant == Bf16GemmVariant::kRowBias;
+    constexpr bool kPartial = Variant == Bf16GemmVariant::kSplitKPartial;
     auto args = dense_args<Runtime>();
     args.launch_info.warp_k = 64;
     int count = tile_checks<Runtime>(args) + dynamic_checks<Runtime>(args);
@@ -102,6 +106,8 @@ int bf16_checks() {
     CHECK_BF16(overlap_prologue, true);
     CHECK_BF16(b_cache_policy, 3);
     CHECK_BF16(nonpersistent, true);
+    CHECK_BF16(layout.a_m_major, true);
+    CHECK_BF16(layout.b_n_major, true);
     CHECK_BF16(gemm_type, "MGroupedContiguous");
 #undef CHECK_BF16
     count += check_change<Runtime>(args, [](auto& a) {
@@ -123,22 +129,30 @@ int bf16_checks() {
     }, "output pointer alignment changes packed-store eligibility");
     count += check_change<Runtime>(args, [](auto& a) {
         a.launch_info.prefetch_c_in_prologue = true;
-    }, "prefetch_c_in_prologue", WithC);
+    }, "prefetch_c_in_prologue", kWithC);
     for (bool prefetch : {false, true}) {
         args.launch_info.prefetch_c_in_prologue = prefetch;
         const std::string output = std::is_same_v<Output, float> ? "float" : "cutlass::bfloat16_t";
         const std::string tail = "GemmTypeTag, " + output + ", 1, false" +
-            (WithC ? (prefetch ? ", true, true" : ", true") : "") + ">;";
-        if (Runtime::generate_impl(args).find(tail) == std::string::npos)
+            (kWithC ? (prefetch ? ", true, true" : ", true") : "") + ">;";
+        const auto code = Runtime::generate_impl(args);
+        if (code.find(tail) == std::string::npos)
             throw std::runtime_error("Unexpected dense BF16 output/with-C/prefetch template arguments");
-        ++count;
+        if ((code.find("ElementOutput* bias") != std::string::npos) != kRowBias ||
+            (code.find("kernel(params, smem, bias)") != std::string::npos) != kRowBias)
+            throw std::runtime_error("Unexpected BF16 row-bias kernel signature or invocation");
+        if ((code.find("params.ptr_A += blockIdx.z") != std::string::npos) != kPartial ||
+            (code.find("params.ptr_B += blockIdx.z") != std::string::npos) != kPartial ||
+            (code.find("params.ptr_D += int64_t(blockIdx.z)") != std::string::npos) != kPartial)
+            throw std::runtime_error("Unexpected BF16 split-K pointer offsets");
+        count += 3;
     }
     return count;
 }
 
 template <typename Output>
 int dual_b_checks() {
-    using Runtime = DenseBf16xFp32GemmCuteFreeRuntimeT<Output>;
+    using Runtime = PPU0015_DenseBf16xFp32GemmCuteFreeRuntimeT<Output>;
     typename Runtime::Args args{};
     auto& i = args.launch_info;
     i.block_m = 128; i.block_n = 128; i.block_k = 64;
@@ -286,7 +300,7 @@ int dual_b_lut_checks(std::vector<std::string>* sources = nullptr) {
             throw std::runtime_error("LUT backend eligibility mismatch");
         ++count;
         auto check_codegen = [&](auto output) {
-            using Runtime = DenseBf16xFp32GemmCuteFreeRuntimeT<decltype(output)>;
+            using Runtime = PPU0015_DenseBf16xFp32GemmCuteFreeRuntimeT<decltype(output)>;
             typename Runtime::Args args{};
             args.launch_info = {cfg->bm,cfg->bn,cfg->bk,cfg->wm,cfg->wn,cfg->wk,cfg->stages,
                 "Normal","test_dual_b_lut",cfg->has(EarlyG2S),cfg->has(MmaS2ROverlap),
@@ -318,7 +332,7 @@ int dual_b_lut_checks(std::vector<std::string>* sources = nullptr) {
 }
 
 int int8_checks() {
-    using Runtime = DenseINT8GemmCutlass3Runtime;
+    using Runtime = PPU0015_DenseINT8GemmCutlass3Runtime;
     auto args = dense_args<Runtime>();
     args.type_info = "int8_t"; args.launch_info.warp_k = 64;
     int count = tile_checks<Runtime>(args) + dynamic_checks<Runtime>(args);
@@ -337,8 +351,80 @@ int int8_checks() {
     return count;
 }
 
+template <bool kIsBatched>
+int fp8_cute_free_checks() {
+    using Runtime = DenseFP8CuteFreeRuntimeT<kIsBatched>;
+    typename Runtime::Args args{};
+    auto& info = args.launch_info;
+    info.block_m = 128; info.block_n = 128; info.block_k = 64;
+    info.warp_m = 32; info.warp_n = 64;
+    info.num_stages = 4; info.b_cache_policy = 3;
+    info.nonpersistent = true; info.is_aligned_n = true; info.min_occ = 1;
+    args.launch_args = {dim3(144), dim3(128), 32768};
+    args.kernel_params.M = 32; args.kernel_params.N = 4608; args.kernel_params.K = 5120;
+    args.kernel_params.G = kIsBatched ? 8 : 1;
+
+    int count = tile_checks<Runtime>(args);
+#define CHECK_FP8_CF(field, value) \
+    count += check_change<Runtime>(args, [](auto& a) { a.launch_info.field = value; }, #field)
+    CHECK_FP8_CF(b_cache_policy, 1);
+    CHECK_FP8_CF(nonpersistent, false);
+    CHECK_FP8_CF(is_aligned_n, false);
+    CHECK_FP8_CF(min_occ, 4);
+#undef CHECK_FP8_CF
+    count += check_change<Runtime>(args, [](auto& a) {
+        a.launch_info.grid_x = 30; a.launch_info.smem_bytes = 65536;
+        a.launch_args = {dim3(30), dim3(256), 65536};
+        a.kernel_params.M = 24; a.kernel_params.N = 4609; a.kernel_params.K = 2304; a.kernel_params.G = 16;
+        a.kernel_params.stride_d_m = 4609; a.kernel_params.stride_d_g = 4609;
+        a.kernel_params.ptr_A = reinterpret_cast<const void*>(uintptr_t(0x1000));
+        a.kernel_params.ptr_B = reinterpret_cast<const void*>(uintptr_t(0x2000));
+        a.kernel_params.ptr_D = reinterpret_cast<void*>(uintptr_t(0x3002));
+    }, "runtime dims, strides, addresses and launch args", false);
+    const auto src = Runtime::generate_impl(args);
+    if (src.find(kIsBatched ? "true, true>;" : "true, false>;") == std::string::npos)
+        throw std::runtime_error("unexpected kIsBatched template instantiation in FP8 CuteFree codegen");
+    if (src.find(kIsBatched ? "void ppu0015_batch_fp8_dense_gemm_cute_free(" : "void ppu0015_fp8_dense_gemm_cute_free(") == std::string::npos)
+        throw std::runtime_error("FP8 CuteFree kernel name must preserve gemm naming convention");
+    ++count;
+
+    // Verify policy host-side boundaries, clamped-stage 1-wave budgeting, tail-safe odd-N fallback,
+    // and restricted-SM persistent fallback.
+    if (deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(0, 4608, 5120, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 5120, 39, 0) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 192, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(256, 4608, 5120, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 32768, 1280, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 8192, 4096, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 4096, 1280, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(256, 1024, 4096, 8, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(32, 1 << 24, 128, 1 << 16, 39, 39))
+        throw std::runtime_error("FP8 CuteFree policy accepted out-of-scope shape");
+    if (!deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 4097, 1280, 39, 39) ||
+        !deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 4096, 1280, 39, 39, true) ||
+        !deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 32769, 1280, 39, 39) ||
+        !deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 5120, 2304, 39, 39) ||
+        !deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(150, 129, 256, 8, 39, 39) ||
+        !deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(193, 257, 4096, 8, 39, 39))
+        throw std::runtime_error("FP8 CuteFree tail-safe/in-scope policy rejected valid shape");
+    auto narrow = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 1792, 5120, 39, 39);
+    if (!narrow || narrow->block_n != 32 || narrow->block_k != 256 || narrow->num_stages != 5 || !narrow->nonpersistent)
+        throw std::runtime_error("FP8 CuteFree narrow-N long-K dispatch mismatch");
+    auto clamped = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 8192, 512, 39, 39);
+    if (!clamped || clamped->block_n != 32 || clamped->num_stages != 4 || !clamped->nonpersistent)
+        throw std::runtime_error("FP8 CuteFree try_1wave failed to budget clamped stages");
+    auto restricted = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 5120, 6, 39);
+    auto restricted_wide = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 32768, 1280, 6, 39);
+    auto full_sm = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 5120, 39, 39);
+    if (!restricted || restricted->nonpersistent || restricted->b_cache_policy != 3 ||
+        !restricted_wide || restricted_wide->nonpersistent ||
+        !full_sm || !full_sm->nonpersistent || full_sm->b_cache_policy != 3)
+        throw std::runtime_error("FP8 CuteFree restricted/full-SM dispatch mismatch");
+    return count + 1;
+}
+
 int fp8_checks() {
-    using Runtime = FP8GemmRuntime;
+    using Runtime = PPU0015_FP8GemmRuntime;
     auto args = dense_args<Runtime>();
     args.launch_info.num_groups = 1;
     args.launch_info.kernel_strategy = "Default";
@@ -360,7 +446,7 @@ int fp8_checks() {
 }
 
 int fp4_checks() {
-    using Runtime = FP4GemmRuntime;
+    using Runtime = PPU0015_FP4GemmRuntime;
     Runtime::Args args{};
     auto& info = args.launch_info;
     info.block_m = 128; info.block_n = 128; info.block_k = 64;
@@ -393,7 +479,7 @@ int fp4_checks() {
 }
 
 int gemv_checks() {
-    using Runtime = DenseGemvRuntime;
+    using Runtime = PPU0010_DenseGemvRuntime;
     int count = 0;
     for (int m : {1, 2}) {
         Runtime::Args args{};
@@ -410,6 +496,21 @@ int gemv_checks() {
         CHECK_GEMV(persistent, true);
         if (m == 2) { CHECK_GEMV(npt, 2); }
 #undef CHECK_GEMV
+        using Bias = bf16_bias::GemvRuntime<Runtime>;
+        const float bias = 0.0f;
+        Bias::Args biased{args, &bias, false};
+        if (Runtime::generate_impl(args).find("const void* bias") != std::string::npos ||
+            Bias::generate_impl(biased).find("blockIndex, bias)") == std::string::npos)
+            throw std::runtime_error("Unexpected BF16 GEMV parameter list");
+        ++count;
+        count += check_change<Bias>(biased, [](auto& a) {
+            a.bias = reinterpret_cast<const void*>(uintptr_t(0x1000));
+        }, "runtime GEMV bias address", false);
+        if (m == 1) {
+            count += check_change<Bias>(biased, [](auto& a) {
+                a.scalar_bias = true;
+            }, "GEMV broadcast bias for N=1");
+        }
         count += check_change<Runtime>(args, [m](auto& a) { a.launch_info.m = 3 - m; }, "M1/M2 entry");
         count += check_change<Runtime>(args, [](auto& a) {
             a.kernel_params.N = 514; a.kernel_params.K = 1024;
@@ -431,7 +532,7 @@ int gemv_checks() {
 // The 810E runtimes use generated source as their JIT cache key.
 void bf16_notsm_810e_checks() {
     using Element = cutlass::bfloat16_t;
-    using Standard = BF16GemmCutlass3RuntimeT<Element>;
+    using Standard = PPU0010_BF16GemmCutlass3RuntimeT<Element>;
     using Custom = BF16GemmTsmRuntime810ET<Element, false>;
     using SplitK = BF16GemmTsmRuntime810ET<float, true>;
     using Direct = BF16GemmDirectRuntime810ET<Element>;
@@ -446,7 +547,7 @@ void bf16_notsm_810e_checks() {
     };
 
     const auto make_args = [](auto* storage) {
-        using Runtime = BF16GemmCutlass3RuntimeT<std::remove_pointer_t<decltype(storage)>>;
+        using Runtime = PPU0010_BF16GemmCutlass3RuntimeT<std::remove_pointer_t<decltype(storage)>>;
         typename Runtime::Args args{.kernel_params = {.with_tsm = {}}};
         args.launch_info = {64, 128, 32, 32, 32, 1, 2, "Normal", "Default", "test_notsm_810e", false};
         auto& params = args.kernel_params.with_tsm;
@@ -504,21 +605,29 @@ void bf16_notsm_810e_checks() {
     args.launch_info.with_c = true;
     args.kernel_params = {.no_tsm = {}};
     args.kernel_params.no_tsm.problem_shape = {64, 512, 128, 1};
-    expect_epilogue(Standard::generate_impl(args), "Bf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm>");
+    expect_epilogue(Standard::generate_impl(args),
+                    "GroupedBf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm, GroupedCStage, SHAPE_N>");
 }
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    using deep_gemm::Bf16GemmVariant;
     m.def("bf16_cute_free", [] { return bf16_checks<cutlass::bfloat16_t>() + bf16_checks<float>(); });
     m.def("bf16_cute_free_with_c", [] {
-        return bf16_checks<cutlass::bfloat16_t, true>() + bf16_checks<float, true>();
+        return bf16_checks<cutlass::bfloat16_t, Bf16GemmVariant::kWithC>() +
+               bf16_checks<float, Bf16GemmVariant::kWithC>();
+    });
+    m.def("bf16_cute_free_bias", [] {
+        return bf16_checks<cutlass::bfloat16_t, Bf16GemmVariant::kRowBias>() +
+               bf16_checks<float, Bf16GemmVariant::kRowBias>() +
+               bf16_checks<float, Bf16GemmVariant::kSplitKPartial>();
     });
     m.def("bf16_with_c_null_source", [](bool fp32) {
         const torch::Tensor empty;
         if (fp32)
-            deep_gemm::bf16_gemm_impl<float, true>(empty, empty, empty, 64, 64, 64);
+            deep_gemm::bf16_gemm_impl<float, Bf16GemmVariant::kWithC>(empty, empty, empty, 64, 64, 64);
         else
-            deep_gemm::bf16_gemm_impl<cutlass::bfloat16_t, true>(empty, empty, empty, 64, 64, 64);
+            deep_gemm::bf16_gemm_impl<cutlass::bfloat16_t, Bf16GemmVariant::kWithC>(empty, empty, empty, 64, 64, 64);
     });
     m.def("dual_b", [] { return dual_b_checks<cutlass::bfloat16_t>() + dual_b_checks<float>() + dual_b_lut_checks(); });
     m.def("dual_b_sources", [] {
@@ -527,6 +636,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         return sources;
     });
     m.def("int8_and_fp8_channel", int8_checks);
+    m.def("fp8_cute_free", [] { return fp8_cute_free_checks<false>() + fp8_cute_free_checks<true>(); });
     m.def("fp8_block", fp8_checks);
     m.def("fp4", fp4_checks);
     m.def("gemv", gemv_checks);
@@ -567,6 +677,9 @@ class CompileKeyTests(unittest.TestCase):
 
     def test_bf16_cute_free_with_c_both_output_types(self):
         self.assertGreater(self.native.bf16_cute_free_with_c(), 0)
+
+    def test_bf16_row_bias_and_split_k_partials(self):
+        self.assertGreater(self.native.bf16_cute_free_bias(), 0)
 
     def test_bf16_with_c_rejects_null_source(self):
         for fp32 in (False, True):
@@ -634,6 +747,9 @@ static_assert(!std::is_same_v<deep_gemm::config_0::Kernel, deep_gemm::config_11:
 
     def test_int8_and_fp8_channel(self):
         self.assertGreater(self.native.int8_and_fp8_channel(), 0)
+
+    def test_fp8_cute_free_dense_and_batched(self):
+        self.assertGreater(self.native.fp8_cute_free(), 0)
 
     def test_fp8_block(self):
         self.assertGreater(self.native.fp8_block(), 0)

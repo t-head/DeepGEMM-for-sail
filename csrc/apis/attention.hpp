@@ -8,9 +8,9 @@
 #include <set>
 #include <string>
 
-#include "../jit_kernels/impls/mqa_logits.hpp"
-#include "../jit_kernels/impls/paged_mqa_logits.hpp"
-#include "../jit_kernels/impls/sparse_mqa_logits.hpp"
+#include "../jit_kernels/impls/ppu0010/mqa_logits.hpp"
+#include "../jit_kernels/impls/ppu0010/paged_mqa_logits.hpp"
+#include "../jit_kernels/impls/ppu0010/sparse_mqa_logits.hpp"
 
 namespace deep_gemm::attention {
 

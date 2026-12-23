@@ -119,6 +119,8 @@ from ._C import (
     # Hyperconnection kernels
     tf32_hc_prenorm_gemm,
     mega_mhc,
+    mega_hc,
+    pack_mega_hc_weights,
     bf16_mega_gate,
     # Einsum kernels
     fp8_einsum,

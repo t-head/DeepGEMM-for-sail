@@ -1,6 +1,6 @@
 #pragma once
 
-#include <deep_gemm/impls/bf16_gemm_cute_free.cuh>
+#include <deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh>
 
 namespace deep_gemm {
 
@@ -11,9 +11,11 @@ template <int WarpM, int Stages>
 struct BufferedBf16Mainloop {
   using Element = cutlass::bfloat16_t;
   using G2S = copy::AiuG2SAtom<Element, 256, 64>;
-  using Legacy = mainloop::Mainloop<Element, G2S, G2S,
-      copy::TsmS2RAtom<Element, 256, 64, false>, copy::TsmS2RAtom<Element, 256, 64, true>,
+  using S2RA = copy::TsmS2RAtom<Element, 256, 64, false>;
+  using S2RB = copy::TsmS2RAtom<Element, 256, 64, true>;
+  using Legacy = mainloop::Mainloop<Element, G2S, G2S, S2RA, S2RB,
       mma::Bf16MmaAtom, 256, 256, 64, WarpM, 64, 64, Stages, true, true>;
+  using WarpCoord = typename Legacy::WarpCoord;
   using Params = typename Legacy::Params;
   static constexpr int R = WarpM / 16;
   static constexpr int Prefetch = Stages - 1;
@@ -30,7 +32,7 @@ struct BufferedBf16Mainloop {
   }
 
   template <int Pair>
-  static __device__ __forceinline__ void pairs(char* smem, int next, int wa, int wb,
+  static __device__ __forceinline__ void pairs(char* smem, int next, WarpCoord wa, WarpCoord wb,
       arch::TsmBase const (&ba)[R], arch::TsmBase const (&bb)[4],
       float (&acc)[R][4][8], uint32_t (&ar)[2][R][4], uint32_t (&br)[2][4][4]) {
     Legacy::template load_next_fragments<2 * Pair>(smem, next, wa, wb, ba, bb, ar[1], br[1]);
@@ -47,15 +49,12 @@ struct BufferedBf16Mainloop {
 
   static __device__ __forceinline__ void tile(char* smem, int stage, int next, int wr, int wc,
       bool skip, float (&acc)[R][4][8], uint32_t (&ar)[2][R][4], uint32_t (&br)[2][4][4]) {
-    const int wa = wr * WarpM * 8, wb = wc * 64 * 8;
+    const WarpCoord wa{wr * WarpM, 0}, wb{wc * 64, 0};
     auto* a = reinterpret_cast<Element*>(smem) + stage * 256 * 64;
     auto* b = reinterpret_cast<Element*>(smem) + (Stages + stage) * 256 * 64;
-    const auto aa = arch::smem_ptr_to_tsm_base(a, wa), ab = arch::smem_ptr_to_tsm_base(b, wb);
     arch::TsmBase ba[R], bb[4];
-    #pragma unroll
-    for (int i = 0; i < R; ++i) ba[i] = aa + i * 16 * 8;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) bb[i] = ab + i * 16 * 8;
+    Legacy::template fragment_bases<S2RA, 16>(a, wa, ba);
+    Legacy::template fragment_bases<S2RB, 16>(b, wb, bb);
     if (!skip) Legacy::template issue_s2r_pair<0>(ba, bb, ar[0], br[0]);
     pairs<0>(smem, next, wa, wb, ba, bb, acc, ar, br);
   }
@@ -131,7 +130,7 @@ struct BufferedBf16Epilogue {
   template <bool CheckRows, bool CheckCols>
   static __device__ __forceinline__ void store(
       char* scratch, int m, int n, int wr, int wc, int lane, Element* d, int ldd, int rows, int cols,
-      float const (&acc)[WarpM / 16][4][8]) {
+      float const (&acc)[WarpM / 16][4][8], const Element* = nullptr) {
     #pragma unroll
     for (int base = 0; base < WarpM; base += 8) {
       const int slot = DoubleBuffered ? (base / 8) & 1 : 0;
@@ -165,12 +164,12 @@ struct BufferedBf16Epilogue {
 // Reuse the existing atoms, Params ABI and scheduler for arbitrary M tails
 // and vector-aligned N. Incomplete K rings restart instead of carrying a
 // prefetched prefix across the epilogue.
-template <int N, int K, int Stages>
+template <int N, int K, int Stages, template <int, bool> class BufferedEpilogue = BufferedBf16Epilogue>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
-    std::integral_constant<GemmType, GemmType::Normal>> {
+    cutlass::platform::integral_constant<GemmType, GemmType::Normal>> {
   using Base = BF16GemmCuteFreeKernel<256, 256, 64, 64, 64, 64, Stages,
-      true, true, true, true, std::integral_constant<GemmType, GemmType::Normal>>;
+      true, true, true, true, cutlass::platform::integral_constant<GemmType, GemmType::Normal>>;
   using Element = cutlass::bfloat16_t;
   using Params = typename Base::Params;
   template <int WarpM>
@@ -181,9 +180,9 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
   static constexpr bool kCarry = (K / 64) % Stages == 0;
   static_assert(N > 0 && N % 8 == 0 && K >= 192 && K % 64 == 0,
                 "vector-aligned output and whole AIU K tiles required");
-  static_assert(16 * BufferedBf16Epilogue<64, kDouble>::kWarpBytes <= 256 * 64 * sizeof(Element),
+  static_assert(16 * BufferedEpilogue<64, kDouble>::kWarpBytes <= 256 * 64 * sizeof(Element),
                 "warp scratch fits one unissued A/B stage");
-  static_assert(!kDouble || kScratch + BufferedBf16Epilogue<64, true>::kSlotStride ==
+  static_assert(!kDouble || kScratch + BufferedEpilogue<64, true>::kSlotStride ==
                 (Stages + kPrefetch) * 256 * 64 * sizeof(Element), "second buffer is spare B stage");
 
   static __device__ __forceinline__ void release_output(int warp) {
@@ -195,14 +194,14 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
   template <int WarpM, bool CheckRows>
   static __device__ __forceinline__ void write(
       Params const& p, char* smem, int warp, int lane, int m, int n,
-      float const (&acc)[WarpM / 16][4][8]) {
-    using Epi = BufferedBf16Epilogue<WarpM, kDouble>;
+      float (&acc)[WarpM / 16][4][8], const Element* c) {
+    using Epi = BufferedEpilogue<WarpM, kDouble>;
     Epi::template store<CheckRows, (N % 256 != 0)>(smem + kScratch + warp * Epi::kWarpBytes,
-        m, n, warp / 4, warp % 4, lane, p.ptr_D, p.ldd, p.M, p.N, acc);
+        m, n, warp / 4, warp % 4, lane, p.ptr_D, p.ldd, p.M, p.N, acc, c);
     release_output(warp);
   }
 
-  __device__ void operator()(Params const& p, char* smem) {
+  __device__ void operator()(Params const& p, char* smem, const Element* c = nullptr) {
     using Scheduler = DenseGemmScheduler<256, 256>;
     Scheduler scheduler(p.scheduler);
     const int warp = __shfl_sync(0xffffffffU, threadIdx.x / 32, 0), lane = threadIdx.x % 32;
@@ -228,7 +227,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
             ar, br, ready, ready, next, next_m, next_n);
         // The loop proves every root row valid. Keep W11d's qualified checked
         // epilogue; only the three-stage plan removes those predicates.
-        write<64, !kDouble>(p, smem, warp, lane, m, n, acc);
+        write<64, !kDouble>(p, smem, warp, lane, m, n, acc, c);
         valid = next; ready = next; m = next_m; n = next_n;
       }
       if (valid) {
@@ -243,7 +242,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
           float acc[3][4][8] = {};
           Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,
               ta, tb, ready, ready && registers_ready, next, m, next_n);
-          write<48, true>(p, smem, warp, lane, m, n, acc);
+          write<48, true>(p, smem, warp, lane, m, n, acc, c);
           ready = next; registers_ready = true; n = next_n;
         }
       }
@@ -261,14 +260,14 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
           Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,
               ta, tb, ready, ready && previous_compact, kCarry && next, next_m, next_n);
           if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
-          write<48, true>(p, smem, warp, lane, m, n, acc);
+          write<48, true>(p, smem, warp, lane, m, n, acc, c);
         } else {
           float acc[4][4][8] = {};
           Loop<64>::run_buffered(q, smem, warp, warp / 4, warp % 4, m, n, acc,
               ar, br, ready, ready && !previous_compact, kCarry && next, next_m, next_n);
           if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
-          if (m + 256 <= p.M) write<64, !kDouble>(p, smem, warp, lane, m, n, acc);
-          else write<64, true>(p, smem, warp, lane, m, n, acc);
+          if (m + 256 <= p.M) write<64, !kDouble>(p, smem, warp, lane, m, n, acc, c);
+          else write<64, true>(p, smem, warp, lane, m, n, acc, c);
         }
         valid = next;
         ready = kCarry && next;

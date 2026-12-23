@@ -255,8 +255,9 @@ def _reference_mega_moe(case, source, ids, weights, l1_weights_raw, l2_weights_r
             projection = ((x[src, tok] @ l1_weights[expert].float().t())
                           * input_scales[src, tok, None] * l1_weights_sf[expert])
             activated = _reference_activation(projection, c).bfloat16().float()
-            scales = activated.abs().amax(-1).clamp_min(1e-10) / 127
-            q = (activated / scales[:, None]).clamp(-128, 127).round().to(torch.int8)
+            amax = activated.abs().amax(-1).clamp_min(1e-10)
+            scales = amax * (1.0 / 127.0)
+            q = (activated * (127.0 / amax[:, None])).round().to(torch.int8)
             y = (q.float() @ l2_weights[expert].float().t()) * scales[:, None] * l2_weights_sf[expert]
         else:
             projection = x[src, tok] @ _dequantize_mxfp4(l1_weights[expert], l1_weights_sf[expert]).t()
@@ -289,7 +290,7 @@ def _process_group(request=None):
         raise RuntimeError("requires a PPU runtime")
     torch.cuda.set_device(int(os.getenv("LOCAL_RANK", "0")))
     if torch.cuda.get_device_capability() not in ((8, 0), (8, 9)):
-        message = "MegaMoE requires PPU SM80 or SM89"
+        message = "MegaMoE requires PPU 1.0 or PPU 1.5"
         if request is not None:
             pytest.skip(message)
         raise RuntimeError(message)
@@ -1065,7 +1066,7 @@ def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=Fal
 def int8_a2_binary(tmp_path_factory):
     device = int(os.getenv("LOCAL_RANK", "0"))
     if not torch.cuda.is_available() or torch.cuda.get_device_capability(device) != (8, 0):
-        pytest.skip("INT8 MegaMoE A2 requires SM80")
+        pytest.skip("INT8 MegaMoE A2 requires PPU0010")
     root = Path(__file__).resolve().parents[1]
     hgcc = (os.environ.get("DG_JIT_HGCC_COMPILER") or os.environ.get("DG_HGCC_COMPILER")
             or Path(deep_gemm.PPU_HOME) / "bin/hgcc")
