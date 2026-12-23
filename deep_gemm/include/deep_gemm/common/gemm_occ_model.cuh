@@ -100,7 +100,7 @@ constexpr GemmOccEstimate estimate_gemm_occupancy(
     int bm, int bn, int bk, int wm, int wn, int wk, int smem_bytes_per_cta,
     int bits_a, int bits_b, int bits_acc, int tsm_per_cu, int max_threads_per_cta,
     int max_warps_per_cu, int total_vreg_per_cu,
-    bool is_blockwise = false, int vreg_overhead = 0) {
+    bool is_blockwise = false, int vreg_overhead = 0, int min_vreg_per_warp = 0) {
   GemmOccEstimate result{};
   if (bm <= 0 || bn <= 0 || bk <= 0 || wm <= 0 || wn <= 0 || wk <= 0 ||
       bm % wm || bn % wn || bk % wk || bits_a <= 0 || bits_b <= 0 ||
@@ -152,6 +152,9 @@ constexpr GemmOccEstimate estimate_gemm_occupancy(
       is_blockwise ? math::ceil_div(wm, result.mma_rows) * result.mma_rows_per_thread : 0;
   result.vreg_per_warp =
       result.acc_copies * result.acc + result.vreg_a + result.vreg_b + result.vreg_sfa + vreg_overhead;
+
+  // A disjoint epilogue can reuse MMA registers. Budget the larger live set.
+  result.vreg_per_warp = cute::max(result.vreg_per_warp, min_vreg_per_warp);
 
   result.we_per_cu = 8;
   result.vreg_per_we = total_vreg_per_cu / result.we_per_cu;

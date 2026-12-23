@@ -18,6 +18,24 @@ __host__ __device__ constexpr uint32_t stage1_token_cta_budget(uint32_t route_ct
     return route_ctas > ranks ? route_ctas - ranks : route_ctas;
 }
 
+// The indexed table starts with one header and one uint4 per M block.
+// Decode borrows unused entries for completion counters, growing from the end.
+struct MegaMoEBlockTable {
+    enum Header { kBlockCount, kUpQueue, kShareRows, kDownQueue, kHeaderWords };
+    static constexpr int kEntryWords = 4;
+    static constexpr int kCompletionWords = 1;
+    static_assert(kHeaderWords % kEntryWords == 0, "Keep uint4 block entries aligned");
+
+    __host__ __device__ static constexpr int64_t words(int64_t blocks) {
+        return kHeaderWords + blocks * kEntryWords;
+    }
+    __host__ __device__ static constexpr bool fits_decode(int64_t blocks, int64_t used) {
+        return words(used) + used * kCompletionWords <= words(blocks);
+    }
+};
+
+static constexpr int kFp4PackedBytesPerScale = 32;
+
 // M-block count, block offset, row offset and token count per expert.
 static constexpr int kExpertMetadataAuxFields = 4;
 
@@ -75,7 +93,7 @@ struct FusedSfaPartitionLayout {
         // Use floor, not ceil: when a K tile straddles a producer boundary it
         // must wait for both partitions before issuing the SFA load.
         return partition_begin_scale_block(scale_blocks, partition) /
-            (block_k / 32);
+            (block_k / kFp4PackedBytesPerScale);
     }
 };
 

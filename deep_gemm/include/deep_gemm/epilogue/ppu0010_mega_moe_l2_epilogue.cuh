@@ -18,6 +18,14 @@
 // Linear2 output: scatter expert results, then reduce TopK contributions after rank synchronization.
 namespace deep_gemm::epilogue {
 
+// Keep both 128-column halves together so mixed BN128/BN256 ranks can
+// share the same token-major buffer. XOR stays within complete groups of 256-column panels.
+template <int TopK>
+CUTLASS_DEVICE uint64_t scatter_offset(uint32_t token, uint32_t slot, uint32_t column, uint32_t width) {
+    const uint32_t mask = width % 1024 == 0 ? 3u : width % 512 == 0 ? 1u : 0u;
+    return (uint64_t(token) * TopK + slot) * width + (column ^ ((token & mask) << 8));
+}
+
 // The selected epilogue is the single source of scatter mode and rank count.
 template <class Epilogue, class = void>
 struct MegaMoEScatterTraits {
@@ -43,7 +51,7 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    int kScatterWaitKiB = 0>
+    int kScatterWaitKiB = 0, int kTokenMajorTopK = 0>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -341,7 +349,11 @@ private:
                 if (row < kSmemM && expert_row < valid_rows) {
                     __ppu_bfloat16* destination = scatter_buffer.map(
                         local_tile_base, destination_rank);
-                    if constexpr (kWideScatterOffset) {
+                    if constexpr (kTokenMajorTopK > 0) {
+                        destination = scatter_buffer.map(
+                            scatter_buffer.template get_base_ptr<__ppu_bfloat16*>(), destination_rank)
+                            + scatter_offset<kTokenMajorTopK>(token_info.token_idx, token_info.topk_idx, n_base, N);
+                    } else if constexpr (kWideScatterOffset) {
                         destination +=
                             (static_cast<uint64_t>(token_info.topk_idx) *
                                  params_.token_capacity +
@@ -439,7 +451,7 @@ __device__ __forceinline__ int4 moe_reduce_load(
 }
 
 template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
-          int kThreads, int kColumnSplits = 1>
+          int kThreads, int kColumnSplits = 1, bool kTokenMajor = false>
 __device__ __forceinline__ void moe_reduce_token(
         const __ppu_bfloat16* __restrict__ input,
         __ppu_bfloat16* __restrict__ output,
@@ -458,8 +470,10 @@ __device__ __forceinline__ void moe_reduce_token(
             if constexpr (kCheckInvalid) {
                 if (slots[index] < 0) continue;
             }
-            inputs[index] = moe_reduce_load<kPaired128>(
-                input + slots[index] * kHidden + column, wide_slots[index]);
+            const auto offset = kTokenMajor
+                ? epilogue::scatter_offset<kTopK>(token, index, column, kHidden)
+                : slots[index] * kHidden + column;
+            inputs[index] = moe_reduce_load<kPaired128>(input + offset, wide_slots[index]);
         }
         float accumulator[kVector] = {0.0f};
         #pragma unroll
@@ -500,7 +514,7 @@ __device__ __forceinline__ void moe_reduce_token(
 
 // GEMM2 scatter completes peer synchronization before this weighted reduction.
 template <bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
-          int kThreads, int kColumnSplits = 1>
+          int kThreads, int kColumnSplits = 1, bool kTokenMajor = false>
 __device__ __forceinline__ void moe_reduce_impl(
         const __ppu_bfloat16* __restrict__ input,
         const int64_t* __restrict__ topk_indices,
@@ -535,7 +549,7 @@ __device__ __forceinline__ void moe_reduce_impl(
             weights[index] = __ldg(topk_weights + token * kTopK + index);
             wide_slots[index] = is_wide(expert_ids[index]);
         }
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kTokenMajor>(
             input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
         return;
     }
@@ -556,17 +570,17 @@ __device__ __forceinline__ void moe_reduce_impl(
 
     // Skip invalid slots before loading scatter data, even when their weight is zero.
     if (all_valid) {
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kTokenMajor>(
             input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
     } else {
-        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kTokenMajor>(
             input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
     }
 }
 
 // Distribute token/column tasks across warp-aligned groups for every operand type.
 template <bool kOutputAligned, int kTopK, int kHidden, int kRanks, int kCtaThreads,
-          int kColumnSplits = 1, int kReduceGroupThreads = 0>
+          int kColumnSplits = 1, int kReduceGroupThreads = 0, bool kTokenMajor = false>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
         __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask) {
@@ -585,7 +599,7 @@ __device__ __forceinline__ void moe_reduce_dispatch(
     auto reduce = [&](auto paired, uint64_t wide_writers) {
         for (int work = blockIdx.x * kTokenGroups + token_group;
              work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
-            moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits>(
+            moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits, kTokenMajor>(
                 input, ids, weights, output, token_capacity, local_experts,
                 work / kColumnSplits, work % kColumnSplits, wide_writers, reduce_thread);
         }
