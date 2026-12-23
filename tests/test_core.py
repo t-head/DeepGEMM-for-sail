@@ -77,6 +77,84 @@ def test_bf16_dense_launches(tmp_path):
     assert log.count('[DenseGemm_BF16_GemV:]') == 1, log
 
 
+def test_bf16_small_k_launches(tmp_path):
+    import subprocess
+    import sys
+
+    if not is_ppu1v5_device():
+        import pytest
+        pytest.skip("requires M890")
+    cases = tmp_path / "small_k.list"
+    cases.write_text("""
+        DenseGemm,data_type:bf16,m:1025,n:2048,k:1024
+        DenseGemm,data_type:bf16,layout:nn,m:1025,n:1024,k:2048
+        DenseGemm,data_type:bf16,layout:tn,m:2048,n:1024,k:1025
+    """)
+    runner = os.path.join(os.path.dirname(__file__), "run_deep_gemm.py")
+    env = dict(os.environ, show_log="1", DG_BF16_ADAPTIVE="1", PYTHONPATH=os.pathsep.join(sys.path))
+    result = subprocess.run([sys.executable, runner, "--caselist", cases,
+                             "--disable_acc", "--require_supported"],
+                            env=env, stdout=subprocess.PIPE, text=True)
+    log = result.stdout
+    assert result.returncode == 0, log
+    # Short-K tiles keep three stages: the 128-row NN tile also fills 36/39 CUs.
+    assert log.count("ThreadblockShape[128, 256, 64], WarpShape[64, 64, 64], num_stages:3") == 1, log
+    assert log.count("ThreadblockShape[128, 256, 64], WarpShape[64, 32, 64], num_stages:3") == 1, log
+    assert log.count("ThreadblockShape[256, 256, 64], WarpShape[64, 64, 64], num_stages:3") == 1, log
+
+
+def test_bf16_buffered_launches(tmp_path):
+    import subprocess
+    import sys
+
+    if not is_ppu1v5_device() or torch.cuda.get_device_properties(0).multi_processor_count != 39:
+        import pytest
+        pytest.skip('requires full M890')
+    cases = tmp_path / 'buffered_launches.list'
+    cases.write_text("""
+        DenseGemm,data_type:bf16,m:128,n:7168,k:5376
+        DenseGemm,data_type:bf16,layout:nn,m:128,n:5376,k:7168
+        DenseGemm,data_type:bf16,m:256,n:5120,k:5120
+        DenseGemm,data_type:bf16,layout:nn,m:1025,n:4096,k:4096
+        DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:257
+    """)
+    runner = os.path.join(os.path.dirname(__file__), 'run_deep_gemm.py')
+    cmd = [sys.executable, runner, '--caselist', cases, '--disable_acc', '--require_supported']
+    for adaptive in (1, 0):
+        env = dict(os.environ, show_log='1', DG_BF16_ADAPTIVE=str(adaptive), PYTHONPATH=os.pathsep.join(sys.path))
+        result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, text=True)
+        log = result.stdout
+        assert result.returncode == 0, log
+        if adaptive:
+            assert log.count('ThreadblockShape[128, 192, 64], WarpShape[32, 48, 64]') == 2, log
+        assert ('ThreadblockShape[256, 160, 64], WarpShape[32, 80, 64]' in log) == bool(adaptive), log
+        assert ('ThreadblockShape[160, 256, 64], WarpShape[80, 32, 64]' in log) == bool(adaptive), log
+        assert log.count('[DenseGemm_BF16_Buffered:] problem:[4096,2048,257]') == adaptive, log
+
+
+def test_bf16_buffered_offsets(monkeypatch):
+    if not is_ppu1v5_device():
+        import pytest
+        pytest.skip('requires M890')
+    monkeypatch.setenv('DG_BF16_ADAPTIVE', '1')
+    cases = (
+        ('nt', 128, 7168, 5376), ('nt', 256, 5120, 5120), ('nn', 1025, 4096, 4096),
+        ('tn', 4096, 2048, 257), ('tn', 5376, 7168, 193), ('nt', 4097, 16384, 4096),
+    )
+    for layout, m, n, k in cases:
+        gemm = getattr(deep_gemm, 'bf16_gemm_' + layout)
+        a = torch.randn((k, m) if layout == 'tn' else (m, k), device='cuda', dtype=torch.bfloat16)
+        b = torch.randn((n, k) if layout == 'nt' else (k, n), device='cuda', dtype=a.dtype)
+        expected = torch.empty(m, n, device='cuda', dtype=a.dtype)
+        gemm(a, b, expected)
+        for offset in (1, 8):
+            buf = torch.full((m * n + 16,), -123, device='cuda', dtype=a.dtype)
+            out = buf[offset:offset + m * n].view(m, n)
+            gemm(a, b, out)
+            assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+            assert (buf[:offset] == -123).all() and (buf[offset + m * n:] == -123).all()
+
+
 def test_gemm_loop(d: torch.dtype) -> None:
     for m in (64, 128, 4096):
         for k, n in [(576, 7168), (7168, 2112), (1536, 24576), (512, 32768), (16384, 7168), (7168, 4096), (2048, 7168)]:

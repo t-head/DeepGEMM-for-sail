@@ -37,6 +37,12 @@ SCRIPT_SUITES = {
     'ZW-M890P': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py',
         '-P -m pytest -q -s --disable-warnings -x tests/test_core.py::test_bf16_dense_launches',
+        ('-P -m pytest -q -s --disable-warnings -x '
+         'tests/test_core.py::test_bf16_buffered_launches '
+         'tests/test_core.py::test_bf16_buffered_offsets '
+         'tests/test_core.py::test_bf16_small_k_launches '
+         'tests/test_bf16_dense_bias.py::test_inference_output '
+         'tests/test_bf16_buffered_output.py::test_buffered_general_shapes[4097-4352-4096]'),
         BF16XFP32_CHECKIN,
         FP8_CUTE_FREE_CHECKIN,
     ],

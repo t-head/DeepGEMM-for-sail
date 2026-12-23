@@ -185,6 +185,10 @@ struct GemmKernel {
         Epilogue::template store_with_c<true>(
             m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc, c);
       }
+    } else if constexpr (S2RAtomB::kTrans && WARP_N == 64 && WARP_M == 64 && kWarpsK == 1 &&
+                         cutlass::platform::is_same_v<ElementOutput, cutlass::bfloat16_t> && Epilogue::kIsAlignedN) {
+      Epilogue::template store_with_c<false>(
+          m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc);
     } else if (warp_k == 0) {
       Epilogue::store(m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc, c);
     }

@@ -99,6 +99,21 @@ DenseGemm,data_type:bf16,m:64,n:7168,k:8192
 # M=2 GEMV with one/two output rows per thread.
 DenseGemm,data_type:bf16,m:2,n:256,k:2048
 DenseGemm,data_type:bf16,m:2,n:1024,k:2048
+# BF16 wave selection, TN reduction tails and layout changes.
+DenseGemm,data_type:bf16,m:5377,n:21504,k:5376,graph_replays:2
+DenseGemm,data_type:bf16,m:4097,n:16384,k:4096,graph_replays:2
+DenseGemm,data_type:bf16,m:4257,n:4352,k:4096,graph_replays:2
+DenseGemm,data_type:bf16,m:4544,n:4096,k:4096
+DenseGemm,data_type:bf16,layout:tn,m:4352,n:4096,k:4097,graph_replays:2
+DenseGemm,data_type:bf16,m:256,n:5120,k:5120
+DenseGemm,data_type:bf16,m:1025,n:5376,k:7168,graph_replays:2
+DenseGemm,data_type:bf16,layout:tn,m:5376,n:7168,k:97
+DenseGemm,data_type:bf16,layout:tn,m:5376,n:7168,k:64
+DenseGemm,data_type:bf16,layout:tn,m:5376,n:7168,k:257,graph_replays:2
+DenseGemm,data_type:bf16,m:4096,n:2048,k:256
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:256
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:257
+DenseGemm,data_type:bf16,m:256,n:5120,k:5120,accumulate:separate,c_broadcast:1
 
 # --- DenseGemm / int8 ---
 # Small M with N/K tails, retained from the legacy shape sweep.
