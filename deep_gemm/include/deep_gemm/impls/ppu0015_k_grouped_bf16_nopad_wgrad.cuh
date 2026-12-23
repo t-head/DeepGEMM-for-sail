@@ -38,7 +38,8 @@ struct WgradPairLaneLayout {
   }
 };
 
-template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, bool Accumulate, bool Indirect>
+template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, bool Accumulate, bool Indirect,
+          PackedWgradRows Route = PackedWgradRows::Any>
 struct WgradKernel {
   static constexpr int WM = 64, WN = 64;
   static constexpr int kWarpsM = BLOCK_M / WM, kWarpsN = BLOCK_N / WN;
@@ -157,6 +158,9 @@ struct WgradKernel {
       using L = WgradPairLaneLayout;
       #pragma unroll
       for (int h = 0; h < 2; ++h) {
+        if constexpr (Route == PackedWgradRows::Long) {
+          if (n0 + warp_col * WN >= p.shape_n) continue;
+        }
         #pragma unroll
         for (int j = 0; j < kMN; ++j) {
           // Select scalar values, not a runtime register-array index: dynamic
@@ -273,10 +277,18 @@ struct WgradKernel {
   }
 
   static __device__ __forceinline__ void run(KGroupedNopadGemmArgs const& p, char* smem) {
+    if constexpr (Route != PackedWgradRows::Any) {
+      const auto rows = __ldg(p.grouped_layout + p.num_groups - 1);
+      const bool long_reduction = rows >= int64_t{kPackedWgradMinRowsPerExpert} * p.num_groups;
+      if (long_reduction != (Route == PackedWgradRows::Long)) return;
+    }
     const int warp_id = __shfl_sync(0xFFFFFFFFU, threadIdx.x / 32, 0);
     const int lane = threadIdx.x % 32;
     const int warp_row = warp_id / kWarpsN, warp_col = warp_id % kWarpsN;
-    const int m_blocks = p.shape_m / BLOCK_M, n_blocks = p.shape_n / BLOCK_N;
+    const int m_blocks = p.shape_m / BLOCK_M;
+    const int n_blocks = Route == PackedWgradRows::Long
+        ? (p.shape_n + BLOCK_N - 1) / BLOCK_N
+        : p.shape_n / BLOCK_N;
     const int tiles_per_e = m_blocks * n_blocks;
     const int total = p.num_groups * tiles_per_e;
     for (int t = blockIdx.x; t < total; t += gridDim.x) {

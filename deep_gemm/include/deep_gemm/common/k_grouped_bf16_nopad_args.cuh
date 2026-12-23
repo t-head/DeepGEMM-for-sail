@@ -4,6 +4,9 @@
 
 namespace deep_gemm {
 
+enum class PackedWgradRows { Any, Short, Long };
+inline constexpr int kPackedWgradMinRowsPerExpert = 2048;
+
 struct KGroupedNopadGemmArgs {
     const void* a_ptr;
     const void* b_ptr;

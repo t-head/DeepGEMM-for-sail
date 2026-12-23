@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deep_gemm/common/k_grouped_bf16_nopad_args.cuh>
 
 namespace deep_gemm {
 
@@ -12,7 +13,7 @@ inline bool use_k_grouped_nopad_packed_wgrad(int m, int n, int groups, int k_cap
     // Two CTA slots per CU help the tall grid with a 128-column remainder.
     // Limit the four-stage pipeline to long reductions with enough experts.
     return m % 256 == 0 && n >= 512 && n <= 1152 && n % 256 == 128 && m >= 3LL * n &&
-           groups >= 16 && k_capacity >= 2048LL * groups;
+           groups >= 16 && k_capacity >= int64_t{kPackedWgradMinRowsPerExpert} * groups;
 }
 
 inline KGroupedNopadWgradTile select_k_grouped_nopad_wgrad_tile(int m, int n, bool indirect, bool packed_accumulate) {
