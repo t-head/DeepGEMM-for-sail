@@ -155,6 +155,13 @@ DenseGemm,data_type:w4a8_nvfp4,m:17,n:192,k:160,execution:dequantize
 DenseGemm,data_type:bf16,m:259,n:264,k:288,device:m890p,accumulate:separate,pattern:rounding,graph_replays:3
 DenseGemm,data_type:bf16,m:259,n:264,k:288,device:m890p,accumulate:alias,pattern:rounding,repeats:20
 DenseGemm,data_type:bf16,m:259,n:263,k:288,device:m890p,accumulate:separate,pattern:rounding,c_broadcast:1,offset_d:1
+DenseGemm,data_type:bf16,m:259,n:263,k:288,device:m890p,accumulate:bias,pattern:rounding,offset_d:1
+DenseGemm,data_type:bf16,layout:nn,m:37,n:264,k:288,device:m890p,accumulate:bias,pattern:rounding,graph_replays:3
+DenseGemm,data_type:bf16_bf16_fp32,layout:tn,m:37,n:264,k:73,device:m890p,accumulate:bias,pattern:rounding,offset_d:1
+DenseGemm,data_type:bf16,layout:tt,m:37,n:137,k:73,device:m890p,accumulate:bias,pattern:rounding
+DenseGemm,data_type:bf16,m:4,n:4608,k:4096,device:m890p,accumulate:bias,pattern:rounding
+DenseGemm,data_type:bf16,m:2,n:1152,k:1024,device:m890p,accumulate:bias,pattern:rounding
+DenseGemm,data_type:bf16,m:3,n:8,k:0,device:m890p,accumulate:bias
 DenseGemm,data_type:bf16,m:3,n:8,k:0,device:m890p,accumulate:separate
 DenseGemm,data_type:bf16,m:3,n:8,k:0,device:m890p,accumulate:alias
 DenseGemm,data_type:bf16,m:3328,n:3072,k:4096,device:m890p,accumulate:alias,pattern:pipeline,repeats:20,graph_replays:3
@@ -203,6 +210,9 @@ DenseGemm,data_type:bf16,m:259,n:264,k:288,device:m890p,accumulate:alias
 DenseGemm,data_type:bf16_bf16_fp32,m:259,n:264,k:288,device:m890p,accumulate:separate,pattern:rounding,check_contract:1,graph_replays:3
 DenseGemm,data_type:bf16_bf16_fp32,m:259,n:264,k:288,device:m890p,accumulate:alias,pattern:rounding,repeats:20
 DenseGemm,data_type:bf16_bf16_fp32,m:259,n:263,k:288,device:m890p,accumulate:separate,pattern:rounding,c_broadcast:1,offset_d:1
+DenseGemm,data_type:bf16_bf16_fp32,m:259,n:263,k:288,device:m890p,accumulate:bias,pattern:rounding,offset_d:1,check_contract:1
+DenseGemm,data_type:bf16_bf16_fp32,m:259,n:263,k:288,device:m890p,accumulate:bias,num_sms:4,pattern:rounding
+DenseGemm,data_type:bf16_bf16_fp32,m:4,n:4608,k:4096,device:m890p,accumulate:bias,pattern:rounding
 DenseGemm,data_type:bf16_bf16_fp32,m:3,n:8,k:0,device:m890p,accumulate:separate
 DenseGemm,data_type:bf16_bf16_fp32,m:3,n:8,k:0,device:m890p,accumulate:alias
 DenseGemm,data_type:bf16_bf16_fp32,m:3328,n:3072,k:4096,device:m890p,accumulate:alias,pattern:pipeline,repeats:20,graph_replays:3

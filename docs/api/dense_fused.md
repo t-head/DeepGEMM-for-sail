@@ -11,7 +11,9 @@ The read-only `bias[1, N]` must be contiguous, match the dtype of `d`, and
 be disjoint from `d`, even when `M = 1`. The addition runs in FP32
 before conversion to the output dtype.
 
-Row bias is supported only by `bf16_gemm_nt` with contiguous inputs.
+The NN, TN and TT entry points also accept the same bias row. Each uses
+the [packed input layouts](../../README.md#normal-dense-gemms-non-grouped)
+of its corresponding GEMM and broadcasts the bias across the M output rows.
 The optional `configs` argument can be used to override the automatically
 selected tile configuration.
 

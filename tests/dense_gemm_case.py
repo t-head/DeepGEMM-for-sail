@@ -2,27 +2,24 @@ import torch
 import deep_gemm as dg
 from deep_gemm.testing import calc_diff
 from deep_gemm.utils.math import ceil_div
+from utils import gemm_reference, get_acc_check, test_gemm
 
 
-def check_row_bias(m, n, k, fp32=False, *, check_accuracy=True):
-    """Runs BF16 NT GEMM with a column-wise bias broadcast across output rows.
+def make_bias_inputs(m, n, k, layout):
+    """Allocate packed operands directly in the requested physical layout."""
+    a = torch.randn((k, m) if layout[0] == "t" else (m, k), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((k, n) if layout[1] == "n" else (n, k), device="cuda", dtype=torch.bfloat16)
+    return a, b
 
-    Args:
-        m: Number of output rows.
-        n: Number of output columns and values in the bias row.
-        k: Logical reduction length in elements.
-        fp32: Whether to use FP32 output instead of BF16.
-        check_accuracy: Whether to compare the device output with the reference.
-    """
-    torch.backends.cuda.matmul.allow_tf32 = False
-    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+
+def check_row_bias(m, n, k, fp32=False, *, layout="nt"):
+    """Compare a packed BF16 GEMM with row bias against the rounded FP32 reference."""
+    a, b = make_bias_inputs(m, n, k, layout)
     out = torch.empty(m, n, device="cuda", dtype=torch.float32 if fp32 else torch.bfloat16)
     bias = torch.randn(1, n, device="cuda", dtype=out.dtype)
-    dg.bf16_gemm_nt(a, b, out, c=bias)
-    if not check_accuracy:
-        return
-    expected = (a.float() @ b.float().T + bias.float()).to(out.dtype).float()
+    getattr(dg, f"bf16_gemm_{layout}")(a, b, out, c=bias)
+    product = gemm_reference(a.T if layout[0] == "t" else a, b.T if layout[1] == "n" else b)
+    expected = (product + bias.float()).to(out.dtype).float()
     actual = out.float()
     error = (actual - expected).square().sum() / (actual.square() + expected.square()).sum().clamp_min(1e-20)
     assert error.item() < 1e-5, (m, n, k, error.item())
@@ -176,18 +173,14 @@ def check_fp8_bias(m, n, k, *, channelwise=False, fp32=False, check_accuracy=Tru
         assert calc_diff(out, expected.to(out.dtype)) < 1e-5
 
 
-def run_checkin(fields, *, check_accuracy=True):
-    """Runs the dense GEMM case described by a parsed case-list entry.
-
-    Args:
-        fields: Case-list mapping containing the variant, dimensions, and operator
-            flags.
-        check_accuracy: Whether to compare the device output with the reference.
-    """
-    variant = fields["variant"]
-    m, n, k = (int(fields[dim]) for dim in ("m", "n", "k"))
+def run_checkin(fields):
+    """Run a parsed DenseFused case with the runner's accuracy and timing settings."""
+    variant = fields.get("variant")
     if variant == "dense_bf16_bias":
-        return check_row_bias(m, n, k, bool(int(fields.get("fp32_out", 0))), check_accuracy=check_accuracy)
+        dtype = "bf16_bf16_fp32" if fields.get("fp32_out") else torch.bfloat16
+        return test_gemm(dict(fields, data_type=dtype, accumulate="bias"))
+    m, n, k = (int(fields[dim]) for dim in ("m", "n", "k"))
+    check_accuracy = get_acc_check()
     if variant in ("add_norm", "bias_add_norm"):
         return check_add_norm(m, n, k, with_bias=variant == "bias_add_norm", check_accuracy=check_accuracy)
     if variant == "swiglu":

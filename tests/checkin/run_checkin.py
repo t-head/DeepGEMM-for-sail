@@ -36,7 +36,8 @@ SCRIPT_SUITES = {
     ],
     'ZW-M890P': [
         '-m pytest -q -s --disable-warnings -x tests/test_cold_graph_capture.py',
-        '-P -m pytest -q -s --disable-warnings -x tests/test_core.py::test_bf16_dense_launches',
+        '-P -m pytest -q -s --disable-warnings -x tests/test_core.py::test_bf16_dense_launches '
+        'tests/test_bf16_dense_bias.py::TestBiasLaunches',
         BF16XFP32_CHECKIN,
         FP8_CUTE_FREE_CHECKIN,
     ],
