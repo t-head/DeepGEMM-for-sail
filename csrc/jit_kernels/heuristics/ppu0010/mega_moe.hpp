@@ -248,7 +248,7 @@ static int stripe_ktpf(int stripe_bytes, int bk, int min_k_tiles) {
 // One flag covers the whole row up to 2 KiB. For longer rows, start with
 // half the row and round up to a power of two. To keep the stripes close
 // in size, skip the power-of-two rounding and just align the result.
-static int aligned_copy_ktpf(int k, int bk, int min_k_tiles = 16, bool balance = false) {
+static int aligned_copy_ktpf(int k, int bk, int min_k_tiles, bool balance = false) {
     DG_HOST_ASSERT(k > 0 && bk > 0 && k % bk == 0 && k % 256 == 0);
     int stripe_bytes = k;
     if (k > 2048) stripe_bytes = balance ? k / 2 : next_power_of_two(k / 2);
@@ -357,92 +357,6 @@ static MegaMoEL1GemmConfig tune_l1_pipeline(
     return gemm;
 }
 
-// A 256-row tile can retire in 64-row groups. Start at two thirds of
-// one group. A longer packed input than gate/up projection increases the
-// cost of reloading a panel, so use the wider tile proportionally earlier.
-static bool prefer_fp4_wide_up(int rows, int gate_up, int hidden, int groups, int ranks) {
-    return ranks == 32 && groups < ranks && gate_up % 256 == 0 && hidden % 512 == 0 &&
-           3LL * rows * std::max(gate_up, hidden) >= 2LL * 64 * gate_up;
-}
-
-// L1 overlaps dispatch with GEMM. Unlike L2, its K is the packed input
-// width and its N includes both gate and up. Use the same static row
-// estimate, but recompute the copy budget after selecting the tile.
-static std::optional<CopyTile> select_fp4_l1_tile(
-    int expected_m, int n, int k, int groups, int ranks, const MegaMoEPhaseConfig& base) {
-    if (ranks <= 1 || n % 256 || k % 256 || k < 3 * 64)
-        return std::nullopt;
-    const int rows = expected_m - 1;
-    const int bm = base.block_m;
-    const int64_t panels = int64_t(groups) * (n / 256);
-    // A 64x128 CTA has four warps and fits six times per CU on 890P.
-    // Avoid widening sparse, narrow tiles when the queue is already short.
-    const int64_t grid = 6LL * base.num_sms;
-    const bool short_queue = panels <= grid;
-    if (prefer_fp4_wide_up(rows, n, 2 * k, groups, ranks))
-        return CopyTile{256, 256, 128, 64, 64, 3};
-    constexpr CopyTile bm128{128, 256, 64, 64, 64, 3};
-    if (bm == 32 && rows >= (k >= n ? bm / 10 : bm / 8) && rows < bm) {
-        // Keep sparse BN64 when source ranks outnumber local experts.
-        // BN128 doubles the BN256 panel count. For short queues, require
-        // enough live rows to amortize the three-stage load pipeline.
-        // Otherwise fast ranks simply spend the saved time waiting in L2.
-        const bool few_panels = panels <= 2 * grid;
-        if (((short_queue || groups < ranks) && base.block_n < 256) ||
-            (few_panels && rows < 3 * ceil_div<int64_t>(panels, grid)))
-            return std::nullopt;
-        // With one M tile per expert, halving BN doubles the task count
-        // but raises residency from four to only six CTAs per CU. Keep
-        // the wide tile when sparse rows cannot amortize an extra wave.
-        if (base.block_n == 256 && rows <= bm / 4 &&
-            k * 2 > n && k < n && panels > grid && few_panels &&
-            ceil_div<int64_t>(2 * panels, grid) > ceil_div<int64_t>(panels, 4LL * base.num_sms))
-            return std::nullopt;
-        // Long K amortizes the larger accumulator. Otherwise narrow N
-        // for short queues to keep enough independent dispatch work.
-        if (k >= n && rows >= bm / 5)
-            return bm128;
-        const bool narrow = rows < bm / 4 || few_panels;
-        return CopyTile{64, narrow ? 128 : 256, 64, 32, 64, 3};
-    }
-    if (bm == 64 && prefer_paired_bm128(rows, 2 * k, n / 2, groups, base.num_sms))
-        return CopyTile{128, 256, 64, 64, 64, 4};
-    if (bm == 64 && (k >= n || 3 * rows >= 2 * bm))
-        return bm128;
-    if (bm == 256 && rows >= bm / 2) {
-        // Count both BM128 tiles for a wider gate/up projection, where the
-        // extra panels help cover a single input publication. Leave two
-        // Poisson standard deviations of headroom before switching to BM256.
-        if ((k * 2 < n ? 2 : 1) * panels > int64_t(base.num_sms) * ceil_div(k, 64) &&
-            aligned_copy_ktpf(k, 64) * 64 >= k && rows + 2.0 * std::sqrt(double(rows)) <= bm)
-            return CopyTile{128, 256, 64, 64, 64, 4};
-        // Avoid the extra publications when even two M tiles per
-        // expert provide fewer independent copy tasks than source ranks.
-        if (short_queue && 2LL * groups >= ranks && rows < bm / 2 + base.warp_m / 2)
-            return bm128;
-    }
-    return std::nullopt;
-}
-
-// Sparse dispatch can leave the slowest rank waiting for input even if
-// average GEMM time improves. Cap extra copy CTAs at one per local expert.
-static int adjust_fp4_l1_copy_blocks(const MegaMoEPhaseConfig& tile, int blocks, int expected_m,
-                                     int n, int k, int groups, int ranks) {
-    const int rows = expected_m - 1;
-    if (ranks <= 1 || rows < 2)
-        return blocks;
-    // When there are few experts, avoid serializing the first publication
-    // for two experts on one CTA. Limit the copy count to a quarter of the CU count.
-    if (groups <= tile.num_sms / 4 && tile.block_n <= 128 && tile.block_m <= 64 &&
-        3 * rows <= tile.block_m)
-        return std::max(blocks, groups);
-    if (k >= n && tile.block_m == 128 && rows <= tile.block_m / 8) {
-        const int warps = tile.num_warps();
-        return std::max(blocks, std::min({warps, groups, tile.num_sms - 1}));
-    }
-    return blocks;
-}
-
 static MegaMoEL1GemmConfig select_l1_gemm_config(
     int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
     const int shape_m = expected_m * num_experts_per_rank;
@@ -454,13 +368,7 @@ static MegaMoEL1GemmConfig select_l1_gemm_config(
         expert_metadata_smem_bytes(num_experts_per_rank, num_ranks));
     DG_HOST_ASSERT(fused_tile_fits(base, num_ranks, num_experts_per_rank));
 
-    auto record = select_copy_tile(n, k, num_experts_per_rank, num_ranks, expected_m, base);
-    if (!record) {
-        record = select_fp4_l1_tile(expected_m, n, k, num_experts_per_rank, num_ranks, base);
-        if (record && deep_gemm_lut::get_runtime_config(expected_m, n, k * 2, num_experts_per_rank,
-                GemmType::MegaMoE, deep_gemm_lut::RuntimeLutKind::FP4))
-            record.reset();
-    }
+    const auto record = select_copy_tile(n, k, num_experts_per_rank, num_ranks, expected_m, base);
     if (record) {
         const auto& t = *record;
         const MegaMoEPhaseConfig candidate{base.num_sms, t.bm, t.bn, t.bk,
@@ -479,15 +387,7 @@ static MegaMoEL1Config get_l1_config(
     const auto gemm = select_l1_gemm_config(n, k, num_experts_per_rank, num_sms, num_ranks, expected_m);
     const auto copy = select_l1_copy_config(gemm, n, k, num_experts_per_rank, expected_m, pool_rows);
     const auto& t = gemm.tile;
-    // Cooperative producers must stay in complete teams. Apply the sparse
-    // copy-count adjustment only to independent producers.
-    const int blocks = copy.workers == 1
-        ? adjust_fp4_l1_copy_blocks(t, copy.num_blocks, expected_m, n, k, num_experts_per_rank, num_ranks)
-        : copy.num_blocks;
-    const bool whole_tile = num_ranks == 32 && num_experts_per_rank < num_ranks &&
-        t.block_m == 256 && t.block_n == 256 && t.block_k == 128 && expected_m - 1 >= t.block_m / 4;
-    const MegaMoEL1Config base{t, blocks, whole_tile ? stripe_ktpf(k, t.block_k, 0) : copy.k_tiles_per_flag,
-                               copy.workers};
+    const MegaMoEL1Config base{t, copy.num_blocks, copy.k_tiles_per_flag, copy.workers};
     if (t.block_n != 256 || n % t.block_n || !copy.can_retile)
         return base;
 
@@ -549,6 +449,12 @@ static MegaMoEL1Config get_l1_config(
     return {wider.tile, plan.num_blocks, copy.k_tiles_per_flag, plan.workers};
 }
 
+// Preserve the short decode cutoff independently of the two-stage L1 tile.
+static bool prefer_fp4_wide_up(int rows, int gate_up, int hidden, int groups, int ranks) {
+    return ranks == 32 && groups < ranks && gate_up % 256 == 0 && hidden % 512 == 0 &&
+           3LL * rows * std::max(gate_up, hidden) >= 2LL * 64 * gate_up;
+}
+
 // The shared CTA needs complete 256-column tiles for both projections
 // and 64-byte packed K tiles. Keep the uniform estimate rank-local.
 static int fp4_decode_block_m(int tokens, int expected_m, int hidden, int intermediate,
@@ -578,7 +484,7 @@ static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int bm) {
     const int mainloop = stages * ((bm + bn) * bk + sfa + sfb) - tail;
     const int scatter = 2 * (bm / wm) * 16 * bn * int(sizeof(float));
     const MegaMoEPhaseConfig tile{sms, bm, bn, bk, wm, wn, stages, std::max(mainloop, scatter)};
-    return {{tile, 4, aligned_copy_ktpf(packed_k, bk)}, {tile, false}};
+    return {{tile, 4, aligned_copy_ktpf(packed_k, bk, 16)}, {tile, false}};
 }
 
 static MegaMoEPhaseConfig finalize_fp4_l2_tile(MegaMoEPhaseConfig config, int n) {

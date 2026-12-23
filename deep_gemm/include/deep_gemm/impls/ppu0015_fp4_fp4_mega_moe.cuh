@@ -102,14 +102,8 @@ struct MegaMoEMxfp4Kernel {
     static constexpr bool kUseLinearScales = kIsLinear1 &&
         cute::max(PanelSFA<Rows>::InstNum, PanelScale<BN>::InstNum) > kScaleCols;
 
-    static constexpr bool kFastUp = kIsLinear1 && Ranks == 32 && BM == 256 && BN == 256 &&
-        BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N % BN == 0 && K % BK == 0;
-    using ContiguousN = Layout<Shape<_16, _4, _4>, Stride<_1, _64, _16>>;
-    using Atom = MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>;
-    using WarpLayout = Layout<Shape<WarpOnM, WarpOnN, _1>>;
-    using Mma = std::conditional_t<kFastUp,
-        TiledMMA<Atom, WarpLayout, Tile<Int<16 * (BM / WM)>, ContiguousN, _32>>,
-        TiledMMA<Atom, WarpLayout>>;
+    using Mma = TiledMMA<MMA_Atom<PPU0015_16x16x64_F32F4F4F32_TN>,
+                         Layout<Shape<WarpOnM, WarpOnN, _1>>>;
     template <int Rows,
               class OperandSFA = std::conditional_t<kUseLinearScales<Rows> || (kIsLinear1 && WM == 48),
                                                     LinearScale<Rows>, PanelScale<Rows>>,
@@ -130,8 +124,7 @@ struct MegaMoEMxfp4Kernel {
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
         // Each merged tile consumes two adjacent sets of copy-ready flags per stripe.
-        WarpPipeline, kFastUp, kFastUp, kFastUp && KTilesPerFlag * BK >= K,
-        (Rows > BM ? 2 : 1) * CopyWorkers>;
+        WarpPipeline, (Rows > BM ? 2 : 1) * CopyWorkers>;
     using Mainloop = MainloopFor<BM>;
     static constexpr bool kFourStageTail = CopyWorkers > 1 && kUseLinearScales<BM> && Stages == 4 &&
         (BM == 128 || BM == 144) && BN == 256 && BK == 64;
@@ -146,7 +139,7 @@ struct MegaMoEMxfp4Kernel {
             ElementD, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing,
             cutlass::FloatRoundStyle::round_to_nearest, float>,
         cutlass::gemm::EpilogueDefault, N % BN == 0, ApplyClamp, kEpilogue,
-        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>, kFastUp>;
+        GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>>;
     // This is a wire layout. All ranks must agree even when local M, tile
     // width, decode fusion or the reduce launch strategy differ.
     static constexpr bool kTokenMajor = !kIsLinear1 && Ranks == 32 && N % 512 == 0;
@@ -323,12 +316,8 @@ struct MegaMoEMxfp4Kernel {
                 // PipelineStorage keeps scatter scratch disjoint from the MMA ring.
                 // A prefetched ticket belongs to the next iteration. Only the
                 // producer advances here. The consumer follows its own scheduler.
-                // A single prefetched K stage overlaps the register-only epilogue.
-                // The monolithic publication lets it acquire both A and scales once.
-                constexpr int look = kFastUp && KTilesPerFlag * BK >= K &&
-                    !HasReplicas && WeightGroupM == 1 ? 1 : 0;
                 constexpr int ahead = WarpPipeline && !HasReplicas && kTokenMajor &&
-                    BK == 128 && Stages == 3 && K >= Stages * BK && K % BK == 0 ? Stages - 1 : look;
+                    BK == 128 && Stages == 3 && K >= Stages * BK && K % BK == 0 ? Stages - 1 : 0;
                 bool warmed = false;
                 auto compute = [&](auto height, auto width) {
                     const uint32_t m = scheduler.curr_problem_m();
@@ -345,44 +334,41 @@ struct MegaMoEMxfp4Kernel {
                     using ComputeShape = typename Loop::TileShape;
                     static_assert(sizeof(typename Loop::SharedStorage) <= SharedStorageSize);
                     const auto coord = make_coord(m_block * (BM / rows), n_block, _, 0);
-                    auto operands = [&](uint32_t expert_rows) {
-                        typename Loop::Params tile{};
-                        tile.problem_shape = {expert_rows, n, k};
-                        tile.dA = mainloop.dA;
-                        tile.dB = mainloop.dB;
-                        tile.dSFA = mainloop.dSFA;
-                        tile.dSFB = mainloop.dSFB;
-                        if constexpr (kIsLinear1) {
-                            const uint64_t base_m = scheduler.curr_cumsum_m;
-                            tile.ptr_A = reinterpret_cast<const typename Loop::ElementA*>(fp4 + base_m * K);
-                            const auto sfa_base_m = FusedSfaPartitionLayout::row_offset(base_m, scheduler.problem_index());
-                            tile.ptr_scale_A = sfa + sfa_base_m * ((K + 31u) / 32u);
-                            get<1>(tile.dSFA) = FusedSfaPartitionLayout::align_rows(expert_rows);
-                            tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx * CopyWorkers;
-                            tile.generation = generation;
-                            tile.copy_k_tiles_per_flag = KTilesPerFlag;
-                            tile.sfa_ready_flags = signals->preprocess_ready + 1 +
-                                static_cast<uint32_t>(scheduler.problem_index()) * FusedSfaPartitionLayout::kNumPartitions;
-                        } else {
-                            tile.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
-                            tile.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
-                        }
-                        if constexpr (HasReplicas) {
-                            int expert = scheduler.problem_index();
-                            const bool is_replica = expert >= replicas.num_master_experts;
-                            if (is_replica) expert -= replicas.num_master_experts;
-                            const auto* weights = is_replica
-                                ? reinterpret_cast<const typename Loop::ElementB*>(replicas.weights) : mainloop.ptr_B;
-                            const auto* scales = is_replica ? replicas.scales : mainloop.ptr_scale_B;
-                            tile.ptr_B = weights + static_cast<int64_t>(expert) * N * K;
-                            tile.ptr_scale_B = scales + static_cast<int64_t>(expert) * N * math::ceil_div(K, 32);
-                        } else {
-                            tile.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
-                            tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
-                        }
-                        return tile;
-                    };
-                    auto tile = operands(m);
+                    typename Loop::Params tile{};
+                    tile.problem_shape = {m, n, k};
+                    tile.dA = mainloop.dA;
+                    tile.dB = mainloop.dB;
+                    tile.dSFA = mainloop.dSFA;
+                    tile.dSFB = mainloop.dSFB;
+                    if constexpr (kIsLinear1) {
+                        const uint64_t base_m = scheduler.curr_cumsum_m;
+                        tile.ptr_A = reinterpret_cast<const typename Loop::ElementA*>(fp4 + base_m * K);
+                        const auto sfa_base_m = FusedSfaPartitionLayout::row_offset(base_m, scheduler.problem_index());
+                        tile.ptr_scale_A = sfa + sfa_base_m * ((K + 31u) / 32u);
+                        get<1>(tile.dSFA) = FusedSfaPartitionLayout::align_rows(m);
+                        tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx * CopyWorkers;
+                        tile.generation = generation;
+                        tile.copy_k_tiles_per_flag = KTilesPerFlag;
+                        tile.sfa_ready_flags = signals->preprocess_ready + 1 +
+                            static_cast<uint32_t>(scheduler.problem_index()) * FusedSfaPartitionLayout::kNumPartitions;
+                    } else {
+                        tile.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
+                        tile.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
+                    }
+                    if constexpr (HasReplicas) {
+                        int expert = scheduler.problem_index();
+                        const bool is_replica = expert >= replicas.num_master_experts;
+                        if (is_replica) expert -= replicas.num_master_experts;
+                        const auto* weights = is_replica
+                            ? reinterpret_cast<const typename Loop::ElementB*>(replicas.weights) : mainloop.ptr_B;
+                        const auto* scales = is_replica ? replicas.scales : mainloop.ptr_scale_B;
+                        tile.ptr_B = weights + static_cast<int64_t>(expert) * N * K;
+                        tile.ptr_scale_B = scales + static_cast<int64_t>(expert) * N * math::ceil_div(K, 32);
+                    } else {
+                        tile.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
+                        tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
+                    }
+
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(ComputeShape{}));
                     auto residue = Loop::compute_tile(tile, shape, coord, accum, tid, smem_buf, warmed ? ahead : 0);
@@ -393,16 +379,6 @@ struct MegaMoEMxfp4Kernel {
                     }
                     Epilogue epilogue{output, shared.epilogue};
                     if constexpr (kIsLinear1) {
-                        if constexpr (look > 0) {
-                            const auto ticket = scheduler.claim_work(reinterpret_cast<uint32_t*>(smem_buf));
-                            warmed = scheduler.select_fused_work(ticket, m_block, n_block);
-                            if (warmed) {
-                                const uint32_t next_m = scheduler.curr_problem_m();
-                                auto next = operands(next_m);
-                                Loop::template compute_tile<look>(next, ProblemShape{next_m, n, k, 1},
-                                    make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
-                            }
-                        }
                         if constexpr (cols == 192) {
                             static_assert(N % cols == 0);
                             epilogue.template apply<false, MegaMoEScales192>(
@@ -496,13 +472,7 @@ struct MegaMoEMxfp4Kernel {
 
                 #pragma clang loop licm(disable)
                 while (true) {
-                    if constexpr (look > 0) {
-                        // The previous epilogue already advanced the scheduler on a warm tile.
-                        if (!warmed) {
-                            const auto index = scheduler.claim_work(reinterpret_cast<uint32_t*>(smem_buf));
-                            if (!scheduler.select_fused_work(index, m_block, n_block)) break;
-                        }
-                    } else if constexpr (kIsLinear1) {
+                    if constexpr (kIsLinear1) {
                         if (two_waves)
                             __syncthreads();
                         const uint32_t index = direct ? ticket :
