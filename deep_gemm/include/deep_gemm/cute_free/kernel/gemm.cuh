@@ -187,6 +187,8 @@ struct GemmKernel {
       }
     } else if constexpr (S2RAtomB::kTrans && WARP_N == 64 && WARP_M == 64 && kWarpsK == 1 &&
                          cutlass::platform::is_same_v<ElementOutput, cutlass::bfloat16_t> && Epilogue::kIsAlignedN) {
+      // store_with_c delegates aligned BF16 stores to store_bf16_vector, which
+      // predicates each row with row < m.
       Epilogue::template store_with_c<false>(
           m0, n0, warp_row, warp_col, lane, p.ptr_D, p.ldd, p.M, p.N, acc);
     } else if (warp_k == 0) {
