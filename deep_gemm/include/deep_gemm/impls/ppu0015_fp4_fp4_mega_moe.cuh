@@ -24,6 +24,18 @@
 namespace deep_gemm {
 using namespace cute;
 
+// Each 192-column job owns three scale bytes. Adjacent jobs share a uint16 word.
+struct MegaMoEScales192 {
+    CUTLASS_DEVICE static int word_index(int tile) { return (tile * 3) >> 1; }
+
+    template <class Step, class Scales>
+    CUTLASS_DEVICE static void store(uint16_t* row, int stride, int parity, Step step, const Scales& scales) {
+        reinterpret_cast<uint8_t*>(row + step * stride)[parity] = scales[0];
+        if constexpr (Step::value == 0)
+            reinterpret_cast<uint8_t*>(row + parity * stride)[1 - parity] = scales[1];
+    }
+};
+
 template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           int Groups, int Stages, int Ranks, MegaMoEPhaseKind Stage,
           int CopyBlocks = 0, int KTilesPerFlag = 0,
@@ -32,11 +44,13 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           bool WarpPipeline = false,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
-          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken>
+          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, int CopyWorkers = 1, int WeightGroupM = 1,
+          bool AllowMerge = false>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
+    static_assert(CopyWorkers > 0 && CopyWorkers <= 32 && CopyBlocks % CopyWorkers == 0);
     static_assert(!WarpPipeline || (!kIsLinear1 && BM == 128 && BN == 256 &&
                   WM == 64 && WN == 64 && N % BN == 0 &&
                   ((BK == 128 && Stages == 3) || (BK == 64 && Stages == 4))),
@@ -49,19 +63,22 @@ struct MegaMoEMxfp4Kernel {
     static constexpr auto kGemmType = GemmType::MegaMoE;
     static constexpr auto kEpilogue = kIsLinear1 ? EpilogueType::SiluAndMulPostQuantFp4 : EpilogueType::Default;
 
+    template <int Rows>
     using OperandA = cutlass::gemm::config::DefaultGemm_AIU_Operand<
-        Arch, cutlass::float4_t, false, Int<BM>, Int<BK>, false>;
+        Arch, cutlass::float4_t, false, Int<Rows>, Int<BK>, false>;
     using OperandB = cutlass::gemm::config::DefaultGemm_AIU_Operand<
         Arch, cutlass::float4_t, false, Int<BN>, Int<BK>, true>;
+    // The three-stage tile can use an extra prefetch stage on 32-row tails.
+    static constexpr bool kDeepTail = kIsLinear1 && CopyWorkers > 1 && BM == 96 && Stages == 3;
+    static constexpr int kCopyTeams = CopyBlocks / CopyWorkers;
+    static constexpr bool kCanUse192 = BN == 256 && N % 192 == 0 && CopyWorkers == 4 && Groups <= 32;
+    static constexpr bool kFillTwoWaves = kDeepTail && kCanUse192 && kCopyTeams < Groups;
+    static constexpr int kTailRows = kDeepTail ? 16 * WarpOnM::value : WM;
 
     static constexpr int kScaleCols = BK / 32;
     template <int Rows>
     using PanelScale = cutlass::gemm::config::DefaultGemm_AIU_Operand<
         Arch, uint16_t, true, Int<cute::max(Rows, 16)>, Int<kScaleCols>, true, 0, false>;
-
-    // Merge when the busier scale warp saves at least one AIU load per MMA K step.
-    static constexpr int kMaxPanelLoads = cute::max(PanelScale<BM>::InstNum, PanelScale<BN>::InstNum);
-    static constexpr bool kUseLinearScales = kIsLinear1 && kMaxPanelLoads > kScaleCols;
 
     template <int Rows>
     struct LinearScale {
@@ -71,6 +88,20 @@ struct MegaMoEMxfp4Kernel {
             Copy_Atom<Load, uint16_t>{}, Layout<Shape<_1, _1>, cute::Stride<_1, _1>>{}, SmemLayoutAtom{}));
     };
 
+    // With 48-row warps, budget one padded SFA panel per warp row for dispatch.
+    // The MMA reads SFA in one linear load, including on split tiles.
+    template <int Rows>
+    struct WarpPanels : LinearScale<WM> {
+        static constexpr int InstNum = Rows / WM;
+    };
+    template <int Rows>
+    using PanelSFA = std::conditional_t<kIsLinear1 && WM == 48 && Rows >= WM, WarpPanels<Rows>, PanelScale<Rows>>;
+
+    // Merge when the busier scale warp saves at least one AIU load per MMA K step.
+    template <int Rows>
+    static constexpr bool kUseLinearScales = kIsLinear1 &&
+        cute::max(PanelSFA<Rows>::InstNum, PanelScale<BN>::InstNum) > kScaleCols;
+
     static constexpr bool kFastUp = kIsLinear1 && Ranks == 32 && BM == 256 && BN == 256 &&
         BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N % BN == 0 && K % BK == 0;
     using ContiguousN = Layout<Shape<_16, _4, _4>, Stride<_1, _64, _16>>;
@@ -79,13 +110,17 @@ struct MegaMoEMxfp4Kernel {
     using Mma = std::conditional_t<kFastUp,
         TiledMMA<Atom, WarpLayout, Tile<Int<16 * (BM / WM)>, ContiguousN, _32>>,
         TiledMMA<Atom, WarpLayout>>;
-    template <class OperandSFA, class OperandSFB>
+    template <int Rows,
+              class OperandSFA = std::conditional_t<kUseLinearScales<Rows> || (kIsLinear1 && WM == 48),
+                                                    LinearScale<Rows>, PanelScale<Rows>>,
+              class OperandSFB = std::conditional_t<kUseLinearScales<Rows>, LinearScale<BN>, PanelScale<BN>>>
     using MainloopFor = cutlass::gemm::collective::CollectiveMmaScaleFp4<
-        cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
+        cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages + (kDeepTail && Rows == kTailRows)>,
+        Shape<Int<Rows>, Int<BN>, Int<BK>>,
         cutlass::float4_t, cutlass::detail::TagToStrideA_t<cutlass::layout::RowMajor>,
         cutlass::float4_t, cutlass::detail::TagToStrideB_t<cutlass::layout::ColumnMajor>, Mma,
-        typename OperandA::GmemTiledCopy, typename OperandA::SmemLayoutAtom,
-        typename OperandA::SmemCopyAtom, identity,
+        typename OperandA<Rows>::GmemTiledCopy, typename OperandA<Rows>::SmemLayoutAtom,
+        typename OperandA<Rows>::SmemCopyAtom, identity,
         typename OperandB::GmemTiledCopy, typename OperandB::SmemLayoutAtom,
         typename OperandB::SmemCopyAtom, identity,
         uint16_t, cutlass::detail::TagToStrideA_t<cutlass::layout::ColumnMajor>,
@@ -94,12 +129,17 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline, kFastUp, kFastUp, kFastUp && KTilesPerFlag * BK >= K>;
-
-    template <int Rows>
-    using ScaleOperand = std::conditional_t<kUseLinearScales, LinearScale<Rows>, PanelScale<Rows>>;
-    using Mainloop = MainloopFor<ScaleOperand<BM>, ScaleOperand<BN>>;
-
+        // Each merged tile consumes two adjacent sets of copy-ready flags per stripe.
+        WarpPipeline, kFastUp, kFastUp, kFastUp && KTilesPerFlag * BK >= K,
+        (Rows > BM ? 2 : 1) * CopyWorkers>;
+    using Mainloop = MainloopFor<BM>;
+    static constexpr bool kFourStageTail = CopyWorkers > 1 && kUseLinearScales<BM> && Stages == 4 &&
+        (BM == 128 || BM == 144) && BN == 256 && BK == 64;
+    static constexpr bool kWideTail = BM == 144 && kFourStageTail;
+    static constexpr bool kSplitLast = kWideTail && WeightGroupM == 1;
+    static constexpr bool kCanSplit = kSplitLast || (kDeepTail && BN == 256 && WeightGroupM > 1);
+    static constexpr int kSplitRows = kSplitLast ? 2 * kTailRows : kTailRows;
+    static constexpr bool kMergeSuffix = kWideTail && kCanUse192 && AllowMerge && !DG_MEGAMOE_SPLIT_SYNC;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -119,6 +159,16 @@ struct MegaMoEMxfp4Kernel {
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
         Ranks, CopyBlocks, KTilesPerFlag, TopK>;
+
+    // Keep four warps along N when changing the tile width.
+    template <int Cols, int Rows = BM, int WarpRows = WM, int Depth = Stages>
+    using Resized = MegaMoEMxfp4Kernel<N, K, Rows, Cols, BK, WarpRows, Cols / 4, Groups, Depth, Ranks,
+        Stage, CopyBlocks, KTilesPerFlag, TopK, ApplyClamp, WideScatterOffset,
+        WarpPipeline, Activation, kHasLinearBeta, FastMath, HasReplicas, Routes, CopyWorkers>;
+
+    template <int Cols>
+    using Short = Resized<Cols, 64, 32, 4>;
+
     struct Kernel {
         static constexpr bool kTokenMajorScatter = kTokenMajor;
         using ProblemShape = Shape<int, int, int, int>;
@@ -128,13 +178,16 @@ struct MegaMoEMxfp4Kernel {
         using SchedulerParams = typename Scheduler::Params;
         static constexpr uint32_t MaxThreadsPerBlock =
             WarpPipeline ? scatter_pipeline::kCtaThreads : CUTE_STATIC_V(size(Mma{}));
-        static constexpr uint32_t MinBlocksPerMultiprocessor = 1;
+        static constexpr uint32_t MinBlocksPerMultiprocessor = kDeepTail ? 3 : 1;
 
+        using TwoWave = std::conditional_t<kFillTwoWaves, Short<BN>, MegaMoEMxfp4Kernel>;
+        static constexpr int kDispatchRows = kDeepTail ? kTailRows : BM;
         union OverlaidStorage {
+            typename TwoWave::Mainloop::SharedStorage two_wave;
             typename Mainloop::SharedStorage mainloop;
             typename Epilogue::SharedStorage epilogue;
-            // Fused dispatch still uses the host's padded shared memory budget.
-            typename MainloopFor<PanelScale<BM>, PanelScale<BN>>::SharedStorage dispatch;
+            // Fused dispatch uses the host's padded budget, including the deeper tail.
+            typename MainloopFor<kDispatchRows, PanelSFA<kDispatchRows>, PanelScale<BN>>::SharedStorage dispatch;
         };
         struct PipelineStorage {
             typename Mainloop::SharedStorage mainloop;
@@ -143,6 +196,38 @@ struct MegaMoEMxfp4Kernel {
         using SharedStorage = std::conditional_t<WarpPipeline, PipelineStorage, OverlaidStorage>;
         static constexpr int SharedStorageSize = cute::max(static_cast<int>(sizeof(SharedStorage)),
             kIsLinear1 ? expert_metadata_smem_bytes(Groups, Ranks) : 0);
+
+        // Visit all M blocks sharing the same weight panel before advancing N.
+        CUTLASS_DEVICE static void group_tiles(Scheduler& scheduler, uint32_t& m_block, uint32_t& n_block,
+                                                uint32_t first, uint32_t width) {
+            const uint32_t local = (m_block - first) * Scheduler::kNumNBlocks + n_block;
+            m_block = first + local % width;
+            n_block = local / width;
+            scheduler.curr_global_block_m_idx = scheduler.curr_cumsum + m_block;
+        }
+
+        // Both halves must fit in the last wave. A shorter tile preserves the row
+        // origin only for experts that fit in one M block.
+        CUTLASS_DEVICE static uint32_t split_wave_begin(const Scheduler& scheduler) {
+            const uint32_t tail = scheduler.num_blocks % gridDim.x;
+            if (scheduler.num_blocks <= gridDim.x || !tail || 2 * tail > gridDim.x)
+                return UINT32_MAX;
+            constexpr uint32_t cols = Scheduler::kNumNBlocks;
+            const uint32_t end = scheduler.num_aligned_m_blocks;
+            const auto* entries = reinterpret_cast<const int4*>(scheduler.params.copy_grouped_layout + MegaMoEBlockTable::kHeaderWords);
+            if constexpr (kSplitLast) {
+                if (tail > cols) return UINT32_MAX;
+                const uint32_t rows = entries[end - 1].y;
+                if (rows <= kTailRows || rows > kSplitRows) return UINT32_MAX;
+            } else {
+                const uint32_t blocks = math::ceil_div(tail, cols);
+                if (end <= Groups || tail <= cols || blocks > 32) return UINT32_MAX;
+                const uint32_t lane = threadIdx.x % 32;
+                const bool tall = lane < blocks && __ldbl(entries + end - 1 - lane).y > kTailRows;
+                if (__ballot_sync(0xffffffffu, tall)) return UINT32_MAX;
+            }
+            return scheduler.num_blocks - tail;
+        }
 
         CUTLASS_DEVICE void operator()(MainloopArguments mainloop, const EpilogueParams& epilogue_params,
                                       const SchedulerParams& scheduler_params, layout::MegaMoESignals* signals,
@@ -157,14 +242,37 @@ struct MegaMoEMxfp4Kernel {
                 if constexpr (!DG_MEGAMOE_SPLIT_SYNC)
                     publish_stage1_routes<Scheduler, MaxThreadsPerBlock, SharedStorageSize, Routes, true>(
                         scheduler_params, smem_buf, generation, capacity);
-                prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
+                prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock,
+                    kFillTwoWaves ? 64 : 0, kMergeSuffix ? 192 : 0>(
                     scheduler_params, signals, smem_buf, generation, capacity);
 
-                // Copy CTAs join the GEMM1 queue after finishing their own blocks.
-                if (blockIdx.x < CopyBlocks) {
-                    mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK>(
-                        scheduler_params, scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kBlockCount], smem_buf, generation, capacity,
-                        [](uint32_t, bool) {});
+                // Keep the SFA assignments. Only solo producers can borrow individual
+                // compute CTAs after SFA. Cooperative copies need complete teams.
+                if (blockIdx.x < CopyBlocks + (CopyWorkers == 1 ? 2 : 0)) {
+                    const uint32_t blocks = scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kBlockCount];
+                    uint32_t active = scheduler_params.num_copy_blocks;
+                    if constexpr (CopyWorkers == 1) {
+                        if (blocks > CopyBlocks &&
+                            uint64_t((blocks - 1) / CopyBlocks) * gridDim.x >= uint64_t(blocks) * Scheduler::kNumNBlocks) {
+                            // The second helper must remove another pass.
+                            active += 1 + (gridDim.x > CopyBlocks + 1 &&
+                                (blocks - 1) / (CopyBlocks + 2) < (blocks - 1) / (CopyBlocks + 1));
+                        }
+                    } else if constexpr (BN < 2 * BM && CopyWorkers == 4 && kCopyTeams >= Groups) {
+                        // If the last wave needs returning producers, keep just enough
+                        // teams to feed the first wave while those teams are copying.
+                        constexpr uint32_t columns = Scheduler::kNumNBlocks;
+                        const uint32_t tasks = blocks * columns;
+                        if (scheduler_params.num_source_tokens * TopK > Groups * BM &&
+                            tasks > gridDim.x && tasks % gridDim.x > gridDim.x - CopyBlocks)
+                            active = min(active, math::ceil_div(gridDim.x, columns + CopyWorkers) * CopyWorkers);
+                    }
+                    if (blockIdx.x < active) {
+                        mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K,
+                                                        MaxThreadsPerBlock, TopK, CopyWorkers>(
+                            scheduler_params, blocks, smem_buf, generation, capacity,
+                            [](uint32_t, bool) {}, active);
+                    }
                 }
                 __ppu_prefetch_KSD((void*)scheduler_params.copy_grouped_layout);
             } else {
@@ -217,35 +325,40 @@ struct MegaMoEMxfp4Kernel {
                 // producer advances here. The consumer follows its own scheduler.
                 // A single prefetched K stage overlaps the register-only epilogue.
                 // The monolithic publication lets it acquire both A and scales once.
-                constexpr int look = kFastUp && KTilesPerFlag * BK >= K && !HasReplicas ? 1 : 0;
+                constexpr int look = kFastUp && KTilesPerFlag * BK >= K &&
+                    !HasReplicas && WeightGroupM == 1 ? 1 : 0;
                 constexpr int ahead = WarpPipeline && !HasReplicas && kTokenMajor &&
                     BK == 128 && Stages == 3 && K >= Stages * BK && K % BK == 0 ? Stages - 1 : look;
                 bool warmed = false;
-                #pragma clang loop licm(disable)
-                while (true) {
-                    if constexpr (kIsLinear1) {
-                        if (!warmed && !scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
-                            break;
-                    } else if (!warmed && !scheduler.fetch_next_work(m_block, n_block)) {
-                        break;
-                    }
+                auto compute = [&](auto height, auto width) {
                     const uint32_t m = scheduler.curr_problem_m();
+                    constexpr int rows = decltype(height)::value;
+                    constexpr int cols = decltype(width)::value;
+                    using Tile = std::conditional_t<kFillTwoWaves && rows == 64, Short<cols>,
+                                 std::conditional_t<cols == BN, MegaMoEMxfp4Kernel, Resized<cols>>>;
+                    using Loop = typename Tile::template MainloopFor<rows>;
+                    if constexpr (cols != BN) {
+                        static_assert(std::is_same_v<typename Tile::Mma, Mma>);
+                        static_assert(ActivationEpilogue::get_shared_storage_size(rows, cols) <= SharedStorageSize);
+                    }
                     const auto shape = ProblemShape{m, n, k, 1};
-                    const auto coord = make_coord(m_block, n_block, _, 0);
-                    auto operands = [&](uint32_t rows) {
-                        typename Mainloop::Params tile{};
-                        tile.problem_shape = {rows, n, k};
+                    using ComputeShape = typename Loop::TileShape;
+                    static_assert(sizeof(typename Loop::SharedStorage) <= SharedStorageSize);
+                    const auto coord = make_coord(m_block * (BM / rows), n_block, _, 0);
+                    auto operands = [&](uint32_t expert_rows) {
+                        typename Loop::Params tile{};
+                        tile.problem_shape = {expert_rows, n, k};
                         tile.dA = mainloop.dA;
                         tile.dB = mainloop.dB;
                         tile.dSFA = mainloop.dSFA;
                         tile.dSFB = mainloop.dSFB;
                         if constexpr (kIsLinear1) {
                             const uint64_t base_m = scheduler.curr_cumsum_m;
-                            tile.ptr_A = reinterpret_cast<const typename Mainloop::ElementA*>(fp4 + base_m * K);
+                            tile.ptr_A = reinterpret_cast<const typename Loop::ElementA*>(fp4 + base_m * K);
                             const auto sfa_base_m = FusedSfaPartitionLayout::row_offset(base_m, scheduler.problem_index());
                             tile.ptr_scale_A = sfa + sfa_base_m * ((K + 31u) / 32u);
-                            get<1>(tile.dSFA) = FusedSfaPartitionLayout::align_rows(rows);
-                            tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx;
+                            get<1>(tile.dSFA) = FusedSfaPartitionLayout::align_rows(expert_rows);
+                            tile.copy_ready_flags = ready + scheduler.curr_global_block_m_idx * CopyWorkers;
                             tile.generation = generation;
                             tile.copy_k_tiles_per_flag = KTilesPerFlag;
                             tile.sfa_ready_flags = signals->preprocess_ready + 1 +
@@ -259,7 +372,7 @@ struct MegaMoEMxfp4Kernel {
                             const bool is_replica = expert >= replicas.num_master_experts;
                             if (is_replica) expert -= replicas.num_master_experts;
                             const auto* weights = is_replica
-                                ? reinterpret_cast<const typename Mainloop::ElementB*>(replicas.weights) : mainloop.ptr_B;
+                                ? reinterpret_cast<const typename Loop::ElementB*>(replicas.weights) : mainloop.ptr_B;
                             const auto* scales = is_replica ? replicas.scales : mainloop.ptr_scale_B;
                             tile.ptr_B = weights + static_cast<int64_t>(expert) * N * K;
                             tile.ptr_scale_B = scales + static_cast<int64_t>(expert) * N * math::ceil_div(K, 32);
@@ -271,8 +384,8 @@ struct MegaMoEMxfp4Kernel {
                     };
                     auto tile = operands(m);
                     Mma tiled_mma;
-                    Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
-                    auto residue = Mainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf, warmed ? ahead : 0);
+                    Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(ComputeShape{}));
+                    auto residue = Loop::compute_tile(tile, shape, coord, accum, tid, smem_buf, warmed ? ahead : 0);
                     auto output = epilogue_params;
                     if constexpr (kIsLinear1) {
                         output.ptr_D += scheduler.curr_offset_c();
@@ -281,17 +394,21 @@ struct MegaMoEMxfp4Kernel {
                     Epilogue epilogue{output, shared.epilogue};
                     if constexpr (kIsLinear1) {
                         if constexpr (look > 0) {
-                            warmed = scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf));
+                            const auto ticket = scheduler.claim_work(reinterpret_cast<uint32_t*>(smem_buf));
+                            warmed = scheduler.select_fused_work(ticket, m_block, n_block);
                             if (warmed) {
-                                const uint32_t rows = scheduler.curr_problem_m();
-                                auto next = operands(rows);
-                                Mainloop::template compute_tile<look>(next, ProblemShape{rows, n, k, 1},
+                                const uint32_t next_m = scheduler.curr_problem_m();
+                                auto next = operands(next_m);
+                                Loop::template compute_tile<look>(next, ProblemShape{next_m, n, k, 1},
                                     make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
                             }
                         }
-                        epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
-                        if constexpr (look > 0) {
-                            if (!warmed) break;
+                        if constexpr (cols == 192) {
+                            static_assert(N % cols == 0);
+                            epilogue.template apply<false, MegaMoEScales192>(
+                                shape, ComputeShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+                        } else {
+                            epilogue(shape, ComputeShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
                         }
 #if defined(DG_MEGAMOE_FP4_DECODE)
                         // Join all data and scale writers before the leader's GPU-scope
@@ -313,18 +430,164 @@ struct MegaMoEMxfp4Kernel {
                                 next.ptr_scale_A += scheduler.curr_offset_mxfp4_scalea();
                                 next.ptr_B += scheduler.curr_offset_b();
                                 next.ptr_scale_B += scheduler.curr_offset_mxfp4_scaleb();
-                                Mainloop::template compute_tile<ahead>(next, ProblemShape{scheduler.curr_problem_m(), n, k, 1},
+                                Loop::template compute_tile<ahead>(next, ProblemShape{scheduler.curr_problem_m(), n, k, 1},
                                     make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
                             }
                         }
-                        epilogue.produce(TileShape{}, current, accum, tiled_mma, tid, epilogue_smem, m, sequence);
-                        if constexpr (ahead > 0) {
-                            if (!warmed) break;
-                        }
+                        epilogue.produce(ComputeShape{}, current, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
-                        epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
+                        epilogue(shape, ComputeShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
                             static_cast<uint32_t>(scheduler.problem_index()),
                             static_cast<uint32_t>(scheduler.curr_offset_m()), *scatter_buffer);
+                    }
+                };
+
+                constexpr uint32_t n_tiles = Scheduler::kNumNBlocks;
+                constexpr uint32_t n_tiles_192 = N / 192;
+                // Fill the second wave by splitting a prefix of short experts into narrower jobs.
+                // The first CTAs finish copying or reshaping scales before they can start GEMM.
+                if constexpr (kFillTwoWaves) {
+                    constexpr uint32_t extra = n_tiles_192 - n_tiles;
+                    if (scheduler.num_blocks <= 2 * gridDim.x) {
+                        bool fits;
+                        if constexpr (DG_MEGAMOE_SPLIT_SYNC) {
+                            const uint32_t lane = threadIdx.x % 32;
+                            const bool large = lane < Groups && __ldbl(scheduler_params.grouped_layout + lane) > 64;
+                            fits = !__ballot_sync(0xffffffffu, large);
+                        } else {
+                            fits = scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kTailPlan];
+                        }
+                        if (fits) {
+                            // Keep all narrow jobs in the first wave without adding another wave.
+                            const uint32_t slots = scheduler.num_blocks <= gridDim.x ? gridDim.x : 2 * gridDim.x;
+                            const uint32_t split = min(min((slots - scheduler.num_blocks) / extra,
+                                                           gridDim.x / n_tiles_192), scheduler.num_aligned_m_blocks);
+                            const uint32_t prefix = split * n_tiles_192;
+                            const uint32_t gap = split * extra;
+                            for (uint32_t job = blockIdx.x; job < scheduler.num_blocks + gap; job += gridDim.x) {
+                                if (job >= gridDim.x) __syncthreads();
+                                if (job < prefix) {
+                                    if (scheduler.template select_fused_work<n_tiles_192>(job, m_block, n_block))
+                                        compute(Int<64>{}, Int<192>{});
+                                } else if (scheduler.select_fused_work(job - gap, m_block, n_block)) {
+                                    compute(Int<64>{}, Int<BN>{});
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                // Merge a suffix of two-block experts only if sharing their weights saves a wave.
+                constexpr uint32_t pair = 2 * n_tiles;
+                // Direct assignment leaves each returning copy CTA at most one late job.
+                const bool one_wave = kDeepTail && scheduler.num_blocks <= gridDim.x;
+                const bool two_waves = kSplitLast && scheduler.num_blocks > gridDim.x + n_tiles &&
+                                       scheduler.num_blocks + CopyBlocks <= 2 * gridDim.x;
+                const bool direct = one_wave || two_waves;
+                // Give returning copy CTAs the last tickets in the wave.
+                uint32_t ticket = blockIdx.x + (blockIdx.x < CopyBlocks ? gridDim.x : 0) - CopyBlocks;
+                uint32_t merge_begin = UINT32_MAX;
+                if constexpr (kMergeSuffix)
+                    merge_begin = scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kTailPlan] * n_tiles;
+                uint32_t split_begin = UINT32_MAX;
+                if constexpr (kCanSplit)
+                    split_begin = split_wave_begin(scheduler);
+
+                #pragma clang loop licm(disable)
+                while (true) {
+                    if constexpr (look > 0) {
+                        // The previous epilogue already advanced the scheduler on a warm tile.
+                        if (!warmed) {
+                            const auto index = scheduler.claim_work(reinterpret_cast<uint32_t*>(smem_buf));
+                            if (!scheduler.select_fused_work(index, m_block, n_block)) break;
+                        }
+                    } else if constexpr (kIsLinear1) {
+                        if (two_waves)
+                            __syncthreads();
+                        const uint32_t index = direct ? ticket :
+                            scheduler.claim_work(reinterpret_cast<uint32_t*>(smem_buf));
+                        if (direct)
+                            ticket += gridDim.x;
+                        const bool narrow = kCanSplit && index >= split_begin;
+                        uint32_t work = index;
+                        if (narrow) {
+                            work = split_begin + (index - split_begin) / 2;
+                        } else if (two_waves) {
+                            // Rotate the half-grid before the last M block so both final blocks
+                            // use matching N columns on CTAs half a grid apart.
+                            const uint32_t half = gridDim.x / 2;
+                            const uint32_t last = scheduler.num_blocks - n_tiles;
+                            if (last >= gridDim.x + half && index >= last - half && index < last)
+                                work = index < last - half + n_tiles ? index + half - n_tiles : index - n_tiles;
+                        }
+                        // Decode a merged job through its first physical block to preserve the row origin.
+                        if constexpr (kMergeSuffix) {
+                            if (index >= merge_begin)
+                                work = merge_begin + (index - merge_begin) / n_tiles_192 * pair;
+                        }
+                        if (!scheduler.select_fused_work(work, m_block, n_block))
+                            break;
+                        if constexpr (kMergeSuffix) {
+                            if (index >= merge_begin) {
+                                n_block = (index - merge_begin) % n_tiles_192;
+                                compute(Int<192>{}, Int<192>{});
+                                continue;
+                            }
+                        }
+                        if constexpr (kCanSplit) {
+                            if (narrow) {
+                                n_block = 2 * n_block + ((index - split_begin) & 1u);
+                                compute(Int<kSplitRows>{}, Int<BN / 2>{});
+                                continue;
+                            }
+                        }
+                    } else if (!warmed && !scheduler.fetch_next_work(m_block, n_block)) {
+                        break;
+                    }
+                    const uint32_t m = scheduler.curr_problem_m();
+                    // Reuse one weight panel across complete groups of M blocks.
+                    // For larger A tiles, keep the first block in copy order and
+                    // avoid mixing long and short tickets at the end of the queue.
+                    if constexpr (kIsLinear1 && WeightGroupM > 1) {
+                        constexpr uint32_t span = WeightGroupM;
+                        if constexpr (BN < 2 * BM) {
+                            const uint32_t last = m_block + ((m - 1) / BM - m_block) % span;
+                            if (last >= span && scheduler.curr_cumsum + last + 1 < scheduler.num_aligned_m_blocks)
+                                group_tiles(scheduler, m_block, n_block, last + 1 - span, span);
+                        } else {
+                            // Extend the first group only when two full groups share a pipeline depth.
+                            constexpr bool expand = !kDeepTail && kCopyTeams >= 2 * span;
+                            const uint32_t first = expand ? 0 : m_block / span * span;
+                            const uint32_t last = first + span - 1;
+                            if (last * BM < m && scheduler.curr_cumsum + last < kCopyTeams) {
+                                const uint32_t width = expand
+                                    ? min((m - 1) / BM + 1, kCopyTeams - scheduler.curr_cumsum) : span;
+                                if (!expand || m_block < width)
+                                    group_tiles(scheduler, m_block, n_block, first, width);
+                            }
+                        }
+                    }
+                    if constexpr (kSplitLast && kCopyTeams >= 2) {
+                        // Interleave the first two full M blocks to reuse the same weights.
+                        if (two_waves && scheduler.curr_global_block_m_idx < 2 &&
+                            m >= 2 * BM && scheduler.curr_cumsum == 0) {
+                            group_tiles(scheduler, m_block, n_block, 0, 2);
+                        }
+                    }
+                    // A short final block can keep every warp busy with a smaller A tile.
+                    // Preserve the original block index for copy flags and the next ticket.
+                    if constexpr ((kDeepTail || kFourStageTail) &&
+                                  BM > kTailRows && kTailRows % (16 * WarpOnM::value) == 0) {
+                        // On the three-stage path, deepen only when split experts add M blocks.
+                        if (m - m_block * BM <= kTailRows && (!kDeepTail || scheduler.num_aligned_m_blocks > Groups)) {
+                            compute(Int<kTailRows>{}, Int<BN>{});
+                            continue;
+                        }
+                    }
+                    compute(Int<BM>{}, Int<BN>{});
+                    if constexpr (ahead > 0) {
+                        if (!warmed) break;
                     }
                 }
 
@@ -345,7 +608,10 @@ struct MegaMoEMxfp4Kernel {
     };
 
     static_assert(is_supported_megamoe_rank_count(Ranks), "unsupported MegaMoE rank count");
-    static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256,
+    static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256 ||
+                  (kIsLinear1 && (BM == 96 || BM == 144) && WM == 48 &&
+                   (BN == 128 || BN == 256 || (BM == 144 && BN == 192)) && WN == BN / 4 &&
+                   N % BN == 0 && BK == 64),
                   "unsupported MegaMoE block M");
     static_assert(!kIsLinear1 ||
                   (K > 0 && N > 0 && Groups > 0 && N % 64 == 0 &&

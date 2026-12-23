@@ -139,6 +139,7 @@ public:
   // instruction footprint of the epilogue small (it is instruction fetch bound).
   template<
     bool IsNBoundary,
+    class ScaleLayout = void,
     class ProblemShapeMNKL,
     class BlockShapeMNK,
     class BlockCoordMNKL,
@@ -362,6 +363,8 @@ public:
     if constexpr (IsBlockN64) {
       n_coord_ /= 2; // to find the u16 base ptr offset of uint8 e8m0 scale;
     }
+    if constexpr (!cute::is_same_v<ScaleLayout, void>)
+      n_coord_ = ScaleLayout::word_index(n_coord);
     Tensor gSFD = gSFD_mnl(_,_,m_coord,n_coord_,l_coord);
     auto gSFD_ptr = cute::raw_pointer_cast(gSFD.data());
     int parity = n_coord & 1;
@@ -446,7 +449,9 @@ public:
       cute::for_each(make_int_sequence<SCALE_WARP_ITER_NUM_N>{}, [&](auto step_n_scale) {
         // scales are in sreg, all lane write into the same location will be collapsed.
         if (store_scale_preds[step_n_scale]) {
-          if constexpr (IsBlockN64) {
+          if constexpr (!cute::is_same_v<ScaleLayout, void>) {
+            ScaleLayout::store(gSFD_ptr + scale_row, SFM, parity, step_n_scale, scale_e8m0s[step_n_scale]);
+          } else if constexpr (IsBlockN64) {
             // BlockN == 64 implies ShapeN % BlockN == 0, so this tile owns exactly one uint8
             // scale and the neighbour parity byte belongs to the neighbour N tile.
             uint8_t* dst_sfd = reinterpret_cast<uint8_t*>(&gSFD_ptr[scale_row + step_n_scale * SFM]);

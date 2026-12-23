@@ -51,7 +51,7 @@ public:
 
     struct LaunchInfo {
         int n, k, block_m, block_n, block_k, warp_m, warp_n, num_groups, num_stages, num_sms;
-        int copy_blocks = 0, k_tiles_per_flag = 0, topk = 1;
+        int copy_blocks = 0, k_tiles_per_flag = 0, copy_workers = 1, topk = 1;
         bool apply_clamp = false, wide_offsets = false, warp_pipeline = false;
         bool has_linear_beta = true;
         bool fast_math = true;
@@ -77,6 +77,23 @@ public:
 
     static std::string generate_impl(const Args& a) {
         const auto& info = a.launch_info;
+        int weight_group_m = 1;
+        bool allow_merge = false;
+        if constexpr (kIsLinear1) {
+            // Estimate the largest expert from the local token count. Check actual rows on device.
+            constexpr int span = 4;
+            const auto tokens = int64_t{Ranks} * a.scheduler.num_source_tokens;
+            const int teams = info.copy_blocks / info.copy_workers;
+            // Tail-aligned groups leave at least the first M block in copy order.
+            const bool leave_first = info.block_n < 2 * info.block_m;
+            const int preceding = leave_first ? span : span - 1;
+            if (info.copy_workers > 1 && teams >= span && tokens > preceding * info.block_m) {
+                weight_group_m = span;
+                // Use complete groups in two copy rounds as the threshold for compiling the merged tail.
+                const int two_rounds = 2 * teams / span * span;
+                allow_merge = leave_first && tokens > two_rounds * info.block_m;
+            }
+        }
         mega::ReduceConfig reduce;
         if constexpr (!kIsLinear1)
             reduce = mega::select_reduce_config(
@@ -88,7 +105,7 @@ public:
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #include <deep_gemm/impls/ppu0015_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -105,7 +122,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes),
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), info.copy_workers, weight_group_m, allow_merge,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -192,7 +209,7 @@ static auto make_linear1_args(
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
                         .copy_blocks = config.copy_blocks, .k_tiles_per_flag = config.k_tiles_per_flag,
-                        .topk = num_topk,
+                        .copy_workers = config.copy_workers, .topk = num_topk,
                         .apply_clamp = apply_clamp, .has_linear_beta = has_linear_beta, .fast_math = fast_math,
                         .routes = select_stage1_routes(scheduler.num_source_tokens, Ranks, num_topk, k / 256, config, true)},
         .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
