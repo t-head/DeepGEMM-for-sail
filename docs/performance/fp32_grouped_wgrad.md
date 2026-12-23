@@ -36,6 +36,50 @@ from nonzero FP32 gradients and makes two accumulation calls before checking
 the output. The GPU tests also check exact preservation of empty expert
 gradients, guard elements, and changing expert ends under graph replay.
 
+## Direct comparison against PR #260
+
+The baseline is the upstream PR #260 merge commit `0869caa` with its
+pinned dependencies. The candidate uses the PR #385 implementation at
+`d6440b4`. Both ran on the same M890P with SDK 2.2.0-663c22 and vendor
+Torch compatibility patches confined to host integration. The baseline
+host build needed the SDK CUDA include directory, which was kept out of
+the JIT compiler environment to avoid duplicate device headers. The order was
+baseline, candidate, candidate, baseline, with the same capture and timing
+protocol as the current-main comparison.
+
+Both BF16 paths matched the saved results bit for bit. The FP32 replays
+checked sampled gradients after two updates from nonzero destinations.
+Both packed FP32 columns are unpadded with `c=d`. The copies are FP32
+destination copies for the separate-expert-buffer case.
+
+Direct BF16 output was 1.49× to 2.50× faster in the four captures. Packed
+Qwen FC2 FP32 accumulation was 1.45× faster on rank 0 and 1.59× faster on
+rank 16. The other six packed FP32 cases stayed within 1.6%. Direct
+accumulation into separate FP32 expert buffers was 1.07× to 1.57× as fast as
+the no-pad baseline with buffer copies.
+
+### BF16 overwrite
+
+| Capture | Projection | PR #260 FP32 + cast µs | PR #385 direct BF16 µs | PR #260 TFLOP/s | PR #385 TFLOP/s | Speedup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| EP16 capture | fc1_wgrad | 13884.48 | 8891.25 | 222.2 | 347.0 | 1.56× |
+| EP16 capture | fc2_wgrad | 6824.92 | 4584.38 | 226.0 | 336.5 | 1.49× |
+| Derived ETP4 | fc1_wgrad | 9800.29 | 5790.35 | 141.7 | 239.8 | 1.69× |
+| Derived ETP4 | fc2_wgrad | 7911.31 | 3161.33 | 87.8 | 219.6 | 2.50× |
+
+### FP32 accumulation
+
+| Capture | Projection | PR #260 packed µs | PR #385 packed µs | PR #260 with copies µs | PR #385 direct per expert µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| R736 rank 00 | FC1 | 1625.87 | 1600.92 | 1738.06 | 1570.27 |
+| R736 rank 00 | FC2 | 941.18 | 937.25 | 1011.46 | 949.64 |
+| R736 rank 16 | FC1 | 1609.01 | 1609.26 | 1735.52 | 1599.92 |
+| R736 rank 16 | FC2 | 858.87 | 858.25 | 932.93 | 875.23 |
+| Qwen rank 00 | FC1 | 2821.77 | 2809.81 | 3668.14 | 2793.56 |
+| Qwen rank 00 | FC2 | 2645.35 | 1824.40 | 3134.30 | 1995.82 |
+| Qwen rank 16 | FC1 | 2647.42 | 2649.90 | 3508.66 | 2634.44 |
+| Qwen rank 16 | FC2 | 2266.11 | 1421.23 | 2694.40 | 1810.12 |
+
 ## Current upstream comparison
 
 Measured PR commit `d6440b4` against upstream main `a80f571` on one idle
