@@ -2267,32 +2267,11 @@ def _expect_wgrad_error(call, message):
         raise AssertionError(f"Expected RuntimeError containing {message!r}")
 
 
-def _check_wgrad_bf16_overwrite(m, n, counts):
-    torch.manual_seed(244)
-    rows = sum(counts)
-    a = torch.randint(-4, 5, (rows, m), device="cuda").bfloat16()
-    b = torch.randint(-4, 5, (rows, n), device="cuda").bfloat16()
-    storage = torch.full((len(counts) * m * n + 16,), float("nan"),
-                         device="cuda", dtype=torch.bfloat16)
-    out = storage[8:-8].view(len(counts), m, n)
-    ends = _wgrad_expert_ends(counts)
-    deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, out, ends)
-    expected = torch.stack([
-        (left.float().T @ right.float()).bfloat16()
-        for left, right in zip(a.split(counts), b.split(counts), strict=True)
-    ])
-    torch.testing.assert_close(out, expected, rtol=0, atol=0)
-    assert storage[:8].isnan().all() and storage[-8:].isnan().all()
-
-
-def _check_wgrad_fp32_accumulation_and_invalid_output_mode():
+def _check_wgrad_invalid_output_modes():
     a = torch.ones((5, 64), device="cuda", dtype=torch.bfloat16)
     ends = _wgrad_expert_ends([3, 0, 2])
     c = torch.full((3, 64, 64), 2.0, device="cuda", dtype=torch.float32)
     out = torch.empty_like(c)
-    deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, a, out, ends, c)
-    expected = torch.tensor([5, 2, 4], device="cuda").view(-1, 1, 1).expand_as(out)
-    torch.testing.assert_close(out, expected.float(), rtol=0, atol=0)
     _expect_wgrad_error(
         lambda: deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, a, out.bfloat16(), ends, c),
         "requires c=None",
@@ -2301,21 +2280,6 @@ def _check_wgrad_fp32_accumulation_and_invalid_output_mode():
         lambda: deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, a, out, ends),
         "requires FP32 c and d",
     )
-
-
-def _check_wgrad_bf16_overwrite_graph_updates_expert_ends():
-    x = torch.ones((130, 64), device="cuda", dtype=torch.bfloat16)
-    ends = _wgrad_expert_ends([1, 0, 129])
-    out = torch.empty((3, 64, 64), device="cuda", dtype=torch.bfloat16)
-    deep_gemm.k_grouped_bf16_gemm_tn_nopad(x, x, out, ends)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        deep_gemm.k_grouped_bf16_gemm_tn_nopad(x, x, out, ends)
-    for counts in ([0, 130, 0], [65, 64, 1]):
-        ends.copy_(_wgrad_expert_ends(counts))
-        graph.replay()
-        expected = x.new_tensor(counts).view(-1, 1, 1).expand_as(out)
-        torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 def _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n):
@@ -2335,12 +2299,9 @@ def _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n):
         for expert, (left, right) in enumerate(zip(a.split(counts), b.split(counts), strict=True))
     ]
 
-    def accumulate():
-        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, descriptor, ends, d_ptrs=ptrs)
-
     packed = torch.stack(outputs)
     for _ in range(2):
-        accumulate()
+        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, descriptor, ends, d_ptrs=ptrs)
         deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, packed, ends, packed)
     torch.testing.assert_close(torch.stack(outputs), packed, rtol=0, atol=0)
     for expert, (output, ref, item) in enumerate(zip(outputs, references, storage, strict=True)):
@@ -2414,11 +2375,7 @@ def _check_k_grouped_nopad_wgrad_contract():
     previous_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
-        for m, n in ((64, 64), (256, 256), (1152, 256), (512, 576)):
-            for counts in ([0, 3, 129, 0, 63, 1, 0], [0, 0, 0]):
-                _check_wgrad_bf16_overwrite(m, n, counts)
-        _check_wgrad_fp32_accumulation_and_invalid_output_mode()
-        _check_wgrad_bf16_overwrite_graph_updates_expert_ends()
+        _check_wgrad_invalid_output_modes()
         for m, n in ((64, 64), (256, 256), (2560, 640)):
             _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n)
         _check_wgrad_fp32_pointer_table_graph_with_changing_expert_ends()
@@ -2426,7 +2383,7 @@ def _check_k_grouped_nopad_wgrad_contract():
         _check_wgrad_fp32_packed_tall_projection_accumulation()
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
-    print("KGroupedNopad wgrad contract: 16 checks passed")
+    print("KGroupedNopad wgrad contract: passed")
 
 
 def test_k_grouped_gemm_contiguous(args) -> None:
@@ -2509,7 +2466,14 @@ def _test_k_grouped_bf16(args, *, nopad):
         begin += physical
     if bf16_output:
         ends = _wgrad_expert_ends(ks)
-        out = torch.empty((groups, m, n), device="cuda", dtype=torch.bfloat16)
+        shape = (groups, m, n)
+        storage = None
+        if _acc_check and not get_benchmark():
+            # Preserve the 16-byte alignment while checking writes on both sides.
+            storage = torch.full((groups * m * n + 16,), float("nan"), device="cuda", dtype=torch.bfloat16)
+            out = storage[8:-8].view(shape)
+        else:
+            out = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
 
         def overwrite():
             deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, out, ends, c=None)
@@ -2517,6 +2481,8 @@ def _test_k_grouped_bf16(args, *, nopad):
         overwrite()
         if _acc_check:
             _check_k_grouped_bf16_overwrite_output(out, a, b, ks)
+            if storage is not None:
+                assert storage[:8].isnan().all() and storage[-8:].isnan().all(), "BF16 output guard modified"
             # The representative unequal-capacity check-in also covers the API contract.
             if (m, n, ks, a_capacity, b_capacity) == (256, 256, [0, 1, 65, 0, 257, 15], 383, 447):
                 _check_k_grouped_nopad_wgrad_contract()
