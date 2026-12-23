@@ -1838,7 +1838,7 @@ def test_dense_gemm_api(args):
                 if args.get('check_contract'):
                     check_dense_contract(gemm, a, b, out, initial_c, product)
             elif is_ppu1v5_device() and (
-                    args.get('repeats', 1) > 1 or args.get('graph_replays', 0) > 0):
+                    'repeats' in args or 'graph_replays' in args):
                 repeats = args.get('repeats', 2)
                 replays = args.get('graph_replays', 0)
                 if repeats < 1 or replays < 0:
