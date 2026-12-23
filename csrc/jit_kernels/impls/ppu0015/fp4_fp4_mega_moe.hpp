@@ -220,7 +220,7 @@ static void launch_linear1(
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     uint8_t* l2_acts, uint16_t* l2_acts_sf, int compact_m, int num_topk,
     const sched::MegaMoESchedulerArguments& scheduler, layout::MegaMoESignals* signals,
-    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync, bool register_pipeline) {
+    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync) {
     auto launch = [&](auto activation_tag) {
         constexpr auto kind = decltype(activation_tag)::value;
         using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks, kind>;
@@ -235,7 +235,7 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         args.split_sync = split_sync;
-        args.register_pipeline = register_pipeline;
+        args.register_pipeline = config.register_pipeline;
         launch_gemm<Runtime>(args, expected_m);
     };
 
@@ -289,13 +289,9 @@ static void ppu0015_fp4_fp4_mega_moe(
     float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const int num_sms = device_runtime->get_num_sms();
-    const bool register_pipeline = activation == GatedActivation::SwiGLU &&
-        use_fp4_register_pipeline(num_ranks, num_experts_per_rank, l1_weights.size(0), num_topk,
-                                  hidden, intermediate_hidden, num_tokens, num_sms);
     const auto& config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                                              hidden, intermediate_hidden, expected_m, num_sms,
-                                             num_tokens, num_topk, activation, register_pipeline,
-                                             l1_replicas.weights != nullptr);
+                                             num_tokens, num_topk, activation, l1_weights.size(0));
     const auto& l1_config = config.l1;
     const auto& l2_config = config.l2;
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
@@ -325,12 +321,12 @@ static void ppu0015_fp4_fp4_mega_moe(
         l2_args.tokens = num_tokens;
         l2_args.topk = num_topk;
         l2_args.split_sync = split_sync;
-        l2_args.register_pipeline = register_pipeline && Ranks == 32;
+        l2_args.register_pipeline = l2_config.compact_scales;
         l2_args.overlap_scatter = l2_config.overlap_scatter;
 
         launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
                               l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
-                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync, register_pipeline);
+                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync);
         if (split_sync) {
             launch_gemm<Linear2Runtime>(l2_args, expected_m);
             launch_scatter_sync(num_ranks, signals);
