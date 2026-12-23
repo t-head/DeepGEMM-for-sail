@@ -9,10 +9,10 @@ namespace deep_gemm {
 template <int UpN, int UpK, int DownN, int DownK, int Groups, int Ranks, int TopK,
           int BM, int BN, int BK, int WM, int WN, int Stages, int Copies, int Stripe,
           int Smem, int Parts, int Reducers, int DownBN, int DownWN, int DownStages, Stage1RoutePolicy Routes,
-          GatedActivation Activation, bool ApplyClamp, bool HasLinearBeta,
+          GatedActivation Activation, bool ApplyClamp, bool HasLinearBeta, int Workers = 1,
           class Up = MegaMoEMxfp4Kernel<UpN, UpK, BM, BN, BK, WM, WN, Groups, Stages, Ranks,
                                        MegaMoEPhaseKind::Linear1, Copies, Stripe, TopK, ApplyClamp, false, false,
-                                       Activation, HasLinearBeta, true, false, Routes>,
+                                       Activation, HasLinearBeta, true, false, Routes, Workers>,
           class Down = MegaMoEMxfp4Kernel<DownN, DownK, BM, DownBN, BK, WM,
                                          DownWN, Groups, DownStages, Ranks,
                                          MegaMoEPhaseKind::Linear2, 0, 0, TopK>>

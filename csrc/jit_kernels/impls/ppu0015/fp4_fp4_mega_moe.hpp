@@ -56,6 +56,7 @@ public:
         bool has_linear_beta = true;
         bool fast_math = true;
         Stage1RoutePolicy routes = Stage1RoutePolicy::PerToken;
+        bool fast_up = false;
     };
 
     struct Args {
@@ -105,7 +106,7 @@ public:
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #include <deep_gemm/impls/ppu0015_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}, {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -122,7 +123,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), info.copy_workers, weight_group_m, allow_merge,
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), info.copy_workers, weight_group_m, allow_merge, info.fast_up,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -211,7 +212,8 @@ static auto make_linear1_args(
                         .copy_blocks = config.copy_blocks, .k_tiles_per_flag = config.k_tiles_per_flag,
                         .copy_workers = config.copy_workers, .topk = num_topk,
                         .apply_clamp = apply_clamp, .has_linear_beta = has_linear_beta, .fast_math = fast_math,
-                        .routes = select_stage1_routes(scheduler.num_source_tokens, Ranks, num_topk, k / 256, config, true)},
+                        .routes = select_stage1_routes(scheduler.num_source_tokens, Ranks, num_topk, k / 256, config, true),
+                        .fast_up = config.fast_up},
         .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, compact_m,
             scheduler.local_data_buf, scheduler.local_sfa_buf, l1_weights, l1_weights_sf),
@@ -251,7 +253,8 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         if (decode) {
-            args.launch_info.routes = Stage1RoutePolicy::PerToken;
+            args.launch_info.routes = config.copy_workers > 1 ? Stage1RoutePolicy::PerPeer
+                                                              : Stage1RoutePolicy::PerToken;
             // Both projections share the grid and the activation-specific epilogue ABI.
             args.launch_args.grid_dim.x = config.num_sms;
             const MegaMoEGemmProfile profile{"fp4", num_experts_per_rank, static_cast<int>(scheduler.shape_m),
@@ -329,13 +332,13 @@ static void __instantiate_kernel() {{
     auto ptr = &deep_gemm::ppu0015_fp4_mega_moe_decode<{}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}),
-        static_cast<deep_gemm::GatedActivation>({}), {}, {}>;
+        static_cast<deep_gemm::GatedActivation>({}), {}, {}, {}>;
 }}
 )", t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
             t.block_m, t.block_n, t.block_k, t.warp_m, t.warp_n, t.num_stages,
             t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads,
             d.block_n, d.warp_n, d.num_stages, static_cast<int>(t.routes),
-            static_cast<int>(Activation), t.apply_clamp, t.has_linear_beta);
+            static_cast<int>(Activation), t.apply_clamp, t.has_linear_beta, t.copy_workers);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& a) {
@@ -363,15 +366,40 @@ static void ppu0015_fp4_fp4_mega_moe(
                                              hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
                                              num_tokens, num_topk, activation);
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
-    const int decode_bm = get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) && !split_sync && fast_math &&
+    const bool allow_decode = get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) && !split_sync && fast_math &&
         !l1_replicas.weights && !l2_replicas.weights && is_bf16x8_aligned(y.data_ptr()) &&
         num_max_tokens_per_rank >= layout::kTokenAlignment &&
-        int64_t(num_topk) * num_max_tokens_per_rank * hidden <= UINT32_MAX
-        ? fp4_decode_block_m(num_tokens, expected_m, hidden, intermediate_hidden,
-                             num_experts_per_rank, num_ranks, num_topk, config.l1.num_sms) : 0;
+        int64_t(num_topk) * num_max_tokens_per_rank * hidden <= UINT32_MAX;
+    // Select before graph capture without reading device routing histograms.
+    // An absent hint preserves the default decode cutoff and the tuned two-stage path.
+    const int sms = config.l1.num_sms;
+    const bool short_ep32 = allow_decode && num_ranks == 32 && num_experts_per_rank < num_ranks &&
+        activation == GatedActivation::SwiGLU && hidden % 512 == 0 && hidden >= 1024 &&
+        hidden <= 2 * 7 * 16 * 64 && intermediate_hidden % 256 == 0 && intermediate_hidden >= 768 &&
+        sms > num_ranks && num_topk <= 16 && num_tokens <= 512 &&
+        3 * (expected_m - 1) >= 64 && expected_m - 1 <= 128;
+    const auto route = short_ep32 ? get_env<std::string>("DG_MEGAMOE_DECODE_ROUTE") : std::string{};
+    int decode_bm = 0;
+    if (route == "skewed") {
+        auto candidate = get_skewed_fp4_decode_config(sms, expected_m, hidden, intermediate_hidden,
+                                                       num_experts_per_rank, num_ranks);
+        if (fused_tile_fits(candidate.l1, num_ranks, num_experts_per_rank))
+            config = candidate;
+    } else if (route == "balanced") {
+        decode_bm = int64_t(num_tokens) * num_topk <= 64LL * num_experts_per_rank ? 64 : 128;
+    } else if (allow_decode) {
+        decode_bm = fp4_decode_block_m(num_tokens, expected_m, hidden, intermediate_hidden,
+                                       num_experts_per_rank, num_ranks, num_topk, sms);
+    }
     bool decode = false;
     if (decode_bm && mega_buffer.fits_decode_metadata(decode_bm)) {
-        auto candidate = get_fp4_decode_config(config.l1.num_sms, hidden / 2, decode_bm);
+        auto candidate = get_fp4_decode_config(sms, hidden / 2, decode_bm);
+        if (route == "balanced") {
+            // Four producers per panel. Publish the first 1 KiB early.
+            candidate.l1.copy_workers = 4;
+            candidate.l1.copy_blocks = (sms - 1) / 4 * 4;
+            candidate.l1.k_tiles_per_flag = 16;
+        }
         if (fused_tile_fits(candidate.l1, num_ranks, num_experts_per_rank)) {
             config = candidate;
             decode = true;
