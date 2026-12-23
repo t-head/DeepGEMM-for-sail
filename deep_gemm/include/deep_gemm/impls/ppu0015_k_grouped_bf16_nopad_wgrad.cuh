@@ -13,7 +13,7 @@
 #include <deep_gemm/cute_free/arch/ppu_common.cuh>
 #include <deep_gemm/cute_free/arch/ppu_tc02_copy.cuh>
 #include <deep_gemm/cute_free/mma/mma_atom.cuh>
-namespace deep_gemm::compact_wgrad {
+namespace deep_gemm::k_grouped_nopad_wgrad {
 
 using bf16w = cutlass::bfloat16_t;
 
@@ -325,4 +325,4 @@ struct WgradKernel {
 
 };
 
-}  // namespace deep_gemm::compact_wgrad
+}  // namespace deep_gemm::k_grouped_nopad_wgrad

@@ -89,7 +89,7 @@ All 16 GPU checks passed through the existing `KGroupedNopad` check-in runner.
 
 ```bash
 python tests/run_deep_gemm.py --require_supported \
-  --format 'KGroupedNopad,data_type:bf16,case:wgrad_contract'
+  --format 'KGroupedNopad,data_type:bf16,groups:6,m:256,n:256,k:338,distribution:[0,1,65,0,257,15],a_capacity:383,b_capacity:447,bf16_output:1'
 ```
 
 The tables compare native FP32 `c=d` before and after the guarded dispatch
@@ -151,3 +151,10 @@ The merge with upstream main at `a80f571` adopts its architecture-specific
 include paths. The compact wgrad host launcher and tile policy now live under
 `ppu0015` beside the existing no-pad wgrad implementation. The performance
 tables above retain their original comparison baseline at `5d6bf81`.
+
+The review of #260 calls for consistent no-pad naming and a representative
+workload in the shared check-in format. The launcher, policy, and device kernel
+use no-pad wgrad names. The existing unequal-capacity BF16 case triggers the
+API checks. The packed regression applies both sides of the 32,768-row
+capacity threshold to the same operand addresses and expert ends, with NaNs in
+the unused rows.

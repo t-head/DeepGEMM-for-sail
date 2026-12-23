@@ -2387,18 +2387,25 @@ def _check_wgrad_invalid_fp32_pointer_table():
 
 def _check_wgrad_fp32_packed_tall_projection_accumulation():
     groups, m, n, capacity = 16, 2048, 640, 16 * 2048
-    a = torch.ones((capacity, m), device="cuda", dtype=torch.bfloat16)
-    b = torch.ones((capacity, n), device="cuda", dtype=torch.bfloat16)
     counts = [0, 3, 129, 1] + [0] * (groups - 4)
+    rows = sum(counts)
+    a = torch.full((capacity, m), float("nan"), device="cuda", dtype=torch.bfloat16)
+    b = torch.full((capacity, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    a[:rows].fill_(1)
+    b[:rows].fill_(1)
     ends = _wgrad_expert_ends(counts)
     initial = torch.arange(groups, device="cuda", dtype=torch.float32) + 0.25
-    out = initial.view(-1, 1, 1).expand(groups, m, n).clone()
+    initial = initial.view(-1, 1, 1).expand(groups, m, n)
+    out = initial.clone()
+    expected = initial + 2 * torch.tensor(counts, device="cuda", dtype=torch.float32).view(-1, 1, 1)
 
-    for _ in range(2):
-        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, out, ends, c=out)
-
-    expected = initial + 2 * torch.tensor(counts, device="cuda", dtype=torch.float32)
-    torch.testing.assert_close(out, expected.view(-1, 1, 1).expand_as(out), rtol=0, atol=0)
+    # Both views share the same addresses and device ends. Spare rows cross the
+    # dispatch threshold while valid work and initial gradients stay fixed.
+    for operand_capacity in (capacity - 1, capacity):
+        out.copy_(initial)
+        for _ in range(2):
+            deep_gemm.k_grouped_bf16_gemm_tn_nopad(a[:operand_capacity], b[:operand_capacity], out, ends, c=out)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 def _check_k_grouped_nopad_wgrad_contract():
@@ -2427,11 +2434,6 @@ def test_k_grouped_gemm_contiguous(args) -> None:
 
 
 def test_k_grouped_gemm_nopad(args) -> None:
-    if args.get("case") == "wgrad_contract":
-        if args["data_type"] != torch.bfloat16:
-            raise ValueError("KGroupedNopad wgrad contract requires data_type:bf16")
-        _check_k_grouped_nopad_wgrad_contract()
-        return
     _test_k_grouped_bf16(args, nopad=True)
 
 
@@ -2515,6 +2517,9 @@ def _test_k_grouped_bf16(args, *, nopad):
         overwrite()
         if _acc_check:
             _check_k_grouped_bf16_overwrite_output(out, a, b, ks)
+            # The representative unequal-capacity check-in also covers the API contract.
+            if (m, n, ks, a_capacity, b_capacity) == (256, 256, [0, 1, 65, 0, 257, 15], 383, 447):
+                _check_k_grouped_nopad_wgrad_contract()
         if get_benchmark():
             _benchmark_k_grouped_bf16_overwrite(overwrite, m, n, sum(logical_ks))
         return

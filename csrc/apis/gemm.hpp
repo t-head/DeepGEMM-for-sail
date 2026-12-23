@@ -22,7 +22,7 @@
 #include "../jit_kernels/impls/ppu0010/fused_moe_gemm.hpp"
 #include "../jit_kernels/impls/ppu0015/k_grouped_bf16_gemm.hpp"
 #include "../jit_kernels/impls/ppu0015/k_grouped_bf16_nopad_gemm.hpp"
-#include "../jit_kernels/impls/ppu0015/bf16_compact_wgrad.hpp"
+#include "../jit_kernels/impls/ppu0015/k_grouped_bf16_nopad_wgrad.hpp"
 #include "../jit_kernels/impls/ppu0010/moe_align.hpp"
 #include "../jit_kernels/impls/ppu0010/m_grouped_w4a16_gemm.hpp"
 #include "../jit_kernels/impls/ppu0015/m_grouped_w4a8_gemm.hpp"
@@ -1127,9 +1127,9 @@ static void k_grouped_bf16_gemm_tn_nopad(
     const bool resolve_operands = k_capacity > 0 && (a.is_neg() || b.is_neg());
     const bool packed_accumulate = !bf16_overwrite && !d_ptrs && c->data_ptr() == d.data_ptr() &&
         !c->is_neg() && dst % 128 == 0 && d.numel() <= max_size &&
-        use_compact_packed_wgrad(m, n, num_groups, k_capacity);
+        use_k_grouped_nopad_packed_wgrad(m, n, num_groups, k_capacity);
     if (bf16_overwrite || d_ptrs || packed_accumulate) {
-        k_grouped_bf16_compact_impl(resolve_operands ? a.resolve_neg() : a,
+        k_grouped_bf16_nopad_wgrad_impl(resolve_operands ? a.resolve_neg() : a,
                                      resolve_operands ? b.resolve_neg() : b, d,
                                      grouped_layout.resolve_neg(), num_groups, m, n, k_capacity,
                                      d_ptrs ? &*d_ptrs : nullptr, packed_accumulate);
