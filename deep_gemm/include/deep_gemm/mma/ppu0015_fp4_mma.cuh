@@ -77,7 +77,8 @@ template <
   bool WarpSpecialized_ = false,
   bool AdaptiveRows = false,
   bool SplitOperandLoads = default_fp4_split_loads(size<0>(TileShape_{}), size<1>(TileShape_{})),
-  bool DeferScatterStores = false>
+  bool DeferScatterStores = false,
+  uint32_t CopyWorkers = 1>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -611,6 +612,7 @@ struct CollectiveMmaScaleFp4
     int ks_next_bnd = 0;
     uint32_t ks_cur_stripe = 0;
     auto wait_stripe = [&]() {
+      static_assert(StripeK == 0 || CopyWorkers == 1);
       if constexpr (StripeK > 0 && StripeK >= SfaTotalKTiles) {
         // K0 acquires the entire M block when the producer publishes just once.
         if (warp_idx == 0 && !pipeline.preloaded_stages && ks_loaded_k == 0)
@@ -631,7 +633,13 @@ struct CollectiveMmaScaleFp4
         if (warp_idx == 0 && ks_flags != nullptr &&
             ks_loaded_k >= ks_next_bnd) {
           const uint32_t stripe_ready = ks_cur_stripe + 1;
-          deep_gemm::comm::wait_copy_stripe(ks_flags, ks_generation, stripe_ready);
+          if constexpr (CopyWorkers == 1) {
+            deep_gemm::comm::wait_copy_stripe(ks_flags, ks_generation, stripe_ready);
+          } else {
+            if (lane_idx < CopyWorkers)
+              deep_gemm::comm::wait_copy_stripe(ks_flags + lane_idx, ks_generation, stripe_ready);
+            __syncwarp();
+          }
           ++ks_cur_stripe;
           ks_next_bnd += ks_ktpf;
         }
