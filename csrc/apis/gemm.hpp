@@ -5,6 +5,7 @@
 #include <torch/extension.h>
 #include <limits>
 #include <c10/core/DeviceGuard.h>
+#include <c10/core/InferenceMode.h>
 #include "../jit_kernels/impls/epilogue_class.hpp"
 #include "../jit_kernels/impls/ppu0015/fp8_gemm.hpp"
 #include "../jit_kernels/impls/ppu0015/fp8_gemm_bias.hpp"
@@ -138,9 +139,8 @@ void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::T
                 "GEMM output must not overlap an input");
     if (c.has_value()) {
         if (arch == AC_PPU0015 && c->sizes() != d.sizes()) {
-            TORCH_CHECK(c->dim() == 2 && c->size(0) == 1 && c->size(1) == n &&
-                        (!d.numel() || c->data_ptr() != d.data_ptr()), "C must have shape [1, N] or the shape of D");
-            TORCH_CHECK(layout.nt(), "BF16 row bias requires contiguous NT inputs");
+            TORCH_CHECK(c->dim() == 2 && c->size(0) == 1 && c->size(1) == n,
+                        "C must have shape [1, N] or the shape of D");
             TORCH_CHECK(c->is_contiguous(), "Row bias must be contiguous");
         } else {
             TORCH_CHECK(c->sizes() == d.sizes(), "C and D must have the same shape");
@@ -149,13 +149,17 @@ void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::T
         TORCH_CHECK(c->device() == d.device(), "C and D must be on the same device");
     }
     if (m == 0 || n == 0) return;
+    const bool same_address = c && c->data_ptr() == d.data_ptr();
     if (c) {
         if (!c->is_contiguous()) check_major_type_cd(*c);
-        TORCH_CHECK(c->data_ptr() != d.data_ptr() || c->strides() == d.strides(),
-                    "C and D sharing the same address must have the same strides");
-        TORCH_CHECK(c->data_ptr() == d.data_ptr() || is_contiguous_output_disjoint(d, *c),
+        TORCH_CHECK(!same_address || (c->sizes() == d.sizes() && c->strides() == d.strides()),
+                    "C and D sharing the same address must have the same shape and strides");
+        TORCH_CHECK(same_address || is_contiguous_output_disjoint(d, *c),
                     "BF16 GEMM C/D must be disjoint or exactly aliased");
     }
+    if (k == 0 && same_address && !c->is_neg()) return;
+    TORCH_CHECK(!d.is_inference() || c10::InferenceMode::is_enabled() || is_compile_only(),
+                "Inplace update to inference tensor outside InferenceMode is not allowed.");
     // Check overlap on the original storage before resolving lazy signs, including C = -D at K=0.
     const auto source = c && c->is_neg() ? std::optional(c->resolve_neg()) : c;
     if (k == 0) {
@@ -199,7 +203,6 @@ void bf16_gemm_nn(const torch::Tensor& a,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     require_bf16_transpose_support(get_ppu_arch());
-    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
     bf16_gemm_nt(a, b.transpose(0, 1), d, c, compiled_dims, configs);
 }
 
@@ -210,7 +213,6 @@ void bf16_gemm_tn(const torch::Tensor& a,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     require_bf16_transpose_support(get_ppu_arch());
-    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
     bf16_gemm_nt(a.transpose(0, 1), b.transpose(0, 1), d, c, compiled_dims, configs);
 }
 
@@ -221,7 +223,6 @@ void bf16_gemm_tt(const torch::Tensor& a,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     require_bf16_transpose_support(get_ppu_arch());
-    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
     bf16_gemm_nt(a.transpose(0, 1), b, d, c, compiled_dims, configs);
 }
 

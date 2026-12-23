@@ -1469,15 +1469,16 @@ def check_dense_contract(gemm, a, b, out, initial_c, product):
     for lhs, rhs in ((torch._neg_view(a), b), (a, torch._neg_view(b))):
         deep_gemm.bf16_gemm_nt(lhs, rhs, out)
         exact(out, -product)
-    d = initial_c.clone()
+    matrix_c = initial_c.expand_as(out)
+    d = matrix_c.clone()
     deep_gemm.bf16_gemm_nt(a[:, :0], b[:, :0], d, c=torch._neg_view(d))
-    exact(d, -initial_c)
+    exact(d, -matrix_c)
     padded = a.new_empty((a.size(1), a.size(0) + 1))[:, :-1].T
     with np.testing.assert_raises_regex(RuntimeError, 'packed transpose'):
         deep_gemm.bf16_gemm_nt(padded, b, d)
     with np.testing.assert_raises_regex(RuntimeError, 'lazy negative'):
         gemm(torch._neg_view(d))
-    exact(d, -initial_c)
+    exact(d, -matrix_c)
     c = torch._neg_view(initial_c.clone())
     assert c.is_neg()
     gemm(out, c=c)
@@ -1491,7 +1492,7 @@ def check_dense_contract(gemm, a, b, out, initial_c, product):
             gemm_call_with_sms({'num_sms': budget}, lambda: gemm(d, c=source))
             exact(d, product + initial_c.float())
             d.sum().backward()
-            exact(source.grad, torch.ones_like(source))
+            exact(source.grad, torch.full_like(source, out.size(0) if source.size(0) == 1 else 1))
     for source in (None, initial_c):
         d = torch.full_like(out, -3.)
         x = torch.ones_like(d, requires_grad=True)
@@ -1589,15 +1590,17 @@ def test_dense_gemm_api(args):
     if layout not in ('nt', 'nn', 'tn', 'tt') or (dtype == torch.float32 and layout != 'nt'):
         raise ValueError('Unsupported dense GEMM layout')
     accumulation = args.get('accumulate', 'none')
+    row_bias = accumulation == 'bias'
+    independent_c = accumulation in ('separate', 'bias')
     pattern = args.get('pattern', 'random')
     expected_error = args.get('expect_error')
     fp32 = dtype == torch.float32
     if min(m, n, k) < 0:
         raise ValueError('Dense API regression cases require nonnegative M/N/K')
-    if accumulation not in ('none', 'separate', 'alias'):
+    if accumulation not in ('none', 'separate', 'alias', 'bias'):
         raise ValueError(f'Unsupported accumulate mode: {accumulation}')
     if args.get('with_bias'):
-        raise ValueError('Dense API regression cases do not support bias')
+        raise ValueError('Use accumulate:bias for BF16 dense row bias')
     if get_benchmark() and (fp32 or expected_error or args.get('configs') or
                             (accumulation == 'none' and (layout == 'nt' or min(m, n, k) == 0))):
         raise ValueError('Dense API timing requires supported BF16 inputs and default configs')
@@ -1675,9 +1678,10 @@ def test_dense_gemm_api(args):
         out = storage[:m * n].view(m, n)
     c = initial_c = c_storage = c_unchanged = None
     if not fp32 and accumulation != 'none':
-        initial_c = torch.full((m, n), -1., device='cuda', dtype=output_dtype)
-        if not compiling and pattern != 'cancellation':
-            initial_c.copy_(bias if bias is not None else gemm_exact_values((m, n), generator))
+        c_shape = (1 if row_bias else m, n)
+        initial_c = torch.full(c_shape, -1., device='cuda', dtype=output_dtype)
+        if m and not compiling and pattern != 'cancellation':
+            initial_c.copy_(bias[:c_shape[0]] if bias is not None else gemm_exact_values(c_shape, generator))
         if args.get('c_broadcast'):
             if accumulation != 'separate' or not m:
                 raise ValueError('Broadcast C requires separate C and nonempty M')
@@ -1694,7 +1698,7 @@ def test_dense_gemm_api(args):
                 raise ValueError('c_stride requires separate C with a row stride >= N')
             c = torch.empty_strided((m, n), (args['c_stride'], 1), device='cuda', dtype=output_dtype)
         else:
-            c = out if accumulation == 'alias' else torch.empty_like(out)
+            c = out if accumulation == 'alias' else torch.empty_like(initial_c)
         if not args.get('c_broadcast'):
             c.copy_(initial_c)
         if c_storage is not None:
@@ -1731,7 +1735,7 @@ def test_dense_gemm_api(args):
             raise
         gemm_assert_exact(storage, unchanged)
         assert out._version == out_version
-        if accumulation == 'separate':
+        if independent_c:
             gemm_assert_exact(c, initial_c)
         print('Passed expected dense API rejection')
         return
@@ -1758,8 +1762,9 @@ def test_dense_gemm_api(args):
     if compiling:
         if c is not None and is_ppu1v5_device():
             gemm_call_with_sms(args, lambda: invoke(None))
+            assert out._version == out_version
         gemm_assert_exact(storage, unchanged)
-        if accumulation == 'separate':
+        if independent_c:
             gemm_assert_exact(c, initial_c)
     if check:
         gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
@@ -1772,10 +1777,16 @@ def test_dense_gemm_api(args):
                     gemm_assert_exact(out[row, col], reference[row, col])
         else:
             gemm_assert_exact(out, reference)
-            if accumulation == 'separate':
+            if independent_c:
                 gemm_assert_exact(c, initial_c)
+            if row_bias and m > 1 and n > 0:
+                for overlapping in (out[:1], out[-1:]):
+                    with np.testing.assert_raises_regex(RuntimeError, 'sharing the same address|must be disjoint'):
+                        invoke(overlapping)
+                assert out._version == out_version + version_increment
+                gemm_assert_exact(out, reference)
             if c is not None and is_ppu1v5_device():
-                if accumulation == 'separate':
+                if independent_c:
                     assert c._version == c_version
                 # Repeated independent C must ignore old D; alias rounds after
                 # every call, including inside a captured graph.
@@ -1804,7 +1815,7 @@ def test_dense_gemm_api(args):
                             product = gemm_reference(a, b)
                         else:
                             initial_c.neg_()
-                            if accumulation == 'separate':
+                            if independent_c:
                                 if args.get('c_broadcast'):
                                     c[:1].copy_(initial_c[:1])
                                 else:
@@ -1822,12 +1833,12 @@ def test_dense_gemm_api(args):
                         assert tuple(t.data_ptr() for t in (a, b, c, out)) == captured_ptrs
                         graph.replay()
                         gemm_assert_exact(out, expected)
-                        if accumulation == 'separate':
+                        if independent_c:
                             gemm_assert_exact(c, initial_c)
                             assert c._version == c_version
                         if c_storage is not None:
                             gemm_assert_exact(c_storage, c_unchanged)
-                if accumulation == 'separate':
+                if independent_c:
                     gemm_assert_exact(c, initial_c)
                     assert c._version == c_version
                 # Also check noC with exactly the same output layout.
@@ -1862,7 +1873,7 @@ def test_dense_gemm_api(args):
                 assert diff < 0.001, f'Normal BF16 accuracy: {m=}, {n=}, {k=}, {diff=:.10f}'
                 gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
                 gemm_assert_exact(storage[-64:], torch.full_like(storage[-64:], 8.))
-                if accumulation == 'separate':
+                if independent_c:
                     gemm_assert_exact(c, initial_c)
                 print(f'Passed normal BF16 accuracy: {diff=:.10f}')
     if get_benchmark() and not compiling:

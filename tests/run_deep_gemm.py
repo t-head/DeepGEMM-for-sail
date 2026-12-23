@@ -131,7 +131,7 @@ def run_all_gather_gemm(args):
 def call_test_func(gemm_type, func_args):
     if gemm_type == "DenseFused":
         from dense_gemm_case import run_checkin
-        return run_checkin(func_args, check_accuracy=get_acc_check())
+        return run_checkin(func_args)
     supported_call_funcs = {
         "KGroupedContiguous": test_k_grouped_gemm_contiguous,
         "KGroupedNopad": test_k_grouped_gemm_nopad,
