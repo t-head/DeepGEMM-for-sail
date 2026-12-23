@@ -1,10 +1,14 @@
 #pragma once
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
+#include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <torch/torch.h>
 #include "../../../utils/math.hpp"
@@ -68,6 +72,51 @@ inline torch::Tensor post_preprocess_mxfp4_scales(const torch::Tensor& scale) {
 
 // ============================================================================
 
+inline int fp4_logical_k(int packed_k) {
+    const int64_t logical_k = int64_t(packed_k) * 2;
+    TORCH_CHECK(logical_k > 0 && logical_k <= std::numeric_limits<int>::max(),
+                "FP4 logical K must fit a positive int");
+    return static_cast<int>(logical_k);
+}
+
+// AIU transposed descriptors convert uint16 pitches to bytes in signed int.
+// Only physical rows enter these pitches, never the expected_m hint.
+inline void check_fp4_scale_pitches(int64_t m, int64_t n) {
+    constexpr int64_t max_rows = std::numeric_limits<int>::max() / 2;
+    TORCH_CHECK(m >= 0 && m <= max_rows && n > 0 && n <= max_rows,
+                "MXFP4 input scale byte pitch exceeds signed int");
+}
+
+// Hints may reach INT_MAX even for small tensors. Do not round up by adding
+// divisor-1, or multiply the three factors before checking the last product.
+inline int64_t fp4_ceil_div(int64_t value, int64_t divisor) {
+    TORCH_CHECK(value >= 0 && divisor > 0, "invalid FP4 division");
+    return value / divisor + (value % divisor != 0);
+}
+
+inline void check_fp4_expert_addresses(int groups, int n, int packed_k, int64_t rows, int bm, int bn) {
+    fp4_logical_k(packed_k);
+    check_fp4_scale_pitches(rows, n);
+    // A, SFA and D each have at most INT_MAX/2 rows. B and SFB also
+    // have an expert dimension. Bound bytes before multiplying by groups.
+    const int64_t weight_bytes = int64_t(n) * packed_k;
+    const int64_t scale_bytes = 2 * int64_t(n) * fp4_ceil_div(packed_k, 32);
+    TORCH_CHECK(groups > 0 && groups <= std::numeric_limits<int64_t>::max() /
+                    std::max(weight_bytes, scale_bytes), "MXFP4 expert address overflow");
+    // Each nonempty expert contributes at most one partial M block.
+    TORCH_CHECK(bm > 0 && bn > 0, "invalid MXFP4 block dimensions");
+    const int64_t blocks_m = std::min<int64_t>(rows, rows / bm + groups);
+    TORCH_CHECK(blocks_m * fp4_ceil_div(n, bn) <= std::numeric_limits<int>::max(),
+                "MXFP4 fused scheduler block count overflow");
+}
+
+inline int64_t fp4_tile_count(int m, int n, int groups, int bm, int bn) {
+    TORCH_CHECK(m > 0 && n > 0 && groups > 0, "invalid FP4 wave dimensions");
+    const int64_t blocks = fp4_ceil_div(m, bm) * fp4_ceil_div(n, bn);
+    TORCH_CHECK(blocks <= std::numeric_limits<int64_t>::max() / groups, "FP4 tile count overflow");
+    return blocks * groups;
+}
+
 using TileConfig = std::map<std::tuple<int, int, int>, std::tuple<int, int, int>>;
 
 inline const TileConfig& get_tile_config_normal() {
@@ -95,48 +144,40 @@ inline const TileConfig& get_tile_config_smallK() {
     return config;
 }
 
+// Shared memory a single CU exposes; the occupancy model below divides by it.
+inline constexpr int kPpuSmemCapacity = 262144;
+
 // uint16 scale storage, including the AIU bank-conflict padding. cosize omits
 // the unused tail of the last stage, so callers subtract the second result once.
-inline constexpr std::pair<int, int> get_sf_per_stage_size(int block_mn, int block_k) {
-    const int bytes = block_mn * ((block_k + 31) / 32) * 2;
-    return block_mn <= 64 ? std::pair{bytes, 0}
-                         : std::pair{bytes + 32 * ((block_mn + 63) / 64), 32};
+inline constexpr std::pair<int64_t, int64_t> get_sf_per_stage_size(int64_t block_mn, int64_t block_k) {
+    const int64_t bytes = block_mn * ((block_k + 31) / 32) * 2;
+    return {bytes + (block_mn > 64 ? 32 * ((block_mn + 63) / 64) : 0), block_mn > 64 ? 32 : 0};
+}
+
+// Compute in bytes, including the scale-panel padding and the shared epilogue overlay.
+// Bound inputs before multiplication, then check the launch ABI before narrowing.
+inline int64_t fp4_smem_bytes(int stages, int64_t bm, int64_t bn, int wm, int64_t bk,
+                              bool with_tsm, bool fused, int bpp = 1) {
+    if (bm <= 0 || bn <= 0 || bk <= 0 || wm <= 0 || stages <= 0 || bpp <= 0 ||
+        bm > kPpuSmemCapacity || bn > kPpuSmemCapacity || bk > kPpuSmemCapacity || bpp > 8)
+        return 0;
+    const auto [sfa, tail_a] = get_sf_per_stage_size(bm, bk);
+    const auto [sfb, tail_b] = get_sf_per_stage_size(bn, bk);
+    const int64_t per_stage = ((bm + bn) * bk + sfa + sfb) * bpp;
+    if (stages > std::numeric_limits<int64_t>::max() / per_stage) return 0;
+    const int64_t mainloop = stages * per_stage - tail_a - tail_b;
+    const int64_t epilogue = with_tsm ? (bm / wm) * 16 * bn * 4 :
+                              fused ? bm * (bn / 2 + 4) * 4 : 0;
+    return std::max(mainloop, epilogue);
 }
 
 std::tuple<int, int, int> get_smem_config_fp4(int num_stages, int block_m, int block_n, int warp_m, int warp_n,
                                               int block_k, int shape_n, bool has_bias,
                                               bool enable_act_and_quant_fusing, int bpp = 1) {
-    // Try swizzle first, as it does not waste shared memory
-    int swizzle_mode = 128;
-    int block_n_padding = 0;
-    int warp_on_m = block_m / warp_m;
-
-    int smem_a_per_stage = block_m * block_k;
-    int smem_b_per_stage = block_n * block_k;
-
-    auto [smem_sfa_per_stage, invalid_sfa_element_size] = get_sf_per_stage_size(block_m, block_k);
-    auto [smem_sfb_per_stage, invalid_sfb_element_size] = get_sf_per_stage_size(block_n, block_k);
-
-    int smem_size_d = 0;  // default: using CollectiveEpilogueNoTsm
-    int smem_size_a = num_stages * smem_a_per_stage * bpp;
-    int smem_size_b = num_stages * smem_b_per_stage * bpp;
-    int smem_size_sfa = num_stages * smem_sfa_per_stage * bpp - invalid_sfa_element_size;
-    int smem_size_sfb = num_stages * smem_sfb_per_stage * bpp - invalid_sfb_element_size;
-
-    // re-calculate epilogue smem size to fit into different epilogue type
-    if (shape_n % 2 != 0 || has_bias) {
-        // using CollectiveEpilogueWithTsm
-        smem_size_d = warp_on_m * 16 * block_n * static_cast<int>(sizeof(float));
-    } else if (enable_act_and_quant_fusing) {
-        // using CollectiveEpilogueSiluAndMulPostQuant
-        smem_size_d = (block_m * ((block_n / 2) + 4)) * static_cast<int>(sizeof(float)); // 4 means padding
-    }
-
-    int smem_size = std::max(smem_size_d, smem_size_a + smem_size_b + smem_size_sfa + smem_size_sfb);
-
-    // Swizzle and padding are not compatible
-    DG_HOST_ASSERT((swizzle_mode > 0) + (block_n_padding > 0) <= 1);
-    return std::make_tuple(smem_size, swizzle_mode, block_n_padding);
+    const int64_t bytes = fp4_smem_bytes(num_stages, block_m, block_n, warp_m, block_k,
+                                         has_bias || shape_n % 2 != 0, enable_act_and_quant_fusing, bpp);
+    DG_HOST_ASSERT(bytes > 0 && bytes <= std::numeric_limits<int>::max());
+    return {static_cast<int>(bytes), 128, 0};
 }
 
 int get_fused_smem_size_fp4(int num_stages, int block_m, int block_n, int block_k,
@@ -155,9 +196,6 @@ int get_fused_smem_size_fp4(int num_stages, int block_m, int block_n, int block_
         : 0;
     return std::max(smem_a_size + smem_b_size, epilogue_smem_size) + smem_sfa_size + smem_sfb_size;
 }
-
-// Shared memory a single CU exposes; the occupancy model below divides by it.
-inline constexpr int kPpuSmemCapacity = 262144;
 
 int get_smem_occ(int block_m, int block_n, int block_k, int num_stages, int warp_m, int warp_n, int shape_n, bool has_bias, bool enable_act_and_quant_fusing) {
     if (block_m == 0) {
@@ -224,7 +262,7 @@ inline bool use_overlap_prologue(const ConfigResult& config, GemmType gemm_type,
     // Only the N_EXPAND=1, sbo=false kernel is instantiated, and the tail must be able to issue a
     // full set of successor K-blocks.
     const bool kernel_contract = n_expand == 1 && !enable_sbo_overlap &&
-                                 ceil_div(k, block_k) > num_stages;
+                                 fp4_ceil_div(k, block_k) > num_stages;
     // Only the launch shapes measured faster with the prefetch.
     const bool measured_config = overlap_prologue_measured(config);
     // A single wave has no successor tile, so the prefetch would only cost.
@@ -234,11 +272,11 @@ inline bool use_overlap_prologue(const ConfigResult& config, GemmType gemm_type,
     // selector's expected_m * num_groups estimate. It can misjudge both ways, but a CTA with no successor
     // still runs the base mainloop, leaving only the kernel-level cost (+4-7% on a 16-tile launch).
     // `ctas` uses smem-only occupancy, an upper bound, so the wave count comes out low.
-    const int tiles = gemm_type == GemmType::MGroupedMasked
-                          ? num_groups * ceil_div(expected_m, block_m) * ceil_div(n, block_n)
-                          : ceil_div(m, block_m) * ceil_div(n, block_n);
-    const int ctas = num_sms * std::max(1, kPpuSmemCapacity / smem_size);
-    const bool enough_waves = ceil_div(tiles, ctas) > 1;
+    const bool masked = gemm_type == GemmType::MGroupedMasked;
+    const int64_t tiles = fp4_tile_count(masked ? expected_m : m, n, masked ? num_groups : 1,
+                                         block_m, block_n);
+    const int64_t ctas = int64_t(num_sms) * std::max(1, kPpuSmemCapacity / smem_size);
+    const bool enough_waves = tiles > ctas;
     return smem_free_epilogue && kernel_contract && measured_config && enough_waves;
 }
 
@@ -249,21 +287,21 @@ ConfigResult get_best_configs_dense_ppu1v5(int m, int n, int k, int num_groups, 
 
     auto fix_wave_saturate = [num_sms](int x) -> int { return x == 0 ? num_sms : x; };
 
-    auto get_num_waves = [m, n, num_groups, num_sms](int bm, int bn) -> int {
+    auto get_num_waves = [m, n, num_groups, num_sms](int bm, int bn) -> int64_t {
         if (bm == 0)
             return 0;
-        return ceil_div(ceil_div(m, bm) * ceil_div(n, bn) * num_groups, num_sms);
+        return fp4_ceil_div(fp4_tile_count(m, n, num_groups, bm, bn), num_sms);
     };
 
     auto get_last_wave_util = [m, n, num_groups, num_sms, fix_wave_saturate](int bm, int bn) -> int {
-        return fix_wave_saturate((ceil_div(m, bm) * ceil_div(n, bn) * num_groups) % num_sms);
+        return fix_wave_saturate(fp4_tile_count(m, n, num_groups, bm, bn) % num_sms);
     };
 
     auto get_block_utils = [](int dim, int bm) -> double {
         if (bm == 0)
             return 0.0;
         if (dim % bm != 0) {
-            return ((dim / double(bm)) / ((dim + bm - 1) / bm));
+            return ((dim / double(bm)) / fp4_ceil_div(dim, bm));
         } else {
             return 1.0;
         }
@@ -325,8 +363,8 @@ ConfigResult get_best_configs_dense_ppu1v5(int m, int n, int k, int num_groups, 
 
         for (int block_n : block_ns_after_filter) {
             bool success = false;
-            int num_waves = get_num_waves(block_m, block_n);
-            int best_num_waves = get_num_waves(best_block_m, best_block_n);
+            const int64_t num_waves = get_num_waves(block_m, block_n);
+            const int64_t best_num_waves = get_num_waves(best_block_m, best_block_n);
             double num_utils = get_block_utils(m, block_m) * get_block_utils(n, block_n);
             double best_num_utils = get_block_utils(m, best_block_m) * get_block_utils(n, best_block_n);
 
@@ -387,7 +425,6 @@ ConfigResult get_best_configs_dense_ppu1v5(int m, int n, int k, int num_groups, 
         block_k = 256;
     }
 
-    int num_waves = get_num_waves(best_block_m, best_block_n);
     int num_min_sms = num_sms;
     DG_HOST_ASSERT(num_min_sms <= num_sms);
 
@@ -405,11 +442,10 @@ ConfigResult get_best_configs_dense_ppu1v5(int m, int n, int k, int num_groups, 
 
     int best_num_stages = 0;
     std::tuple<int, int, int> best_smem_config;
-    const int ppu_capacity = 262144;
 
     for (int num_stages : stage_candidates) {
         best_smem_config = get_smem_config_fp4(num_stages, bm_out, bn_out, warp_m, warp_n, block_k, n, has_bias, enable_act_and_quant_fusing);
-        if (std::get<0>(best_smem_config) <= ppu_capacity) {
+        if (std::get<0>(best_smem_config) <= kPpuSmemCapacity) {
             best_num_stages = num_stages;
             break;
         }
@@ -422,32 +458,149 @@ ConfigResult get_best_configs_dense_ppu1v5(int m, int n, int k, int num_groups, 
                            best_smem_config);
 }
 
-ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, int num_sms,
-                              bool has_bias,
-                              bool enable_act_and_quant_fusing,
-                              GemmType gemm_type = GemmType::Normal,
-                              int max_block_n = 256, int min_block_n = 32) {
-    // C++ layer does not perform device checking; is_ppu1v5_device() assert skipped
-    (void)total_m;
+// The fused epilogue advances by whole uint16 scale slots, except for BN=64
+// where neighboring CTAs write separate bytes of the same slot.
+inline bool valid_fused_fp4_width(int bn) {
+    return bn == 64 || (bn > 0 && bn % 128 == 0);
+}
 
-    if (auto tile = deep_gemm_lut::get_runtime_config(
-            m, n, k * 2, num_groups, gemm_type, deep_gemm_lut::RuntimeLutKind::FP4)) {
-        // The FP4 input is packed two elements per byte; LUT keys use logical K.
-        auto [bm, bn, bk, wm, wn, stages] = *tile;
-        // The fused epilogue requires block_n to be a positive multiple of 64.
-        if (!enable_act_and_quant_fusing || (bn >= 64 && bn % 64 == 0)) {
-            return {num_sms, bm, bn, bk, wm, wn, stages,
-                    get_smem_config_fp4(stages, bm, bn, wm, wn, bk, n,
-                                        has_bias, enable_act_and_quant_fusing)};
-        }
+// The fused epilogue uses signed int for the warp advance and the CuTe
+// scale layout (including its tile stride). Group base pointers are int64.
+// rows is the physical capacity or NoPad total, never the scheduling hint.
+inline bool valid_fused_fp4_strides(int rows, int n, int bn, int64_t warps) {
+    if (rows <= 0 || n <= 0 || n % 64 || !valid_fused_fp4_width(bn) ||
+        warps <= 0 || warps > 32) return false;
+    constexpr int64_t limit = std::numeric_limits<int>::max();
+    const int64_t sfn = fp4_ceil_div(n, 128);
+    // N/4 >= 16, so even (warps-1)*(N/4) + lane/2 is below the advance.
+    return warps * (n / 4) <= limit &&
+           rows * std::max<int64_t>(sfn, bn / 128) <= limit;
+}
+
+inline bool valid_fused_fp4_addressing(int rows, int n, int bm, int bn, int wm, int wn) {
+    return bm > 0 && bm <= 256 && bn > 0 && bn <= 256 &&
+           wm > 0 && wn > 0 && bm % wm == 0 && bn % wn == 0 &&
+           valid_fused_fp4_strides(rows, n, bn, int64_t(bm / wm) * (bn / wn));
+}
+
+inline bool valid_fp4_tile_geometry(int bm, int bn, int bk, int wm, int wn, int stages,
+                                    bool fused, bool with_tsm) {
+    // Check shared geometry before computing either kernel's storage requirements.
+    if (bm < 16 || bm > 256 || bn < 32 || bn > 256 || bk < 64 || bk > 512 ||
+        stages < 2 || stages > 8 || (fused && (with_tsm || !valid_fused_fp4_width(bn))))
+        return false;
+
+    // A/B use packed bytes. Transposed SFA/SFB use two bytes per row and
+    // inherit the 128-byte panel constraint even for linear scale copies.
+    const auto aligned = [](int bytes) {
+        return bytes <= 128 ? bytes % 32 == 0 : bytes % 128 == 0;
+    };
+    if (!aligned(bk) || bk % 64 != 0 || !aligned(2 * bm) || !aligned(2 * bn) || bn % 32 != 0)
+        return false;
+
+    // The 16x16 MMA loads at most four scale fragments along either warp axis.
+    const auto valid_warp = [](int block, int warp) {
+        return warp >= 16 && warp <= 64 && warp % 16 == 0 && block % warp == 0;
+    };
+    if (!valid_warp(bm, wm) || !valid_warp(bn, wn)) return false;
+    const int warps_m = bm / wm, warps_n = bn / wn;
+    const int64_t threads = int64_t(warps_m) * warps_n * 32;
+    // The masked tuner also uses three M warps for its 48-row tiles.
+    const auto pow2 = [](int x) { return (x & (x - 1)) == 0; };
+    if ((!pow2(warps_m) && !(bm == 48 && wm == 16)) || !pow2(warps_n) ||
+        threads <= 0 || threads > 1024)
+        return false;
+    // DefaultGemm_Epilogue_Configuration divides the WithTsm copy into
+    // complete rows of min(threads, BN) lanes in a (16 * warps_m) x BN panel.
+    if (with_tsm) {
+        const auto lanes = std::min<int64_t>(threads, bn);
+        if (threads % lanes || bn % lanes || (16 * warps_m) % (threads / lanes)) return false;
     }
+    return true;
+}
+
+inline bool valid_fp4_tile(int bm, int bn, int bk, int wm, int wn, int stages,
+                           bool fused, bool with_tsm = false) {
+    if (!valid_fp4_tile_geometry(bm, bn, bk, wm, wn, stages, fused, with_tsm)) return false;
+    // Masked fusion inherits NoTsm storage. Its activation buffer must fit
+    // inside the mainloop allocation (see the generated fused_smem_guard).
+    const int64_t bytes = fp4_smem_bytes(stages, bm, bn, wm, bk, with_tsm, false);
+    if (fused && int64_t(bm) * (bn / 2 + 4) * 4 > bytes) return false;
+    return bytes > 0 && bytes <= kPpuSmemCapacity;
+}
+
+// The packed 16x16 MMA consumes 32 bytes per K step. The common checks
+// enforce complete A copy panels, 1..4 fragments per warp axis, exact MMA
+// partitions, 2..8 stages and the launch limits. SFA interleaves warp pairs.
+inline bool valid_grouped_fused_fp4_tile(int bm, int bn, int bk, int wm, int wn, int stages, bool fused) {
+    if (!valid_fp4_tile_geometry(bm, bn, bk, wm, wn, stages, fused, false)) return false;
+    // GemmSmemConfigFp4 places the scales after max(A+B, activation).
+    const int bytes = get_fused_smem_size_fp4(stages, bm, bn, bk, fused);
+    const int warps = (bm / wm) * (bn / wn);
+    const int scale_ks = bk / 32;
+    return warps > 1 && warps % 2 == 0 && scale_ks > 1 && 32 % scale_ks == 0 &&
+           bytes > 0 && bytes <= kPpuSmemCapacity;
+}
+
+// Each expert needs at most BM-1 padding slots. Keep the unrounded upper
+// bound as the FP4 token vector length so the route count survives alignment.
+inline void check_fp4_route_extent(int64_t rows, int groups) {
+    TORCH_CHECK(rows > 0 && rows <= std::numeric_limits<int>::max() / 2 &&
+                groups > 0 && groups <= (rows <= 16384 ? 1024 : 1023),
+                "invalid GroupedFused FP4 routing extent");
+}
+
+inline int fp4_route_slots(int64_t rows, int groups, int bm) {
+    check_fp4_route_extent(rows, groups);
+    TORCH_CHECK(bm >= 16 && bm <= 256, "invalid GroupedFused FP4 block height");
+    return static_cast<int>(rows) + groups * (bm - 1);
+}
+
+inline void check_fp4_route_capacity(int tokens, int groups, int bm, int64_t slots, int64_t blocks,
+                                     int64_t rows, int64_t scale_rows) {
+    TORCH_CHECK(tokens > 0 && rows % tokens == 0 && slots == fp4_route_slots(rows, groups, bm) &&
+                blocks == slots / bm && scale_rows == rows,
+                "GroupedFused FP4 output capacity must match tokens * topk");
+}
+
+inline std::optional<ConfigResult> get_fp4_lut_config(
+        int rows, int m, int n, int k, int num_groups, int num_sms, bool has_bias,
+        bool enable_act_and_quant_fusing, GemmType gemm_type, int max_block_n) {
+    check_fp4_scale_pitches(rows, n);
+    // GroupedFused accepts explicit configs or the built-in selector only.
+    if (gemm_type == GemmType::MGroupedFused) return std::nullopt;
+    // The FP4 input is packed two elements per byte. LUT keys use logical K.
+    if (gemm_type == GemmType::Normal && m > std::numeric_limits<int>::max() - 15)
+        return std::nullopt;  // Dense LUT rounds its int key to a multiple of 16.
+    auto tile = deep_gemm_lut::get_runtime_config(
+        m, n, fp4_logical_k(k), num_groups, gemm_type, deep_gemm_lut::RuntimeLutKind::FP4);
+    if (!tile) return std::nullopt;
+    auto [bm, bn, bk, wm, wn, stages] = *tile;
+    if (gemm_type == GemmType::MGroupedMasked ||
+        (gemm_type == GemmType::MGroupedNoPad && enable_act_and_quant_fusing)) {
+        if (num_sms <= 0 || bn > max_block_n ||
+            !valid_fp4_tile(bm, bn, bk, wm, wn, stages, enable_act_and_quant_fusing, has_bias || n % 2 != 0))
+            return std::nullopt;
+    }
+    if (enable_act_and_quant_fusing && !valid_fused_fp4_addressing(rows, n, bm, bn, wm, wn)) {
+        return std::nullopt;
+    }
+    return ConfigResult{num_sms, bm, bn, bk, wm, wn, stages,
+                        get_smem_config_fp4(stages, bm, bn, wm, wn, bk, n,
+                                            has_bias, enable_act_and_quant_fusing)};
+}
+
+inline ConfigResult get_builtin_fp4_config(int m, int n, int k, int num_groups, int num_sms,
+                                           bool has_bias, bool enable_act_and_quant_fusing,
+                                           GemmType gemm_type, int max_block_n, int min_block_n = 32) {
     if (gemm_type == GemmType::Normal) {
         return get_best_configs_dense_ppu1v5(m, n, k, num_groups, num_sms, has_bias, enable_act_and_quant_fusing);
     }
 
     std::vector<int> block_ms = (k > 768) ? std::vector<int>{256, 128, 64, 32, 16} : std::vector<int>{128, 64, 32, 16};
 
-    DG_HOST_ASSERT(max_block_n > 0 && (max_block_n & (max_block_n - 1)) == 0);
+    TORCH_CHECK(max_block_n >= 32 && (max_block_n & (max_block_n - 1)) == 0,
+                "max_block_n must be a power of two >= 32");
     DG_HOST_ASSERT(min_block_n > 0 && (min_block_n & (min_block_n - 1)) == 0);
     // SiluAndMulPostQuant fusing only supports block_n >= 64
     min_block_n = (enable_act_and_quant_fusing && min_block_n < 64) ? 64 : min_block_n;
@@ -467,21 +620,21 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
 
     auto fix_wave_saturate = [num_sms](int x) -> int { return x == 0 ? num_sms : x; };
 
-    auto get_num_waves = [m, n, num_groups, num_sms](int bm, int bn) -> int {
+    auto get_num_waves = [m, n, num_groups, num_sms](int bm, int bn) -> int64_t {
         if (bm == 0)
             return 0;
-        return ceil_div(ceil_div(m, bm) * ceil_div(n, bn) * num_groups, num_sms);
+        return fp4_ceil_div(fp4_tile_count(m, n, num_groups, bm, bn), num_sms);
     };
 
     auto get_last_wave_util = [m, n, num_groups, num_sms, fix_wave_saturate](int bm, int bn) -> int {
-        return fix_wave_saturate((ceil_div(m, bm) * ceil_div(n, bn) * num_groups) % num_sms);
+        return fix_wave_saturate(fp4_tile_count(m, n, num_groups, bm, bn) % num_sms);
     };
 
     auto get_block_utils = [](int dim, int bm) -> double {
         if (bm == 0)
             return 0.0;
         if (dim % bm != 0) {
-            return ((dim / double(bm)) / ((dim + bm - 1) / bm));
+            return ((dim / double(bm)) / fp4_ceil_div(dim, bm));
         } else {
             return 1.0;
         }
@@ -546,8 +699,8 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
 
         for (int block_n : block_ns_after_filter) {
             bool success = false;
-            int num_waves = get_num_waves(block_m, block_n);
-            int best_num_waves = get_num_waves(best_block_m, best_block_n);
+            const int64_t num_waves = get_num_waves(block_m, block_n);
+            const int64_t best_num_waves = get_num_waves(best_block_m, best_block_n);
             double num_utils = get_block_utils(m, block_m) * get_block_utils(n, block_n);
             double best_num_utils = get_block_utils(m, best_block_m) * get_block_utils(n, best_block_n);
 
@@ -600,7 +753,8 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
         best_block_m = best_block_m * 2;
     }
 
-    DG_HOST_ASSERT(best_block_m != 0 && best_block_n != 0);
+    TORCH_CHECK(best_block_m != 0 && best_block_n != 0,
+                "no static FP4 tile fits max_block_n=", max_block_n);
 
     // Always pick the longest one
     int block_k = 64;
@@ -620,7 +774,7 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
         }
     }
 
-    if (m < 6 && n >= 512) {
+    if (m < 6 && n >= 512 && max_block_n >= 64) {
         if (m < 2) {
             best_block_m = 16;
         } else {
@@ -630,7 +784,7 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
         block_k = 128;
     }
     // for deepseek-v4 pro tp16 gemm1 smallN
-    if (m < 2 && n < 512) {
+    if (m < 2 && n < 512 && max_block_n >= 64) {
         best_block_m = 16;
         best_block_n = 64;
         block_k = 256;
@@ -642,7 +796,7 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
                 best_block_m = 64;
                 best_block_n = 64;
                 block_k = 128;
-                if (k == 1536) {
+                if (k == 1536 && max_block_n >= 128) {
                     best_block_n = 128;
                 }
             }
@@ -655,6 +809,7 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
 
     // Specialized epilogues must retain their N bound after small-M recipes.
     best_block_n = std::max(best_block_n, min_block_n);
+    TORCH_CHECK(best_block_n <= max_block_n, "no static FP4 tile fits max_block_n=", max_block_n);
     const TileConfig& tile_config =
         (k < 128 && !(best_block_n >= 128 && best_block_m >= 128)) ? get_tile_config_smallK() : get_tile_config_normal();
 
@@ -672,7 +827,6 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
         }
     }
 
-    int num_waves = get_num_waves(best_block_m, best_block_n);
     int num_min_sms = num_sms;
     DG_HOST_ASSERT(num_min_sms <= num_sms);
 
@@ -706,21 +860,37 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
 
     int best_num_stages = 0;
     std::tuple<int, int, int> best_smem_config;
-    const int ppu_capacity = 262144;
 
     for (int num_stages : stage_candidates) {
         best_smem_config = get_smem_config_fp4(num_stages, bm_out, bn_out, warp_m, warp_n, block_k, n, has_bias, enable_act_and_quant_fusing);
-        if (std::get<0>(best_smem_config) <= ppu_capacity) {
+        if (std::get<0>(best_smem_config) <= kPpuSmemCapacity) {
             best_num_stages = num_stages;
             break;
         }
     }
 
     DG_HOST_ASSERT(std::get<0>(best_smem_config) != 0);
-    DG_HOST_ASSERT(best_num_stages != 0);
+    TORCH_CHECK(best_num_stages != 0 && bn_out <= max_block_n,
+                "no static FP4 tile fits max_block_n=", max_block_n);
 
     return std::make_tuple(std::min(num_min_sms, num_sms), bm_out, bn_out, block_k, warp_m, warp_n, best_num_stages,
                            best_smem_config);
+}
+
+ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, int num_sms,
+                              bool has_bias,
+                              bool enable_act_and_quant_fusing,
+                              GemmType gemm_type = GemmType::Normal,
+                              int max_block_n = 256, int min_block_n = 32) {
+    if (auto config = get_fp4_lut_config(total_m, m, n, k, num_groups, num_sms, has_bias,
+                                         enable_act_and_quant_fusing, gemm_type, max_block_n))
+        return *config;
+    auto builtin = get_builtin_fp4_config(m, n, k, num_groups, num_sms, has_bias,
+                                          enable_act_and_quant_fusing, gemm_type, max_block_n, min_block_n);
+    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = builtin;
+    TORCH_CHECK(!enable_act_and_quant_fusing || valid_fused_fp4_addressing(total_m, n, bm, bn, wm, wn),
+                "invalid fused FP4 output strides");
+    return builtin;
 }
 
 /// Decide whether to enable the MoE dynamic-tile kernel and which variant to use.
@@ -728,19 +898,19 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
 /// FP4DynamicTileId enumerator name -- "LargeEM", "LargeK", "LargeK_G2", "SmallEM", or
 /// "Disabled" when not enabled.
 ///
-/// NOTE: the shape lists compare against `k * 2` because `k` here counts fp4 elements while the
-/// model shapes are quoted in bf16 elements.
-inline std::pair<bool, std::string> select_moe_dynamic_tile(int n, int k, int expected_m, bool has_bias) {
+/// NOTE: the shape lists compare against `k * 2` because `k` counts packed bytes. Model shapes use logical K.
+inline std::pair<bool, std::string> select_moe_dynamic_tile(
+        int n, int k, int expected_m, bool has_bias, int max_block_n) {
     const auto extra_info = get_extra_info();
     const bool env_use_moe_dynamic_tile = extra_info.at("use_moe_dynamic_tile") != 0;
-    if (has_bias || !env_use_moe_dynamic_tile) {
+    if (has_bias || !env_use_moe_dynamic_tile || n % 2 != 0) {
         return {false, "Disabled"};
     }
 
     // qwen3.8
     static const std::vector<std::pair<int, int>> model_gemm1_shape_list = {{4096, 8192}};
     static const std::vector<std::pair<int, int>> model_gemm2_shape_list = {{8192, 2048}};
-    const std::pair<int, int> shape{n, k * 2};
+    const std::pair<int, int> shape{n, fp4_logical_k(k)};
     const auto in_list = [&shape](const std::vector<std::pair<int, int>>& list) {
         return std::find(list.begin(), list.end(), shape) != list.end();
     };
@@ -769,6 +939,11 @@ inline std::pair<bool, std::string> select_moe_dynamic_tile(int n, int k, int ex
     } else {
         dynamic_tile_id = (k <= 1024) ? "SmallEM" : "LargeK_G2";
     }
+    // LargeK also has 256-column builders even though its last builder uses 128.
+    const int widest_builder = dynamic_tile_id == "SmallEM" ? 128 : 256;
+    if (widest_builder > max_block_n) {
+        return {false, "Disabled"};
+    }
     return {true, dynamic_tile_id};
 }
 
@@ -776,8 +951,8 @@ inline std::pair<bool, std::string> select_moe_dynamic_tile(int n, int k, int ex
 /// picks its tile shape from a table indexed by kDynamicTileId, so neither the shared-storage size
 /// nor the block thread count follow from get_smem_config_fp4() or the usual
 /// (block_m/warp_m)*(block_n/warp_n)*32 formula. Values were read back from hgcc by instantiating
-/// each variant; the generated kernel pins shared_storage_size with a static_assert so a device-side
-/// change fails to compile rather than corrupting memory / launching with the wrong block shape.
+/// each variant. Static assertions in the generated kernel check both values at compile time
+/// to prevent mismatched launch shapes and shared storage sizes.
 struct DynamicTileLaunchConst {
     int shared_storage_size;  // == Fp4DeepGemmDynamicTile::SharedStorageSize
     int block_threads;        // == Fp4DeepGemmDynamicTile::MaxThreadsPerBlock (get_block_shape().x)
@@ -790,6 +965,44 @@ inline DynamicTileLaunchConst dynamic_tile_launch_const(const std::string& dynam
     if (dynamic_tile_id == "SmallEM")   return { 87264, 128};
     DG_HOST_ASSERT(false && "unknown FP4DynamicTileId");
     return {0, 0};
+}
+
+// A static configuration or a DynamicTile family. Capacity constrains scale strides, not family thresholds.
+using MaskedFP4Plan = std::variant<ConfigResult, std::string>;
+
+inline MaskedFP4Plan select_masked_fp4_plan(
+        int capacity, int expected_m, int n, int k, int num_groups, int num_sms, bool has_bias,
+        bool fused, int max_block_n, const std::optional<ConfigResult>& configs) {
+    check_fp4_scale_pitches(capacity, n);
+    constexpr auto type = GemmType::MGroupedMasked;
+    TORCH_CHECK(expected_m > 0 && n > 0 && num_groups > 0 && num_sms > 0, "invalid masked FP4 dimensions");
+    fp4_logical_k(k);
+    TORCH_CHECK(max_block_n >= (fused ? 64 : 32) && (max_block_n & (max_block_n - 1)) == 0,
+                "max_block_n must be a power of two >= 32 (>= 64 for fused FP4)");
+    if (configs) {
+        const auto& [ns, bm, bn, bk, wm, wn, stages, ignored] = *configs;
+        TORCH_CHECK(!fused || valid_fused_fp4_addressing(capacity, n, bm, bn, wm, wn),
+                    "invalid fused FP4 output strides");
+        return ConfigResult{ns, bm, bn, bk, wm, wn, stages,
+                            get_smem_config_fp4(stages, bm, bn, wm, wn, bk, n, has_bias, fused)};
+    }
+    if (auto config = get_fp4_lut_config(capacity, expected_m, n, k, num_groups, num_sms, has_bias, fused, type, max_block_n))
+        return *config;
+    const auto [dynamic, id] = select_moe_dynamic_tile(n, k, expected_m, has_bias, max_block_n);
+    if (dynamic) {
+        // Every builder in a family uses the same number of warps.
+        const int warps = dynamic_tile_launch_const(id).block_threads / 32;
+        if (!fused || valid_fused_fp4_strides(capacity, n, id == "SmallEM" ? 128 : 256, warps))
+            return id;
+    }
+    auto builtin = get_builtin_fp4_config(expected_m, n, k, num_groups, num_sms, has_bias, fused,
+                                          type, std::min(max_block_n, 256));
+    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = builtin;
+    TORCH_CHECK(valid_fp4_tile(bm, bn, bk, wm, wn, stages, fused, has_bias || n % 2 != 0),
+                "no valid static masked FP4 tile");
+    TORCH_CHECK(!fused || valid_fused_fp4_addressing(capacity, n, bm, bn, wm, wn),
+                "invalid fused FP4 output strides");
+    return builtin;
 }
 
 // fused epilogue variant

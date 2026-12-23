@@ -412,6 +412,41 @@ void fp8_gemm_tt(const std::pair<torch::Tensor, torch::Tensor>& a,
     DG_HOST_UNREACHABLE("FP8 TT layout is not supported: kernel does not support non-NT layouts due to performance concerns");
 }
 
+// get_shape narrows every dimension to int. Check the original sizes first,
+// including dimensions used only for equality checks (e.g. output capacity).
+static void check_fp4_shape(const torch::Tensor& tensor, int rank, bool allow_empty_rows = false) {
+    TORCH_CHECK(tensor.dim() == rank, "invalid FP4 tensor rank");
+    for (int i = 0; i < rank; ++i) {
+        const auto size = tensor.size(i);
+        TORCH_CHECK(size >= (allow_empty_rows && i == 0 ? 0 : 1) &&
+                    size <= std::numeric_limits<int>::max(), "invalid FP4 tensor dimension");
+    }
+}
+
+static void check_fp4_bf16_output(const torch::Tensor& d, int n, bool swizzle_b = false) {
+    // NoTsm writes pairs of BF16 values. An odd N selects scalar WithTsm stores.
+    const auto address = reinterpret_cast<uintptr_t>(d.data_ptr());
+    if (swizzle_b) {
+        TORCH_CHECK(address % 8 == 0, "swizzle_b requires 8-byte aligned output pointer");
+    } else if (n % 2 == 0) {
+        TORCH_CHECK(address % 4 == 0, "MXFP4 BF16 output requires 4-byte alignment for even N");
+    } else {
+        TORCH_CHECK(address % 2 == 0, "MXFP4 BF16 output requires 2-byte alignment for odd N");
+    }
+}
+
+static bool has_fp4_output_scales(const std::optional<torch::Tensor>& scales) {
+    return scales && scales->defined() && scales->numel() > 0;
+}
+
+static void require_mxfp4_backend() {
+    TORCH_CHECK(get_ppu_arch() == AC_PPU0015, "MXFP4 GEMM requires PPU0015 (M890P).");
+    // Changing the environment cannot replace an already initialized compiler.
+    TORCH_CHECK(!get_env<int>("DG_JIT_USE_HGRTC", 0) &&
+                dynamic_cast<HGRTCCompiler*>(compiler.operator->()) == nullptr,
+                "MXFP4 GEMM requires HGCC. Set DG_JIT_USE_HGRTC=0.");
+}
+
 void fp4_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
                  const std::pair<torch::Tensor, torch::Tensor>& b,
                  const std::optional<torch::Tensor>& bias,
@@ -423,10 +458,16 @@ void fp4_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
                  const std::string& compiled_dims,
                  const bool disable_ue8m0_cast,
                  std::optional<ConfigTuple> configs = std::nullopt) {
+    require_mxfp4_backend();
     const auto& lhs = a.first;
     const auto& lhs_scales = a.second;
     const auto& rhs = b.first;
     const auto& rhs_scales = b.second;
+    check_fp4_shape(lhs, 2, true);
+    check_fp4_shape(rhs, 2);
+    check_fp4_shape(d, 2, true);
+    deep_gemm_fp4_common::fp4_logical_k(static_cast<int>(lhs.size(-1)));
+    deep_gemm_fp4_common::check_fp4_scale_pitches(lhs.size(-2), rhs.size(-2));
     const auto major_a = get_major_type_ab(lhs);
     const auto major_b = get_major_type_ab(rhs);
     if (fp8_requires_k_major()) {
@@ -444,6 +485,7 @@ void fp4_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     DG_HOST_ASSERT(lhs.scalar_type() == torch::kUInt8);
     DG_HOST_ASSERT(rhs.scalar_type() == torch::kUInt8);
     DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
+    check_fp4_bf16_output(d, n);
     // Scales carry mxfp4 e8m0 scales: either raw uint8 (pre-preprocess) or uint16 (post-preprocess).
     DG_HOST_ASSERT(lhs_scales.scalar_type() == torch::kUInt16 || lhs_scales.scalar_type() == torch::kUInt8);
     DG_HOST_ASSERT(rhs_scales.scalar_type() == torch::kUInt16 || rhs_scales.scalar_type() == torch::kUInt8);
@@ -1311,16 +1353,22 @@ static void m_grouped_fp4_gemm_nt_nopad(const std::pair<torch::Tensor, torch::Te
                                         std::optional<ConfigTuple> configs = std::nullopt,
                                         std::optional<std::string> activation_type = std::nullopt,
                                         bool swizzle_b = false) {
+    require_mxfp4_backend();
 
     const auto& lhs = a.first;
     const auto& lhs_scales = a.second;
     const auto& rhs = b.first;
     const auto& rhs_scales = b.second;
+    check_fp4_shape(lhs, 2, true);
+    check_fp4_shape(rhs, 3);
+    check_fp4_shape(d, 2, true);
+    deep_gemm_fp4_common::fp4_logical_k(static_cast<int>(lhs.size(-1)));
+    deep_gemm_fp4_common::check_fp4_scale_pitches(lhs.size(-2), rhs.size(-2));
 
     const auto& [m, k] = get_shape<2>(lhs);
     const auto& [num_groups, n, k_] = get_shape<3>(rhs);
     const auto& [m_, n_] = get_shape<2>(d);
-    int m__ = m_indices.numel();
+    const auto m__ = m_indices.numel();
 
     DG_HOST_ASSERT(m == m_ && m_ == m__ && k == k_);
     DG_HOST_ASSERT(lhs.scalar_type() == torch::kUInt8);
@@ -1332,16 +1380,12 @@ static void m_grouped_fp4_gemm_nt_nopad(const std::pair<torch::Tensor, torch::Te
     TORCH_CHECK(d.is_contiguous(), "out must be contiguous");
     TORCH_CHECK(m_indices.is_contiguous(), "m_indices must be contiguous");
 
-    // Undefined (rather than empty) means "no fused epilogue"; the impl keys off `defined()`.
-    at::Tensor out_scale_tensor;
-    if (out_scale.has_value() && out_scale->defined()) {
-        out_scale_tensor = *out_scale;
-    }
+    const bool enable_act_and_quant_fusing = has_fp4_output_scales(out_scale);
+    at::Tensor out_scale_tensor = enable_act_and_quant_fusing ? *out_scale : at::Tensor();
 
-    // When `out_scale` is given, silu_and_mul + mxfp4 post-quant are fused into the epilogue:
+    // When `out_scale` is nonempty, silu_and_mul + mxfp4 post-quant are fused into the epilogue:
     // `d` becomes uint8 of shape (m, n / 4) and `out_scale` uint16 of shape
     // (m, ceil_div(n / 4, 32)). Unlike the masked variant both are 2-D (no group dim).
-    const bool enable_act_and_quant_fusing = out_scale_tensor.defined() && out_scale_tensor.numel() > 0;
     int sfm = 0, sfn = 0;
     if (enable_act_and_quant_fusing) {
         const int shape_n_out = n / 4;  // /2 for silu_and_mul, /2 for mxfp4 packing
@@ -1359,6 +1403,7 @@ static void m_grouped_fp4_gemm_nt_nopad(const std::pair<torch::Tensor, torch::Te
         DG_HOST_ASSERT(!activation_type.has_value());                        // only used with out_scale
         DG_HOST_ASSERT(n_ == n);
         DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
+        check_fp4_bf16_output(d, n, swizzle_b);
     }
 
     // --- Scales layout check & preprocess ---
@@ -1562,6 +1607,8 @@ void m_grouped_int8_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>&
     }
 }
 
+static bool fp4_disjoint(const torch::Tensor& output, const torch::Tensor& input);
+
 // MoE GroupedFused FP4 GEMM. The lhs scale is K-major packed uint16, while rhs_scales must use the
 // N-major layout produced by preprocess_mxfp4_scales. With out_scale, the epilogue writes packed
 // uint8 activations and per-row E8M0 scales, then this API re-strides out_scale for Gemm2's SFA read.
@@ -1576,18 +1623,23 @@ void m_grouped_fp4_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>& 
                                  std::optional<torch::Tensor> out_scale = std::nullopt,
                                  std::optional<float> swiglu_limit = std::nullopt,
                                  std::optional<std::string> activation_type = std::nullopt) {
+    require_mxfp4_backend();
 
     const auto& lhs = lhs_.first;
     const auto& lhs_scales = lhs_.second;
     const auto& rhs = rhs_.first;
     const auto& rhs_scales = rhs_.second;
+    check_fp4_shape(lhs, 2);
+    check_fp4_shape(rhs, 3);
+    check_fp4_shape(out, 2, true);
+    deep_gemm_fp4_common::fp4_logical_k(static_cast<int>(lhs.size(-1)));
+    deep_gemm_fp4_common::check_fp4_scale_pitches(lhs.size(-2), rhs.size(-2));
+    const bool enable_act_and_quant_fusing = has_fp4_output_scales(out_scale);
     const auto& [num_token, k] = get_shape<2>(lhs);
     const auto& [num_groups, n, k_] = get_shape<3>(rhs);
     const auto& [m_sum, n_out] = get_shape<2>(out);
 
     torch::Tensor out_scale_tensor;
-    const bool enable_act_and_quant_fusing =
-        out_scale.has_value() && out_scale->defined();
     const float swiglu_limit_value = swiglu_limit.value_or(0.0f);
 
     DG_HOST_ASSERT(k == k_);
@@ -1610,7 +1662,9 @@ void m_grouped_fp4_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>& 
         lhs_scales.is_contiguous(),
         "fp4 fused MoE expects an uint16 K-major (plain contiguous) SFA; "
         "do NOT call preprocess_mxfp4_scales on it");
-    DG_HOST_ASSERT(deep_gemm_fp4_common::check_mxfp4_scales_layout(rhs_scales));
+    TORCH_CHECK(rhs_scales.sizes() == std::vector<int64_t>({num_groups, n, expected_lhs_scales_k}) &&
+                    deep_gemm_fp4_common::check_mxfp4_scales_layout(rhs_scales),
+                "fp4 fused MoE expects N-major uint16 SFB [groups, N, ceil(K/64)]");
     TORCH_CHECK(
         k % 16 == 0,
         "K must be a multiple of 16, so that 16 8-bit elements can be loaded with 128b aligned "
@@ -1639,21 +1693,44 @@ void m_grouped_fp4_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>& 
     } else {
         TORCH_CHECK(
             !swiglu_limit.has_value() || swiglu_limit_value == 0.0f,
-            "swiglu_limit is only used when out_scale is not None.");
+            "swiglu_limit is only used when out_scale is nonempty.");
         TORCH_CHECK(!activation_type.has_value(),
-            "activation_type is only used when out_scale is not None.");
+            "activation_type is only used when out_scale is nonempty.");
         TORCH_CHECK(n_out == n, "n_=", n_out, ", expected ", n);
         DG_HOST_ASSERT(out.scalar_type() == torch::kBFloat16);
         TORCH_CHECK(n % 2 == 0, "n (", n, ") must be divisible by 2.");
     }
 
-    // Empty output returns before validating scheduler tensor dtypes.
-    if (m_sum == 0) return;
+    check_grouped_fused_fp4_config(configs, num_groups, n, k, m_sum, enable_act_and_quant_fusing);
+    int current_device = -1;
+    DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&current_device));
+    TORCH_CHECK(lhs.get_device() == current_device && rhs.device() == lhs.device() &&
+                lhs_scales.device() == lhs.device() && rhs_scales.device() == lhs.device() &&
+                out.device() == lhs.device() && (!enable_act_and_quant_fusing || out_scale_tensor.device() == lhs.device()),
+                "GroupedFused FP4 tensors must be on the current accelerator");
+    for (const auto* t : {&m_rows, &expert_ids_and_cumsum, &sorted_token_ids, &aligned_num_m_blocks}) {
+        TORCH_CHECK(t->scalar_type() == torch::kInt32 && t->is_contiguous() && t->device() == lhs.device(),
+                    "GroupedFused FP4 routing requires contiguous int32 on the operand device");
+    }
+    TORCH_CHECK(m_rows.dim() == 1 && m_rows.size(0) == num_groups && sorted_token_ids.dim() == 1 &&
+                aligned_num_m_blocks.dim() == 1 && aligned_num_m_blocks.numel() == 1 &&
+                expert_ids_and_cumsum.dim() == 2 && expert_ids_and_cumsum.size(1) == 4 &&
+                reinterpret_cast<uintptr_t>(expert_ids_and_cumsum.data_ptr()) % 16 == 0,
+                "invalid GroupedFused FP4 routing metadata");
+    deep_gemm_fp4_common::check_fp4_route_capacity(
+        num_token, num_groups, std::get<1>(configs), sorted_token_ids.numel(), expert_ids_and_cumsum.size(0),
+        m_sum, enable_act_and_quant_fusing ? out_scale_tensor.size(0) : m_sum);
 
-    DG_HOST_ASSERT(m_rows.scalar_type() == torch::kInt32);
-    DG_HOST_ASSERT(expert_ids_and_cumsum.scalar_type() == torch::kInt32);
-    DG_HOST_ASSERT(sorted_token_ids.scalar_type() == torch::kInt32);
-    DG_HOST_ASSERT(aligned_num_m_blocks.scalar_type() == torch::kInt32);
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(lhs.data_ptr()) % 16 == 0 &&
+                (enable_act_and_quant_fusing ? fp4_disjoint(out, out_scale_tensor)
+                                             : reinterpret_cast<uintptr_t>(out.data_ptr()) % 4 == 0),
+                "GroupedFused FP4 requires aligned A, aligned BF16 stores and disjoint outputs");
+    for (const auto* input : {&lhs, &rhs, &lhs_scales, &rhs_scales, &m_rows, &expert_ids_and_cumsum,
+                              &sorted_token_ids, &aligned_num_m_blocks}) {
+        TORCH_CHECK(fp4_disjoint(out, *input) &&
+                    (!enable_act_and_quant_fusing || fp4_disjoint(out_scale_tensor, *input)),
+                    "GroupedFused FP4 outputs must not overlap operands or routing metadata");
+    }
 
     m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
         lhs, lhs_scales, rhs, rhs_scales, out, m_rows, expert_ids_and_cumsum,
@@ -1665,12 +1742,50 @@ void m_grouped_fp4_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>& 
     }
 }
 
+// Packed K counts bytes. The preprocessor pairs two E8M0 bytes per uint16
+// and pads the last pair when the number of logical 32-element groups is odd.
+static bool valid_masked_fp4_scales(const torch::Tensor& scales, const torch::Tensor& operand) {
+    if (!scales.defined() || scales.device() != operand.device() || scales.dim() != 3 ||
+        scales.size(0) != operand.size(0) || scales.size(1) != operand.size(1))
+        return false;
+    const int64_t k = operand.size(2);
+    const int64_t pairs = ceil_div<int64_t>(k, 32);
+    if (reinterpret_cast<uintptr_t>(scales.data_ptr()) % alignof(uint16_t) != 0) return false;
+    if (scales.scalar_type() == torch::kUInt16) return scales.size(2) == pairs;
+    return scales.scalar_type() == torch::kUInt8 && scales.storage_offset() % 2 == 0 &&
+           (scales.size(2) == ceil_div<int64_t>(k, 16) || scales.size(2) == 2 * pairs);
+}
+
+static bool valid_masked_fp4_bias(const torch::Tensor& bias, const torch::Tensor& rhs) {
+    return bias.device() == rhs.device() && bias.scalar_type() == torch::kFloat32 && bias.is_contiguous() &&
+           bias.dim() == 2 && bias.size(0) == rhs.size(0) && bias.size(1) == rhs.size(1);
+}
+
+// Writable outputs are dense (including the transposed scale layout).
+// Compare byte spans, including independently imported views of the same memory.
+// For strided read-only scales, conservatively include gaps between rows.
+static bool fp4_disjoint(const torch::Tensor& output, const torch::Tensor& input) {
+    const auto out = reinterpret_cast<uintptr_t>(output.data_ptr());
+    const auto in = reinterpret_cast<uintptr_t>(input.data_ptr());
+    if (out <= in) return output.nbytes() <= in - out;
+    auto available = (out - in) / input.element_size();
+    if (available == 0) return false;
+    --available;
+    for (int i = 0; i < input.dim(); ++i) {
+        const auto stride = input.stride(i);
+        const auto steps = static_cast<uint64_t>(input.size(i) - 1);
+        if (stride < 0 || (stride && steps > available / stride)) return false;
+        available -= steps * stride;
+    }
+    return true;
+}
+
 static std::pair<int, int> m_grouped_fp4_gemm_nt_masked(const std::pair<torch::Tensor, torch::Tensor>& a,
                                                         const std::pair<torch::Tensor, torch::Tensor>& b,
                                                         const std::optional<torch::Tensor>& bias,
                                                         const torch::Tensor& d,
                                                         const torch::Tensor& masked_m,
-                                                        int expected_m,
+                                                        int64_t expected_m,
                                                         const std::optional<std::tuple<int,int,int>>& recipe,
                                                         const std::optional<std::tuple<int,int>>& recipe_a,
                                                         const std::optional<std::tuple<int,int>>& recipe_b,
@@ -1684,11 +1799,24 @@ static std::pair<int, int> m_grouped_fp4_gemm_nt_masked(const std::pair<torch::T
                                                         std::optional<ConfigTuple> configs = std::nullopt,
                                                         std::optional<std::string> activation_type = std::nullopt,
                                                         bool swizzle_b = false) {
+    require_mxfp4_backend();
+
+    TORCH_CHECK(!enable_sbo_overlap.value_or(false),
+                "m_grouped_fp4_gemm_nt_masked does not support enable_sbo_overlap");
+    TORCH_CHECK(!signal.has_value() || !signal->defined() || signal->numel() == 0,
+                "m_grouped_fp4_gemm_nt_masked does not support a nonempty signal");
 
     const auto& lhs = a.first;
     const auto& lhs_scales = a.second;
     const auto& rhs = b.first;
     const auto& rhs_scales = b.second;
+    check_fp4_shape(lhs, 3);
+    check_fp4_shape(rhs, 3);
+    check_fp4_shape(d, 3);
+    TORCH_CHECK(expected_m > 0 && expected_m <= std::numeric_limits<int>::max(),
+                "masked FP4 expected_m must fit a positive int");
+    deep_gemm_fp4_common::fp4_logical_k(static_cast<int>(lhs.size(-1)));
+    deep_gemm_fp4_common::check_fp4_scale_pitches(lhs.size(-2), rhs.size(-2));
 
     const auto major_a = get_major_type_ab(lhs);
     const auto major_b = get_major_type_ab(rhs);
@@ -1698,54 +1826,79 @@ static std::pair<int, int> m_grouped_fp4_gemm_nt_masked(const std::pair<torch::T
     const auto& [num_groups, m, k] = get_shape<3>(lhs);
     const auto& [num_groups_, n, k_] = get_shape<3>(rhs);
     const auto& [num_groups__, m_, n_] = get_shape<3>(d);
-    int num_groups___ = masked_m.numel();
-
-    DG_HOST_ASSERT(num_groups == num_groups_ && num_groups_ == num_groups__ && num_groups__ == num_groups___);
+    DG_HOST_ASSERT(num_groups == num_groups_ && num_groups_ == num_groups__);
     DG_HOST_ASSERT(m == m_ && k == k_);
-    DG_HOST_ASSERT(expected_m > 0 && m > 0 && n > 0 && k > 0 && num_groups > 0);
     DG_HOST_ASSERT(lhs.scalar_type() == torch::kUInt8);
     DG_HOST_ASSERT(rhs.scalar_type() == torch::kUInt8);
-    DG_HOST_ASSERT(masked_m.scalar_type() == torch::kInt32);
-
     TORCH_CHECK(lhs.is_contiguous(), "lhs must be contiguous");
     TORCH_CHECK(rhs.is_contiguous(), "rhs must be contiguous");
     TORCH_CHECK(d.is_contiguous(), "out must be contiguous");
-    TORCH_CHECK(masked_m.is_contiguous(), "masked_m must be contiguous");
 
-    at::Tensor signal_tensor;
-    if (signal.has_value() && signal->defined()) {
-        signal_tensor = *signal;
-    } else {
-        signal_tensor = at::empty({0}, at::TensorOptions().dtype(at::kInt).device(d.device()));
-    }
+    int current_device = -1;
+    DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&current_device));
+    TORCH_CHECK(lhs.get_device() == current_device && rhs.device() == lhs.device() &&
+                d.device() == lhs.device(), "masked FP4 operands and output must be on the current accelerator");
+    TORCH_CHECK(masked_m.dim() == 1 && masked_m.size(0) == num_groups &&
+                masked_m.scalar_type() == torch::kInt32 && masked_m.is_contiguous() &&
+                masked_m.device() == lhs.device(), "masked_m must be contiguous int32 [groups] on the operand device");
+    TORCH_CHECK(valid_masked_fp4_scales(lhs_scales, lhs), "invalid masked FP4 A scales");
+    TORCH_CHECK(valid_masked_fp4_scales(rhs_scales, rhs), "invalid masked FP4 B scales");
+    const bool has_bias = bias.has_value() && bias->defined() && bias->numel() > 0;
+    TORCH_CHECK(!has_bias || valid_masked_fp4_bias(*bias, rhs),
+                "masked FP4 bias must be contiguous float32 [groups, N] on the operand device");
 
-    // Undefined (rather than empty) means "no fused epilogue"; the impl keys off `defined()`.
-    at::Tensor out_scale_tensor;
-    if (out_scale.has_value() && out_scale->defined()) {
-        out_scale_tensor = *out_scale;
-    }
+    const bool enable_act_and_quant_fusing = has_fp4_output_scales(out_scale);
+    at::Tensor out_scale_tensor = enable_act_and_quant_fusing ? *out_scale : at::Tensor();
 
-    // When `out_scale` is given, silu_and_mul + mxfp4 post-quant are fused into the epilogue:
+    // When `out_scale` is nonempty, silu_and_mul + mxfp4 post-quant are fused into the epilogue:
     // `d` becomes uint8 of shape (num_groups, m, n / 4) and `out_scale` uint16 of shape
     // (num_groups, m, ceil_div(n / 4, 32)). Bias is not supported in that mode.
-    const bool enable_act_and_quant_fusing = out_scale_tensor.defined() && out_scale_tensor.numel() > 0;
+    if (configs) {
+        const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = *configs;
+        TORCH_CHECK(sms > 0 && sms <= device_runtime->get_num_sms(),
+                    "invalid masked FP4 CU count for configured budget");
+        TORCH_CHECK(deep_gemm_fp4_common::valid_fp4_tile(
+                        bm, bn, bk, wm, wn, stages, enable_act_and_quant_fusing, has_bias || n % 2 != 0),
+                    "invalid masked FP4 tile configuration");
+        TORCH_CHECK(bn <= max_block_n.value_or(256), "masked FP4 configs block_n exceeds max_block_n");
+        TORCH_CHECK(!enable_act_and_quant_fusing ||
+                    deep_gemm_fp4_common::valid_fused_fp4_addressing(m, n, bm, bn, wm, wn),
+                    "invalid fused FP4 output strides");
+    }
     int sfm = 0, sfn = 0;
     if (enable_act_and_quant_fusing) {
         const int shape_n_out = n / 4;  // /2 for silu_and_mul, /2 for mxfp4 packing
         sfm = m;
         sfn = ceil_div(shape_n_out, 32);
+        TORCH_CHECK(out_scale_tensor.device() == lhs.device(), "masked FP4 out_scale device mismatch");
+        DG_HOST_ASSERT(n % 64 == 0);
         DG_HOST_ASSERT(n_ == shape_n_out);
         DG_HOST_ASSERT((out_scale_tensor.sizes() == std::vector<int64_t>{num_groups, sfm, sfn}));
         DG_HOST_ASSERT(d.scalar_type() == torch::kUInt8);
         DG_HOST_ASSERT(out_scale_tensor.scalar_type() == torch::kUInt16);
         DG_HOST_ASSERT(out_scale_tensor.is_contiguous() ||
                        deep_gemm_fp4_common::check_mxfp4_scales_layout(out_scale_tensor));
-        DG_HOST_ASSERT(!(bias.has_value() && bias->defined() && bias->numel() > 0));
+        DG_HOST_ASSERT(!has_bias);
     } else {
         DG_HOST_ASSERT(!swiglu_limit.has_value() || *swiglu_limit == 0.0f);  // only used with out_scale
         DG_HOST_ASSERT(!activation_type.has_value());                        // only used with out_scale
         DG_HOST_ASSERT(n_ == n);
         DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
+        check_fp4_bf16_output(d, n, swizzle_b);
+    }
+
+    const auto check_output = [&](const torch::Tensor& output) {
+        TORCH_CHECK(fp4_disjoint(output, lhs) && fp4_disjoint(output, rhs) &&
+                    fp4_disjoint(output, lhs_scales) && fp4_disjoint(output, rhs_scales) &&
+                    fp4_disjoint(output, masked_m) && (!has_bias || fp4_disjoint(output, *bias)),
+                    "masked FP4 output overlaps an input");
+    };
+    check_output(d);
+    if (enable_act_and_quant_fusing) {
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(out_scale_tensor.data_ptr()) % alignof(uint16_t) == 0,
+                    "unaligned masked FP4 out_scale");
+        TORCH_CHECK(fp4_disjoint(d, out_scale_tensor), "masked FP4 d and out_scale overlap");
+        check_output(out_scale_tensor);
     }
 
     // --- Scales layout check & preprocess ---
@@ -1762,30 +1915,24 @@ static std::pair<int, int> m_grouped_fp4_gemm_nt_masked(const std::pair<torch::T
     }
 
     // Scale stride checks (validate post-preprocessing result)
-    DG_HOST_ASSERT(deep_gemm_fp4_common::check_mxfp4_scales_layout(lhs_scales_t));
-    DG_HOST_ASSERT(deep_gemm_fp4_common::check_mxfp4_scales_layout(rhs_scales_t));
+    DG_HOST_ASSERT(valid_masked_fp4_scales(lhs_scales_t, lhs) &&
+                   deep_gemm_fp4_common::check_mxfp4_scales_layout(lhs_scales_t));
+    DG_HOST_ASSERT(valid_masked_fp4_scales(rhs_scales_t, rhs) &&
+                   deep_gemm_fp4_common::check_mxfp4_scales_layout(rhs_scales_t));
 
     torch::Tensor bias_tensor;
-    if (bias.has_value() && bias->defined() && bias->numel() > 0) {
+    if (has_bias) {
         bias_tensor = *bias;
-        DG_HOST_ASSERT(bias_tensor.scalar_type() == torch::kFloat32);
     } else {
         bias_tensor = torch::empty({0}, torch::TensorOptions().dtype(torch::kFloat32).device(lhs.device()));
-    }
-
-    if (enable_sbo_overlap.value_or(false)) {
-        TORCH_CHECK(signal_tensor.defined(), "signal must be defined when enable_sbo_overlap is true");
-        TORCH_CHECK(signal_tensor.is_contiguous(), "signal must be contiguous");
-        TORCH_CHECK(signal_tensor.scalar_type() == torch::kInt32, "signal must be int32");
     }
 
     const auto arch_major = device_runtime->get_arch_major();
     std::pair<int, int> result;
     if (arch_major == 8) {
         result = m_grouped_gemm_fp4_fp4_bf16_nt_masked_impl(lhs, lhs_scales_t, rhs, rhs_scales_t, bias_tensor, d,
-                                                     masked_m, m, n, k, num_groups, expected_m, configs,
-                                                     max_block_n.value_or(256), enable_sbo_overlap.value_or(false),
-                                                     signal_tensor,
+                                                     masked_m, m, n, k, num_groups, static_cast<int>(expected_m), configs,
+                                                     max_block_n.value_or(256),
                                                      out_scale_tensor,
                                                      swiglu_limit.value_or(0.0f),
                                                      activation_type.value_or("silu_and_mul"),
@@ -1820,6 +1967,22 @@ MoeAlignReturn moe_align_block_size(
     DG_HOST_ASSERT(topk_ids.dtype() == torch::kInt32);
     DG_HOST_ASSERT(topk_ids.dim() == 2);
 
+    if (lhs.scalar_type() == torch::kUInt8 && rhs.scalar_type() == torch::kUInt8) {
+        require_mxfp4_backend();
+        check_fp4_shape(lhs, 2, true);
+        check_fp4_shape(rhs, 3);
+        deep_gemm_fp4_common::fp4_logical_k(static_cast<int>(lhs.size(-1)));
+        deep_gemm_fp4_common::check_fp4_scale_pitches(lhs.size(0), rhs.size(1));
+        deep_gemm_fp4_common::check_fp4_scale_pitches(topk_ids.numel(), rhs.size(1));
+        int current_device = -1;
+        DG_HGGC_RUNTIME_CHECK(hggcGetDevice(&current_device));
+        TORCH_CHECK(!perchannel_quant && lhs.size(1) == rhs.size(2) && lhs.size(1) % 16 == 0 &&
+                    rhs.size(1) % (enable_act_and_quant_fusing ? 64 : 2) == 0 &&
+                    topk_ids.size(0) == lhs.size(0) && topk_ids.is_contiguous() &&
+                    lhs.get_device() == current_device && rhs.device() == lhs.device() &&
+                    topk_ids.device() == lhs.device(), "invalid GroupedFused FP4 operands or topk_ids");
+        deep_gemm_fp4_common::check_fp4_route_extent(topk_ids.numel(), rhs.size(0));
+    }
     const bool nvfp4 = lhs.scalar_type() == torch::kFloat8_e4m3fn && rhs.scalar_type() == torch::kInt32;
     TORCH_CHECK(lhs_scale_group_size == 0 || lhs_scale_group_size == 16 ||
                     (lhs_scale_group_size > 0 && lhs_scale_group_size % 32 == 0),
@@ -2301,7 +2464,8 @@ static void register_apis(pybind11::module_& m) {
     m.def("m_grouped_fp4_gemm_nt_nopad", &m_grouped_fp4_gemm_nt_nopad,
           R"(MoE GroupedNoPad FP4 GEMM.
 
-When `out_scale` is not None, silu_and_mul + mxfp4 post-quant are fused into the epilogue:
+Omit `out_scale`, pass None or supply an empty tensor for BF16 output. Empty tensors are unchanged.
+When `out_scale` is nonempty, silu_and_mul + mxfp4 post-quant are fused into the epilogue:
 `out` must be uint8 of shape (m, n // 4) and `out_scale` uint16 of shape
 (m, ceil_div(n // 4, 32)). The gemm1 weight must have been interleaved with
 `preprocess_weights_and_scales(mode=PreprocessMode.MXFP4, fuse_activation=True)` (instead of
@@ -2316,7 +2480,7 @@ clamp order depends on `activation_type` (only used together with `out_scale`):
 
 Shape `n` must be a multiple of 64, and a bias is not supported in the fused mode.
 
-NOTE: when `out_scale` is not None, it is re-strided **in place** on return to the N-major
+NOTE: when `out_scale` is nonempty, it is re-strided **in place** on return to the N-major
 layout (1, sfm) expected by the Gemm2 SFA reader. Unlike the masked variant, both `out` and
 `out_scale` are 2-D here (no group dimension) and the re-stride is (1, sfm) rather than
 (sfm * sfn, 1, sfm). Passing an already re-strided `out_scale` back in is supported.)",
@@ -2327,7 +2491,8 @@ layout (1, sfm) expected by the Gemm2 SFA reader. Unlike the masked variant, bot
     m.def("m_grouped_fp4_gemm_nt_masked", &m_grouped_fp4_gemm_nt_masked,
           R"(MoE GroupedMasked FP4 GEMM.
 
-When `out_scale` is not None, silu_and_mul + mxfp4 post-quant are fused into the epilogue:
+Omit `out_scale`, pass None or supply an empty tensor for BF16 output. Empty tensors are unchanged.
+When `out_scale` is nonempty, silu_and_mul + mxfp4 post-quant are fused into the epilogue:
 `out` must be uint8 of shape (num_groups, m, n // 4) and `out_scale` uint16 of shape
 (num_groups, m, ceil_div(n // 4, 32)). The gemm1 weight must have been interleaved with
 `preprocess_weights_and_scales(mode=PreprocessMode.MXFP4, fuse_activation=True)` (instead of
@@ -2342,10 +2507,11 @@ clamp order depends on `activation_type` (only used together with `out_scale`):
 
 Shape `n` must be a multiple of 64, and a bias is not supported in the fused mode.
 
-NOTE: when `out_scale` is not None, it is re-strided **in place** on return to the N-major
+NOTE: when `out_scale` is nonempty, it is re-strided **in place** on return to the N-major
 layout (sfm * sfn, 1, sfm) expected by the Gemm2 SFA reader.
 
-Returns (block_m, ceil_div(n, block_n)); the SBO-overlap signal check consumes both.)",
+SBO overlap and nonempty signals are unsupported. Returns (block_m, ceil_div(n, block_n))
+for static tiles and the legacy (128, ceil_div(n, 128)) for DynamicTile.)",
           py::arg("a"), py::arg("b"), py::arg("bias"), py::arg("d"), py::arg("masked_m"),
           py::arg("expected_m"),
           py::arg("recipe") = std::nullopt, py::arg("recipe_a") = std::nullopt, py::arg("recipe_b") = std::nullopt,
@@ -2439,6 +2605,7 @@ independent of execution. See docs/api/nvfp4_w4a8.md for examples.
           py::arg("aligned_num_m_blocks"), py::arg("configs"));
     // FP4 Fused MoE GEMM
     m.def("m_grouped_fp4_gemm_nt_fused", &m_grouped_fp4_gemm_nt_fused,
+          "None or empty out_scale selects BF16. A nonempty uint16 out_scale selects fused MXFP4 output.",
           py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("m_rows"),
           py::arg("expert_ids_and_cumsum"), py::arg("sorted_token_ids"),
           py::arg("aligned_num_m_blocks"), py::arg("configs"),
@@ -2447,6 +2614,7 @@ independent of execution. See docs/api/nvfp4_w4a8.md for examples.
     // moe_align preprocessing (C++ JIT)
     m.def("moe_align_block_size", &moe_align_block_size,
           "Prepare fused routing metadata and return the matching GEMM config. "
+          "For MXFP4, pass the returned flat sorted_token_ids unchanged and allocate tokens * topk output rows. "
           "For NVFP4 prepared weights, pass the same scale granularity options as GEMM. "
           "An explicit config overrides internal tile selection.",
           py::arg("lhs"), py::arg("rhs"), py::arg("topk_ids"),
