@@ -229,10 +229,14 @@ Unlike traditional grouped GEMMs in ACTLIZE, DeepGEMM groups only the M-axis, wh
 
 For training forward passes or inference prefilling, where each expert may process a varying number of tokens, we concatenate these tokens into a single tensor, referred to as the "contiguous" layout. Note that each expert segment must be aligned to the GEMM M block size (`get_m_alignment_for_contiguous_layout()`).
 
-On M890P, `m_grouped_bf16_gemm_nt_contiguous` accepts optional BF16 `c`,
-including in-place `c=d`, with FP32 accumulation before BF16 output.
+On M890, `m_grouped_bf16_gemm_nt_contiguous` and `m_grouped_bf16_gemm_nn_contiguous`
+accept optional BF16 `c` with FP32 accumulation before BF16 output.
+C must be contiguous and match D's shape and device. C and D must be disjoint
+or exactly aliased (`c=d`). D must not overlap A, B or the grouped layout.
+
 A and D may have different row capacities as long as both cover the grouped
-rows, including per-expert padding. The GEMM leaves D's tail unchanged.
+rows, including per-expert padding. The GEMM leaves D's tail unchanged
+even with `ensure_zero_padding=True`.
 The grouped row count is `m_indices.numel()` for row IDs and `m_indices[-1]`
 with `use_psum_layout=True`. Prefix sums are device int32 exclusive expert ends.
 They must be nonnegative and nondecreasing, with repeated ends for empty experts.
@@ -240,9 +244,24 @@ Prefix sums require N and K divisible by 8. For automatic tile selection with
 `c` in the row-ID layout, align each expert's physical row span to 256 rows.
 
 For B of shape `[E, N, K]`, `m_grouped_bf16_gemm_nt_contiguous` accepts packed
-K-major strides `(N*K, K, 1)` and MN-major strides `(N*K, 1, N)`. With the same
-expert row layout, `m_grouped_bf16_gemm_nt_contiguous(dy, w.transpose(1, 2), dx, m_indices)`
-computes input gradients directly from a view of the contiguous forward weights.
+K-major strides `(N*K, K, 1)` and MN-major strides `(N*K, 1, N)`.
+
+For input gradients, `m_grouped_bf16_gemm_nn_contiguous(dy, w, dx, m_indices)`
+uses the BF16 forward weights `w[E, K, N]` with packed strides `(K*N, N, 1)`
+or `(K*N, 1, K)`. It calls
+`m_grouped_bf16_gemm_nt_contiguous(dy, w.transpose(1, 2), dx, m_indices)`
+without copying the weights. NN reads contiguous BF16 `dy[M, K]`, writes
+contiguous BF16 `dx[M, N]` in place and returns `None`. Keep the buffers alive
+until the stream finishes. On 810E, NN raises an error before dispatch.
+
+NN follows the [upstream signature at 09e7d8e](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/csrc/apis/gemm.hpp#L968-L973)
+through `epilogue`. Only `epilogue=None` is supported. As with NT, the last
+two optional arguments are `configs` and `c`.
+
+With `PPU_LIB_SHOW_PARAMS=1`, row-ID dumps record the underlying NT call.
+To replay through NN, replace the trailing period with `,layout:nn` and pass
+the result to `tests/run_deep_gemm.py --format`. Prefix-sum dumps are marked
+`replayable:0`.
 
 For more information, please refer to the `m_grouped_gemm_fp8_fp8_bf16_nt_contiguous` function documentation.
 

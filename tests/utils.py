@@ -2441,8 +2441,14 @@ def _test_k_grouped_bf16(args, *, nopad):
 _GROUPED_BF16_MODES = ("alias", "alias", "separate")
 
 
+def _grouped_bf16_entry(nn, b_nt):
+    if nn:
+        return deep_gemm.m_grouped_bf16_gemm_nn_contiguous, b_nt.transpose(1, 2)
+    return deep_gemm.m_grouped_bf16_gemm_nt_contiguous, b_nt
+
+
 def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0, d_offset=0,
-                           check=True, device="cpu", benchmark=False, compact=False, transpose_b=False):
+                           check=True, device="cpu", benchmark=False, compact=False, transpose_b=False, nn=False):
     alignment = 1 if compact else get_m_alignment_for_contiguous_layout()
     m = sum(round_up(length, alignment) for length in lengths)
     rng = torch.Generator(device=device).manual_seed(103)
@@ -2478,7 +2484,7 @@ def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0, d_
     c, d = c_store[16 + c_offset:-16].view(m, n), d_store[16 + d_offset:-16].view(m, n)
     c.copy_(initial)
     d.copy_(initial)
-    op = deep_gemm.m_grouped_bf16_gemm_nt_contiguous
+    op, b = _grouped_bf16_entry(nn, b)
     if check:
         valid = ids >= 0
         expected = initial_valid = initial[valid]
@@ -2501,14 +2507,17 @@ def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0, d_
         for storage, first in ((d_store, 16 + d_offset), (c_store, 16 + c_offset)):
             assert (storage[:first] == -117).all() and (storage[-16:] == -117).all()
         if transpose_b and not compact:
-            bad = torch.empty((len(lengths), k, n + 8), device="cuda", dtype=b.dtype)[..., :n].transpose(1, 2)
-            _reject_grouped_bf16(d, a, bad, d, layout, message="packed K-major or packed MN-major")
+            bad = torch.empty((len(lengths), k, n + 8), device="cuda", dtype=b.dtype)[..., :n]
+            _reject_grouped_bf16(d, a, bad if nn else bad.transpose(1, 2), d, layout, op=op,
+                                 message="packed K-major or packed MN-major")
 
 
-def _reject_grouped_bf16(d, /, *args, error=RuntimeError, message=None, **kwargs):
+def _reject_grouped_bf16(d, /, *args, op=None, error=RuntimeError, message=None, **kwargs):
+    if op is None:
+        op = deep_gemm.m_grouped_bf16_gemm_nt_contiguous
     original = d.clone()
     try:
-        deep_gemm.m_grouped_bf16_gemm_nt_contiguous(*args, **kwargs)
+        op(*args, **kwargs)
     except error as exc:
         if message is not None:
             assert message in str(exc), str(exc)
@@ -2517,13 +2526,13 @@ def _reject_grouped_bf16(d, /, *args, error=RuntimeError, message=None, **kwargs
         raise AssertionError("Invalid grouped BF16 arguments were accepted")
 
 
-def _check_grouped_bf16_graph(a, b, d, ends, replays):
-    op = functools.partial(deep_gemm.m_grouped_bf16_gemm_nt_contiguous, a, b, d, ends, use_psum_layout=True)
-    op()
+def _check_grouped_bf16_graph(op, a, b, d, ends, replays):
+    run = functools.partial(op, a, b, d, ends, use_psum_layout=True)
+    run()
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        op()
+        run()
     for offsets in replays:
         ends.copy_(ends.new_tensor(offsets))
         d.fill_(-117)
@@ -2535,7 +2544,7 @@ def _check_grouped_bf16_graph(a, b, d, ends, replays):
         assert (d[start:] == -117).all()
 
 
-def _check_grouped_bf16_layout(args, lengths, configs, check):
+def _check_grouped_bf16_layout(args, lengths, configs, check, nn):
     m, n, k = (args[key] for key in ("m", "n", "k"))
     a_rows, d_rows = (args[key] for key in ("a_rows", "d_rows"))
     padding = args.get("leading_padding", 0)
@@ -2546,14 +2555,13 @@ def _check_grouped_bf16_layout(args, lengths, configs, check):
     counts = torch.tensor(lengths, device="cuda", dtype=torch.int32)
     experts = torch.arange(len(lengths), device="cuda", dtype=torch.int32)
     weights.mul_((experts + 1)[:, None, None])
-    b = weights.transpose(1, 2)
+    op, b = _grouped_bf16_entry(nn, weights.transpose(1, 2))
     packed = b.contiguous()
     ids = torch.repeat_interleave(experts, counts, output_size=m - padding)
     ids = torch.cat((ids.new_full((padding,), -1), ids))
     ends = counts.cumsum(0, dtype=torch.int32)
     d = torch.empty((d_rows, n), device="cuda", dtype=torch.bfloat16)
 
-    op = deep_gemm.m_grouped_bf16_gemm_nt_contiguous
     modes = (args.get("accumulate", "none"),) if padding or "accumulate" in args else ("none", "alias")
     layouts = (False,) if padding or n % 8 or k % 8 else (False, True)
     for compact in layouts:
@@ -2572,12 +2580,12 @@ def _check_grouped_bf16_layout(args, lengths, configs, check):
 
     if check and not padding:
         too_many = ids.new_zeros(min(a_rows, d_rows) + 1)
-        _reject_grouped_bf16(d, a, b, d, too_many, message="m_indices row count must fit in A and D")
+        _reject_grouped_bf16(d, a, b, d, too_many, op=op, message="m_indices row count must fit in A and D")
         d.fill_(-117)
         op(a, b, d, ids[:0])
         assert (d == -117).all()
         if "graph_ends" in args:
-            _check_grouped_bf16_graph(a, packed, d, ends, args["graph_ends"])
+            _check_grouped_bf16_graph(op, a, packed, d, ends, args["graph_ends"])
 
 
 def _check_grouped_bf16_interface(m, n, k, configs):
@@ -2596,13 +2604,34 @@ def _check_grouped_bf16_interface(m, n, k, configs):
                          message="out overlaps a grouped GEMM input")
     _reject_grouped_bf16(d, a=a, b=b, d=d, grouped_layout=ids, error=TypeError)
 
+    nn = deep_gemm.m_grouped_bf16_gemm_nn_contiguous
+    w = b.transpose(1, 2)
+    nn(a=a, b=w, d=d, grouped_layout=ids, epilogue=None)
+    assert (d == k).all()
+    nn(a, w, d, ids, "nk", False, True, None, configs=configs, c=d)
+    assert (d == 2 * k).all()
+    _reject_grouped_bf16(d, a, w[:, :-1], d, ids, op=nn)
+    _reject_grouped_bf16(d, a, w, d, ids.long(), op=nn)
+    _reject_grouped_bf16(d, a, w, d, ids, op=nn, epilogue=object(), error=TypeError)
 
-def _run_grouped_bf16_bad_ends(m, out_m, n, k, ends):
+    with torch.inference_mode():
+        x, weight, rows = a.clone(), w.contiguous(), ids.clone()
+        c = torch.full_like(d, 3)
+        out = torch.full_like(d, -117)
+        nn(x, weight, out, rows, c=c)
+        assert (out == k + 3).all() and (c == 3).all()
+        nn(x, weight, out, rows, c=out)
+        assert (out == 2 * k + 3).all()
+        nn(x, weight, out, rows[:0], c=c)
+        assert (out == 2 * k + 3).all()
+
+
+def _run_grouped_bf16_bad_ends(m, out_m, n, k, ends, nn):
     a = torch.ones((m, k), device="cuda", dtype=torch.bfloat16)
     b = torch.ones((len(ends), n, k), device="cuda", dtype=torch.bfloat16)
     d = torch.empty((out_m, n), device="cuda", dtype=torch.bfloat16)
     valid = torch.full((len(ends),), min(m, out_m), device="cuda", dtype=torch.int32)
-    op = deep_gemm.m_grouped_bf16_gemm_nt_contiguous
+    op, b = _grouped_bf16_entry(nn, b)
     op(a, b, d, valid, use_psum_layout=True)
     torch.cuda.synchronize()
     print("valid compact layout passed", flush=True)
@@ -2610,7 +2639,7 @@ def _run_grouped_bf16_bad_ends(m, out_m, n, k, ends):
     torch.cuda.synchronize()
 
 
-def _check_grouped_bf16_bad_ends(lengths, n, k):
+def _check_grouped_bf16_bad_ends(lengths, n, k, nn):
     import json
     import sys
 
@@ -2619,7 +2648,8 @@ def _check_grouped_bf16_bad_ends(lengths, n, k):
     b = torch.ones((len(lengths), n, k), device="cuda", dtype=torch.bfloat16)
     d = torch.full((m, n), -117, device="cuda", dtype=torch.bfloat16)
     ends = torch.tensor(lengths, device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
-    _reject_grouped_bf16(d, a, b, d, ends.long(), use_psum_layout=True)
+    op, b = _grouped_bf16_entry(nn, b)
+    _reject_grouped_bf16(d, a, b, d, ends.long(), op=op, use_psum_layout=True)
 
     # A device assert can invalidate the CUDA context, so run each bad offset in a child.
     child = ("import json, sys; sys.path[:] = json.loads(sys.argv[1]); "
@@ -2627,16 +2657,31 @@ def _check_grouped_bf16_bad_ends(lengths, n, k):
     offsets = [sum(lengths[:i + 1]) for i in range(len(lengths))]
     offsets[-1] += 1
     for a_rows, d_rows in ((m, m + 2), (m + 2, m)):
-        spec = json.dumps((a_rows, d_rows, n, k, offsets))
+        spec = json.dumps((a_rows, d_rows, n, k, offsets, nn))
         proc = subprocess.run([sys.executable, "-c", child, json.dumps(sys.path), spec], capture_output=True, text=True)
         output = proc.stdout + proc.stderr
         rejected = "cu_seqlens must" in output or "device-side assert" in output
         assert proc.returncode != 0 and "valid compact layout passed" in proc.stdout and rejected, output
 
 
+def _check_grouped_bf16_810e(m, n, k):
+    a = torch.ones((m, k), device="cuda", dtype=torch.bfloat16)
+    b = torch.ones((1, n, k), device="cuda", dtype=torch.bfloat16)
+    d = torch.zeros((m, n), device="cuda", dtype=torch.bfloat16)
+    ids = torch.zeros(m, device="cuda", dtype=torch.int32)
+    deep_gemm.m_grouped_bf16_gemm_nt_contiguous(a, b, d, ids)
+    assert (d == k).all()
+    # Reject even when the NN wrapper would turn the view back into packed NT.
+    w = b.transpose(1, 2)
+    for rhs in (w, w.contiguous()):
+        _reject_grouped_bf16(d, a, rhs, d, ids, op=deep_gemm.m_grouped_bf16_gemm_nn_contiguous,
+                             message="require PPU1.5")
+
+
 def _run_grouped_bf16_case(args):
     accumulation = args.get("accumulate", "none")
-    b_layout = args.get("b_layout", "k_major")
+    nn = args.get("layout") == "nn"
+    b_layout = args.get("b_layout", "mn_major" if nn else "k_major")
     regression = args.get("bf16_regression")
     part = args.get("regression_part")
     check = get_acc_check() and not os.environ.get("HGGC_WARM_UP") and deep_gemm.get_compile_mode() != 1
@@ -2649,15 +2694,19 @@ def _run_grouped_bf16_case(args):
     configs = (*args["configs"], (0, 0, 0)) if "configs" in args else None
     if regression and (len(lengths) != args["groups"] or sum(lengths) + args.get("leading_padding", 0) != args["m"]):
         raise ValueError("Grouped BF16 distribution and leading padding must match groups and m")
+    if regression == "nn_unsupported" and get_arch_version() == 80:
+        if check:
+            _check_grouped_bf16_810e(args["m"], n, k)
+        return
     if regression == "layout" and "a_rows" in args:
-        return _check_grouped_bf16_layout(args, lengths, configs, check)
+        return _check_grouped_bf16_layout(args, lengths, configs, check, nn)
     if (regression, part) == ("accumulation", "interface"):
         if check:
             _check_grouped_bf16_interface(args["m"], n, k, configs)
         return
     if (regression, part) == ("accumulation", "invalid_ends"):
         if check:
-            _check_grouped_bf16_bad_ends(lengths, n, k)
+            _check_grouped_bf16_bad_ends(lengths, n, k, nn)
         return
     if part is not None or regression not in (None, "accumulation", "layout"):
         raise ValueError(f"Unknown grouped BF16 regression {regression}, part {part}")
@@ -2666,12 +2715,12 @@ def _run_grouped_bf16_case(args):
     device = "cpu" if regression or (check and get_ref_backend() == "host") else "cuda"
     _exercise_grouped_bf16(lengths, n, k, modes, configs=configs, c_offset=args.get("c_offset", 0),
                            d_offset=args.get("d_offset", 0), check=check, device=device, benchmark=get_benchmark() and not regression,
-                           compact=bool(args.get("use_psum_layout")), transpose_b=b_layout == "mn_major")
+                           compact=bool(args.get("use_psum_layout")), transpose_b=b_layout == "mn_major", nn=nn)
 
 
 def test_m_grouped_gemm_contiguous(args) -> None:
     if ("b_layout" in args or args.get("bf16_regression") or args.get("accumulate", "none") != "none"
-            or args.get("use_psum_layout")):
+            or args.get("use_psum_layout") or args.get("layout") == "nn"):
         return _run_grouped_bf16_case(args)
 
     print('Testing grouped contiguous GEMM:')

@@ -1211,6 +1211,19 @@ void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& lhs, const torch::Te
     }
 }
 
+void m_grouped_bf16_gemm_nn_contiguous(const torch::Tensor& a, const torch::Tensor& b,
+                                       const torch::Tensor& d, const torch::Tensor& grouped_layout,
+                                       const std::string& compiled_dims, const bool& use_psum_layout,
+                                       const bool& ensure_zero_padding,
+                                       const std::shared_ptr<EpilogueClass>& epilogue_class,
+                                       std::optional<ConfigTuple> configs = std::nullopt,
+                                       const std::optional<torch::Tensor>& c = std::nullopt) {
+    require_bf16_transpose_support(get_ppu_arch());
+    TORCH_CHECK(!epilogue_class, "Custom epilogues are not supported for M-grouped BF16 NN");
+    m_grouped_bf16_gemm_nt_contiguous(a, b.transpose(1, 2), d, grouped_layout, compiled_dims,
+                                      use_psum_layout, ensure_zero_padding, std::nullopt, configs, c);
+}
+
 std::pair<int, int> m_grouped_bf16_gemm_nt_masked(const torch::Tensor& lhs, const torch::Tensor& rhs,
                                                   const torch::Tensor& out, const torch::Tensor& masked_m,
                                                   int expected_m, const std::string& compiled_dims,
@@ -2219,6 +2232,12 @@ static void register_apis(pybind11::module_& m) {
           "Optionally add BF16 C to the FP32 product before writing BF16 out. C may alias out exactly. "
           "With use_psum_layout=True, m_indices is int32[G] of compact exclusive expert end offsets; "
           "adjacent equal offsets are empty experts.");
+    m.def("m_grouped_bf16_gemm_nn_contiguous", &m_grouped_bf16_gemm_nn_contiguous,
+          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"),
+          py::arg("compiled_dims") = "nk", py::arg("use_psum_layout") = false,
+          py::arg("ensure_zero_padding") = true, py::arg("epilogue") = nullptr,
+          py::arg("configs") = std::nullopt, py::arg("c") = std::nullopt,
+          "Compute grouped A @ B with B shaped [G, K, N] and optional BF16 C. C may alias D exactly.");
     m.def("m_grouped_bf16_gemm_nt_masked", &m_grouped_bf16_gemm_nt_masked, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("masked_m"), py::arg("expected_m"), py::arg("compiled_dims") = "nk",
           py::arg("max_block_n") = 256, py::arg("enable_sbo_overlap") = false, py::arg("signal") = std::nullopt,
