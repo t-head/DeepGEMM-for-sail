@@ -182,3 +182,17 @@ per round and alternating capacity order.
 
 HGRTC compile-and-run also passed for BF16 overwrite and FP32 accumulation at
 K=17, M=N=128, with precompiled headers enabled and disabled.
+
+### Follow-up for the PR #260 review
+
+All no-pad output modes now use one host dispatcher and one argument setup.
+The standard check-in cases cover BF16 output guards and graph replay.
+Focused checks cover the pointer table, invalid API arguments, and the packed
+capacity boundary. All 14 no-pad check-in cases passed on M890P.
+
+Compared with `abacbd9`, all eight matched JIT configurations had identical
+native instructions and register and stack usage. In an ABBA run over eight
+captures, BF16 overwrite latency moved by −0.42% to +1.07%, packed FP32 by
+−0.07% to +1.27%, and indirect FP32 by −0.50% to +0.21%. A reverse-order
+repeat on the two Qwen FC2 captures put all six comparisons within 0.48%.
+The measurements used complete-output CUDA Graph replays.
