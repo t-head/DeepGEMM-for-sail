@@ -1,57 +1,84 @@
-# Host APIs, bindings, JIT infrastructure, heuristics, and kernel launchers.
+# Host APIs, JIT infrastructure, heuristics, and kernel launchers.
 /csrc/ @fendrew
 
-# Device kernels are assigned by operator. The last matching rule wins.
-# Dense GEMM and GEMV.
-/deep_gemm/include/deep_gemm/impls/ppu*_bf16_gemm_cutlass3.cuh @Yefeng-Li
-/deep_gemm/include/deep_gemm/impls/ppu*_bf16_gemm_cute_free.cuh @Yefeng-Li
-/deep_gemm/include/deep_gemm/impls/ppu*_fp32_gemm.cuh @fangshoujia
-/deep_gemm/include/deep_gemm/impls/ppu*_gemv_dense.cuh @fangshoujia
-/deep_gemm/include/deep_gemm/impls/ppu*_gemvt.cuh @fangshoujia
+# Match device operators across implementation, scheduler, layout and epilogue
+# directories. More specific rules come last and override generic GEMM rules.
+
+# Dense GEMM and fused variants.
+/deep_gemm/include/deep_gemm/**/*dense_fused*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*densegemm_scheduler*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*bf16*gemm*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*bf16_bias*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*bf16_buffered*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*bf16_swiglu*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*bf16_linear*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/epilogue/**/*bf16_scalar*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/epilogue/**/*m_grouped_bf16*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*fp8*gemm*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*fp8_dense*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*fp8_bias*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*fp8_segmented*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/experimental/**/segmented_*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*int8*gemm*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*fp4*gemm*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/**/*fp32*gemm*.cuh @fangshoujia
+/deep_gemm/include/deep_gemm/**/*bf16xfp32*gemm*.cuh @tangjian-spkey
 /deep_gemm/include/deep_gemm/cute_free/kernel/gemm.cuh @Yefeng-Li
-/deep_gemm/include/deep_gemm/impls/ppu*_bf16xfp32_gemm_cute_free.cuh @tangjian-spkey
-/deep_gemm/include/deep_gemm/cute_free/kernel/gemm_bf16xfp32.cuh @tangjian-spkey
+/deep_gemm/include/deep_gemm/cute_free/kernel/gemm_v*.cuh @Yefeng-Li
+/deep_gemm/include/deep_gemm/cute_free/kernel/gemm_bf16xfp32*.cuh @tangjian-spkey
 
-# Grouped BF16.
-/deep_gemm/include/deep_gemm/impls/*k_grouped_bf16*gemm.cuh @chenchu-zs
-/deep_gemm/include/deep_gemm/impls/k_grouped_bf16_nopad_epilogue.cuh @chenchu-zs
+# K-grouped BF16 and weight gradients.
+/deep_gemm/include/deep_gemm/**/*k_grouped_bf16*.cuh @chenchu-zs
+/deep_gemm/include/deep_gemm/**/*bf16_compact_wgrad*.cuh @chenchu-zs
+/deep_gemm/include/deep_gemm/scheduler/**/*k_grouped*scheduler*.cuh @chenchu-zs
+/deep_gemm/include/deep_gemm/layout/**/*k_grouped_layout*.cuh @chenchu-zs
 
-# Quantized GEMM and fused activation.
-/deep_gemm/include/deep_gemm/impls/ppu*_fp8_gemm.cuh @Yefeng-Li
-/deep_gemm/include/deep_gemm/impls/fp8_dense_cute_free.cuh @Yefeng-Li
-/deep_gemm/include/deep_gemm/impls/ppu*_int8_*gemm_cutlass3*.cuh @Yefeng-Li
-/deep_gemm/include/deep_gemm/impls/ppu0015_int8_densegemm_cutlass3.cuh @Yefeng-Li
-/deep_gemm/include/deep_gemm/impls/ppu*_fp4_gemm_cutlass3*.cuh @Yefeng-Li
-/deep_gemm/include/deep_gemm/impls/ppu*_fused_moe_fp4_gemm.cuh @fuyuusuke
-/deep_gemm/include/deep_gemm/impls/ppu*_a8w4_int8_gemm*.cuh @Yao-Yanlong
-/deep_gemm/include/deep_gemm/impls/ppu*_w4a16_gemm_cutlass3.cuh @Yao-Yanlong
-/deep_gemm/include/deep_gemm/impls/ppu*_w4a8*gemm.cuh @Yao-Yanlong
-/deep_gemm/include/deep_gemm/impls/ppu0015_nvfp4_w4a8_gemm.cuh @Yao-Yanlong
-/deep_gemm/include/deep_gemm/impls/ppu*_w4fa8_gemm.cuh @Yao-Yanlong
-/deep_gemm/include/deep_gemm/impls/ppu*_w4fa16_gemm.cuh @Yao-Yanlong
-/deep_gemm/include/deep_gemm/impls/ppu*_nvfp4_decode.cuh @Yao-Yanlong
-/deep_gemm/include/deep_gemm/impls/activation_quant.cuh @Yao-Yanlong
+# Quantization, GEMV, and attention.
+/deep_gemm/include/deep_gemm/**/*a8w4*gemm*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*w4a16*gemm*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*w4a8*gemm*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*w4fa8*gemm*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*w4fa16*gemm*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*w4_bf16_store*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*nvfp4*gemm*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*nvfp4_decode*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/impls/**/*activation_quant*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*gemv*.cuh @fangshoujia
+/deep_gemm/include/deep_gemm/**/*mqa_logits*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*wv_o_*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*qkv_lora*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*qkv_projection*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*fp8_q_b_*.cuh @Yao-Yanlong
 
-# Attention and MQA indexer.
-/deep_gemm/include/deep_gemm/impls/*mqa_logits.cuh @Yao-Yanlong
+# Fused MoE and Einsum.
+/deep_gemm/include/deep_gemm/**/*fused_moe*gemm*.cuh @chenchu-zs
+/deep_gemm/include/deep_gemm/**/*fused_moe*fp4*gemm*.cuh @fuyuusuke
+/deep_gemm/include/deep_gemm/**/*einsum*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/**/*fused_permute*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/impls/**/*batch_column_stripe*.cuh @tieshengyao
 
-# Fused MoE, distributed MegaMoE, and MegaGate.
-/deep_gemm/include/deep_gemm/impls/ppu*_fused_moe_gemm*.cuh @chenchu-zs
-/deep_gemm/include/deep_gemm/impls/ppu*_*_mega_moe.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/ppu*_*_mega_moe_*dispatch*.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/ppu*_fp8_fp8_mega_moe_blockwise.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/ppu*_fp8_channelwise_mega_moe_gemm1_mma.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/mega_moe_dispatch.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/ppu*_mega_moe_copy.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/ppu*_mega_moe_sync.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/ppu0010_mega_moe_pre_dispatch.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/ppu*_mega_moe_combine.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/ppu*_mega_moe_transport.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/ppu*_int8_int8_mega_moe.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/*gemm*scatter.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/ppu*_bf16_mega_gate.cuh @tieshengyao
+# MegaMoE and MegaGate. Training kernels can carry the operator name
+# only in the parent directory, e.g. mega_moe_training/fp8_inline_source.cuh.
+/deep_gemm/include/deep_gemm/**/*gemm*scatter*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/**/*mega_gate*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/**/*mega_gate*/**/*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/**/*mega_moe*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/**/*megamoe*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/**/*mega_moe*/**/*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/**/*megamoe*/**/*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/**/*routed_moe*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/layout/**/*dispatch_layout*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/impls/**/*fp8_blockwise_moe_utils*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/epilogue/**/*int8_gated_epilogue*.cuh @tieshengyao
 
-# Einsum, HyperConnection, and Mega-mHC.
-/deep_gemm/include/deep_gemm/impls/ppu*_fused_permute.cuh @tieshengyao
-/deep_gemm/include/deep_gemm/impls/ppu*_tf32_hc_prenorm_gemm.cuh @MingshuaiLi27
-/deep_gemm/include/deep_gemm/impls/ppu*_mega_mhc*.cuh @MingshuaiLi27
+# HyperConnection and Mega-mHC.
+/deep_gemm/include/deep_gemm/**/*hc_prenorm*gemm*.cuh @MingshuaiLi27
+/deep_gemm/include/deep_gemm/**/*mega_hc*.cuh @MingshuaiLi27
+/deep_gemm/include/deep_gemm/**/*mega_mhc*.cuh @MingshuaiLi27
+
+# Common headers are unassigned unless an operator owns them explicitly.
+/deep_gemm/include/deep_gemm/common/
+/deep_gemm/include/deep_gemm/**/*mega_moe_io*.cuh @tieshengyao
+/deep_gemm/include/deep_gemm/**/*mqa_logits_types*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*mqa_logits_utils*.cuh @Yao-Yanlong
+/deep_gemm/include/deep_gemm/**/*mqa_logits_layout*.cuh @Yao-Yanlong
