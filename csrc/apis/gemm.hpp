@@ -1124,23 +1124,29 @@ static void k_grouped_bf16_gemm_tn_nopad(
     const int k_capacity = std::min(a.size(0), b.size(0));
     // Zero capacity only consumes C and the device offsets.
     const bool resolve_operands = k_capacity > 0 && (a.is_neg() || b.is_neg());
-    const bool packed_accumulate = !bf16_overwrite && !d_ptrs && c->data_ptr() == d.data_ptr() &&
-        !c->is_neg() && dst % 128 == 0 && d.numel() <= max_size &&
-        use_k_grouped_nopad_packed_wgrad(m, n, num_groups, k_capacity);
-    if (bf16_overwrite || d_ptrs || packed_accumulate) {
-        k_grouped_bf16_nopad_wgrad_impl(resolve_operands ? a.resolve_neg() : a,
-                                     resolve_operands ? b.resolve_neg() : b, d,
-                                     grouped_layout.resolve_neg(), num_groups, m, n, k_capacity,
-                                     d_ptrs ? &*d_ptrs : nullptr, packed_accumulate);
+    auto mode = KGroupedNopadMode::DefaultFP32;
+    if (d_ptrs) {
+        mode = KGroupedNopadMode::IndirectFP32;
+    } else if (bf16_overwrite) {
+        mode = KGroupedNopadMode::BF16Overwrite;
+    } else if (c->data_ptr() == d.data_ptr() && !c->is_neg() && dst % 128 == 0 && d.numel() <= max_size &&
+               use_k_grouped_nopad_packed_wgrad(m, n, num_groups, k_capacity)) {
+        mode = KGroupedNopadMode::PackedFP32;
+    }
+
+    if (c && c->is_neg()) {
+        const auto resolved_c = c->resolve_neg();
+        k_grouped_bf16_gemm_tn_nopad_impl(resolve_operands ? a.resolve_neg() : a,
+            resolve_operands ? b.resolve_neg() : b, d, grouped_layout.resolve_neg(), resolved_c.data_ptr(), mode);
         return;
     }
-    if (resolve_operands || c->is_neg() || grouped_layout.is_neg()) {
-        k_grouped_bf16_gemm_tn_nopad_impl(
-            resolve_operands ? a.resolve_neg() : a, resolve_operands ? b.resolve_neg() : b,
-            c->resolve_neg(), d, m, n, k_capacity, grouped_layout.resolve_neg());
+    const auto* source = d_ptrs ? d_ptrs->data_ptr<int64_t>() : c ? c->data_ptr() : nullptr;
+    if (resolve_operands || grouped_layout.is_neg()) {
+        k_grouped_bf16_gemm_tn_nopad_impl(resolve_operands ? a.resolve_neg() : a,
+            resolve_operands ? b.resolve_neg() : b, d, grouped_layout.resolve_neg(), source, mode);
         return;
     }
-    k_grouped_bf16_gemm_tn_nopad_impl(a, b, *c, d, m, n, k_capacity, grouped_layout);
+    k_grouped_bf16_gemm_tn_nopad_impl(a, b, d, grouped_layout, source, mode);
 }
 
 void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& lhs, const torch::Tensor& rhs,

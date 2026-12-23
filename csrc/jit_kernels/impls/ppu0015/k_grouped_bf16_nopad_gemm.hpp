@@ -156,12 +156,49 @@ static void launch_profiled_k_grouped_nopad(const std::shared_ptr<KernelRuntime>
 }
 
 static void k_grouped_bf16_gemm_tn_nopad_impl(
-    const torch::Tensor& a, const torch::Tensor& b,
-    const torch::Tensor& c, const torch::Tensor& d,
-    int m, int n, int k_capacity, const torch::Tensor& grouped_layout) {
-    const auto num_groups = static_cast<int>(d.size(0));
-    const bool separate_c = c.data_ptr() != d.data_ptr();
+    const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
+    const torch::Tensor& grouped_layout, const void* source, KGroupedNopadMode mode) {
+    const int num_groups = d.size(0), m = d.size(1), n = d.size(2);
+    const int k_capacity = std::min(a.size(0), b.size(0));
     const int sms = get_num_sms();
+    const bool indirect = mode == KGroupedNopadMode::IndirectFP32;
+    Bf16KGroupedNopadRuntime::Args args{
+        .kernel_params = {
+            .a_ptr = a.data_ptr(),
+            .b_ptr = b.data_ptr(),
+            .c_ptr = indirect ? nullptr : d.data_ptr(),
+            .grouped_layout = grouped_layout.data_ptr<int32_t>(),
+            .source_c_ptr = source,
+            .k_capacity = k_capacity,
+            .shape_m = m,
+            .shape_n = n,
+            .num_groups = num_groups,
+        },
+    };
+
+    if (mode != KGroupedNopadMode::DefaultFP32) {
+        const auto tile = select_k_grouped_nopad_wgrad_tile(m, n, indirect, mode == KGroupedNopadMode::PackedFP32);
+        const int warps = (tile.m / 64) * (tile.n / 64);
+        const int ring_bytes = tile.stages * (tile.m + tile.n) * tile.k * sizeof(uint16_t);
+        const int scratch_bytes = warps * 8 * 72 * sizeof(float);
+        const int smem = ceil_div(ring_bytes, 1024) * 1024 + ceil_div(scratch_bytes, 1024) * 1024;
+        args.launch_info = {.block_m = tile.m, .block_n = tile.n, .block_k = tile.k,
+                            .num_stages = tile.stages, .mode = mode, .ctas_per_cu = tile.ctas_per_cu};
+        args.launch_args = {dim3(sms * tile.ctas_per_cu), dim3(32 * warps), smem};
+        const auto runtime = compiler->build_cached<Bf16KGroupedNopadRuntime>(
+            Bf16KGroupedNopadRuntime::kWgradKernelName, args);
+        if (is_compile_only()) return;
+        launch_profiled_k_grouped_nopad(runtime, args, a.size(0), b.size(0), grouped_layout);
+        if (get_env<int>("show_log")) {
+            std::printf("[KGroupedNopad_BF16_Wgrad:] groups:%d, m:%d, n:%d, capacity:%d, fp32_accumulate:%d\n",
+                        num_groups, m, n, k_capacity, mode != KGroupedNopadMode::BF16Overwrite);
+            std::printf("ThreadblockShape[%d, %d, %d], num_stages:%d, CTAs:%u, dynamic_smem_bytes:%d\n",
+                        tile.m, tile.n, tile.k, tile.stages, args.launch_args.grid_dim.x, smem);
+        }
+        return;
+    }
+
+    const bool separate_c = source != d.data_ptr();
     auto config = [&] {
         if (m <= 256 && n <= 256 && num_groups <= 32) {
             using Config = decltype(deep_gemm_bf16_common::get_k_grouped_device_configs(m, n, num_groups, sms));
@@ -241,23 +278,10 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
     const int smem_size = static_cast<int>(gemm_smem_total_size(
         2, num_stages, block_m, block_n, block_k));
 
-    auto args = Bf16KGroupedNopadRuntime::Args{
-        .launch_info = {m, n, num_groups, block_m, block_n, block_k,
+    args.launch_info = {m, n, num_groups, block_m, block_n, block_k,
                         warp_m, warp_n, num_stages, swizzle_m,
-                        separate_c, one_tile, virtual_tail, packed_planes, rolling_c},
-        .launch_args = {get_grid_shape(num_sms), dim3(block_size), smem_size},
-        .kernel_params = {
-            .a_ptr = a.data_ptr(),
-            .b_ptr = b.data_ptr(),
-            .c_ptr = d.data_ptr(),
-            .grouped_layout = grouped_layout.data_ptr<int32_t>(),
-            .source_c_ptr = c.data_ptr(),
-            .k_capacity = k_capacity,
-            .shape_m = m,
-            .shape_n = n,
-            .num_groups = num_groups,
-        }
-    };
+                        separate_c, one_tile, virtual_tail, packed_planes, rolling_c};
+    args.launch_args = {get_grid_shape(num_sms), dim3(block_size), smem_size};
 
     const auto runtime = compiler->build_cached<Bf16KGroupedNopadRuntime>(
         Bf16KGroupedNopadRuntime::kKernelName, args);
@@ -300,47 +324,6 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
         std::printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n",
                     block_m, block_n, block_k, warp_m, warp_n, block_k, num_stages);
         std::printf("dynamic_smem_bytes:%d, vreg:%d, local_size_bytes:%d\n", smem_size, num_regs, local_size);
-    }
-}
-
-static void k_grouped_bf16_nopad_wgrad_impl(
-    const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d, const torch::Tensor& ends,
-    int groups, int m, int n, int capacity, const torch::Tensor* d_ptrs, bool packed_accumulate) {
-    const auto mode = d_ptrs ? KGroupedNopadMode::IndirectFP32
-                             : packed_accumulate ? KGroupedNopadMode::PackedFP32
-                                                 : KGroupedNopadMode::BF16Overwrite;
-    const auto tile = select_k_grouped_nopad_wgrad_tile(m, n, d_ptrs != nullptr, packed_accumulate);
-    const int warps = (tile.m / 64) * (tile.n / 64);
-    const int threads = 32 * warps;
-    const int ring_bytes = tile.stages * (tile.m + tile.n) * tile.k * sizeof(uint16_t);
-    const int scratch_bytes = warps * 8 * 72 * sizeof(float);
-    const int smem = ceil_div(ring_bytes, 1024) * 1024 + ceil_div(scratch_bytes, 1024) * 1024;
-    const auto grid = get_num_sms() * tile.ctas_per_cu;
-    Bf16KGroupedNopadRuntime::Args args{
-        .launch_info = {.block_m = tile.m, .block_n = tile.n, .block_k = tile.k,
-                        .num_stages = tile.stages, .mode = mode, .ctas_per_cu = tile.ctas_per_cu},
-        .launch_args = {dim3(grid), dim3(threads), smem},
-        .kernel_params = {
-            .a_ptr = a.data_ptr(),
-            .b_ptr = b.data_ptr(),
-            .c_ptr = d_ptrs ? nullptr : d.data_ptr(),
-            .grouped_layout = ends.data_ptr<int32_t>(),
-            .source_c_ptr = d_ptrs ? d_ptrs->data_ptr<int64_t>() : nullptr,
-            .k_capacity = capacity,
-            .shape_m = m,
-            .shape_n = n,
-            .num_groups = groups,
-        },
-    };
-    const auto runtime = compiler->build_cached<Bf16KGroupedNopadRuntime>(
-        Bf16KGroupedNopadRuntime::kWgradKernelName, args);
-    if (is_compile_only()) return;
-    launch_profiled_k_grouped_nopad(runtime, args, a.size(0), b.size(0), ends);
-    if (get_env<int>("show_log")) {
-        std::printf("[KGroupedNopad_BF16_Wgrad:] groups:%d, m:%d, n:%d, capacity:%d, fp32_accumulate:%d\n",
-                    groups, m, n, capacity, mode != KGroupedNopadMode::BF16Overwrite);
-        std::printf("ThreadblockShape[%d, %d, %d], num_stages:%d, CTAs:%u, dynamic_smem_bytes:%d\n",
-                    tile.m, tile.n, tile.k, tile.stages, args.launch_args.grid_dim.x, smem);
     }
 }
 
