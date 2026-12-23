@@ -36,6 +36,62 @@ from nonzero FP32 gradients and makes two accumulation calls before checking
 the output. The GPU tests also check exact preservation of empty expert
 gradients, guard elements, and changing expert ends under graph replay.
 
+## Current upstream comparison
+
+Measured PR commit `d6440b4` against upstream main `a80f571` on one idle
+39-CU M890P with SDK 2.2.0-663c22. Both builds used the same vendor Torch
+host compatibility patch. The run used main, PR, PR, main order. Each
+value is the median of two process medians, with nine CUDA Graph timing
+samples of 16 calls per process.
+
+Both BF16 paths matched the saved outputs bit for bit in all four cases.
+The main BF16 baseline includes the cast from FP32 into preallocated BF16.
+The FP32 replays checked sampled gradients after two updates from nonzero
+destinations and checked preservation of empty experts. The packed columns
+time native no-pad calls with `c=d`. The copies column includes copying
+separate FP32 expert gradients into and out of the packed destination.
+
+### BF16 overwrite
+
+| Capture | Projection | Main FP32 + cast µs | PR direct BF16 µs | Main TFLOP/s | PR TFLOP/s | Speedup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| EP16 capture | fc1_wgrad | 13869.30 | 8818.40 | 222.5 | 349.9 | 1.57× |
+| EP16 capture | fc2_wgrad | 6810.56 | 4583.36 | 226.5 | 336.6 | 1.49× |
+| Derived ETP4 | fc1_wgrad | 9754.61 | 5816.90 | 142.4 | 238.7 | 1.68× |
+| Derived ETP4 | fc2_wgrad | 7876.78 | 3137.14 | 88.2 | 221.3 | 2.51× |
+
+### FP32 accumulation
+
+| Capture | Projection | Main packed µs | PR packed µs | Main with copies µs | PR direct per expert µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| R736 rank 00 | FC1 | 1613.38 | 1623.42 | 1746.64 | 1567.43 |
+| R736 rank 00 | FC2 | 933.55 | 938.43 | 1010.63 | 952.22 |
+| R736 rank 16 | FC1 | 1618.54 | 1604.85 | 1731.52 | 1598.49 |
+| R736 rank 16 | FC2 | 859.39 | 859.13 | 933.06 | 875.60 |
+| Qwen rank 00 | FC1 | 2794.63 | 2792.57 | 3670.74 | 2782.62 |
+| Qwen rank 00 | FC2 | 2634.90 | 1840.82 | 3127.07 | 1995.23 |
+| Qwen rank 16 | FC1 | 2648.75 | 2648.25 | 3507.58 | 2639.04 |
+| Qwen rank 16 | FC2 | 2276.54 | 1421.35 | 2704.29 | 1797.65 |
+
+### Qwen FC2 padded contiguous path on current main
+
+| Rank | Main no-pad µs | Main padded kernel µs | Main pack + padded µs | PR no-pad µs |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 2634.90 | 1660.89 | 2804.32 | 1840.82 |
+| 16 | 2276.54 | 1387.60 | 2254.33 | 1421.35 |
+
+The upstream scheduler change `2159d6a` is active in the padded contiguous
+column because the benchmark passes host-visible padded lengths. The packing
+column times copying valid rows into preallocated zero-padded operands and
+running the GEMM. Allocation, routing metadata, and initial zeroing are
+outside the timed region.
+
+On Qwen FC2, the PR's packed no-pad path is 1.43× and 1.60× faster than
+upstream no-pad on ranks 0 and 16. The upstream padded GEMM is faster when
+operands are already padded. Starting with unpadded operands, the PR is
+1.52× and 1.59× faster than packing and running the padded kernel. The
+other six packed no-pad comparisons stayed within 0.9% of main.
+
 ## SDK 2.2 validation
 
 All 15 focused tests passed on one idle 39-CU M890P. The benchmark compares
