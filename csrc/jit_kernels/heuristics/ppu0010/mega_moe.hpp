@@ -77,6 +77,7 @@ struct MegaMoEPhaseConfig {
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
     int copy_workers = 1;
+    bool fast_up = false;
 };
 
 static constexpr int fp4_pre_dispatch_threads(int hidden) {
@@ -485,6 +486,29 @@ static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int bm) {
     const int scatter = 2 * (bm / wm) * 16 * bn * int(sizeof(cutlass::bfloat16_t));
     const MegaMoEPhaseConfig tile{sms, bm, bn, bk, wm, wn, stages, std::max(mainloop, scatter)};
     return {{tile, 4, aligned_copy_ktpf(packed_k, bk, 16)}, {tile, false}};
+}
+
+// A skewed decode can have many tiles for a single expert. Let L1 and L2
+// use independent queues, and keep the scatter pipeline off the L1 critical path.
+static MegaMoEConfig get_skewed_fp4_decode_config(
+    int sms, int expected_m, int hidden, int intermediate, int groups, int ranks) {
+    const int n = 2 * intermediate, k = hidden / 2;
+    const bool wide = prefer_fp4_wide_up(expected_m - 1, n, hidden, groups, ranks);
+    const auto tile = [sms](int bm, int bk, int stages, int cols) {
+        const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            stages, bm, 256, 64, 64, bk, cols, false, false));
+        return MegaMoEPhaseConfig{sms, bm, 256, bk, 64, 64, stages, smem};
+    };
+    const auto up = wide ? tile(256, 128, 3, n) : tile(128, 64, 4, n);
+    auto down = tile(128, 128, 3, hidden);
+    down.smem_size += 3 * 32 * down.block_n * 2;  // Three BF16 scatter buffers.
+    int stripe = aligned_copy_ktpf(k, up.block_k, 16, !wide);
+    const int blocks = wide ? select_l1_copy_blocks(expected_m, n, k, groups, up, stripe)
+                            : (sms - 1) / 4 * 4;
+    // Whole-panel publication enables the cross-tile prefetch for long queues.
+    if (wide && expected_m - 1 >= up.block_m / 4)
+        stripe = stripe_ktpf(k, up.block_k, 0);
+    return {{up, blocks, stripe, wide ? 1 : 2, wide}, {down, true}};
 }
 
 static int bf16_scatter_smem_size(const MegaMoEPhaseConfig& config) {
