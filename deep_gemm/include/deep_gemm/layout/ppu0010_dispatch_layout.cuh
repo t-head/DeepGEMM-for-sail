@@ -5,13 +5,13 @@
 
 namespace deep_gemm {
 
-// Stage 1 publishes this bit with the generation once the expert metadata is ready.
+// Fused FP4 publishes the layout generation first. This bit also certifies token slots and scales.
 static constexpr uint32_t kPreprocessMetadataReadyBit = 1u << 31;
 // Copy flags encode (generation << 3) | K-stripe watermark.
 // Wrap to generation 2 after clearing flags, preserving parity alternation.
 static constexpr uint32_t kFusedRoundGenerationLimit = (1u << 27) - 1u;
 
-enum class Stage1RoutePolicy { PerToken, PerPeer };
+enum class Stage1RoutePolicy { PerToken, PerPeer, BroadcastScales };
 
 // Direct workspace writers can bypass pre-dispatch. Validate before narrowing the ID.
 __host__ __device__ constexpr int normalize_expert_id(int64_t id, int num_experts) {
@@ -27,6 +27,8 @@ __host__ __device__ constexpr uint32_t stage1_token_cta_budget(uint32_t route_ct
 // Decode borrows unused entries for completion counters, growing from the end.
 struct MegaMoEBlockTable {
     enum Header { kBlockCount, kUpQueue, kShareRows, kDownQueue, kHeaderWords };
+    // Two-stage kernels reuse the decode queue slot for their tail plan.
+    static constexpr int kTailPlan = kDownQueue;
     static constexpr int kEntryWords = 4;
     static constexpr int kCompletionWords = 1;
     static_assert(kHeaderWords % kEntryWords == 0, "Keep uint4 block entries aligned");
@@ -55,8 +57,7 @@ static constexpr bool is_supported_megamoe_rank_count(uint32_t num_ranks) {
         (num_ranks & (num_ranks - 1)) == 0;
 }
 
-// Map packed-scale producer partitions to GEMM K tiles.
-// SFA readiness uses this mapping independently of FP4 copy stripes.
+// Split packed scales among reshape producers independently of FP4 copy stripes.
 struct FusedSfaPartitionLayout {
     static constexpr uint32_t kNumPartitions = 3;
     // One int4 load/store in the reshaper carries eight uint16_t scale blocks.
@@ -98,7 +99,7 @@ struct FusedSfaPartitionLayout {
         // Use floor, not ceil: when a K tile straddles a producer boundary it
         // must wait for both partitions before issuing the SFA load.
         return partition_begin_scale_block(scale_blocks, partition) /
-            (block_k / kFp4PackedBytesPerScale);
+            (block_k / 32);
     }
 };
 

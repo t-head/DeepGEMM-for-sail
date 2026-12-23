@@ -76,6 +76,7 @@ struct MegaMoEPhaseConfig {
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
+    int copy_workers = 1;
 };
 
 static constexpr int fp4_pre_dispatch_threads(int hidden) {
@@ -91,6 +92,11 @@ static Stage1RoutePolicy select_stage1_routes(
     DG_HOST_ASSERT(config.warp_m > 0 && config.warp_n > 0 && config.smem_size > 0);
     DG_HOST_ASSERT(config.block_m >= config.warp_m && config.block_n >= config.warp_n);
     const uint32_t threads = (config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32;
+    // One CTA per peer, even at minimum occupancy.
+    if (metadata_in_this_grid && sms > uint32_t(ranks) && ranks <= 2 * topk &&
+        uint64_t(tokens) * topk <= 2 * threads &&
+        uint64_t(tokens) * scale_vectors <= 4 * threads)
+        return Stage1RoutePolicy::BroadcastScales;
     // Register usage is known only after JIT; the launch uses the measured occupancy.
     const uint32_t max_grid = sms * std::min<uint32_t>(
         prop->maxThreadsPerMultiProcessor / threads, prop->sharedMemPerMultiprocessor / config.smem_size);
@@ -219,8 +225,6 @@ static int select_l1_copy_blocks(
         const int64_t compute = ceil_div<int64_t>(
             copy_tasks * ceil_div(n, config.block_n), cta_slots - ncb) * gemm_cost;
         const bool low_headroom = copy * 3 > compute * 2;
-        // For Qwen3.8 (H8192/I2048), keep NCB6 when NCB3 has insufficient supply headroom.
-        if (n == 4096 && k == 4096 && config.num_sms > 6 && ncb == 3 && low_headroom) return 6;
         // Two copy CTAs need headroom for unmodeled peer-load and publication latency.
         if (ncb == 2 && low_headroom) continue;
 
@@ -262,10 +266,14 @@ struct MegaMoEL1GemmConfig {
 
 struct MegaMoEL1CopyConfig {
     int num_blocks, k_tiles_per_flag;
+    int workers = 1;
+    bool can_retile = true;
 };
 
+static constexpr int kMaxLoadsPerWarp = 32;
+
 static MegaMoEL1CopyConfig select_l1_copy_config(
-    const MegaMoEL1GemmConfig& gemm, int n, int k, int groups, int expected_m) {
+    const MegaMoEL1GemmConfig& gemm, int n, int k, int groups, int expected_m, int pool_rows) {
     // Use the selected GEMM tile for both the copy budget and the stripe load estimate.
     const auto& tile = gemm.tile;
     constexpr int min_k_tiles = 16;  // Leave enough work in the first stripe to overlap the next copy.
@@ -285,15 +293,28 @@ static MegaMoEL1CopyConfig select_l1_copy_config(
     // One flag saves a fence, but GEMM has to wait for the whole row.
     // A busy expert can fill several tiles, so count a full tile for each
     // queued copy when estimating the extra work before the first flag.
-    constexpr int max_loads_per_warp = 32;
     const int warps = tile.num_warps();
     const int64_t loads_per_warp = int64_t(ceil_div(expected_m, warps)) * ceil_div(k, 512);
     const int tail_bytes = std::max(0, k - ktpf * tile.block_k);
     const int64_t tail_loads = ceil_div<int64_t>(gemm.m_blocks, blocks) * ceil_div(tile.block_m, warps)
         * ceil_div(tail_bytes, 512);
-    if (loads_per_warp > max_loads_per_warp || tail_loads > max_loads_per_warp)
-        return {blocks, aligned_copy_ktpf(k, tile.block_k, min_k_tiles, /*balance=*/true)};
-    return {blocks, stripe_ktpf(k, tile.block_k, min_k_tiles)};
+    const int stripe = std::max(loads_per_warp, tail_loads) > kMaxLoadsPerWarp
+        ? aligned_copy_ktpf(k, tile.block_k, min_k_tiles, /*balance=*/true)
+        : stripe_ktpf(k, tile.block_k, min_k_tiles);
+
+    // With a single resident CTA per CU, each producer displaces an entire compute CU.
+    // Use pairs and stop once the first M blocks can feed every remaining compute CTA.
+    const bool single_resident = gemm.slots == tile.num_sms;
+    const int workers = single_resident ? 2 : 4;
+    int teams = std::min(groups, (tile.num_sms - 1) / workers);
+    if (single_resident)
+        teams = std::min(teams, ceil_div(gemm.slots, ceil_div(n, tile.block_n) + workers));
+    // The pool reserves one flag per 16 rows. Even a partial block needs one per worker.
+    const int flags_needed = workers * ceil_div(pool_rows, tile.block_m);
+    // The team cap already bounds producers below the CU count. Keep the standalone estimate for comparing tiles.
+    if (teams > 0 && gemm.slots > 0 && flags_needed <= pool_rows / 16)
+        return {teams * workers, stripe, workers, workers * blocks < gemm.slots};
+    return {blocks, stripe};
 }
 
 // Estimate how many CTAs can run at once. After JIT we can query the actual occupancy.
@@ -423,7 +444,8 @@ static int adjust_fp4_l1_copy_blocks(const MegaMoEPhaseConfig& tile, int blocks,
 }
 
 static MegaMoEL1GemmConfig select_l1_gemm_config(
-    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    const int shape_m = expected_m * num_experts_per_rank;
     auto base = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 32));
@@ -453,16 +475,78 @@ static MegaMoEL1GemmConfig select_l1_gemm_config(
 }
 
 static MegaMoEL1Config get_l1_config(
-    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
-    const auto gemm = select_l1_gemm_config(shape_m, n, k, num_experts_per_rank, num_sms, num_ranks, expected_m);
-    const auto copy = select_l1_copy_config(gemm, n, k, num_experts_per_rank, expected_m);
-    const auto& config = gemm.tile;
-    const int blocks = adjust_fp4_l1_copy_blocks(config, copy.num_blocks, expected_m, n, k,
-                                                num_experts_per_rank, num_ranks);
+    int pool_rows, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    const auto gemm = select_l1_gemm_config(n, k, num_experts_per_rank, num_sms, num_ranks, expected_m);
+    const auto copy = select_l1_copy_config(gemm, n, k, num_experts_per_rank, expected_m, pool_rows);
+    const auto& t = gemm.tile;
+    // Cooperative producers must stay in complete teams. Apply the sparse
+    // copy-count adjustment only to independent producers.
+    const int blocks = copy.workers == 1
+        ? adjust_fp4_l1_copy_blocks(t, copy.num_blocks, expected_m, n, k, num_experts_per_rank, num_ranks)
+        : copy.num_blocks;
     const bool whole_tile = num_ranks == 32 && num_experts_per_rank < num_ranks &&
-        config.block_m == 256 && config.block_n == 256 && config.block_k == 128 &&
-        expected_m - 1 >= config.block_m / 4;
-    return {config, blocks, whole_tile ? stripe_ktpf(k, config.block_k, 0) : copy.k_tiles_per_flag};
+        t.block_m == 256 && t.block_n == 256 && t.block_k == 128 && expected_m - 1 >= t.block_m / 4;
+    const MegaMoEL1Config base{t, blocks, whole_tile ? stripe_ktpf(k, t.block_k, 0) : copy.k_tiles_per_flag,
+                               copy.workers};
+    if (t.block_n != 256 || n % t.block_n || !copy.can_retile)
+        return base;
+
+    // Fit two CTAs per CU if we still save a wave with one extra M block.
+    if (t.block_m == 256 && copy.workers == 2) {
+        constexpr int bm = 144;
+        const int blocks = ceil_div(expected_m, t.block_m);
+        const int spare = blocks * bm - expected_m;
+        // An extra block doubles the GEMM tasks for a single-block expert. Leave one
+        // standard deviation of headroom under uniform routing.
+        if (spare < 0 || (blocks == 1 && spare * spare < expected_m) ||
+            ceil_div<int64_t>(gemm.tasks + n / t.block_n, 2 * num_sms) >= gemm.waves())
+            return base;
+
+        auto narrower = gemm;
+        const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            4, bm, 256, 48, 64, 64, n, false, false));
+        narrower.tile = {num_sms, bm, 256, 64, 48, 64, 4, smem};
+        // This four-stage tile uses 168 registers per thread on PPU0015.
+        const auto prop = device_runtime->get_prop();
+        if (2 * smem > prop->sharedMemPerMultiprocessor ||
+            2 * narrower.tile.num_warps() * 32 > prop->maxThreadsPerMultiProcessor)
+            return base;
+
+        narrower.slots = 2 * num_sms;
+        const auto plan = select_l1_copy_config(narrower, n, k, num_experts_per_rank, expected_m, pool_rows);
+        if (plan.workers != 4 || !plan.can_retile)
+            return base;
+        return {narrower.tile, plan.num_blocks, plan.k_tiles_per_flag, plan.workers};
+    }
+
+    // Match BM96 residency. Require four workers where the original tile can hold their flags.
+    if (gemm.slots != 3 * num_sms || gemm.m_blocks != num_experts_per_rank ||
+        (t.block_m >= 4 * 16 && copy.workers != 4) || copy.k_tiles_per_flag * t.block_k < k)
+        return base;
+
+    // The wider tile fits three CTAs per CU at 168 registers per thread on PPU0015.
+    auto wider = gemm;
+    // The four-stage 32-row tail needs more storage than the three-stage 96-row tile.
+    const int tail_smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        4, 32, 256, 16, 64, 64, n, false, false));
+    wider.tile = {num_sms, 96, 256, 64, 48, 64, 3, tail_smem};
+    const auto plan = select_l1_copy_config(wider, n, k, num_experts_per_rank, expected_m, pool_rows);
+    if (plan.workers != 4 || !plan.can_retile)
+        return base;
+
+    // Keep a single notification only if the full copy queue fits the load budget.
+    const int teams = plan.num_blocks / plan.workers;
+    const auto rounds = ceil_div<int64_t>(gemm.m_blocks, teams);
+    const int rows = ceil_div(wider.tile.block_m, wider.tile.num_warps() * plan.workers);
+    if (rounds * rows * ceil_div(k, 512) > kMaxLoadsPerWarp)
+        return base;
+
+    if (n % 192 == 0 && teams < num_experts_per_rank && num_experts_per_rank <= 32) {
+        // Four 64x256 stages with two unpadded uint16 scales per K tile.
+        constexpr int compact = 4 * (64 + 256) * (64 + 2 * sizeof(uint16_t));
+        wider.tile.smem_size = std::max(wider.tile.smem_size, compact);
+    }
+    return {wider.tile, plan.num_blocks, copy.k_tiles_per_flag, plan.workers};
 }
 
 // The shared CTA needs complete 256-column tiles for both projections
@@ -829,9 +913,9 @@ static const MegaMoEConfig& get_mega_moe_config(
     const auto tuning = tuning_config(
         {Precision::W4A4, num_ranks, num_ranks * num_experts_per_rank, num_topk,
          hidden, intermediate_hidden, num_tokens, gated_activation_name(activation)});
+    const int pool_rows = num_ranks * num_max_tokens_per_rank;
     MegaMoEConfig config{
-        get_l1_config(expected_m * num_experts_per_rank,
-            intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
+        get_l1_config(pool_rows, intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
             num_sms, num_ranks, expected_m),
         get_l2_config(expected_m, hidden, intermediate_hidden / 2, num_experts_per_rank,
                       num_topk, num_sms, num_ranks, num_tokens)
@@ -843,8 +927,10 @@ static const MegaMoEConfig& get_mega_moe_config(
             stages, bm, bn, wm, wn, bk, hidden, false, false));
         config.l2 = {finalize_fp4_l2_tile({num_sms, bm, bn, bk, wm, wn, stages, smem}, hidden)};
     }
-    if (const int pull = tuning.gemm1.pull_ctas.value_or(0); pull > 0 && pull < num_sms)
+    if (const int pull = tuning.gemm1.pull_ctas.value_or(0); pull > 0 && pull < num_sms) {
         config.l1.copy_blocks = pull;
+        if (pull % config.l1.copy_workers) config.l1.copy_workers = 1;
+    }
     return cache.emplace(std::move(key), config).first->second;
 }
 
