@@ -86,7 +86,12 @@ struct MegaMoEMxfp4Kernel {
     static constexpr bool kSplitL2Loads = (WarpPipeline || HasReplicas || DG_MEGAMOE_SPLIT_SYNC)
         ? cutlass::gemm::collective::default_fp4_split_loads(BM, BN) : true;
     // Direct scatter defers store waits until scatter_release, including replica and split-sync runs.
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    // The fused consumer uses the entire scratch buffer and loads its own routes.
+    static constexpr bool kDirectScatter = false;
+#else
     static constexpr bool kDirectScatter = !kIsLinear1 && !WarpPipeline;
+#endif
     template <class OperandSFA, class OperandSFB>
     using MainloopFor = cutlass::gemm::collective::CollectiveMmaScaleFp4<
         cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
@@ -189,7 +194,7 @@ struct MegaMoEMxfp4Kernel {
                 // Keep the original SFA assignments. Borrow compute CTAs after SFA
                 // when the copy passes outnumber the ideal GEMM waves.
                 if (blockIdx.x < CopyBlocks + 2) {
-                    const uint32_t blocks = scheduler_params.copy_grouped_layout[0];
+                    const uint32_t blocks = scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kBlockCount];
                     uint32_t extra = 0;
                     if (blocks > CopyBlocks &&
                         uint64_t((blocks - 1) / CopyBlocks) * gridDim.x >= uint64_t(blocks) * Scheduler::kNumNBlocks) {
@@ -238,14 +243,14 @@ struct MegaMoEMxfp4Kernel {
                     n_block = __ppu_read_firstlane(n_block);
                     // GEMM1 barriers publish the next ticket before it is consumed.
                     turn ^= 1;
-                    auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + 1);
+                    auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + MegaMoEBlockTable::kUpQueue);
                     sched::MegaMoEWorkQueue{counter, tickets + turn}.claim(tid);
                     return true;
                 }
                 return false;
             };
             if constexpr (kPrefetchL1) {
-                auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + 1);
+                auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + MegaMoEBlockTable::kUpQueue);
                 sched::MegaMoEWorkQueue{counter, tickets}.prime(tid);
                 more = next_l1();
             } else if constexpr (kPrefetchStages > 0) {
@@ -386,6 +391,15 @@ struct MegaMoEMxfp4Kernel {
                     Epilogue epilogue{output, shared.epilogue};
                     if constexpr (kIsLinear1) {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                        // Join all data and scale writers before the leader's GPU-scope
+                        // release. The consumer acquires the final count before its CTA barrier.
+                        __syncthreads();
+                        if (tid == 0) {
+                            auto* done = scheduler_params.decode_completion(scheduler.curr_global_block_m_idx);
+                            tix::atomic_add_rel(done, 1);
+                        }
+#endif
                     } else if constexpr (WarpPipeline) {
                         epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
