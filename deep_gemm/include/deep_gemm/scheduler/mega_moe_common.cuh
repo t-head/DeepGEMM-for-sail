@@ -79,7 +79,7 @@ struct MegaMoETileOrder {
 };
 
 // Advance monotonically through unpadded expert rows for GEMM2 scatter.
-template <uint32_t GroupSpan, class Scheduler>
+template <uint32_t GroupSpan, bool BalanceTail = false, class Scheduler>
 CUTLASS_DEVICE bool fetch_scatter_work(
     Scheduler& state, uint32_t next_block_idx,
     uint32_t& m_block_idx, uint32_t& n_block_idx) {
@@ -98,9 +98,26 @@ CUTLASS_DEVICE bool fetch_scatter_work(
         state.curr_group_idx ++, state.curr_cumsum = current_m_block_cumsum;
         state.curr_cumsum_m += state.curr_group_m;
     }
-    MegaMoETileOrder<Scheduler::kNumNBlocks, Scheduler::kNumRanks, GroupSpan>::get_block_idx(
-        num_m_blocks, next_block_idx - state.curr_cumsum * Scheduler::kNumNBlocks,
-        m_block_idx, n_block_idx);
+    constexpr uint32_t n_blocks = Scheduler::kNumNBlocks;
+    const uint32_t tile = next_block_idx - state.curr_cumsum * n_blocks;
+    if constexpr (BalanceTail) {
+        // Keep the final expert's partial M block together at the end.
+        if (state.curr_group_idx + 1 == Scheduler::kNumGroups) {
+            m_block_idx = tile / n_blocks;
+            n_block_idx = tile % n_blocks;
+            return true;
+        }
+    }
+    // Pair M blocks when a wide group would repeatedly assign tails to the same CTAs.
+    if (GroupSpan == 8 && (!(num_m_blocks & 1) || gridDim.x % num_m_blocks == 0)) {
+        MegaMoETileOrder<n_blocks, Scheduler::kNumRanks, 2>::get_block_idx(
+            num_m_blocks, tile, m_block_idx, n_block_idx);
+    } else {
+        MegaMoETileOrder<n_blocks, Scheduler::kNumRanks, GroupSpan>::get_block_idx(
+            num_m_blocks, tile, m_block_idx, n_block_idx);
+    }
+    if constexpr (BalanceTail)
+        m_block_idx = num_m_blocks - 1 - m_block_idx;
     return true;
 }
 #endif
