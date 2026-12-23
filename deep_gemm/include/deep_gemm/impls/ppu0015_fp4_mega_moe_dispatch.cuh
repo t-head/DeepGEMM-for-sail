@@ -147,11 +147,11 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
         if (blockIdx.x >= TileScheduler::kNumCopyBlocks) {
             __syncthreads();
             const uint32_t work_stride = gridDim.x - TileScheduler::kNumCopyBlocks;
-            if (__ldbl(sched.copy_grouped_layout + 2) != 0) {
-                const uint32_t total_m_blocks = __ldbl(sched.copy_grouped_layout);
+            if (__ldbl(sched.copy_grouped_layout + MegaMoEBlockTable::kShareRows) != 0) {
+                const uint32_t total_m_blocks = __ldbl(sched.copy_grouped_layout + MegaMoEBlockTable::kBlockCount);
                 for (uint32_t work = blockIdx.x - TileScheduler::kNumCopyBlocks;
                      work < total_m_blocks; work += work_stride) {
-                    const int4 entry = __ldbl(reinterpret_cast<const int4*>(sched.copy_grouped_layout + 4) + work);
+                    const int4 entry = __ldbl(reinterpret_cast<const int4*>(sched.copy_grouped_layout + MegaMoEBlockTable::kHeaderWords) + work);
                     if (threadIdx.x == 0)
                         smem[kNumRanks] = entry.w;
                     const uint32_t row_begin = (work - entry.z) * BlockM;

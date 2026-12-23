@@ -307,7 +307,7 @@ __device__ void run_copy_block(
     static_assert(NumThreads % 32 == 0, "bulk copy requires complete warps");
 
     for (uint32_t mb = blockIdx.x; mb < total_m_blocks; mb += num_copy) {
-        uint4 gl = (reinterpret_cast<const uint4*>(sched.copy_grouped_layout) + 1)[mb];
+        uint4 gl = reinterpret_cast<const uint4*>(sched.copy_grouped_layout + MegaMoEBlockTable::kHeaderWords)[mb];
         uint32_t m_block_in_expert = mb - gl.z;
 
         build_copy_row_map<BlockM, NumRanks, ShapeK, TopK>(
