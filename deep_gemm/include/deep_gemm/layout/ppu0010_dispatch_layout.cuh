@@ -5,13 +5,13 @@
 
 namespace deep_gemm {
 
-// Stage 1 publishes this bit with the generation once the expert metadata is ready.
+// Fused FP4 publishes the layout generation first. This bit also certifies token slots and scales.
 static constexpr uint32_t kPreprocessMetadataReadyBit = 1u << 31;
 // Copy flags encode (generation << 3) | K-stripe watermark.
 // Wrap to generation 2 after clearing flags, preserving parity alternation.
 static constexpr uint32_t kFusedRoundGenerationLimit = (1u << 27) - 1u;
 
-enum class Stage1RoutePolicy { PerToken, PerPeer };
+enum class Stage1RoutePolicy { PerToken, PerPeer, BroadcastScales };
 
 // Direct workspace writers can bypass pre-dispatch. Validate before narrowing the ID.
 __host__ __device__ constexpr int normalize_expert_id(int64_t id, int num_experts) {
