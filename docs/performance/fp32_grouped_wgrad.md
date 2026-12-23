@@ -82,59 +82,91 @@ the no-pad baseline with buffer copies.
 
 ## Current upstream comparison
 
-Measured PR commit `d6440b4` against upstream main `a80f571` on one idle
-39-CU M890P with SDK 2.2.0-663c22. Both builds used the same vendor Torch
-host compatibility patch. The run used main, PR, PR, main order. Each
-value is the median of two process medians, with nine CUDA Graph timing
-samples of 16 calls per process.
+Measured PR implementation `45df8f3` against upstream `a80f571` on one idle 39-CU M890P with SDK
+2.2.0-663c22. Both builds used the same vendor Torch host compatibility
+patch. The run alternated process order (main, PR, PR, main). Values are
+medians of two process medians, each based on nine graph-event samples
+with 16 calls per sample. TFLOP/s counts the same useful routed work for
+both paths. Speedup is upstream latency divided by PR latency.
 
-Both BF16 paths matched the saved outputs bit for bit in all four cases.
-The main BF16 baseline includes the cast from FP32 into preallocated BF16.
-The FP32 replays checked sampled gradients after two updates from nonzero
-destinations and checked preservation of empty experts. The packed columns
-time native no-pad calls with `c=d`. The copies column includes copying
-separate FP32 expert gradients into and out of the packed destination.
+For eligible packed FP32 calls with `N=640`, the GPU checks the live row
+count before either tile kernel runs. The wide path handles the last 128
+columns without padding the inputs. Short routes keep the narrow tile.
+The timing includes both launches, including the one that returns early.
 
-### BF16 overwrite
+### GEMM only, packed FP32 accumulation
 
-| Capture | Projection | Main FP32 + cast µs | PR direct BF16 µs | Main TFLOP/s | PR TFLOP/s | Speedup |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| EP16 capture | fc1_wgrad | 13869.30 | 8818.40 | 222.5 | 349.9 | 1.57× |
-| EP16 capture | fc2_wgrad | 6810.56 | 4583.36 | 226.5 | 336.6 | 1.49× |
-| Derived ETP4 | fc1_wgrad | 9754.61 | 5816.90 | 142.4 | 238.7 | 1.68× |
-| Derived ETP4 | fc2_wgrad | 7876.78 | 3137.14 | 88.2 | 221.3 | 2.51× |
+Both paths accumulate into the same layout with `c=d`. The inputs are ready before timing.
 
-### FP32 accumulation
+| Capture | Projection | Upstream path | PR path | Upstream µs | PR µs | Upstream TFLOP/s | PR TFLOP/s | Speedup |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| R736 rank 00 | FC1 | No-pad | No-pad | 1617.08 | 1606.41 | 329.5 | 331.7 | 1.01× |
+| R736 rank 00 | FC2 | No-pad | No-pad | 928.96 | 937.36 | 286.8 | 284.2 | 0.99× |
+| R736 rank 16 | FC1 | No-pad | No-pad | 1612.32 | 1612.56 | 335.6 | 335.5 | 1.00× |
+| R736 rank 16 | FC2 | No-pad | No-pad | 858.88 | 858.71 | 315.0 | 315.0 | 1.00× |
+| Qwen rank 00 | FC1 | No-pad | No-pad | 2811.53 | 2792.57 | 283.3 | 285.2 | 1.01× |
+| Qwen rank 00 | FC2 | No-pad | No-pad | 2649.06 | 1623.53 | 150.3 | 245.3 | 1.63× |
+| Qwen rank 16 | FC1 | No-pad | No-pad | 2648.37 | 2648.03 | 229.3 | 229.3 | 1.00× |
+| Qwen rank 16 | FC2 | No-pad | No-pad | 2258.84 | 1393.15 | 134.4 | 217.9 | 1.62× |
 
-| Capture | Projection | Main packed µs | PR packed µs | Main with copies µs | PR direct per expert µs |
-| --- | --- | ---: | ---: | ---: | ---: |
-| R736 rank 00 | FC1 | 1613.38 | 1623.42 | 1746.64 | 1567.43 |
-| R736 rank 00 | FC2 | 933.55 | 938.43 | 1010.63 | 952.22 |
-| R736 rank 16 | FC1 | 1618.54 | 1604.85 | 1731.52 | 1598.49 |
-| R736 rank 16 | FC2 | 859.39 | 859.13 | 933.06 | 875.60 |
-| Qwen rank 00 | FC1 | 2794.63 | 2792.57 | 3670.74 | 2782.62 |
-| Qwen rank 00 | FC2 | 2634.90 | 1840.82 | 3127.07 | 1995.23 |
-| Qwen rank 16 | FC1 | 2648.75 | 2648.25 | 3507.58 | 2639.04 |
-| Qwen rank 16 | FC2 | 2276.54 | 1421.35 | 2704.29 | 1797.65 |
+### GEMM only, Qwen FC2 versus upstream padded contiguous
 
-### Qwen FC2 padded contiguous path on current main
+Upstream receives host-visible padded expert lengths and starts with both operands already padded.
 
-| Rank | Main no-pad µs | Main padded kernel µs | Main pack + padded µs | PR no-pad µs |
-| --- | ---: | ---: | ---: | ---: |
-| 0 | 2634.90 | 1660.89 | 2804.32 | 1840.82 |
-| 16 | 2276.54 | 1387.60 | 2254.33 | 1421.35 |
+| Capture | Projection | Upstream path | PR path | Upstream µs | PR µs | Upstream TFLOP/s | PR TFLOP/s | Speedup |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen rank 00 | FC2 | Padded GEMM | No-pad | 1662.22 | 1623.53 | 239.6 | 245.3 | 1.02× |
+| Qwen rank 16 | FC2 | Padded GEMM | No-pad | 1390.60 | 1393.15 | 218.3 | 217.9 | 1.00× |
 
-The upstream scheduler change `2159d6a` is active in the padded contiguous
-column because the benchmark passes host-visible padded lengths. The packing
-column times copying valid rows into preallocated zero-padded operands and
-running the GEMM. Allocation, routing metadata, and initial zeroing are
-outside the timed region.
+### BF16 output, including upstream output conversion
 
-On Qwen FC2, the PR's packed no-pad path is 1.43× and 1.60× faster than
-upstream no-pad on ranks 0 and 16. The upstream padded GEMM is faster when
-operands are already padded. Starting with unpadded operands, the PR is
-1.52× and 1.59× faster than packing and running the padded kernel. The
-other six packed no-pad comparisons stayed within 0.9% of main.
+Upstream casts a preallocated FP32 result to BF16. All four captures matched bit for bit.
+
+| Capture | Projection | Upstream path | PR path | Upstream µs | PR µs | Upstream TFLOP/s | PR TFLOP/s | Speedup |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| EP16 capture | FC1 | No-pad FP32 + cast | Direct BF16 | 13891.92 | 8903.85 | 222.1 | 346.5 | 1.56× |
+| EP16 capture | FC2 | No-pad FP32 + cast | Direct BF16 | 6825.37 | 4583.29 | 226.0 | 336.6 | 1.49× |
+| Derived ETP4 | FC1 | No-pad FP32 + cast | Direct BF16 | 9795.10 | 5805.02 | 141.8 | 239.2 | 1.69× |
+| Derived ETP4 | FC2 | No-pad FP32 + cast | Direct BF16 | 7942.90 | 3150.68 | 87.4 | 220.4 | 2.52× |
+
+### Separate FP32 destinations, including upstream buffer copies
+
+Upstream copies gradients into and out of the packed destination. FP32 correctness was checked after two updates from nonzero gradients.
+
+| Capture | Projection | Upstream path | PR path | Upstream µs | PR µs | Upstream TFLOP/s | PR TFLOP/s | Speedup |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| R736 rank 00 | FC1 | No-pad + destination copies | Direct per expert | 1744.92 | 1566.03 | 305.4 | 340.2 | 1.11× |
+| R736 rank 00 | FC2 | No-pad + destination copies | Direct per expert | 1009.04 | 955.94 | 264.0 | 278.7 | 1.06× |
+| R736 rank 16 | FC1 | No-pad + destination copies | Direct per expert | 1731.89 | 1600.69 | 312.4 | 338.0 | 1.08× |
+| R736 rank 16 | FC2 | No-pad + destination copies | Direct per expert | 933.98 | 875.93 | 289.6 | 308.8 | 1.07× |
+| Qwen rank 00 | FC1 | No-pad + destination copies | Direct per expert | 3678.78 | 2787.54 | 216.5 | 285.7 | 1.32× |
+| Qwen rank 00 | FC2 | No-pad + destination copies | Direct per expert | 3137.35 | 1998.43 | 126.9 | 199.3 | 1.57× |
+| Qwen rank 16 | FC1 | No-pad + destination copies | Direct per expert | 3509.33 | 2637.11 | 173.0 | 230.3 | 1.33× |
+| Qwen rank 16 | FC2 | No-pad + destination copies | Direct per expert | 2682.63 | 1793.57 | 113.2 | 169.3 | 1.50× |
+
+### Training inputs, including upstream input packing
+
+Both paths start with unpadded operands. Upstream copies valid rows into preallocated zero-padded buffers before GEMM. Allocation, routing metadata, and initial zeroing are outside the timer.
+
+| Capture | Projection | Upstream path | PR path | Upstream µs | PR µs | Upstream TFLOP/s | PR TFLOP/s | Speedup |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen rank 00 | FC2 | Input packing + padded GEMM | No-pad | 2807.45 | 1623.53 | 141.8 | 245.3 | 1.73× |
+| Qwen rank 16 | FC2 | Input packing + padded GEMM | No-pad | 2250.92 | 1393.15 | 134.9 | 217.9 | 1.62× |
+
+The `N=640` screen also tested balanced, partially empty, and skewed
+routes, including large operand capacity with few live rows. Choosing the
+wide tile from capacity alone slowed sparse routes. Running both tile
+widths inside one CTA with separate barriers also slowed sparse routes.
+The device-side guard selects which kernel does the work without changing
+the Python API or synchronizing with the host.
+
+All 14 no-pad check-in cases passed. The routing case replays one graph with
+short and long route counts over the same operands and checks the entire
+FP32 output and surrounding guards. On a separate idle M890P, the dispatch
+was 1.05× to 1.82× as fast as upstream no-pad across 20 synthetic cases. The
+largest relative slowdown versus the previous PR revision was the shortest
+one-expert synthetic case, from 32.27 µs to 34.52 µs. Upstream took
+40.04 µs on that case.
 
 ## SDK 2.2 validation
 
@@ -182,6 +214,12 @@ N=1408 case and the aligned N=512 controls were slower with the candidate
 tile, which established the need for the upper width bound and 128-column
 remainder. The packed variant and the per-expert pointer table share the
 AIU preload and FP32 vector-store epilogue.
+
+For eligible packed FP32 calls with `N=640`, the M890 path also selects
+a 256×256×64 tile with three stages when the actual row total is at
+least 2,048 per expert on average. The device reads the last expert end
+and enables one of the two kernel launches. The final output tile
+stores only its valid column stripes. Other widths use the prior policy.
 
 ### Production dispatch replay
 
