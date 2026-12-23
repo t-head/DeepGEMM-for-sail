@@ -158,3 +158,8 @@ use no-pad wgrad names. The existing unequal-capacity BF16 case triggers the
 API checks. The packed regression applies both sides of the 32,768-row
 capacity threshold to the same operand addresses and expert ends, with NaNs in
 the unused rows.
+
+The no-pad BF16 modes share the existing `Bf16KGroupedNopadRuntime`,
+`KGroupedNopadGemmArgs`, launch, and profiling code. Tile selection and the
+device epilogues handle the output mode. The device pipeline uses CuTe's
+compile-time boolean tags so both the HGCC and HGRTC paths can parse it.

@@ -22,7 +22,6 @@
 #include "../jit_kernels/impls/ppu0010/fused_moe_gemm.hpp"
 #include "../jit_kernels/impls/ppu0015/k_grouped_bf16_gemm.hpp"
 #include "../jit_kernels/impls/ppu0015/k_grouped_bf16_nopad_gemm.hpp"
-#include "../jit_kernels/impls/ppu0015/k_grouped_bf16_nopad_wgrad.hpp"
 #include "../jit_kernels/impls/ppu0010/moe_align.hpp"
 #include "../jit_kernels/impls/ppu0010/m_grouped_w4a16_gemm.hpp"
 #include "../jit_kernels/impls/ppu0015/m_grouped_w4a8_gemm.hpp"

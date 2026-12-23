@@ -14,6 +14,7 @@
 #include "../../../utils/format.hpp"
 #include "../../../utils/utils.hpp"
 #include "../../heuristics/ppu0010/common_bf16.hpp"
+#include "../../heuristics/ppu0015/k_grouped_bf16_nopad_wgrad.hpp"
 #include <deep_gemm/common/fused_gemm_common.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
 #include <deep_gemm/common/k_grouped_bf16_nopad_args.cuh>
@@ -21,9 +22,13 @@
 
 namespace deep_gemm {
 
+enum class KGroupedNopadMode { DefaultFP32, BF16Overwrite, PackedFP32, IndirectFP32 };
+
 class Bf16KGroupedNopadRuntime final : public LaunchRuntime<Bf16KGroupedNopadRuntime> {
 public:
     static constexpr const char* kKernelName = "ppu0015_bf16_k_grouped_gemm_nopad";
+
+    static constexpr const char* kWgradKernelName = "ppu0015_k_grouped_bf16_nopad_wgrad";
 
     struct LaunchInfo {
         int shape_m, shape_n, num_groups;
@@ -36,6 +41,8 @@ public:
         bool virtual_tail;
         bool packed_planes;
         bool rolling_c;
+        KGroupedNopadMode mode = KGroupedNopadMode::DefaultFP32;
+        int ctas_per_cu = 1;
     };
 
     struct Args {
@@ -48,14 +55,31 @@ public:
         const auto& l = args.launch_info;
         return std::make_tuple(l.shape_m, l.shape_n, l.num_groups, l.block_m, l.block_n,
                                l.block_k, l.warp_m, l.warp_n, l.num_stages, l.swizzle_m,
-                               l.separate_c, l.one_tile, l.virtual_tail, l.packed_planes, l.rolling_c);
+                               l.separate_c, l.one_tile, l.virtual_tail, l.packed_planes, l.rolling_c,
+                               static_cast<int>(l.mode), l.ctas_per_cu);
     }
 
     static std::string generate_impl(const Args& args) {
-        return fmt::format(
-            R"(
+        // LaunchRuntime caches one include hash per runtime specialization.
+        constexpr auto includes = R"(
 #include <deep_gemm/impls/k_grouped_bf16_nopad_gemm.cuh>
-
+#include <deep_gemm/impls/ppu0015_k_grouped_bf16_nopad_wgrad.cuh>
+)";
+        const auto& l = args.launch_info;
+        if (l.mode != KGroupedNopadMode::DefaultFP32) {
+            return includes + fmt::format(R"(
+using Kernel = deep_gemm::k_grouped_nopad_wgrad::WgradKernel<{}, {}, {}, {}, {}, {}>;
+extern "C" __launch_bounds__(Kernel::kThreads, {})
+__global__ void {}(const deep_gemm::KGroupedNopadGemmArgs args) {{
+    extern __shared__ char shared[];
+    Kernel::run(args, shared);
+}}
+)", l.block_m, l.block_n, l.block_k, l.num_stages,
+                l.mode == KGroupedNopadMode::BF16Overwrite ? "false" : "true",
+                l.mode == KGroupedNopadMode::IndirectFP32 ? "true" : "false",
+                l.ctas_per_cu, kWgradKernelName);
+        }
+        return includes + fmt::format(R"(
 namespace deep_gemm {{
 
 constexpr uint32_t SHAPE_M = {};
@@ -110,6 +134,26 @@ __global__ void {}(const KGroupedNopadGemmArgs args) {{
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.kernel_params));
     }
 };
+
+static void launch_profiled_k_grouped_nopad(const std::shared_ptr<KernelRuntime>& runtime,
+                                          const Bf16KGroupedNopadRuntime::Args& args,
+                                          int a_capacity, int b_capacity,
+                                          const torch::Tensor& ends) {
+    DgProfParam profile;
+    const auto& info = args.launch_info;
+    // The replay format represents contiguous destinations only.
+    if (info.mode != KGroupedNopadMode::IndirectFP32 && profiling_enabled()) {
+        const auto& params = args.kernel_params;
+        profile.set_k_grouped_nopad_params(params.num_groups, params.shape_m, params.shape_n,
+                                          a_capacity, b_capacity, info.separate_c,
+                                          is_compile_only() ? nullptr : ends.data_ptr<int32_t>(),
+                                          current_stream());
+        if (info.mode == KGroupedNopadMode::BF16Overwrite)
+            profile.add_params("bf16_output", 1);
+    }
+    auto range = show_gemm_ut(profile);
+    Bf16KGroupedNopadRuntime::launch(runtime, args);
+}
 
 static void k_grouped_bf16_gemm_tn_nopad_impl(
     const torch::Tensor& a, const torch::Tensor& b,
@@ -209,6 +253,9 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
             .grouped_layout = grouped_layout.data_ptr<int32_t>(),
             .source_c_ptr = c.data_ptr(),
             .k_capacity = k_capacity,
+            .shape_m = m,
+            .shape_n = n,
+            .num_groups = num_groups,
         }
     };
 
@@ -230,16 +277,7 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
     const int64_t grid = static_cast<int64_t>(num_sms) * blocks_per_cu;
     args.launch_args.grid_dim.x = one_tile ? tiles : std::min(grid, tiles);
 
-    DgProfParam dg_prof_params;
-    if (deep_gemm::profiling_enabled()) {
-        dg_prof_params.set_k_grouped_nopad_params(
-            num_groups, m, n, a.size(0), b.size(0), separate_c,
-            is_compile_only() ? nullptr : grouped_layout.data_ptr<int32_t>(), current_stream());
-    }
-    {
-        auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-        Bf16KGroupedNopadRuntime::launch(runtime, args);
-    }
+    launch_profiled_k_grouped_nopad(runtime, args, a.size(0), b.size(0), grouped_layout);
 
     const char* p_env_params = std::getenv("show_log");
     if (p_env_params && std::isdigit(static_cast<unsigned char>(*p_env_params))) {
@@ -262,6 +300,47 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
         std::printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n",
                     block_m, block_n, block_k, warp_m, warp_n, block_k, num_stages);
         std::printf("dynamic_smem_bytes:%d, vreg:%d, local_size_bytes:%d\n", smem_size, num_regs, local_size);
+    }
+}
+
+static void k_grouped_bf16_nopad_wgrad_impl(
+    const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d, const torch::Tensor& ends,
+    int groups, int m, int n, int capacity, const torch::Tensor* d_ptrs, bool packed_accumulate) {
+    const auto mode = d_ptrs ? KGroupedNopadMode::IndirectFP32
+                             : packed_accumulate ? KGroupedNopadMode::PackedFP32
+                                                 : KGroupedNopadMode::BF16Overwrite;
+    const auto tile = select_k_grouped_nopad_wgrad_tile(m, n, d_ptrs != nullptr, packed_accumulate);
+    const int warps = (tile.m / 64) * (tile.n / 64);
+    const int threads = 32 * warps;
+    const int ring_bytes = tile.stages * (tile.m + tile.n) * tile.k * sizeof(uint16_t);
+    const int scratch_bytes = warps * 8 * 72 * sizeof(float);
+    const int smem = ceil_div(ring_bytes, 1024) * 1024 + ceil_div(scratch_bytes, 1024) * 1024;
+    const auto grid = get_num_sms() * tile.ctas_per_cu;
+    Bf16KGroupedNopadRuntime::Args args{
+        .launch_info = {.block_m = tile.m, .block_n = tile.n, .block_k = tile.k,
+                        .num_stages = tile.stages, .mode = mode, .ctas_per_cu = tile.ctas_per_cu},
+        .launch_args = {dim3(grid), dim3(threads), smem},
+        .kernel_params = {
+            .a_ptr = a.data_ptr(),
+            .b_ptr = b.data_ptr(),
+            .c_ptr = d_ptrs ? nullptr : d.data_ptr(),
+            .grouped_layout = ends.data_ptr<int32_t>(),
+            .source_c_ptr = d_ptrs ? d_ptrs->data_ptr<int64_t>() : nullptr,
+            .k_capacity = capacity,
+            .shape_m = m,
+            .shape_n = n,
+            .num_groups = groups,
+        },
+    };
+    const auto runtime = compiler->build_cached<Bf16KGroupedNopadRuntime>(
+        Bf16KGroupedNopadRuntime::kWgradKernelName, args);
+    if (is_compile_only()) return;
+    launch_profiled_k_grouped_nopad(runtime, args, a.size(0), b.size(0), ends);
+    if (get_env<int>("show_log")) {
+        std::printf("[KGroupedNopad_BF16_Wgrad:] groups:%d, m:%d, n:%d, capacity:%d, fp32_accumulate:%d\n",
+                    groups, m, n, capacity, mode != KGroupedNopadMode::BF16Overwrite);
+        std::printf("ThreadblockShape[%d, %d, %d], num_stages:%d, CTAs:%u, dynamic_smem_bytes:%d\n",
+                    tile.m, tile.n, tile.k, tile.stages, args.launch_args.grid_dim.x, smem);
     }
 }
 
