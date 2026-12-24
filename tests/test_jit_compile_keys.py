@@ -469,7 +469,43 @@ int fp4_checks() {
     CHECK_FP4(epilogue_type, "SiluAndMulPostQuantFp4");
     CHECK_FP4(apply_swiglu_limit, true);
     CHECK_FP4(swizzle_b, true);
+    CHECK_FP4(b_cache_policy, 3);
 #undef CHECK_FP4
+    auto make_dense_args = [&](int m, int bm, int bk, int stages) {
+        auto a = args;
+        a.launch_info = make_fp4_dense_launch_info(m, 4608, 5120, bm, 128, bk, 32, 32, 1, stages, false, 1);
+        return a;
+    };
+    const auto dense_m1 = make_dense_args(1, 64, 128, 8);
+    const auto dense_m63 = make_dense_args(63, 64, 128, 8);
+    const auto dense_m64_s4 = make_dense_args(64, 64, 128, 4);
+    const auto dense_m64_s3 = make_dense_args(64, 64, 128, 3);
+    const auto dense_m65 = make_dense_args(65, 64, 128, 8);
+    const auto dense_bk64 = make_dense_args(64, 64, 64, 8);
+    const auto dense_bk256 = make_dense_args(64, 64, 256, 8);
+    const auto dense_m0 = make_dense_args(0, 64, 128, 8);
+    if (dense_m1.launch_info.b_cache_policy != 3 ||
+        dense_m63.launch_info.b_cache_policy != 3 ||
+        dense_m64_s4.launch_info.b_cache_policy != 3 ||
+        dense_m64_s3.launch_info.b_cache_policy != 1 ||
+        dense_m65.launch_info.b_cache_policy != 1 ||
+        dense_bk64.launch_info.b_cache_policy != 1 ||
+        dense_bk256.launch_info.b_cache_policy != 1 ||
+        dense_m0.launch_info.b_cache_policy != 1)
+        throw std::runtime_error("make_fp4_dense_launch_info policy boundary mismatch");
+    if (Runtime::compile_key(dense_m1) != Runtime::compile_key(dense_m63) ||
+        Runtime::compile_key(dense_m63) == Runtime::compile_key(dense_m65))
+        throw std::runtime_error("fp4 dense streaming compile_key separation mismatch");
+    const auto default_src = Runtime::generate_impl(dense_m65);
+    const auto rt_src = Runtime::generate_impl(dense_m63);
+    if (default_src.find("constexpr int kBCachePolicy = 1;") == std::string::npos ||
+        rt_src.find("constexpr int kBCachePolicy = 3;") == std::string::npos ||
+        rt_src.find("using GmemTiledCopyB = typename deep_gemm::detail::WithAiuCachePolicy<") == std::string::npos ||
+        rt_src.find("using GmemTiledCopySFB = typename deep_gemm::detail::WithAiuCachePolicy<") == std::string::npos ||
+        rt_src.find("GmemTiledCopyB, typename GemmOperandB::SmemLayoutAtom") == std::string::npos ||
+        rt_src.find("GmemTiledCopySFB, typename GemmOperandSFB::SmemLayoutAtom") == std::string::npos)
+        throw std::runtime_error("fp4 generated kBCachePolicy / GmemTiledCopyB / GmemTiledCopySFB wiring missing");
+    count += 4;
     count += check_change<Runtime>(args, [](auto& a) { a.launch_args.smem_size += 1024; }, "smem static_assert");
     count += check_change<Runtime>(args, [](auto& a) {
         a.launch_args.grid_dim = dim3(19, 1, 1);

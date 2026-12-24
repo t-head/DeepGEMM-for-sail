@@ -40,6 +40,31 @@
 using namespace cute;
 
 namespace deep_gemm {
+namespace detail {
+
+template <class TiledCopy, int Policy>
+struct WithAiuCachePolicy {
+  static_assert(Policy == cute::PPU0015AiuCachePolicy::Default,
+                "Non-default cache policy requires a cute::PPU0015_AIU_LOAD TiledCopy");
+  using type = TiledCopy;
+};
+
+template <class NumBits, typename Element, bool Trans, int H, int W, bool Swzl, int OldPolicy,
+          typename CopyInternalType, class LayoutTV, class TilerMN, int Policy>
+struct WithAiuCachePolicy<
+    cute::TiledCopy<cute::Copy_Atom<cute::PPU0015_AIU_LOAD<NumBits, Element, Trans, H, W, Swzl, OldPolicy>,
+                                    CopyInternalType>,
+                    LayoutTV, TilerMN>, Policy> {
+  static_assert(Policy == cute::PPU0015AiuCachePolicy::Default ||
+                Policy == cute::PPU0015AiuCachePolicy::Streaming,
+                "Unsupported PPU0015 AIU cache policy: expected 1 (default/kp1) or 3 (streaming/.rt/kp3)");
+  using type = cute::TiledCopy<
+      cute::Copy_Atom<cute::PPU0015_AIU_LOAD<NumBits, Element, Trans, H, W, Swzl, Policy>,
+                      CopyInternalType>,
+      LayoutTV, TilerMN>;
+};
+
+} // namespace detail
 using cutlass::KernelHardwareInfo;
 
 template <
