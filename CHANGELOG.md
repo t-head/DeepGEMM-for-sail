@@ -11,6 +11,12 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 - **M890 M-grouped BF16 GEMM** adds `m_grouped_bf16_gemm_nn_contiguous`
   for input gradients using the original forward weights, with optional BF16 accumulation.
 
+- **M890 paged AVG** now supports 16-row KV pages for FP8 (4 heads)
+  and MXFP4 (4 or 8 heads). `fp8_paged_mqa_avg_logits` also accepts plain
+  E4M3 pages without per-row scales at all supported page sizes. FP8 AVG parallelizes
+  paged scheduling metadata generation for small batches.
+  See the [AVG indexer](docs/api/indexer.md#avg-indexer).
+
 - **810E Mega-mHC**: supports per-token INT8 output in shifted and normal modes.
 
 - **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,

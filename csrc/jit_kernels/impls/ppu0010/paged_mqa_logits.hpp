@@ -303,7 +303,7 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
                                     const std::string& element_weights, const std::string& dtype_tag,
                                     int num_heads, int head_dim, int page_kv, int block_kv, int max_context_len,
                                     const std::string& kernel_name, bool is_avg,
-                                    const ArgumentsT& kernel_params, bool wide_table_offset) {
+                                    const ArgumentsT& kernel_params, bool wide_table_offset, bool has_kv_scale = true) {
     using Runtime = PagedMqaLogitsRuntime<ArgumentsT>;
     const bool is_fp4 = dtype_tag == "fp4";
     const auto& tile = config.tile;
@@ -312,7 +312,7 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
 
     std::string kernel_template_args;
     if (not is_fp4)
-        kernel_template_args = fmt::format(", {}, {}", tile.direct_k_scale, grouped);
+        kernel_template_args = fmt::format(", {}, {}, {}", tile.direct_k_scale, grouped, has_kv_scale);
     else if (grouped)
         kernel_template_args = fmt::format(", {}", tile.tb_per_cu);
     if (wide_table_offset)
@@ -368,6 +368,8 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
             is_fp4 ? head_dim * 2 : head_dim,
             reinterpret_cast<int*>(const_cast<uint32_t*>(kernel_params.context_lens)), current_stream(), is_avg);
         dg_prof_params.add_params("page_kv", page_kv);
+        if (not has_kv_scale)
+            dg_prof_params.add_params("unscaled_kv", true);
         dg_prof_params.add_params("max_context_len", max_context_len);
         if (element_logits == "__ppu_bfloat16")
             dg_prof_params.add_params("logits_dtype", std::string("bf16"));
@@ -391,7 +393,7 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
                                                int num_sms,
                                                const std::tuple<int, int, int, torch::ScalarType>& metadata_extra,
                                                const std::optional<torch::Tensor>& indices = std::nullopt) {
-    DG_HOST_ASSERT(page_kv == 32 or (page_kv > 0 and page_kv % 64 == 0));
+    DG_HOST_ASSERT(page_kv == 16 or page_kv == 32 or (page_kv > 0 and page_kv % 64 == 0));
     const auto& [next_n, num_heads, logical_head_dim, qk_dtype] = metadata_extra;
     const bool is_fp4 = get_ppu_arch() == AC_PPU0015 and qk_dtype == torch::kInt8;
     const int head_dim = is_fp4 ? logical_head_dim / 2 : logical_head_dim;
@@ -466,14 +468,18 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
     const int64_t kv_cache_stride_bytes = fused_kv_cache.stride(0);
     const int64_t block_table_stride = block_table.stride(0);
 
-    // Each quantized page stores all K values first, then its per-token scales.
+    // Plain E4M3 pages contain only K. Byte-packed pages append per-token scales.
     auto k = fused_kv_cache.as_strided({num_kv_blocks, page_kv, head_dim}, {kv_cache_stride_bytes, head_dim, 1});
-    if (not is_fp4)
-        k = k.view(qk_dtype);
-    auto k_scales = fused_kv_cache
-                   .as_strided({num_kv_blocks, page_kv * 4LL}, {kv_cache_stride_bytes, 1},
-                               fused_kv_cache.storage_offset() + static_cast<int64_t>(page_kv) * head_dim)
-                   .view(is_fp4 ? torch::kInt32 : torch::kFloat32);
+    const bool has_kv_scale = fused_kv_cache.scalar_type() != torch::kFloat8_e4m3fn;
+    torch::Tensor k_scales;
+    if (has_kv_scale) {
+        if (not is_fp4)
+            k = k.view(qk_dtype);
+        k_scales = fused_kv_cache
+                       .as_strided({num_kv_blocks, page_kv * 4LL}, {kv_cache_stride_bytes, 1},
+                                   fused_kv_cache.storage_offset() + static_cast<int64_t>(page_kv) * head_dim)
+                       .view(is_fp4 ? torch::kInt32 : torch::kFloat32);
+    }
 
     const bool is_int8_avg = is_avg and not is_fp4 and qk_dtype == torch::kInt8;
     // Grouped dispatch follows indices, never the opaque metadata shape.
@@ -563,7 +569,7 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
                                     static_cast<uint64_t>(aligned_max_context_len),
                                     static_cast<uint64_t>(kv_cache_stride_bytes),
                                     static_cast<uint64_t>(block_table_stride), context_lens_ptr, logits.data_ptr(),
-                                    block_table_ptr, schedule_meta_ptr, group_ids}, wide_table_offset);
+                                    block_table_ptr, schedule_meta_ptr, group_ids}, wide_table_offset, has_kv_scale);
     }
 
     // NOTES: the kernel writes into the padded buffer, the caller only sees the valid window

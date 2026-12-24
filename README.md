@@ -576,8 +576,9 @@ INT8 accepts BF16 or FP32 weights and returns the same logits dtype. New
 `fp8_fp4_*mqa_logits` weighted entry points support MXFP4 only, with BF16
 weights/logits. Weighted paged calls require `next_n=1` and support page
 size 32 or any positive multiple of 64 on M890, including 256/512/1024.
-The same page-size rule applies to M890 AVG. 810E rejects page32 due to
-an actlize TSM addressing issue; use a positive multiple of 64.
+M890 AVG supports the same sizes, plus 16 for FP8 H4 and MXFP4 H4/H8.
+810E rejects page32 due to an actlize TSM addressing issue;
+use a positive multiple of 64.
 
 On M890, FP8 H8 and weighted MXFP4 can reuse KV pages across consecutive
 queries from the same request. Pass matching request `indices` to metadata
@@ -589,6 +590,8 @@ AVG indexers use no weights and retain paged `next_n=1–6`.
 MXFP4 AVG supports 4 or 8 Q heads with fixed BF16 output; its entry points
 no longer accept `logits_dtype`. FP8 AVG supports 4 heads and retains
 `logits_dtype` selection (BF16 by default, or FP32) through the FP8-only APIs.
+On M890, `fp8_paged_mqa_avg_logits` accepts either scaled byte-packed
+pages or unscaled `torch.float8_e4m3fn` pages shaped `[pages,P,1,D]`.
 Non-paged AVG requires a positive `max_seqlen_k`. The paged
 `fp8_fp4` AVG entry point accepts MXFP4 only; ordinary FP8 uses the separate
 FP8 entry point. All AVG entry points omit `clean_logits`. 810E also provides

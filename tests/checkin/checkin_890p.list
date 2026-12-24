@@ -629,18 +629,25 @@ MqaAvgLogits,data_type:fp4,seq_len_q:1025,seq_len_kv:2049,num_heads:8,head_dim:1
 # ============ PagedMqaAvgLogits ============
 
 # --- PagedMqaAvgLogits / fp8 ---
+AttentionRegression,data_type:fp8,case:unscaled_fp8_paged_avg
+PagedMqaAvgLogits,data_type:fp8,batch_size:6,next_n:5,num_heads:4,head_dim:128,distribution:[15,16,17,63,64,65],page_kv:16,unscaled_kv:1,max_context_len:128,logits_dtype:fp32
+PagedMqaAvgLogits,data_type:fp8,batch_size:6,next_n:1,num_heads:4,head_dim:64,distribution:[15,16,17,63,64,65],page_kv:16,max_context_len:128,logits_dtype:bf16
+PagedMqaAvgLogits,data_type:fp8,batch_size:6,next_n:4,num_heads:4,head_dim:128,distribution:[15,16,17,63,64,65],page_kv:64,unscaled_kv:1,max_context_len:128,logits_dtype:bf16
 PagedMqaAvgLogits,data_type:fp8,batch_size:4,next_n:1,num_heads:4,head_dim:64,distribution:[0,1,127,512],page_kv:64,max_context_len:1024,logits_dtype:bf16
 PagedMqaAvgLogits,data_type:fp8,batch_size:8,next_n:5,num_heads:4,head_dim:128,avg_context_len:1024,logits_dtype:bf16,page_kv:128
 PagedMqaAvgLogits,data_type:fp8,batch_size:4,next_n:1,num_heads:4,head_dim:128,distribution:[0,1,127,1024],page_kv:32,logits_dtype:fp32
 
 # --- PagedMqaAvgLogits / fp4 ---
 # Both Q layouts/dtypes, page sizes, empty contexts, page tails and request switches.
+PagedMqaAvgLogits,data_type:fp4,batch_size:8,next_n:1,num_heads:4,head_dim:128,page_kv:16,logits_dtype:bf16,context_pattern:[0,1,15,16,17,33,49,65],max_context_len:80
+PagedMqaAvgLogits,data_type:fp4,batch_size:8,next_n:5,num_heads:4,head_dim:128,page_kv:16,logits_dtype:bf16,context_pattern:[0,1,15,16,17,33,49,65],max_context_len:80
 PagedMqaAvgLogits,data_type:fp4,batch_size:1249,next_n:1,num_heads:4,head_dim:128,context_pattern:[17],page_kv:32,max_context_len:128,logits_dtype:bf16
 PagedMqaAvgLogits,data_type:fp4,batch_size:7,next_n:4,num_heads:4,head_dim:128,distribution:[513,1,65,0,63,131,64],page_kv:64,max_context_len:1024,logits_dtype:bf16
 PagedMqaAvgLogits,data_type:fp4,batch_size:1249,next_n:5,num_heads:4,head_dim:128,context_pattern:[17,0,1,63,64,65,129,257,513],page_kv:64,max_context_len:1024,logits_dtype:bf16
 PagedMqaAvgLogits,data_type:fp4,batch_size:1,next_n:6,num_heads:4,head_dim:128,distribution:[129],page_kv:128,max_context_len:256,logits_dtype:bf16
 
 # --- PagedMqaAvgLogits / fp4 H8 ---
+PagedMqaAvgLogits,data_type:fp4,batch_size:8,next_n:6,num_heads:8,head_dim:128,page_kv:16,logits_dtype:bf16,context_pattern:[0,1,15,16,17,33,49,65],max_context_len:80
 # next_n 1/3/5 cover each pair, partial Q tiles, page boundaries and request switches.
 PagedMqaAvgLogits,data_type:fp4,batch_size:1249,next_n:1,num_heads:8,head_dim:128,page_kv:32,logits_dtype:bf16,context_pattern:[0,1,63,31,32,33,65],max_context_len:96
 PagedMqaAvgLogits,data_type:fp4,batch_size:7,next_n:3,num_heads:8,head_dim:128,page_kv:192,logits_dtype:bf16,context_pattern:[0,1,63,191,192,193,385],max_context_len:576

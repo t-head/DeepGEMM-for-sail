@@ -3184,7 +3184,8 @@ def ref_fp8_mqa_logits(q: torch.Tensor, kv: torch.Tensor, weights: torch.Tensor,
 
 def ref_paged_mqa_logits(q: torch.Tensor, kv_cache: torch.Tensor,
                              weights: torch.Tensor, context_lens: torch.Tensor, block_tables: torch.Tensor,
-                             max_model_len: int, avg: bool = False, *, avg_bf16_rounding: bool = False):
+                             max_model_len: int, avg: bool = False, *, avg_bf16_rounding: bool = False,
+                             avg_k_scales: torch.Tensor = None):
     batch_size, next_n, heads, dim = q.size()
     num_block, block_size, _, dim = kv_cache.size()
     logits = torch.full([batch_size * next_n, max_model_len], float('-inf'), device=q.device, dtype=torch.float32)
@@ -3203,7 +3204,10 @@ def ref_paged_mqa_logits(q: torch.Tensor, kv_cache: torch.Tensor,
             mask = (k_offsets[None, :] < context_len) & (k_offsets[None, :] <= q_offsets[:, None])
             s = torch.where(mask[None, :, :], (qx.transpose(0, 1) @ kx.transpose(0, 1).transpose(1, 2)).to(logits.dtype), float('-inf'))
             if avg:
-                # Avg variant: unweighted head sum scaled by 1/sqrt(head_dim), weights unused
+                # Scaled FP8 applies the K scale after the head reduction.
+                scale = dim ** -0.5
+                if avg_k_scales is not None:
+                    scale = avg_k_scales[block_idx] * scale
                 if avg_bf16_rounding:
                     assert heads in (4, 8)
                     total = torch.relu(s).to(torch.bfloat16).float()
@@ -3211,10 +3215,10 @@ def ref_paged_mqa_logits(q: torch.Tensor, kv_cache: torch.Tensor,
                     # stage to match the packed BF16 kernel reduction.
                     while total.size(0) > 1:
                         total = (total[0::2] + total[1::2]).to(torch.bfloat16).float()
-                    scale = total.new_tensor(dim ** -0.5).to(torch.bfloat16).float()
+                    scale = torch.as_tensor(scale, device=q.device, dtype=torch.bfloat16).float()
                     s = (total[0] * scale).to(torch.bfloat16)
                 else:
-                    s = torch.relu(s).sum(dim=0) * (dim ** -0.5)
+                    s = torch.relu(s).sum(dim=0) * scale
             else:
                 s = torch.relu(s) * weight_slice[..., None]
                 s = s.sum(dim=0)
@@ -3403,6 +3407,11 @@ def test_paged_mqa_logits(args) -> None:
     is_varlen = args.get('is_varlen', varlen_indices is not None or query_contexts is not None)
     tokens_per_request = []
     fp8_h8 = not is_avg and data_type == torch.float8_e4m3fn and num_heads == 8
+    fp8_avg = is_avg and data_type == torch.float8_e4m3fn and num_heads == 4
+    fp4_avg = is_avg and data_type == torch.uint8 and num_heads in (4, 8)
+    unscaled_kv = args.get('unscaled_kv', False)
+    assert unscaled_kv in (0, 1), "unscaled_kv must be 0 or 1"
+    assert not unscaled_kv or fp8_avg, "unscaled_kv requires FP8 AVG"
     if is_varlen:
         assert not is_avg and next_n == 1, \
             "varlen replay requires weighted logits with next_n=1"
@@ -3450,7 +3459,7 @@ def test_paged_mqa_logits(args) -> None:
     max_model_len = args.get('max_context_len', 262144)
     assert max_model_len >= 0
     pagesize = args.get('page_kv', 64)
-    assert pagesize == 32 or (pagesize > 0 and pagesize % 64 == 0)
+    assert (pagesize == 16 and (fp8_avg or fp4_avg)) or pagesize == 32 or (pagesize > 0 and pagesize % 64 == 0)
 
     q = torch.randn((batch_size, next_n, num_heads, head_dim), device='cuda', dtype=torch.bfloat16)
     weights = torch.randn((batch_size * next_n, num_heads), device='cuda', dtype=weights_dtype)
@@ -3543,7 +3552,7 @@ def test_paged_mqa_logits(args) -> None:
 
     if data_type == torch.float8_e4m3fn:
         q_fp8 = q.to(torch.float8_e4m3fn)
-        kv_cache_fp8 = kv_cache_cast_to_fp8(kv_cache)
+        kv_cache_fp8 = kv_cache.to(torch.float8_e4m3fn) if unscaled_kv else kv_cache_cast_to_fp8(kv_cache)
         metadata_extra = (next_n, num_heads, head_dim, torch.float8_e4m3fn)
         schedule_metadata = get_metadata_kernel(pre_context_lens, pagesize, deep_gemm.get_num_sms(),
                                                 indices=request_indices, metadata_extra=metadata_extra)
@@ -3609,18 +3618,27 @@ def test_paged_mqa_logits(args) -> None:
         assert get_ref_backend() == "device", "ref_backend only supports 'device' for Paged MQA Logits"
         # FP4 AVG uses represented Q/K values and FP32 dot products. Its BF16
         # output rounds each head, every reduction stage, and the final scale.
-        if fp8_h8:
+        # Use the represented FP8 operands so quantization error cannot hide a bad page.
+        avg_k_scales = None
+        if unscaled_kv:
+            ref_q, ref_kv = q_fp8.float(), kv_cache_fp8.float()
+        elif fp8_h8 or fp8_avg:
             packed = kv_cache_fp8.view(num_blocks, -1)
             values = packed[:, :pagesize * head_dim].contiguous().view(torch.float8_e4m3fn)
             scales = packed[:, pagesize * head_dim:].contiguous().view(torch.float32)
             ref_q = q_fp8.float()
-            ref_kv = values.float().view(num_blocks, pagesize, 1, head_dim) * scales.view(num_blocks, pagesize, 1, 1)
+            ref_kv = values.float().view(num_blocks, pagesize, 1, head_dim)
+            if fp8_avg:
+                avg_k_scales = scales
+            else:
+                ref_kv *= scales.view(num_blocks, pagesize, 1, 1)
         else:
             ref_q = q.float() if is_avg and data_type == torch.uint8 else q
             ref_kv = kv_cache.float() if is_avg and data_type == torch.uint8 else kv_cache
         ref_logits = ref_paged_mqa_logits(
             ref_q, ref_kv, weights, context_lens, block_tables, max_model_len, avg=is_avg,
-            avg_bf16_rounding=is_avg and data_type == torch.uint8 and logits_dtype == torch.bfloat16,
+            avg_bf16_rounding=is_avg and data_type != torch.int8 and logits_dtype == torch.bfloat16,
+            avg_k_scales=avg_k_scales,
         )
 
     # Accuracy check
@@ -3635,14 +3653,19 @@ def test_paged_mqa_logits(args) -> None:
         logits_masked = logits.masked_fill(ref_neginf_mask, 0)
         ref_logits_masked = ref_logits.masked_fill(ref_neginf_mask, 0)
 
-        if is_avg and data_type in (torch.uint8, torch.int8):
+        if is_avg:
             # Check each valid token/K pair: an aggregate error can hide a bad
             # request switch or a missing token in the next_n=5/6 tail.
             is_bf16 = logits_dtype == torch.bfloat16
+            if fp8_avg:
+                # FP8 accumulation differs from the FP32 reference near zero.
+                # BF16 also rounds each stage of the head reduction.
+                rtol, atol = (2e-2 if is_bf16 else 5e-4), 2e-3
+            else:
+                rtol, atol = (8e-3, 2e-3) if is_bf16 else (1e-4, 1e-4)
             torch.testing.assert_close(
                 logits_masked.float(), ref_logits_masked.to(logits_dtype).float(),
-                rtol=8e-3 if is_bf16 else 1e-4,
-                atol=2e-3 if is_bf16 else 1e-4,
+                rtol=rtol, atol=atol,
             )
         diff = torch.as_tensor(calc_diff(logits_masked, ref_logits_masked))
         threshold = 1.5e-3 if logits_dtype == torch.bfloat16 else 1e-3

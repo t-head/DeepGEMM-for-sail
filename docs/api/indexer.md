@@ -115,12 +115,11 @@ uses the explicitly supplied `cu_seq_len_k_start` / `cu_seq_len_k_end`.
 
 Q values have shape `[Q,1,H,D_storage]`, context lengths are contiguous
 int32 `[Q,1]`, and block tables have one int32 row per query with unit column
-stride. On M890, both weighted and AVG paged MQA support page size 32 or
+stride. On M890, weighted paged MQA supports page size 32 or
 any positive multiple of 64 (for example 192, 256, 512 or 1024). On 810E,
 weighted paged MQA supports positive multiples of 64. There is no fixed
-128-token page-size cap. The
-compute tile remains 64 rows, so larger pages do not increase tile resources;
-the alignment ensures each tile load stays within one physical page.
+128-token page-size cap. The compute tile remains 64 rows, so larger
+pages do not increase tile resources.
 810E page32 is rejected by metadata generation and compute due to an
 actlize TSM cross-cube addressing issue. Logits have logical shape
 `[Q,max_context_len]`. INT8 and legacy FP8 take Q values directly; MXFP4
@@ -614,9 +613,24 @@ and selected scheduling constraints, but does not detect every incorrect
 H/D/dtype hint; a successful call does not prove the hint is correct. Multiple speculative tokens remain
 supported for AVG; weighted callers flatten them into query rows.
 
-Paged quantized caches are byte views `[pages,P,1,value_bytes+4]`: each page
+On M890, paged AVG supports page sizes P=16, P=32 and any positive multiple
+of 64 for FP8 (4 heads) and MXFP4 (4 or 8 heads).
+
+Scaled paged caches use byte views `[pages,P,1,value_bytes+4]`. Each page
 contains all P data rows followed by all P four-byte scales, with optional
 page-stride padding. This is not an interleaved data+scale row layout.
+
+`fp8_paged_mqa_avg_logits` accepts both KV cache layouts at every supported
+page size.
+
+| Storage | Shape | Contents of a physical page |
+| --- | --- | --- |
+| `torch.uint8` | `[pages,P,1,D+4]` | P E4M3 rows followed by P FP32 scales |
+| `torch.float8_e4m3fn` | `[pages,P,1,D]` | P unscaled E4M3 rows |
+
+Both layouts use the same metadata and require a page stride that is a
+multiple of four bytes. Keep the cache on the same device as Q.
+Unscaled E4M3 is equivalent to using unit K scales.
 
 AVG integration must omit `clean_logits` and supply a positive
 `max_seqlen_k` for non-paged calls. For paged calls, keep N within 1–6
@@ -771,7 +785,7 @@ configuration.
 
 For FP8, dump/replay generates fresh inputs. Non-paged dumps record compressed
 mode. Ungrouped paged dumps record output capacity and summarize lengths for
-large batches.
+large batches. FP8 paged AVG dumps include `unscaled_kv:1` for plain E4M3 pages.
 
 ## Grouped paged DSA dump and replay
 
