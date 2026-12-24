@@ -47,7 +47,7 @@ CUTLASS_DEVICE void cp_async_16(void* dst, const void* src, const bool pred) {
 #if defined(__HGGC_ARCH__)
     const uint32_t dst_addr = smem_addr(dst);
     const uint32_t src_size = pred ? 16 : 0;
-    asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::
+    asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::
                  "r"(dst_addr), "l"(src), "r"(src_size));
 #endif
 }
