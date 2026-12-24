@@ -298,6 +298,8 @@ public:
                 const auto info = params_.src_info[offset_m + row];
                 owner = info.rank_idx;
                 slot = info.topk_idx * params_.token_capacity + info.token_idx;
+                // EP8 uses three rank bits. Narrow offsets bound slot * 5120 to uint32.
+                slot = (slot << 3) | owner;
             }
             asm volatile("" ::: "memory");
         }
@@ -319,7 +321,8 @@ public:
                     CUTLASS_PRAGMA_UNROLL
                     for (int i = 0; i < 8; ++i) {
                         const uint32_t row = warp * 8 + i;
-                        if (subtile_m_begin + row < valid_rows) {
+                        // The producer fills the entire 32x256 stage, including tail rows.
+                        {
                             const auto* src = &shared_accumulator_stage(row, lane * 8);
                             values[i] = *reinterpret_cast<const uint4*>(src);
                         }
@@ -334,9 +337,10 @@ public:
                     auto* local = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + n_base;
                     CUTLASS_PRAGMA_UNROLL
                     for (int i = 0; i < 8; ++i) {
-                        // Keep every lane in both shuffles, even on a partial tile.
-                        const auto rank = __shfl_sync(0xffffffffu, owner, 8 * step_m + i);
-                        const auto index = __shfl_sync(0xffffffffu, slot, 8 * step_m + i);
+                        // All lanes shuffle the packed route; only valid rows scatter.
+                        const auto key = __shfl_sync(0xffffffffu, slot, 8 * step_m + i);
+                        const uint32_t rank = key & 7;
+                        const uint32_t index = key >> 3;
                         if (subtile_m_begin + warp * 8 + i < valid_rows) {
                             auto* dst = scatter_buffer.map(local, rank) + index * N;
                             if (rank == scatter_buffer.rank_idx)
