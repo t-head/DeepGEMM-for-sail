@@ -101,6 +101,7 @@ public:
         uint32_t* units;
         uint64_t* suffix;
         bool tune_windows;
+        int compact_workers;
     };
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
@@ -108,12 +109,12 @@ public:
 extern "C" __global__ void {}(
     uint32_t nq, const uint32_t* lengths, const uint32_t* indices,
     uint32_t* metadata, uint32_t* units, uint64_t* suffix) {{
-    deep_gemm::fp4_varlen_metadata<{}, {}, {}, {}, {}, {}, {}>(nq, lengths, indices,
+    deep_gemm::fp4_varlen_metadata<{}, {}, {}, {}, {}, {}, {}, {}>(nq, lengths, indices,
         reinterpret_cast<deep_gemm::FP4VarlenCTAStart*>(metadata),
         units, suffix);
 }}
 )", kKernelName, args.block_q, args.split_kv, args.workers, args.singleton_cost_multiplier,
-            args.shared_rows, args.num_cus, args.tune_windows);
+            args.shared_rows, args.num_cus, args.tune_windows, args.compact_workers);
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.nq, args.lengths,
@@ -302,6 +303,7 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
                                     const std::string& element_acc, const std::string& element_logits,
                                     const std::string& element_weights, const std::string& dtype_tag,
                                     int num_heads, int head_dim, int page_kv, int block_kv, int max_context_len,
+                                    int pool_pages, int64_t block_table_cols,
                                     const std::string& kernel_name, bool is_avg,
                                     const ArgumentsT& kernel_params, bool wide_table_offset, bool has_kv_scale = true) {
     using Runtime = PagedMqaLogitsRuntime<ArgumentsT>;
@@ -318,9 +320,11 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
     if (wide_table_offset)
         kernel_template_args += is_fp4 and not grouped ? ", false, uint64_t" : ", uint64_t";
 
-    if (config.tune_windows || config.prefetch_max_q_span) {
+    if (config.tune_windows || config.prefetch_max_q_span || config.compact_workers) {
         if (!wide_table_offset) kernel_template_args += ", uint32_t";
         kernel_template_args += fmt::format(", {}, {}", config.tune_windows, config.prefetch_max_q_span);
+        if (config.compact_workers) kernel_template_args += fmt::format(", true, {}", config.unroll_kv);
+        if (config.cache_second_q) kernel_template_args += ", true";
     }
 
     const auto& args = typename Runtime::Args{
@@ -377,6 +381,10 @@ static void launch_paged_mqa_logits(const std::string& include_header, const std
             dg_prof_params.add_params("weights_dtype", std::string("bf16"));
         if (grouped) {
             dg_prof_params.add_params("is_varlen", true);
+            if (is_fp4) {
+                dg_prof_params.add_params("pool_pages", pool_pages);
+                dg_prof_params.add_params("block_table_cols", block_table_cols);
+            }
             add_paged_varlen_dump_params(dg_prof_params, kernel_params.indices,
                                          kernel_params.context_lens, kernel_params.batch_size);
         }
@@ -401,7 +409,8 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
         next_n, page_kv, num_heads, head_dim, qk_dtype, batch_size, num_sms, is_fp4, indices.has_value());
     const bool grouped = config.block_q != 0;
     if (grouped and is_fp4) {
-        const int rows = config.num_workers + 1;
+        // Both grids share a single scan. Two packed starts fit in one int32 pair.
+        const int rows = config.num_workers + 1 + config.compact_workers / 2;
         const int metadata_words = rows * 2;
         constexpr int SharedRows = FP4VarlenMetadataRuntime::kSharedWorkspaceRows;
         const int shared_rows = batch_size <= SharedRows ? SharedRows : 0;
@@ -425,6 +434,7 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
             .units = shared_rows ? nullptr : scratch + metadata_words,
             .suffix = shared_rows ? nullptr : reinterpret_cast<uint64_t*>(scratch + suffix_offset),
             .tune_windows = config.sample_windows,
+            .compact_workers = config.compact_workers,
         };
         const auto& runtime = compiler->build(FP4VarlenMetadataRuntime::kKernelName,
                                               FP4VarlenMetadataRuntime::generate(args));
@@ -485,11 +495,12 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
     // Grouped dispatch follows indices, never the opaque metadata shape.
     const auto config = deep_gemm_mqa_common::get_paged_mqa_config(
         next_n, page_kv, num_heads, head_dim, qk_dtype, is_fp4, indices.has_value(), batch_size, get_num_sms(),
-        num_kv_blocks, block_table.numel());
+        num_kv_blocks, block_table.numel(), max_context_len);
     const bool grouped = config.grouped;
     const auto& tile = config.tile;
+    const int primary_rows = config.primary_workers + 1;
     if (grouped) {
-        TORCH_CHECK(schedule_meta_size == get_num_sms() * tile.tb_per_cu + 1,
+        TORCH_CHECK(schedule_meta_size == primary_rows + config.compact_workers / 2,
                     is_fp4 ? "request indices require grouped MXFP4 metadata generated with the same indices and current num_sms"
                            : "request indices require grouped FP8 metadata generated with the same indices and current num_sms");
     } else if (is_fp4) {
@@ -529,13 +540,16 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
         tile, config.block_n(), num_heads, head_dim, static_cast<int>(q.element_size()),
         static_cast<int>(weights.element_size()), is_fp4, grouped);
     const int num_threads = deep_gemm_mqa_common::get_paged_num_threads(config.query_tiles, tile.split_kv, tile.warp_kv);
-    const LaunchArgs launch{dim3(schedule_meta_size - 1), dim3(num_threads), smem_size};
+    const bool compact = config.compact_workers && tile.stage_q == 1;
+    const int workers = compact ? config.compact_workers : config.primary_workers;
+    const LaunchArgs launch{dim3(grouped ? workers : schedule_meta_size - 1), dim3(num_threads), smem_size};
     const auto kernel_name = fmt::format("{}_attention_paged_mqa_logits_{}{}",
         dtype_tag == "int8" ? "ppu0010" : "ppu0015", dtype_tag, is_avg ? "_avg" : "");
 
     const auto* context_lens_ptr = reinterpret_cast<const uint32_t*>(context_lens.data_ptr());
     const auto* block_table_ptr = reinterpret_cast<const uint32_t*>(block_table.data_ptr());
     const auto* schedule_meta_ptr = reinterpret_cast<const uint32_t*>(schedule_meta.data_ptr());
+    if (compact) schedule_meta_ptr += 2 * primary_rows;
 
     // Row offsets count int32 page IDs. Check the last row without overflowing the product.
     const bool wide_table_offset = batch_size > 1 and
@@ -552,7 +566,8 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
                 "deep_gemm/impls/ppu0015_fp4_paged_mqa_logits.cuh", grouped ? "PPU0015_GroupedPagedMqaLogitsFP4" : "PPU0015_PagedMqaLogitsFP4",
                 scale_mode, config, launch, element_qk, element_acc, element_logits, element_weights, dtype_tag,
                 num_heads, head_dim, page_kv, grouped ? deep_gemm_mqa_common::FP4PagedVarlenConfig::kBlockKV : kPagedMqaBlockKV,
-                max_context_len, grouped ? kernel_name + "_grouped" : kernel_name, is_avg, args, wide_table_offset);
+                max_context_len, num_kv_blocks, block_table.size(1),
+                grouped ? kernel_name + "_grouped" : kernel_name, is_avg, args, wide_table_offset);
         };
         if (wide_table_offset)
             launch_fp4(static_cast<uint64_t>(block_table_stride));
@@ -562,7 +577,7 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
         launch_paged_mqa_logits(
             "deep_gemm/impls/ppu0010_paged_mqa_logits.cuh", "PPU0010_PagedMqaLogits", scale_mode, config, launch, element_qk, element_acc, element_logits,
             element_weights, dtype_tag, num_heads, head_dim, page_kv, kPagedMqaBlockKV, max_context_len,
-            grouped ? kernel_name + "_grouped" : kernel_name, is_avg,
+            num_kv_blocks, block_table.size(1), grouped ? kernel_name + "_grouped" : kernel_name, is_avg,
             PagedMqaLogitsArguments{q.data_ptr(), k.data_ptr(),
                                     k_scales.defined() ? k_scales.data_ptr<float>() : nullptr, weights_ptr,
                                     static_cast<uint32_t>(batch_size),

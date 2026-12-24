@@ -1,4 +1,5 @@
 #pragma once
+#include <cute/numeric/integral_constant.hpp>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/impls/mqa_logits_types.cuh>
 
@@ -287,15 +288,21 @@ __device__ __forceinline__ bool fp4_varlen_full_window(uint32_t nq, uint32_t cou
 
 // Only CTA boundaries are returned. Scan request cost from the end so a
 // single CTA can find the next request head across tiles with bounded storage.
-template <uint32_t BlockQ, uint32_t SplitKV, uint32_t NumWorkers, uint32_t SingletonCostMultiplier,
-          uint32_t SharedRows, uint32_t NumCUs = 0, bool TuneWindows = false>
+template <uint32_t BlockQ, uint32_t SplitKV, uint32_t PrimaryWorkers, uint32_t SingletonCostMultiplier,
+          uint32_t SharedRows, uint32_t NumCUs = 0, bool TuneWindows = false, uint32_t CompactWorkers = 0>
 __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t *lengths, const uint32_t *indices,
                                                     FP4VarlenCTAStart *metadata, uint32_t *units,
                                                     uint64_t *suffix) {
     static_assert(BlockQ == 2 || BlockQ == 4);
-    constexpr uint32_t Threads = 256, Warps = Threads / 32;
-    // Charge H32 request setup before dividing the remaining work into KV tiles.
-    constexpr uint64_t Startup = BlockQ == 4 ? 192 : 0;
+    constexpr bool PairedPages = CompactWorkers != 0;
+    constexpr uint32_t Threads = PairedPages ? 512 : 256, Warps = Threads / 32;
+    // Scale overheads in pages per split. Full grids of singleton runs
+    // still pay the entire setup cost because they cannot reuse KV.
+    constexpr uint32_t PagesPerSplit = PairedPages ? 2 : 1;
+    auto startup = [=](uint32_t count) -> uint64_t {
+        if constexpr (BlockQ != 4) return 0;
+        return count == 1 && nq > BlockQ * CompactWorkers ? 192 : 192 / PagesPerSplit;
+    };
     const uint32_t tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     bool streaming = false, bandwidth_bound = false;
     if constexpr (TuneWindows) {
@@ -342,7 +349,7 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
             if (following) {
                 end = (q & ~31u) + __ffs(following) - 1;
             } else {
-                for (uint32_t w = warp + 1; w < Warps && end == nq; ++w)
+                for (uint32_t w = warp + 1; w < Warps && (!PairedPages || w * 32 < nq) && end == nq; ++w)
                     end = warp_first[w];
                 if (end == nq)
                     end = next_run;
@@ -373,7 +380,12 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
                 unit = bandwidth_bound ? max(48u, 13u * count) : max(36u, unit);
             unit *= pack;
             const uint32_t splits = math::ceil_div(lengths[end - 1], SplitKV);
-            cost = uint64_t((splits + pack - 1) >> shift) * unit + (splits ? Startup : 0);
+            cost = uint64_t((splits + pack - 1) >> shift) * unit + (splits ? startup(count) : 0);
+            // Paired P64 has at most 65536 rows. Both unit and the split
+            // index (int32 context / 128) fit in 24 bits. Cache short run
+            // lengths in the high byte to avoid re-scanning indices per CTA.
+            if constexpr (PairedPages)
+                unit |= min(count, 255u) << 24;
             units[q] = unit;
         }
         const uint64_t own_cost = cost;
@@ -387,7 +399,30 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
         if (!lane)
             warp_cost[warp] = cost;
         __syncthreads();
-        if (!tid) {
+        if constexpr (PairedPages) {
+            // The wider CTA has two grids of workers. Scan its warp totals in
+            // one warp rather than serializing twice as many shared loads.
+            static_assert(Warps <= 32);
+            if (!warp) {
+                const uint64_t own = lane < Warps ? warp_cost[lane] : 0;
+                uint64_t acc = own;
+                uint32_t next = lane < Warps ? warp_first[lane] : nq;
+#pragma unroll
+                for (uint32_t off = 1; off < Warps; off <<= 1) {
+                    const uint32_t lo = __shfl_down_sync(0xffffffffu, uint32_t(acc), off);
+                    const uint32_t hi = __shfl_down_sync(0xffffffffu, uint32_t(acc >> 32), off);
+                    acc += (uint64_t(hi) << 32) | lo;
+                    next = min(next, __shfl_down_sync(0xffffffffu, next, off));
+                }
+                const uint64_t total = carried_cost + acc;
+                __syncwarp();
+                if (lane < Warps) warp_cost[lane] = total - own;
+                if (!lane) {
+                    carried_cost = total;
+                    next_run = min(next_run, next);
+                }
+            }
+        } else if (!tid) {
             uint64_t c = carried_cost;
             uint32_t next = next_run;
 #pragma unroll
@@ -419,7 +454,8 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
         }
         return lo;
     };
-    for (uint32_t worker = tid; worker <= NumWorkers; worker += Threads) {
+    auto boundary = [&](uint32_t worker, auto workers) {
+        constexpr uint32_t NumWorkers = decltype(workers)::value;
         // Quotient and remainder avoid overflow in total * worker.
         uint64_t target;
         if constexpr (BlockQ == 4 && NumCUs > 0 && NumCUs < NumWorkers) {
@@ -442,15 +478,28 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
         uint32_t q = first_below(0, remaining), split = 0;
         if (q < nq) {
             // The exclusive suffix drops only at nonempty request heads.
-            const uint32_t unit = units[q];
+            const uint32_t unit = PairedPages ? units[q] & 0xffffffu : units[q];
             const uint64_t before = q ? suffix[q - 1] : total;
             const uint64_t after = suffix[q];
             const uint64_t from_start = before - remaining, to_end = remaining - after;
-            const uint64_t margin = min(uint64_t(unit), total / NumWorkers / 2);
+            const uint32_t run = units[q] >> 24;
+            const uint64_t Startup = startup(run);
             const uint64_t tile_work_from_start = from_start > Startup ? from_start - Startup : 0;
+            // Keep the full rounding margin for short compact runs to avoid splitting them across CTAs.
+            const bool short_run = NumWorkers == CompactWorkers && before - after <= Startup + BlockQ * uint64_t(unit);
+            const uint64_t margin = min(uint64_t(unit) / (short_run ? 1 : PagesPerSplit), total / NumWorkers / 2);
             if (min(tile_work_from_start, to_end) <= margin) {
-                if (to_end < tile_work_from_start)
-                    q = first_below(q + 1, after);
+                if (to_end < tile_work_from_start) {
+                    // A cached run length points at the next head. Search again
+                    // only for a saturated length or an empty successor.
+                    const uint32_t next = q + run;
+                    if (PairedPages && !after)
+                        q = nq;
+                    else if (PairedPages && run != 255 && next < nq && suffix[next] < after)
+                        q = next;
+                    else
+                        q = first_below(q + 1, after);
+                }
             } else {
                 uint64_t split_cost = tile_work_from_start;
                 if constexpr (BlockQ == 4 && NumCUs > 0 && NumCUs < NumWorkers) {
@@ -461,14 +510,40 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
                 split = uint32_t(split_cost / unit);
             }
         }
-        metadata[worker] = FP4VarlenCTAStart{q, split};
+        return FP4VarlenCTAStart{q, split};
+    };
+    for (uint32_t worker = tid; worker <= PrimaryWorkers; worker += Threads) {
+        auto start = boundary(worker, cute::C<PrimaryWorkers>{});
+        if constexpr (PairedPages) {
+            // Cache the first nonempty run and its last row's context. A saturated
+            // field falls back to the live length or index array in the scorer.
+            const uint32_t q = start.source_q;
+            if (q < nq) {
+                const uint32_t count = units[q] >> 24;
+                start.kv_split |= count << 24;
+                if (count < 255 && nq <= UINT16_MAX)
+                    start.source_q |= min(65535u, lengths[q + count - 1]) << 16;
+            }
+        }
+        metadata[worker] = start;
+    }
+    if constexpr (PairedPages) {
+        // Dedicate separate warps to each schedule so both searches overlap.
+        static_assert(PrimaryWorkers < Threads / 2 && CompactWorkers <= Threads / 2);
+        const uint32_t worker = tid - Threads / 2;
+        if (worker < CompactWorkers) {
+            auto start = boundary(worker, cute::C<CompactWorkers>{});
+            auto* compact = reinterpret_cast<uint32_t*>(metadata + PrimaryWorkers + 1);
+            // nq may be 65536. Reserve all ones for the implicit end of the grid.
+            compact[worker] = start.source_q == nq ? ~0u : start.source_q | (start.kv_split << 16);
+        }
     }
     __syncthreads();
 }
 
 // Owns worker permutation, request ranges and two-Q-block reuse windows.
 template <uint32_t BlockQ, uint32_t SplitKV, uint32_t BlockKV, uint32_t WorkersPerCU,
-          uint32_t MaxResidentQBlocks = 2>
+          uint32_t MaxResidentQBlocks = 2, bool PairedPages = false, bool CacheSecondQ = false>
 struct FP4GroupedPagedScheduler {
     static_assert(MaxResidentQBlocks == 1 || MaxResidentQBlocks == 2);
     const FP4VarlenCTAStart* starts;
@@ -482,30 +557,62 @@ struct FP4GroupedPagedScheduler {
         // Offset each scheduling layer to spread sparse nonempty ranges
         // across CU positions while preserving the original cost mixing.
         const uint32_t worker = slot * num_cus + (blockIdx.x % num_cus + slot) % num_cus;
-        const FP4VarlenCTAStart first = starts[worker], last = starts[worker + 1];
+        constexpr bool Compact = PairedPages && MaxResidentQBlocks == 1;
+        constexpr bool CachedRun = PairedPages && MaxResidentQBlocks == 2;
+        auto start = [&](uint32_t i) {
+            if constexpr (!Compact) return starts[i];
+            const uint32_t packed = i < gridDim.x ? reinterpret_cast<const uint32_t*>(starts)[i] : ~0u;
+            return packed == ~0u ? FP4VarlenCTAStart{nq, 0} : FP4VarlenCTAStart{packed & 0xffffu, packed >> 16};
+        };
+        // Preserve direct paired-word loads on ordinary schedules. Routing
+        // those loads through the decoder changes P128 instruction scheduling.
+        auto first = PairedPages ? start(worker) : starts[worker];
+        auto last = PairedPages ? start(worker + 1) : starts[worker + 1];
+        const uint32_t cached = CachedRun && nq <= UINT16_MAX ? first.source_q >> 16 : 0;
+        if (CachedRun && nq <= UINT16_MAX) {
+            first.source_q &= UINT16_MAX;
+            last.source_q &= UINT16_MAX;
+        }
+        const uint32_t hint = CachedRun ? first.kv_split >> 24 : 0;
+        if constexpr (CachedRun) {
+            first.kv_split &= 0xffffffu;
+            last.kv_split &= 0xffffffu;
+        }
         constexpr uint32_t MathGroups = SplitKV / BlockKV;
         for (uint32_t q = first.source_q; q <= last.source_q && q < nq;) {
             if (q == last.source_q && last.kv_split == 0) break;
-            const uint32_t id = __ldg(indices + q);
-            uint32_t run_end = q + 1;
-            while (run_end < nq && __ldg(indices + run_end) == id) ++run_end;
+            uint32_t run_end = q + hint;
+            // Zero is missing and 255 is saturated. Hints apply only to the first run.
+            if (q != first.source_q || hint - 1 >= 254) {
+                const uint32_t id = __ldg(indices + q);
+                run_end = q + 1;
+                while (run_end < nq && __ldg(indices + run_end) == id) ++run_end;
+            }
             const uint32_t count = run_end - q;
             const uint32_t blocks = math::ceil_div(count, BlockQ);
             // One or two Q blocks can split the run without dynamic division.
             const uint32_t base = blocks <= 2 ? count >> (blocks - 1) : count / blocks;
             const uint32_t remainder = count - base * blocks;
             const uint32_t valid = base + (remainder != 0);
-            const uint32_t context = __ldg(lengths + run_end - 1);
+            const uint32_t context = cached - 1 < UINT16_MAX - 1 && q == first.source_q
+                ? cached : __ldg(lengths + run_end - 1);
             // Match the split granularity used by fp4_varlen_metadata.
             const uint32_t pack = fp4_varlen_full_window<BlockQ>(nq, valid) ? 4u : (valid <= BlockQ / 2 ? 2u : 1u);
             const uint32_t begin = q == first.source_q ? first.kv_split * MathGroups * pack : 0;
             const uint32_t end = q == last.source_q ? last.kv_split * MathGroups * pack
                 : deep_gemm::math::ceil_div(context, BlockKV);
             if (begin < end) {
-                if (blocks > 1 || (BlockQ == 4 && valid == 3)) {
+                if (CacheSecondQ && count == BlockQ + 1) {
+                    // The first row shares KV with the following register-resident tile.
+                    on_request(FP4VarlenQBlock{q, 1, context, q},
+                               FP4VarlenQBlock{q + 1, BlockQ, context, q}, begin, end);
+                } else if (blocks > 1 || (BlockQ == 4 && valid == 3)) {
                     uint32_t source = q;
                     for (uint32_t block = 0; block < blocks; block += MaxResidentQBlocks) {
-                        const uint32_t count0 = base + (block < remainder);
+                        // Without a second resident Q block, finish the full tile
+                        // first. The remaining row uses the folded singleton path.
+                        const uint32_t count0 = Compact && count == BlockQ + 1
+                            ? (block == 0 ? BlockQ : 1u) : base + (block < remainder);
                         const uint32_t count1 = MaxResidentQBlocks == 2 && block + 1 < blocks
                             ? base + (block + 1 < remainder) : 0;
                         on_request(FP4VarlenQBlock{source, count0, context, q},
