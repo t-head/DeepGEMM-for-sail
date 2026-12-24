@@ -1096,12 +1096,20 @@ def test_mega_moe(case, fast_math, mega_moe_group):
                   fast_math=fast_math)
 
 
-@pytest.mark.parametrize("topk", [6, 4], ids=["sliced", "fallback"])
+@pytest.mark.parametrize("topk", [6, 4], ids=["small_batch", "fallback"])
 def test_mega_moe_ep8_l2_scatter(topk, mega_moe_group):
     # 52 expert slots per rank. Include partial tiles and vary weights between
     # graph replays to exercise the per-slice publication protocol.
     case = MegaMoECase("ep8_l2_scatter", 5120, 2304, 416, topk, 4096,
                        tokens=(1, 1024, 2048, 4093, 4096), clamp=10.0, worlds=(8,), routing="random")
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, reference_tokens=8, edge_cases=True, verbose=False)
+
+
+def test_mega_moe_ep8_l2_slice_threshold(mega_moe_group):
+    # Exercise both sides of the slicing threshold in one workspace.
+    case = MegaMoECase("ep8_l2_threshold", 5120, 2304, 416, 6, 32768,
+                       tokens=(32767, 32768), clamp=10.0, worlds=(8,), routing="skewed")
     case.require_world()
     _run_mega_moe(case, mega_moe_group, reference_tokens=8, edge_cases=True, verbose=False)
 

@@ -336,7 +336,51 @@ void ppu0015_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, ty
     constexpr int kSlices = 5;
     constexpr bool kSliceGroup = !DG_MEGAMOE_SPLIT_SYNC && Ranks == 8 && Hidden == 5120 &&
                                  Groups == 52 && TopK == 6;
+    auto run_unsliced = [&]() __attribute__((always_inline)) {
+        op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
+        if constexpr (kSliceGroup) {
+            // Our complete output was released by scatter_release. Other ranks
+            // can be sliced even when this rank has a small or empty batch.
+            if (blockIdx.x == 0) {
+                CUTLASS_PRAGMA_UNROLL
+                for (int bank = 1; bank < kSlices; ++bank)
+                    comm::rank_arrive<Ranks>(scatter_buffer, signals->scatter_arrivals + bank * Ranks,
+                                             (generation << 1) | uint32_t(Kernel::kWideWriter));
+            }
+        }
+        if constexpr (Ranks == 8 && !kSliceGroup) {
+            // A different workspace view can leave slice banks untouched for
+            // an entire generation cycle. Retire those tags before wrap. No
+            // rank reads or publishes slice banks on this group-wide path.
+            if (generation == kFusedRoundGenerationLimit && blockIdx.x == 0 &&
+                threadIdx.x < (kSlices - 1) * Ranks)
+                __stbl(signals->scatter_arrivals + Ranks + threadIdx.x, 0u);
+        }
+        if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
+            comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation,
+                                            reinterpret_cast<uint32_t*>(smem));
+            mega_moe_reduce<Kernel, Ranks, TopK, Hidden, Groups, kColumnSplits, kReduceGroupThreads, kOutputAligned>(
+                scatter_buffer, epilogue.token_capacity, reduce, *reinterpret_cast<const uint64_t*>(smem));
+        }
+    };
+
     if constexpr (kSliceGroup && Kernel::kSliceGeometry) {
+        // Five grid barriers only amortize on large, imbalanced batches.
+        // Each warp reads the same immutable histogram for all 52 local experts.
+        // Use the normal full-bank publication path even if peers choose slicing.
+        auto should_slice = [&]() __attribute__((always_inline)) {
+            if (reduce.tokens < 32768) return false;
+            const int lane = threadIdx.x % 32;
+            const uint32_t a = __ldg(scheduler.grouped_layout + lane);
+            const uint32_t b = __ldg(scheduler.grouped_layout + (Groups - 32) + lane);
+            const uint32_t lo = __reduce_min_sync(0xffffffffu, a < b ? a : b);
+            const uint32_t hi = __reduce_max_sync(0xffffffffu, a > b ? a : b);
+            return hi - lo > lo / 2;
+        };
+        if (!should_slice()) {
+            run_unsliced();
+            return;
+        }
         constexpr int kWriters = scatter_pipeline::kSliceWriters;
         constexpr int kReaders = scatter_pipeline::kSliceReaders;
         constexpr int kThreads = 64;
@@ -409,31 +453,7 @@ void ppu0015_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, ty
         }
         reduce_slice(kSlices - 1, 0);
     } else {
-        op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
-        if constexpr (kSliceGroup) {
-            // Our complete output was released by scatter_release. Other ranks
-            // can be sliced even when this rank has a small or empty batch.
-            if (blockIdx.x == 0) {
-                CUTLASS_PRAGMA_UNROLL
-                for (int bank = 1; bank < kSlices; ++bank)
-                    comm::rank_arrive<Ranks>(scatter_buffer, signals->scatter_arrivals + bank * Ranks,
-                                             (generation << 1) | uint32_t(Kernel::kWideWriter));
-            }
-        }
-        if constexpr (Ranks == 8 && !kSliceGroup) {
-            // A different workspace view can leave slice banks untouched for
-            // an entire generation cycle. Retire those tags before wrap. No
-            // rank reads or publishes slice banks on this group-wide path.
-            if (generation == kFusedRoundGenerationLimit && blockIdx.x == 0 &&
-                threadIdx.x < (kSlices - 1) * Ranks)
-                __stbl(signals->scatter_arrivals + Ranks + threadIdx.x, 0u);
-        }
-        if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
-            comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation,
-                                            reinterpret_cast<uint32_t*>(smem));
-            mega_moe_reduce<Kernel, Ranks, TopK, Hidden, Groups, kColumnSplits, kReduceGroupThreads, kOutputAligned>(
-                scatter_buffer, epilogue.token_capacity, reduce, *reinterpret_cast<const uint64_t*>(smem));
-        }
+        run_unsliced();
     }
 }
 
