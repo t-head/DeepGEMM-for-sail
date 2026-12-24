@@ -6,6 +6,7 @@ import re
 import traceback
 import functools
 import statistics
+from contextlib import contextmanager
 from deep_gemm import get_m_alignment_for_contiguous_layout
 try:
     from deep_gemm import get_col_major_tma_aligned_tensor
@@ -65,7 +66,7 @@ class MajorTypeAB(Enum):
 def get_arch_version() -> int:
     # Compute capability as a single comparable integer (major * 10 + minor):
     # PPU1.0 (ZW810E) reports 8.0 -> 80, PPU1.5 (ZW890) reports 8.9 -> 89.
-    # Usage: `get_arch_version() >= 89` means "PPU1.5 (sm_89) or later".
+    # Usage: `get_arch_version() >= 89` means "PPU1.5 or later".
     major, minor = torch.cuda.get_device_capability()
     return major * 10 + minor
 
@@ -1033,7 +1034,7 @@ def read_cycle_from_nculog(filename, include_nvfp4_decode=False):
         op = kernel_list[i]
         cycle = cycles_list[i]
         op_cycles[op] = cycle
-        # The C++ JIT names its kernels by dtype tag (e.g. `attention_mqa_logits_int8`), so
+        # The C++ JIT names its kernels by dtype tag (e.g. `ppu0010_attention_mqa_logits_int8`), so
         # include attention and MHC kernels in the totals. Metadata scheduling kernels are
         # reported in `op_cycles` but excluded from the totals.
         is_nvfp4_kernel = include_nvfp4_decode and any(
@@ -1066,7 +1067,7 @@ def clean_casename(name):
 
 def run_cycle_on_device(cases, output_file, dev="gpu", mode="metrics", gpu_id="0"):
     # Kernel filter for the PPU profiler. `attention_` is needed because the C++ JIT emits
-    # `attention_mqa_logits_*` / `attention_paged_mqa_logits_*`, which match none of the other terms.
+    # `ppu00*_attention_mqa_logits_*` / `ppu00*_attention_paged_mqa_logits_*`, which match none of the other terms.
     # Without it the profiler silently reports 0 for these attention kernels.
     ppu_kernel_name = "--kernel-name 'regex:Kernel|device_kernel|batched_gemvt*|gemm*|attention_|mhc|w4a8_nvfp4|dequantize_nvfp4_fp8'"
     output_lines = list()
@@ -1191,7 +1192,7 @@ def read_numbers_from_file(file_path):
 def parse_deepgemm_string_re(s):
     # give default value, for fp8 we have block and channel
     result = {"distribution": "uniform", "enable_sbo_overlap": False}
-    supported_gemm_type = ["GroupedContiguous", "GroupedNoPad", "GroupedFused", "GroupedMasked", "Normal", "DenseGemm", "HcPrenormGemm", "MqaLogits", "PagedMqaLogits", "MqaAvgLogits", "PagedMqaAvgLogits", "BatchGemm", "SparseMqaLogits", "PagedSparseMqaLogits", "MegaMhc", "AttentionRegression", "Preprocess", "Activation", "MoeAlign", "MegaGate", "V41fQkvLora", "V41fWvOProj"]
+    supported_gemm_type = ["GroupedContiguous", "GroupedNoPad", "GroupedFused", "GroupedMasked", "Normal", "DenseGemm", "HcPrenormGemm", "MqaLogits", "PagedMqaLogits", "MqaAvgLogits", "PagedMqaAvgLogits", "BatchGemm", "SparseMqaLogits", "PagedSparseMqaLogits", "MegaMhc", "MegaHC", "DenseFused", "AttentionRegression", "Preprocess", "Activation", "MoeAlign", "MegaGate", "V41fQkvLora", "V41fWvOProj"]
     supported_indexer_epilogue_type = ["fp32", "bf16"]
     supported_quant_type = ["non_quantized", "block", "channel", "group"]
     import re
@@ -1438,6 +1439,17 @@ def dense_pipeline_inputs(a, b, pattern):
     if m and n > 1:
         bias[0, 1] = 1 + 1 / 4096  # FP32 C must not be rounded to BF16.
     return product.to(a.device), bias
+
+
+@contextmanager
+def _deterministic_algorithms(enabled):
+    previous = deep_gemm.get_deterministic_algorithms()
+    try:
+        deep_gemm.use_deterministic_algorithms(enabled)
+        assert deep_gemm.get_deterministic_algorithms() == enabled
+        yield
+    finally:
+        deep_gemm.use_deterministic_algorithms(previous)
 
 
 def check_dense_810e_layouts(a, b, out):
@@ -1742,6 +1754,11 @@ def test_dense_gemm_api(args):
         if args.get('check_contract'):
             if args.get('device') == '810e':
                 check_dense_810e_layouts(a, b, out)
+                if check:
+                    other = torch.empty_like(out)
+                    with _deterministic_algorithms(not deep_gemm.get_deterministic_algorithms()):
+                        deep_gemm.bf16_gemm_nt(a, b, other)
+                    gemm_assert_exact(other, out)
             if check:
                 # Empty and size-one dimensions do not constrain contiguous strides.
                 single = a.new_empty_strided((1, 1), (2, 2))
@@ -1881,11 +1898,11 @@ def run_nvfp4_case(args):
 
 
 def _check_batch_invariant_nt(args):
-    from deep_gemm import batch_invariant
-
     m, n, k = args['m'], args['n'], args['k']
-    if args['data_type'] != torch.bfloat16 or not batch_invariant.supports_nt_shape(n, k):
-        raise ValueError('Batch-invariant replay requires dense BF16 NT with aligned N and K')
+    if (not is_ppu1v5_device() or args['data_type'] != torch.bfloat16 or
+            min(n, k) <= 0 or n % 8 or k % 8 or args.get('layout', 'nt') != 'nt' or
+            args.get('accumulate', 'none') != 'none' or 'configs' in args):
+        raise ValueError('Batch-invariant replay requires automatic M890 BF16 NT without C and aligned N and K')
     check = get_acc_check() and not os.environ.get('HGGC_WARM_UP') and deep_gemm.get_compile_mode() != 1
     # Random BF16 data is intentional. Exactly representable partial sums
     # would hide the change in reduction order that this regression detects.
@@ -1895,24 +1912,31 @@ def _check_batch_invariant_nt(args):
         a = torch.randn(rows, k, generator=generator, dtype=torch.bfloat16).cuda()
         b = torch.randn(n, k, generator=generator, dtype=torch.bfloat16).cuda()
         out = a.new_empty((m, n))
-        batch_invariant.bf16_gemm_nt(a[:m], b, out)
+        deep_gemm.bf16_gemm_nt(a[:m], b, out)
         if not check:
             return
         ref = a.new_empty((rows, n))
-        batch_invariant.bf16_gemm_nt(a, b, ref)
+        deep_gemm.bf16_gemm_nt(a, b, ref)
         assert calc_diff(ref, gemm_reference(a, b)) < 0.001
+        assert torch.equal(out.view(torch.int16), ref[:m].view(torch.int16))
+        # SGLang passes the transposed view of a contiguous [N, K] weight to NN.
+        out.fill_(float('nan'))
+        deep_gemm.bf16_gemm_nn(a[:m], b.T, out)
         assert torch.equal(out.view(torch.int16), ref[:m].view(torch.int16))
         perm = torch.randperm(rows, generator=generator).cuda()[:m]
         for idx in (slice(7, 7 + m), perm):
-            batch_invariant.bf16_gemm_nt(a[idx], b, out)
+            deep_gemm.bf16_gemm_nt(a[idx], b, out)
             assert torch.equal(out.view(torch.int16), ref[idx].view(torch.int16))
         if args.get('graph_replay'):
-            x = a[:m].clone()
+            x, weight = a[:m].clone(), b.clone()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                batch_invariant.bf16_gemm_nt(x, b, out)
+                deep_gemm.bf16_gemm_nn(x, weight.T, out)
             for idx in (perm, slice(7, 7 + m)):
                 x.copy_(a[idx])
+                # Reorder the weights in place and the corresponding reference columns.
+                weight.copy_(weight.flip(0))
+                ref = ref.flip(1)
                 out.fill_(float('nan'))
                 graph.replay()
                 assert torch.equal(out.view(torch.int16), ref[idx].view(torch.int16))
@@ -1931,7 +1955,8 @@ def test_gemm(args) -> None:
     m, n, k, d = args['m'], args['n'], args['k'], args["data_type"]
     quant_type = args['quant_type'] if 'quant_type' in args else 'block'
     if args.get('batch_invariant'):
-        return _check_batch_invariant_nt(args)
+        with _deterministic_algorithms(True):
+            return gemm_call_with_sms(args, lambda: _check_batch_invariant_nt(args))
     regression = args.get('bf16_regression')
     if regression:
         if d != torch.bfloat16 or regression not in ('alignment_cache', 'n1_cu_limit'):
@@ -2481,8 +2506,14 @@ def _test_k_grouped_bf16(args, *, nopad):
 _GROUPED_BF16_MODES = ("alias", "alias", "separate")
 
 
+def _grouped_bf16_entry(nn, b_nt):
+    if nn:
+        return deep_gemm.m_grouped_bf16_gemm_nn_contiguous, b_nt.transpose(1, 2)
+    return deep_gemm.m_grouped_bf16_gemm_nt_contiguous, b_nt
+
+
 def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0, d_offset=0,
-                           check=True, device="cpu", benchmark=False, compact=False, transpose_b=False):
+                           check=True, device="cpu", benchmark=False, compact=False, transpose_b=False, nn=False):
     alignment = 1 if compact else get_m_alignment_for_contiguous_layout()
     m = sum(round_up(length, alignment) for length in lengths)
     rng = torch.Generator(device=device).manual_seed(103)
@@ -2518,7 +2549,7 @@ def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0, d_
     c, d = c_store[16 + c_offset:-16].view(m, n), d_store[16 + d_offset:-16].view(m, n)
     c.copy_(initial)
     d.copy_(initial)
-    op = deep_gemm.m_grouped_bf16_gemm_nt_contiguous
+    op, b = _grouped_bf16_entry(nn, b)
     if check:
         valid = ids >= 0
         expected = initial_valid = initial[valid]
@@ -2541,14 +2572,17 @@ def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0, d_
         for storage, first in ((d_store, 16 + d_offset), (c_store, 16 + c_offset)):
             assert (storage[:first] == -117).all() and (storage[-16:] == -117).all()
         if transpose_b and not compact:
-            bad = torch.empty((len(lengths), k, n + 8), device="cuda", dtype=b.dtype)[..., :n].transpose(1, 2)
-            _reject_grouped_bf16(d, a, bad, d, layout, message="packed K-major or packed MN-major")
+            bad = torch.empty((len(lengths), k, n + 8), device="cuda", dtype=b.dtype)[..., :n]
+            _reject_grouped_bf16(d, a, bad if nn else bad.transpose(1, 2), d, layout, op=op,
+                                 message="packed K-major or packed MN-major")
 
 
-def _reject_grouped_bf16(d, /, *args, error=RuntimeError, message=None, **kwargs):
+def _reject_grouped_bf16(d, /, *args, op=None, error=RuntimeError, message=None, **kwargs):
+    if op is None:
+        op = deep_gemm.m_grouped_bf16_gemm_nt_contiguous
     original = d.clone()
     try:
-        deep_gemm.m_grouped_bf16_gemm_nt_contiguous(*args, **kwargs)
+        op(*args, **kwargs)
     except error as exc:
         if message is not None:
             assert message in str(exc), str(exc)
@@ -2557,13 +2591,13 @@ def _reject_grouped_bf16(d, /, *args, error=RuntimeError, message=None, **kwargs
         raise AssertionError("Invalid grouped BF16 arguments were accepted")
 
 
-def _check_grouped_bf16_graph(a, b, d, ends, replays):
-    op = functools.partial(deep_gemm.m_grouped_bf16_gemm_nt_contiguous, a, b, d, ends, use_psum_layout=True)
-    op()
+def _check_grouped_bf16_graph(op, a, b, d, ends, replays):
+    run = functools.partial(op, a, b, d, ends, use_psum_layout=True)
+    run()
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        op()
+        run()
     for offsets in replays:
         ends.copy_(ends.new_tensor(offsets))
         d.fill_(-117)
@@ -2575,7 +2609,7 @@ def _check_grouped_bf16_graph(a, b, d, ends, replays):
         assert (d[start:] == -117).all()
 
 
-def _check_grouped_bf16_layout(args, lengths, configs, check):
+def _check_grouped_bf16_layout(args, lengths, configs, check, nn):
     m, n, k = (args[key] for key in ("m", "n", "k"))
     a_rows, d_rows = (args[key] for key in ("a_rows", "d_rows"))
     padding = args.get("leading_padding", 0)
@@ -2586,14 +2620,13 @@ def _check_grouped_bf16_layout(args, lengths, configs, check):
     counts = torch.tensor(lengths, device="cuda", dtype=torch.int32)
     experts = torch.arange(len(lengths), device="cuda", dtype=torch.int32)
     weights.mul_((experts + 1)[:, None, None])
-    b = weights.transpose(1, 2)
+    op, b = _grouped_bf16_entry(nn, weights.transpose(1, 2))
     packed = b.contiguous()
     ids = torch.repeat_interleave(experts, counts, output_size=m - padding)
     ids = torch.cat((ids.new_full((padding,), -1), ids))
     ends = counts.cumsum(0, dtype=torch.int32)
     d = torch.empty((d_rows, n), device="cuda", dtype=torch.bfloat16)
 
-    op = deep_gemm.m_grouped_bf16_gemm_nt_contiguous
     modes = (args.get("accumulate", "none"),) if padding or "accumulate" in args else ("none", "alias")
     layouts = (False,) if padding or n % 8 or k % 8 else (False, True)
     for compact in layouts:
@@ -2612,12 +2645,12 @@ def _check_grouped_bf16_layout(args, lengths, configs, check):
 
     if check and not padding:
         too_many = ids.new_zeros(min(a_rows, d_rows) + 1)
-        _reject_grouped_bf16(d, a, b, d, too_many, message="m_indices row count must fit in A and D")
+        _reject_grouped_bf16(d, a, b, d, too_many, op=op, message="m_indices row count must fit in A and D")
         d.fill_(-117)
         op(a, b, d, ids[:0])
         assert (d == -117).all()
         if "graph_ends" in args:
-            _check_grouped_bf16_graph(a, packed, d, ends, args["graph_ends"])
+            _check_grouped_bf16_graph(op, a, packed, d, ends, args["graph_ends"])
 
 
 def _check_grouped_bf16_interface(m, n, k, configs):
@@ -2636,13 +2669,34 @@ def _check_grouped_bf16_interface(m, n, k, configs):
                          message="out overlaps a grouped GEMM input")
     _reject_grouped_bf16(d, a=a, b=b, d=d, grouped_layout=ids, error=TypeError)
 
+    nn = deep_gemm.m_grouped_bf16_gemm_nn_contiguous
+    w = b.transpose(1, 2)
+    nn(a=a, b=w, d=d, grouped_layout=ids, epilogue=None)
+    assert (d == k).all()
+    nn(a, w, d, ids, "nk", False, True, None, configs=configs, c=d)
+    assert (d == 2 * k).all()
+    _reject_grouped_bf16(d, a, w[:, :-1], d, ids, op=nn)
+    _reject_grouped_bf16(d, a, w, d, ids.long(), op=nn)
+    _reject_grouped_bf16(d, a, w, d, ids, op=nn, epilogue=object(), error=TypeError)
 
-def _run_grouped_bf16_bad_ends(m, out_m, n, k, ends):
+    with torch.inference_mode():
+        x, weight, rows = a.clone(), w.contiguous(), ids.clone()
+        c = torch.full_like(d, 3)
+        out = torch.full_like(d, -117)
+        nn(x, weight, out, rows, c=c)
+        assert (out == k + 3).all() and (c == 3).all()
+        nn(x, weight, out, rows, c=out)
+        assert (out == 2 * k + 3).all()
+        nn(x, weight, out, rows[:0], c=c)
+        assert (out == 2 * k + 3).all()
+
+
+def _run_grouped_bf16_bad_ends(m, out_m, n, k, ends, nn):
     a = torch.ones((m, k), device="cuda", dtype=torch.bfloat16)
     b = torch.ones((len(ends), n, k), device="cuda", dtype=torch.bfloat16)
     d = torch.empty((out_m, n), device="cuda", dtype=torch.bfloat16)
     valid = torch.full((len(ends),), min(m, out_m), device="cuda", dtype=torch.int32)
-    op = deep_gemm.m_grouped_bf16_gemm_nt_contiguous
+    op, b = _grouped_bf16_entry(nn, b)
     op(a, b, d, valid, use_psum_layout=True)
     torch.cuda.synchronize()
     print("valid compact layout passed", flush=True)
@@ -2650,7 +2704,7 @@ def _run_grouped_bf16_bad_ends(m, out_m, n, k, ends):
     torch.cuda.synchronize()
 
 
-def _check_grouped_bf16_bad_ends(lengths, n, k):
+def _check_grouped_bf16_bad_ends(lengths, n, k, nn):
     import json
     import sys
 
@@ -2659,7 +2713,8 @@ def _check_grouped_bf16_bad_ends(lengths, n, k):
     b = torch.ones((len(lengths), n, k), device="cuda", dtype=torch.bfloat16)
     d = torch.full((m, n), -117, device="cuda", dtype=torch.bfloat16)
     ends = torch.tensor(lengths, device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
-    _reject_grouped_bf16(d, a, b, d, ends.long(), use_psum_layout=True)
+    op, b = _grouped_bf16_entry(nn, b)
+    _reject_grouped_bf16(d, a, b, d, ends.long(), op=op, use_psum_layout=True)
 
     # A device assert can invalidate the CUDA context, so run each bad offset in a child.
     child = ("import json, sys; sys.path[:] = json.loads(sys.argv[1]); "
@@ -2667,16 +2722,31 @@ def _check_grouped_bf16_bad_ends(lengths, n, k):
     offsets = [sum(lengths[:i + 1]) for i in range(len(lengths))]
     offsets[-1] += 1
     for a_rows, d_rows in ((m, m + 2), (m + 2, m)):
-        spec = json.dumps((a_rows, d_rows, n, k, offsets))
+        spec = json.dumps((a_rows, d_rows, n, k, offsets, nn))
         proc = subprocess.run([sys.executable, "-c", child, json.dumps(sys.path), spec], capture_output=True, text=True)
         output = proc.stdout + proc.stderr
         rejected = "cu_seqlens must" in output or "device-side assert" in output
         assert proc.returncode != 0 and "valid compact layout passed" in proc.stdout and rejected, output
 
 
+def _check_grouped_bf16_810e(m, n, k):
+    a = torch.ones((m, k), device="cuda", dtype=torch.bfloat16)
+    b = torch.ones((1, n, k), device="cuda", dtype=torch.bfloat16)
+    d = torch.zeros((m, n), device="cuda", dtype=torch.bfloat16)
+    ids = torch.zeros(m, device="cuda", dtype=torch.int32)
+    deep_gemm.m_grouped_bf16_gemm_nt_contiguous(a, b, d, ids)
+    assert (d == k).all()
+    # Reject even when the NN wrapper would turn the view back into packed NT.
+    w = b.transpose(1, 2)
+    for rhs in (w, w.contiguous()):
+        _reject_grouped_bf16(d, a, rhs, d, ids, op=deep_gemm.m_grouped_bf16_gemm_nn_contiguous,
+                             message="require PPU1.5")
+
+
 def _run_grouped_bf16_case(args):
     accumulation = args.get("accumulate", "none")
-    b_layout = args.get("b_layout", "k_major")
+    nn = args.get("layout") == "nn"
+    b_layout = args.get("b_layout", "mn_major" if nn else "k_major")
     regression = args.get("bf16_regression")
     part = args.get("regression_part")
     check = get_acc_check() and not os.environ.get("HGGC_WARM_UP") and deep_gemm.get_compile_mode() != 1
@@ -2689,15 +2759,19 @@ def _run_grouped_bf16_case(args):
     configs = (*args["configs"], (0, 0, 0)) if "configs" in args else None
     if regression and (len(lengths) != args["groups"] or sum(lengths) + args.get("leading_padding", 0) != args["m"]):
         raise ValueError("Grouped BF16 distribution and leading padding must match groups and m")
+    if regression == "nn_unsupported" and get_arch_version() == 80:
+        if check:
+            _check_grouped_bf16_810e(args["m"], n, k)
+        return
     if regression == "layout" and "a_rows" in args:
-        return _check_grouped_bf16_layout(args, lengths, configs, check)
+        return _check_grouped_bf16_layout(args, lengths, configs, check, nn)
     if (regression, part) == ("accumulation", "interface"):
         if check:
             _check_grouped_bf16_interface(args["m"], n, k, configs)
         return
     if (regression, part) == ("accumulation", "invalid_ends"):
         if check:
-            _check_grouped_bf16_bad_ends(lengths, n, k)
+            _check_grouped_bf16_bad_ends(lengths, n, k, nn)
         return
     if part is not None or regression not in (None, "accumulation", "layout"):
         raise ValueError(f"Unknown grouped BF16 regression {regression}, part {part}")
@@ -2706,12 +2780,12 @@ def _run_grouped_bf16_case(args):
     device = "cpu" if regression or (check and get_ref_backend() == "host") else "cuda"
     _exercise_grouped_bf16(lengths, n, k, modes, configs=configs, c_offset=args.get("c_offset", 0),
                            d_offset=args.get("d_offset", 0), check=check, device=device, benchmark=get_benchmark() and not regression,
-                           compact=bool(args.get("use_psum_layout")), transpose_b=b_layout == "mn_major")
+                           compact=bool(args.get("use_psum_layout")), transpose_b=b_layout == "mn_major", nn=nn)
 
 
 def test_m_grouped_gemm_contiguous(args) -> None:
     if ("b_layout" in args or args.get("bf16_regression") or args.get("accumulate", "none") != "none"
-            or args.get("use_psum_layout")):
+            or args.get("use_psum_layout") or args.get("layout") == "nn"):
         return _run_grouped_bf16_case(args)
 
     print('Testing grouped contiguous GEMM:')
@@ -3175,7 +3249,8 @@ def ref_fp8_mqa_logits(q: torch.Tensor, kv: torch.Tensor, weights: torch.Tensor,
 
 def ref_paged_mqa_logits(q: torch.Tensor, kv_cache: torch.Tensor,
                              weights: torch.Tensor, context_lens: torch.Tensor, block_tables: torch.Tensor,
-                             max_model_len: int, avg: bool = False, *, avg_bf16_rounding: bool = False):
+                             max_model_len: int, avg: bool = False, *, avg_bf16_rounding: bool = False,
+                             avg_k_scales: torch.Tensor = None):
     batch_size, next_n, heads, dim = q.size()
     num_block, block_size, _, dim = kv_cache.size()
     logits = torch.full([batch_size * next_n, max_model_len], float('-inf'), device=q.device, dtype=torch.float32)
@@ -3194,7 +3269,10 @@ def ref_paged_mqa_logits(q: torch.Tensor, kv_cache: torch.Tensor,
             mask = (k_offsets[None, :] < context_len) & (k_offsets[None, :] <= q_offsets[:, None])
             s = torch.where(mask[None, :, :], (qx.transpose(0, 1) @ kx.transpose(0, 1).transpose(1, 2)).to(logits.dtype), float('-inf'))
             if avg:
-                # Avg variant: unweighted head sum scaled by 1/sqrt(head_dim), weights unused
+                # Scaled FP8 applies the K scale after the head reduction.
+                scale = dim ** -0.5
+                if avg_k_scales is not None:
+                    scale = avg_k_scales[block_idx] * scale
                 if avg_bf16_rounding:
                     assert heads in (4, 8)
                     total = torch.relu(s).to(torch.bfloat16).float()
@@ -3202,10 +3280,10 @@ def ref_paged_mqa_logits(q: torch.Tensor, kv_cache: torch.Tensor,
                     # stage to match the packed BF16 kernel reduction.
                     while total.size(0) > 1:
                         total = (total[0::2] + total[1::2]).to(torch.bfloat16).float()
-                    scale = total.new_tensor(dim ** -0.5).to(torch.bfloat16).float()
+                    scale = torch.as_tensor(scale, device=q.device, dtype=torch.bfloat16).float()
                     s = (total[0] * scale).to(torch.bfloat16)
                 else:
-                    s = torch.relu(s).sum(dim=0) * (dim ** -0.5)
+                    s = torch.relu(s).sum(dim=0) * scale
             else:
                 s = torch.relu(s) * weight_slice[..., None]
                 s = s.sum(dim=0)
@@ -3394,6 +3472,11 @@ def test_paged_mqa_logits(args) -> None:
     is_varlen = args.get('is_varlen', varlen_indices is not None or query_contexts is not None)
     tokens_per_request = []
     fp8_h8 = not is_avg and data_type == torch.float8_e4m3fn and num_heads == 8
+    fp8_avg = is_avg and data_type == torch.float8_e4m3fn and num_heads == 4
+    fp4_avg = is_avg and data_type == torch.uint8 and num_heads in (4, 8)
+    unscaled_kv = args.get('unscaled_kv', False)
+    assert unscaled_kv in (0, 1), "unscaled_kv must be 0 or 1"
+    assert not unscaled_kv or fp8_avg, "unscaled_kv requires FP8 AVG"
     if is_varlen:
         assert not is_avg and next_n == 1, \
             "varlen replay requires weighted logits with next_n=1"
@@ -3441,7 +3524,7 @@ def test_paged_mqa_logits(args) -> None:
     max_model_len = args.get('max_context_len', 262144)
     assert max_model_len >= 0
     pagesize = args.get('page_kv', 64)
-    assert pagesize == 32 or (pagesize > 0 and pagesize % 64 == 0)
+    assert (pagesize == 16 and (fp8_avg or fp4_avg)) or pagesize == 32 or (pagesize > 0 and pagesize % 64 == 0)
 
     q = torch.randn((batch_size, next_n, num_heads, head_dim), device='cuda', dtype=torch.bfloat16)
     weights = torch.randn((batch_size * next_n, num_heads), device='cuda', dtype=weights_dtype)
@@ -3534,7 +3617,7 @@ def test_paged_mqa_logits(args) -> None:
 
     if data_type == torch.float8_e4m3fn:
         q_fp8 = q.to(torch.float8_e4m3fn)
-        kv_cache_fp8 = kv_cache_cast_to_fp8(kv_cache)
+        kv_cache_fp8 = kv_cache.to(torch.float8_e4m3fn) if unscaled_kv else kv_cache_cast_to_fp8(kv_cache)
         metadata_extra = (next_n, num_heads, head_dim, torch.float8_e4m3fn)
         schedule_metadata = get_metadata_kernel(pre_context_lens, pagesize, deep_gemm.get_num_sms(),
                                                 indices=request_indices, metadata_extra=metadata_extra)
@@ -3600,18 +3683,27 @@ def test_paged_mqa_logits(args) -> None:
         assert get_ref_backend() == "device", "ref_backend only supports 'device' for Paged MQA Logits"
         # FP4 AVG uses represented Q/K values and FP32 dot products. Its BF16
         # output rounds each head, every reduction stage, and the final scale.
-        if fp8_h8:
+        # Use the represented FP8 operands so quantization error cannot hide a bad page.
+        avg_k_scales = None
+        if unscaled_kv:
+            ref_q, ref_kv = q_fp8.float(), kv_cache_fp8.float()
+        elif fp8_h8 or fp8_avg:
             packed = kv_cache_fp8.view(num_blocks, -1)
             values = packed[:, :pagesize * head_dim].contiguous().view(torch.float8_e4m3fn)
             scales = packed[:, pagesize * head_dim:].contiguous().view(torch.float32)
             ref_q = q_fp8.float()
-            ref_kv = values.float().view(num_blocks, pagesize, 1, head_dim) * scales.view(num_blocks, pagesize, 1, 1)
+            ref_kv = values.float().view(num_blocks, pagesize, 1, head_dim)
+            if fp8_avg:
+                avg_k_scales = scales
+            else:
+                ref_kv *= scales.view(num_blocks, pagesize, 1, 1)
         else:
             ref_q = q.float() if is_avg and data_type == torch.uint8 else q
             ref_kv = kv_cache.float() if is_avg and data_type == torch.uint8 else kv_cache
         ref_logits = ref_paged_mqa_logits(
             ref_q, ref_kv, weights, context_lens, block_tables, max_model_len, avg=is_avg,
-            avg_bf16_rounding=is_avg and data_type == torch.uint8 and logits_dtype == torch.bfloat16,
+            avg_bf16_rounding=is_avg and data_type != torch.int8 and logits_dtype == torch.bfloat16,
+            avg_k_scales=avg_k_scales,
         )
 
     # Accuracy check
@@ -3626,14 +3718,19 @@ def test_paged_mqa_logits(args) -> None:
         logits_masked = logits.masked_fill(ref_neginf_mask, 0)
         ref_logits_masked = ref_logits.masked_fill(ref_neginf_mask, 0)
 
-        if is_avg and data_type in (torch.uint8, torch.int8):
+        if is_avg:
             # Check each valid token/K pair: an aggregate error can hide a bad
             # request switch or a missing token in the next_n=5/6 tail.
             is_bf16 = logits_dtype == torch.bfloat16
+            if fp8_avg:
+                # FP8 accumulation differs from the FP32 reference near zero.
+                # BF16 also rounds each stage of the head reduction.
+                rtol, atol = (2e-2 if is_bf16 else 5e-4), 2e-3
+            else:
+                rtol, atol = (8e-3, 2e-3) if is_bf16 else (1e-4, 1e-4)
             torch.testing.assert_close(
                 logits_masked.float(), ref_logits_masked.to(logits_dtype).float(),
-                rtol=8e-3 if is_bf16 else 1e-4,
-                atol=2e-3 if is_bf16 else 1e-4,
+                rtol=rtol, atol=atol,
             )
         diff = torch.as_tensor(calc_diff(logits_masked, ref_logits_masked))
         threshold = 1.5e-3 if logits_dtype == torch.bfloat16 else 1e-3
@@ -4402,18 +4499,24 @@ def test_mega_mhc(args):
 
     dtype = args['data_type']
     mode = args.get('mode', 'shifted')
-    if dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-        raise ValueError('MegaMhc supports data_type:bf16 or fp8')
+    if dtype not in (torch.bfloat16, torch.float8_e4m3fn, torch.int8):
+        raise ValueError('MegaMhc supports data_type:bf16, fp8 or int8')
     if mode not in ('shifted', 'normal'):
         raise ValueError('MegaMhc supports mode:shifted or normal')
-    if dtype == torch.bfloat16 and ('sf_layout' in args or 'shared_sf_block_m' in args):
-        raise ValueError('MegaMhc BF16 output does not use scale layouts')
+    if dtype != torch.float8_e4m3fn and ('sf_layout' in args or 'shared_sf_block_m' in args):
+        raise ValueError('MegaMhc scale layout options require FP8 output')
+    if dtype == torch.int8 and args.get('case') in ('layout', 'interface_graph'):
+        raise ValueError('MegaMhc layout and interface_graph fixtures allocate BF16 outputs')
     if get_acc_check() and get_ref_backend() != 'device':
         raise ValueError("ref_backend only supports 'device' for MegaMhc")
+    if dtype == torch.float8_e4m3fn:
+        sf_layout = args.get('sf_layout', 'col')
+    else:
+        sf_layout = 'int8' if dtype == torch.int8 else 'bf16'
     kwargs = dict(tokens=args['m'], hidden=args.get('hidden', 4096 if mode == 'normal' else 5120),
                   num_sinkhorn_iters=args.get('sinkhorn_iters', 20),
                   benchmark=get_benchmark(), check_accuracy=get_acc_check(),
-                  sf_layout=args.get('sf_layout', 'col') if dtype == torch.float8_e4m3fn else 'bf16',
+                  sf_layout=sf_layout,
                   shared_sf_block_m=args.get('shared_sf_block_m', 224),
                   store_bf16=args.get('store_bf16', 1), mode=mode)
     if kwargs['store_bf16'] not in (0, 1):
@@ -4546,3 +4649,8 @@ def read_cmds_from_file(casefile):
                 _case = parse_deepgemm_string_re(line)
                 dg_cases.append(_case)
     return dg_cases
+
+
+def test_mega_hc(args):
+    from test_mega_hc import run_checkin
+    return run_checkin(args, check_accuracy=get_acc_check(), benchmark=get_benchmark(), ref_backend=get_ref_backend())

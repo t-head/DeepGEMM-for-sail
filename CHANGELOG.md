@@ -8,12 +8,25 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
-- **Batch-invariant BF16 NT on M890** adds
-  `deep_gemm.batch_invariant.bf16_gemm_nt` for contiguous BF16 tensors.
-  It adapts the output tile while keeping one K partition per output.
+- **M890 BF16 NT** now honors `use_deterministic_algorithms(True)` for
+  [batch-invariant projections](README.md#batch-invariant-bf16-nt-on-m890).
+  Use `get_deterministic_algorithms()` to save and restore the process setting.
+
+- **M890 M-grouped BF16 GEMM** adds `m_grouped_bf16_gemm_nn_contiguous`
+  for input gradients using the original forward weights, with optional BF16 accumulation.
+
+- **M890 paged AVG** now supports 16-row KV pages for FP8 (4 heads)
+  and MXFP4 (4 or 8 heads). `fp8_paged_mqa_avg_logits` also accepts plain
+  E4M3 pages without per-row scales at all supported page sizes. FP8 AVG parallelizes
+  paged scheduling metadata generation for small batches.
+  See the [AVG indexer](docs/api/indexer.md#avg-indexer).
+
+- **810E Mega-mHC**: supports per-token INT8 output in shifted and normal modes.
 
 - **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
   BF16 or FP32 output and optional accumulation. 810E remains NT-only.
+- [MegaHC](docs/api/mega_hc.md) adds `mega_hc` and `pack_mega_hc_weights`
+  for Qwen four-branch BF16 decode and prefill on M890.
 
 - **Standalone activation** now supports `ActivationMode.SILU_OAI` and
   `QuantMode.INT8_CHANNEL` in both `activation_and_mul` and
@@ -22,6 +35,8 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   per token. 810E supports all four activations with BF16 or INT8 output.
   M890 supports all four with all six output modes.
   See [standalone gated activation](README.md#standalone-gated-activation-810e-and-m890).
+
+- On M890P, `experimental.bf16_gemm_nt_with_add_norm` fuses BF16 GEMM, residual addition and RMSNorm.
 
 ### Changed
 
@@ -512,3 +527,7 @@ This is the first formal public release of DeepGEMM for PPU. The version identif
 - Provides `develop.sh` for in-tree development builds and `install.sh` for wheel-based installation.
 - Packages the JIT headers, ACTLIZE dependencies, and shipped tuning configurations with the Python package.
 - Provides format- and caselist-driven correctness and profiling tools for dense, grouped, fused MoE, and attention workloads.
+
+## BF16 GEMM row bias on Zhenwu M890P
+
+- `bf16_gemm_nt` accepts a contiguous row bias of shape `[1, N]` and adds it in FP32 before output conversion.

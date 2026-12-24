@@ -1,7 +1,7 @@
 #pragma once
 
-#include "common_bf16.hpp"
-#include "bf16_memory_policy.hpp"
+#include "ppu0010/common_bf16.hpp"
+#include "ppu0010/bf16_memory_policy.hpp"
 #include "common_gemm_comm.hpp"
 
 namespace deep_gemm::gemm_comm {

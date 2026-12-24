@@ -6,26 +6,26 @@
 #include <limits>
 #include <c10/core/DeviceGuard.h>
 #include "../jit_kernels/impls/epilogue_class.hpp"
-#include "../jit_kernels/impls/fp8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/fp8_gemm.hpp"
 #include "../jit_kernels/impls/ppuxx_layout.hpp"
 
-#include "../jit_kernels/impls/bf16_gemm.hpp"
-#include "../jit_kernels/impls/bf16xfp32_gemm.hpp"
-#include "../jit_kernels/impls/fp32_gemm.hpp"
-#include "../jit_kernels/impls/int8_gemm.hpp"
-#include "../jit_kernels/impls/m_grouped_bf16_gemm.hpp"
-#include "../jit_kernels/impls/m_grouped_fp8_gemm.hpp"
-#include "../jit_kernels/impls/m_grouped_int8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/bf16_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/bf16xfp32_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/fp32_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/int8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/m_grouped_bf16_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/m_grouped_fp8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/m_grouped_int8_gemm.hpp"
 // #include "layout.hpp"
-#include "../jit_kernels/impls/fp4_gemm.hpp"
-#include "../jit_kernels/impls/m_grouped_fp4_gemm.hpp"
-#include "../jit_kernels/impls/fused_moe_gemm.hpp"
-#include "../jit_kernels/impls/k_grouped_bf16_gemm.hpp"
-#include "../jit_kernels/impls/k_grouped_bf16_nopad_gemm.hpp"
-#include "../jit_kernels/impls/moe_align.hpp"
-#include "../jit_kernels/impls/m_grouped_w4a16_gemm.hpp"
-#include "../jit_kernels/impls/m_grouped_w4a8_gemm.hpp"
-#include "../jit_kernels/impls/nvfp4_w4a8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/fp4_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/m_grouped_fp4_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/fused_moe_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/k_grouped_bf16_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/k_grouped_bf16_nopad_gemm.hpp"
+#include "../jit_kernels/impls/ppu0010/moe_align.hpp"
+#include "../jit_kernels/impls/ppu0010/m_grouped_w4a16_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/m_grouped_w4a8_gemm.hpp"
+#include "../jit_kernels/impls/ppu0015/w4a8_nvfp4_gemm.hpp"
 #include "../jit_kernels/impls/ppuxx_acblaslt.hpp"
 
 namespace deep_gemm::gemm {
@@ -136,7 +136,14 @@ void bf16_gemm_nt(const torch::Tensor& a, const torch::Tensor& b, const torch::T
     TORCH_CHECK(is_contiguous_output_disjoint(d, a) && is_contiguous_output_disjoint(d, b),
                 "GEMM output must not overlap an input");
     if (c.has_value()) {
-        TORCH_CHECK(c->sizes() == d.sizes(), "C and D must have the same shape");
+        if (arch == AC_PPU0015 && c->sizes() != d.sizes()) {
+            TORCH_CHECK(c->dim() == 2 && c->size(0) == 1 && c->size(1) == n &&
+                        (!d.numel() || c->data_ptr() != d.data_ptr()), "C must have shape [1, N] or the shape of D");
+            TORCH_CHECK(layout.nt(), "BF16 row bias requires contiguous NT inputs");
+            TORCH_CHECK(c->is_contiguous(), "Row bias must be contiguous");
+        } else {
+            TORCH_CHECK(c->sizes() == d.sizes(), "C and D must have the same shape");
+        }
         TORCH_CHECK(c->scalar_type() == d.scalar_type(), "C and D must have the same dtype");
         TORCH_CHECK(c->device() == d.device(), "C and D must be on the same device");
     }
@@ -191,6 +198,7 @@ void bf16_gemm_nn(const torch::Tensor& a,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     require_bf16_transpose_support(get_ppu_arch());
+    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
     bf16_gemm_nt(a, b.transpose(0, 1), d, c, compiled_dims, configs);
 }
 
@@ -201,6 +209,7 @@ void bf16_gemm_tn(const torch::Tensor& a,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     require_bf16_transpose_support(get_ppu_arch());
+    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
     bf16_gemm_nt(a.transpose(0, 1), b.transpose(0, 1), d, c, compiled_dims, configs);
 }
 
@@ -211,6 +220,7 @@ void bf16_gemm_tt(const torch::Tensor& a,
                   const std::string& compiled_dims,
                   std::optional<ConfigTuple> configs = std::nullopt) {
     require_bf16_transpose_support(get_ppu_arch());
+    TORCH_CHECK(!c || c->sizes() == d.sizes(), "BF16 row bias requires the NT entry point");
     bf16_gemm_nt(a.transpose(0, 1), b, d, c, compiled_dims, configs);
 }
 
@@ -1199,6 +1209,19 @@ void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& lhs, const torch::Te
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
+}
+
+void m_grouped_bf16_gemm_nn_contiguous(const torch::Tensor& a, const torch::Tensor& b,
+                                       const torch::Tensor& d, const torch::Tensor& grouped_layout,
+                                       const std::string& compiled_dims, const bool& use_psum_layout,
+                                       const bool& ensure_zero_padding,
+                                       const std::shared_ptr<EpilogueClass>& epilogue_class,
+                                       std::optional<ConfigTuple> configs = std::nullopt,
+                                       const std::optional<torch::Tensor>& c = std::nullopt) {
+    require_bf16_transpose_support(get_ppu_arch());
+    TORCH_CHECK(!epilogue_class, "Custom epilogues are not supported for M-grouped BF16 NN");
+    m_grouped_bf16_gemm_nt_contiguous(a, b.transpose(1, 2), d, grouped_layout, compiled_dims,
+                                      use_psum_layout, ensure_zero_padding, std::nullopt, configs, c);
 }
 
 std::pair<int, int> m_grouped_bf16_gemm_nt_masked(const torch::Tensor& lhs, const torch::Tensor& rhs,
@@ -2209,6 +2232,12 @@ static void register_apis(pybind11::module_& m) {
           "Optionally add BF16 C to the FP32 product before writing BF16 out. C may alias out exactly. "
           "With use_psum_layout=True, m_indices is int32[G] of compact exclusive expert end offsets; "
           "adjacent equal offsets are empty experts.");
+    m.def("m_grouped_bf16_gemm_nn_contiguous", &m_grouped_bf16_gemm_nn_contiguous,
+          py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"),
+          py::arg("compiled_dims") = "nk", py::arg("use_psum_layout") = false,
+          py::arg("ensure_zero_padding") = true, py::arg("epilogue") = nullptr,
+          py::arg("configs") = std::nullopt, py::arg("c") = std::nullopt,
+          "Compute grouped A @ B with B shaped [G, K, N] and optional BF16 C. C may alias D exactly.");
     m.def("m_grouped_bf16_gemm_nt_masked", &m_grouped_bf16_gemm_nt_masked, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("masked_m"), py::arg("expected_m"), py::arg("compiled_dims") = "nk",
           py::arg("max_block_n") = 256, py::arg("enable_sbo_overlap") = false, py::arg("signal") = std::nullopt,

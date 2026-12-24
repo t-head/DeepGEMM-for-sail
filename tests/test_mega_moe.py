@@ -290,7 +290,7 @@ def _process_group(request=None):
         raise RuntimeError("requires a PPU runtime")
     torch.cuda.set_device(int(os.getenv("LOCAL_RANK", "0")))
     if torch.cuda.get_device_capability() not in ((8, 0), (8, 9)):
-        message = "MegaMoE requires PPU SM80 or SM89"
+        message = "MegaMoE requires PPU 1.0 or PPU 1.5"
         if request is not None:
             pytest.skip(message)
         raise RuntimeError(message)
@@ -1066,7 +1066,7 @@ def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=Fal
 def int8_a2_binary(tmp_path_factory):
     device = int(os.getenv("LOCAL_RANK", "0"))
     if not torch.cuda.is_available() or torch.cuda.get_device_capability(device) != (8, 0):
-        pytest.skip("INT8 MegaMoE A2 requires SM80")
+        pytest.skip("INT8 MegaMoE A2 requires PPU0010")
     root = Path(__file__).resolve().parents[1]
     hgcc = (os.environ.get("DG_JIT_HGCC_COMPILER") or os.environ.get("DG_HGCC_COMPILER")
             or Path(deep_gemm.PPU_HOME) / "bin/hgcc")

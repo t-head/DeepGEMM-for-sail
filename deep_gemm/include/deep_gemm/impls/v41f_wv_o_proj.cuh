@@ -1,12 +1,6 @@
 #pragma once
 
-#include <deep_gemm/common/api_builtin.cuh>
-#if !DG_PPU_USE_LEGACY_SDK_API
-#include <sail/cooperative_groups.h>
-#else
-#include <cooperative_groups.h>
-namespace sail { namespace cooperative_groups = ::cooperative_groups; }
-#endif
+#include <deep_gemm/common/api_cooperative_groups.cuh>
 #include <deep_gemm/impls/v41f_wv_o_tile.cuh>
 #include <deep_gemm/scheduler/densegemm_scheduler_cutlass3.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
@@ -402,7 +396,7 @@ CUTLASS_DEVICE void project_overlapped_rows(int m, const cutlass::float_e4m3_t* 
         ready[0] = ready[8] = 0;     // Wv completions for the two row tiles.
         ready[16] = ready[24] = 0;   // Written FP8 rows and scales.
     }
-    const auto grid = cooperative_groups::this_grid();
+    const auto grid = sail::cooperative_groups::this_grid();
     auto initialized = grid.barrier_arrive();
     using Pipeline = ProjectionPipeline<Wv, kInputRank, kGroupRank, kGroups * kInputRank, kMidRank, kGroups>;
     const auto make_tile = [&](int task) {

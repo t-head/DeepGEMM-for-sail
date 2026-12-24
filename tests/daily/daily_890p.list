@@ -8,11 +8,16 @@ python -m pytest ./tests/test_v41f_wv_o_proj.py -q
 python ./tests/test_activation.py
 python -m pytest ./tests/test_deep_gemm_tuner.py -v
 python ./tests/run_deep_gemm.py --caselist ./tests/daily/bf16xfp32.list --require_supported
+python ./tests/run_deep_gemm.py --caselist ./tests/daily/k_grouped_bf16_890p.list --benchmark --require_supported
 python -P -m pytest ./tests/test_gemm_bf16xfp32.py -q
 python ./tests/test_einsum.py
 python ./tests/test_gemv_dense.py
+python ./tests/run_deep_gemm.py --caselist ./tests/daily/dense_fused.list --require_supported
+python -m pytest -q ./tests/test_bf16_dense_bias.py
+python -m pytest -q ./tests/test_bf16_gemm_nt_with_add_norm.py
 python ./tests/test_hyperconnection.py
 python ./tests/test_mega_mhc.py
+python ./tests/test_mega_hc.py
 python ./tests/test_w4a16.py
 python ./tests/test_w4a8.py
 python ./tests/tile_scan_with_test.py --format=GroupedNoPad,data_type:int8,groups:32,m:4096,n:4096,k:7168,em:128,distribution:uniform --thread_count=32

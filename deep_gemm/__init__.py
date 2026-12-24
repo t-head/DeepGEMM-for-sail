@@ -16,6 +16,7 @@ from . import _C
 # Configs
 from ._C import (
     use_deterministic_algorithms,
+    get_deterministic_algorithms,
     set_num_sms,
     get_num_sms,
     set_tc_util,
@@ -61,6 +62,7 @@ from ._C import (
     k_grouped_bf16_gemm_tn_contiguous,
     k_grouped_bf16_gemm_tn_nopad,
     m_grouped_bf16_gemm_nt_contiguous,
+    m_grouped_bf16_gemm_nn_contiguous,
     m_grouped_bf16_gemm_nt_masked,
     m_grouped_bf16_gemm_nt_nopad,
     m_grouped_bf16_gemm_nt_fused,
@@ -119,6 +121,8 @@ from ._C import (
     # Hyperconnection kernels
     tf32_hc_prenorm_gemm,
     mega_mhc,
+    mega_hc,
+    pack_mega_hc_weights,
     bf16_mega_gate,
     # Einsum kernels
     fp8_einsum,
@@ -168,7 +172,6 @@ _C.init(
 
 #     # M-grouped NN
 #     m_grouped_fp8_gemm_nn_contiguous,
-#     m_grouped_bf16_gemm_nn_contiguous,
 # )
 
 def unimplemented(*args, **kwargs):

@@ -5,6 +5,7 @@ import os
 
 import deep_gemm
 from deep_gemm import bench_kineto, get_m_alignment_for_contiguous_layout
+from deep_gemm.utils.math import ceil_div
 from utils import calc_diff, construct, construct_contiguous_grouped, construct_grouped_masked
 from utils import test_gemm, test_m_grouped_gemm_contiguous, test_m_grouped_gemm_masked, test_m_grouped_gemm_nopad
 from utils import set_acc_check, get_acc_check, set_benchmark, get_benchmark, is_ppu1v5_device
@@ -39,6 +40,13 @@ def test_bf16_dense_launches(tmp_path):
         DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:192,n:256,k:128,accumulate:alias
         DenseGemm,data_type:bf16,m:1,n:12,k:7168,num_sms:12
         DenseGemm,data_type:bf16,m:1,n:12,k:7168,num_sms:4
+        DenseGemm,data_type:bf16,layout:tn,m:128,n:16384,k:7168
+        DenseGemm,data_type:bf16,layout:tt,m:152,n:3840,k:7168
+        DenseGemm,data_type:bf16,layout:nn,m:450,n:4096,k:1024
+        DenseGemm,data_type:bf16,layout:tt,m:112,n:2816,k:512
+        DenseGemm,data_type:bf16,layout:nn,m:8,n:4096,k:4096
+        DenseGemm,data_type:bf16,layout:tn,m:8,n:4096,k:4096
+        DenseGemm,data_type:bf16,layout:tt,m:4096,n:8,k:4096
         DenseGemm,data_type:bf16,m:128,n:128,k:128,configs:[0,128,128,64,32,64,2],expect_error:must be positive
     """)
     # The profiler reads its environment once per process. Run one launch per valid case.
@@ -49,10 +57,23 @@ def test_bf16_dense_launches(tmp_path):
     log = result.stdout
     assert result.returncode == 0, log
     records = re.findall(r'\[DeepGemm\] --format=(DenseGemm,.*)', log)
-    assert len(records) == 5, log  # Rejected configs must not produce replay records.
+    assert len(records) == 12, log  # Rejected configs must not produce replay records.
     assert 'data_type:bf16_bf16_fp32' in records[2] and 'accumulate:alias' in records[2], log
     blocks = [int(x) for x in re.findall(r'threadblock_count:(\d+)', log)]
-    assert len(blocks) == 5 and blocks[:2] == [1, 4] and blocks[3] == 12 and 0 < blocks[4] <= 4, log
+    tiles = [tuple(map(int, dims)) for dims in re.findall(
+        r'ThreadblockShape\[(\d+), (\d+), \d+\], WarpShape\[\d+, (\d+),', log)]
+    bm, bn, _ = tiles[0]
+    assert len(blocks) == len(records) and blocks[0] == ceil_div(33, bm) * ceil_div(95, bn), log
+    assert blocks[1] == 4 and blocks[3] == 12 and 0 < blocks[4] <= 4, log
+    assert any(launch.startswith('[128, 16384, 7168]') and 'waves:1,' in launch
+               for launch in log.split('problem:')), log
+    # Long-K TT and short-K NN both fit a single wave of square tiles.
+    assert [tile[:2] for tile in tiles[-6:-4]] == [(128, 128), (256, 256)], log
+    # Wide TT warps need at least four columns to keep the block busy.
+    _, bn, wn = tiles[-4]
+    assert wn <= 64 or bn >= 4 * wn, log
+    # Small M (or N after swapping axes) should not fall back to a full 128x128 tile.
+    assert (tiles[-3][0], tiles[-2][0], tiles[-1][1]) == (16, 32, 16), log
     assert log.count('[DenseGemm_BF16_GemV:]') == 1, log
 
 

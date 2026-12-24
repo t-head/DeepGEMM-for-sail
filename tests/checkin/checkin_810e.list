@@ -76,7 +76,7 @@ DenseGemm,data_type:bf16,m:7,n:16,k:128,device:810e,output_alias:input,expect_er
 DenseGemm,data_type:bf16,m:7,n:16,k:128,device:810e,accumulate:separate,c_stride:32,num_sms:1
 
 # NoTSM: M/N tails in the custom kernel, split-K partials, and standard short-K writes.
-# The same valid NT buffers must be rejected by the three M890-only entry points.
+# Check both determinism settings on NT and reject the three M890-only entry points.
 DenseGemm,data_type:bf16,m:127,n:136,k:128,device:810e,check_api:1,check_contract:1
 DenseGemm,data_type:bf16,m:512,n:48,k:4096,device:810e,check_api:1
 DenseGemm,data_type:bf16,m:1024,n:4096,k:64,device:810e,num_sms:1
@@ -199,6 +199,7 @@ GroupedNoPad,data_type:w4fa16,groups:384,m:3072,n:512,k:7168,quant_type:group,gr
 # ============ GroupedContiguous ============
 
 # --- GroupedContiguous / bf16 ---
+GroupedContiguous,data_type:bf16,groups:1,m:256,n:128,k:64,distribution:[256],bf16_regression:nn_unsupported
 GroupedContiguous,data_type:bf16,groups:16,m:4096,n:4096,k:7168,distribution:gaussian
 GroupedContiguous,data_type:bf16,groups:32,m:8192,n:2048,k:2048,distribution:uniform
 
@@ -267,6 +268,10 @@ MegaMhc,data_type:bf16,m:65,hidden:4096,mode:normal,case:layout
 MegaMhc,data_type:bf16,m:129,hidden:7168,mode:normal,num_sms:1,case:layout
 MegaMhc,data_type:bf16,m:1024,hidden:4096,mode:normal,case:interface_graph
 MegaMhc,data_type:bf16,m:4096,hidden:7168,mode:normal
+MegaMhc,data_type:int8,m:65
+MegaMhc,data_type:int8,m:65,store_bf16:0
+MegaMhc,data_type:int8,m:513
+MegaMhc,data_type:int8,m:129,hidden:7168,mode:normal,store_bf16:0
 
 # ============ INT8 AVG MQA (H4/H8, BF16) ============
 MqaAvgLogits,data_type:int8,seq_len_q:129,seq_len_kv:1025,num_heads:4,head_dim:128,logits_dtype:bf16,compressed_logits:1

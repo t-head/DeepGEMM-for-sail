@@ -38,7 +38,7 @@
 #if __HGGC_ARCH__ == 150
 #define __syncthreads() deep_gemm::gemm_comm::mainloop_sync()
 #endif
-#include <deep_gemm/impls/fp8_gemm.cuh>
+#include <deep_gemm/impls/ppu0015_fp8_gemm.cuh>
 #if __HGGC_ARCH__ == 150
 #undef __syncthreads
 #endif

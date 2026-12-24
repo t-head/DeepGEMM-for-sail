@@ -138,12 +138,18 @@ N=1 GEMV requires `K%8=0` and 16-byte-aligned inputs.
 
 All four functions accept an optional `c`. For example, `deep_gemm.bf16_gemm_tn(a, b, d, c=d)`
 accumulates `a.T @ b` into D. Omit C to overwrite D.
-C must match D's shape, dtype and device. C and D must be disjoint or exactly
+A full-matrix C must match D's shape, dtype and device. C and D must be disjoint or exactly
 aliased with identical strides. The product and C are added in FP32 before output
 conversion. All tensors must be on the current accelerator. D must not overlap
 A or B. Lazy negative views of A, B and C are resolved before use. D cannot
 be a lazy negative view. Empty outputs are no-ops. K=0 writes C or zero.
 Compile-only mode preserves C and D, including their PyTorch version counters.
+
+On Zhenwu M890P, `deep_gemm.bf16_gemm_nt(a, b, d, c=bias)` also accepts a
+contiguous `[1, N]` row with contiguous inputs, including when M is 1. The bias
+must match D's dtype and device and use disjoint storage. Each output row
+receives the bias in FP32 before conversion. See the [upstream row bias API](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/README.md#normal-dense-gemms-non-grouped)
+and [dense GEMM API contracts](docs/api/dense_fused.md).
 
 Use `configs=(num_sms, BM, BN, BK, WM, WN, stages, (0, 0, 0))` to force a tile.
 On M890 the physical NN, TN and TT layouts use a heuristic and skip the NT tuning table.
@@ -158,27 +164,38 @@ Explicit/LUT tiles require a 16-byte-aligned product output and N divisible by
 8 (BF16) or 4 (FP32); with C, this applies to the internal FP32 product.
 Unsupported inputs/configurations raise host errors; see [810E checkin cases](tests/checkin/checkin_810e.list).
 
-On M890, `deep_gemm.batch_invariant.bf16_gemm_nt` produces bitwise identical
-outputs for the same input rows and weights across batch sizes.
+##### Batch-invariant BF16 NT on M890
+
+Enable deterministic algorithms to get identical BF16 bits for the same rows
+and weights as M changes. Both calls below use the same physical NT layout.
 
 ```python
-from deep_gemm import batch_invariant
+import deep_gemm
 
-n, k = b.shape
-if batch_invariant.supports_nt_shape(n, k):
-    batch_invariant.bf16_gemm_nt(a, b, out)
+previous = deep_gemm.get_deterministic_algorithms()
+try:
+    deep_gemm.use_deterministic_algorithms(True)
+    deep_gemm.bf16_gemm_nt(a, b, out)
+    deep_gemm.bf16_gemm_nn(a, b.T, out)  # Equivalent SGLang call
+finally:
+    deep_gemm.use_deterministic_algorithms(previous)
 ```
 
-Use contiguous BF16 `a[M,K]`, `b[N,K]` and `out[M,N]` on the current device.
-Preallocate `out` so it does not overlap either input.
-`supports_nt_shape` checks only N and K. Both must be positive multiples of 8
-within the dense index limits. The GEMM raises an error for invalid tensors
-or unsupported shapes. `M=0` is a no-op.
+The guarantee applies to contiguous BF16 `a[M,K]`, `b[N,K]` and preallocated
+`out[M,N]` without `c` or explicit `configs`. N and K must be positive multiples
+of 8. M and N must fit in `INT_MAX - 1024` and K in `INT_MAX - 4096`.
+The automatic selector bypasses GEMV, buffered output and runtime tuning
+tables. It adapts output tiles and pipeline depth while keeping a single
+K partition per output. Small batches can take longer.
 
-This entry uses tiled GEMM even for `M=1` and `M=2`. It adapts the output tile
-and pipeline while keeping one K partition per output.
-The API accepts neither `c` nor `configs`. Calling it leaves ordinary NT
-dispatch and global determinism settings unchanged.
+The [upstream getter and setter](https://github.com/deepseek-ai/DeepGEMM/tree/09e7d8e7edfb12b84042526bff814844b2c1dbbf)
+operate on a process-wide boolean, initially false on PPU. The setting also
+controls Mega Gate. Coordinate concurrent callers and set the mode before
+graph capture. Disabling it restores ordinary selection for subsequent calls.
+Other layouts, FP32 outputs, accumulation, explicit configurations, unaligned
+dimensions and 810E retain their existing BF16 dispatch.
+
+##### BF16 x FP32 dense GEMM
 
 BF16 x FP32 dense GEMM: `deep_gemm.gemm_bf16xfp32(x, w_high, w_low,
 scale, use_fp32_output=False)` computes `x @ (w_high + scale * w_low).T`
@@ -187,6 +204,12 @@ M, N and K must be positive, and N must be even.
 The wrapper accepts only these five arguments and returns BF16 by default
 or FP32 when requested. No external workspace is accepted. The native
 `deep_gemm.bf16xfp32_gemm_nt` additionally accepts optional `configs`.
+
+#### Experimental dense projections
+
+The following `deep_gemm.experimental` operators are supported on Zhenwu M890P.
+
+- `bf16_gemm_nt_with_add_norm` adds a BF16 projection (`N = 1024`, `K = 2816`) to the residual in place, then applies RMSNorm to the rounded BF16 residual with epsilon `1e-6`.
 
 #### BF16 and FP8 GEMM + ReduceScatter
 
@@ -245,10 +268,14 @@ Unlike traditional grouped GEMMs in ACTLIZE, DeepGEMM groups only the M-axis, wh
 
 For training forward passes or inference prefilling, where each expert may process a varying number of tokens, we concatenate these tokens into a single tensor, referred to as the "contiguous" layout. Note that each expert segment must be aligned to the GEMM M block size (`get_m_alignment_for_contiguous_layout()`).
 
-On M890P, `m_grouped_bf16_gemm_nt_contiguous` accepts optional BF16 `c`,
-including in-place `c=d`, with FP32 accumulation before BF16 output.
+On M890, `m_grouped_bf16_gemm_nt_contiguous` and `m_grouped_bf16_gemm_nn_contiguous`
+accept optional BF16 `c` with FP32 accumulation before BF16 output.
+C must be contiguous and match D's shape and device. C and D must be disjoint
+or exactly aliased (`c=d`). D must not overlap A, B or the grouped layout.
+
 A and D may have different row capacities as long as both cover the grouped
-rows, including per-expert padding. The GEMM leaves D's tail unchanged.
+rows, including per-expert padding. The GEMM leaves D's tail unchanged
+even with `ensure_zero_padding=True`.
 The grouped row count is `m_indices.numel()` for row IDs and `m_indices[-1]`
 with `use_psum_layout=True`. Prefix sums are device int32 exclusive expert ends.
 They must be nonnegative and nondecreasing, with repeated ends for empty experts.
@@ -256,9 +283,24 @@ Prefix sums require N and K divisible by 8. For automatic tile selection with
 `c` in the row-ID layout, align each expert's physical row span to 256 rows.
 
 For B of shape `[E, N, K]`, `m_grouped_bf16_gemm_nt_contiguous` accepts packed
-K-major strides `(N*K, K, 1)` and MN-major strides `(N*K, 1, N)`. With the same
-expert row layout, `m_grouped_bf16_gemm_nt_contiguous(dy, w.transpose(1, 2), dx, m_indices)`
-computes input gradients directly from a view of the contiguous forward weights.
+K-major strides `(N*K, K, 1)` and MN-major strides `(N*K, 1, N)`.
+
+For input gradients, `m_grouped_bf16_gemm_nn_contiguous(dy, w, dx, m_indices)`
+uses the BF16 forward weights `w[E, K, N]` with packed strides `(K*N, N, 1)`
+or `(K*N, 1, K)`. It calls
+`m_grouped_bf16_gemm_nt_contiguous(dy, w.transpose(1, 2), dx, m_indices)`
+without copying the weights. NN reads contiguous BF16 `dy[M, K]`, writes
+contiguous BF16 `dx[M, N]` in place and returns `None`. Keep the buffers alive
+until the stream finishes. On 810E, NN raises an error before dispatch.
+
+NN follows the [upstream signature at 09e7d8e](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/csrc/apis/gemm.hpp#L968-L973)
+through `epilogue`. Only `epilogue=None` is supported. As with NT, the last
+two optional arguments are `configs` and `c`.
+
+With `PPU_LIB_SHOW_PARAMS=1`, row-ID dumps record the underlying NT call.
+To replay through NN, replace the trailing period with `,layout:nn` and pass
+the result to `tests/run_deep_gemm.py --format`. Prefix-sum dumps are marked
+`replayable:0`.
 
 For more information, please refer to the `m_grouped_gemm_fp8_fp8_bf16_nt_contiguous` function documentation.
 
@@ -446,7 +488,7 @@ with BF16 scales, use `PreprocessMode.W4A16_INT4`. These modes require
 `fuse_activation=False`. Existing MXFP4-with-BF16-scale data must be
 converted to a supported quantization format and layout before use;
 removing the keyword alone is insufficient. See the
-[preprocessing implementation](csrc/jit_kernels/heuristics/common_preprocess.hpp)
+[preprocessing implementation](csrc/jit_kernels/heuristics/ppu0010/common_preprocess.hpp)
 for the required weight and scale layouts.
 
 #### NVFP4 W4A8 GEMMs (M890)
@@ -567,8 +609,9 @@ INT8 accepts BF16 or FP32 weights and returns the same logits dtype. New
 `fp8_fp4_*mqa_logits` weighted entry points support MXFP4 only, with BF16
 weights/logits. Weighted paged calls require `next_n=1` and support page
 size 32 or any positive multiple of 64 on M890, including 256/512/1024.
-The same page-size rule applies to M890 AVG. 810E rejects page32 due to
-an actlize TSM addressing issue; use a positive multiple of 64.
+M890 AVG supports the same sizes, plus 16 for FP8 H4 and MXFP4 H4/H8.
+810E rejects page32 due to an actlize TSM addressing issue;
+use a positive multiple of 64.
 
 On M890, FP8 H8 and weighted MXFP4 can reuse KV pages across consecutive
 queries from the same request. Pass matching request `indices` to metadata
@@ -580,6 +623,8 @@ AVG indexers use no weights and retain paged `next_n=1–6`.
 MXFP4 AVG supports 4 or 8 Q heads with fixed BF16 output; its entry points
 no longer accept `logits_dtype`. FP8 AVG supports 4 heads and retains
 `logits_dtype` selection (BF16 by default, or FP32) through the FP8-only APIs.
+On M890, `fp8_paged_mqa_avg_logits` accepts either scaled byte-packed
+pages or unscaled `torch.float8_e4m3fn` pages shaped `[pages,P,1,D]`.
 Non-paged AVG requires a positive `max_seqlen_k`. The paged
 `fp8_fp4` AVG entry point accepts MXFP4 only; ordinary FP8 uses the separate
 FP8 entry point. All AVG entry points omit `clean_logits`. 810E also provides
@@ -865,7 +910,7 @@ for SiTU divisions and post-activation FP8 quantization; `False` uses regular
 FP32 division. Both modes always use native PPU sigmoid and tanh. Input
 pre-dispatch quantization has no `fast_math` argument and is unchanged.
 
-##### SM80 INT8 MegaMoE
+##### PPU 1.0 INT8 MegaMoE
 
 On 810E, `int8_int8_mega_moe` uses per-token activation scales and
 per-channel weight scales. GEMM1 accumulates in INT32 and dequantizes to
@@ -894,6 +939,12 @@ Weight preparation selects the format from the raw weight dtype.
 See [MegaMoE APIs](deep_gemm/mega/__init__.py) for parameter details and
 [test_mega_moe.py](tests/test_mega_moe.py) for a complete example.
 
+#### MegaHC for Qwen on M890
+
+[`deep_gemm.mega_hc`](docs/api/mega_hc.md) fuses four-branch residual updates,
+RMSNorm, mixing and next-gate prediction for BF16 inputs with H=2048 or 2560.
+Pack weights once with `pack_mega_hc_weights` for both decode and prefill.
+
 #### HyperConnection (HC) prenorm GEMM
 
 We provide a HyperConnection (HC) prenorm GEMM that fuses the prenorm square-sum reduction into a TF32 GEMM. Call `deep_gemm.tf32_hc_prenorm_gemm` with a BF16 input `a`, a TF32 weight `b`, and it produces the TF32 output `d` together with the per-row square sum `sqr_sum` used by the subsequent normalization. The K-split configuration is selected automatically based on the K dimension.
@@ -912,7 +963,16 @@ mixing, and RMSNorm with `hc_mult=4` into caller-provided output buffers.
   both pre-mix tensors. Input mixing uses `shifted_prev_mix`, and
   `new_prev_mix` receives the coefficients for the next call.
 
-810E supports BF16 output. M890 supports BF16 and/or FP8 E4M3 output.
+810E supports BF16, per-token INT8, or both. For INT8, pass contiguous
+`y_int8` (INT8, `[T, H]`, 8-byte aligned) and `y_int8_sf` (FP32, `[T, 1]`).
+Each row of the BF16-rounded RMSNorm output uses raw scale `amax / 127` in FP32
+(`amax = max(abs(row))`, with no floor—unlike the test helper
+`deep_gemm.utils.math.per_token_cast_to_int8`'s `1e-4` floor) and an
+independent `127 / amax` multiplier (with exact `2^16` prescaling when
+`127 / amax` overflows FP32), rounded ties-to-even to `[-127, 127]`. A zero row
+produces zero values and `+0.0` scale; a row containing NaN produces zero values
+and NaN scale. Dequantization is `y ≈ y_int8.float() * y_int8_sf`, matching
+downstream `int8_gemm_nt` consumers.
 
 On M890, provide at least one of `y_bf16` or `y_fp8`. FP8 quantization uses the
 BF16-rounded RMSNorm output and requires one of these scale formats:
@@ -1049,7 +1109,7 @@ run an automatic tuning search. On 810E dense BF16, explicit `configs` override
 matching LUT entries; matching entries override automatic dispatch. A parsed
 entry that violates the device's tile, alignment or resource requirements is
 rejected before JIT/launch, just like an invalid explicit configuration. See the
-[LUT loader](csrc/jit_kernels/heuristics/runtime_lut.hpp) for validation rules.
+[LUT loader](csrc/jit_kernels/heuristics/ppu0010/runtime_lut.hpp) for validation rules.
 
 ## Optimizations
 

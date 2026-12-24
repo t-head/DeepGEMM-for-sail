@@ -1,5 +1,5 @@
 namespace deep_gemm_bf16_common {
-#include <deep_gemm/impls/bf16_gemm_cutlass3.cuh>
+#include <deep_gemm/impls/ppu0010_bf16_gemm_cutlass3.cuh>
 namespace deep_gemm {
 using namespace cute;
 using cutlass::KernelHardwareInfo;

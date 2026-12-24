@@ -262,6 +262,12 @@ void set_params(GemmType gemm_type, bool is_gemv,
     add_params("gpu", gpu);
 }
 
+void set_dense_fused_params(const char* variant, int m, int n, int k, hggcStream_t stream) {
+    set_params(GemmType::Normal, false, "bf16", 1, m, n, k, 0, nullptr, stream);
+    op_name_ = "DenseFused";
+    add_params("variant", variant);
+}
+
 void set_hc_prenorm_params(int m, int n, int k, hggcStream_t stream = 0) {
     set_params(GemmType::Normal, false, "tf32", 1, m, n, k, 1, nullptr, stream);
     op_name_ = "HcPrenormGemm";
@@ -450,7 +456,7 @@ void distribution() {
     outDist << "[" ;
 
     // Check if this is for paged_mqa_logits (using batch_size and context_lens)
-    if (is_paged_mqa_logits()) {
+    if (is_paged_mqa_logits() || op_name_ == "PagedMqaAvgLogits") {
         // For paged_mqa_logits, batch_size is stored in group_ and context_lens in grouped_layout_
         int batch_size = group_;
         int sum_context_len = 0;
