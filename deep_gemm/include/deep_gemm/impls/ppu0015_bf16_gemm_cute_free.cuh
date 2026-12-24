@@ -56,7 +56,8 @@ template <int BLOCK_M, int BLOCK_N, int BLOCK_K,
           bool PrefetchCInPrologue = false, bool AMajorM = false, bool BMajorN = false>
 using BF16GemmCuteFreeKernel = BF16GemmWithEpilogue<
     BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, STAGES, DenseS2Opt, OverlapPrologue, GemmTypeTag,
-    epilogue::Epilogue<ElementOutput, mma::Bf16MmaAtom::CLayout, WARP_M, WARP_N, IsAlignedN, UsePackedStore>,
+    epilogue::Epilogue<ElementOutput, mma::Bf16MmaAtom::CLayout, WARP_M, WARP_N, IsAlignedN, UsePackedStore,
+                       BMajorN && WARP_M == 64 && WARP_N == 64 && BLOCK_K == WARP_K && !WithC>,
     BCachePolicy, NonPersistent, WithC, PrefetchCInPrologue, AMajorM, BMajorN>;
 
 } // namespace deep_gemm

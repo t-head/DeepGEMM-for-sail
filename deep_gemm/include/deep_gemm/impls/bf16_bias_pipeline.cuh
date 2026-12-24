@@ -48,28 +48,20 @@ struct BiasGemm : Base {
 // Carry the K ring across consecutive output tiles on the same CTA. The
 // original mainloop preloads the first register fragment of the next panel
 // before each step ends. Reuse it across the register-only epilogue too.
-template <class Base, int BM, int BN, int BK, int Stages, int WideK = 0>
-struct TilePipeline : Base {
+template <class Base, int BM, int BN, int BK, int Stages>
+struct BiasTilePipeline : Base {
     using Loop = typename Base::Mainloop;
     using Output = typename Base::ElementOutput;
     using Params = typename Base::Params;
     static_assert(Base::kWarpsK == 1);
 
-    __device__ void operator()(const Params& p, char* smem, const Output* bias = nullptr) {
-        constexpr bool columns = WideK != 0;
-        static_assert(!columns || (BM == BN && WideK % (BK * Stages) == 0 && WideK >= 2 * BK * Stages));
-        auto order = p.scheduler;
-        if constexpr (columns) {
-            order.shape_m = p.N;
-            order.shape_n = p.M;
-        }
-        DenseGemmScheduler<BM, BN> scheduler(order);
+    __device__ void operator()(const Params& p, char* smem, const Output* bias) {
+        DenseGemmScheduler<BM, BN> scheduler(p.scheduler);
         uint32_t m, n;
-        auto fetch = [&]() { return scheduler.fetch_next_work(columns ? n : m, columns ? m : n); };
-        if (!fetch()) return;
+        if (!scheduler.fetch_next_work(m, n)) return;
         const int warp = __shfl_sync(0xffffffffu, threadIdx.x / 32, 0);
         const int wm = warp / Base::kWarpsN, wn = warp % Base::kWarpsN;
-        const int count = columns ? WideK / BK : math::ceil_div(p.K, BK);
+        const int count = math::ceil_div(p.K, BK);
         typename Loop::Params args{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
         Loop::issue_prologue(args, smem, warp, m * BM, n * BN, Stages, 0);
         cutlass::arch::cp_async_wait<Stages - 1>();
@@ -79,35 +71,22 @@ struct TilePipeline : Base {
         bool ready = false;
         for (;;) {
             const int row = m * BM, col = n * BN;
-            const bool more = fetch();
+            const bool more = scheduler.fetch_next_work(m, n);
             typename Base::Accumulator acc = {};
-            auto step = [&](int g, int s) __attribute__((always_inline)) {
+            for (int g = 0; g < count; ++g) {
+                const int next = slot + 1 == Stages ? 0 : slot + 1;
                 const int load = g + Stages;
+                // The last Stages loads fill the ring for the next output
+                // tile. The final tile drains without issuing further loads.
                 const bool carry = load >= count;
-                const int producer = columns ? warp ^ (s & 1) : warp;
-                Loop::mma_tile(s, wm, wn, 0, smem, acc, producer, !carry || more,
-                               Loop::a_slot(smem, s), Loop::b_slot(smem, s),
-                               args, carry ? int(m) * BM : row, carry ? int(n) * BN : col,
-                               (carry ? load - count : load) * BK, ready, (s + 1) % Stages, a, b);
+                Loop::mma_tile(slot, wm, wn, 0, smem, acc, warp, !carry || more,
+                               Loop::a_slot(smem, slot), Loop::b_slot(smem, slot),
+                               args, carry ? m * BM : row, carry ? n * BN : col,
+                               (carry ? load - count : load) * BK, ready, next, a, b);
                 ready = true;
-            };
-            if constexpr (columns) {
-                // Full rings start at slot zero. Peel the first and last ring.
-                #pragma unroll
-                for (int j = 0; j < Stages; ++j) step(j, j);
-                #pragma unroll 2
-                for (int j = Stages; j < count - Stages; ++j) step(j, j % Stages);
-                #pragma unroll
-                for (int j = 0; j < Stages; ++j) step(count - Stages + j, j);
-                Base::Epilogue::template store_with_c<false>(
-                    row, col, wm, wn, threadIdx.x % 32, p.ptr_D, p.ldd, p.M, p.N, acc);
-            } else {
-                for (int g = 0; g < count; ++g) {
-                    step(g, slot);
-                    slot = slot + 1 == Stages ? 0 : slot + 1;
-                }
-                Base::finish_tile(p, bias, smem, row, col, wm, wn, 0, threadIdx.x % 32, acc);
+                slot = next;
             }
+            Base::finish_tile(p, bias, smem, row, col, wm, wn, 0, threadIdx.x % 32, acc);
             if (!more) break;
         }
     }
@@ -188,7 +167,7 @@ using BF16PreloadBias = kernel::BiasSingleWave<
 template <int BM, int BN, int BK, int WM, int WN, int WK, int Stages,
           bool S2, bool Overlap, bool Aligned, bool Packed, typename Tag,
           typename Out, int Cache, bool NonPersistent>
-using BF16StreamBias = kernel::TilePipeline<
+using BF16StreamBias = kernel::BiasTilePipeline<
     BF16RowBias<BM, BN, BK, WM, WN, WK, Stages, S2, Overlap, Aligned, Packed, Tag, Out, Cache, NonPersistent>,
     BM, BN, BK, Stages>;
 

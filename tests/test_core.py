@@ -77,74 +77,75 @@ def test_bf16_dense_launches(tmp_path):
     assert log.count('[DenseGemm_BF16_GemV:]') == 1, log
 
 
-def test_bf16_small_k_launches(tmp_path):
+def _bf16_launches(tmp_path, cases, adaptive):
     import subprocess
     import sys
 
     if not is_ppu1v5_device():
         import pytest
-        pytest.skip("requires M890")
-    cases = tmp_path / "small_k.list"
-    cases.write_text("""
-        DenseGemm,data_type:bf16,m:1025,n:2048,k:1024
-        DenseGemm,data_type:bf16,layout:nn,m:1025,n:1024,k:2048
-        DenseGemm,data_type:bf16,layout:tn,m:2048,n:1024,k:1025
-    """)
-    runner = os.path.join(os.path.dirname(__file__), "run_deep_gemm.py")
-    env = dict(os.environ, show_log="1", DG_BF16_ADAPTIVE="1", PYTHONPATH=os.pathsep.join(sys.path))
-    result = subprocess.run([sys.executable, runner, "--caselist", cases,
-                             "--disable_acc", "--require_supported"],
-                            env=env, stdout=subprocess.PIPE, text=True)
-    log = result.stdout
-    assert result.returncode == 0, log
-    # Short-K tiles keep three stages: the 128-row NN tile also fills 36/39 CUs.
-    assert log.count("ThreadblockShape[128, 256, 64], WarpShape[64, 64, 64], num_stages:3") == 1, log
-    assert log.count("ThreadblockShape[128, 256, 64], WarpShape[64, 32, 64], num_stages:3") == 1, log
-    assert log.count("ThreadblockShape[256, 256, 64], WarpShape[64, 64, 64], num_stages:3") == 1, log
+        pytest.skip('requires M890')
+    path = tmp_path / 'launch.list'
+    path.write_text(''.join(
+        f'DenseGemm,data_type:bf16,layout:{layout},m:{m},n:{n},k:{k}\n'
+        for layout, m, n, k in cases))
+    runner = os.path.join(os.path.dirname(__file__), 'run_deep_gemm.py')
+    env = dict(os.environ, DG_BF16_ADAPTIVE=str(adaptive), PYTHONPATH=os.pathsep.join(sys.path))
+    cmd = [sys.executable, runner, '--caselist', path, '--require_supported']
+    for flags in ([], ['--disable_acc']):
+        if flags:
+            env['show_log'] = '1'
+        else:
+            env.pop('show_log', None)
+        result = subprocess.run(cmd + flags, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        assert result.returncode == 0, result.stdout
 
-    # Functional pass with the independent reference checker enabled.
-    accurate_env = dict(env)
-    accurate_env.pop("show_log", None)
-    accurate = subprocess.run([sys.executable, runner, "--caselist", cases, "--require_supported"],
-                              env=accurate_env, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True)
-    assert accurate.returncode == 0, accurate.stdout
+    # Check numerical results on every supported device. Exact tiles apply to full M890P only.
+    prop = torch.cuda.get_device_properties(0)
+    if prop.name != 'ZW-M890P' or prop.multi_processor_count != 39:
+        return
+    launches = result.stdout.split('[DenseGemm_BF16_')[1:]
+    assert len(launches) == len(cases), result.stdout
+    for (layout, m, n, k), log in zip(cases, launches):
+        assert f'problem:[{m},{n},{k}]' in log.replace(' ', ''), log
+        if layout != 'nt' and not log.startswith('Buffered:'):
+            assert f'layout:{layout}' in log, log
+        yield (layout, m, n, k), log
+
+
+def test_bf16_small_k_launches(tmp_path):
+    cases = {
+        ('nt', 1025, 2048, 1024): (128, 256, 64, 64),
+        ('nn', 1025, 1024, 2048): (128, 256, 64, 32),
+        ('tn', 2048, 1024, 1025): (256, 256, 64, 64),
+    }
+    for case, log in _bf16_launches(tmp_path, cases, 1):
+        bm, bn, wm, wn = cases[case]
+        assert f'ThreadblockShape[{bm}, {bn}, 64], WarpShape[{wm}, {wn}, 64], num_stages:3' in log, log
 
 
 def test_bf16_buffered_launches(tmp_path):
-    import subprocess
-    import sys
-
-    if not is_ppu1v5_device() or torch.cuda.get_device_properties(0).multi_processor_count != 39:
-        import pytest
-        pytest.skip('requires full M890')
-    cases = tmp_path / 'buffered_launches.list'
-    cases.write_text("""
-        DenseGemm,data_type:bf16,m:128,n:7168,k:5376
-        DenseGemm,data_type:bf16,layout:nn,m:128,n:5376,k:7168
-        DenseGemm,data_type:bf16,m:256,n:5120,k:5120
-        DenseGemm,data_type:bf16,layout:nn,m:1025,n:4096,k:4096
-        DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:257
-    """)
-    runner = os.path.join(os.path.dirname(__file__), 'run_deep_gemm.py')
-    cmd = [sys.executable, runner, '--caselist', cases, '--disable_acc', '--require_supported']
+    # Positive and negative dispatch checks paired with their own input shapes.
+    selected = {
+        ('nt', 128, 7168, 5376): 'ThreadblockShape[128, 192, 64], WarpShape[32, 48, 64]',
+        ('nn', 128, 5376, 7168): 'ThreadblockShape[128, 192, 64], WarpShape[32, 48, 64]',
+        ('nt', 256, 5120, 5120): 'ThreadblockShape[256, 160, 64], WarpShape[32, 80, 64]',
+        ('nn', 1025, 4096, 4096): 'ThreadblockShape[160, 256, 64]',
+        ('tn', 4096, 2048, 257): 'Buffered:',
+    }
+    excluded = {
+        ('nt', 193, 4096, 4096): 'ThreadblockShape[256, 160, 64]',
+        ('nn', 640, 4096, 4096): 'ThreadblockShape[160, 256, 64]',
+        ('nt', 1025, 2048, 2048): 'ThreadblockShape[160, 256, 64]',
+        ('nt', 640, 256, 4096): 'ThreadblockShape[160, 256, 64]',
+        ('nn', 1024, 512, 4096): 'ThreadblockShape[128, 256, 64]',
+        ('tn', 4097, 2048, 4096): 'Buffered:',
+        ('tn', 4096, 2056, 4096): 'Buffered:',
+    }
+    cases = {**selected, **excluded}
     for adaptive in (1, 0):
-        env = dict(os.environ, show_log='1', DG_BF16_ADAPTIVE=str(adaptive), PYTHONPATH=os.pathsep.join(sys.path))
-        result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, text=True)
-        log = result.stdout
-        assert result.returncode == 0, log
-        if adaptive:
-            assert log.count('ThreadblockShape[128, 192, 64], WarpShape[32, 48, 64]') == 2, log
-        assert ('ThreadblockShape[256, 160, 64], WarpShape[32, 80, 64]' in log) == bool(adaptive), log
-        assert ('ThreadblockShape[160, 256, 64], WarpShape[80, 32, 64]' in log) == bool(adaptive), log
-        assert log.count('[DenseGemm_BF16_Buffered:] problem:[4096,2048,257]') == adaptive, log
-
-        accurate_env = dict(env)
-        accurate_env.pop("show_log", None)
-        accurate = subprocess.run([sys.executable, runner, "--caselist", cases, "--require_supported"],
-                                  env=accurate_env, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True)
-        assert accurate.returncode == 0, accurate.stdout
+        for case, log in _bf16_launches(tmp_path, cases, adaptive):
+            assert (cases[case] in log) == (bool(adaptive) and case in selected), (case, log)
 
 
 def test_bf16_buffered_offsets(monkeypatch):
@@ -154,6 +155,7 @@ def test_bf16_buffered_offsets(monkeypatch):
     monkeypatch.setenv('DG_BF16_ADAPTIVE', '1')
     cases = (
         ('nt', 128, 7168, 5376), ('nt', 256, 5120, 5120), ('nn', 1025, 4096, 4096),
+        ('nn', 4097, 4096, 4096), ('tn', 4097, 2048, 4096),
         ('tn', 4096, 2048, 257), ('tn', 5376, 7168, 193), ('nt', 4097, 16384, 4096),
     )
     for layout, m, n, k in cases:
@@ -170,7 +172,7 @@ def test_bf16_buffered_offsets(monkeypatch):
             reference = (a.float().T @ b.float()).to(expected.dtype)
         assert calc_diff(expected, reference) < 1e-3
         for offset in (1, 8):
-            buf = torch.full((m * n + 16,), -123, device='cuda', dtype=a.dtype)
+            buf = torch.full((m * n + 256 * n + 16,), -123, device='cuda', dtype=a.dtype)
             out = buf[offset:offset + m * n].view(m, n)
             gemm(a, b, out)
             assert torch.equal(out.view(torch.int16), expected.view(torch.int16))

@@ -10,7 +10,7 @@ constexpr bool wide_nt_pipeline(int n, int k) {
 // TN masks the final K tile along the row dimension. The epilogue writes eight
 // BF16 values per vector, including the last (possibly partial) N tile.
 constexpr int buffered_output_shape_stages(int m, int n, int k, bool tn = false) {
-    if (m <= 0 || n <= 0 || n % 8 || k < 192 || (!tn && k % 64)) return 0;
+    if (m <= 0 || n <= 0 || n % 8 || (tn && (m % 256 || n % 256)) || k < 192 || (!tn && k % 64)) return 0;
     // Prefer a complete ring for cross-tile prefetch. Otherwise drain and
     // restart the three-stage pipeline between output tiles.
     const int tiles = 1 + (k - 1) / 64;
@@ -24,7 +24,7 @@ constexpr bool buffered_output_automatic(int m, int n, int k, bool tn = false) {
     constexpr int tile_size = 256;
     constexpr int buffered_ctas = 39;
     return m >= 1024 && n / tile_size >= 3 &&
-           (tn ? m % tile_size == 0 && n % tile_size == 0 : k <= m) &&
+           (tn || k <= m) &&
            1LL * (m / tile_size) * (n / tile_size) >= 2 * buffered_ctas;
 }
 

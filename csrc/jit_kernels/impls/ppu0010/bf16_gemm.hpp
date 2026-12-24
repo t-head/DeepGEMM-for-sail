@@ -588,18 +588,18 @@ public:
     static auto compile_key(const Args& args) {
         return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
             cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages,
-            args.launch_info.layout.a_m_major, args.wide);
+            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major, args.wide);
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/{5}.cuh>
-using Kernel = deep_gemm::{8}<{0}, {1}, {2}>;
+{11}using Kernel = deep_gemm::{8}<{0}, {1}, {2}>;
 static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 __global__ void {3}(typename Kernel::Params params{6}) {{
   extern __shared__ char smem[];
   params.N={0}; params.K={1};
-  params.lda={9} ? params.M : {1}; params.ldb={9} ? {0} : {1}; params.ldd={0};
+  params.lda={9} ? params.M : {1}; params.ldb={10} ? {0} : {1}; params.ldd={0};
   params.scheduler={{uint32_t(params.M),{0},{1},nullptr}};
   Kernel kernel;
   kernel(params, smem{7});
@@ -609,9 +609,10 @@ __global__ void {3}(typename Kernel::Params params{6}) {{
             RowBias ? "bf16_bias_buffered" : "bf16_buffered_output",
             RowBias ? ", const cutlass::bfloat16_t* bias" : "", RowBias ? ", bias" : "",
             RowBias ? "BufferedBf16BiasKernel" :
-                args.launch_info.layout.a_m_major ? "BufferedBf16TnKernel" :
-                args.wide ? "BufferedBf16WideKernel" : "BufferedBf16Kernel",
-            args.launch_info.layout.a_m_major);
+                args.launch_info.layout.a_m_major && args.launch_info.layout.b_n_major ? "BufferedBf16TnKernel" :
+                args.wide ? "Bf16WideNtKernel" : "BufferedBf16Kernel",
+            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major,
+            RowBias ? "" : "#include <deep_gemm/impls/bf16_wide_nt.cuh>\n");
     }
 };
 
@@ -816,7 +817,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     Config cfg;
     bool use_memory_policies = false;
     const bool allow_wave = Variant == Bf16GemmVariant::kDefault && !WithC &&
-        std::is_same_v<ElementOutput, cutlass::bfloat16_t> && ppu1v5 && !limited;
+        std::is_same_v<ElementOutput, cutlass::bfloat16_t> && ppu1v5 && !limited && is_full_m890p(num_sms);
     if (configs.has_value()) {
         // Explicit config path: unpack the 8-element public tuple and force warp_k = block_k;
         // adaptive selection is not re-evaluated here.
@@ -1693,6 +1694,7 @@ template <bool RowBias = false, bool TN = false>
         args.launch_info.kernel_name += "_tn";
     }
     args.kernel_params.problem_shape = {m,n,k,1};
+    if (args.wide) args.launch_info.kernel_name += "_wide";
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <deep_gemm/impls/bf16_bias_pipeline.cuh>
+#include <deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh>
 
 namespace deep_gemm {
 
@@ -195,6 +195,8 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
   static constexpr int kPrefetch = Stages - 1;
   static constexpr int kScratch = kPrefetch * 256 * 64 * sizeof(Element);
   static constexpr bool kCarry = (1 + (K - 1) / 64) % Stages == 0;
+  static_assert(Stages == 3 || kCarry, "only three-stage rings support a partial fill");
+  static_assert(!TN || N % 256 == 0, "TN requires complete output columns");
   static_assert(N > 0 && N % 8 == 0 && K >= 192 && (TN || K % 64 == 0),
                 "vector-aligned output and whole NT reduction tiles required");
   static_assert(16 * BufferedEpilogue<64, kDouble>::kWarpBytes <= 256 * 64 * sizeof(Element),
@@ -239,9 +241,10 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     // final partial row is a standalone swizzle group. Keep the original
     // full-then-tail loop, avoiding per-tile geometry branches in this case.
     // M is a runtime parameter, so this geometry test runs per launch.
-    const bool linear_tail = p.M >= 1024 &&
+    const bool linear_tail = !TN && p.M >= 1024 &&
         (p.M % 256 == 0 || (((p.M + 255) / 256) % 2 == 1 && p.M % 256 <= 192));
-    if (kCarry && linear_tail) {
+    // TN always has full output tiles. Only NT can advance a tail by gridDim.x.
+    if (kCarry && (TN || linear_tail)) {
       bool ready = false;
       uint32_t ar[2][4][4], br[2][4][4];
       while (valid && m + 256 <= p.M) {
@@ -255,7 +258,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
         write<64, !kDouble>(p, smem, warp, lane, m, n, acc, c);
         valid = next; ready = next; m = next_m; n = next_n;
       }
-      if (valid) {
+      if (!TN && valid) {
         // Four physical warp rows compute 48 rows each for the 144-row tail.
         // All 512 threads still participate in every pipeline/release barrier.
         typename Loop<48>::Params tail{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
@@ -284,13 +287,11 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
           float acc[3][4][8] = {};
           Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,
               ta, tb, ready, ready && previous_compact, kCarry && next, next_m, next_n);
-          if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
           write<48, true>(p, smem, warp, lane, m, n, acc, c);
         } else {
           float acc[4][4][8] = {};
           Loop<64>::run_buffered(q, smem, warp, warp / 4, warp % 4, m, n, acc,
               ar, br, ready, ready && !previous_compact, kCarry && next, next_m, next_n);
-          if constexpr (!kCarry) { cutlass::arch::cp_async_wait<0>(); __syncthreads(); }
           if (m + 256 <= p.M) write<64, !kDouble>(p, smem, warp, lane, m, n, acc, c);
           else write<64, true>(p, smem, warp, lane, m, n, acc, c);
         }
@@ -308,9 +309,5 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
 
 template <int N, int K, int Stages>
 using BufferedBf16TnKernel = BufferedBf16Kernel<N, K, Stages, BufferedBf16Epilogue, true>;
-
-template <int N, int K, int Stages>
-using BufferedBf16WideKernel = kernel::TilePipeline<typename BufferedBf16Kernel<N, K, Stages>::Base,
-                                                   256, 256, 64, Stages, K>;
 
 } // namespace deep_gemm
