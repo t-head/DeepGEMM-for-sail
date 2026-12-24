@@ -149,11 +149,22 @@ struct MegaMoEMxfp4Kernel {
                 prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
                     scheduler_params, signals, smem_buf, generation, capacity);
 
-                // Copy CTAs join the GEMM1 queue after finishing their own blocks.
-                if (blockIdx.x < CopyBlocks) {
-                    mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK>(
-                        scheduler_params, scheduler_params.copy_grouped_layout[0], smem_buf, generation, capacity,
-                        [](uint32_t, bool) {});
+                // Keep the original SFA assignments. Borrow compute CTAs after SFA
+                // when the copy passes outnumber the ideal GEMM waves.
+                if (blockIdx.x < CopyBlocks + 2) {
+                    const uint32_t blocks = scheduler_params.copy_grouped_layout[0];
+                    uint32_t extra = 0;
+                    if (blocks > CopyBlocks &&
+                        uint64_t((blocks - 1) / CopyBlocks) * gridDim.x >= uint64_t(blocks) * Scheduler::kNumNBlocks) {
+                        // The second helper must remove another pass.
+                        extra = 1 + (gridDim.x > CopyBlocks + 1 &&
+                            (blocks - 1) / (CopyBlocks + 2) < (blocks - 1) / (CopyBlocks + 1));
+                    }
+                    if (blockIdx.x < CopyBlocks + extra) {
+                        mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK>(
+                            scheduler_params, blocks, smem_buf, generation, capacity,
+                            [](uint32_t, bool) {}, extra);
+                    }
                 }
                 __ppu_prefetch_KSD((void*)scheduler_params.copy_grouped_layout);
             } else {
