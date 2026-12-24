@@ -273,7 +273,8 @@ template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t TopK, class SchedulerArguments, class BeforePublish>
 __device__ void run_copy_block(
     const SchedulerArguments& sched, uint32_t total_m_blocks,
-    char* smem_buf, uint32_t generation, uint32_t capacity, BeforePublish before_publish)
+    char* smem_buf, uint32_t generation, uint32_t capacity, BeforePublish before_publish,
+    uint32_t extra_producers = 0)
 {
     constexpr uint32_t kStripeVectors = KTilesPerFlag * BlockK / 16;
     constexpr uint32_t kRowVectors = ShapeK / 16;
@@ -287,7 +288,7 @@ __device__ void run_copy_block(
                   "each K stripe must contain a whole 32-int4 bulk wave");
 
     // Keep this runtime load; constexpr added scalar waits in the EP16 check.
-    uint32_t num_copy = sched.num_copy_blocks;
+    uint32_t num_copy = sched.num_copy_blocks + extra_producers;
     // Include the partial tail stripe when publishing readiness.
     constexpr uint32_t kNumStripes =
         math::ceil_div(kRowVectors, kStripeVectors);
