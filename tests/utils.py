@@ -2441,6 +2441,20 @@ def test_k_grouped_gemm_contiguous(args) -> None:
     _test_k_grouped_bf16(args, nopad=False)
 
 
+def _check_unstacked_bf16_dgrad():
+    # FC1 and FC2. Empty experts and tails straddling a 128-row boundary.
+    counts = [0, 3, 265, 0]
+    ends = _wgrad_expert_ends(counts)
+    for k, n in ((1280, 2560), (2560, 640)):
+        dy = torch.randn((sum(counts), k), device="cuda", dtype=torch.bfloat16)
+        weights = [torch.randn((k, n), device=dy.device, dtype=dy.dtype) for _ in counts]
+        ptrs = torch.tensor([w.data_ptr() for w in weights], device=dy.device, dtype=torch.int64)
+        dx = dy.new_full((sum(counts), n), float("nan"))
+        deep_gemm.m_grouped_bf16_gemm_nn_nopad(dy, ptrs, dx, ends)
+        ref = torch.cat([grad.float() @ w.float() for grad, w in zip(dy.split(counts), weights, strict=True)])
+        assert (dx.float() - ref).norm() < 0.004 * ref.norm()
+
+
 def test_k_grouped_gemm_nopad(args) -> None:
     _test_k_grouped_bf16(args, nopad=True)
 
@@ -3235,6 +3249,8 @@ def test_m_grouped_gemm_fused(args) -> None:
 def test_m_grouped_gemm_nopad(args) -> None:
     if args['data_type'] == 'w4a8_nvfp4':
         return run_nvfp4_case(args)
+    if args['data_type'] == 'bf16' and is_ppu1v5_device() and get_acc_check():
+        _check_unstacked_bf16_dgrad()
     print('Testing grouped nopad GEMM:')
     num_groups, m, n, k, d, distribution = args['groups'], args['m'], args['n'], args['k'], args['data_type'], args['distribution']
     UT = f"test_m_grouped_gemm_nopad->test_func: GroupedNoPad,data_type:{d},groups:{num_groups},m:{m},n:{n},k:{k}"

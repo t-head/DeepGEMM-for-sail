@@ -283,6 +283,17 @@ panel in shared memory. The general compact path skips fully empty MMA
 fragments. The tuned virtual-tail path keeps the padded MMA sequence and uses
 zero operands in registers for a fully empty panel.
 
+**Input gradients with separate weights (M890).** For contiguous BF16
+`dy [T,K]` and `dx [T,N]`, use `m_grouped_bf16_gemm_nn_nopad(dy, weight_ptrs, dx, ends)`.
+Each expert weight is a contiguous BF16 matrix `[K,N]` in its original
+linear-layer layout. The device int64 vector contains one address per expert.
+The contiguous device int32 vector gives nondecreasing exclusive row ends
+ending at T. Duplicate ends encode empty experts. Keep weights, metadata and
+output on one device and alive through graph replay. Use 128-byte-aligned
+weights and activations, K divisible by 64 and at least 192, N divisible by 128.
+The output must be disjoint from the inputs. The kernel selects each weight
+directly from its address table and computes `dx_g = dy_g @ weight_g`.
+
 For expert `g`, let `update = a_g.float().T @ b_g.float()`. All output modes
 accumulate the dot product in FP32. Place every tensor and expert buffer on
 the same device. Use a positive expert count `G` and positive feature widths
