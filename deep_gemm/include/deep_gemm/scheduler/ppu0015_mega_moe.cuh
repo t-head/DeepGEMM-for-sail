@@ -260,32 +260,26 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
             num_m_blocks, block_idx, m_block_idx, n_block_idx);
     }
 
-    CUTLASS_DEVICE bool fetch_next_work(uint32_t& m_block_idx, uint32_t& n_block_idx,
-                                        uint32_t* ticket_storage = nullptr) {
-        uint32_t next_block_idx;
-        if constexpr (kIsFusedDispatch && kNumCopyBlocks > 0) {
-            // Finish the previous tile before reusing GEMM shared storage for a ticket.
-            __syncthreads();
-            const MegaMoEWorkQueue queue{
-                reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
-            queue.claim(threadIdx.x);
-            __syncthreads();
-            next_block_idx = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
-            __syncthreads();
-        } else {
-            next_block_idx = current_iter++ * gridDim.x + blockIdx.x;
-        }
-        if constexpr (kIsFusedDispatch) {
-            IndexedMegaMoEBlocks metadata{params.copy_grouped_layout, num_aligned_m_blocks};
-            if (!select_work<BLOCK_M, kNumNBlocks>(next_block_idx, m_block_idx, n_block_idx, metadata)) {
-                m_block_idx = num_aligned_m_blocks;
-                n_block_idx = kNumNBlocks;
-                return false;
-            }
-        } else {
-            return fetch_scatter_work<kGroupSpan>(*this, next_block_idx, m_block_idx, n_block_idx);
-        }
-        return true;
+    template <uint32_t Columns = kNumNBlocks>
+    CUTLASS_DEVICE bool select_fused_work(uint32_t work, uint32_t& m, uint32_t& n) {
+        IndexedMegaMoEBlocks metadata{params.copy_grouped_layout, num_aligned_m_blocks};
+        return select_work<BLOCK_M, Columns>(work, m, n, metadata);
+    }
+
+    CUTLASS_DEVICE uint32_t claim_work(uint32_t* ticket_storage) const {
+        // Finish the previous tile before reusing GEMM shared storage for a ticket.
+        __syncthreads();
+        const MegaMoEWorkQueue queue{
+            reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
+        queue.prime(threadIdx.x);
+        const auto index = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
+        __syncthreads();
+        return index;
+    }
+
+    CUTLASS_DEVICE bool fetch_next_work(uint32_t& m_block_idx, uint32_t& n_block_idx) {
+        const uint32_t index = current_iter++ * gridDim.x + blockIdx.x;
+        return fetch_scatter_work<kGroupSpan>(*this, index, m_block_idx, n_block_idx);
     }
 
     __device__ __forceinline__ int32_t curr_problem_m() const { return curr_group_m; }
