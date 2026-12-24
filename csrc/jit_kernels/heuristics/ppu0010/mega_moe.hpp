@@ -399,6 +399,8 @@ static constexpr int kMaxRegisterBlockM = 288;
 static constexpr int kMinRegisterRows = 32;
 static constexpr int kMaxPrefillTokens = 32768;
 static constexpr int kRegisterCopyBlocks = 4;
+static constexpr int kScatterBlockK = 128;  // Packed FP4 bytes.
+static constexpr int kScatterStages = 3;
 
 static CopyTile select_register_tile(int rows, bool prefill, bool has_replicas) {
     // For prefill, fit the narrowest tile into the same number of M
@@ -440,8 +442,9 @@ static MegaMoEConfig get_register_pipeline_config(
     const bool short_tile = wm == 48 && 3 * rows <= 2 * bm;
     const bool short_decode = !prefill && short_tile;
     const bool trim_mma_rows = replica_prefill || short_tile;
-    const int ktpf = replica_prefill ? k / bk
-                   : short_decode ? ceil_div(k, stages * 512) * (512 / bk)
+    // Publish a single stripe for replicas, rounded to a full bulk wave.
+    const int ktpf = replica_prefill ? stripe_ktpf(k, bk, 0)
+                   : short_decode ? stripe_ktpf(ceil_div(k, stages), bk, 0)
                                   : aligned_copy_ktpf(k, bk, kMinFp4CopyKTiles);
     const int copy_blocks = replica_prefill ? kRegisterCopyBlocks - 1 : kRegisterCopyBlocks;
     const MegaMoEL1Config l1{{num_sms, bm, bn, bk, wm, wn, stages, smem},
@@ -453,7 +456,8 @@ static MegaMoEConfig get_register_pipeline_config(
     // Only EP32 changes the scale layout and M ordering.
     const bool overlap_scatter = prefill || rows + 2 * std::sqrt(rows) <= 3 * block_m;
     const auto l2 = make_warp_scatter_config(
-        {num_sms, block_m, 256, 128, 64, 64, 3, 0}, hidden, num_ranks == 32, overlap_scatter);
+        {num_sms, block_m, 256, kScatterBlockK, 64, 64, kScatterStages, 0},
+        hidden, num_ranks == 32, overlap_scatter);
     return {l1, l2};
 }
 
@@ -482,16 +486,20 @@ static const MegaMoEConfig& get_mega_moe_config(
     if (const auto found = cache.find(key); found != cache.end())
         return found->second;
 
-    const bool flash = activation == GatedActivation::SwiGLU && num_sms > kRegisterCopyBlocks &&
-                       num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304 &&
-                       num_ranks >= 4 && num_ranks <= 32;
+    constexpr int kElementsPerTile = 2 * kScatterBlockK;
+    const int l2_k_tiles = intermediate_hidden / kElementsPerTile;
+    const bool aligned = hidden % 512 == 0 && intermediate_hidden % kElementsPerTile == 0;
+    const bool use_pipeline = activation == GatedActivation::SwiGLU && num_sms > kRegisterCopyBlocks &&
+                              num_ranks >= 4 && num_ranks <= 32 && aligned && l2_k_tiles > kScatterStages;
+    const bool long_reduction = hidden >= 2048 && l2_k_tiles >= 2 * kScatterStages;
     const bool has_replicas = num_experts_per_rank != masters;
     const int rows = expected_m - 1;
-    const bool packed = flash && !has_replicas && rows >= kMinRegisterRows;
+    const bool packed = use_pipeline && !has_replicas && rows >= kMinRegisterRows;
     // Keep the compact scale layout and two-block decode schedule together.
-    const bool compact_decode = packed && num_ranks == 32 && rows <= 2 * kMaxRegisterBlockM;
+    const bool compact_decode = packed && long_reduction && num_ranks == 32 && rows <= 2 * kMaxRegisterBlockM;
     // Separate replica weights use the base expert count for admission.
-    const bool replica_prefill = flash && has_replicas && num_ranks <= 8 && masters * num_ranks == 384 &&
+    const bool replica_prefill = use_pipeline && long_reduction && has_replicas &&
+                                 num_ranks <= 8 && masters * num_ranks == 384 &&
                                  int64_t(num_tokens) * num_topk >= 64 * masters && num_tokens <= kMaxPrefillTokens;
     if (replica_prefill || compact_decode) {
         auto config = get_register_pipeline_config(num_ranks, num_experts_per_rank,
@@ -510,7 +518,21 @@ static const MegaMoEConfig& get_mega_moe_config(
         const bool prefill = rows > l2.block_m || (num_experts_per_rank >= num_sms && rows >= l2.block_m / 2);
         auto config = get_register_pipeline_config(num_ranks, num_experts_per_rank,
             hidden, intermediate_hidden, expected_m, num_sms, prefill, false);
-        return cache.emplace(std::move(key), config).first->second;
+        if (long_reduction)
+            return cache.emplace(std::move(key), config).first->second;
+
+        // Short reductions need enough K iterations to amortize G1 staging.
+        // When G2 also fits one M block, keep row trimming but copy a whole
+        // packed row at once to avoid traversing the row map per stripe.
+        auto& l1 = config.l1;
+        const int l1_k_tiles = hidden / 2 / l1.block_k;
+        const int stripe = aligned_copy_ktpf(hidden / 2, l1.block_k, kMinFp4CopyKTiles);
+        const bool single_stripe = l1.trim_mma_rows && l1_k_tiles <= stripe;
+        if (rows <= l1.block_m && l1_k_tiles >= 2 * l1.num_stages &&
+            (rows > l2.block_m || single_stripe)) {
+            l1.k_tiles_per_flag = stripe;
+            return cache.emplace(std::move(key), config).first->second;
+        }
     }
     MegaMoEConfig config{
         get_l1_config(expected_m * num_experts_per_rank,
