@@ -13,12 +13,34 @@ namespace deep_gemm::experimental {
 
 using namespace cute;
 
+template <class TiledCopy, int Policy>
+struct V41fAiuCopyWithPolicy {
+  static_assert(Policy == cute::PPU0015AiuCachePolicy::Default,
+                "Non-default cache policy requires a cute::PPU0015_AIU_LOAD TiledCopy");
+  using type = TiledCopy;
+};
+
+template <class NumBits, typename Element, bool Trans, int H, int W, bool Swzl, int OldPolicy,
+          typename CopyInternalType, class LayoutTV, class TilerMN, int Policy>
+struct V41fAiuCopyWithPolicy<
+    cute::TiledCopy<cute::Copy_Atom<cute::PPU0015_AIU_LOAD<NumBits, Element, Trans, H, W, Swzl, OldPolicy>,
+                                    CopyInternalType>,
+                    LayoutTV, TilerMN>, Policy> {
+  static_assert(Policy == cute::PPU0015AiuCachePolicy::Default ||
+                Policy == cute::PPU0015AiuCachePolicy::Streaming,
+                "Unsupported PPU0015 AIU cache policy: expected 1 (default/kp1) or 3 (streaming/.rt/kp3)");
+  using type = cute::TiledCopy<
+      cute::Copy_Atom<cute::PPU0015_AIU_LOAD<NumBits, Element, Trans, H, W, Swzl, Policy>,
+                      CopyInternalType>,
+      LayoutTV, TilerMN>;
+};
+
 // Both projections use the same NT FP8 pipeline with statically known N/K.
 // The scheduler distributes output tiles. The projection owns all stage
 // transitions and converts FP32 accumulators to the caller's BF16 output.
 template <int FixedN, int FixedK, int BM, int BN, int BK, int WM, int WN,
           int Stages, int MGroup, bool DenseS2Opt, bool PrefetchNextTile,
-          bool StoreScaled, bool PackFp32Scale>
+          bool StoreScaled, bool PackFp32Scale, int BCachePolicy = 1>
 class V41fProjection {
   using X = Underscore;
   using ElementA = cutlass::float_e4m3_t;
@@ -50,7 +72,7 @@ class V41fProjection {
   using SmemCopyAtomA = typename OperandA::SmemCopyAtom;
   using SmemCopyAtomB = typename OperandB::SmemCopyAtom;
   using GmemTiledCopyA = typename OperandA::GmemTiledCopy;
-  using GmemTiledCopyB = typename OperandB::GmemTiledCopy;
+  using GmemTiledCopyB = typename V41fAiuCopyWithPolicy<typename OperandB::GmemTiledCopy, BCachePolicy>::type;
 
   static_assert(rank(SmemLayoutAtomA{}) == 2, "SmemLayoutAtom must be rank 2 (M/N, K)");
   static_assert((size<0>(TileShape{}) % size<0>(SmemLayoutAtomA{})) == 0, "SmemLayoutAtom must evenly divide tile shape.");

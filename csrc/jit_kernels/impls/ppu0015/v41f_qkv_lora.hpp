@@ -103,27 +103,30 @@ public:
         using Pipeline = V41fProjectionSchedule::Pipeline;
         const auto& [bm, bn, bk, wm, wn, stages] = args.plan.tile;
         const auto& schedule = args.plan.schedule;
+        // Stream weight B with .rt (policy 3) when a single M tile covers all rows (no B reuse across M tiles).
+        const int b_cache_policy = (args.projection.m > 0 && args.projection.m <= bm) ? 3 : 1;
         return std::make_tuple(args.n, args.k, bm, bn, bk, wm, wn, stages, schedule.m_blocks_per_group,
                                args.plan.dense_s2, schedule.pipeline != Pipeline::Standard,
                                schedule.pipeline == Pipeline::PrefetchAndFuseScaleStore,
-                               schedule.packed_scale_multiply, args.launch_args.block_dim.x, args.launch_args.smem_size,
+                               schedule.packed_scale_multiply, b_cache_policy,
+                               args.launch_args.block_dim.x, args.launch_args.smem_size,
                                Cooperative && args.use_fp32_rows);
     }
 
     static std::string generate_impl(const Args& args) {
         const auto [n, k, bm, bn, bk, wm, wn, stages, groups, s2, prefetch, fuse_scale_store,
-                    packed_scale_multiply, threads, smem, use_fp32_rows] = compile_key(args);
+                    packed_scale_multiply, b_cache_policy, threads, smem, use_fp32_rows] = compile_key(args);
         auto code = fmt::format(R"(
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/impls/ppu_v41f_qkv_projection.cuh>
 using namespace deep_gemm;
 using namespace deep_gemm::experimental;
-using Projection = V41fProjection<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
+using Projection = V41fProjection<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
 static_assert(sizeof(V41fProjectionArgs) == {});
 static_assert(Projection::MaxThreadsPerBlock == {});
 static_assert(Projection::SharedStorageSize <= {});
 )", n, k, bm, bn, bk, wm, wn, stages, groups, s2, prefetch, fuse_scale_store, packed_scale_multiply,
-    sizeof(V41fProjectionArgs), threads, smem);
+    b_cache_policy, sizeof(V41fProjectionArgs), threads, smem);
         if constexpr (Cooperative) {
             return code + fmt::format(R"(
 #include <deep_gemm/common/api_cooperative_groups.cuh>
