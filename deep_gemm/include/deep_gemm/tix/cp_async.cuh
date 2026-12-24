@@ -28,7 +28,7 @@ void LdgSts128(const void* smemPtr,
     asm volatile (
         "{.reg.pred p;\n"
         " ppu.cmpp.ne.b32 p, %2, 0;\n"
-        " @p ppu.cp.async.cg.shared.global [%0], [%1], 16;}\n"
+        " @p ppu.cp.async.ca.shared.global [%0], [%1], 16;}\n"
         :
         : "r"(smemAddr), "l"(gmemPtr), "r"((int)guard)
     );

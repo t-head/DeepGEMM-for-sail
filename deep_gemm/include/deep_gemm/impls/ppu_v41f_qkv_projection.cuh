@@ -77,13 +77,13 @@ class V41fProjection {
 
   // ScaleA
   using GmemTiledCopyScaleA = decltype(
-    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
+    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEREADONLY<ScaleCopyAtomWidth>, ElementScale>{},
                     Layout<Shape <Int<CTA_M / ScaleMsPerThread>, _1>>{},
                     Layout<Shape <Int<ScaleMsPerThread>,_1>>{}));
 
   // ScaleB
   using GmemTiledCopyScaleB = decltype(
-    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
+    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEREADONLY<ScaleCopyAtomWidth>, ElementScale>{},
                     Layout<Shape <Int<CTA_N / ScaleNsPerThread>, _1>>{},
                     Layout<Shape <Int<ScaleNsPerThread>,_1>>{}));
 
