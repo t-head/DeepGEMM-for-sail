@@ -18,6 +18,36 @@
 // Linear2 output: scatter expert results, then reduce TopK contributions after rank synchronization.
 namespace deep_gemm::epilogue {
 
+// Permute whole 256-column BF16 panels within a token/slot. All ranks
+// must use the same mask, including mixed BN128 and BN256 writers.
+inline constexpr unsigned kTokenPanelCols = 256;
+// XOR only within complete groups of four or two panels. An unpaired
+// panel requires identity mapping. Never select by rank-local tile or M.
+template <int Hidden>
+inline constexpr unsigned kTokenPanelMask =
+    Hidden % (4 * kTokenPanelCols) == 0 ? 3u :
+    Hidden % (2 * kTokenPanelCols) == 0 ? 1u : 0u;
+
+// Scatter and Reduce address the same 256-column BF16 panels.
+// Only permute complete 64-token groups. Capacity can exceed live tokens.
+template <int TopK, unsigned Mask, class Offset>
+CUTLASS_HOST_DEVICE constexpr Offset scatter_offset(
+        uint32_t token, Offset slot_token, uint32_t column, uint32_t capacity, uint32_t hidden) {
+    if constexpr (Mask == 0) {
+        return slot_token * hidden + column;
+    } else {
+        static_assert(TopK > 0);
+        const uint32_t row_xor = token < (capacity & ~63u) ? (token >> 6) & 63u : 0u;
+        const Offset row = slot_token - token + (token ^ row_xor);
+        // Use logical token bits to permute panels, independent of expert and writer.
+        const uint32_t mix = (token * 0x9e3779b9u) >> (Mask == 1 ? 31 : 30);
+        const uint32_t panel = (column / kTokenPanelCols) ^ mix;
+        // Interleave panels in groups of Mask+1 at the row, keeping vector lanes contiguous.
+        const Offset index = Offset(panel & ~Mask) * TopK * capacity + row * (Mask + 1) + (panel & Mask);
+        return index * kTokenPanelCols + column % kTokenPanelCols;
+    }
+}
+
 // The selected epilogue is the single source of scatter mode and rank count.
 template <class Epilogue, class = void>
 struct MegaMoEScatterTraits {
@@ -43,7 +73,8 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    int kScatterWaitKiB = 0>
+    int kScatterWaitKiB = 0, unsigned kPanelMask = 0, int kSlabStrideBytes = 0,
+    bool kEarlyRoute = false, int kScatterTopK = 0, bool kDeferScatterStores = false>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -60,13 +91,12 @@ public:
     static constexpr int kPipelineSlots = 3;
     static constexpr int kReadyBarrier = 4;
     static constexpr int kFreeBarrier = kReadyBarrier + kPipelineSlots;
-    using SharedElement = std::conditional_t<kWarpPipeline, ElementD, ElementAccumulator>;
     static_assert(!kWarpPipeline ||
                   (cute::size<0>(SmemLayout{}) == 32 && cute::size<1>(SmemLayout{}) == 256),
                   "warp pipeline uses complete 32x256 BF16 subtiles");
 
     struct SharedStorage {
-        cute::array_aligned<SharedElement,
+        cute::array_aligned<ElementD,
                             (kWarpPipeline ? kPipelineSlots : 2) * cute::cosize_v<SmemLayout>> accumulator;
     };
 
@@ -110,7 +140,7 @@ public:
             cute::Tensor<FrgEngine, FrgLayout> const& accumulators,
             TiledMma tiled_mma, ResidueMNK, int thread_idx, char* smem,
             uint32_t expert, uint32_t offset_m,
-            layout::SymBuffer<kWorldSize> const& scatter_buffer) {
+            layout::SymBuffer<kWorldSize> const& scatter_buffer, layout::TokenSrcMetadata route = {}) {
         static_assert(!kWarpPipeline, "use produce/consume for warp pipeline");
         using namespace cute;
 
@@ -119,10 +149,13 @@ public:
         (void)k_coord;
         (void)l_coord;
 
-        SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem);
-        constexpr int kSmemStageElements = cute::cosize_v<SmemLayout>;
-        Tensor shared_accumulator = make_tensor(
-            make_smem_ptr(storage.accumulator.data()), SmemLayout{});
+        constexpr int kSlabBytes = cute::cosize_v<SmemLayout> * sizeof(ElementD);
+        constexpr int stride = kSlabStrideBytes ? kSlabStrideBytes : kSlabBytes;
+        static_assert(stride >= kSlabBytes && stride % 16 == 0);
+        auto slab = [&](int stage) {
+            return make_tensor(make_smem_ptr(reinterpret_cast<ElementD*>(smem + stage * stride)), SmemLayout{});
+        };
+        Tensor shared_accumulator = slab(0);
 
         auto tiled_r2s = make_tiled_copy_C(CopyAtomR2S{}, tiled_mma);
         auto thread_r2s = tiled_r2s.get_thread_slice(thread_idx);
@@ -137,6 +170,13 @@ public:
         constexpr int kSmemM = size<0>(shared_accumulator);
         constexpr int kSmemN = size<1>(shared_accumulator);
         constexpr int kNumThreads = CUTE_STATIC_V(size(TiledMma{}));
+        // Protect local slab reuse. scatter_release drains the stores before notifying peers.
+        auto sync_slab = [] {
+            if constexpr (kDeferScatterStores)
+                __ppu_barrier_sync(0, kNumThreads, 1);
+            else
+                __syncthreads();
+        };
         const uint32_t tile_row = m_coord * get<0>(block_shape_mnk);
         const uint32_t block_row = offset_m + tile_row;
         const uint32_t valid_rows = get<0>(problem_shape_mnkl);
@@ -152,39 +192,24 @@ public:
             for (int step_n = 0; step_n < size<3>(divided_identity); ++step_n) {
                 const int smem_stage =
                     (step_m * int(size<3>(divided_identity)) + step_n) & 1;
-                Tensor shared_accumulator_stage = make_tensor(
-                    make_smem_ptr(storage.accumulator.data() +
-                                  smem_stage * kSmemStageElements),
-                    SmemLayout{});
+                Tensor shared_accumulator_stage = slab(smem_stage);
                 Tensor shared_r2s =
                     thread_r2s.partition_D(shared_accumulator_stage);
                 const uint32_t n_base =
                     n_coord * get<1>(block_shape_mnk) + step_n * kSmemN;
 
-                CUTLASS_PRAGMA_UNROLL
-                for (int pipe_m = 0; pipe_m < size<1>(shared_r2s); ++pipe_m) {
-                    CUTLASS_PRAGMA_UNROLL
-                    for (int pipe_n = 0; pipe_n < size<2>(shared_r2s); ++pipe_n) {
-                        const int mma_m =
-                            step_m * size<1>(shared_r2s) + pipe_m;
-                        const int mma_n =
-                            step_n * size<2>(shared_r2s) + pipe_n;
-                        copy(tiled_r2s,
-                             register_accumulator(_, mma_m, mma_n),
-                             shared_r2s(_, pipe_m, pipe_n));
-                    }
-                }
-                __syncthreads();
+                stage_subtile(register_accumulator, shared_r2s, step_m, step_n);
+                sync_slab();
 
                 scatter_subtile<kNumThreads>(shared_accumulator_stage, N,
                     thread_idx, block_row + step_m * kSmemM, subtile_m_begin,
-                    valid_rows, n_base, scatter_buffer);
+                    valid_rows, n_base, scatter_buffer, route, step_m * kSmemM / (kNumThreads / 32));
 
             }
         }
         // Alternating buffers remove subtile read/write hazards, but the next
         // persistent GEMM tile still reuses this storage for its mainloop.
-        __syncthreads();
+        sync_slab();
     }
 
     template <class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
@@ -232,25 +257,7 @@ public:
                 Tensor shared_r2s =
                     thread_r2s.partition_D(shared_accumulator_stage);
 
-                CUTLASS_PRAGMA_UNROLL
-                for (int pipe_m = 0; pipe_m < size<1>(shared_r2s); ++pipe_m) {
-                    CUTLASS_PRAGMA_UNROLL
-                    for (int pipe_n = 0; pipe_n < size<2>(shared_r2s); ++pipe_n) {
-                        const int mma_m =
-                            step_m * size<1>(shared_r2s) + pipe_m;
-                        const int mma_n =
-                            step_n * size<2>(shared_r2s) + pipe_n;
-                        auto fragment = register_accumulator(_, mma_m, mma_n);
-                        auto converted = make_tensor<ElementD>(shape(fragment));
-                        cutlass::NumericConverter<ElementD, ElementAccumulator,
-                            cutlass::FloatRoundStyle::round_to_nearest> convert;
-                        CUTLASS_PRAGMA_UNROLL
-                        for (int i = 0; i < size(fragment); ++i)
-                            converted(i) = convert(fragment(i));
-                        copy(converted, shared_r2s(_, pipe_m, pipe_n));
-                    }
-                }
-
+                stage_subtile(register_accumulator, shared_r2s, step_m, step_n);
                 __ppu_barrier_arrive(kReadyBarrier + smem_stage, scatter_pipeline::kCtaThreads, 0);
                 ++sequence;
             }
@@ -295,12 +302,37 @@ public:
     }
 
 private:
+    // Both FP4 and INT8 supply scaled FP32 fragments. Round once before staging.
+    template <class Fragment, class SharedTensor>
+    CUTLASS_DEVICE static void stage_subtile(const Fragment& register_accumulator,
+                                            SharedTensor& shared_r2s, int step_m, int step_n) {
+        using namespace cute;
+        CUTLASS_PRAGMA_UNROLL
+        for (int pipe_m = 0; pipe_m < size<1>(shared_r2s); ++pipe_m) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int pipe_n = 0; pipe_n < size<2>(shared_r2s); ++pipe_n) {
+                const int mma_m =
+                    step_m * size<1>(shared_r2s) + pipe_m;
+                const int mma_n =
+                    step_n * size<2>(shared_r2s) + pipe_n;
+                auto fragment = register_accumulator(_, mma_m, mma_n);
+                auto converted = make_tensor<ElementD>(shape(fragment));
+                cutlass::NumericConverter<ElementD, ElementAccumulator,
+                    cutlass::FloatRoundStyle::round_to_nearest> convert;
+                CUTLASS_PRAGMA_UNROLL
+                for (int i = 0; i < size(fragment); ++i)
+                    converted(i) = convert(fragment(i));
+                copy(converted, shared_r2s(_, pipe_m, pipe_n));
+            }
+        }
+    }
 
     template <int kNumThreads, class SharedTensor>
     CUTLASS_DEVICE void scatter_subtile(SharedTensor shared_accumulator_stage,
             int N, int thread_idx, uint32_t global_row, uint32_t subtile_m_begin,
             uint32_t valid_rows, uint32_t n_base,
-            layout::SymBuffer<kWorldSize> const& scatter_buffer) {
+            layout::SymBuffer<kWorldSize> const& scatter_buffer,
+            layout::TokenSrcMetadata route = {}, int first_lane = 0) {
         using namespace cute;
         constexpr int kSmemM = size<0>(SmemLayout{});
         constexpr int kSmemN = size<1>(SmemLayout{});
@@ -309,9 +341,11 @@ private:
         constexpr int kRowsPerSubtile = kSmemM / kRowsPerIteration;
         static_assert(kNumThreads % 32 == 0 && kSmemM % kRowsPerIteration == 0);
         static_assert(kRowsPerSubtile % 2 == 0 && (kVector == 4 || kVector == 8));
+        static_assert(kPanelMask == 0 || kTokenPanelCols % kSmemN == 0,
+                      "scatter subtiles must not straddle XOR panels");
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
-        auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + n_base;
+        auto* local_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>();
         layout::TokenSrcMetadata metadata[kRowsPerSubtile];
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < kRowsPerSubtile; ++i) {
@@ -319,9 +353,13 @@ private:
             // Compact metadata has no padding after the last expert.
             // Mask the load itself, not only the later scatter store.
             metadata[i] = {};
-            if (subtile_m_begin + row < valid_rows) {
-                metadata[i] = params_.src_info[
-                    global_row + row];
+            if constexpr (kEarlyRoute) {
+                const int lane = first_lane + i;
+                metadata[i].rank_idx = __shfl_sync(0xffffffffu, route.rank_idx, lane);
+                metadata[i].token_idx = __shfl_sync(0xffffffffu, route.token_idx, lane);
+                metadata[i].topk_idx = __shfl_sync(0xffffffffu, route.topk_idx, lane);
+            } else if (subtile_m_begin + row < valid_rows) {
+                metadata[i] = params_.src_info[global_row + row];
             }
         }
 
@@ -340,49 +378,22 @@ private:
                 const uint32_t destination_rank = token_info.rank_idx;
                 if (row < kSmemM && expert_row < valid_rows) {
                     __ppu_bfloat16* destination = scatter_buffer.map(
-                        local_tile_base, destination_rank);
-                    if constexpr (kWideScatterOffset) {
-                        destination +=
-                            (static_cast<uint64_t>(token_info.topk_idx) *
-                                 params_.token_capacity +
-                             token_info.token_idx) * N;
-                    } else {
-                        destination +=
-                            (token_info.topk_idx *
-                                 params_.token_capacity +
-                             token_info.token_idx) * N;
-                    }
+                        local_base, destination_rank);
+                    using Offset = std::conditional_t<kWideScatterOffset, uint64_t, uint32_t>;
+                    const Offset slot_token =
+                        Offset(token_info.topk_idx) * params_.token_capacity + token_info.token_idx;
+                    destination += scatter_offset<kScatterTopK, kPanelMask>(
+                        token_info.token_idx, slot_token, n_base, params_.token_capacity, N);
 
                     const auto* source = &shared_accumulator_stage(row, column);
                     if constexpr (kVector == 8) {
-                        union {
-                            __ppu_bfloat162 bf16[4];
-                            int4 packed;
-                        } value;
-                        if constexpr (kWarpPipeline) {
-                            value.packed = *reinterpret_cast<const int4*>(source);
-                        } else {
-                            const float4 low = reinterpret_cast<const float4*>(source)[0];
-                            const float4 high = reinterpret_cast<const float4*>(source)[1];
-                            value.bf16[0] = DG_FLOATS2BF162_RN(low.x, low.y);
-                            value.bf16[1] = DG_FLOATS2BF162_RN(low.z, low.w);
-                            value.bf16[2] = DG_FLOATS2BF162_RN(high.x, high.y);
-                            value.bf16[3] = DG_FLOATS2BF162_RN(high.z, high.w);
-                        }
-                        const auto packed = *reinterpret_cast<const uint4*>(&value.packed);
+                        const auto packed = *reinterpret_cast<const uint4*>(source);
                         if (destination_rank == scatter_buffer.rank_idx)
                             __ppu_global_stbl_bulk_b32x4(destination, packed);
                         else
                             __ppu_remote_store_bulk_volatile_b32x4(destination, packed);
                     } else {
-                        const float4 values = *reinterpret_cast<const float4*>(source);
-                        const __ppu_bfloat162 low =
-                            DG_FLOATS2BF162_RN(values.x, values.y);
-                        const __ppu_bfloat162 high =
-                            DG_FLOATS2BF162_RN(values.z, values.w);
-                        const uint2 packed = {
-                            *reinterpret_cast<const uint32_t*>(&low),
-                            *reinterpret_cast<const uint32_t*>(&high)};
+                        const auto packed = *reinterpret_cast<const uint2*>(source);
                         if (destination_rank == scatter_buffer.rank_idx)
                             __ppu_global_stbl_bulk_b32x2(destination, packed);
                         else
@@ -439,12 +450,12 @@ __device__ __forceinline__ int4 moe_reduce_load(
 }
 
 template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
-          int kThreads, int kColumnSplits = 1>
+          int kThreads, int kColumnSplits, unsigned kPanelMask>
 __device__ __forceinline__ void moe_reduce_token(
         const __ppu_bfloat16* __restrict__ input,
         __ppu_bfloat16* __restrict__ output,
         const int64_t (&slots)[kTopK], const float (&weights)[kTopK],
-        const bool (&wide_slots)[kTopK], int token, int column_part, unsigned int reduce_thread) {
+        const bool (&wide_slots)[kTopK], int token, int column_part, unsigned int reduce_thread, int capacity) {
     constexpr int kVector = sizeof(int4) / sizeof(__ppu_bfloat16);
     constexpr int kStride = kThreads * kVector;
     constexpr int kColumns = kHidden / kColumnSplits;
@@ -459,7 +470,8 @@ __device__ __forceinline__ void moe_reduce_token(
                 if (slots[index] < 0) continue;
             }
             inputs[index] = moe_reduce_load<kPaired128>(
-                input + slots[index] * kHidden + column, wide_slots[index]);
+                input + epilogue::scatter_offset<kTopK, kPanelMask>(
+                    token, slots[index], column, capacity, kHidden), wide_slots[index]);
         }
         float accumulator[kVector] = {0.0f};
         #pragma unroll
@@ -500,7 +512,7 @@ __device__ __forceinline__ void moe_reduce_token(
 
 // GEMM2 scatter completes peer synchronization before this weighted reduction.
 template <bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
-          int kThreads, int kColumnSplits = 1>
+          int kThreads, int kColumnSplits, unsigned kPanelMask>
 __device__ __forceinline__ void moe_reduce_impl(
         const __ppu_bfloat16* __restrict__ input,
         const int64_t* __restrict__ topk_indices,
@@ -535,8 +547,8 @@ __device__ __forceinline__ void moe_reduce_impl(
             weights[index] = __ldg(topk_weights + token * kTopK + index);
             wide_slots[index] = is_wide(expert_ids[index]);
         }
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
-            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kPanelMask>(
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread, max_m);
         return;
     }
     #pragma unroll
@@ -556,20 +568,22 @@ __device__ __forceinline__ void moe_reduce_impl(
 
     // Skip invalid slots before loading scatter data, even when their weight is zero.
     if (all_valid) {
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
-            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kPanelMask>(
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread, max_m);
     } else {
-        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
-            input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
+        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kPanelMask>(
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread, max_m);
     }
 }
 
 // Distribute token/column tasks across warp-aligned groups for every operand type.
 template <bool kOutputAligned, int kTopK, int kHidden, int kRanks, int kCtaThreads,
-          int kColumnSplits = 1, int kReduceGroupThreads = 0>
+          int kColumnSplits = 1, int kReduceGroupThreads = 0, unsigned kPanelMask = 0,
+          bool kWaitByRank = false>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
-        __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask) {
+        __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask,
+        const volatile uint32_t* arrivals = nullptr, uint32_t generation = 0) {
     constexpr int kReduceThreads = kReduceGroupThreads > 0 ? kReduceGroupThreads : kCtaThreads;
     static_assert(kReduceThreads % 32 == 0 && kCtaThreads % kReduceThreads == 0);
     constexpr int kTokenGroups = kCtaThreads / kReduceThreads;
@@ -582,10 +596,72 @@ __device__ __forceinline__ void moe_reduce_dispatch(
     }
     if (kColumnSplits != 1 && reduce_thread * 8 >= kHidden / kColumnSplits)
         return;
+    if constexpr (kWaitByRank) {
+        // Each lane tracks one candidate. The entire warp reduces a ready
+        // candidate together, preserving the original per-column TopK order.
+        static_assert(kRanks > 0 && kRanks <= 32);
+        constexpr unsigned full = UINT32_MAX >> (32 - kRanks);
+        const unsigned lane = threadIdx.x % 32;
+        const int stride = gridDim.x * kTokenGroups;
+        unsigned ready = 0, wide = 0;
+        for (int base = blockIdx.x * kTokenGroups + token_group;
+             base < tokens * kColumnSplits; base += 32 * stride) {
+            const int candidate = (base + lane * stride) / kColumnSplits;
+            unsigned pending = __ballot_sync(0xffffffffu, candidate < tokens);
+            unsigned need = 0;
+            bool valid = true;
+            if (candidate < tokens) {
+                #pragma unroll
+                for (int slot = 0; slot < kTopK; ++slot) {
+                    const int id = int(__ldg(ids + candidate * kTopK + slot));
+                    if (id >= 0) need |= 1u << (id / local_experts);
+                    else valid = false;
+                }
+            }
+            const unsigned all_valid = __ballot_sync(0xffffffffu, valid);
+            unsigned available = 0;
+            while (pending) {
+                while (!available) {
+                    if (ready != full) {
+                        const uint32_t v = lane < kRanks ? tix::ld_ready_flag_uncached(arrivals + lane) : 0;
+                        ready = __ballot_sync(0xffffffffu, lane < kRanks && (v >> 1) == generation);
+                        wide = __ballot_sync(0xffffffffu, lane < kRanks && (v & 1));
+                    }
+                    available = pending & __ballot_sync(0xffffffffu, !(need & ~ready));
+                }
+                const int work = base + (__ffs(available) - 1) * stride;
+                const int token = work / kColumnSplits;
+                const int part = work % kColumnSplits;
+                const unsigned selected = available & -available;
+                pending ^= selected;
+                available ^= selected;
+                if ((wide & ready) != ready) {
+                    moe_reduce_impl<kOutputAligned, kTopK, kHidden, true, kReduceThreads, kColumnSplits, kPanelMask>(
+                        input, ids, weights, output, token_capacity, local_experts, token, part, wide & ready, reduce_thread);
+                } else if (all_valid & selected) {
+                    int64_t slots[kTopK];
+                    float coeffs[kTopK];
+                    bool flags[kTopK];
+                    #pragma unroll
+                    for (int i = 0; i < kTopK; ++i) {
+                        slots[i] = i * int64_t(token_capacity) + token;
+                        flags[i] = true;
+                        coeffs[i] = __ldg(weights + token * kTopK + i);
+                    }
+                    moe_reduce_token<false, kOutputAligned, kTopK, kHidden, false, kReduceThreads, kColumnSplits, kPanelMask>(
+                        input, output, slots, coeffs, flags, token, part, reduce_thread, token_capacity);
+                } else {
+                    moe_reduce_impl<kOutputAligned, kTopK, kHidden, false, kReduceThreads, kColumnSplits, kPanelMask>(
+                        input, ids, weights, output, token_capacity, local_experts, token, part, wide & ready, reduce_thread);
+                }
+            }
+        }
+        return;
+    }
     auto reduce = [&](auto paired, uint64_t wide_writers) {
         for (int work = blockIdx.x * kTokenGroups + token_group;
              work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
-            moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits>(
+            moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits, kPanelMask>(
                 input, ids, weights, output, token_capacity, local_experts,
                 work / kColumnSplits, work % kColumnSplits, wide_writers, reduce_thread);
         }

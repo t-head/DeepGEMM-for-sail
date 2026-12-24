@@ -73,10 +73,62 @@ public:
         void* reduce_output = nullptr;
         int tokens = 0, topk = 0;
         bool split_sync = false;
+        bool register_quant = false;
     };
+
+    static bool configure_register_quant(Args& a) {
+        if constexpr (!kIsLinear1)
+            return false;
+        auto& info = a.launch_info;
+        if (a.split_sync || a.replica_weights.weights)
+            return false;
+
+        // One warp owns 64 gate/up columns. Two MXFP4 groups share a scale word.
+        if (info.n % 128 != 0 || info.block_n % 64 != 0 || info.n % info.block_n != 0)
+            return false;
+        // For a single group, move the two N warps to M without changing the CTA size.
+        if (info.block_n == 64 && info.warp_n == 32 && info.warp_m % 32 == 0) {
+            info.warp_m /= 2;
+            info.warp_n = 64;
+        }
+        return info.warp_n == 64 && info.warp_m % 16 == 0 && info.block_m % info.warp_m == 0;
+    }
+
+    static bool use_l1_prefetch(const Args& a) {
+        const auto& info = a.launch_info;
+        // Register quantization leaves operand slot zero intact across the epilogue.
+        return a.register_quant && get_env<int>("DG_MEGAMOE_L1_PREFETCH_ONE", 1) != 0 &&
+               info.block_m >= 128 && info.num_stages == 3 && info.k_tiles_per_flag > 0 &&
+               info.k > info.block_k &&
+               FusedSfaPartitionLayout::first_k_tile(ceil_div(info.k, 32), info.block_k, 1) >= 1;
+    }
+
+    static bool merge_l1_copy_stripes(const LaunchInfo& info) {
+        // K and block_k are packed bytes. Merge a partial second stripe only for full bulk waves.
+        constexpr int wave_bytes = 32 * sizeof(int4);
+        const int stripe_bytes = info.k_tiles_per_flag * info.block_k;
+        return stripe_bytes >= 3 * wave_bytes && info.k > stripe_bytes && info.k < 2 * stripe_bytes &&
+               info.k % wave_bytes == 0 && info.k % info.block_k == 0;
+    }
+
+    static bool use_adaptive_rows(const Args& a) {
+        const auto& info = a.launch_info;
+        if (a.split_sync || a.replica_weights.weights || info.warp_pipeline)
+            return false;
+
+        return info.block_m == 256 && info.block_n == 256 &&
+               info.block_k == 128 && info.num_stages == 3 &&
+               info.warp_m == 64 && info.warp_n == 64 &&
+               info.n % info.block_n == 0;
+    }
 
     static std::string generate_impl(const Args& a) {
         const auto& info = a.launch_info;
+        const bool prefetch = use_l1_prefetch(a);
+        const bool merge = prefetch && merge_l1_copy_stripes(info);
+        const int k_tiles_per_flag = merge ? info.k / info.block_k : info.k_tiles_per_flag;
+        // Only merged stripes use the larger load window. Keep native single stripes unchanged.
+        const int copy_load_budget = merge ? 40 : 16;
         mega::ReduceConfig reduce;
         if constexpr (!kIsLinear1)
             reduce = mega::select_reduce_config(
@@ -87,8 +139,10 @@ public:
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
+#define DG_MEGAMOE_L1_REGISTER_QUANT {}
+#define DG_MEGAMOE_L1_PREFETCH_ONE {}
 #include <deep_gemm/impls/ppu0015_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -97,15 +151,16 @@ static_assert(sizeof(Kernel::SchedulerParams) == {}, "MegaMoE scheduler size dif
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}>);
 }}
-)", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync),
+)", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync), static_cast<int>(a.register_quant),
+            static_cast<int>(prefetch),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
-            info.copy_blocks, info.k_tiles_per_flag, info.topk,
+            info.copy_blocks, k_tiles_per_flag, kIsLinear1 ? info.topk : a.topk,
             info.apply_clamp, info.wide_offsets, info.warp_pipeline,
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes),
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), use_adaptive_rows(a), copy_load_budget,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -230,6 +285,7 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         args.split_sync = split_sync;
+        args.register_quant = Runtime::configure_register_quant(args);
         launch_gemm<Runtime>(args, expected_m);
     };
 
@@ -249,25 +305,16 @@ static auto make_linear2_args(
     const torch::Tensor& l2_weights, const torch::Tensor& l2_weights_sf,
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     int32_t* masked_m, const layout::TokenSrcMetadata* src_info, const layout::SymBuffer<Ranks>& scatter_buffer,
-    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, MegaMoEL2Config config) {
+    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, const MegaMoEL2Config& config) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
-    const bool warp_pipeline = config.block_m == 256 && config.block_n == 256;
-    if (warp_pipeline) {
-        config.block_m = 128;
-        config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
-            config.num_stages, config.block_m, config.block_n, config.warp_m,
-            config.warp_n, config.block_k, n, false, false)) + 3 * 32 * 256 * 2;
-    }
     return typename Runtime::Args{
         .kernel_name = "ppu0015_fp4_fp4_mega_moe_l2",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
-                        .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX,
-                        .warp_pipeline = warp_pipeline},
-        .launch_args = {dim3(1), dim3(warp_pipeline ? scatter_pipeline::kCtaThreads :
-            (config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
+                        .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX},
+        .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, m, l2_acts, l2_acts_sf, l2_weights, l2_weights_sf),
         .epilogue = {.src_info = src_info, .masked_m = masked_m,
                      .token_capacity = static_cast<uint32_t>(num_max_tokens_per_rank)},

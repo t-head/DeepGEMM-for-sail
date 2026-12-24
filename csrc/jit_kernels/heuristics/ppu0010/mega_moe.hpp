@@ -334,6 +334,11 @@ static MegaMoEL1Config get_l1_config(
     return {gemm.tile, copy.num_blocks, copy.k_tiles_per_flag};
 }
 
+static int bf16_scatter_smem_size(const MegaMoEPhaseConfig& config) {
+    // Two BF16 slabs alternate within the mainloop allocation.
+    return 2 * (config.block_m / config.warp_m) * 16 * config.block_n * static_cast<int>(sizeof(cutlass::bfloat16_t));
+}
+
 static MegaMoEL2Config get_l2_config(
     int shape_m, int expected_m, int n, int k, int num_experts_per_rank, int num_sms,
     const std::optional<Tile>& tile = std::nullopt) {
@@ -356,9 +361,7 @@ static MegaMoEL2Config get_l2_config(
             config.num_stages, config.block_m, config.block_n, config.warp_m, config.warp_n,
             config.block_k, n, false, false));
     DG_HOST_ASSERT(config.block_n == 128 || config.block_n == 256);
-    // Scatter needs two accumulator tiles in addition to the mainloop resource contract.
-    config.smem_size = std::max(config.smem_size, 2 * (config.block_m / config.warp_m) *
-                                16 * config.block_n * static_cast<int>(sizeof(float)));
+    config.smem_size = std::max(config.smem_size, bf16_scatter_smem_size(config));
     return {config};
 }
 
@@ -426,7 +429,7 @@ static MegaMoEConfig select_int8_mega_moe(
     const int scatter_warps = (down.block_m / down.warp_m) * (down.block_n / down.warp_n);
     DG_HOST_ASSERT(scatter_rows % scatter_warps == 0 && (scatter_rows / scatter_warps) % 2 == 0);
     down.smem_size = std::max(down.num_stages * (down.block_m + down.block_n) * down.block_k,
-        2 * scatter_rows * down.block_n * int(sizeof(float)));
+        bf16_scatter_smem_size(down));
     DG_HOST_ASSERT(down.smem_size <= 256 * 1024);
     const int ktpf = aligned_copy_ktpf(hidden, up.block_k, 0);
     DG_HOST_ASSERT(ktpf > 0 && int64_t(ktpf) * up.block_k % 512 == 0 &&
