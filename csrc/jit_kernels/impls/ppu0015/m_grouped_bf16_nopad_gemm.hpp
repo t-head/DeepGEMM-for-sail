@@ -70,7 +70,7 @@ static void grouped_bf16_expert_projection(const torch::Tensor& input, const tor
     if (m == 0) return;
     using Runtime = BF16ExpertProjectionRuntime<TransposeWeight>;
     typename Runtime::Args args{
-        {dim3(m / 256 + ends.numel(), (n + 255) / 256), dim3(512), 3 * 512 * 64 * 2},
+        {dim3(get_num_sms()), dim3(512), 3 * 512 * 64 * 2},
         input.data_ptr(), weight_ptrs.data_ptr<int64_t>(), output.data_ptr(), ends.data_ptr<int>(),
         int(ends.numel()), int(m), int(n), int(k)};
     const auto runtime = compiler->build_cached<Runtime>(Runtime::kName, args);
