@@ -2267,6 +2267,36 @@ def _expect_wgrad_error(call, message):
         raise AssertionError(f"Expected RuntimeError containing {message!r}")
 
 
+def _check_wgrad_bf16_accumulation():
+    counts = [0, 3, 65, 0]
+    a = torch.randn((sum(counts), 128), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((sum(counts), 64), device="cuda", dtype=torch.bfloat16)
+    ends = _wgrad_expert_ends(counts)
+    update = torch.empty((len(counts), 128, 64), device="cuda", dtype=torch.bfloat16)
+    wgrad = deep_gemm.k_grouped_bf16_gemm_tn_nopad
+    wgrad(a, b, update, ends)
+    source = torch.randn_like(update)
+    out = torch.empty_like(update)
+    wgrad(a, b, out, ends, c=source)
+    expected = source + update
+    assert torch.equal(out, expected)
+    wgrad(a, b, out, ends, c=out)
+    assert torch.equal(out, expected + update)
+    experts = [value.clone() for value in source.unbind()]
+    addresses = torch.tensor([value.data_ptr() for value in experts], dtype=torch.int64, device=a.device)
+    descriptor = experts[0].expand_as(out)
+    wgrad(a, b, descriptor, ends, c=descriptor, d_ptrs=addresses)
+    assert torch.equal(torch.stack(experts), expected)
+    wgrad(a, b, descriptor, ends, d_ptrs=addresses)
+    assert torch.equal(torch.stack(experts), update)
+    _expect_wgrad_error(
+        lambda: wgrad(a, b, descriptor, ends, c=source, d_ptrs=addresses),
+        "BF16 with c=None or c=d",
+    )
+    wgrad(a[:0], b[:0], out, ends.zero_(), c=source)
+    assert torch.equal(out, source)
+
+
 def _check_wgrad_invalid_output_modes():
     a = torch.ones((5, 64), device="cuda", dtype=torch.bfloat16)
     ends = _wgrad_expert_ends([3, 0, 2])
@@ -2274,7 +2304,7 @@ def _check_wgrad_invalid_output_modes():
     out = torch.empty_like(c)
     _expect_wgrad_error(
         lambda: deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, a, out.bfloat16(), ends, c),
-        "requires c=None",
+        "requires matching contiguous BF16 c",
     )
     _expect_wgrad_error(
         lambda: deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, a, out, ends),
@@ -2342,7 +2372,7 @@ def _check_wgrad_invalid_fp32_pointer_table():
     )
     _expect_wgrad_error(
         lambda: deep_gemm.k_grouped_bf16_gemm_tn_nopad(x, x, descriptor, ends, descriptor, d_ptrs=ptrs.long()),
-        "shape descriptor and c=None",
+        "requires FP32 with c=None",
     )
 
 
@@ -2396,6 +2426,7 @@ def _check_k_grouped_nopad_wgrad_contract():
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
         _check_wgrad_invalid_output_modes()
+        _check_wgrad_bf16_accumulation()
         for m, n in ((64, 64), (256, 256), (2560, 640)):
             _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n)
         _check_wgrad_fp32_pointer_table_graph_with_changing_expert_ends()

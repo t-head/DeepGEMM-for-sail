@@ -1080,22 +1080,25 @@ static void k_grouped_bf16_gemm_tn_nopad(
                 "no-pad K requires positive M and N divisible by 8");
     DG_HOST_ASSERT(a.is_contiguous() and b.is_contiguous() and (d_ptrs || d.is_contiguous()));
     DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16 and b.scalar_type() == torch::kBFloat16);
-    const bool bf16_overwrite = d.scalar_type() == torch::kBFloat16;
+    const bool bf16_output = d.scalar_type() == torch::kBFloat16;
     if (d_ptrs) {
-        TORCH_CHECK(!c && d.scalar_type() == torch::kFloat,
-                    "no-pad K d_ptrs requires an FP32 shape descriptor and c=None");
+        TORCH_CHECK((bf16_output && (!c || c->is_same(d))) || (!c && d.scalar_type() == torch::kFloat),
+                    "no-pad K d_ptrs requires FP32 with c=None or BF16 with c=None or c=d");
         TORCH_CHECK(d_ptrs->device() == a.device() && d_ptrs->scalar_type() == torch::kInt64 &&
                         d_ptrs->dim() == 1 && d_ptrs->numel() == num_groups &&
                         d_ptrs->is_contiguous() && !d_ptrs->is_neg(),
                     "no-pad K d_ptrs must be a contiguous device int64 vector with one pointer per group");
         TORCH_CHECK(m % 64 == 0 && n % 64 == 0 && d.numel() <= max_size,
                     "no-pad K d_ptrs requires M and N divisible by 64 and a bounded output size");
-    } else if (bf16_overwrite) {
-        TORCH_CHECK(!c, "no-pad K BF16 overwrite requires c=None");
+    } else if (bf16_output) {
+        TORCH_CHECK(!c || (c->scalar_type() == torch::kBFloat16 && c->device() == d.device() &&
+                           c->sizes() == d.sizes() && c->is_contiguous() &&
+                           reinterpret_cast<uintptr_t>(c->data_ptr()) % 8 == 0),
+                    "no-pad K BF16 output requires matching contiguous BF16 c or c=None");
         TORCH_CHECK(m % 64 == 0 && n % 64 == 0 && d.numel() <= max_size,
-                    "no-pad K BF16 overwrite requires M and N divisible by 64 and a bounded output size");
+                    "no-pad K BF16 output requires M and N divisible by 64 and a bounded output size");
         TORCH_CHECK(reinterpret_cast<uintptr_t>(d.data_ptr()) % 16 == 0,
-                    "no-pad K BF16 overwrite requires a 16-byte-aligned output");
+                    "no-pad K BF16 output requires a 16-byte-aligned output");
     } else {
         TORCH_CHECK(c && c->scalar_type() == torch::kFloat && d.scalar_type() == torch::kFloat,
                     "no-pad K FP32 accumulation requires FP32 c and d");
@@ -1126,9 +1129,12 @@ static void k_grouped_bf16_gemm_tn_nopad(
     const bool resolve_operands = k_capacity > 0 && (a.is_neg() || b.is_neg());
     auto mode = KGroupedNopadMode::DefaultFP32;
     if (d_ptrs) {
-        mode = KGroupedNopadMode::IndirectFP32;
-    } else if (bf16_overwrite) {
-        mode = KGroupedNopadMode::BF16Overwrite;
+        if (bf16_output)
+            mode = c ? KGroupedNopadMode::IndirectBF16Accumulate : KGroupedNopadMode::IndirectBF16Overwrite;
+        else
+            mode = KGroupedNopadMode::IndirectFP32;
+    } else if (bf16_output) {
+        mode = c ? KGroupedNopadMode::BF16Accumulate : KGroupedNopadMode::BF16Overwrite;
     } else if (c->data_ptr() == d.data_ptr() && !c->is_neg() && dst % 128 == 0 && d.numel() <= max_size &&
                use_k_grouped_nopad_packed_wgrad(m, n, num_groups, k_capacity)) {
         mode = KGroupedNopadMode::PackedFP32;
@@ -2245,10 +2251,10 @@ static void register_apis(pybind11::module_& m) {
     m.def("k_grouped_bf16_gemm_tn_nopad", &k_grouped_bf16_gemm_tn_nopad,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"), py::arg("c") = std::nullopt,
           py::kw_only(), py::arg("d_ptrs") = std::nullopt,
-          "Accumulate unpadded K-grouped BF16 inputs into FP32 D or write BF16 D with c=None on M890. "
+          "Accumulate unpadded K-grouped BF16 inputs into FP32 D or BF16 D on M890. "
           "grouped_layout is a contiguous device int32 tensor of exclusive group ends. "
-          "C may alias FP32 D exactly. BF16 overwrite requires M/N multiples of 64 and zeros empty groups. "
-          "For separate FP32 gradients, pass a device int64 d_ptrs table and an FP32 shape descriptor D. "
+          "C may alias D exactly. BF16 D requires M/N multiples of 64. Omit C for BF16 overwrite. "
+          "For separate gradients, pass device int64 d_ptrs and a matching descriptor D. BF16 c=d adds in place. "
           "The caller owns the disjoint, aligned destinations and keeps them alive through execution.");
     m.def("m_grouped_bf16_gemm_nt_contiguous", &m_grouped_bf16_gemm_nt_contiguous, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("m_indices"), py::arg("compiled_dims") = "nk",

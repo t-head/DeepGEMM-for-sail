@@ -283,7 +283,7 @@ panel in shared memory. The general compact path skips fully empty MMA
 fragments. The tuned virtual-tail path keeps the padded MMA sequence and uses
 zero operands in registers for a fully empty panel.
 
-For expert `g`, let `update = a_g.float().T @ b_g.float()`. All three modes
+For expert `g`, let `update = a_g.float().T @ b_g.float()`. All output modes
 accumulate the dot product in FP32. Place every tensor and expert buffer on
 the same device. Use a positive expert count `G` and positive feature widths
 `M` and `N`.
@@ -292,25 +292,36 @@ the same device. Use a positive expert count `G` and positive feature widths
 | --- | --- | --- | --- |
 | Packed FP32 | FP32 `d` and required FP32 `c` | `d[g] = c[g] + update` | Copies `c[g]` into `d[g]` or preserves it in place |
 | BF16 overwrite | BF16 `d`, omit `c` or pass `c=None` | `d[g] = update.to(torch.bfloat16)` | Writes zeros |
+| BF16 accumulation | BF16 `d`, BF16 `c` | `d[g] = c[g] + update.bfloat16()` | Copies or preserves `c[g]` |
 | Separate FP32 buffers | FP32 descriptor `d`, keyword-only `d_ptrs`, `c=None` | `grad[g] += update` at the address in `d_ptrs[g]` | Preserves the existing gradient |
 
 The destination or descriptor `d` has shape `[G, M, N]` and must not be a
-lazy negative view. For packed FP32 and BF16 overwrite, keep `d` contiguous
+lazy negative view. For packed FP32 and BF16 output, keep `d` contiguous
 and disjoint from both inputs and the expert ends.
 
 - **Packed FP32** requires `M` and `N` divisible by 8. The contiguous FP32
   addend `c` must have the same shape as `d`. The two tensors may alias
   exactly or be disjoint. Pass the same tensor twice to accumulate in place.
-- **BF16 overwrite** and **separate FP32 buffers** require `M` and `N`
-  divisible by 64 and `G * M * N <= 2**31 - 1`. BF16 overwrite also requires
-  a 16-byte-aligned destination.
+- **BF16 output** and **separate FP32 buffers** require `M` and `N`
+  divisible by 64 and `G * M * N <= 2**31 - 1`. BF16 output also requires
+  a 16-byte-aligned destination. Pass a contiguous BF16 `c` matching `d` in
+  shape and device with an 8-byte-aligned base to add the rounded update. Use `c=d` for in-place addition
+  or disjoint storage for a separate result.
 
 ```python
 wgrad = deep_gemm.k_grouped_bf16_gemm_tn_nopad
 ends = counts.cumsum(0, dtype=torch.int32)
 wgrad(dy, x, main_grad, ends, main_grad)  # Add to packed FP32 gradients.
 wgrad(dy, x, bf16_out, ends)              # Overwrite a BF16 output.
+wgrad(dy, x, bf16_out, ends, c=bf16_out)  # Add the next BF16 update in place.
 ```
+
+**Separate BF16 buffers.** Pass a BF16 shape descriptor `d` and a device
+`int64` vector `d_ptrs` of addresses for disjoint, 16-byte-aligned, contiguous
+BF16 expert gradients. Pass `c=d` to add in place or omit `c` to overwrite.
+The descriptor supplies only the shape, device and dtype. Empty experts
+preserve their gradients on addition and receive zeros on overwrite.
+Keep buffers and the address table alive through all launches and graph replays.
 
 **Separate FP32 buffers.** Supply one initialized, contiguous row-major
 FP32 tensor `[M, N]` per expert. Each buffer must be 128-byte aligned and

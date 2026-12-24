@@ -39,7 +39,7 @@ struct WgradPairLaneLayout {
 };
 
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, bool Accumulate, bool Indirect,
-          PackedWgradRows Route = PackedWgradRows::Any>
+          PackedWgradRows Route = PackedWgradRows::Any, bool AddBF16 = false>
 struct WgradKernel {
   static constexpr int WM = 64, WN = 64;
   static constexpr int kWarpsM = BLOCK_M / WM, kWarpsN = BLOCK_N / WN;
@@ -73,10 +73,22 @@ struct WgradKernel {
     for (int j = 0; j < kMN; ++j) ldsm_x4_trans(tB + ks * 16 * 8 + j * 2, 1, kRowStride, b[j]);
   }
 
+  static __device__ __forceinline__ bf16w* bf16_destination(KGroupedNopadGemmArgs const& p, int e) {
+    if constexpr (Indirect)
+      return static_cast<bf16w* const*>(p.source_c_ptr)[e];
+    return static_cast<bf16w*>(p.c_ptr) + int64_t(e) * p.shape_m * p.shape_n;
+  }
+
+  static __device__ __forceinline__ uint32_t add_pair(uint32_t a, uint32_t b) {
+    using Pair = __ppu_bfloat162;
+    const auto sum = __hadd2(*reinterpret_cast<const Pair*>(&a), *reinterpret_cast<const Pair*>(&b));
+    return *reinterpret_cast<const uint32_t*>(&sum);
+  }
+
   static __device__ __forceinline__ void store_staged(KGroupedNopadGemmArgs const& p, char* smem, int e, int m0, int n0,
                                                       int warp_id, int warp_row, int warp_col, int lane,
                                                       float (&acc)[kMM][kMN][8]) {
-    auto* dst = static_cast<bf16w*>(p.c_ptr) + int64_t(e) * p.shape_m * p.shape_n;
+    auto* dst = bf16_destination(p, e);
     float* buf = reinterpret_cast<float*>(smem + kStageOff + warp_id * kStageWarpBytes);
     const int t_row = lane >> 2, t_col = lane & 3;
     const int rr = lane >> 4, c4 = (lane & 15) * 4;
@@ -101,6 +113,13 @@ struct WgradKernel {
           asm("ppu.cvt.rtte.bf16x2.f32 %0, %1, %2;\n" : "=r"(lo) : "f"(x.y), "f"(x.x));
           asm("ppu.cvt.rtte.bf16x2.f32 %0, %1, %2;\n" : "=r"(hi) : "f"(x.w), "f"(x.z));
           const int64_t off = int64_t(gr0 + row) * p.shape_n + gc;
+          if constexpr (AddBF16) {
+            // Round the update before addition to match BF16 overwrite followed by add.
+            const auto* src = Indirect ? dst : static_cast<const bf16w*>(p.source_c_ptr) + int64_t(e) * p.shape_m * p.shape_n;
+            const uint2 old = *reinterpret_cast<const uint2*>(src + off);
+            lo = add_pair(lo, old.x);
+            hi = add_pair(hi, old.y);
+          }
           *reinterpret_cast<uint2*>(dst + off) = make_uint2(lo, hi);
         }
         __syncwarp();
@@ -265,7 +284,7 @@ struct WgradKernel {
   // Empty overwrite tiles need no MMA accumulator registers or shared staging.
   // Cover every element in the output tile, including empty experts.
   static __device__ __forceinline__ void zero_output_tile(KGroupedNopadGemmArgs const& p, int e, int m0, int n0) {
-    auto* dst = static_cast<bf16w*>(p.c_ptr) + int64_t(e) * p.shape_m * p.shape_n;
+    auto* dst = bf16_destination(p, e);
     constexpr int vector_size = 8;
     #pragma unroll
     for (int i = threadIdx.x; i < BLOCK_M * BLOCK_N / vector_size; i += kThreads) {
@@ -303,7 +322,17 @@ struct WgradKernel {
         return;
       }
       if (begin == end) {
-        if constexpr (!Accumulate) zero_output_tile(p, expert, m0, n0);
+        if constexpr (AddBF16) {
+          if (!Indirect && p.source_c_ptr != p.c_ptr) {
+            const int64_t base = int64_t(expert) * p.shape_m * p.shape_n;
+            auto* dst = static_cast<bf16w*>(p.c_ptr) + base;
+            auto* src = static_cast<const bf16w*>(p.source_c_ptr) + base;
+            for (int i = threadIdx.x; i < BLOCK_M * BLOCK_N; i += kThreads) {
+              const int off = (m0 + i / BLOCK_N) * p.shape_n + n0 + i % BLOCK_N;
+              dst[off] = src[off];
+            }
+          }
+        } else if constexpr (!Accumulate) zero_output_tile(p, expert, m0, n0);
         continue;
       }
 
