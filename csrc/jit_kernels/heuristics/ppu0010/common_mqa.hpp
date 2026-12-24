@@ -134,6 +134,7 @@ struct PagedMqaConfig {
     bool grouped, packed_fp8_queries;
     bool tune_windows = false;
     int prefetch_max_q_span = 0;
+    int singleton_workers = 0;
 
     int block_n() const { return query_tiles * mma_heads; }
 };
@@ -380,7 +381,15 @@ static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_head
             const auto narrow = get_paged_mqa_narrow_tile(tile);
             tile.tb_per_cu = std::max(tile.tb_per_cu, get_grouped_fp8_tb_hint(narrow, query_tiles, mma_heads, head_dim));
         }
-        return {tile, next_n, query_tiles, mma_heads, grouped, packed_fp8_queries};
+        PagedMqaConfig config{tile, next_n, query_tiles, mma_heads, grouped, packed_fp8_queries};
+        // Reserve a separate singleton plan only when Q can fill two grouped waves.
+        // Both plans must count work in the same KV units.
+        if (queries_per_warp == 1 && query_tiles > 1 && query_rows >= 2 * num_sms * tile.tb_per_cu) {
+            const auto single = get_paged_mqa_logits_tile(1, mma_heads, head_dim, 1, false);
+            if (single.split_kv == tile.split_kv)
+                config.singleton_workers = num_sms * single.tb_per_cu;
+        }
+        return config;
     }
     if (grouped)
         next_n = FP4PagedVarlenConfig::kQueryHeadRows / num_heads;

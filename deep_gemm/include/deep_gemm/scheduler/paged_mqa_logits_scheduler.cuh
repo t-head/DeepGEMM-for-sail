@@ -429,7 +429,7 @@ struct PagedMqaGridScheduler {
 
 // FP8 schedules each balanced Q block independently, using its maximum live KV length.
 template <uint32_t BlockQ, uint32_t SplitKV, uint32_t NumWorkers, uint32_t SingletonSetupSteps,
-          uint32_t QueriesPerWarp, uint32_t MaxKVPack, uint32_t Threads, uint32_t ScratchRows>
+          uint32_t QueriesPerWarp, uint32_t MaxKVPack, uint32_t Threads, uint32_t ScratchRows, uint32_t SingleWorkers>
 __device__ __forceinline__ void fp8_varlen_metadata(uint32_t nq, const uint32_t *lengths, const uint32_t *indices,
                                                     FP4VarlenCTAStart *metadata, PagedMqaCostInfo *costs,
                                                     uint64_t *prefix) {
@@ -447,6 +447,8 @@ __device__ __forceinline__ void fp8_varlen_metadata(uint32_t nq, const uint32_t 
         prefix = local_prefix;
     }
     constexpr bool GroupRequests = BlockQ > 1;
+    // The ordinary Q scheduler needs one nonempty row per request.
+    bool single = SingleWorkers != 0;
     if constexpr (GroupRequests) {
         for (uint32_t base = 0; base < nq; base += Threads) {
             const uint32_t q = base + tid;
@@ -457,10 +459,21 @@ __device__ __forceinline__ void fp8_varlen_metadata(uint32_t nq, const uint32_t 
             const uint32_t id = q < nq ? __ldg(indices + q) : 0;
             const uint32_t previous = __shfl_up_sync(0xffffffffu, id, 1);
             const bool head = q < nq && (!q || id != (lane ? previous : __ldg(indices + q - 1)));
+            if constexpr (SingleWorkers != 0)
+                single &= q >= nq || (head && lengths[q] != 0);
             const uint32_t heads = __ballot_sync(0xffffffffu, head);
             if (lane == 0 && q < nq) request_heads[q / 32] = heads;
         }
-        __syncthreads();
+        if constexpr (SingleWorkers != 0) {
+            // The grouped and singleton ranges share one boundary. Give idle
+            // workers empty ranges before Q=0 or after Q=nq, respectively.
+            single = __syncthreads_and(single);
+            const uint32_t idle = single ? NumWorkers : SingleWorkers;
+            for (uint32_t w = tid; w < idle; w += Threads)
+                metadata[single ? w : NumWorkers + 1 + w] = {single ? 0u : nq, 0};
+        } else {
+            __syncthreads();
+        }
     }
     const auto context_len = [&](uint32_t q) {
         if constexpr (GroupRequests && ScratchRows != 0) return costs[q].unit;
@@ -468,6 +481,7 @@ __device__ __forceinline__ void fp8_varlen_metadata(uint32_t nq, const uint32_t 
     };
     // Parallelize costly packed-KV records; single-pack plans retain one pass.
     constexpr bool ParallelCost = BlockQ > 1 && MaxKVPack > 1;
+    static_assert(SingleWorkers == 0 || ParallelCost);
     const auto write_cost = [&](uint32_t start, uint32_t valid) {
         uint32_t context = 0;
         #pragma unroll
@@ -495,7 +509,7 @@ __device__ __forceinline__ void fp8_varlen_metadata(uint32_t nq, const uint32_t 
     };
     constexpr bool GlobalGroups = GroupRequests && !ScratchRows;
     const uint32_t words = math::ceil_div(nq, 32u);
-    for (uint32_t q = tid; (GlobalGroups ? q - lane : q) < nq; q += Threads) {
+    for (uint32_t q = tid; !single && (GlobalGroups ? q - lane : q) < nq; q += Threads) {
         if constexpr (!GroupRequests) {
             emit(q, 1);
         } else {
@@ -538,7 +552,9 @@ __device__ __forceinline__ void fp8_varlen_metadata(uint32_t nq, const uint32_t 
     __syncthreads();
     if constexpr (ParallelCost) {
         for (uint32_t q = tid; q < nq; q += Threads) {
-            if (prefix[q]) write_cost(q, costs[q].q_span);
+            // In the singleton plan each cost unit is exactly one KV split.
+            if (single) prefix[q] = math::ceil_div(lengths[q], SplitKV);
+            else if (prefix[q]) write_cost(q, costs[q].q_span);
         }
         __syncthreads();
     }
@@ -576,12 +592,14 @@ __device__ __forceinline__ void fp8_varlen_metadata(uint32_t nq, const uint32_t 
     // Prefixes stay uint64; monotonic costs fit uint32 whenever total does.
     const auto emit_boundaries = [&](auto cost_total) {
         using Cost = decltype(cost_total);
-        const Cost quotient = cost_total / NumWorkers;
-        const uint32_t remainder = uint32_t(cost_total % NumWorkers);
-        for (uint32_t worker = threadIdx.x; worker <= NumWorkers; worker += blockDim.x) {
+        const uint32_t workers = single ? SingleWorkers : NumWorkers;
+        const Cost quotient = cost_total / workers;
+        const uint32_t remainder = uint32_t(cost_total % workers);
+        for (uint32_t worker = threadIdx.x; worker <= workers; worker += blockDim.x) {
             // The remainder product fits uint32 for practical worker counts.
-            const Cost fraction = NumWorkers <= UINT16_MAX ? Cost(remainder * worker / NumWorkers)
-                : Cost(uint64_t(remainder) * worker / NumWorkers);
+            const Cost fraction = NumWorkers <= UINT16_MAX && SingleWorkers <= UINT16_MAX
+                ? Cost(remainder * worker / workers)
+                : Cost(uint64_t(remainder) * worker / workers);
             const Cost target = quotient * worker + fraction;
             uint32_t lo = 0, hi = nq;
             while (lo < hi) {
@@ -593,7 +611,9 @@ __device__ __forceinline__ void fp8_varlen_metadata(uint32_t nq, const uint32_t 
             }
             const Cost before = lo ? Cost(prefix[lo - 1]) : 0;
             uint32_t split = 0;
-            if (lo < nq) {
+            if (single) {
+                split = uint32_t(target - before);
+            } else if (lo < nq) {
                 const uint32_t unit = MaxKVPack == 1 ? BlockQ : costs[lo].unit;
                 const Cost from_start = target - before, to_end = Cost(prefix[lo]) - target;
                 // Align a nearby request boundary by at most one split and
@@ -609,7 +629,7 @@ __device__ __forceinline__ void fp8_varlen_metadata(uint32_t nq, const uint32_t 
                     split = uint32_t((from_start > setup ? from_start - setup : 0) / unit);
                 }
             }
-            metadata[worker] = FP4VarlenCTAStart{lo, split};
+            metadata[(single ? NumWorkers : 0) + worker] = FP4VarlenCTAStart{lo, split};
         }
     };
     if (total <= UINT32_MAX)

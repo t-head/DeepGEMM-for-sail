@@ -174,8 +174,12 @@ independent per-query scheduling in weighted MXFP4.
 For weighted paged DSA, metadata generation accepts 1 to 65,536 flattened
 query rows per call. This limit applies to Q, independently of the KV length.
 
-For grouped FP8, metadata has shape `[num_sms * tb_per_cu + 1, 2]`, with
-`tb_per_cu` selected from H, D and page size as M890's scheduling capacity.
+For grouped FP8, metadata has shape `[num_workers + 1, 2]`. The worker count
+depends on the SM count, H, D, page size and flattened query count Q.
+Large H32 D128 batches reserve both grouped and single-query worker ranges.
+When every request has one query and all contexts are nonempty, the GPU
+balances KV splits across single-query workers and leaves the grouped range idle.
+Otherwise it leaves the single-query range idle.
 Execution may coalesce adjacent scheduling ranges into fewer CTAs.
 With enough query rows and a small `max_context_len`, H32 may use independent
 query workers while retaining the same metadata interface. Changing this
@@ -183,7 +187,7 @@ capacity can also change the FP8 compute tile or epilogue for the same live
 lengths. Each row still uses its own `context_lens` value.
 Unlike [upstream SM100](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/csrc/apis/attention.hpp), do not assume `[num_sms+1,2]`.
 If preallocating, use `torch.empty_like` on metadata generated with matching
-`metadata_extra`, page size, `num_sms` and presence of `indices`. Copies and
+`metadata_extra`, Q, page size, `num_sms` and presence of `indices`. Copies and
 views passed to logits must preserve its exact shape. Regenerate metadata
 when indices or lengths change; capture generation and any copy before logits
 for graph replay.

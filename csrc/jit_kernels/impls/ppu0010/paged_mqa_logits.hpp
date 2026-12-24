@@ -119,7 +119,7 @@ public:
 
     struct Args {
         LaunchArgs launch_args;
-        int block_q, split_kv, workers, singleton_setup_steps, queries_per_warp, max_kv_pack;
+        int block_q, split_kv, workers, singleton_workers, singleton_setup_steps, queries_per_warp, max_kv_pack;
         uint32_t nq, scratch_rows;
         const uint32_t* lengths;
         const uint32_t* indices;
@@ -133,12 +133,12 @@ public:
 extern "C" __global__ void {}(
     uint32_t nq, const uint32_t* lengths, const uint32_t* indices,
     uint32_t* metadata, uint32_t* costs, uint64_t* prefix) {{
-    deep_gemm::fp8_varlen_metadata<{}, {}, {}, {}, {}, {}, {}, {}>(nq, lengths, indices,
+    deep_gemm::fp8_varlen_metadata<{}, {}, {}, {}, {}, {}, {}, {}, {}>(nq, lengths, indices,
         reinterpret_cast<deep_gemm::FP4VarlenCTAStart*>(metadata),
         reinterpret_cast<deep_gemm::PagedMqaCostInfo*>(costs), prefix);
 }}
 )", kKernelName, args.block_q, args.split_kv, args.workers, args.singleton_setup_steps, args.queries_per_warp,
-    args.max_kv_pack, args.launch_args.block_dim.x, args.scratch_rows);
+    args.max_kv_pack, args.launch_args.block_dim.x, args.scratch_rows, args.singleton_workers);
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.nq, args.lengths,
@@ -471,7 +471,7 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
         return metadata;
     }
     if (grouped) {
-        const int rows = config.num_workers + 1;
+        const int rows = config.num_workers + mqa.singleton_workers + 1;
         const int metadata_words = rows * 2;
         const int scratch_offset = align(metadata_words, 4);
         const uint32_t scratch_rows = deep_gemm_mqa_common::get_paged_mqa_metadata_scratch_rows(
@@ -487,6 +487,7 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
         const auto& args = FP8VarlenMetadataRuntime::Args{
             .launch_args = {dim3(1, 1, 1), dim3(config.num_threads, 1, 1), config.smem_size},
             .block_q = mqa.next_n, .split_kv = mqa.tile.split_kv, .workers = config.num_workers,
+            .singleton_workers = mqa.singleton_workers,
             .singleton_setup_steps = deep_gemm_mqa_common::FP8PagedVarlenConfig::kSingletonSetupSteps + mqa.tile.min_kv_stages - 1,
             .queries_per_warp = mqa.mma_heads / num_heads,
             .max_kv_pack = mqa.tile.stage_k / mqa.tile.min_kv_stages,
@@ -559,8 +560,9 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
         num_kv_blocks, block_table.numel());
     const bool grouped = config.grouped;
     const auto& tile = config.tile;
+    const int workers = schedule_meta_size - 1 - config.singleton_workers;
     if (grouped) {
-        TORCH_CHECK(schedule_meta_size == get_num_sms() * tile.tb_per_cu + 1,
+        TORCH_CHECK(workers == get_num_sms() * tile.tb_per_cu,
                     is_fp4 ? "request indices require grouped MXFP4 metadata generated with the same indices and current num_sms"
                            : "request indices require grouped FP8 metadata generated with the same indices and current num_sms");
     } else if (is_fp4) {
@@ -608,7 +610,7 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
     const int worker_stride = grouped and not is_fp4 and not independent ? tile.tb_per_cu / math_tile.tb_per_cu : 1;
     DG_HOST_ASSERT(independent || tile.tb_per_cu % math_tile.tb_per_cu == 0);
     const LaunchArgs launch{independent ? dim3(get_num_sms(), math_tile.tb_per_cu)
-                                       : dim3((schedule_meta_size - 1) / worker_stride),
+                                       : dim3(workers / worker_stride),
                             dim3(num_threads), smem_size};
     const auto kernel_name = fmt::format("{}_attention_paged_mqa_logits_{}{}",
         dtype_tag == "int8" ? "ppu0010" : "ppu0015", dtype_tag, is_avg ? "_avg" : "");
@@ -639,6 +641,11 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
         else
             launch_fp4(static_cast<uint32_t>(block_table_stride));
     } else {
+        PagedMqaLogitsArguments args{
+            q.data_ptr(), k.data_ptr(), k_scales.defined() ? k_scales.data_ptr<float>() : nullptr, weights_ptr,
+            static_cast<uint32_t>(batch_size), static_cast<uint64_t>(aligned_max_context_len),
+            static_cast<uint64_t>(kv_cache_stride_bytes), static_cast<uint64_t>(block_table_stride),
+            context_lens_ptr, logits.data_ptr(), block_table_ptr, schedule_meta_ptr, group_ids};
         launch_paged_mqa_logits(
             "deep_gemm/impls/ppu0010_paged_mqa_logits.cuh",
             independent ? "PPU0015_IndependentPagedMqaLogitsFP8" : grouped ? "PPU0015_GroupedPagedMqaLogitsFP8" : "PPU0010_PagedMqaLogits",
@@ -647,13 +654,22 @@ static torch::Tensor paged_mqa_logits(const torch::Tensor& q, const torch::Tenso
             independent ? deep_gemm_mqa_common::get_paged_mqa_block_kv(math_tile, page_kv, kPagedMqaBlockKV) : kPagedMqaBlockKV,
             max_context_len,
             grouped ? kernel_name + "_grouped" : kernel_name, is_avg,
-            PagedMqaLogitsArguments{q.data_ptr(), k.data_ptr(),
-                                    k_scales.defined() ? k_scales.data_ptr<float>() : nullptr, weights_ptr,
-                                    static_cast<uint32_t>(batch_size),
-                                    static_cast<uint64_t>(aligned_max_context_len),
-                                    static_cast<uint64_t>(kv_cache_stride_bytes),
-                                    static_cast<uint64_t>(block_table_stride), context_lens_ptr, logits.data_ptr(),
-                                    block_table_ptr, schedule_meta_ptr, group_ids}, wide_table_offset, &math_tile, independent, has_kv_scale);
+            args, wide_table_offset, &math_tile, independent, has_kv_scale);
+        // Both launches read the same GPU-built schedule. Only one has work,
+        // even when a graph replay changes the request grouping.
+        if (config.singleton_workers && !independent) {
+            const auto single = deep_gemm_mqa_common::get_paged_mqa_config(
+                1, page_kv, num_heads, head_dim, qk_dtype, false, false, batch_size, get_num_sms());
+            const int smem = deep_gemm_mqa_common::get_paged_smem_config(
+                single.tile, single.block_n(), num_heads, head_dim, q.element_size(), weights.element_size(), false);
+            const int threads = deep_gemm_mqa_common::get_paged_num_threads(1, single.tile.split_kv, single.tile.warp_kv);
+            args.schedule_meta += 2 * workers;
+            launch_paged_mqa_logits(
+                "deep_gemm/impls/ppu0010_paged_mqa_logits.cuh", "PPU0010_PagedMqaLogits",
+                scale_mode, single, LaunchArgs{dim3(config.singleton_workers), dim3(threads), smem},
+                element_qk, element_acc, element_logits, element_weights, dtype_tag, num_heads, head_dim, page_kv,
+                kPagedMqaBlockKV, max_context_len, kernel_name, is_avg, args, wide_table_offset);
+        }
     }
 
     // NOTES: the kernel writes into the padded buffer, the caller only sees the valid window
