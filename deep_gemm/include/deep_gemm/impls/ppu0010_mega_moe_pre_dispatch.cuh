@@ -7,6 +7,7 @@
 #include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/common/exception.cuh>
 #include <deep_gemm/impls/ppu0010_mega_moe_io.cuh>
+#include <deep_gemm/layout/ppu0010_dispatch_layout.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/utils.cuh>
 
@@ -149,10 +150,9 @@ __global__ void ppu0010_mega_moe_pre_dispatch(
 
     if ((Int8 ? tid < TopK : warp == (Threads - 32) / 32 && lane < TopK)) {
         const uint32_t slot = token * TopK + lane;
-        const int64_t expert = static_cast<int64_t>(topk_ids[slot]);
-        const bool valid = expert >= 0 && uint64_t(expert) < NumExperts;
-        ids[slot] = valid ? expert : -1;
-        weights[slot] = valid ? topk_weights[slot] : 0.0f;
+        const int expert = normalize_expert_id(topk_ids[slot], NumExperts);
+        ids[slot] = expert;
+        weights[slot] = expert >= 0 ? topk_weights[slot] : 0.0f;
     }
     const auto* row = input + static_cast<int64_t>(token) * Hidden;
     if constexpr (Int8) {
