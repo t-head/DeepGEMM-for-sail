@@ -402,11 +402,15 @@ static constexpr int kRegisterCopyBlocks = 4;
 static constexpr int kScatterBlockK = 128;  // Packed FP4 bytes.
 static constexpr int kScatterStages = 3;
 
+static double decode_row_estimate(int rows) {
+    return rows + 0.5 * std::sqrt(rows);
+}
+
 static CopyTile select_register_tile(int rows, bool prefill, bool has_replicas) {
     // For prefill, fit the narrowest tile into the same number of M
     // blocks as BM288. Keep the one/two-block estimate for decode.
     const int blocks = prefill ? ceil_div(rows, kMaxRegisterBlockM)
-        : (rows + 0.5 * std::sqrt(rows) <= kMaxRegisterBlockM ? 1 : 2);
+        : (decode_row_estimate(rows) <= kMaxRegisterBlockM ? 1 : 2);
     constexpr CopyTile candidates[] = {
         {128, 256,  64, 64, 64, 4},
         {192, 256, 128, 48, 64, 3},
@@ -439,13 +443,20 @@ static MegaMoEConfig get_register_pipeline_config(
     const bool replica_prefill = prefill && has_replicas && wm == 48;
     // Trim short tiles when two of the three M fragments cover the expected load.
     // Decode also changes the interval between copy notifications.
-    const bool short_tile = wm == 48 && 3 * rows <= 2 * bm;
+    const int short_rows = 2 * bm / 3;
+    const bool short_tile = wm == 48 && rows <= short_rows;
     const bool short_decode = !prefill && short_tile;
     const bool trim_mma_rows = replica_prefill || short_tile;
-    // Publish a single stripe for replicas, rounded to a full bulk wave.
+    // Earlier publication helps when enough N tiles can start work. For
+    // nearly full M tiles keep the shorter copy tail to feed those CTAs.
+    constexpr int min_n_tiles_to_balance = 16;
+    const bool balance = bk == 64 && n / bn >= min_n_tiles_to_balance && rows + wm / 2 <= bm;
+    // If a second stripe is still needed, keep the early notification
+    // near the two-fragment limit where more experts use all three.
+    const bool merge_stripes = k <= bk * kMinFp4CopyKTiles || decode_row_estimate(rows) <= short_rows;
     const int ktpf = replica_prefill ? stripe_ktpf(k, bk, 0)
-                   : short_decode ? stripe_ktpf(ceil_div(k, stages), bk, 0)
-                                  : aligned_copy_ktpf(k, bk, kMinFp4CopyKTiles);
+                   : short_decode ? stripe_ktpf(ceil_div(k, stages), bk, merge_stripes ? kMinFp4CopyKTiles : 0)
+                                  : aligned_copy_ktpf(k, bk, kMinFp4CopyKTiles, balance);
     const int copy_blocks = replica_prefill ? kRegisterCopyBlocks - 1 : kRegisterCopyBlocks;
     const MegaMoEL1Config l1{{num_sms, bm, bn, bk, wm, wn, stages, smem},
                              copy_blocks, ktpf, trim_mma_rows, true};

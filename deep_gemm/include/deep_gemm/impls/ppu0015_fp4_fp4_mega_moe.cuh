@@ -67,8 +67,10 @@ struct MegaMoEMxfp4Kernel {
 
     // Merge when the busier scale warp saves at least one AIU load per MMA K step.
     static constexpr bool kUseLinearScales = [] {
-        // Register tiles can have partial 64-row panels (BM288).
-        if constexpr (kIsLinear1 && !RegisterPipeline)
+        // Register G1 already loads SFA linearly, including partial M panels.
+        if constexpr (kRegisterActivation)
+            return PanelScale<BN>::InstNum > kScaleCols;
+        else if constexpr (kIsLinear1)
             return cute::max(PanelScale<BM>::InstNum, PanelScale<BN>::InstNum) > kScaleCols;
         return false;
     }();
@@ -138,7 +140,7 @@ struct MegaMoEMxfp4Kernel {
         union OverlaidStorage {
             typename Mainloop::SharedStorage mainloop;
             typename Epilogue::SharedStorage epilogue;
-            // Only the general path keeps the padded dispatch budget when merging scale loads.
+            // Keep the dispatch budget independent of the scale load strategy.
             typename StageMainloop<false>::SharedStorage dispatch;
         };
         struct PipelineStorage {
