@@ -309,7 +309,10 @@ static PagedTile get_paged_mqa_logits_tile(int query_tiles, int mma_heads, int h
 static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_heads, int head_dim, torch::ScalarType qk_dtype,
                                           bool is_fp4, bool has_indices, int query_rows, int num_sms,
                                           int64_t pool_pages = 0, int64_t table_entries = 0) {
-    DG_HOST_ASSERT(page_kv == 32 or (page_kv > 0 and page_kv % 64 == 0));
+    DG_HOST_ASSERT(page_kv == 16 or page_kv == 32 or (page_kv > 0 and page_kv % 64 == 0));
+    TORCH_CHECK(page_kv != 16 or (num_heads == 4 and qk_dtype == torch::kFloat8_e4m3fn) or
+                (is_fp4 and (num_heads == 4 or num_heads == 8)),
+                "page_kv=16 requires M890 FP8 AVG (4 heads) or MXFP4 AVG (4 or 8 heads)");
     const bool is_fp8_h8 = qk_dtype == torch::kFloat8_e4m3fn and num_heads == 8;
     // H32/H64 FP8 and INT8 already have one block-table row per query.
     const bool grouped = has_indices and ((is_fp4 and num_heads >= 32) or is_fp8_h8);
@@ -366,7 +369,7 @@ static PagedMetadataConfig get_paged_mqa_logits_metadata_config(
         // Sampling live lengths pays off only on larger multi-window grids.
         return {config.tile.split_kv, workers, 256, 0, block_q, config.tune_windows && batch_size > 128};
     int threads = std::min(batch_size, 1024);
-    if (config.is_fp8_h8)
+    if (config.is_fp8_h8 or (num_heads == 4 and qk_dtype == torch::kFloat8_e4m3fn))
         // Let small batches emit worker_count+1 boundaries in parallel.
         threads = align(std::min(1024, std::max(batch_size, workers + 1)), 32);
     return {config.tile.split_kv, workers, threads, batch_size * 4, block_q};

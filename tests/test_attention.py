@@ -1,4 +1,6 @@
 import random
+from unittest import TestCase
+
 import torch
 
 import deep_gemm
@@ -288,19 +290,21 @@ def test_fp4_mqa_compressed_boundaries():
 
 def _check_paged_metadata_scan():
     # Exercise the legacy two-column scan, not the request-grouped FP4 path.
-    # These fixed configurations use split64 (FP8/INT8 DSA) and split256 (FP4 AVG).
+    # Fixed splits for DSA (64), FP4 AVG (256) and FP8 AVG (128).
     configs = [(1, 64, torch.float8_e4m3fn if is_ppu1v5_device() else torch.int8, 64)]
     if is_ppu1v5_device():
         configs.append((3, 4, torch.int8, 256))
+        configs.append((4, 4, torch.float8_e4m3fn, 128))
     for next_n, heads, dtype, split in configs:
         # Partial warp, full scan, full scan + cross-warp tail, and carried sum.
-        for batch in (33, 1024, 1057, 2081):
+        for batch in (1, 33, 1024, 1057, 2081):
             row = torch.arange(batch, dtype=torch.int64)
             lengths = torch.empty((batch, next_n), dtype=torch.int32, device='cuda')
             for phase in range(6):
                 last = ((row * 37 + phase * 13) % 129) * split + (row + phase) % 3 - 1
                 last.clamp_(min=0)
-                last[row % 11 == 0] = 0
+                if batch > 1:
+                    last[row % 11 == 0] = 0
                 if phase >= 4:
                     last.zero_()
                     if phase == 4:
@@ -483,6 +487,115 @@ def _run_mqa_avg_cases(prefill_cases, paged_cases):
         test_paged_mqa_logits(parse_deepgemm_string_re(case))
 
 
+def test_unscaled_fp8_paged_avg(check_accuracy=True):
+    if not is_ppu1v5_device():
+        return
+    fp8 = torch.float8_e4m3fn
+    dim, n, width = 128, 4, 512
+    sms = deep_gemm.get_num_sms()
+    # Small integers keep dot products exact. Repage the same encoded K and scales.
+    q = torch.randint(-4, 5, (2, n, 4, dim), device='cuda').float().to(fp8)
+    k = torch.randint(-4, 5, (2, width, 1, dim), device='cuda').float().to(fp8)
+    scales = torch.rand((2, width), device='cuda') + 0.5
+    lens = torch.tensor([[16, 16, 16, 17], [510, 510, 511, 511]], device='cuda', dtype=torch.int32)
+    if check_accuracy:
+        valid = torch.arange(width, device='cuda') < lens.reshape(-1, 1)
+        # Use one logical page per request as a common reference for all physical layouts.
+        identity = torch.arange(2, device='cuda', dtype=torch.int32)[:, None]
+        expected = {}
+        for dtype in (torch.float32, torch.bfloat16):
+            for sf in (None, scales):
+                ref = ref_paged_mqa_logits(q.float(), k.float(), None, lens, identity, width, avg=True,
+                                           avg_bf16_rounding=dtype == torch.bfloat16, avg_k_scales=sf)
+                expected[dtype, sf is not None] = ref[valid].to(dtype)
+
+    for page in (16, 32, 64, 128):
+        order = torch.randperm(2 * width // page, device='cuda')
+        table = order.argsort().to(torch.int32).view(2, -1)
+        values = k.view(torch.uint8).view(-1, page * dim)[order]
+        # Both the first page and the page stride are 4-byte aligned but not 16-byte aligned.
+        plain = torch.nn.functional.pad(values, (4, 0))[:, 4:].view(fp8).view(-1, page, 1, dim)
+
+        def pack(sf):
+            packed = torch.cat((values, sf.view(-1, page)[order].view(torch.uint8)), dim=1)
+            return packed.view(-1, page, 1, dim + 4)
+
+        meta = deep_gemm.get_paged_mqa_logits_metadata(lens, page, sms, metadata_extra=(n, 4, dim, fp8))
+        for cache, nonunit in ((plain, False), (pack(torch.ones_like(scales)), False), (pack(scales), True)):
+            for dtype in (torch.float32, torch.bfloat16):
+                logits = deep_gemm.fp8_paged_mqa_avg_logits(q, cache, lens, table, meta, width, logits_dtype=dtype)
+                if check_accuracy:
+                    torch.testing.assert_close(logits[valid], expected[dtype, nonunit], rtol=0, atol=0)
+
+        if check_accuracy and page == 16:
+            graph = torch.cuda.CUDAGraph()
+            lengths = lens.clone()
+            with torch.cuda.graph(graph):
+                meta = deep_gemm.get_paged_mqa_logits_metadata(lengths, page, sms, metadata_extra=(n, 4, dim, fp8))
+                logits = deep_gemm.fp8_paged_mqa_avg_logits(q, plain, lengths, table, meta, width,
+                                                           logits_dtype=torch.float32)
+            lengths.copy_(lengths.new_tensor([[63, 64, 64, 65], [0, 0, 1, 1]]))
+            table.copy_(table.flip(1))
+            logits.fill_(float('nan'))
+            graph.replay()
+            mask = torch.arange(width, device='cuda') < lengths.reshape(-1, 1)
+            ref = ref_paged_mqa_logits(q.float(), plain.float(), None, lengths, table, width, avg=True)
+            torch.testing.assert_close(logits[mask], ref[mask], rtol=0, atol=0)
+
+
+def test_fp8_paged_avg_cache_contract():
+    check = TestCase()
+    fp8 = torch.float8_e4m3fn
+    lens = torch.ones((1, 1), device='cuda', dtype=torch.int32)
+    sms = deep_gemm.get_num_sms()
+    # Page16 is unavailable for 810E INT8 and M890 weighted logits.
+    if not is_ppu1v5_device():
+        with check.assertRaisesRegex(RuntimeError, 'page_kv=16'):
+            deep_gemm.get_paged_mqa_logits_metadata(lens, 16, sms, metadata_extra=(1, 4, 128, torch.int8))
+        return
+    with check.assertRaisesRegex(RuntimeError, 'page_kv=16'):
+        deep_gemm.get_paged_mqa_logits_metadata(lens, 16, sms, metadata_extra=(1, 8, 128, fp8))
+    with check.assertRaisesRegex(RuntimeError, 'page_kv=16'):
+        deep_gemm.get_paged_mqa_logits_metadata(lens, 16, sms, indices=lens.new_zeros((1,)),
+                                                metadata_extra=(1, 32, 128, torch.int8))
+
+    table = torch.zeros_like(lens)
+    q = torch.zeros((1, 1, 4, 128), device='cuda').to(fp8)
+    plain = torch.zeros((1, 64, 1, 128), device='cuda').to(fp8)
+    meta = deep_gemm.get_paged_mqa_logits_metadata(lens, 64, sms, metadata_extra=(1, 4, 128, fp8))
+    with check.assertRaisesRegex(RuntimeError, r'kv_last_dim == head_dim \+ 4'):
+        deep_gemm.fp8_paged_mqa_avg_logits(q, plain.view(torch.uint8), lens, table, meta, 64)
+    with check.assertRaisesRegex(RuntimeError, 'unscaled E4M3'):
+        deep_gemm.fp8_paged_mqa_avg_logits(q, plain.new_empty((1, 64, 1, 132)), lens, table, meta, 64)
+    if torch.cuda.device_count() > 1:
+        other = (q.device.index + 1) % torch.cuda.device_count()
+        other_cache = torch.empty_like(plain, device=other)
+        with check.assertRaisesRegex(RuntimeError, 'KV cache must be on the same device as q'):
+            deep_gemm.fp8_paged_mqa_avg_logits(q, other_cache, lens, table, meta, 64)
+
+    # Reusing valid metadata must not bypass the compute guards.
+    weights = torch.ones((1, 8), device='cuda')
+    q8 = q.new_empty((1, 1, 8, 128))
+    meta8 = deep_gemm.get_paged_mqa_logits_metadata(lens, 64, sms, metadata_extra=(1, 8, 128, fp8))
+    q4 = (torch.zeros((1, 1, 4, 64), device='cuda', dtype=torch.int8),
+          torch.zeros((1, 1, 4), device='cuda', dtype=torch.int32))
+    meta4 = deep_gemm.get_paged_mqa_logits_metadata(lens, 64, sms, metadata_extra=(1, 4, 128, torch.int8))
+    # Use valid scaled layouts to isolate the page-size check from the E4M3 check.
+    scaled8 = torch.empty((1, 16, 1, 128 + 4), device='cuda', dtype=torch.uint8)
+    for cache8, message in ((scaled8, 'page_kv=16'), (plain, 'unscaled E4M3')):
+        with check.assertRaisesRegex(RuntimeError, message):
+            deep_gemm.fp8_paged_mqa_logits(q8, cache8, weights, lens, table, meta8, 64)
+    with check.assertRaisesRegex(RuntimeError, 'unscaled E4M3'):
+        deep_gemm.fp8_fp4_paged_mqa_avg_logits(q4, plain, lens, table, meta4, 64)
+
+    case = _PagedFP4VarlenCase(heads=32, page=16, context=16, runs=[3])
+    meta64 = deep_gemm.get_paged_mqa_logits_metadata(
+        case.lengths, 64, sms, indices=case.ids, metadata_extra=(1, case.heads, 128, torch.int8))
+    with check.assertRaisesRegex(RuntimeError, 'page_kv=16'):
+        deep_gemm.fp8_fp4_paged_mqa_logits(
+            case.q, case.cache, case.weights, case.lengths, case.table, meta64, case.context, indices=case.ids)
+
+
 def test_mqa_avg_logits_loop():
     print('Testing Avg MQA Logits:')
     if not is_ppu1v5_device():
@@ -535,6 +648,21 @@ def test_mqa_avg_logits_loop():
         'PagedMqaAvgLogits,data_type:fp8,batch_size:8,next_n:2,num_heads:4,head_dim:128,avg_context_len:1024,logits_dtype:fp32',
         'PagedMqaAvgLogits,data_type:fp8,batch_size:8,next_n:5,num_heads:4,head_dim:128,avg_context_len:1024,logits_dtype:bf16,page_kv:128',
     ]
+    # FP8 page16 covers both cache layouts, page boundaries and a partial final tile.
+    for n, dim, dtype in ((1, 128, 'fp32'), (2, 64, 'fp32'), (3, 64, 'bf16'),
+                          (4, 128, 'fp32'), (5, 128, 'bf16'), (6, 64, 'fp32')):
+        for unscaled in (0, 1):
+            paged_cases.append(
+                f'PagedMqaAvgLogits,data_type:fp8,batch_size:12,next_n:{n},num_heads:4,head_dim:{dim},'
+                f'logits_dtype:{dtype},page_kv:16,unscaled_kv:{unscaled},max_context_len:2064,'
+                'context_pattern:[0,1,15,16,17,31,32,33,63,64,65,2049]')
+    # MXFP4 page16 covers each page boundary within a 64-row tile and a partial final tile.
+    for heads in (4, 8):
+        for n in range(1, 7):
+            paged_cases.append(
+                f'PagedMqaAvgLogits,data_type:fp4,batch_size:15,next_n:{n},num_heads:{heads},head_dim:128,'
+                'logits_dtype:bf16,page_kv:16,max_context_len:2064,'
+                'context_pattern:[0,1,15,16,17,31,32,33,47,48,49,63,64,65,2049]')
     # FP4 BF16 cases cover both padded Q layouts, the original page sizes, request
     # switches, and the last request's partial Q/KV tiles.
     request_switch_batch = 32 * deep_gemm.get_num_sms() + 1
@@ -1426,6 +1554,8 @@ if __name__ == '__main__':
     test_fp4_mqa_compressed_boundaries()
     test_paged_mqa_metadata_scan()
     test_paged_mqa_logits_loop()
+    test_unscaled_fp8_paged_avg()
+    test_fp8_paged_avg_cache_contract()
     test_mqa_avg_logits_loop()
     test_sparse_mqa_logits_loop()
     test_sparse_fp4_paged()

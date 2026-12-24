@@ -51,8 +51,8 @@ template <typename ElementQK, typename ElementAcc, typename ElementLogits, typen
 class PPU0015_PagedMqaLogitsFP4 {
 public:
     static_assert(cute::is_same_v<ElementLogits, __ppu_bfloat16>, "FP4 paged MQA requires BF16 output");
-    static_assert(PAGE_KV == 32 || (PAGE_KV > 0 && PAGE_KV % BLOCK_KV == 0),
-                  "KV page must be 32 rows or a positive multiple of the compute tile");
+    static_assert(PAGE_KV == 16 || PAGE_KV == 32 || (PAGE_KV > 0 && PAGE_KV % BLOCK_KV == 0),
+                  "KV page must be 16, 32 or a positive multiple of the compute tile");
     static_assert(cute::is_same_v<ElementQK, uint8_t>, "FP4 paged MQA logits requires uint8_t ElementQK");
     static_assert(kHeadDim == 64, "FP4 packed head_dim must be 64 (original 128 / 2)");
     static_assert(kScaleMode == deep_gemm::kScaleModeWeights || kScaleMode == deep_gemm::kScaleModeUnity,
@@ -100,8 +100,8 @@ public:
         (MaxThreadsPerBlock == 512 || (kIsAvg && kNumHeads == 8 && MaxThreadsPerBlock == 384));
     static_assert(!(WarpInterleaving && kNumQStages == 1), "warp-interleave does not support stage_q = 1");
 
-    // A page32 copy fills half a 64-row KV stage. The TSM stage stride must
-    // still span the whole compute tile, not one page-local AIU copy.
+    // A 64-row KV stage takes two page32 or four page16 copies.
+    // The TSM stage stride must still span the whole compute tile.
     using DefaultOperandA =
         cutlass::gemm::config::DefaultGemm_AIU_Operand<cutlass::arch::PPU0015, ElementQK, false,
             Int<(PAGE_KV < BLOCK_KV ? PAGE_KV : BLOCK_KV)>, Int<BLOCK_K>, false,
