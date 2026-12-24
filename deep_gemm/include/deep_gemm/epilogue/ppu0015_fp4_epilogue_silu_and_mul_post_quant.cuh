@@ -362,6 +362,44 @@ public:
     auto gD_ptr_iter = gD_ptr_per_lane;
     int scale_row = warp_idx;
     __syncthreads();  // wait for activation tensor tsm store
+
+    if constexpr (BlockM == 256 && BlockN == 256 && !IsNBoundary) {
+      // Each group of eight lanes quantizes 32 contiguous activations. Keep
+      // both packed pairs local so each lane can issue a single 16-bit store.
+      constexpr int kValues = 4;
+      constexpr int kLanes = 32 / kValues;
+      const int group = lane_idx / kLanes;
+      #pragma unroll 1
+      for (int step_m = 0; step_m < num_iter_m; ++step_m) {
+        const int row = warp_idx + step_m * WARP_NUM;
+        const auto* src = smem_act_tensor_ptr + row * quant_layout_stride_warp_m + lane_idx * kValues;
+        float values[kValues];
+        uint32_t peak = 0;
+        #pragma unroll
+        for (int j = 0; j < kValues; ++j) {
+          values[j] = src[j];
+          const uint32_t bits = __float_as_uint(fabsf(values[j]));
+          peak = peak > bits ? peak : bits;
+        }
+        #pragma unroll
+        for (int delta = kLanes / 2; delta > 0; delta /= 2) {
+          const uint32_t other = __shfl_xor_sync(0xffffffff, peak, delta);
+          peak = peak > other ? peak : other;
+        }
+        const uint32_t exponent = deep_gemm::epilogue::quant::mxfp4_scale_bits(peak) & 0x7F800000u;
+        const float inv = deep_gemm::epilogue::quant::mxfp4_inverse(exponent);
+        if (lane_idx % kLanes == 0) {
+          auto* scales = reinterpret_cast<uint8_t*>(&gSFD_ptr[row + (group / 2) * SFM]);
+          scales[group % 2] = static_cast<uint8_t>(exponent >> 23);
+        }
+        const auto lo = deep_gemm::epilogue::quant::fp4_pair(values[1] * inv, values[0] * inv);
+        const auto hi = deep_gemm::epilogue::quant::fp4_pair(values[3] * inv, values[2] * inv);
+        auto* dst = gD_ptr + row * out_quant_layout_stride_warp_m;
+        reinterpret_cast<uint16_t*>(dst)[lane_idx] = static_cast<uint16_t>(lo | (hi << 8));
+      }
+      return;
+    }
+
     // keep the loop rolled: the body is big and the epilogue is instruction fetch bound,
     #pragma unroll 1
     for (int step_m = 0; step_m < num_iter_m; ++step_m) {
