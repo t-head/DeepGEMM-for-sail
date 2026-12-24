@@ -344,10 +344,11 @@ static MegaMoEL1Config get_l1_config(
     return {gemm.tile, copy.num_blocks, copy.k_tiles_per_flag};
 }
 
-// The fused decode kernel supports single-node EP8 and cross-machine EP32 on
-// M890P. Other ranks/shapes keep the two-stage implementation.
-static constexpr bool supports_fp4_decode_ranks(int ranks) {
-    return ranks == 8 || ranks == 32;
+// The fused decode kernel supports single-node EP8, cross-machine EP32, and
+// opt-in EP64 topologies. Other ranks/shapes keep the two-stage implementation.
+static bool supports_fp4_decode_ranks(int ranks) {
+    return ranks == 8 || ranks == 32 ||
+           (ranks == 64 && get_env<int>("DG_MEGAMOE_FP4_DECODE_EP64", 0) != 0);
 }
 static bool supports_fp4_decode_base(const MegaMoEConfig& config, int hidden, int intermediate,
                                      int groups, int topk, int tokens) {
@@ -400,6 +401,17 @@ static bool fp4_decode_avg_m_supported(const MegaMoEConfig& config, int groups, 
     }
     const int max_avg_m = get_fp4_decode_max_avg_m();
     if (max_avg_m <= 0) return true;
+    return fp4_decode_expected_m_per_expert(tokens, topk, groups) <= max_avg_m;
+}
+static int get_fp4_decode_ep64_max_avg_m() {
+    return get_env<int>("DG_MEGAMOE_FP4_DECODE_EP64_MAX_AVG_M", 130);
+}
+// EP64 has a dedicated row-density cap so prefer_non_staged/BM128 cannot pull
+// high-density batches into the fused decode path. <= 0 disables the cap.
+static bool fp4_decode_ep64_avg_m_supported(int ranks, int groups, int topk, int tokens) {
+    if (ranks != 64) return true;
+    const int max_avg_m = get_fp4_decode_ep64_max_avg_m();
+    if (max_avg_m <= 0 || groups <= 0 || topk <= 0 || tokens <= 0) return true;
     return fp4_decode_expected_m_per_expert(tokens, topk, groups) <= max_avg_m;
 }
 static bool supports_fp4_decode(const MegaMoEConfig& config, int hidden, int intermediate,

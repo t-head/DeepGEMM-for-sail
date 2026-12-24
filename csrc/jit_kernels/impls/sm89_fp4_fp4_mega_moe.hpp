@@ -472,7 +472,7 @@ static void sm89_fp4_fp4_mega_moe(
     if (!prefer_non_staged && !get_env<int>("DG_MEGAMOE_FP4_DECODE", 0))
         fallback = "DG_MEGAMOE_FP4_DECODE is disabled";
     else if (!supports_fp4_decode_ranks(num_ranks))
-        fallback = "rank count is not 8 or 32";
+        fallback = "rank count is not 8/32 or EP64 decode is not enabled";
     else if (split_sync)
         fallback = "DG_MEGAMOE_SPLIT_SYNC is enabled";
     else if (phase != 0)
@@ -485,6 +485,12 @@ static void sm89_fp4_fp4_mega_moe(
         fallback = "token capacity is not aligned";
     else if (!supports_fp4_decode_base(config, hidden, intermediate_hidden, num_experts_per_rank, num_topk, num_tokens))
         fallback = "geometry or tile is unsupported";
+    else if (!fp4_decode_ep64_avg_m_supported(num_ranks, num_experts_per_rank, num_topk, num_tokens)) {
+        const int expected_m = fp4_decode_expected_m_per_expert(num_tokens, num_topk, num_experts_per_rank);
+        fallback = "EP64 expected_m_per_expert (" + std::to_string(expected_m) +
+                   ") exceeds EP64 decode threshold (" +
+                   std::to_string(get_fp4_decode_ep64_max_avg_m()) + ")";
+    }
     else if (!prefer_non_staged && !supports_fp4_decode(config, hidden, intermediate_hidden, num_experts_per_rank, num_topk, num_tokens)) {
         const int expected_m = fp4_decode_expected_m_per_expert(num_tokens, num_topk, num_experts_per_rank);
         const int max_avg_m = get_fp4_decode_max_avg_m();
@@ -554,7 +560,7 @@ static void sm89_fp4_fp4_mega_moe(
             return;
         }
 
-        if constexpr (Ranks == 8 || Ranks == 32) {
+        if constexpr (Ranks == 8 || Ranks == 32 || Ranks == 64) {
             if (decode) {
                 auto up = make_linear1_args<Ranks, GatedActivation::SwiGLU>(
                     l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
