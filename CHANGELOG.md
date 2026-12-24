@@ -58,7 +58,7 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
-- **M890 compact wgrad** adds BF16 overwrite output to `k_grouped_bf16_gemm_tn_nopad` for feature widths divisible by 64.
+- **M890 compact wgrad** adds BF16 overwrite and direct FP32 accumulation into separate expert gradients via `d_ptrs` to `k_grouped_bf16_gemm_tn_nopad`. Both modes require feature widths divisible by 64.
 
 - **DeepSeek V4.1-Flash projections on M890**
 

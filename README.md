@@ -272,38 +272,74 @@ For more information, please refer to the `k_grouped_bf16_gemm_tn_contiguous` fu
 
 #### K-grouped GEMMs (nopad layout)
 
-Use `deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, d, grouped_layout, c)` on
-M890 with unpadded, contiguous BF16 inputs `a [capacity_a, M]` and
-`b [capacity_b, N]`. The required FP32 tensors `c` and `d` both have shape
-`[G, M, N]` and may be exactly aliased or disjoint. Supply a contiguous
-device int32 tensor `grouped_layout [G]` containing the exclusive ends of
-the expert intervals. The ends must be nonnegative, nondecreasing, and
-bounded by both input capacities. Repeated ends indicate empty experts.
-Both feature widths must be positive multiples of 8, and the BF16 input
-addresses must be aligned to 128 bytes.
+On M890, `deep_gemm.k_grouped_bf16_gemm_tn_nopad` takes two contiguous BF16
+inputs `a [capacity_a, M]` and `b [capacity_b, N]` with 128-byte-aligned
+addresses. The contiguous device int32 vector `grouped_layout [G]` gives the
+exclusive end of each expert's rows. Ends must be nonnegative, nondecreasing,
+and bounded by both capacities. The last end gives the live row count.
+Trailing capacity is ignored. Repeated ends indicate empty experts.
 The AIU bounds its reads by each expert's end and zero-fills a partial
 panel in shared memory. The general compact path skips fully empty MMA
 fragments. The tuned virtual-tail path keeps the padded MMA sequence and uses
-zero operands in registers for a fully empty panel. The kernel accumulates
-FP32 C into D directly. For an empty expert, it preserves in-place C or copies
-the separate C slice into D.
+zero operands in registers for a fully empty panel.
 
-With `PPU_LIB_SHOW_PARAMS=1`, an eager launch on the configured dump device
-emits a `KGroupedNopad` case with the expert lengths, their total `k`, both
-input capacities, and the C/D mode. Pass the emitted case to
-`tests/run_deep_gemm.py --format` or use the same format in a check-in list.
-When the profiler cannot read the device prefix, such as during graph
-capture, it marks the record `replayable:0`.
+For expert `g`, let `update = a_g.float().T @ b_g.float()`. All three modes
+accumulate the dot product in FP32. Place every tensor and expert buffer on
+the same device. Use a positive expert count `G` and positive feature widths
+`M` and `N`.
+
+| Output mode | Arguments | Result for expert `g` | Empty expert |
+| --- | --- | --- | --- |
+| Packed FP32 | FP32 `d` and required FP32 `c` | `d[g] = c[g] + update` | Copies `c[g]` into `d[g]` or preserves it in place |
+| BF16 overwrite | BF16 `d`, omit `c` or pass `c=None` | `d[g] = update.to(torch.bfloat16)` | Writes zeros |
+| Separate FP32 buffers | FP32 descriptor `d`, keyword-only `d_ptrs`, `c=None` | `grad[g] += update` at the address in `d_ptrs[g]` | Preserves the existing gradient |
+
+The destination or descriptor `d` has shape `[G, M, N]` and must not be a
+lazy negative view. For packed FP32 and BF16 overwrite, keep `d` contiguous
+and disjoint from both inputs and the expert ends.
+
+- **Packed FP32** requires `M` and `N` divisible by 8. The contiguous FP32
+  addend `c` must have the same shape as `d`. The two tensors may alias
+  exactly or be disjoint. Pass the same tensor twice to accumulate in place.
+- **BF16 overwrite** and **separate FP32 buffers** require `M` and `N`
+  divisible by 64 and `G * M * N <= 2**31 - 1`. BF16 overwrite also requires
+  a 16-byte-aligned destination.
 
 ```python
+wgrad = deep_gemm.k_grouped_bf16_gemm_tn_nopad
 ends = counts.cumsum(0, dtype=torch.int32)
-deep_gemm.k_grouped_bf16_gemm_tn_nopad(dy, x, main_grad, ends, main_grad)
+wgrad(dy, x, main_grad, ends, main_grad)  # Add to packed FP32 gradients.
+wgrad(dy, x, bf16_out, ends)              # Overwrite a BF16 output.
 ```
 
-For BF16 overwrite, pass a BF16 destination and omit `c`. This mode requires
-`M` and `N` divisible by 64 and a 16-byte-aligned output. Empty experts are
-written as zero, and each dot product uses FP32 accumulation before rounding
-to BF16. The same compact input layout and exclusive expert ends apply.
+**Separate FP32 buffers.** Supply one initialized, contiguous row-major
+FP32 tensor `[M, N]` per expert. Each buffer must be 128-byte aligned and
+disjoint from all other buffers, the operands, the expert ends, and the
+pointer table. Here `d` supplies the shape `[G, M, N]` and FP32 dtype.
+An expanded view of the first gradient suffices. The kernel reads and
+updates the destinations listed in `d_ptrs` directly.
+
+```python
+# main_grads holds one FP32 gradient tensor per expert in routing order.
+descriptor = main_grads[0].expand(len(main_grads), dy.shape[1], x.shape[1])
+d_ptrs = torch.tensor([grad.data_ptr() for grad in main_grads],
+                      dtype=torch.int64, device=dy.device)
+wgrad(dy, x, descriptor, ends, d_ptrs=d_ptrs)
+```
+
+The binding checks that `d_ptrs` is a contiguous device int64 vector of
+length `G`. The caller must validate the addresses and keep the table and
+all referenced buffers alive until the last GPU operation completes,
+including graph replays. Refresh the addresses when buffers move. For a
+captured graph, update the table in place before replay so its address stays
+stable.
+
+With `PPU_LIB_SHOW_PARAMS=1`, an eager launch with a contiguous destination
+on the configured dump device emits a `KGroupedNopad` case with expert
+lengths, total `k`, input capacities, and output mode. Pass the case to
+`tests/run_deep_gemm.py --format` or use it in a check-in list. When the
+profiler cannot read the expert ends during graph capture, it marks the
+record `replayable:0`. The replay format does not represent `d_ptrs` calls.
 
 #### Fused MoE (with implicit permute)
 
