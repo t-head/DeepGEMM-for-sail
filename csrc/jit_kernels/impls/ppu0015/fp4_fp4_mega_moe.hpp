@@ -127,8 +127,9 @@ public:
         const bool prefetch = use_l1_prefetch(a);
         const bool merge = prefetch && merge_l1_copy_stripes(info);
         const int k_tiles_per_flag = merge ? info.k / info.block_k : info.k_tiles_per_flag;
-        // Only merged stripes use the larger load window. Keep native single stripes unchanged.
-        const int copy_load_budget = merge ? 40 : 16;
+        // Keep the smaller load window on the wide tile without splitting the merged stripe.
+        const bool wide_tile = info.block_m == 128 && info.block_n == 512 && info.block_k == 128;
+        const int copy_load_budget = merge && !wide_tile ? 40 : 16;
         mega::ReduceConfig reduce;
         if constexpr (!kIsLinear1)
             reduce = mega::select_reduce_config(
