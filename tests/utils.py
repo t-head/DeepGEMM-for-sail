@@ -2338,6 +2338,14 @@ def _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n):
         torch.testing.assert_close(output, ref, rtol=0, atol=0)
         assert bool((item[:32] == 10.25 + expert).all())
         assert bool((item[-32:] == 10.25 + expert).all())
+    for output in outputs:
+        output.fill_(float("nan"))
+    deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, descriptor, ends, d_ptrs=ptrs, overwrite=True)
+    updates = torch.stack([left.float().T @ right.float()
+                           for left, right in zip(a.split(counts), b.split(counts), strict=True)])
+    torch.testing.assert_close(torch.stack(outputs), updates, rtol=0, atol=0)
+    deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, descriptor, ends, d_ptrs=ptrs)
+    torch.testing.assert_close(torch.stack(outputs), updates * 2, rtol=0, atol=0)
 
 
 def _check_wgrad_fp32_pointer_table_graph_with_changing_expert_ends():
@@ -2441,8 +2449,8 @@ def test_k_grouped_gemm_contiguous(args) -> None:
     _test_k_grouped_bf16(args, nopad=False)
 
 
-def _check_unstacked_bf16_dgrad():
-    # FC1 and FC2. Empty experts and tails straddling a 128-row boundary.
+def _check_unstacked_bf16_projections():
+    # FC1 and FC2. Empty experts and tails straddling a 256-row boundary.
     counts = [0, 3, 265, 0]
     ends = _wgrad_expert_ends(counts)
     for k, n in ((1280, 2560), (2560, 640)):
@@ -2453,6 +2461,17 @@ def _check_unstacked_bf16_dgrad():
         deep_gemm.m_grouped_bf16_gemm_nn_nopad(dy, ptrs, dx, ends)
         ref = torch.cat([grad.float() @ w.float() for grad, w in zip(dy.split(counts), weights, strict=True)])
         assert (dx.float() - ref).norm() < 0.004 * ref.norm()
+
+        # Use the same [out, in] pointers in forward without stacking or transposing.
+        x = torch.randn_like(dx)
+        y = torch.full_like(dy, float("nan"))
+        deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs, out=y, ends=ends)
+        ref = torch.cat([part.float() @ w.float().T for part, w in zip(x.split(counts), weights, strict=True)])
+        assert (y.float() - ref).norm() < 0.004 * ref.norm()
+        _expect_wgrad_error(
+            lambda: deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs[:-1], out=y, ends=ends),
+            "one device int64 weight address",
+        )
 
 
 def test_k_grouped_gemm_nopad(args) -> None:
@@ -3250,7 +3269,7 @@ def test_m_grouped_gemm_nopad(args) -> None:
     if args['data_type'] == 'w4a8_nvfp4':
         return run_nvfp4_case(args)
     if args['data_type'] == 'bf16' and is_ppu1v5_device() and get_acc_check():
-        _check_unstacked_bf16_dgrad()
+        _check_unstacked_bf16_projections()
     print('Testing grouped nopad GEMM:')
     num_groups, m, n, k, d, distribution = args['groups'], args['m'], args['n'], args['k'], args['data_type'], args['distribution']
     UT = f"test_m_grouped_gemm_nopad->test_func: GroupedNoPad,data_type:{d},groups:{num_groups},m:{m},n:{n},k:{k}"

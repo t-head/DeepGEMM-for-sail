@@ -1063,7 +1063,7 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
 static void k_grouped_bf16_gemm_tn_nopad(
     const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
     const torch::Tensor& grouped_layout, const std::optional<torch::Tensor>& c,
-    const std::optional<torch::Tensor>& d_ptrs) {
+    const std::optional<torch::Tensor>& d_ptrs, bool overwrite) {
     DG_HOST_ASSERT(a.is_cuda() and a.dim() == 2);
     DG_HOST_ASSERT(b.is_cuda() and b.dim() == 2);
     DG_HOST_ASSERT(d.is_cuda() and d.dim() == 3);
@@ -1082,6 +1082,8 @@ static void k_grouped_bf16_gemm_tn_nopad(
     DG_HOST_ASSERT(a.is_contiguous() and b.is_contiguous() and (d_ptrs || d.is_contiguous()));
     DG_HOST_ASSERT(a.scalar_type() == torch::kBFloat16 and b.scalar_type() == torch::kBFloat16);
     const bool bf16_output = d.scalar_type() == torch::kBFloat16;
+    TORCH_CHECK(!overwrite || (d_ptrs && !bf16_output && !c),
+                "overwrite=True requires separate FP32 gradients with c=None");
     if (d_ptrs) {
         TORCH_CHECK((bf16_output && (!c || c->is_same(d))) || (!c && d.scalar_type() == torch::kFloat),
                     "no-pad K d_ptrs requires FP32 with c=None or BF16 with c=None or c=d");
@@ -1133,7 +1135,7 @@ static void k_grouped_bf16_gemm_tn_nopad(
         if (bf16_output)
             mode = c ? KGroupedNopadMode::IndirectBF16Accumulate : KGroupedNopadMode::IndirectBF16Overwrite;
         else
-            mode = KGroupedNopadMode::IndirectFP32;
+            mode = overwrite ? KGroupedNopadMode::IndirectFP32Overwrite : KGroupedNopadMode::IndirectFP32;
     } else if (bf16_output) {
         mode = c ? KGroupedNopadMode::BF16Accumulate : KGroupedNopadMode::BF16Overwrite;
     } else if (c->data_ptr() == d.data_ptr() && !c->is_neg() && dst % 128 == 0 && d.numel() <= max_size &&
@@ -1305,36 +1307,6 @@ std::pair<int, int> m_grouped_bf16_gemm_nt_masked(const torch::Tensor& lhs, cons
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
-}
-
-static void m_grouped_bf16_gemm_nn_nopad(const torch::Tensor& dy, const torch::Tensor& weight_ptrs,
-                                          const torch::Tensor& dx, const torch::Tensor& ends) {
-    TORCH_CHECK(dy.is_cuda() && dy.dim() == 2 && dx.dim() == 2 && dy.device() == dx.device() &&
-                dy.scalar_type() == torch::kBFloat16 && dx.scalar_type() == torch::kBFloat16 &&
-                dy.is_contiguous() && dx.is_contiguous() && !dy.is_neg() && !dx.is_neg() && dy.size(0) == dx.size(0),
-                "expected contiguous BF16 dy and dx on the same device with matching row counts");
-    TORCH_CHECK(weight_ptrs.device() == dy.device() && weight_ptrs.scalar_type() == torch::kInt64 &&
-                weight_ptrs.dim() == 1 && weight_ptrs.is_contiguous() && !weight_ptrs.is_neg() &&
-                ends.device() == dy.device() && ends.scalar_type() == torch::kInt32 && ends.dim() == 1 &&
-                ends.is_contiguous() && !ends.is_neg() && ends.numel() == weight_ptrs.numel() && ends.numel() > 0,
-                "one device int64 weight address and int32 exclusive end per expert required");
-    const auto m = dy.size(0), n = dx.size(1), k = dy.size(1);
-    TORCH_CHECK(m <= INT_MAX && n > 0 && n <= INT_MAX && n % 128 == 0 && k >= 192 && k <= INT_MAX &&
-                k % 64 == 0 && ends.numel() <= INT_MAX - m / 128 && n / 128 <= 65535,
-                "BF16 expert dgrad requires N divisible by 128 and K divisible by 64 with at least three stages");
-    TORCH_CHECK((reinterpret_cast<uintptr_t>(dy.data_ptr()) | reinterpret_cast<uintptr_t>(dx.data_ptr())) % 128 == 0,
-                "BF16 expert dgrad requires aligned dy and dx");
-    TORCH_CHECK(!dx.is_alias_of(dy) && !dx.is_alias_of(ends) && !dx.is_alias_of(weight_ptrs),
-                "expert dgrad output requires separate storage");
-    const c10::DeviceGuard guard(dy.device());
-    TORCH_CHECK(get_ppu_arch() == AC_PPU0015, "expert dgrad requires PPU1.5");
-    if (m == 0) return;
-    BF16ExpertDgradRuntime::Args args{
-        {dim3(m / 256 + ends.numel(), (n + 255) / 256), dim3(512), 3 * 512 * 64 * 2},
-        dy.data_ptr(), weight_ptrs.data_ptr<int64_t>(), dx.data_ptr(), ends.data_ptr<int>(),
-        int(ends.numel()), int(m), int(n), int(k)};
-    const auto runtime = compiler->build_cached<BF16ExpertDgradRuntime>("ppu0015_m_grouped_bf16_nn_nopad", args);
-    if (!is_compile_only()) BF16ExpertDgradRuntime::launch(runtime, args);
 }
 
 void m_grouped_bf16_gemm_nt_nopad(const torch::Tensor& lhs, const torch::Tensor& rhs,
@@ -2281,11 +2253,11 @@ static void register_apis(pybind11::module_& m) {
           py::arg("epilogue") = nullptr);
     m.def("k_grouped_bf16_gemm_tn_nopad", &k_grouped_bf16_gemm_tn_nopad,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"), py::arg("c") = std::nullopt,
-          py::kw_only(), py::arg("d_ptrs") = std::nullopt,
+          py::kw_only(), py::arg("d_ptrs") = std::nullopt, py::arg("overwrite") = false,
           "Accumulate unpadded K-grouped BF16 inputs into FP32 D or BF16 D on M890. "
           "grouped_layout is a contiguous device int32 tensor of exclusive group ends. "
           "C may alias D exactly. BF16 D requires M/N multiples of 64. Omit C for BF16 overwrite. "
-          "For separate gradients, pass device int64 d_ptrs and a matching descriptor D. BF16 c=d adds in place. "
+          "For separate gradients, pass device int64 d_ptrs and a matching descriptor D. BF16 c=d adds in place. FP32 overwrite=True skips reading old gradients. "
           "The caller owns the disjoint, aligned destinations and keeps them alive through execution.");
     m.def("m_grouped_bf16_gemm_nt_contiguous", &m_grouped_bf16_gemm_nt_contiguous, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("m_indices"), py::arg("compiled_dims") = "nk",
@@ -2299,8 +2271,11 @@ static void register_apis(pybind11::module_& m) {
           py::arg("rhs"), py::arg("out"), py::arg("masked_m"), py::arg("expected_m"), py::arg("compiled_dims") = "nk",
           py::arg("max_block_n") = 256, py::arg("enable_sbo_overlap") = false, py::arg("signal") = std::nullopt,
           py::arg("configs") = std::nullopt);
-    m.def("m_grouped_bf16_gemm_nn_nopad", &m_grouped_bf16_gemm_nn_nopad, py::arg("dy"),
+    m.def("m_grouped_bf16_gemm_nn_nopad", &grouped_bf16_expert_projection<false>, py::arg("dy"),
           py::arg("weight_ptrs"), py::arg("dx"), py::arg("ends"));
+    m.def("m_grouped_bf16_gemm_nt_nopad", &grouped_bf16_expert_projection<true>, py::arg("lhs"), py::kw_only(),
+          py::arg("weight_ptrs"), py::arg("out"), py::arg("ends"),
+          "BF16 forward with one [N,K] weight address per expert and exclusive row ends.");
     m.def("m_grouped_bf16_gemm_nt_nopad", &m_grouped_bf16_gemm_nt_nopad, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("m_indices"), py::arg("m_rows") = std::nullopt,
           py::arg("compiled_dims") = "nk", py::arg("use_psum_layout") = false,

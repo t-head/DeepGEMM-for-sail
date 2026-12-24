@@ -283,7 +283,23 @@ panel in shared memory. The general compact path skips fully empty MMA
 fragments. The tuned virtual-tail path keeps the padded MMA sequence and uses
 zero operands in registers for a fully empty panel.
 
-**Input gradients with separate weights (M890).** For contiguous BF16
+**Forward and input gradients with separate weights (M890).** Store one contiguous
+BF16 `[out_features, in_features]` matrix per expert. Reuse the same device
+pointer table for both calls, including experts with zero rows.
+
+```python
+weight_ptrs = torch.tensor([w.data_ptr() for w in weights], device=x.device, dtype=torch.int64)
+ends = counts.cumsum(0, dtype=torch.int32)
+deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=weight_ptrs, out=y, ends=ends)
+deep_gemm.m_grouped_bf16_gemm_nn_nopad(dy, weight_ptrs, dx, ends)
+```
+
+Use the keyword `weight_ptrs` for forward. Positional `rhs` keeps the packed
+NT interface. The forward kernel computes `y_g = x_g @ weight_g.T` without
+materializing a stacked or transposed weight. Both calls require input width
+divisible by 64 and at least 192, and output width divisible by 128.
+
+**Input gradients.** For contiguous BF16
 `dy [T,K]` and `dx [T,N]`, use `m_grouped_bf16_gemm_nn_nopad(dy, weight_ptrs, dx, ends)`.
 Each expert weight is a contiguous BF16 matrix `[K,N]` in its original
 linear-layer layout. The device int64 vector contains one address per expert.
@@ -304,6 +320,7 @@ the same device. Use a positive expert count `G` and positive feature widths
 | Packed FP32 | FP32 `d` and required FP32 `c` | `d[g] = c[g] + update` | Copies `c[g]` into `d[g]` or preserves it in place |
 | BF16 overwrite | BF16 `d`, omit `c` or pass `c=None` | `d[g] = update.to(torch.bfloat16)` | Writes zeros |
 | BF16 accumulation | BF16 `d`, BF16 `c` | `d[g] = c[g] + update.bfloat16()` | Copies or preserves `c[g]` |
+| Separate FP32 overwrite | FP32 descriptor `d`, `d_ptrs`, `overwrite=True`, omit `c` | Writes the FP32 update directly | Writes zeros |
 | Separate FP32 buffers | FP32 descriptor `d`, keyword-only `d_ptrs`, `c=None` | `grad[g] += update` at the address in `d_ptrs[g]` | Preserves the existing gradient |
 
 The destination or descriptor `d` has shape `[G, M, N]` and must not be a
@@ -334,19 +351,25 @@ The descriptor supplies only the shape, device and dtype. Empty experts
 preserve their gradients on addition and receive zeros on overwrite.
 Keep buffers and the address table alive through all launches and graph replays.
 
-**Separate FP32 buffers.** Supply one initialized, contiguous row-major
+**Separate FP32 buffers.** Supply one contiguous row-major
 FP32 tensor `[M, N]` per expert. Each buffer must be 128-byte aligned and
 disjoint from all other buffers, the operands, the expert ends, and the
 pointer table. Here `d` supplies the shape `[G, M, N]` and FP32 dtype.
 An expanded view of the first gradient suffices. The kernel reads and
-updates the destinations listed in `d_ptrs` directly.
+updates the destinations listed in `d_ptrs` directly by default. Pass
+`overwrite=True` for a fresh FP32 gradient without reading previous values.
+This flag is specific to separate FP32 outputs. For BF16 use the existing
+`c` argument as described above.
 
 ```python
 # main_grads holds one FP32 gradient tensor per expert in routing order.
 descriptor = main_grads[0].expand(len(main_grads), dy.shape[1], x.shape[1])
 d_ptrs = torch.tensor([grad.data_ptr() for grad in main_grads],
                       dtype=torch.int64, device=dy.device)
-wgrad(dy, x, descriptor, ends, d_ptrs=d_ptrs)
+# Replace stale values, including gradients for experts with no tokens.
+wgrad(dy, x, descriptor, ends, d_ptrs=d_ptrs, overwrite=True)
+# Add the following microbatch to the same FP32 expert gradients.
+wgrad(next_dy, next_x, descriptor, next_ends, d_ptrs=d_ptrs)
 ```
 
 The binding checks that `d_ptrs` is a contiguous device int64 vector of
@@ -355,6 +378,13 @@ all referenced buffers alive until the last GPU operation completes,
 including graph replays. Refresh the addresses when buffers move. For a
 captured graph, update the table in place before replay so its address stays
 stable.
+
+On M890P (SDK 2.2), direct FP32 overwrite reduced the sum of the median
+latencies on eight routed FC1/FC2 captures from 15.13 to 13.90 ms compared
+with clearing the buffers and then accumulating. The check used 16 timing
+samples of 16 calls each. Validation also covered empty experts, nonzero
+destinations, graph replay and BF16 forward/input gradients with shared
+expert addresses. These are kernel measurements.
 
 With `PPU_LIB_SHOW_PARAMS=1`, an eager launch with a contiguous destination
 on the configured dump device emits a `KGroupedNopad` case with expert

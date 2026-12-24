@@ -39,7 +39,7 @@ struct WgradPairLaneLayout {
 };
 
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, bool Accumulate, bool Indirect,
-          PackedWgradRows Route = PackedWgradRows::Any, bool AddBF16 = false>
+          PackedWgradRows Route = PackedWgradRows::Any, bool AddBF16 = false, bool OverwriteFP32 = false>
 struct WgradKernel {
   static constexpr int WM = 64, WN = 64;
   static constexpr int kWarpsM = BLOCK_M / WM, kWarpsN = BLOCK_N / WN;
@@ -162,7 +162,7 @@ struct WgradKernel {
       D = static_cast<float*>(p.c_ptr) + int64_t(e) * p.shape_m * p.shape_n;
     #pragma unroll
     for (int slot = 0; slot < 2; ++slot) {
-      if (warp_id == 0) load_old_chunk(p, smem, D, m0, n0, slot);
+      if (!OverwriteFP32 && warp_id == 0) load_old_chunk(p, smem, D, m0, n0, slot);
       cutlass::arch::cp_async_fence();
     }
     #pragma unroll
@@ -194,15 +194,17 @@ struct WgradKernel {
           float4 x = L::odd(lane) ? make_float4(peer0, peer1, local0, local1)
                                    : make_float4(local0, local1, peer0, peer1);
           const int r = L::row(lane, h), c = L::col(lane, j);
-          const float4 o = *reinterpret_cast<float4 const*>(old + r * BLOCK_N + c);
-          x.x += o.x; x.y += o.y; x.z += o.z; x.w += o.w;
+          if constexpr (!OverwriteFP32) {
+            const float4 o = *reinterpret_cast<float4 const*>(old + r * BLOCK_N + c);
+            x.x += o.x; x.y += o.y; x.z += o.z; x.w += o.w;
+          }
           const int gr = m0 + warp_row * WM + i * 16 + r;
           const int gc = n0 + warp_col * WN + c;
           __stcs(reinterpret_cast<float4*>(D + int64_t(gr) * p.shape_n + gc), x);
         }
       }
       __syncthreads(); // Every old-stage reader finishes before this slot is reused.
-      if (warp_id == 0 && i + 2 < kMM) load_old_chunk(p, smem, D, m0, n0, i + 2);
+      if (!OverwriteFP32 && warp_id == 0 && i + 2 < kMM) load_old_chunk(p, smem, D, m0, n0, i + 2);
       cutlass::arch::cp_async_fence();
     }
     cutlass::arch::cp_async_wait<0>();
@@ -322,7 +324,13 @@ struct WgradKernel {
         return;
       }
       if (begin == end) {
-        if constexpr (AddBF16) {
+        if constexpr (OverwriteFP32) {
+          auto* gradient = static_cast<float* const*>(p.source_c_ptr)[expert];
+          for (int i = threadIdx.x; i < BLOCK_M * BLOCK_N / 4; i += kThreads) {
+            const int64_t off = int64_t(m0 + i * 4 / BLOCK_N) * p.shape_n + n0 + i * 4 % BLOCK_N;
+            __stcs(reinterpret_cast<float4*>(gradient + off), make_float4(0, 0, 0, 0));
+          }
+        } else if constexpr (AddBF16) {
           if (!Indirect && p.source_c_ptr != p.c_ptr) {
             const int64_t base = int64_t(expert) * p.shape_m * p.shape_n;
             auto* dst = static_cast<bf16w*>(p.c_ptr) + base;

@@ -6,14 +6,14 @@ namespace deep_gemm {
 
 // Each expert owns [floor(start/256)+g, floor(end/256)+g+1) tile IDs.
 // This leaves at most one unused tile per expert and needs no host routing read.
-template <bool AlignedN>
-__device__ __forceinline__ void expert_dgrad_tile(const cutlass::bfloat16_t* dy, const int64_t* weights,
+template <bool AlignedN, bool TransposeWeight>
+__device__ __forceinline__ void expert_projection_tile(const cutlass::bfloat16_t* dy, const int64_t* weights,
                                                  cutlass::bfloat16_t* dx, const int* ends,
                                                  int groups, int m, int n, int k, char* shared) {
     using Tag = cutlass::platform::integral_constant<GemmType, GemmType::Normal>;
-    // B is the original [K,N] expert weight, with N contiguous.
+    // Forward reads [N,K] and input gradients read [K,N] from the same weight.
     using Kernel = BF16GemmCuteFreeKernel<256, 256, 64, 64, 64, 64, 3, true, false, AlignedN, true,
-                                          Tag, cutlass::bfloat16_t, 1, true, false, false, false, true>;
+                                          Tag, cutlass::bfloat16_t, 1, true, false, false, false, !TransposeWeight>;
     const int tile = blockIdx.x;
     int lo = 0, hi = groups;
     while (lo < hi) {
@@ -34,22 +34,24 @@ __device__ __forceinline__ void expert_dgrad_tile(const cutlass::bfloat16_t* dy,
     if (row >= end - start) return;
     const int col = blockIdx.y * 256;
     const auto* weight = reinterpret_cast<const cutlass::bfloat16_t*>(weights[lo]);
+    const int ldb = TransposeWeight ? k : n;
     typename Kernel::Params p{dy + int64_t(start) * k, weight, dx + int64_t(start) * n,
-                              end - start, n, k, k, n, n, {}};
-    typename Kernel::Mainloop::Params inputs{p.ptr_A, p.ptr_B, p.M, n, k, k, n};
+                              end - start, n, k, k, ldb, n, {}};
+    typename Kernel::Mainloop::Params inputs{p.ptr_A, p.ptr_B, p.M, n, k, k, ldb};
     const int warp = threadIdx.x / 32;
     typename Kernel::Accumulator acc = {};
     Kernel::Mainloop::run(inputs, shared, warp, warp / 4, warp % 4, 0, row, col, acc);
     Kernel::finish_tile(p, nullptr, shared, row, col, warp / 4, warp % 4, 0, threadIdx.x % 32, acc);
 }
 
-__device__ __forceinline__ void run_expert_dgrad(const cutlass::bfloat16_t* dy, const int64_t* weights,
+template <bool TransposeWeight>
+__device__ __forceinline__ void run_expert_projection(const cutlass::bfloat16_t* dy, const int64_t* weights,
                                                  cutlass::bfloat16_t* dx, const int* ends,
                                                  int groups, int m, int n, int k, char* shared) {
     if (n % 256 == 0)
-        expert_dgrad_tile<true>(dy, weights, dx, ends, groups, m, n, k, shared);
+        expert_projection_tile<true, TransposeWeight>(dy, weights, dx, ends, groups, m, n, k, shared);
     else
-        expert_dgrad_tile<false>(dy, weights, dx, ends, groups, m, n, k, shared);
+        expert_projection_tile<false, TransposeWeight>(dy, weights, dx, ends, groups, m, n, k, shared);
 }
 
 }  // namespace deep_gemm

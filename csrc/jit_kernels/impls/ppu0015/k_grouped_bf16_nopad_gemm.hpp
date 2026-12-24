@@ -22,16 +22,16 @@
 
 namespace deep_gemm {
 
-enum class KGroupedNopadMode { DefaultFP32, BF16Overwrite, BF16Accumulate, PackedFP32, IndirectFP32,
+enum class KGroupedNopadMode { DefaultFP32, BF16Overwrite, BF16Accumulate, PackedFP32, IndirectFP32, IndirectFP32Overwrite,
                                IndirectBF16Overwrite, IndirectBF16Accumulate };
 
 static bool is_indirect_wgrad(KGroupedNopadMode mode) {
-    return mode == KGroupedNopadMode::IndirectFP32 || mode == KGroupedNopadMode::IndirectBF16Overwrite ||
+    return mode == KGroupedNopadMode::IndirectFP32 || mode == KGroupedNopadMode::IndirectFP32Overwrite || mode == KGroupedNopadMode::IndirectBF16Overwrite ||
            mode == KGroupedNopadMode::IndirectBF16Accumulate;
 }
 
 static bool is_fp32_wgrad(KGroupedNopadMode mode) {
-    return mode == KGroupedNopadMode::PackedFP32 || mode == KGroupedNopadMode::IndirectFP32 ||
+    return mode == KGroupedNopadMode::PackedFP32 || mode == KGroupedNopadMode::IndirectFP32 || mode == KGroupedNopadMode::IndirectFP32Overwrite ||
            mode == KGroupedNopadMode::DefaultFP32;
 }
 
@@ -81,7 +81,7 @@ public:
         if (l.mode != KGroupedNopadMode::DefaultFP32) {
             return includes + fmt::format(R"(
 using Kernel = deep_gemm::k_grouped_nopad_wgrad::WgradKernel<{}, {}, {}, {}, {}, {},
-    static_cast<deep_gemm::PackedWgradRows>({}), {}>;
+    static_cast<deep_gemm::PackedWgradRows>({}), {}, {}>;
 extern "C" __launch_bounds__(Kernel::kThreads, {})
 __global__ void {}(const deep_gemm::KGroupedNopadGemmArgs args) {{
     extern __shared__ char shared[];
@@ -92,6 +92,7 @@ __global__ void {}(const deep_gemm::KGroupedNopadGemmArgs args) {{
                 is_indirect_wgrad(l.mode) ? "true" : "false",
                 static_cast<int>(l.rows), l.mode == KGroupedNopadMode::BF16Accumulate ||
                     l.mode == KGroupedNopadMode::IndirectBF16Accumulate ? "true" : "false",
+                l.mode == KGroupedNopadMode::IndirectFP32Overwrite ? "true" : "false",
                 l.ctas_per_cu, kWgradKernelName);
         }
         return includes + fmt::format(R"(
@@ -212,7 +213,7 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
             }
         };
         const bool packed = mode == KGroupedNopadMode::PackedFP32;
-        const auto tile = select_k_grouped_nopad_wgrad_tile(m, n, mode == KGroupedNopadMode::IndirectFP32, packed);
+        const auto tile = select_k_grouped_nopad_wgrad_tile(m, n, indirect && is_fp32_wgrad(mode), packed);
         if (packed && n == 640 && is_ppu1v5_device()) {
             // Capacity may exceed the live rows. The GPU selects one kernel without a host sync.
             launch_wgrad({256, 256, 64, 3, 1}, PackedWgradRows::Long);
