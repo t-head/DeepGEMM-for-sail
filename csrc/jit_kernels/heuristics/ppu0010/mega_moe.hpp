@@ -258,9 +258,11 @@ static MegaMoEL2Config get_l2_config(
             std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
                 stages, bm, bn, wm, wn, bk, n, false, false))};
     } else if (n == 5120 && k == 1152 &&
-        num_experts_per_rank >= get_env<int>("DG_MEGAMOE_L2_PIPELINE_MIN_EXPERTS", 14) &&
+        num_experts_per_rank >= get_env<int>("DG_MEGAMOE_L2_PIPELINE_MIN_EXPERTS", 7) &&
         config.block_n == 256 &&
-        ((expected_m > 0 && expected_m <= 64) || (expected_m >= 96 && expected_m <= 160))) {
+        ((expected_m > 0 && expected_m <= 64) ||
+         (expected_m >= 96 && expected_m <= 160 &&
+          get_env<int>("DG_MEGAMOE_L2_PIPELINE_BIG_M", 1) != 0))) {
         const auto t = expected_m <= 64 ? CopyTile{64, 256, 64, 32, 64, 4}
                                         : CopyTile{256, 256, 128, 64, 64, 3};
         const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
