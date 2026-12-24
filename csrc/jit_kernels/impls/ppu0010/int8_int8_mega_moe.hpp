@@ -397,11 +397,9 @@ static auto make_packed_stride(int m, int n) {
 }
 
 static LaunchArgs make_launch_args(const mega::MegaMoEPhaseConfig& config, bool scatter) {
-    const int smem = config.num_stages * (config.block_m + config.block_n) * config.block_k;
-    const int epilogue = scatter
-        ? 2 * (config.block_m / config.warp_m) * 16 * config.block_n * int(sizeof(float)) : 0;
+    const int smem = scatter ? config.smem_size : config.num_stages * (config.block_m + config.block_n) * config.block_k;
     return {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32),
-            std::max(smem, epilogue)};
+            smem};
 }
 
 template <int Ranks>
