@@ -370,18 +370,36 @@ static double fp4_decode_avg_m(int groups, int topk, int tokens) {
     if (tokens <= 0 || topk <= 0 || groups <= 0) return 0.0;
     return static_cast<double>(int64_t(tokens) * topk) / groups;
 }
+// Optional density-gated BM=128 decode window. Disabled by default so the
+// existing BM<=64 policy is unchanged unless explicitly enabled.
+static bool fp4_decode_bm128_selected(int groups, int topk, int tokens) {
+    if (get_env<int>("DG_MEGAMOE_FP4_DECODE_BM128", 0) == 0)
+        return false;
+    if (groups <= 0 || topk <= 0 || tokens <= 0) return false;
+    const double avg_m = fp4_decode_avg_m(groups, topk, tokens);
+    const int min_avg_m = get_env<int>("DG_MEGAMOE_FP4_DECODE_BM128_MIN_AVG_M", 45);
+    const int max_avg_m = get_env<int>("DG_MEGAMOE_FP4_DECODE_BM128_MAX_AVG_M", 130);
+    return avg_m >= min_avg_m && avg_m <= max_avg_m;
+}
 static int fp4_decode_bm(int groups, int topk, int tokens, bool prefer_non_staged = false) {
     const int forced = get_env<int>("DG_MEGAMOE_FP4_DECODE_BM", 0);
     if (forced > 0) return forced;
     if (prefer_non_staged)
         return fp4_decode_avg_m(groups, topk, tokens) > 32.0 ? 128 : 64;
+    if (fp4_decode_bm128_selected(groups, topk, tokens))
+        return 128;
     return 64;
 }
 static bool fp4_decode_avg_m_supported(const MegaMoEConfig& config, int groups, int topk, int tokens) {
     const int bm = fp4_decode_bm(groups, topk, tokens);
-    if (bm > 64) return true;
+    if (groups <= 0 || topk <= 0 || tokens <= 0) return true;
+    if (bm > 64) {
+        const int max_avg_m = get_env<int>("DG_MEGAMOE_FP4_DECODE_BM128_MAX_AVG_M", 130);
+        if (max_avg_m <= 0) return true;
+        return fp4_decode_expected_m_per_expert(tokens, topk, groups) <= max_avg_m;
+    }
     const int max_avg_m = get_fp4_decode_max_avg_m();
-    if (max_avg_m <= 0 || groups <= 0 || topk <= 0 || tokens <= 0) return true;
+    if (max_avg_m <= 0) return true;
     return fp4_decode_expected_m_per_expert(tokens, topk, groups) <= max_avg_m;
 }
 static bool supports_fp4_decode(const MegaMoEConfig& config, int hidden, int intermediate,
