@@ -191,7 +191,7 @@ template <uint32_t SHAPE_N_, uint32_t SHAPE_K_,
           MegaMoEPhaseKind Stage, uint32_t kNumRanks_,
           uint32_t kNumCopyBlocks_ = 0, uint32_t kKTilesPerFlag_ = 0,
           uint32_t kNumTopK_ = 1,
-          uint32_t kGroupSpan = 2>
+          uint32_t kGroupSpan = 2, bool kDirectGemm1Waves = false, bool kBalanceScatterTail = false>
 struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
     static constexpr uint32_t SHAPE_N = SHAPE_N_;
     static constexpr uint32_t SHAPE_K = SHAPE_K_;
@@ -264,14 +264,26 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
                                         uint32_t* ticket_storage = nullptr) {
         uint32_t next_block_idx;
         if constexpr (kIsFusedDispatch && kNumCopyBlocks > 0) {
-            // Finish the previous tile before reusing GEMM shared storage for a ticket.
-            __syncthreads();
-            const MegaMoEWorkQueue queue{
-                reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
-            queue.claim(threadIdx.x);
-            __syncthreads();
-            next_block_idx = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
-            __syncthreads();
+            // Compute CTAs take complete waves directly; the shared queue
+            // retains the copy CTAs' share and the incomplete final wave.
+            const uint32_t workers = gridDim.x - kNumCopyBlocks;
+            const uint32_t waves = kDirectGemm1Waves ? num_blocks / gridDim.x : 0;
+            if (blockIdx.x >= kNumCopyBlocks && uint32_t(current_iter) < waves) {
+                __syncthreads();
+                next_block_idx = current_iter++ * workers + blockIdx.x - kNumCopyBlocks;
+            } else {
+                __syncthreads();
+                const MegaMoEWorkQueue queue{
+                    reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
+                queue.claim(threadIdx.x);
+                __syncthreads();
+                next_block_idx = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
+                next_block_idx += waves * workers;
+                __syncthreads();
+            }
+            if constexpr (kDirectGemm1Waves) {
+                if (next_block_idx >= num_blocks) return false;
+            }
         } else {
             next_block_idx = current_iter++ * gridDim.x + blockIdx.x;
         }
@@ -283,7 +295,8 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
                 return false;
             }
         } else {
-            return fetch_scatter_work<kGroupSpan>(*this, next_block_idx, m_block_idx, n_block_idx);
+            return fetch_scatter_work<kGroupSpan, kBalanceScatterTail>(
+                *this, next_block_idx, m_block_idx, n_block_idx);
         }
         return true;
     }

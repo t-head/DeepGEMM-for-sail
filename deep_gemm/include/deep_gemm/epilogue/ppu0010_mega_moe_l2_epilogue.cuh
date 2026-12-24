@@ -43,7 +43,8 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    int kScatterWaitKiB = 0>
+    int kScatterWaitKiB = 0,
+    int kPipelineSlots_ = scatter_pipeline::num_slots(false)>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -57,12 +58,12 @@ public:
     using ElementCompute = typename ThreadEpilogueOp::ElementCompute;
     static constexpr int kWorldSize_ = kWorldSize;
     static constexpr bool kWarpPipeline = kWarpPipeline_;
-    static constexpr int kPipelineSlots = 3;
+    static constexpr int kPipelineSlots = kPipelineSlots_;
     static constexpr int kReadyBarrier = 4;
     static constexpr int kFreeBarrier = kReadyBarrier + kPipelineSlots;
     using SharedElement = std::conditional_t<kWarpPipeline, ElementD, ElementAccumulator>;
     static_assert(!kWarpPipeline ||
-                  (cute::size<0>(SmemLayout{}) == 32 && cute::size<1>(SmemLayout{}) == 256),
+                  (cute::size<0>(SmemLayout{}) == scatter_pipeline::kRowsPerSlot && cute::size<1>(SmemLayout{}) == 256),
                   "warp pipeline uses complete 32x256 BF16 subtiles");
 
     struct SharedStorage {

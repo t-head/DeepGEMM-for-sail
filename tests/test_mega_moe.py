@@ -98,7 +98,7 @@ CASES = (
     MegaMoECase("deepseek_v4_pro", 7168, 3072, 384, 6, 8192, tokens=MODEL_TOKENS, clamp=10.0, worlds=(8,)),
     MegaMoECase("deepseek_v4_flash", 4096, 2048, 256, 6, 4096, tokens=MODEL_TOKENS, clamp=10.0, worlds=(4,)),
     MegaMoECase("deepseek_v41_flash", 5120, 2304, 384, 6, 4096,
-                tokens=MODEL_TOKENS, clamp=10.0, worlds=(8, 16)),
+                tokens=MODEL_TOKENS, clamp=10.0, worlds=(4, 8, 16, 32)),
     MegaMoECase("glm52", 6144, 2048, 256, 8, 4096, tokens=MODEL_TOKENS, worlds=(8,)),
     MegaMoECase("kimi_k3", 3584, 3072, 896, 16, 4096, tokens=MODEL_TOKENS, activation="situ", worlds=(8, 16),
                 situ_beta=4., situ_linear_beta=25.),
