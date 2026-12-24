@@ -2116,11 +2116,11 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
                "l"((uint64_t)(4 * H * 2)), "l"((uint64_t)(H * 2)),
                "r"(k_col), "r"(0), "r"(0), "r"(ASwizzle));
     };
-    auto load_x = [&](int k_col) {
+    auto load_input = [&](void* dest, const __ppu_bfloat16* src, int k_col) {
         asm volatile(
             "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b16"
             "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
-            :: "r"((void*)storage.x_scratch), "l"(x_tile_ptr),
+            :: "r"(dest), "l"(src),
                "r"(H), "r"(rem_rows), "r"(1), "r"(K), "r"(M), "r"(1),
                "l"((uint64_t)(H * 2)), "l"(uint64_t(H) * 2 * uint64_t(rem_rows)),
                "r"(k_col), "r"(0), "r"(0), "r"(ASwizzle));
@@ -2138,8 +2138,14 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
     // Prologue: launch initial bulk AIU loads from tid==32 (warp 1 queue) overlapped with packing TC-Mix coefficients.
     if (int(threadIdx.x) == 32) {
         load_res_all(begin * K);
-        load_x(begin * K);
+        load_input(storage.x_scratch, x_tile_ptr, begin * K);
+#ifdef DG_MHC_SHARED_ADD
+        // Reuse the first weight slot until all warps finish the shared add.
+        static_assert(sizeof(storage.weights[0]) >= M * K * sizeof(__ppu_bfloat16));
+        load_input(storage.weights[0], a.shared_expert + int64_t(row_base) * H, begin * K);
+#else
         load_b_pair(storage.weights[0], begin * K);
+#endif
     }
     if ((int(threadIdx.x) >> 5) == 1) cute::cp_async_fence();
 
@@ -2186,14 +2192,11 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
         {
             #pragma unroll
             for (int iter = 0; iter < 2; ++iter) {
-                const int vec_idx = tid + iter * Threads;
+                const int vec_idx = warp * 64 + lane + iter * 32;
                 const int r = vec_idx >> 3;
                 const int g = vec_idx & 7;
-                const int tok = mb * M + r;
-                const uint4 sh_v = (!TailRows || tok < tokens)
-                    ? *reinterpret_cast<const uint4*>(a.shared_expert + int64_t(tok) * H + kb * K + g * 8)
-                    : make_uint4(0, 0, 0, 0);
                 const uint32_t smem_off = uint32_t(r * K + ((g ^ (r & 7)) * 8)) * 2u;
+                const uint4 sh_v = ld_smem_v4(smem_u32(storage.weights[0]) + smem_off);
                 uint4 x_v = ld_smem_v4(smem_u32(storage.x_scratch) + smem_off);
                 auto* xp = reinterpret_cast<__ppu_bfloat162*>(&x_v);
                 const auto* sp = reinterpret_cast<const __ppu_bfloat162*>(&sh_v);
@@ -2203,6 +2206,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
                 cutlass::arch::shared_store<16>(smem_u32(storage.x_scratch) + smem_off, &x_v);
             }
             __syncthreads();
+            if (tid == 0) load_b_pair(storage.weights[0], kb * K);
         }
 #endif
         if (tid == 0) load_b_pair(storage.weights[1], H + kb * K);
@@ -2320,6 +2324,9 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
                 }
             }
         }
+#ifdef DG_MHC_SHARED_ADD
+        if (warp == 0) cute::cp_async_wait<0>();
+#endif
         __syncthreads();
 
         // Stage 2: 2 M-warps x 2 K-warps (2 ki steps/warp) with next-tile bulk AIU prefetch overlapped with route 3.
@@ -2378,8 +2385,12 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
                     } else if (kb + 1 < end) {
                         if (tid == 32) {
                             load_res_all((kb + 1) * K);
-                            load_x((kb + 1) * K);
+                            load_input(storage.x_scratch, x_tile_ptr, (kb + 1) * K);
+#ifdef DG_MHC_SHARED_ADD
+                            load_input(storage.weights[0], a.shared_expert + int64_t(row_base) * H, (kb + 1) * K);
+#else
                             load_b_pair(storage.weights[0], (kb + 1) * K);
+#endif
                         }
                         if (warp == 1) cute::cp_async_fence();
                     }
