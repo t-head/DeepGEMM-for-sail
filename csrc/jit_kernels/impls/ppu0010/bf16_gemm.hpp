@@ -866,6 +866,16 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                     }
                 }
+                // Split each K stage in two without increasing the input
+                // footprint for a single CTA row with no reuse across M.
+                if (!limited && bm == 192 && bn == 96 && bk == 128 && warp_k == bk &&
+                    wm == 48 && wn == 48 && nst == 3 && m > 128 && m <= bm &&
+                    n > (num_sms / 2) * bn && n % 8 == 0 && k >= 2048 && k % 128 == 0 &&
+                    n <= num_sms * bn) {
+                    bk = warp_k = 64;
+                    nst = 6;
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                }
                 // Exchange K depth for a wider tile and deeper pipeline at
                 // equal shared memory cost when a third of waves disappear.
                 if (!limited && bm == 192 && bn == 128 && bk == 128 && wm == 48 &&
