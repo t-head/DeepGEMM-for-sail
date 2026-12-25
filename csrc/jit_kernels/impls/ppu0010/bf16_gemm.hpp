@@ -1088,6 +1088,10 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         } else if (waves(192, 320) <= budget) {
                             bm = 192;
                             bn = 320;
+                        } else if (5 * waves(320, 256) <= 4 * budget) {
+                            // Amortize B loads over 25% more rows without
+                            // increasing the per-wave work times wave count.
+                            bm = 320;
                         }
                     }
                     wm = bm / 4;
