@@ -847,6 +847,24 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         wn = 48;
                         ns = std::min<int64_t>(num_sms, rows * ceil_div<int64_t>(n, bn));
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    } else {
+                        // Widen one dimension by 25% only if at least a quarter
+                        // of the waves disappear, covering the larger CTA cost.
+                        const auto cols = ceil_div<int64_t>(n, bn);
+                        const auto wide_n = waves(320);
+                        const auto wide_m = ceil_div<int64_t>(ceil_div<int64_t>(m, 320) * cols, num_sms);
+                        if (4 * std::min(wide_n, wide_m) <= 3 * waves(bn)) {
+                            if (wide_n <= wide_m) {
+                                bn = 320;
+                                wn = 80;
+                            } else {
+                                bm = 320;
+                                wm = 80;
+                            }
+                            ns = std::min<int64_t>(num_sms, ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn));
+                            nst = 3;
+                            sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                        }
                     }
                 }
             }
