@@ -2313,7 +2313,8 @@ def _check_wgrad_invalid_output_modes():
 
 
 def _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n):
-    counts = [0, 3, 65, 0]
+    # Cross a full pipeline rotation and a partial K tile after an empty expert.
+    counts = [0, 3, 65, 0, 257]
     a = torch.randint(-2, 3, (sum(counts), m), device="cuda").bfloat16()
     b = torch.randint(-2, 3, (sum(counts), n), device="cuda").bfloat16()
     storage = [
