@@ -282,7 +282,9 @@ Trailing capacity is ignored. Repeated ends indicate empty experts.
 On PPU1.5, forward, input gradients and weight gradients share the dense BF16
 mainloop. For weight gradients the scheduler passes each expert's slice of
 `a` and `b` to the mainloop with `K = end - begin`. Empty experts bypass
-the reduction and follow the output rules below.
+the reduction and follow the output rules below. Packed and per-expert
+weight gradients use the same CUTLASS no-pad reduction. The epilogue selects
+the destination address, output precision and overwrite or addition.
 
 The AIU bounds its reads by each expert's end and zero-fills a partial
 panel in shared memory. The general compact path skips fully empty MMA

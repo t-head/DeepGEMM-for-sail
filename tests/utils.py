@@ -2419,6 +2419,19 @@ def _check_wgrad_fp32_tall_projection_accumulation(indirect):
             update(a[:operand_capacity], b[:operand_capacity])
         torch.testing.assert_close(out.flip(0) if indirect else out, expected, rtol=0, atol=0)
 
+    # Check the last 128 columns with the four-stage tile and spare capacity.
+    bf16 = torch.empty_like(out, dtype=torch.bfloat16)
+    destinations = {}
+    if indirect:
+        addresses = [item.data_ptr() for item in reversed(bf16.unbind(0))]
+        destinations = dict(d_ptrs=torch.tensor(addresses, device=a.device, dtype=torch.int64))
+    tokens = torch.tensor(counts, device=a.device, dtype=torch.float32).view(-1, 1, 1)
+    for add in (False, True):
+        bf16.fill_(1)
+        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, bf16, ends, c=bf16 if add else None, **destinations)
+        result = bf16.flip(0) if indirect else bf16
+        torch.testing.assert_close(result, (tokens + int(add)).expand_as(result).bfloat16(), rtol=0, atol=0)
+
     a.fill_(1)
     b.fill_(1)
     b[:, 512:].fill_(2)

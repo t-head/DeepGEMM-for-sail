@@ -16,8 +16,8 @@ inline bool use_k_grouped_nopad_packed_wgrad(int m, int n, int groups, int k_cap
            groups >= 16 && k_capacity >= int64_t{kPackedWgradMinRowsPerExpert} * groups;
 }
 
-inline KGroupedNopadWgradTile select_k_grouped_nopad_wgrad_tile(int m, int n, bool indirect, bool packed_accumulate) {
-    if (packed_accumulate)
+inline KGroupedNopadWgradTile select_k_grouped_nopad_wgrad_tile(int m, int n, bool indirect, bool tall) {
+    if (tall)
         return {256, 128, 32, 4, 2};
     if (indirect) {
         if (m % 256 == 0 && n % 256 == 0)

@@ -5,8 +5,6 @@
 #include <cutlass/bfloat16.h>
 #include <cutlass/arch/memory_ppu.h>
 #include <deep_gemm/common/k_grouped_bf16_nopad_args.cuh>
-#include <deep_gemm/scheduler/k_grouped_nopad_scheduler.cuh>
-#include <deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh>
 
 namespace deep_gemm::k_grouped_nopad_wgrad {
 
@@ -28,19 +26,13 @@ struct WgradPairLaneLayout {
 
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K, int STAGES, bool Accumulate, bool Indirect,
           PackedWgradRows Route = PackedWgradRows::Any, bool AddBF16 = false, bool OverwriteFP32 = false>
-struct WgradKernel {
+struct WgradEpilogue {
+  static constexpr bool kSupportsTail = Accumulate && !OverwriteFP32 && Route == PackedWgradRows::Long;
   static constexpr int WM = 64, WN = 64;
-  // dY [rows, M] and X [rows, N] both have unit stride in the output
-  // dimension. The shared dense mainloop transposes both fragments on load.
-  using Tag = cutlass::platform::integral_constant<GemmType, GemmType::Normal>;
-  using Kernel = BF16GemmCuteFreeKernel<BLOCK_M, BLOCK_N, BLOCK_K, WM, WN, BLOCK_K, STAGES,
-                                        true, false, true, true, Tag, bf16w,
-                                        1, true, false, false, /*AMajorM=*/true, /*BMajorN=*/true>;
-  using Loop = typename Kernel::Mainloop;
-  static constexpr int kWarpsM = Kernel::kWarpsM, kWarpsN = Kernel::kWarpsN;
-  static constexpr int kThreads = Kernel::kThreads;
-  static constexpr int kMM = Kernel::kMmasPerWarpM, kMN = Kernel::kMmasPerWarpN;
-  static constexpr int kRingBytes = Kernel::SharedStorageSize;
+  static constexpr int kWarpsM = BLOCK_M / WM, kWarpsN = BLOCK_N / WN;
+  static constexpr int kThreads = 32 * kWarpsM * kWarpsN;
+  static constexpr int kMM = WM / 16, kMN = WN / 16;
+  static constexpr int kRingBytes = STAGES * (BLOCK_M + BLOCK_N) * BLOCK_K * sizeof(bf16w);
   static constexpr int kStageRow = WN + 8;                                   // padded fp32 row (conflict-free)
   static constexpr int kStageWarpBytes = 8 * kStageRow * 4;                  // 8 rows per chunk per warp
   static constexpr int kStageOff = (kRingBytes + 1023) / 1024 * 1024;
@@ -109,7 +101,7 @@ struct WgradKernel {
     const uint64_t stride_w = uint64_t(p.shape_n) * 4, stride_n = stride_w * p.shape_m;
     #pragma unroll
     for (int wr = 0; wr < kWarpsM; ++wr) {
-      uint32_t shared = deep_gemm::arch::smem_ptr_to_uint(dst + wr * Rows * BLOCK_N);
+      uint32_t shared = static_cast<uint32_t>(__cvta_generic_to_shared(dst + wr * Rows * BLOCK_N));
       asm volatile(
         "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b32 "
         "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
@@ -198,64 +190,53 @@ struct WgradKernel {
     }
   }
 
-  static __device__ __forceinline__ void run(KGroupedNopadGemmArgs const& p, char* smem) {
+  static __device__ __forceinline__ bool active(KGroupedNopadGemmArgs const& p) {
     if constexpr (Route != PackedWgradRows::Any) {
       const auto rows = __ldg(p.grouped_layout + p.num_groups - 1);
       const bool long_reduction = rows >= int64_t{kPackedWgradMinRowsPerExpert} * p.num_groups;
-      if (long_reduction != (Route == PackedWgradRows::Long)) return;
+      return long_reduction == (Route == PackedWgradRows::Long);
     }
-    const int warp_id = __shfl_sync(0xFFFFFFFFU, threadIdx.x / 32, 0);
-    const int lane = threadIdx.x % 32;
-    const int warp_row = warp_id / kWarpsN, warp_col = warp_id % kWarpsN;
-    // One M tile per swizzle group preserves row-major order. Visit empty
-    // experts for overwrite, separate C and bounds validation.
-    using Scheduler = KGroupedNopadScheduler<0, BLOCK_M, BLOCK_N, 0, 0, 1, true>;
-    Scheduler scheduler(p.grouped_layout, p.shape_m, p.num_groups, math::ceil_div(p.shape_n, BLOCK_N));
-    uint32_t expert, tile_m, tile_n;
-    while (scheduler.fetch_next_work(expert, tile_m, tile_n)) {
-      const int m0 = tile_m * BLOCK_M;
-      const int n0 = tile_n * BLOCK_N;
-      const int begin = scheduler.current_k_start;
-      const int end = scheduler.current_k_start + scheduler.current_shape_k;
-      if (begin < 0 || end < begin || end > p.k_capacity) {
-        asm("ppu.trap;");
-        return;
-      }
-      if (begin == end) {
-        if constexpr (OverwriteFP32) {
-          auto* gradient = static_cast<float* const*>(p.source_c_ptr)[expert];
-          for (int i = threadIdx.x; i < BLOCK_M * BLOCK_N / 4; i += kThreads) {
-            const int64_t off = int64_t(m0 + i * 4 / BLOCK_N) * p.shape_n + n0 + i * 4 % BLOCK_N;
-            __stcs(reinterpret_cast<float4*>(gradient + off), make_float4(0, 0, 0, 0));
-          }
-        } else if constexpr (AddBF16) {
-          if (!Indirect && p.source_c_ptr != p.c_ptr) {
-            const int64_t base = int64_t(expert) * p.shape_m * p.shape_n;
-            auto* dst = static_cast<bf16w*>(p.c_ptr) + base;
-            auto* src = static_cast<const bf16w*>(p.source_c_ptr) + base;
-            for (int i = threadIdx.x; i < BLOCK_M * BLOCK_N; i += kThreads) {
-              const int off = (m0 + i / BLOCK_N) * p.shape_n + n0 + i % BLOCK_N;
-              dst[off] = src[off];
-            }
-          }
-        } else if constexpr (!Accumulate) zero_output_tile(p, expert, m0, n0);
-        continue;
-      }
+    return true;
+  }
 
-      const int rows = end - begin;
-      // Bound both loads to this expert so a partial K tile cannot read
-      // the next expert, even when the input buffers have spare capacity.
-      typename Loop::Params operands{
-          static_cast<const bf16w*>(p.a_ptr) + int64_t(begin) * p.shape_m,
-          static_cast<const bf16w*>(p.b_ptr) + int64_t(begin) * p.shape_n,
-          p.shape_m, p.shape_n, rows, p.shape_m, p.shape_n};
-      typename Kernel::Accumulator acc = {};
-      Loop::run(operands, smem, warp_id, warp_row, warp_col, 0, m0, n0, acc);
-      if constexpr (Accumulate)
-        store_staged_aiu(p, smem, expert, m0, n0, warp_id, warp_row, warp_col, lane, acc);
-      else
-        store_staged(p, smem, expert, m0, n0, warp_id, warp_row, warp_col, lane, acc);
-    }
+  static __device__ __forceinline__ void empty(KGroupedNopadGemmArgs const& p, int expert, int m0, int n0) {
+    if constexpr (OverwriteFP32) {
+      auto* gradient = static_cast<float* const*>(p.source_c_ptr)[expert];
+      for (int i = threadIdx.x; i < BLOCK_M * BLOCK_N / 4; i += kThreads) {
+        const int64_t off = int64_t(m0 + i * 4 / BLOCK_N) * p.shape_n + n0 + i * 4 % BLOCK_N;
+        __stcs(reinterpret_cast<float4*>(gradient + off), make_float4(0, 0, 0, 0));
+      }
+    } else if constexpr (AddBF16) {
+      if (!Indirect && p.source_c_ptr != p.c_ptr) {
+        const int64_t base = int64_t(expert) * p.shape_m * p.shape_n;
+        auto* dst = static_cast<bf16w*>(p.c_ptr) + base;
+        auto* src = static_cast<const bf16w*>(p.source_c_ptr) + base;
+        for (int i = threadIdx.x; i < BLOCK_M * BLOCK_N; i += kThreads) {
+          const int off = (m0 + i / BLOCK_N) * p.shape_n + n0 + i % BLOCK_N;
+          dst[off] = src[off];
+        }
+      }
+    } else if constexpr (!Accumulate) zero_output_tile(p, expert, m0, n0);
+  }
+
+  template <class Tensor>
+  static __device__ __forceinline__ void store(KGroupedNopadGemmArgs const& p, char* smem, int expert,
+                                               int m0, int n0, int warp_id, Tensor const& accum) {
+    // CuTe assigns consecutive warps along M. Each MMA fragment owns eight FP32 values.
+    const int warp_row = warp_id % kWarpsM, warp_col = warp_id / kWarpsM;
+    const int lane = threadIdx.x % 32;
+    float acc[kMM][kMN][8];
+    #pragma unroll
+    for (int i = 0; i < kMM; ++i)
+      #pragma unroll
+      for (int j = 0; j < kMN; ++j)
+        #pragma unroll
+        for (int t = 0; t < 8; ++t)
+          acc[i][j][t] = accum(t, i, j);
+    if constexpr (Accumulate)
+      store_staged_aiu(p, smem, expert, m0, n0, warp_id, warp_row, warp_col, lane, acc);
+    else
+      store_staged(p, smem, expert, m0, n0, warp_id, warp_row, warp_col, lane, acc);
   }
 };
 

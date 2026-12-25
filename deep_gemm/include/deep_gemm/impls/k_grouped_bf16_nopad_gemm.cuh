@@ -27,7 +27,9 @@ __device__ __forceinline__ void bf16_k_grouped_copy_planes(
         uint32_t feature_tile, uint32_t panel) {
     constexpr uint32_t kPlaneWidth = 64;
     static_assert(sizeof(Element) == 2);
-    static_assert(Width % BlockWidth == 0 && BlockWidth % kPlaneWidth == 0);
+    // AIU zero-fills the final tile when only a subset of its 64-column
+    // planes exists, for example the last 128 columns of N=640.
+    static_assert(Width % kPlaneWidth == 0 && BlockWidth % kPlaneWidth == 0);
     const auto shared_address = static_cast<unsigned>(__cvta_generic_to_shared(destination));
     asm volatile(
         "ppu.cp.async.aiu.bulk.tensor.shared.global.LLC::128B.2d.tile.padz.swzl.b16 "
@@ -60,8 +62,13 @@ template <class _SrcT, class _DstT,
           uint32_t WARP_M, uint32_t WARP_N,
           uint32_t BLOCK_SIZE, int kNumStages, bool kWithAccumulation,
           bool kSeparateC, bool kOneTile, uint32_t kSwizzleM,
-          bool kVirtualTail, bool kPackedPlanes, bool kRollingC>
+          bool kVirtualTail, bool kPackedPlanes, bool kRollingC, class Wgrad = void>
 __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNopadGemmArgs args) {
+    constexpr bool custom_store = !cute::is_same_v<Wgrad, void>;
+    if constexpr (custom_store) {
+        static_assert(SHAPE_M % BLOCK_M == 0 && (SHAPE_N % BLOCK_N == 0 || Wgrad::kSupportsTail));
+        if (!Wgrad::active(args)) return;
+    }
     static_assert(kWithAccumulation, "K-grouped wgrad requires beta=1");
     static_assert(SHAPE_M > 0 and SHAPE_N > 0 and kNumGroups > 0, "M, N and groups must be positive");
     static_assert(kNumStages >= 2, "The multistage pipeline requires at least two stages");
@@ -98,9 +105,9 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
         Tile<WarpTileM, WarpTileN, Underscore>, Tile<Underscore, Underscore, Underscore>>;
     using TiledMma = TiledMMA<MMA_Atom<MmaInst>, WarpLayout, PermutationMNK>;
     static_assert(BLOCK_SIZE == 32 * (BLOCK_M / WARP_M) * (BLOCK_N / WARP_N));
-    static_assert(BLOCK_SIZE >= 64, "Split A/B AIU copy requires at least two warps");
+    static_assert(kPackedPlanes || BLOCK_SIZE >= 64, "Split A/B AIU copy requires at least two warps");
     using TileScheduler = KGroupedNopadScheduler<SHAPE_N, BLOCK_M, BLOCK_N, kNumGroups,
-                                                 math::ceil_div(SHAPE_N, BLOCK_N), kSwizzleM, kSeparateC>;
+                                                 math::ceil_div(SHAPE_N, BLOCK_N), kSwizzleM, kSeparateC || custom_store>;
 
     constexpr uint32_t kSmemASize = smem_a_size(sizeof(SrcT), kNumStages, BLOCK_M, BLOCK_K);
     extern __shared__ __align__(128) uint8_t smem_buffer[];
@@ -110,7 +117,7 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
     const uint32_t thread_idx = threadIdx.x;
     int warp_idx = cutlass::canonical_warp_idx_sync();
 
-    if constexpr (kOneTile && kNumGroups <= 32) {
+    if constexpr (!custom_store && kOneTile && kNumGroups <= 32) {
         // A zero final end can only describe an in-place no-op. CTA 0 checks
         // every entry; no CTA writes anything along this path.
         if constexpr (!kSeparateC) {
@@ -133,7 +140,7 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
                 asm("ppu.trap;");
             return;
         }
-    } else {
+    } else if constexpr (!custom_store) {
         // Each CTA validates all offsets before it can read input or write output.
         for (uint32_t group = thread_idx; group < kNumGroups; group += BLOCK_SIZE) {
             const int32_t begin = group == 0 ? 0 : args.grouped_layout[group - 1];
@@ -228,8 +235,21 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
         const uint32_t num_valid_rows = SHAPE_M % BLOCK_M == 0
             ? BLOCK_M : min(BLOCK_M, SHAPE_M - c_row_base);
         const uint32_t blk_n_offset = n_block_idx * BLOCK_N;
+        if constexpr (custom_store) {
+            // Check both endpoints before binding or loading this expert.
+            const uint32_t begin = scheduler.current_k_start;
+            const uint32_t end = begin + group_k;
+            if (end < begin || end > static_cast<uint32_t>(args.k_capacity)) {
+                asm("ppu.trap;");
+                return;
+            }
+            if (group_k == 0) {
+                Wgrad::empty(args, curr_group_idx, c_row_base, blk_n_offset);
+                continue;
+            }
+        }
         const size_t group_offset = static_cast<size_t>(curr_group_idx) * STRIDE_CG;
-        DstT* c_group = reinterpret_cast<DstT*>(args.c_ptr) + group_offset;
+        DstT* c_group = custom_store ? nullptr : reinterpret_cast<DstT*>(args.c_ptr) + group_offset;
         const DstT* source_c = kSeparateC
             ? reinterpret_cast<const DstT*>(args.source_c_ptr) + group_offset : c_group;
 
@@ -329,9 +349,12 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
         if (group_k <= BLOCK_K) {
             // A single panel is enough for short groups. The AIU zero-fills the
             // partial final fragment, and no other groups or panels are read.
-            copy_aiu<false>(
-                gmem_tiled_copy_A, tAgA(_,_,_,Int<0>{}), tAsA(_,_,_,Int<0>{}),
-                gmem_tiled_copy_B, tBgB(_,_,_,Int<0>{}), tBsB(_,_,_,Int<0>{}), warp_idx);
+            if constexpr (custom_store)
+                issue_panel(Int<0>{}, Int<0>{});
+            else
+                copy_aiu<false>(
+                    gmem_tiled_copy_A, tAgA(_,_,_,Int<0>{}), tAsA(_,_,_,Int<0>{}),
+                    gmem_tiled_copy_B, tBgB(_,_,_,Int<0>{}), tBsB(_,_,_,Int<0>{}), warp_idx);
             cp_async_fence();
             cp_async_wait<0>();
             __syncthreads();
@@ -391,7 +414,7 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
                         // Prefetch old C while the remaining K tiles are computed.
                         constexpr uint32_t kPrefetchElements = 128 / sizeof(DstT);
                         constexpr uint32_t kPrefetchColumns = (BLOCK_N + kPrefetchElements - 1) / kPrefetchElements;
-                        if (k_tile_count == 0) {
+                        if (!custom_store && k_tile_count == 0) {
                             for (uint32_t index = thread_idx; index < BLOCK_M * kPrefetchColumns; index += BLOCK_SIZE) {
                                 const uint32_t row = index / kPrefetchColumns;
                                 const uint32_t col = (index % kPrefetchColumns) * kPrefetchElements;
@@ -445,10 +468,11 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
         if constexpr (!kOneTile)
             __syncthreads();
 
-        // Epilogue: reuse fused MoE's no-TSM store with FP32 beta=1.
-        using TCcC = decltype(tCcC);
-        if constexpr (cute::is_same_v<AccT, float> && cute::is_same_v<DstT, float> &&
-                      SHAPE_N % 4 == 0 && size<0,2>(TCcC{}) == 2) {
+        if constexpr (custom_store) {
+            Wgrad::store(args, reinterpret_cast<char*>(smem_buffer), curr_group_idx, c_row_base, blk_n_offset,
+                         warp_idx, accum);
+        } else if constexpr (cute::is_same_v<AccT, float> && cute::is_same_v<DstT, float> &&
+                      SHAPE_N % 4 == 0 && size<0,2>(decltype(tCcC){}) == 2) {
             // A partial output shape can still contain complete vectorizable CTAs.
             // Compile-time divisibility keeps the existing full-shape path unchanged.
             if ((SHAPE_M % BLOCK_M == 0 || num_valid_rows == BLOCK_M) &&
