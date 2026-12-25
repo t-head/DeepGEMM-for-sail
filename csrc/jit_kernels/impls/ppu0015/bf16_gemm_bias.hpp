@@ -604,7 +604,7 @@ static void launch_split_k(const torch::Tensor& a, const torch::Tensor& b, const
                            int m, int n, int k, const Plan& plan, LaunchPartial launch_partial) {
     constexpr int kThreads = 256;
     auto partial = torch::empty({plan.splits, m, n}, d.options().dtype(torch::kFloat));
-    launch_partial(a, b, partial, m, n, k / plan.splits, plan.tile, nullptr, {});
+    launch_partial(a, b, partial, m, n, k / plan.splits, plan.tile, nullptr, {}, false);
     using Merge = MergeRuntime<Epilogue>;
     typename Merge::Args args{{dim3(ceil_div(d.numel(), int64_t(kThreads))), dim3(kThreads), 0},
                               {partial.data_ptr<float>(), bias, d.data_ptr(), d.numel(), n, 0}, plan.splits};
@@ -619,13 +619,13 @@ static void launch(const torch::Tensor& a, const torch::Tensor& b, const torch::
     if (plan.splits > 1)
         return launch_split_k<Epilogue>(a, b, d, bias.data_ptr(), m, n, k, plan, LaunchPartial);
     if (d.scalar_type() == torch::kFloat)
-        return LaunchFp32(a, b, d, m, n, k, plan.tile, bias.data_ptr<float>(), {});
+        return LaunchFp32(a, b, d, m, n, k, plan.tile, bias.data_ptr<float>(), {}, false);
 
     const auto* row = static_cast<const cutlass::bfloat16_t*>(bias.data_ptr());
     const bool pair_aligned = reinterpret_cast<uintptr_t>(row) % sizeof(uint32_t) == 0;
     if (plan.try_buffered && pair_aligned && LaunchBuffered(a, b, d, m, n, k, plan.tile, row))
         return;
-    LaunchBf16(a, b, d, m, n, k, plan.tile, row, {});
+    LaunchBf16(a, b, d, m, n, k, plan.tile, row, {}, false);
 }
 
 } // namespace bf16_bias

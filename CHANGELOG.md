@@ -8,6 +8,10 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
+- **M890 BF16 NT** now honors `use_deterministic_algorithms(True)` for
+  [batch-invariant projections](README.md#batch-invariant-bf16-nt-on-m890).
+  Use `get_deterministic_algorithms()` to save and restore the process setting.
+
 - **M890 M-grouped BF16 GEMM** adds `m_grouped_bf16_gemm_nn_contiguous`
   for input gradients using the original forward weights, with optional BF16 accumulation.
 

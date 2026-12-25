@@ -98,8 +98,8 @@ struct Epilogue {
     StorageType* base_ptr = reinterpret_cast<StorageType*>(ptr_D)
                             + int64_t(first_row) * ldd + first_col;
 
-    const int row_half_stride = kHalfMmaM * ldd;  // row0 -> row(kHalfMmaM) offset (elements)
-    const int mma_m_stride    = kMmaM * ldd;      // mma_m inter-row stride
+    const int64_t row_half_stride = int64_t(kHalfMmaM) * ldd;
+    const int64_t mma_m_stride    = int64_t(kMmaM) * ldd;
 
     if constexpr (!UsePackedStore) {
       // Odd row strides or unaligned output cannot use 32-bit stores. Each

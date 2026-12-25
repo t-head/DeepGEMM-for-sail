@@ -371,6 +371,22 @@ inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, i
     return deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms);
 }
 
+// Keep each dot product in one warp across M. Changing the output tile or
+// pipeline depth is safe, but combining partial sums from multiple warps is not.
+inline deep_gemm_adaptive::AdaptiveResult select_batch_invariant_tile(int m, int n, int k, int num_sms) {
+    auto [sms, bm, bn, bk, wm, wn, wk, stages] = select_dense_bf16_tile(m, n, k, num_sms);
+    if (m <= 128 && n >= 512 && n <= 64 * num_sms && k >= 1024) {
+        // Fill a four-stage pipeline for small M and a single N wave.
+        const bool compact = bm + bn <= 96;
+        const int depth = compact ? 256 : 128;
+        const int warp_m = compact ? 16 : 32;
+        const int block_m = ceil_div(bm, warp_m) * warp_m;
+        const int warp_n = block_m > 64 && bn == 64 ? 32 : 16;
+        return {sms, block_m, bn, depth, warp_m, warp_n, depth, 4};
+    }
+    return {sms, bm, bn, wk, wm, wn, wk, stages};
+}
+
 // Preserve the 8-tuple contract while returning the adaptive warp_k to dense
 // callers, so they can use the same selection without running it a second time.
 ConfigResult get_adaptive_configs_bf16(int m, int n, int k, int num_sms, int* selected_warp_k = nullptr) {

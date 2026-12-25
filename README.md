@@ -164,6 +164,39 @@ Explicit/LUT tiles require a 16-byte-aligned product output and N divisible by
 8 (BF16) or 4 (FP32); with C, this applies to the internal FP32 product.
 Unsupported inputs/configurations raise host errors; see [810E checkin cases](tests/checkin/checkin_810e.list).
 
+##### Batch-invariant BF16 NT on M890
+
+Enable deterministic algorithms to get identical BF16 bits for the same rows
+and weights as M changes. Both calls below use the same physical NT layout.
+
+```python
+import deep_gemm
+
+previous = deep_gemm.get_deterministic_algorithms()
+try:
+    deep_gemm.use_deterministic_algorithms(True)
+    deep_gemm.bf16_gemm_nt(a, b, out)
+    deep_gemm.bf16_gemm_nn(a, b.T, out)  # Equivalent SGLang call
+finally:
+    deep_gemm.use_deterministic_algorithms(previous)
+```
+
+The guarantee applies to contiguous BF16 `a[M,K]`, `b[N,K]` and preallocated
+`out[M,N]` without `c` or explicit `configs`. N and K must be positive multiples
+of 8. M and N must fit in `INT_MAX - 1024` and K in `INT_MAX - 4096`.
+The automatic selector bypasses GEMV, buffered output and runtime tuning
+tables. It adapts output tiles and pipeline depth while keeping a single
+K partition per output. Small batches can take longer.
+
+The [upstream getter and setter](https://github.com/deepseek-ai/DeepGEMM/tree/09e7d8e7edfb12b84042526bff814844b2c1dbbf)
+operate on a process-wide boolean, initially false on PPU. The setting also
+controls Mega Gate. Coordinate concurrent callers and set the mode before
+graph capture. Disabling it restores ordinary selection for subsequent calls.
+Other layouts, FP32 outputs, accumulation, explicit configurations, unaligned
+dimensions and 810E retain their existing BF16 dispatch.
+
+##### BF16 x FP32 dense GEMM
+
 BF16 x FP32 dense GEMM: `deep_gemm.gemm_bf16xfp32(x, w_high, w_low,
 scale, use_fp32_output=False)` computes `x @ (w_high + scale * w_low).T`
 from contiguous BF16 tensors in NT layout, with FP32 accumulation.

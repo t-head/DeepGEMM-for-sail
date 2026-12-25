@@ -787,7 +787,8 @@ using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int
 template <typename ElementOutput, Bf16GemmVariant Variant = Bf16GemmVariant::kDefault>
 static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, const torch::Tensor& out, const int& m,
                            const int& n, const int& k, std::optional<ConfigTuple> configs = std::nullopt,
-                           const ElementOutput* source = nullptr, DenseBf16Layout layout = {}) {
+                           const ElementOutput* source = nullptr, DenseBf16Layout layout = {},
+                           bool batch_invariant = false) {
     using CuteRuntime = PPU0015_DenseBF16GemmCuteFreeRuntimeT<ElementOutput, Variant>;
     constexpr bool WithC = CuteRuntime::WithC;
     constexpr bool kAllowGemv = Variant == Bf16GemmVariant::kDefault || CuteRuntime::kRowBias;
@@ -799,8 +800,9 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     const int num_sms = get_num_tensor_sms_810e();
     const bool ppu1v5 = is_ppu1v5_device();
     const bool limited = ppu1v5 && num_sms < device_runtime->get_prop()->multiProcessorCount;
+    const bool allow_gemv = ppu1v5 && layout.nt() && !configs && !batch_invariant;
     if constexpr (kAllowGemv) {
-        if (n == 1 && layout.nt() && !configs.has_value() && ppu1v5 &&
+        if (n == 1 && allow_gemv &&
             gemv_dense_bf16(rhs, lhs, out, 1, m, k, true, source))
             return;
     }
@@ -817,9 +819,12 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         if (!ppu1v5)
             smem = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, /*warp_k=*/bk, nst, smem);
-    } else if (!layout.nt()) {
-        // The dense LUT and GEMV specializations describe packed K-major inputs only.
-        auto [ns, bm, bn, bk, wm, wn, wk, stages] = select_transposed_bf16_tile(m, n, k, num_sms, layout, WithC, limited);
+    } else if (batch_invariant || !layout.nt()) {
+        // The runtime LUT does not specify an invariant reduction order.
+        auto [ns, bm, bn, bk, wm, wn, wk, stages] = batch_invariant
+            ? select_batch_invariant_tile(m, n, k, num_sms)
+            : select_transposed_bf16_tile(m, n, k, num_sms, layout, WithC, limited);
+        use_memory_policies = batch_invariant && memory_policies_enabled();
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, wk, stages,
             deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk));
     } else {
@@ -868,7 +873,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         // Dense GEMV fast path (m == 1 or 2): SIMT avoids the tile path's BM=16
         // padding (15/16 lane waste at m==1, 14/16 at m==2). Explicit configs force tile.
         if constexpr (kAllowGemv) {
-            if ((m == 1 || m == 2) && layout.nt() && !configs.has_value() &&
+            if ((m == 1 || m == 2) && allow_gemv &&
                 gemv_dense_bf16(lhs, rhs, out, m, n, k, false, source))
                 return;
         }
@@ -1012,6 +1017,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
 
             printf("[DenseGemm_BF16_CuteFree:]\n");
+            if (batch_invariant) printf("batch_invariant:1\n");
             if (!layout.nt()) printf("layout:%s\n", layout.name());
             printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
             printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
@@ -1745,6 +1751,17 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
                         "BF16 tile exceeds device resources");
         }
     }
+    // Decide once after layout normalization, before profiling or any fast path.
+    // SGLang passes B.T to NN, which reaches this point as packed NT.
+    const bool batch_invariant = ppu1v5 && layout.nt() && !c && !configs &&
+        d.scalar_type() == torch::kBFloat16 && n % 8 == 0 && k % 8 == 0 &&
+        heuristics_runtime->get_deterministic_algorithms();
+    if (batch_invariant) {
+        // Adaptive tiles can span 1024 rows or columns. Leave room for
+        // round-up in the host planner and the device scheduler.
+        TORCH_CHECK(std::max(m, n) <= std::numeric_limits<int>::max() - 1024,
+                    "Deterministic BF16 GEMM dimensions exceed int32 tile range");
+    }
     const bool has_row_bias = ppu1v5 && layout.nt() && c && bf16_bias::is_row_bias(*c, d);
     // Record the original output and C even when accumulation needs an FP32 temporary.
     auto guard = [&] {
@@ -1754,6 +1771,10 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         params.set_params(GemmType::Normal, false, d.scalar_type() == torch::kFloat ? "bf16_bf16_fp32" : "bf16",
                           1, m, n, k, 0, nullptr, current_stream());
         if (!layout.nt()) params.add_params("layout", layout.name());
+        if (batch_invariant) {
+            params.add_params("batch_invariant", 1);
+            params.add_params("num_sms", get_num_tensor_sms_810e());
+        }
         if (c) params.add_params("accumulate", c->data_ptr() == d.data_ptr() ? "alias" : "separate");
         return show_gemm_ut(params);
     }();
@@ -1810,10 +1831,10 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
     else if (d.scalar_type() == torch::kFloat)
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs, nullptr, layout);
     else {
-        if (layout.nt() && buffered_output_shape_stages(m, n, k) &&
+        if (!batch_invariant && layout.nt() && buffered_output_shape_stages(m, n, k) &&
             buffered_output_automatic(m, n, k) &&
             bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
-        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, nullptr, layout);
+        bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, nullptr, layout, batch_invariant);
     }
 }
 

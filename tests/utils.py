@@ -6,6 +6,7 @@ import re
 import traceback
 import functools
 import statistics
+from contextlib import contextmanager
 from deep_gemm import get_m_alignment_for_contiguous_layout
 try:
     from deep_gemm import get_col_major_tma_aligned_tensor
@@ -1440,6 +1441,17 @@ def dense_pipeline_inputs(a, b, pattern):
     return product.to(a.device), bias
 
 
+@contextmanager
+def _deterministic_algorithms(enabled):
+    previous = deep_gemm.get_deterministic_algorithms()
+    try:
+        deep_gemm.use_deterministic_algorithms(enabled)
+        assert deep_gemm.get_deterministic_algorithms() == enabled
+        yield
+    finally:
+        deep_gemm.use_deterministic_algorithms(previous)
+
+
 def check_dense_810e_layouts(a, b, out):
     """Exercise the public entries directly so the case runner cannot skip the rejections."""
     saved, version = out.clone(), out._version
@@ -1742,6 +1754,11 @@ def test_dense_gemm_api(args):
         if args.get('check_contract'):
             if args.get('device') == '810e':
                 check_dense_810e_layouts(a, b, out)
+                if check:
+                    other = torch.empty_like(out)
+                    with _deterministic_algorithms(not deep_gemm.get_deterministic_algorithms()):
+                        deep_gemm.bf16_gemm_nt(a, b, other)
+                    gemm_assert_exact(other, out)
             if check:
                 # Empty and size-one dimensions do not constrain contiguous strides.
                 single = a.new_empty_strided((1, 1), (2, 2))
@@ -1880,6 +1897,51 @@ def run_nvfp4_case(args):
                           benchmark=get_benchmark(), ref_backend=get_ref_backend())
 
 
+def _check_batch_invariant_nt(args):
+    m, n, k = args['m'], args['n'], args['k']
+    if (not is_ppu1v5_device() or args['data_type'] != torch.bfloat16 or
+            min(n, k) <= 0 or n % 8 or k % 8 or args.get('layout', 'nt') != 'nt' or
+            args.get('accumulate', 'none') != 'none' or 'configs' in args):
+        raise ValueError('Batch-invariant replay requires automatic M890 BF16 NT without C and aligned N and K')
+    check = get_acc_check() and not os.environ.get('HGGC_WARM_UP') and deep_gemm.get_compile_mode() != 1
+    # Random BF16 data is intentional. Exactly representable partial sums
+    # would hide the change in reduction order that this regression detects.
+    for seed in ((47, 103) if check else (47,)):
+        generator = torch.Generator().manual_seed(seed)
+        rows = max(256, m + 7) if check else m
+        a = torch.randn(rows, k, generator=generator, dtype=torch.bfloat16).cuda()
+        b = torch.randn(n, k, generator=generator, dtype=torch.bfloat16).cuda()
+        out = a.new_empty((m, n))
+        deep_gemm.bf16_gemm_nt(a[:m], b, out)
+        if not check:
+            return
+        ref = a.new_empty((rows, n))
+        deep_gemm.bf16_gemm_nt(a, b, ref)
+        assert calc_diff(ref, gemm_reference(a, b)) < 0.001
+        assert torch.equal(out.view(torch.int16), ref[:m].view(torch.int16))
+        # SGLang passes the transposed view of a contiguous [N, K] weight to NN.
+        out.fill_(float('nan'))
+        deep_gemm.bf16_gemm_nn(a[:m], b.T, out)
+        assert torch.equal(out.view(torch.int16), ref[:m].view(torch.int16))
+        perm = torch.randperm(rows, generator=generator).cuda()[:m]
+        for idx in (slice(7, 7 + m), perm):
+            deep_gemm.bf16_gemm_nt(a[idx], b, out)
+            assert torch.equal(out.view(torch.int16), ref[idx].view(torch.int16))
+        if args.get('graph_replay'):
+            x, weight = a[:m].clone(), b.clone()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                deep_gemm.bf16_gemm_nn(x, weight.T, out)
+            for idx in (perm, slice(7, 7 + m)):
+                x.copy_(a[idx])
+                # Reorder the weights in place and the corresponding reference columns.
+                weight.copy_(weight.flip(0))
+                ref = ref.flip(1)
+                out.fill_(float('nan'))
+                graph.replay()
+                assert torch.equal(out.view(torch.int16), ref[idx].view(torch.int16))
+
+
 def test_gemm(args) -> None:
     """Run a dense GEMM case or its explicitly selected regression checks."""
     if args['data_type'] == 'w4a8_nvfp4':
@@ -1892,6 +1954,9 @@ def test_gemm(args) -> None:
     print('Testing GEMM:')
     m, n, k, d = args['m'], args['n'], args['k'], args["data_type"]
     quant_type = args['quant_type'] if 'quant_type' in args else 'block'
+    if args.get('batch_invariant'):
+        with _deterministic_algorithms(True):
+            return gemm_call_with_sms(args, lambda: _check_batch_invariant_nt(args))
     regression = args.get('bf16_regression')
     if regression:
         if d != torch.bfloat16 or regression not in ('alignment_cache', 'n1_cu_limit'):
