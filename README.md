@@ -318,6 +318,9 @@ directly from its address table and computes `dx_g = dy_g @ weight_g`.
 Forward and dgrad reuse the CUTLASS grouped BF16 mainloop and compact
 prefix-sum scheduler. Each tile reads its expert's weight address on the
 device, so no stacked weight tensor or host read of live row counts is required.
+For whole K tiles that fill the load pipeline, the mainloop issues the next
+tile’s operand loads before storing the current output. Reductions with
+at most 16 K tiles use the existing unrolled CUTLASS loop on this path.
 
 For expert `g`, let `update = a_g.float().T @ b_g.float()`. All output modes
 accumulate the dot product in FP32. Place every tensor and expert buffer on

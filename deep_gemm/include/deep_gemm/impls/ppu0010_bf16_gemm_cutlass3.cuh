@@ -755,6 +755,7 @@ struct CollectiveMma<
     bool PeelFirstK = false,
     int StaticKTiles = 0,
     bool DenseS2Opt = false,
+    bool PrologueOnly = false,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
@@ -772,7 +773,8 @@ struct CollectiveMma<
       int thread_idx,
       int warp_idx,
       char *smem_buf,
-      PrefetchC prefetch_c = nullptr) {
+      PrefetchC prefetch_c = nullptr,
+      bool primed = false) {
     using namespace cute;
 
     static_assert(is_rmem<FrgTensorD>::value, "D tensor must be rmem resident.");
@@ -811,19 +813,22 @@ struct CollectiveMma<
     // Commit one group per ring position, including slots unused by short K.
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
-      if (!stage_c || k_tile_count > 0) {
-        copy_aiu(
-          gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
-          gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
-          warp_idx
-        );
-      } else if constexpr (stage_c) {
-        prefetch_c(k_pipe);
+      if (!primed) {
+        if (!stage_c || k_tile_count > 0) {
+          copy_aiu(
+            gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
+            gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
+            warp_idx
+          );
+        } else if constexpr (stage_c) {
+          prefetch_c(k_pipe);
+        }
+        cp_async_fence();
       }
-      cp_async_fence();
       --k_tile_count;
       ++k_tile_iter;
     }
+    if constexpr (PrologueOnly) return;
 
     //
     // MMA Atom partitioning
@@ -977,7 +982,8 @@ struct CollectiveMma<
 
     };
     if constexpr (StaticKTiles > 0) {
-      static_assert(PeelFirstK && std::is_same_v<ArchTag, cutlass::arch::PPU0010>);
+      static_assert(std::is_same_v<ArchTag, cutlass::arch::PPU0015> ||
+                    (PeelFirstK && std::is_same_v<ArchTag, cutlass::arch::PPU0010>));
       static_assert(StaticKTiles >= DispatchPolicy::Stages && StaticKTiles <= 16);
       static_assert(!stage_c);  // C staging uses the PPU0015 collective.
       for_each(make_int_sequence<StaticKTiles>{}, [&](auto) { process_k_tile(cute::C<KTilePhase::Regular>{}); });
@@ -1264,7 +1270,13 @@ public:
     constexpr bool wide_padded = CPolicy::with_c && TileScheduler::GEMM_TYPE == GemmType::MGroupedContiguous &&
                                  TileScheduler::BLOCK_M > padded_alignment;
     uint32_t next_span_row = 0;
-    while ((wide_padded && next_span_row != 0) || deep_scheduler.fetch_next_work(m_coord, n_coord)) {
+    // A register-only epilogue leaves the operand ring free for the next CTA tile.
+    constexpr int block_k = size<2>(TileShape{});
+    constexpr int k_tiles = TileScheduler::SHAPE_K / block_k;
+    constexpr bool overlap = TileScheduler::kIndirectB && !kStageC &&
+                             TileScheduler::SHAPE_K % block_k == 0 && k_tiles >= DispatchPolicy::Stages;
+    bool primed = false;
+    while (primed || (wide_padded && next_span_row != 0) || deep_scheduler.fetch_next_work(m_coord, n_coord)) {
       uint32_t M = deep_scheduler.curr_problem_m();
       uint32_t tile_m = m_coord;
 
@@ -1344,6 +1356,30 @@ public:
                                           tile_m * TileScheduler::BLOCK_M,
                                           n_coord * TileScheduler::BLOCK_N, M, N, slot);
                        });
+      } else if constexpr (overlap) {
+        // Fully unroll short reductions to remove the loop and ring-index updates.
+        constexpr int unroll_k = k_tiles <= 16 ? k_tiles : 0;
+        collective_mma.template operator()<false, unroll_k>(
+            accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
+            residue_mnk, thread_idx, warp_idx, smem_buf, nullptr, primed);
+
+        // Use the same CUTLASS copies and fences as the ordinary prologue.
+        // The saved output coordinates still refer to the completed tile.
+        primed = deep_scheduler.fetch_next_work(m_coord, n_coord);
+        if (primed) {
+          const auto next_shape = ProblemShape{deep_scheduler.curr_problem_m(), N, K, L};
+          const auto next_coord = make_coord(m_coord, n_coord, _, l_coord);
+          const auto id = deep_scheduler.problem_index();
+          const auto* next_a = params.mainloop.ptr_A + deep_scheduler.curr_offset_a();
+          const auto* next_b = reinterpret_cast<const ElementB* const*>(params.mainloop.ptr_B)[id];
+          CollectiveMainloop next(params.mainloop, take<0, 3>(next_shape));
+          auto next_inputs = next.load_init(next_shape, next_coord, params.mainloop,
+                                           deep_scheduler.curr_offset_m(), id, next_a, next_b);
+          auto iter = cute::make_coord_iterator(shape<2>(get<0>(next_inputs)));
+          next.template operator()<false, 0, false, true>(
+              accumulators, next_inputs, accumulators, iter, k_tile_count,
+              residue_mnk, thread_idx, warp_idx, smem_buf);
+        }
       } else {
         collective_mma(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
                        residue_mnk, thread_idx, warp_idx, smem_buf);
@@ -1365,6 +1401,9 @@ public:
         thread_idx,
         (char*)&shared_storage.tensors.epilogue
       );
+      if constexpr (overlap) {
+        if (!primed) break;
+      }
       if constexpr (kStageC) {
         // No warp may overwrite C with the next output tile's A/B before its peers finish reading.
         __syncthreads();
