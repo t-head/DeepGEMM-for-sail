@@ -212,9 +212,12 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
                             tile.m, tile.n, tile.k, tile.stages, args.launch_args.grid_dim.x, smem);
             }
         };
-        const bool packed = mode == KGroupedNopadMode::PackedFP32;
-        const auto tile = select_k_grouped_nopad_wgrad_tile(m, n, indirect && is_fp32_wgrad(mode), packed);
-        if (packed && n == 640 && is_ppu1v5_device()) {
+        // The address table changes the gradient base, not the reduction or tail layout.
+        const bool tall = mode == KGroupedNopadMode::PackedFP32 ||
+                          (mode == KGroupedNopadMode::IndirectFP32 &&
+                           use_k_grouped_nopad_packed_wgrad(m, n, num_groups, k_capacity));
+        const auto tile = select_k_grouped_nopad_wgrad_tile(m, n, indirect && is_fp32_wgrad(mode), tall);
+        if (tall && n == 640 && is_ppu1v5_device()) {
             // Capacity may exceed the live rows. The GPU selects one kernel without a host sync.
             launch_wgrad({256, 256, 64, 3, 1}, PackedWgradRows::Long);
             launch_wgrad(tile, PackedWgradRows::Short);

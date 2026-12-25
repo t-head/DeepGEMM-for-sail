@@ -2385,7 +2385,7 @@ def _check_wgrad_invalid_fp32_pointer_table():
     )
 
 
-def _check_wgrad_fp32_packed_tall_projection_accumulation():
+def _check_wgrad_fp32_tall_projection_accumulation(indirect):
     groups, m, n, capacity = 16, 2048, 640, 16 * 2048
     counts = [0, 3, 129, 1] + [0] * (groups - 4)
     rows = sum(counts)
@@ -2400,13 +2400,24 @@ def _check_wgrad_fp32_packed_tall_projection_accumulation():
     out = storage[32:-32].view_as(initial)
     expected = initial + 2 * torch.tensor(counts, device="cuda", dtype=torch.float32).view(-1, 1, 1)
 
+    if indirect:
+        # Reversing the pointer order catches kernels that assume a packed destination.
+        addresses = [item.data_ptr() for item in reversed(out.unbind(0))]
+        kwargs = dict(d_ptrs=torch.tensor(addresses, device=a.device, dtype=torch.int64))
+        initial = initial.flip(0)
+    else:
+        kwargs = dict(c=out)
+
+    def update(left, right):
+        deep_gemm.k_grouped_bf16_gemm_tn_nopad(left, right, out, ends, **kwargs)
+
     # Both views share the same addresses and device ends. Spare rows cross the
     # dispatch threshold while valid work and initial gradients stay fixed.
     for operand_capacity in (capacity - 1, capacity):
         out.copy_(initial)
         for _ in range(2):
-            deep_gemm.k_grouped_bf16_gemm_tn_nopad(a[:operand_capacity], b[:operand_capacity], out, ends, c=out)
-        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+            update(a[:operand_capacity], b[:operand_capacity])
+        torch.testing.assert_close(out.flip(0) if indirect else out, expected, rtol=0, atol=0)
 
     a.fill_(1)
     b.fill_(1)
@@ -2414,7 +2425,7 @@ def _check_wgrad_fp32_packed_tall_projection_accumulation():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         for _ in range(2):
-            deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, out, ends, c=out)
+            update(a, b)
     # Reuse the same addresses and graph across both sides of the live-row threshold.
     for live_rows in (rows, capacity, capacity - 1):
         route = counts.copy()
@@ -2423,6 +2434,8 @@ def _check_wgrad_fp32_packed_tall_projection_accumulation():
         out.copy_(initial)
         graph.replay()
         tokens = torch.tensor(route, device="cuda", dtype=torch.float32).view(-1, 1, 1)
+        if indirect:
+            tokens = tokens.flip(0)
         torch.testing.assert_close(out, initial + 2 * tokens * b[0].float(), rtol=0, atol=0)
         assert bool((storage[:32] == -99.0).all())
         assert bool((storage[-32:] == -99.0).all())
@@ -2440,7 +2453,8 @@ def _check_k_grouped_nopad_wgrad_contract():
             _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n)
         _check_wgrad_fp32_pointer_table_graph_with_changing_expert_ends()
         _check_wgrad_invalid_fp32_pointer_table()
-        _check_wgrad_fp32_packed_tall_projection_accumulation()
+        for indirect in (False, True):
+            _check_wgrad_fp32_tall_projection_accumulation(indirect)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
     print("KGroupedNopad wgrad contract: passed")

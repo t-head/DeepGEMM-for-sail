@@ -371,6 +371,12 @@ updates the destinations listed in `d_ptrs` directly by default. Pass
 This flag is specific to separate FP32 outputs. For BF16 use the existing
 `c` argument as described above.
 
+On PPU1.5, tall FC2 gradients with separate FP32 buffers can use the same
+wide output tile as packed accumulation. For a 640-column projection the
+device checks the last expert end against the live-row threshold. Two
+launches are recorded, but only one runs the reduction. Changing expert ends
+during graph replay requires no host read or synchronization.
+
 ```python
 # main_grads holds one FP32 gradient tensor per expert in routing order.
 descriptor = main_grads[0].expand(len(main_grads), dy.shape[1], x.shape[1])
