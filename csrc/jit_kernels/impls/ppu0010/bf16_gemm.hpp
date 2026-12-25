@@ -858,11 +858,13 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     n >= 192 && n % 8 == 0 && k >= 2048 && k % 128 == 0) {
                     const auto blocks = ceil_div<int64_t>(m, 128) * ceil_div<int64_t>(n, bn);
                     if (blocks <= num_sms) {
-                        bm = 128;
+                        // Split once more if 64x64 still fits the first wave.
+                        const auto small = ceil_div<int64_t>(m, 64) * ceil_div<int64_t>(n, 64);
+                        bm = small <= num_sms ? 64 : 128;
                         wm = 32;
                         bk = warp_k = 64;
                         nst = 5;
-                        ns = blocks;
+                        ns = small <= num_sms ? small : blocks;
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                     }
                 }
@@ -883,11 +885,13 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     n >= 192 && n % 8 == 0 && k >= 2048 && k % 128 == 0) {
                     const auto blocks = ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, 128);
                     if (blocks <= num_sms) {
-                        bn = 128;
+                        // Split once more if 64x64 still fits the first wave.
+                        const auto small = ceil_div<int64_t>(m, 64) * ceil_div<int64_t>(n, 64);
+                        bn = small <= num_sms ? 64 : 128;
                         wn = 32;
                         bk = warp_k = 64;
                         nst = 5;
-                        ns = blocks;
+                        ns = small <= num_sms ? small : blocks;
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                     }
                 }
