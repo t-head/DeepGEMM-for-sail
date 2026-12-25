@@ -833,6 +833,24 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             use_memory_policies = memory_policies_enabled();
             if constexpr (Variant == Bf16GemmVariant::kDefault &&
                           std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
+                // A single CTA row with at least half a wave of work cannot
+                // hide read latency behind a later wave. Use five shorter
+                // stages and keep the new grid within the same wave.
+                if (!limited && 128 < m && m <= bm && (bm == 160 || bm == 192 || bm == 256) &&
+                    (bn == 64 || bn == 128 || bn == 160 || bn == 192) &&
+                    bk == 128 && warp_k == bk && k >= 2048 && k % 128 == 0 && n % 8 == 0 &&
+                    n > (num_sms / 2) * bn && n <= num_sms * bn) {
+                    const int width = bn > 128 ? 192 : bn;
+                    if ((bm + width) * 64 * 5 <= 128 * 1024) {
+                        bn = width;
+                        wm = bm == 160 ? 80 : bm / 4;
+                        wn = bn == 192 ? 48 : 32;
+                        bk = warp_k = 64;
+                        nst = 5;
+                        ns = ceil_div<int64_t>(n, bn);
+                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    }
+                }
                 // Exchange K depth for a wider tile and deeper pipeline at
                 // equal shared memory cost when a third of waves disappear.
                 if (!limited && bm == 192 && bn == 128 && bk == 128 && wm == 48 &&
