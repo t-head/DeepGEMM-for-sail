@@ -699,7 +699,7 @@ using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int
 using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool, std::tuple<int, int, int>>;
 
 static WorkConfigTuple a8w8_config(const torch::Tensor& lhs, int m, int n, int k, int num_sms,
-                                    const std::optional<ConfigTuple>& configs) {
+                                    const std::optional<ConfigTuple>& configs, bool plain_dense = false) {
     WorkConfigTuple selected_config;
     if (configs.has_value()) {
         // Explicit config path: unpack the 8-element public tuple; force warp_k = block_k and
@@ -714,14 +714,18 @@ static WorkConfigTuple a8w8_config(const torch::Tensor& lhs, int m, int n, int k
         bool from_runtime_lut = false;
         auto [ns, bm, bn, bk, wm, wn, nst, sc] = deep_gemm_int8::get_best_configs(
             m, n, k, 1, num_sms, GemmType::Normal, 256, lut_kind, &from_runtime_lut);
-        int warp_k = bk;  // default: WarpOnK=1
         bool dense_s2_opt = false;
-        if (!from_runtime_lut && is_ppu1v5_device() &&
-            deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {
-            dense_s2_opt = true;
-            // warp_k remains = block_k (WarpOnK=1 for INT8; adaptive warp_k TODO)
+        if (!from_runtime_lut && is_ppu1v5_device()) {
+            dense_s2_opt = deep_gemm_adaptive::int8_adaptive_enabled(m, n, k);
+            if (!dense_s2_opt && plain_dense && lut_kind == deep_gemm_lut::RuntimeLutKind::FP8Channelwise &&
+                num_sms == device_runtime->get_prop()->multiProcessorCount) {
+                if (auto tile = deep_gemm_int8::fp8_dense_wave_fit(m, n, k, num_sms, bm, bn)) {
+                    std::tie(ns, bm, bn, bk, wm, wn, nst, sc) = *tile;
+                    dense_s2_opt = true;
+                }
+            }
         }
-        selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, dense_s2_opt, sc);
+        selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, /*warp_k=*/bk, nst, dense_s2_opt, sc);
     }
 
     return selected_config;
@@ -925,7 +929,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         return;
     }
 
-    const auto config = a8w8_config(lhs, m, n, k, num_sms, configs);
+    const auto config = a8w8_config(lhs, m, n, k, num_sms, configs, !has_c);
     launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config);
 }
 

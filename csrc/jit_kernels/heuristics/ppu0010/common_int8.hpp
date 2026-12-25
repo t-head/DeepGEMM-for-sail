@@ -641,6 +641,31 @@ get_adaptive_configs_int8(int m, int n, int k, int num_sms) {
     return std::make_tuple(sms, bm, bn, bk, wm, wn, stages, smem);
 }
 
+// Limit adaptive search to shallow grids where a 256-column CTA leaves
+// a partial wave or a short second wave. Keep LUT and environment overrides.
+inline auto fp8_dense_wave_fit(int m, int n, int k, int num_sms, int bm, int bn)
+    -> std::optional<decltype(get_adaptive_configs_int8(m, n, k, num_sms))> {
+    if (m <= 64 || m > 512 || n % 16 || k % 128 || k < (m <= 160 ? 4096 : 1536))
+        return std::nullopt;
+    const bool partial_wave = n > 128 * num_sms && n <= 192 * num_sms;
+    const bool short_tail = m > 160 && n > 256 * num_sms && n <= 320 * num_sms;
+    if ((!partial_wave && !short_tail) || std::getenv("DG_INT8_ADAPTIVE") ||
+        deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal))
+        return std::nullopt;
+
+    auto tile = get_adaptive_configs_int8(m, n, k, num_sms);
+    const auto& [sms, tm, tn, tk, wm, wn, stages, smem] = tile;
+    // A two-stage pipeline needs enough K iterations and a measurable
+    // reduction in padded work (at least 1/16) to offset lower residency.
+    if (k < 12 * tk || (stages == 2 && 16 * tm * tn > 15 * bm * bn))
+        return std::nullopt;
+    // Rotating equal-area tiles only pays off if it eliminates a wave.
+    auto waves = [&](int x, int y) { return ceil_div(ceil_div(m, x) * ceil_div(n, y), num_sms); };
+    if (tm * tn == bm * bn && waves(tm, tn) >= waves(bm, bn))
+        return std::nullopt;
+    return tile;
+}
+
 std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>
 get_best_configs(int m, int n, int k, int num_groups, int num_sms,
                  GemmType gemm_type = GemmType::Normal, int max_block_n = 256,
