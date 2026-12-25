@@ -138,7 +138,7 @@ template <GemmType kGemmType,
           uint32_t BLOCK_SIZE, int kNumStages, typename MockMainloopFp4,
           EpilogueType kEpilogueVariant = EpilogueType::Default,
           bool kApplySwigluLimit = false, bool kUseSiTU = false,
-          bool kHasLinearBeta = false,
+          bool kHasLinearBeta = false, bool kEnableBReuse = false,
           bool kRegisterEpilogue = kUseSiTU>
 __device__ __forceinline__ void
 fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
@@ -164,7 +164,10 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
 
     using TiledMma = typename MockMainloopFp4::TiledMma;
 
-    using TileScheduler = FusedGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N, kNumGroups>;
+    constexpr int kNumKBlocks = math::ceil_div(SHAPE_K, BLOCK_K);
+    constexpr int kNumNBlocks = math::ceil_div(SHAPE_N, BLOCK_N);
+    using TileScheduler = FusedGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N,
+                                             kNumGroups, kNumNBlocks, kEnableBReuse ? 1 : 2>;
 
     // The existing SiTU JIT uses Default for the shared-memory variant.
     // Select the packed output traits without changing the launch ABI.
@@ -181,6 +184,8 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
     static_assert(!kUseSiTU || (kRegisterEpilogue && !kApplySwigluLimit));
     static_assert(!kRegisterEpilogue || (is_act_and_quant_fused(kEpilogueType) &&
                   fp4_situ_tile(BLOCK_N, WARP_N) && SHAPE_N % 64 == 0));
+    static_assert(!kEnableBReuse || FusedEpilogueCfg::kSmemSize == 0,
+                  "The shared epilogue overwrites the operand ring");
 
     // Shared memory
     using TsmCfg = GemmSmemConfigFp4<kNumStages, BLOCK_M, BLOCK_N, BLOCK_K, MockMainloopFp4, FusedEpilogueCfg::kSmemSize>;
@@ -265,6 +270,10 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
         SrcSFT* dst_ptr = (SrcSFT*)smem_sfa + SmemLayoutSFA{}(make_coord(make_coord(tid_m % 64, tid_m / 64), tid_k, pipe_write));
         // acp b16 does not have zfill field.
         if constexpr (!kAligned) {
+          if constexpr (kEnableBReuse) {
+            // Reversing the ring can move a partial K tile into a previously full slot.
+            if (!k_valid && tid_m < ScaleMsPerTile) *dst_ptr = 0;
+          }
           // k tail is data-dependent on k_idx, so this path must stay predicated.
           bool token_mask = row_valid[idx] && k_valid;
           asm volatile(".reg .pred p; ppu.cmpp.ne.b32 p, %2, 0; @p ppu.cp.async.cg.shared.global [%0], [%1], 2;" : : "r"(dst_ptr), "l"(src_ptr), "r"(token_mask));
@@ -381,6 +390,7 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
     // Block scheduler
     uint32_t m_block_idx, n_block_idx;
     TileScheduler deep_scheduler(args.aligned_num_m_blocks, args.expert_ids_and_cumsum);
+    Fp4FusedPipeline<kNumKBlocks, kNumStages> b_pipeline;
 
     uint32_t token_offsets[ACP_SFA_ITER];
     // SFA g2s predicate, precomputed once per block: a token_offset of `shape_m` marks either a
@@ -415,21 +425,26 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
       Tensor gSFB = local_tile(make_mix_tensor_like(mSFB_nk), make_shape(Int<BLOCK_N>{}, Int<ScaleKsPerTile>{}), make_coord(n_block_idx, _)); // (BLK_N,BLK_K,k)
       Tensor tSFBgSFB = gmem_thr_copy_SFB.partition_S(gSFB);
 
-      int k_tile_iter  = 0;
       int k_tile_count = size<2>(gB);
+      int k_tile_iter = b_pipeline.reverse_k ? k_tile_count - 1 : 0;
+      const int k_tile_step = b_pipeline.reverse_k ? -1 : 1;
 
       CUTLASS_PRAGMA_UNROLL
       for (int k_pipe = 0; k_pipe < kNumStages; ++k_pipe) {
         if (k_tile_count > 0) {
+          const int smem_pipe_write = b_pipeline.get_smem_pipe(k_pipe);
+          const bool load_b = !kEnableBReuse || deep_scheduler.current_iter == 1;
           copy_A_to_tsm<SrcT, ACopyInst, TilerA, BLOCK_M, BLOCK_K, STRIDE_AM>(
-              tAsA(_,_,_,k_pipe), args.a_ptr,
-              blk_token_base, BLOCK_K * k_tile_iter, shape_m, thread_idx);
-          copy_aiu(gmem_tiled_copy_B, tBgB(_,_,_,k_tile_iter), tBsB(_,_,_,k_pipe), warp_idx);
-          copy_SFA_to_tsm(k_pipe, k_tile_iter, token_offsets, sfa_row_valid);
-          if (warp_idx == 1) {
-            copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_tile_iter), tSFBsSFB(_,_,_,k_pipe));
+              tAsA(_,_,_,smem_pipe_write), args.a_ptr, blk_token_base,
+              BLOCK_K * k_tile_iter, shape_m, thread_idx);
+          if (load_b) {
+            copy_aiu(gmem_tiled_copy_B, tBgB(_,_,_,k_tile_iter), tBsB(_,_,_,smem_pipe_write), warp_idx);
           }
-          ++k_tile_iter;
+          copy_SFA_to_tsm(smem_pipe_write, k_tile_iter, token_offsets, sfa_row_valid);
+          if (load_b && warp_idx == 1) {
+            copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_tile_iter), tSFBsSFB(_,_,_,smem_pipe_write));
+          }
+          k_tile_iter += k_tile_step;
         }
         cp_async_fence();
         --k_tile_count;
@@ -441,10 +456,7 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
       // PIPELINED MAIN LOOP
       //
 
-      // Current pipe index in smem to read from
-      int smem_pipe_read  = 0;
-      // Current pipe index in smem to write to
-      int smem_pipe_write = 0;
+      int smem_pipe_read = b_pipeline.smem_pipe_start;
 
       Tensor tCsA_p = tCsA(_,_,_,smem_pipe_read);
       Tensor tCsB_p = tCsB(_,_,_,smem_pipe_read);
@@ -470,11 +482,40 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
         // Prefetch the first rmem from the first k-tile
         copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
         copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
-        MockMainloopFp4::sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, 0);
-        MockMainloopFp4::sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, 0);
+        MockMainloopFp4::sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, smem_pipe_read);
+        MockMainloopFp4::sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, smem_pipe_read);
       }
 
+      // Retain B on a hit. On an expert change prefetch B starting at K0.
+      bool has_next_tile = false;
+      bool prefetch_next_b = false;
+      auto prepare_next_tile = [&]() {
+        const uint32_t next_m_block_idx = deep_scheduler.cumsum_m_block_idx + gridDim.x / kNumNBlocks;
+        has_next_tile = next_m_block_idx < deep_scheduler.num_aligned_m_blocks_;
+        if (!has_next_tile) return;
+
+        const uint32_t next_group_idx = __ldg(deep_scheduler.expert_ids_and_cumsum_ + next_m_block_idx).x;
+        prefetch_next_b = next_group_idx != deep_scheduler.curr_group_idx;
+        if (prefetch_next_b) {
+          SrcT* next_b = (SrcT*)args.b_ptr + next_group_idx * STRIDE_BE;
+          SrcSFT* next_scale_b = (SrcSFT*)args.scale_b_ptr + next_group_idx * STRIDE_BSE;
+          tBgB.data() = tBgB.data() + (next_b - gmem_b);
+          tSFBgSFB.data() = tSFBgSFB.data() + (next_scale_b - gmem_scale_b);
+        }
+      };
+
+      auto prefetch_next_tile = [&](int next_k_tile_iter) {
+        if (next_k_tile_iter == 0) prepare_next_tile();
+        if (prefetch_next_b) {
+          copy_aiu(gmem_tiled_copy_B, tBgB(_,_,_,next_k_tile_iter), tBsB(_,_,_,smem_pipe_read), warp_idx);
+          if (warp_idx == 1) {
+            copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,next_k_tile_iter), tSFBsSFB(_,_,_,smem_pipe_read));
+          }
+        }
+      };
+
       auto process_kblock_iterations = [&](auto k_block) {
+        bool load_next_fragments = true;
         // Load A, B shmem->regs for k_block+1
         // Copy gmem to smem before computing gemm on each k-pipe
         if (k_block == K_BLOCK_MAX - 1) {
@@ -485,34 +526,38 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
           // Commit the smem for smem_pipe_read
           if (k_tile_count > 0) {
             copy_A_to_tsm<SrcT, ACopyInst, TilerA, BLOCK_M, BLOCK_K, STRIDE_AM>(
-              tAsA(_,_,_,smem_pipe_write), args.a_ptr,
-              blk_token_base, BLOCK_K * k_tile_iter, shape_m, thread_idx);
-            copy_aiu(gmem_tiled_copy_B, tBgB(_,_,_,k_tile_iter), tBsB(_,_,_,smem_pipe_write), warp_idx);
-            copy_SFA_to_tsm(smem_pipe_write, k_tile_iter, token_offsets, sfa_row_valid);
+                tAsA(_,_,_,smem_pipe_read), args.a_ptr, blk_token_base,
+                BLOCK_K * k_tile_iter, shape_m, thread_idx);
+            copy_aiu(gmem_tiled_copy_B, tBgB(_,_,_,k_tile_iter), tBsB(_,_,_,smem_pipe_read), warp_idx);
+            copy_SFA_to_tsm(smem_pipe_read, k_tile_iter, token_offsets, sfa_row_valid);
             if (warp_idx == 1) {
-              copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_tile_iter), tSFBsSFB(_,_,_,smem_pipe_write));
+              copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_tile_iter), tSFBsSFB(_,_,_,smem_pipe_read));
             }
-            ++k_tile_iter;
+            k_tile_iter += k_tile_step;
+          } else if constexpr (kEnableBReuse) {
+            const int remaining_k_tiles = k_tile_count + kNumStages;
+            prefetch_next_tile(b_pipeline.kNumPrefetchStages - remaining_k_tiles);
+            // Skip the wraparound load after the last K tile.
+            load_next_fragments = remaining_k_tiles > 1;
           }
           cp_async_fence();
           // Advance the tile
           --k_tile_count;
 
-          // Advance the pipe -- Doing it here accounts for K_BLOCK_MAX = 1 (no rmem pipe)
-          ++smem_pipe_read;
-          smem_pipe_read = (smem_pipe_read == kNumStages) ? 0 : smem_pipe_read;
-          smem_pipe_write = smem_pipe_read;
+          smem_pipe_read = b_pipeline.advance_smem_pipe(smem_pipe_read);
 
           // Slice the smem_pipe_read smem
           tCsA_p = tCsA(_,_,_,smem_pipe_read);
           tCsB_p = tCsB(_,_,_,smem_pipe_read);
         }
         // Load A, B shmem->regs for k_block+1
-        auto k_block_next = (k_block + Int<1>{}) % K_BLOCK_MAX;  // static
-        copy(smem_tiled_copy_A, tCsA_p(_,_,k_block_next), tCrA_copy_view(_,_,k_block_next));
-        copy(smem_tiled_copy_B, tCsB_p(_,_,k_block_next), tCrB_copy_view(_,_,k_block_next));
-        MockMainloopFp4::sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<k_block_next>{}, smem_pipe_read);
-        MockMainloopFp4::sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<k_block_next>{}, smem_pipe_read);
+        if (load_next_fragments) {
+          auto k_block_next = (k_block + Int<1>{}) % K_BLOCK_MAX;  // static
+          copy(smem_tiled_copy_A, tCsA_p(_,_,k_block_next), tCrA_copy_view(_,_,k_block_next));
+          copy(smem_tiled_copy_B, tCsB_p(_,_,k_block_next), tCrB_copy_view(_,_,k_block_next));
+          MockMainloopFp4::sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<k_block_next>{}, smem_pipe_read);
+          MockMainloopFp4::sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<k_block_next>{}, smem_pipe_read);
+        }
 
         cute::gemm(tiled_mma, accum, tCrA(_,_,k_block), tCrSFA(_,_,k_block), tCrB(_,_,k_block), tCrSFB(_,_,k_block), accum);
       };
@@ -525,15 +570,16 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
       }); // for_each
 
       CUTLASS_PRAGMA_NO_UNROLL
-      while (k_tile_count > -(kNumStages)) {
-        // Pipeline the outer products with a static for loop.
-        //
-        // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
+      while (k_tile_count > -kNumStages) {
         for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto k_block) {
           process_kblock_iterations(k_block);
-        }); // for_each
+        });
       }
-      cp_async_wait<0>();
+      if constexpr (kEnableBReuse) {
+        if (has_next_tile) b_pipeline.advance_tile(!prefetch_next_b);
+      }
+      // The next prologue waits for prefetched B. Stay within eight async groups.
+      if (!prefetch_next_b || 2 * kNumStages - 1 > 8) cp_async_wait<0>();
       __syncthreads();
 
       // acc write back

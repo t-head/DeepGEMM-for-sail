@@ -481,6 +481,7 @@ GroupedFused,data_type:fp8,groups:256,num_token:1024,topk:8,n:256,k:6144
 GroupedFused,data_type:fp8,groups:16,num_token:17,topk:3,n:256,k:512,quant_type:channel
 
 # --- GroupedFused / fp4 ---
+GroupedFused,data_type:fp4,case:situ_w13,groups:4,num_token:7425,topk:2,n:768,k:3584,situ_linear_beta:25
 GroupedFused,data_type:fp4,case:situ_w13,groups:4,num_token:1,topk:2,n:320,k:3584
 GroupedFused,data_type:fp4,groups:256,num_token:4096,topk:6,n:512,k:4096,distribution:uniform
 GroupedFused,data_type:fp4,groups:256,num_token:4096,topk:6,n:512,k:4096,distribution:uniform,epilogue_type:SiluAndMulPostQuantFp4,swiglu_limit:10.0000

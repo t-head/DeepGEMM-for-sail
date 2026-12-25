@@ -2816,7 +2816,8 @@ def test_m_grouped_gemm_masked(args) -> None:
     return
 
 def _check_fp4_situ_w13(args):
-    # Compare two register tile shapes with the same sorted routes.
+    # Use the same sorted routes for both tiles. E8M0 exponents -4..-2
+    # keep the FP32 dot products exact even when B reuse reverses K.
     e, m, n, k = args['groups'], args['num_token'], args['n'], args['k'] // 2
     assert args['topk'] == 2 and e >= 3
 
@@ -2849,6 +2850,7 @@ def _check_fp4_situ_w13(args):
             activation_type='situ_w13', situ_beta=4.0, situ_linear_beta=args.get('situ_linear_beta'))
         return out, sf
 
+    # BN128 is the direct path on 39 CUs. BN256 can reuse B for the hot expert.
     reference, actual = run(128, 64), run(256, 64)
     if _acc_check:
         assert torch.equal(reference[0], actual[0]), args

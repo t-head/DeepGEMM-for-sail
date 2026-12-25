@@ -231,6 +231,10 @@ the packed pairs in its standalone SiTU kernel, then quantizes to MXFP4.
 Both paths reuse the same W13 and alignment metadata. The register-only
 GEMM rejects incompatible tiles and the former `"situ"` layout.
 
+On PPU1.5 the direct BF16 and register SiTU paths can retain B/SFB when
+the CU budget is divisible by the number of N tiles. Consecutive tiles of
+one expert alternate K direction, which can affect FP32 rounding.
+
 The grouped FP4 GEMMs (`nopad` and `masked`) support an optional **B-swizzled epilogue** (`swizzle_b=True`) that halves store requests via coalesced b64 writes. Preprocess weights with `preprocess_weights_and_scales(mode=MXFP4, fuse_activation=False, weight=w, weight_scale=s, swizzle_b=True)`, then pass `swizzle_b=True` to every GEMM call consuming those weights. Requires N%16==0, no bias, no fused epilogue. Stacks with OverlapPrologue.
 
 #### K-grouped GEMMs (contiguous layout)

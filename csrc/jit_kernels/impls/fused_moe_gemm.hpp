@@ -350,6 +350,7 @@ public:
         bool apply_swiglu_limit;
         bool use_situ;
         bool has_linear_beta;
+        bool enable_b_reuse;
         std::string kernel_name;
     };
 
@@ -388,7 +389,7 @@ __global__ void {}(const Fp4QuantGemmArgs args) {{
         kGemmType, SHAPE_N, SHAPE_K, NUM_GROUPS,
         BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N,
         BLOCK_SIZE, STAGES, MockMainloopFp4,
-        EpilogueType::{}, {}, {}, {}>(args);
+        EpilogueType::{}, {}, {}, {}, {}>(args);
 }}
 
 }}  // namespace deep_gemm
@@ -407,7 +408,8 @@ __global__ void {}(const Fp4QuantGemmArgs args) {{
             args.launch_info.epilogue_type,
             args.launch_info.apply_swiglu_limit,
             args.launch_info.use_situ,
-            args.launch_info.has_linear_beta);
+            args.launch_info.has_linear_beta,
+            args.launch_info.enable_b_reuse);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -553,6 +555,8 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     const bool shared_epilogue = enable_act_and_quant_fusing && !use_situ;
     const EpilogueType kEpilogueType = shared_epilogue
         ? deep_gemm_fp4_common::get_epilogue_type(activation_type) : EpilogueType::Default;
+    const bool enable_b_reuse = !shared_epilogue && is_ppu1v5_device() &&
+                                fp4_fused_along_n(num_sms, n, block_n);
     const int topk = static_cast<int>(m_sum / num_token);
     const int block_size = (block_m / warp_m) * (block_n / warp_n) * 32;
     dim3 grid = get_grid_shape(num_sms);
@@ -582,7 +586,8 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
         .launch_info = {static_cast<int>(n), static_cast<int>(k), static_cast<int>(num_groups),
                         block_m, block_n, block_k, warp_m, warp_n, block_size, num_stages,
                         EpilogueTypeS[static_cast<int>(kEpilogueType)],
-                        apply_swiglu_limit, use_situ, situ_linear_beta > 0.0f, kernel_name},
+                        apply_swiglu_limit, use_situ, situ_linear_beta > 0.0f,
+                        enable_b_reuse, kernel_name},
         .launch_args = {grid, dim3(block_size), smem_size},
         .kernel_params = kernel_params
     };
@@ -628,9 +633,9 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
         DG_HGGC_DRIVER_CHECK(hgFuncGetAttribute(&local_bytes, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel));
 #endif
         printf("[C++ JIT FusedMoeGemm-FP4:]\n");
-        printf("group:%d, problem:[%d, %d, %d], gemm_type:GroupedFused, kernel_strategy:Default\n",
+        printf("group:%d, problem:[%d, %d, %d], gemm_type:GroupedFused, kernel_strategy:%s\n",
                static_cast<int>(num_groups), static_cast<int>(num_token), static_cast<int>(n),
-               static_cast<int>(k));
+               static_cast<int>(k), enable_b_reuse ? "BReuse" : "Default");
         printf("activation:%s, vreg:%d, local_bytes:%d\n",
                enable_act_and_quant_fusing ? activation_type.c_str() : "none", registers, local_bytes);
         printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], kNumStages:%d\n",
