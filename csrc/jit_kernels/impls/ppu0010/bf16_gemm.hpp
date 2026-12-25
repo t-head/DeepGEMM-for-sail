@@ -878,6 +878,20 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         nst = 3;
                         ns = std::min<int64_t>(num_sms, after * other);
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    } else if (k >= 2048) {
+                        // Let longer reductions amortize the work of a wider
+                        // CTA. With too few waves saved by growing only the short
+                        // side, spread a four-stage tile across both axes.
+                        const auto tiles = ceil_div<int64_t>(extent, 192) *
+                                           ceil_div<int64_t>(grow_m ? n : m, 320);
+                        if (3 * ceil_div<int64_t>(tiles, num_sms) <= 2 * ceil_div<int64_t>(before * other, num_sms)) {
+                            bm = grow_m ? 192 : 320;
+                            bn = grow_m ? 320 : 192;
+                            wm = bm / 4;
+                            wn = bn / 4;
+                            ns = std::min<int64_t>(num_sms, tiles);
+                            sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                        }
                     }
                 } else if (!limited && bm == 256 && bn == 256 && wm == 64 && wn == 64 &&
                     bk == 64 && warp_k == bk && nst == 4 && m > 512 && n > 512 &&
