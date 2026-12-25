@@ -637,14 +637,13 @@ get_adaptive_configs_int8(int m, int n, int k, int num_sms, int* warp_k = nullpt
     return std::make_tuple(sms, bm, bn, bk, wm, wn, stages, smem);
 }
 
-// For large, single-resident CTAs, compare full waves of padded MMA work
-// plus A/B traffic in units of one 128-wide K step. Reuse the spill-tested
-// 16-warp candidates and require 10% headroom for pipeline and tail costs.
+// Compare padded MMA work plus A/B traffic in units of one K step.
+// Keep the spill-tested 16-warp candidates from the BF16 selector.
 inline auto fp8_dense_compute_tile(int m, int n, int k, int num_sms, int bm, int bn)
     -> std::optional<decltype(get_adaptive_configs_int8(m, n, k, num_sms))> {
-    if (m <= 160 || n < 2048 || k < 2048 || (bm != 192 && bm != 256) || bn != 256)
-        return std::nullopt;
     constexpr int bk = 128;
+    if (m <= 160 || n < 2048 || k < 12 * bk || (bn != 128 && bn != 256) || (bm != 192 && bm != bn))
+        return std::nullopt;
     auto cost = [&](int x, int y) {
         const auto waves = ceil_div(ceil_div(m, x) * ceil_div(n, y), num_sms);
         return int64_t(waves) * (x * y + bk * (x + y));
@@ -661,9 +660,18 @@ inline auto fp8_dense_compute_tile(int m, int n, int k, int num_sms, int bm, int
             choice = &t;
         }
     }
-    if (!choice || 10 * best > 9 * base)
-        return std::nullopt;
+    if (!choice) return std::nullopt;
     const auto& t = *choice;
+    // A 128-square baseline can run two CTAs per CU. Widening a square
+    // without reducing M tiles also needs headroom for the shorter pipeline.
+    const bool widen_square = bm == bn && t.bm == bm && t.bn > bn;
+    if (bm == 128 || (widen_square && k < 16 * bk)) {
+        if (4 * best > 3 * base) return std::nullopt;
+    } else if (widen_square || k < 24 * bk) {
+        if (10 * best > 9 * base) return std::nullopt;
+    } else if (16 * best > 15 * base) {
+        return std::nullopt;
+    }
     return std::make_tuple(num_sms, t.bm, t.bn, bk, t.wm, t.wn, t.stages,
                            get_smem_config(t.stages, k, t.bm, t.bn, bk, 1));
 }

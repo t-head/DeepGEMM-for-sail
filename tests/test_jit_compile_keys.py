@@ -364,6 +364,16 @@ int int8_checks() {
         cute::get<1>(a.kernel_params.problem_shape) = 768;
         cute::get<2>(a.kernel_params.problem_shape) = 1024;
     }, "aligned N and runtime K", false);
+    // For equal wave counts, narrowing BN saves 1/16 or more, but less
+    // than the 10% needed for a shorter K loop. Keep the two-resident
+    // 128-square baseline when its occupancy outweighs the padded work.
+    using deep_gemm_int8::fp8_dense_compute_tile;
+    const auto long_k = fp8_dense_compute_tile(197, 8192, 3072, 39, 256, 256);
+    if (!long_k || std::get<2>(*long_k) != 224 ||
+        fp8_dense_compute_tile(197, 8192, 2048, 39, 256, 256) ||
+        fp8_dense_compute_tile(197, 2560, 3072, 39, 128, 128))
+        throw std::runtime_error("FP8 dense wave or occupancy guard changed");
+    ++count;
     using Bias = Fp8ChannelwiseRuntime<Fp8ChannelwiseBias>;
     args.type_info = "cutlass::float_e4m3_t";
     const auto plain = Runtime::generate_impl(args);
