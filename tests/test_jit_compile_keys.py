@@ -374,6 +374,19 @@ int int8_checks() {
         fp8_dense_compute_tile(197, 2560, 3072, 39, 128, 128))
         throw std::runtime_error("FP8 dense wave or occupancy guard changed");
     ++count;
+    // Three M tiles and 13 N tiles exactly fill the 39 CUs. The next
+    // N tile needs another wave, so keep the residency-oriented baseline.
+    const deep_gemm_int8::DenseTile narrow{39, 192, 64, 128, 48, 32, 2, {65536, 128, 0}};
+    int warp_k = 0;
+    auto fit = [&](int n, int k) { return deep_gemm_int8::fp8_dense_wave_fit(385, n, k, narrow, warp_k); };
+    const deep_gemm_int8::DenseTile wide{39, 64, 256, 128, 32, 64, 3, {122880, 128, 0}};
+    const auto one_wave = fit(832, 4096);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? one_wave.has_value() :
+        (!one_wave || std::get<6>(*one_wave) != 5 || std::get<0>(std::get<7>(*one_wave)) != 163840 ||
+         fit(848, 4096) || fit(832, 1408) ||
+         deep_gemm_int8::fp8_dense_wave_fit(167, 2560, 4096, wide, warp_k) || warp_k != 0))
+        throw std::runtime_error("FP8 dense single-wave pipeline guard changed");
+    ++count;
     using Bias = Fp8ChannelwiseRuntime<Fp8ChannelwiseBias>;
     args.type_info = "cutlass::float_e4m3_t";
     count += check_change<Runtime>(args, [](auto& a) { a.prefetch_next = true; }, "dense FP8 next tile");

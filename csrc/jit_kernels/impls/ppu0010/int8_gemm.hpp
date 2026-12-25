@@ -713,7 +713,7 @@ static WorkConfigTuple a8w8_config(const torch::Tensor& lhs, int m, int n, int k
         // warp_k/dense_s2_opt selection is applied here.
         const auto lut_kind = deep_gemm_int8::get_a8w8_lut_kind(lhs.scalar_type());
         bool from_runtime_lut = false;
-        auto [ns, bm, bn, bk, wm, wn, nst, sc] = deep_gemm_int8::get_best_configs(
+        auto config = deep_gemm_int8::get_best_configs(
             m, n, k, 1, num_sms, GemmType::Normal, 256, lut_kind, &from_runtime_lut);
         bool dense_s2_opt = false;
         int warp_k = 0;
@@ -721,12 +721,13 @@ static WorkConfigTuple a8w8_config(const torch::Tensor& lhs, int m, int n, int k
             dense_s2_opt = deep_gemm_adaptive::int8_adaptive_enabled(m, n, k);
             if (!dense_s2_opt && plain_dense && lut_kind == deep_gemm_lut::RuntimeLutKind::FP8Channelwise &&
                 num_sms == device_runtime->get_prop()->multiProcessorCount) {
-                if (auto tile = deep_gemm_int8::fp8_dense_wave_fit(m, n, k, num_sms, bm, bn, bk, warp_k)) {
-                    std::tie(ns, bm, bn, bk, wm, wn, nst, sc) = *tile;
+                if (auto tile = deep_gemm_int8::fp8_dense_wave_fit(m, n, k, config, warp_k)) {
+                    config = *tile;
                     dense_s2_opt = true;
                 }
             }
         }
+        const auto& [ns, bm, bn, bk, wm, wn, nst, sc] = config;
         selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k ? warp_k : bk, nst, dense_s2_opt, sc);
     }
 
