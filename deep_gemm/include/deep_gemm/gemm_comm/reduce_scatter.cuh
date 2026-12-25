@@ -33,6 +33,7 @@ constexpr bool is_single_owner_packet(int world, int local_m, int block_n) {
 #include <cute/tensor.hpp>
 #include <cute/algorithm/ppu_copy.hpp>
 #include <cutlass/numeric_conversion.h>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/tix/sys_atomics.cuh>
 
 #if __HGGC_ARCH__ == 150
@@ -566,8 +567,8 @@ __device__ __forceinline__ void sum_rank_packets(const uint4 (&values)[World], u
                 __ppu_bfloat16 b[2];
             } value;
             value.u = reinterpret_cast<const uint32_t*>(&values[rank])[word];
-            x += __bfloat162float(value.b[0]);
-            y += __bfloat162float(value.b[1]);
+            x += DG_BF162FLOAT(value.b[0]);
+            y += DG_BF162FLOAT(value.b[1]);
         }
         packed[word] = native_bf16_pair(x, y);
     }
@@ -833,8 +834,8 @@ __device__ void store_packets(Storage s, int epoch, Acc const& acc, Mma const& m
                 uint32_t u;
                 __ppu_bfloat16 v[2];
             } q;
-            q.v[0] = __float2bfloat16_rn(float(acc(2 * (pair + j))));
-            q.v[1] = __float2bfloat16_rn(float(acc(2 * (pair + j) + 1)));
+            q.v[0] = DG_FLOAT2BF16_RN(float(acc(2 * (pair + j))));
+            q.v[1] = DG_FLOAT2BF16_RN(float(acc(2 * (pair + j) + 1)));
             reinterpret_cast<uint32_t*>(&values)[j] = q.u;
 #endif
         }

@@ -15,6 +15,7 @@ namespace norm_groups = ::cooperative_groups;
 
 
 #include <hggc_bf16.h>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/impls/bf16_bias_pipeline.cuh>
 #include <deep_gemm/impls/dense_fused.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
@@ -190,7 +191,7 @@ __device__ __forceinline__ void norm_bf16x8(
         const auto* x = reinterpret_cast<const __ppu_bfloat162*>(&packs[group]);
         #pragma unroll
         for (int j = 0; j < kElementsPerPack / 2; ++j) {
-            const float2 pair = __bfloat1622float2(x[j]);
+            const float2 pair = DG_BF1622FLOAT2(x[j]);
             partial[group] = fmaf(pair.x, pair.x, partial[group]);
             partial[group] = fmaf(pair.y, pair.y, partial[group]);
         }
@@ -211,9 +212,9 @@ __device__ __forceinline__ void norm_bf16x8(
         auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&y);
         #pragma unroll
         for (int j = 0; j < kElementsPerPack / 2; ++j) {
-            const float2 vx = __bfloat1622float2(x[j]);
-            const float2 vw = __bfloat1622float2(w[j]);
-            pairs[j] = __floats2bfloat162_rn((vx.x * vw.x) * inv, (vx.y * vw.y) * inv);
+            const float2 vx = DG_BF1622FLOAT2(x[j]);
+            const float2 vw = DG_BF1622FLOAT2(w[j]);
+            pairs[j] = DG_FLOATS2BF162_RN((vx.x * vw.x) * inv, (vx.y * vw.y) * inv);
         }
         output[col] = y;
     }
@@ -314,7 +315,7 @@ __device__ __forceinline__ void store_staged_residual(
         #pragma unroll
         for (int j = 0; j < kPairsPerRow; ++j) {
             const auto* values = bias + first_col + col + j * kMmaN / kRowHalves;
-            bias_pairs[j] = __bfloat1622float2(*reinterpret_cast<const __ppu_bfloat162*>(values));
+            bias_pairs[j] = DG_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(values));
         }
     }
     // Follow the MMA accumulator layout and round only after both addends.
@@ -330,13 +331,13 @@ __device__ __forceinline__ void store_staged_residual(
                 for (int j = 0; j < kPairsPerRow; ++j) {
                     const int offset = j * kMmaN / kRowHalves;
                     const int idx = half * kElementsPerPair + (j % kRowHalves) * kRowHalves * kElementsPerPair;
-                    const auto r = __bfloat1622float2(*reinterpret_cast<const __ppu_bfloat162*>(src + offset));
+                    const auto r = DG_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(src + offset));
                     float x = acc[mi][j / kRowHalves][idx], y = acc[mi][j / kRowHalves][idx + 1];
                     if constexpr (Bias) {
                         x += bias_pairs[j].x;
                         y += bias_pairs[j].y;
                     }
-                    *reinterpret_cast<__ppu_bfloat162*>(dst + offset) = __floats2bfloat162_rn(x + r.x, y + r.y);
+                    *reinterpret_cast<__ppu_bfloat162*>(dst + offset) = DG_FLOATS2BF162_RN(x + r.x, y + r.y);
                 }
             }
         }
@@ -565,9 +566,9 @@ __device__ void gemm_add_norm_row_partials(AddNormArgs p, char* smem) {
                     #pragma unroll
                     for (int ch = 0; ch < kColPairs; ++ch) {
                         const int pair_index = 2 * (ch * kRowsPerLane + rh);
-                        const auto pair = __floats2bfloat162_rn(accum[mi][ni][pair_index], accum[mi][ni][pair_index + 1]);
+                        const auto pair = DG_FLOATS2BF162_RN(accum[mi][ni][pair_index], accum[mi][ni][pair_index + 1]);
                         values[mi][ni][rh][ch] = pair;
-                        const float2 x = __bfloat1622float2(pair);
+                        const float2 x = DG_BF1622FLOAT2(pair);
                         even_sum = fmaf(x.x, x.x, even_sum);
                         odd_sum = fmaf(x.y, x.y, odd_sum);
                     }
@@ -622,11 +623,11 @@ __device__ void gemm_add_norm_row_partials(AddNormArgs p, char* smem) {
                     for (int ch = 0; ch < kColPairs; ++ch) {
                         const int col = ni * Layout::kMmaN + ch * Layout::kHalfMmaN;
                         const auto v = values[mi][ni][rh][ch];
-                        const float2 x = __bfloat1622float2(v);
-                        const float2 w = __bfloat1622float2(*reinterpret_cast<const __ppu_bfloat162*>(gamma + first_col + col));
+                        const float2 x = DG_BF1622FLOAT2(v);
+                        const float2 w = DG_BF1622FLOAT2(*reinterpret_cast<const __ppu_bfloat162*>(gamma + first_col + col));
                         *reinterpret_cast<__ppu_bfloat162*>(residual + base + col) = v;
                         *reinterpret_cast<__ppu_bfloat162*>(out + base + col) =
-                            __floats2bfloat162_rn((x.x * w.x) * inv, (x.y * w.y) * inv);
+                            DG_FLOATS2BF162_RN((x.x * w.x) * inv, (x.y * w.y) * inv);
                     }
                 }
             }
