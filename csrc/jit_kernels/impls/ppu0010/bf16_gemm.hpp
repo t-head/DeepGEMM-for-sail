@@ -1092,6 +1092,9 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                             // Amortize B loads over 25% more rows without
                             // increasing the per-wave work times wave count.
                             bm = 320;
+                        } else if (5 * waves(256, 320) <= 4 * budget) {
+                            // Apply the same wave budget to A reuse along N.
+                            bn = 320;
                         }
                     }
                     wm = bm / 4;
