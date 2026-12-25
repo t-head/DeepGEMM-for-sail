@@ -1033,7 +1033,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     }
                 } else if (!limited && bm == 256 && bn == 256 && wm == 64 && wn == 64 &&
                     bk == 64 && warp_k == bk && nst == 4 && m > 512 && n > 512 &&
-                    k >= 4 * bk && k < 2048 && k % 64 == 0 && n % 8 == 0) {
+                    k >= 2 * bk && k < 2048 && k % 64 == 0 && n % 8 == 0) {
                     // Use spare CTA slots for the smallest tile within
                     // the wave budget. Smaller inputs allow a fifth stage.
                     const auto tiles = [&](int h, int w) {
@@ -1042,6 +1042,10 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     const auto budget = ceil_div<int64_t>(tiles(bm, bn), num_sms) * num_sms;
                     for (auto [h, w] : {std::pair{128, 128}, {192, 128}, {128, 192}, {128, 256},
                                         {256, 128}, {192, 192}, {192, 256}, {256, 192}}) {
+                        // With only two or three K tiles, retain the full N
+                        // span and 16 warps while trimming one quarter of M.
+                        if (k < 4 * bk && (h != 192 || w != 256))
+                            continue;
                         const auto blocks = tiles(h, w);
                         if (blocks > budget)
                             continue;
@@ -1050,7 +1054,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         wm = h / 4;
                         wn = w / 4;
                         // A fifth stage needs at least five K tiles.
-                        nst = h + w <= 384 && k >= 5 * bk ? 5 : 4;
+                        nst = std::min(k / bk, h + w <= 384 ? 5 : 4);
                         ns = std::min<int64_t>(num_sms, blocks);
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                         break;
