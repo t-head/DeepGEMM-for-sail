@@ -895,6 +895,21 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                     }
                 }
+                // Reduce M and K together when all 96-column tiles
+                // still fit a single wave without widening N.
+                if (!limited && bm == 192 && wm == 48 && bk == 128 && warp_k == bk &&
+                    bn == 96 && wn == 48 && nst == 3 &&
+                    m > bm && n >= 512 && n % 8 == 0 && k >= 2048 && k % 128 == 0) {
+                    const auto tiles = ceil_div<int64_t>(m, 128) * ceil_div<int64_t>(n, bn);
+                    if (tiles <= num_sms) {
+                        bm = 128;
+                        wm = 32;
+                        bk = warp_k = 64;
+                        nst = 5;
+                        ns = tiles;
+                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    }
+                }
                 // Exchange K depth for a wider tile and deeper pipeline at
                 // equal shared memory cost when a third of waves disappear.
                 if (!limited && bm == 192 && bn == 128 && bk == 128 && wm == 48 &&
