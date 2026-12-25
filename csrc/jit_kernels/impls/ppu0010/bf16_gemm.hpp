@@ -833,7 +833,25 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             use_memory_policies = memory_policies_enabled();
             if constexpr (Variant == Bf16GemmVariant::kDefault &&
                           std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
-                if (!limited && bm == 256 && bn == 256 && wm == 64 && wn == 64 &&
+                // Expand the two-warp axis to four warps for more operand reuse.
+                // Require half as many waves with at most 10% more padding work.
+                if (!limited && ((bm == 128 && bn == 256) || (bm == 256 && bn == 128)) &&
+                    wm == 64 && wn == 64 && bk == 64 && warp_k == bk && nst == 4 &&
+                    m > 512 && n > 512 && k >= 1024 && k % 64 == 0 && n % 8 == 0) {
+                    const bool grow_m = bm == 128;
+                    const int extent = grow_m ? m : n;
+                    const auto other = ceil_div<int64_t>(grow_m ? n : m, 256);
+                    const auto before = ceil_div<int64_t>(extent, 128);
+                    const auto after = ceil_div<int64_t>(extent, 320);
+                    if (320 * after * 10 <= 128 * before * 11 &&
+                        2 * ceil_div<int64_t>(after * other, num_sms) <= ceil_div<int64_t>(before * other, num_sms)) {
+                        (grow_m ? bm : bn) = 320;
+                        (grow_m ? wm : wn) = 80;
+                        nst = 3;
+                        ns = std::min<int64_t>(num_sms, after * other);
+                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    }
+                } else if (!limited && bm == 256 && bn == 256 && wm == 64 && wn == 64 &&
                     bk == 64 && warp_k == bk && nst == 4 && m > 512 && n > 512 &&
                     k >= 2048 && k % 64 == 0 && n % 8 == 0) {
                     std::tie(bm, bn) = select_bf16_wave_tile(m, n, num_sms);
