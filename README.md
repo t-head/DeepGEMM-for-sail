@@ -315,10 +315,9 @@ output on one device and alive through graph replay. Use 128-byte-aligned
 weights and activations, K divisible by 64 and at least 192, N divisible by 128.
 The output must be disjoint from the inputs. The kernel selects each weight
 directly from its address table and computes `dx_g = dy_g @ weight_g`.
-Forward and dgrad use a persistent grid. The next tile loads all three
-operand stages while the previous tile stores its BF16 output in separate
-scratch memory. The scheduler reads expert ends on the device. No expert
-tile table or host read of live row counts is required.
+Forward and dgrad reuse the CUTLASS grouped BF16 mainloop and compact
+prefix-sum scheduler. Each tile reads its expert's weight address on the
+device, so no stacked weight tensor or host read of live row counts is required.
 
 For expert `g`, let `update = a_g.float().T @ b_g.float()`. All output modes
 accumulate the dot product in FP32. Place every tensor and expert buffer on

@@ -2466,9 +2466,8 @@ def test_k_grouped_gemm_contiguous(args) -> None:
 
 def _check_unstacked_bf16_projections():
     # FC1 and FC2. Empty experts and tails straddling a 256-row boundary.
-    counts = [0, 3, 265, 0]
-    ends = _wgrad_expert_ends(counts)
-    for k, n in ((1280, 2560), (2560, 640)):
+    for k, n, counts in ((1280, 2560, [0, 3, 1025, 0]), (2560, 640, [0, 3, 265, 0])):
+        ends = _wgrad_expert_ends(counts)
         dy = torch.randn((sum(counts), k), device="cuda", dtype=torch.bfloat16)
         weights = [torch.randn((k, n), device=dy.device, dtype=dy.dtype) for _ in counts]
         ptrs = torch.tensor([w.data_ptr() for w in weights], device=dy.device, dtype=torch.int64)
@@ -2482,6 +2481,17 @@ def _check_unstacked_bf16_projections():
         y = torch.full_like(dy, float("nan"))
         deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs, out=y, ends=ends)
         ref = torch.cat([part.float() @ w.float().T for part, w in zip(x.split(counts), weights, strict=True)])
+        assert (y.float() - ref).norm() < 0.004 * ref.norm()
+        # Reuse the captured graph with a different expert assignment and pointer table.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs, out=y, ends=ends)
+        ptrs.copy_(ptrs.flip(0))
+        ends.copy_(_wgrad_expert_ends(counts[::-1]))
+        y.fill_(float("nan"))
+        graph.replay()
+        ref = torch.cat([part.float() @ w.float().T
+                         for part, w in zip(x.split(counts[::-1]), reversed(weights), strict=True)])
         assert (y.float() - ref).norm() < 0.004 * ref.norm()
         _expect_wgrad_error(
             lambda: deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs[:-1], out=y, ends=ends),

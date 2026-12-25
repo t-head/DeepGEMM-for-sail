@@ -320,7 +320,11 @@ public:
       auto offset_a = deep_scheduler.curr_offset_a();
       auto offset_b = deep_scheduler.curr_offset_b(m_block_idx);
       const ElementA* ptr_A = reinterpret_cast<const ElementA*>(params.mainloop.ptr_A) + offset_a;
-      const ElementB* ptr_B = reinterpret_cast<const ElementB*>(params.mainloop.ptr_B) + offset_b;
+      const ElementB* ptr_B;
+      if constexpr (TileScheduler::GEMM_TYPE == GemmType::MGroupedNoPad && TileScheduler::kIndirectB)
+        ptr_B = reinterpret_cast<const ElementB* const*>(params.mainloop.ptr_B)[expert_id];
+      else
+        ptr_B = reinterpret_cast<const ElementB*>(params.mainloop.ptr_B) + offset_b;
 
       auto blk_coord_mnkl = make_coord(m_coord, n_coord, _, l_coord);
       CollectiveMainloop collective_mma(params.mainloop, take<0, 3>(problem_shape_MNKL));
@@ -1298,7 +1302,11 @@ public:
       }
       auto problem_shape_MNKL = ProblemShape{M, N, K, L};
       const ElementA* ptr_A = reinterpret_cast<const ElementA*>(params.mainloop.ptr_A) + offset_a;
-      const ElementB* ptr_B = reinterpret_cast<const ElementB*>(params.mainloop.ptr_B) + offset_b;
+      const ElementB* ptr_B;
+      if constexpr (TileScheduler::GEMM_TYPE == GemmType::MGroupedNoPad && TileScheduler::kIndirectB)
+        ptr_B = reinterpret_cast<const ElementB* const*>(params.mainloop.ptr_B)[expert_id];
+      else
+        ptr_B = reinterpret_cast<const ElementB*>(params.mainloop.ptr_B) + offset_b;
 
       // if (thread0()) {
       //   printf("M = %d, N = %d, K = %d, offset_m = %d, expert_id = %d, offset_a = %d, offset_b = %d, m_coord = %d, n_coord = %d, ptr_A = %p, ptr_B = %p\n",
