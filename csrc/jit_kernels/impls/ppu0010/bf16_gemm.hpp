@@ -833,6 +833,17 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             use_memory_policies = memory_policies_enabled();
             if constexpr (Variant == Bf16GemmVariant::kDefault &&
                           std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
+                // For one warp row and at most two waves, halve the column
+                // footprint per warp to fit a third stage without losing warps.
+                if (!limited && m <= bm && bm == wm && wn == 64 && bk == 64 &&
+                    warp_k == bk && nst == 2 && k >= 512 && k % 64 == 0 && n % 8 == 0 &&
+                    n <= 2LL * num_sms * bn && (bm + bn / 2) * bk * 3 <= 128 * 1024) {
+                    bn /= 2;
+                    wn /= 2;
+                    nst = 3;
+                    ns = std::min<int64_t>(num_sms, ceil_div<int64_t>(n, bn));
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                }
                 // Expand the two-warp axis to four warps for more operand reuse.
                 // Require half as many waves with at most 10% more padding work.
                 if (!limited && ((bm == 128 && bn == 256) || (bm == 256 && bn == 128)) &&
