@@ -915,9 +915,24 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     bk == 64 && warp_k == bk && nst == 4 && m > 512 && n > 512 &&
                     k >= 2048 && k % 64 == 0 && n % 8 == 0) {
                     std::tie(bm, bn) = select_bf16_wave_tile(m, n, num_sms);
+                    // In long reductions a 320x192 tile keeps the four-stage
+                    // input footprint but removes 1/16 of the MMA work per wave.
+                    if (bm == 256 && bn == 256 && k > m) {
+                        const auto waves = [&](int h, int w) {
+                            return ceil_div<int64_t>(ceil_div<int64_t>(m, h) * ceil_div<int64_t>(n, w), num_sms);
+                        };
+                        const auto budget = waves(bm, bn);
+                        if (waves(320, 192) <= budget) {
+                            bm = 320;
+                            bn = 192;
+                        } else if (waves(192, 320) <= budget) {
+                            bm = 192;
+                            bn = 320;
+                        }
+                    }
                     wm = bm / 4;
                     wn = bn / 4;
-                    nst = std::max(bm, bn) > 256 ? 3 : (bm + bn <= 384 ? 5 : 4);
+                    nst = bm + bn > 512 ? 3 : (bm + bn <= 384 ? 5 : 4);
                     ns = std::min<int64_t>(num_sms, ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn));
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
