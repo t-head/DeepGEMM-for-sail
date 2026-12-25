@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -420,24 +421,22 @@ static int get_int8_mega_moe_copy_threads(int requested = 0) {
 
 static MegaMoEConfig select_int8_mega_moe(
     int expected_m, int hidden, int intermediate_hidden, int groups, int num_sms, int copy_threads = 0) {
-    const auto select = [&](int n, int k, int min_bn = 0) {
-        return make_phase_config(deep_gemm_int8::get_best_configs(
+    const auto prop = device_runtime->get_prop();
+    const Int8MegaMoETileResources resources{int64_t(prop->sharedMemPerMultiprocessor),
+        prop->maxThreadsPerMultiProcessor, prop->maxThreadsPerBlock, deep_gemm_adaptive::WE_PER_CU};
+    const auto select = [&](int n, int k, bool scatter, const char* env) {
+        auto config = make_phase_config(deep_gemm_int8::get_best_configs(
             expected_m, n, k, groups, num_sms, GemmType::MegaMoE, 256,
-            std::nullopt, nullptr, std::nullopt, nullptr, min_bn));
+            std::nullopt, nullptr, std::nullopt, nullptr, scatter ? 128 : 0, scatter));
+        apply_int8_mega_moe_tile_override(config, std::getenv(env));
+        DG_HOST_ASSERT(int8_mega_moe_tile_fits(config, k, scatter, resources));
+        config.smem_size = static_cast<int>(int8_mega_moe_tile_smem(config, scatter));
+        return config;
     };
-    const auto up = select(intermediate_hidden * 2, hidden);
-    auto down = select(hidden, intermediate_hidden, 128);
-    const int threads = (up.block_m / up.warp_m) * (up.block_n / up.warp_n) * 32;
-    DG_HOST_ASSERT(up.num_stages >= 2 && threads >= 64 && hidden % up.block_k == 0);
+    const auto up = select(intermediate_hidden * 2, hidden, false, "DG_MEGAMOE_INT8_L1_TILE");
+    const auto down = select(hidden, intermediate_hidden, true, "DG_MEGAMOE_INT8_L2_TILE");
     copy_threads = get_int8_mega_moe_copy_threads(copy_threads);
     DG_HOST_ASSERT(copy_threads >= 64 && copy_threads % 32 == 0);
-    DG_HOST_ASSERT(down.num_stages >= 2 && (down.block_n == 128 || down.block_n == 256));
-    const int scatter_rows = (down.block_m / down.warp_m) * 16;
-    const int scatter_warps = (down.block_m / down.warp_m) * (down.block_n / down.warp_n);
-    DG_HOST_ASSERT(scatter_rows % scatter_warps == 0 && (scatter_rows / scatter_warps) % 2 == 0);
-    down.smem_size = std::max(down.num_stages * (down.block_m + down.block_n) * down.block_k,
-        2 * scatter_rows * down.block_n * int(sizeof(float)));
-    DG_HOST_ASSERT(down.smem_size <= 256 * 1024);
     const int ktpf = aligned_copy_ktpf(hidden, up.block_k, 0);
     DG_HOST_ASSERT(ktpf > 0 && int64_t(ktpf) * up.block_k % 512 == 0 &&
                    ceil_div(hidden / up.block_k, ktpf) <= 7);

@@ -12,6 +12,7 @@
 #include "gemm_int8_lut.hpp"
 #include "runtime_lut.hpp"
 #include "adaptive_tile_selector.hpp"
+#include "mega_moe_int8_tile.hpp"
 #include <deep_gemm/common/types.cuh>
 using namespace deep_gemm;
 namespace deep_gemm_int8 {
@@ -646,7 +647,8 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
                  GemmType gemm_type = GemmType::Normal, int max_block_n = 256,
                  std::optional<deep_gemm_lut::RuntimeLutKind> runtime_lut_kind = std::nullopt,
                  bool* from_runtime_lut = nullptr, std::optional<int> fixed_block_n = std::nullopt,
-                 const std::vector<int>* allowed_block_ms = nullptr, int min_block_n = 0) {
+                 const std::vector<int>* allowed_block_ms = nullptr, int min_block_n = 0,
+                 bool mega_moe_scatter = false) {
     TORCH_CHECK(!fixed_block_n ||
         (is_ppu1v5_device() && gemm_type == GemmType::MGroupedNoPad &&
          *fixed_block_n >= 32 && *fixed_block_n <= max_block_n &&
@@ -691,7 +693,9 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
     if (is_ppu1v5_device()) {
         return get_best_configs_ppu1v5(m, n, k, num_groups, num_sms, gemm_type, max_block_n, fixed_block_n, allowed_block_ms);
     }
-    // The PPU0010 MegaMoE caller's min_block_n also constrains the heuristic below.
+    // PPU0010 MegaMoE uses a BN128/WN32 tile to keep shared memory and register
+    // pressure low enough for four resident blocks. Constrain the candidate
+    // set here so the heuristic selects the final tile directly.
     // FIXME: block m can add 16, and blockM/N could be 512, and 48, 96 blockM.
     std::vector<int> block_ms;
     if (gemm_type != GemmType::MGroupedContiguous) {
@@ -703,22 +707,23 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
     } else {
         block_ms = {heuristics_runtime->get_mk_alignment_for_contiguous_layout()};
     }
+    const bool tuned_tile = gemm_type == GemmType::MegaMoE &&
+        deep_gemm::mega::int8_mega_moe_heuristic_tuned_tile(num_sms);
+    const bool tuned_l1 = tuned_tile && !mega_moe_scatter && m >= 128;
+    if (tuned_l1)
+        block_ms = {128};
 
     // block_ns = (256, 128, 64, 32)
     assert(max_block_n > 0 && (max_block_n & (max_block_n - 1)) == 0);
-
     std::vector<int> block_ns;
-    int bit_length = 0;
-    int temp_n = max_block_n;
-    while (temp_n > 0) {
-        bit_length++;
-        temp_n >>= 1;
-    }
-
-    int start = (k > 384) ? (bit_length - 1) : (bit_length - 2);
+    const int start = deep_gemm::mega::int8_mega_moe_heuristic_block_n_start(max_block_n, k);
     // MegaMoE PPU0010 Stage2 requires a wider scatter tile; other callers keep the native candidates.
     for (int x = start; x > 4 && (1 << x) >= min_block_n; --x) {
-        block_ns.push_back(1 << x);
+        const int block_n = 1 << x;
+        if (!tuned_tile ||
+            deep_gemm::mega::int8_mega_moe_heuristic_block_n_allowed(
+                block_n, max_block_n, min_block_n, tuned_tile))
+            block_ns.push_back(block_n);
     }
 
     auto fix_wave_saturate = [num_sms](int x) -> int {
@@ -916,6 +921,12 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
     } else if (best_block_n == 128 || best_block_n == 256) {
         warp_m = (best_block_m != 32) ? best_block_m / 2 : best_block_m;
         warp_n = best_block_n / 4;
+    }
+    warp_n = deep_gemm::mega::int8_mega_moe_heuristic_warp_n(
+        best_block_n, warp_n, tuned_tile && mega_moe_scatter);
+    if (tuned_l1 && best_block_n == 128) {
+        warp_m = 32;
+        warp_n = 64;
     }
 
     if (stage_candidates.empty() || (128 % best_block_n != 0 && 128 / gcd(128, best_block_n) <= 4) ||
