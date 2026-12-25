@@ -15,6 +15,16 @@
 #include <hggc.h>
 #include <hggc_bf16.h>
 
+namespace deep_gemm::scatter_pipeline {
+
+// In a sliced CTA four scatter warps feed the next slice while four reduce
+// the previous one. Only GEMM and scatter participate in the shared ring.
+inline constexpr int kSliceScatterThreads = 128;
+inline constexpr int kSliceWriters = kComputeThreads + kSliceScatterThreads;
+inline constexpr int kSliceReaders = kCtaThreads - kSliceWriters;
+
+}  // namespace deep_gemm::scatter_pipeline
+
 // Linear2 output: scatter expert results, then reduce TopK contributions after rank synchronization.
 namespace deep_gemm::epilogue {
 
@@ -187,13 +197,14 @@ public:
         __syncthreads();
     }
 
-    template <class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
+    template <bool Sliced = false, class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
     CUTLASS_DEVICE void produce(
             BlockShape block_shape_mnk, uint32_t m_coord,
             cute::Tensor<FrgEngine, FrgLayout> const& accumulators,
             TiledMma tiled_mma, int thread_idx, char* smem,
             uint32_t valid_rows, uint32_t& sequence) {
         static_assert(kWarpPipeline);
+        constexpr int kWriters = Sliced ? scatter_pipeline::kSliceWriters : scatter_pipeline::kCtaThreads;
         using namespace cute;
 
         SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem);
@@ -224,7 +235,7 @@ public:
             CUTLASS_PRAGMA_UNROLL
             for (int step_n = 0; step_n < size<3>(divided_identity); ++step_n) {
                 const int smem_stage = sequence % kPipelineSlots;
-                __ppu_barrier_sync(kFreeBarrier + smem_stage, scatter_pipeline::kCtaThreads);
+                __ppu_barrier_sync(kFreeBarrier + smem_stage, kWriters);
                 Tensor shared_accumulator_stage = make_tensor(
                     make_smem_ptr(storage.accumulator.data() +
                                   smem_stage * kSmemStageElements),
@@ -251,13 +262,14 @@ public:
                     }
                 }
 
-                __ppu_barrier_arrive(kReadyBarrier + smem_stage, scatter_pipeline::kCtaThreads, 0);
+                if constexpr (Sliced) asm volatile("" ::: "memory");
+                __ppu_barrier_arrive(kReadyBarrier + smem_stage, kWriters, 0);
                 ++sequence;
             }
         }
     }
 
-    template <class ProblemShape, class BlockShape, class BlockCoord>
+    template <bool Sliced = false, class ProblemShape, class BlockShape, class BlockCoord>
     CUTLASS_DEVICE void consume(ProblemShape problem_shape_mnkl,
             BlockShape block_shape_mnk, BlockCoord block_coord_mnkl,
             int thread_idx, char* smem, uint32_t offset_m,
@@ -265,6 +277,7 @@ public:
             uint32_t& sequence) {
         using namespace cute;
         static_assert(kWarpPipeline);
+        constexpr int kWriters = Sliced ? scatter_pipeline::kSliceWriters : scatter_pipeline::kCtaThreads;
         constexpr int kSmemM = size<0>(SmemLayout{});
         constexpr int kSmemN = size<1>(SmemLayout{});
         const auto N = get<1>(problem_shape_mnkl);
@@ -272,6 +285,24 @@ public:
         const uint32_t tile_row = m_coord * get<0>(block_shape_mnk);
         const uint32_t valid_rows = get<0>(problem_shape_mnkl);
         SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem);
+        const uint32_t lane = thread_idx % 32, warp = thread_idx / 32;
+        uint32_t owner = 0, slot = 0;
+        if constexpr (Sliced) {
+            static_assert(kWorldSize == 8 && !kWideScatterOffset && kScatterWaitKiB == 0 &&
+                          kPipelineSlots == 3 && kSmemM == 32 && kSmemN == 256 &&
+                          get<0>(BlockShape{}) == 128 && get<1>(BlockShape{}) == 256);
+            // Each warp owns eight consecutive rows in each of four subtiles.
+            // Fetch compact route metadata before waiting for GEMM to finish.
+            const uint32_t row = tile_row + (lane / 8) * kSmemM + warp * 8 + lane % 8;
+            if (row < valid_rows) {
+                const auto info = params_.src_info[offset_m + row];
+                owner = info.rank_idx;
+                slot = info.topk_idx * params_.token_capacity + info.token_idx;
+                // EP8 uses three rank bits. Narrow offsets bound slot * 5120 to uint32.
+                slot = (slot << 3) | owner;
+            }
+            asm volatile("" ::: "memory");
+        }
         CUTLASS_PRAGMA_UNROLL
         for (int step_m = 0; step_m < get<0>(BlockShape{}) / kSmemM; ++step_m) {
             const uint32_t subtile_m_begin = tile_row + step_m * kSmemM;
@@ -279,16 +310,50 @@ public:
             CUTLASS_PRAGMA_UNROLL
             for (int step_n = 0; step_n < get<1>(BlockShape{}) / kSmemN; ++step_n) {
                 const int smem_stage = sequence % kPipelineSlots;
-                __ppu_barrier_sync(kReadyBarrier + smem_stage, scatter_pipeline::kCtaThreads);
+                __ppu_barrier_sync(kReadyBarrier + smem_stage, kWriters);
+                if constexpr (Sliced) asm volatile("" ::: "memory");
                 Tensor shared_accumulator_stage = make_tensor(
                     make_smem_ptr(storage.accumulator.data() +
                         smem_stage * cosize_v<SmemLayout>), SmemLayout{});
                 const uint32_t n_base = n_coord * get<1>(block_shape_mnk) + step_n * kSmemN;
-                scatter_subtile<scatter_pipeline::kScatterThreads>(shared_accumulator_stage, N, thread_idx,
-                    offset_m + subtile_m_begin, subtile_m_begin, valid_rows, n_base, scatter_buffer);
-                // Free releases only local shared reuse. The final system fence
-                // and owner notification still publish remote data to reduce.
-                __ppu_barrier_arrive(kFreeBarrier + smem_stage, scatter_pipeline::kCtaThreads, 0);
+                if constexpr (Sliced) {
+                    uint4 values[8];
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int i = 0; i < 8; ++i) {
+                        const uint32_t row = warp * 8 + i;
+                        // The producer fills the entire 32x256 stage, including tail rows.
+                        {
+                            const auto* src = &shared_accumulator_stage(row, lane * 8);
+                            values[i] = *reinterpret_cast<const uint4*>(src);
+                        }
+                    }
+                    // Free permits local reuse only. Peer publication still
+                    // requires a system fence and grid rendezvous after stores.
+                    asm volatile("" ::: "memory");
+                    __threadfence_block();
+                    __ppu_barrier_arrive(kFreeBarrier + smem_stage, kWriters, 0);
+                    asm volatile("" ::: "memory");
+
+                    auto* local = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + n_base;
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int i = 0; i < 8; ++i) {
+                        // All lanes shuffle the packed route; only valid rows scatter.
+                        const auto key = __shfl_sync(0xffffffffu, slot, 8 * step_m + i);
+                        const uint32_t rank = key & 7;
+                        const uint32_t index = key >> 3;
+                        if (subtile_m_begin + warp * 8 + i < valid_rows) {
+                            auto* dst = scatter_buffer.map(local, rank) + index * N;
+                            if (rank == scatter_buffer.rank_idx)
+                                __ppu_global_stbl_bulk_b32x4(dst, values[i]);
+                            else
+                                __ppu_remote_store_bulk_volatile_b32x4(dst, values[i]);
+                        }
+                    }
+                } else {
+                    scatter_subtile<scatter_pipeline::kScatterThreads>(shared_accumulator_stage, N, thread_idx,
+                        offset_m + subtile_m_begin, subtile_m_begin, valid_rows, n_base, scatter_buffer);
+                    __ppu_barrier_arrive(kFreeBarrier + smem_stage, kWriters, 0);
+                }
                 ++sequence;
             }
         }
