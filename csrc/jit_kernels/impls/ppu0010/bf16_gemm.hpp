@@ -848,6 +848,21 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     ns = cols * ceil_div<int64_t>(m, bm);
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
+                // Replace split-K warps with spatial warps and four
+                // shorter stages. Fill idle slots with the smallest M tile
+                // that keeps all 32-column blocks in a single wave.
+                if (!limited && bm == 128 && bn == 32 && bk == 256 && warp_k == 128 &&
+                    wm == 64 && wn == 32 && nst == 3 && m > 96 && m <= bm &&
+                    n >= 5 * bn && n <= num_sms * bn && n % 8 == 0 && k >= 2048 && k % 256 == 0) {
+                    const auto cols = ceil_div<int64_t>(n, bn);
+                    bm = 2 * cols <= num_sms ? 64 : bm;
+                    wm = 32;
+                    wn = bm / 4;
+                    bk = warp_k;
+                    nst = 4;
+                    ns = cols * ceil_div<int64_t>(m, bm);
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                }
                 // A single CTA row with at least half a wave of work cannot
                 // hide read latency behind a later wave. Use five shorter
                 // stages and keep the new grid within the same wave.
