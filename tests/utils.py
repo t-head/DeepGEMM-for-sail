@@ -1036,16 +1036,19 @@ def read_cycle_from_nculog(filename, include_nvfp4_decode=False):
         # The C++ JIT names its kernels by dtype tag (e.g. `ppu0010_attention_mqa_logits_int8`), so
         # include attention and MHC kernels in the totals. Metadata scheduling kernels are
         # reported in `op_cycles` but excluded from the totals.
+        is_streamk_fixup = "fp8_dense_streamk_fixup" in op.lower()
+        is_streamk_op = is_streamk_fixup or ("streamk" in op.lower())
         is_nvfp4_kernel = include_nvfp4_decode and any(
             name in op.lower() for name in ('w4a8_nvfp4', 'dequantize_nvfp4_fp8'))
-        if ("gemm" in op.lower() or "attention" in op.lower() or "mhc" in op.lower() or is_nvfp4_kernel) and "metadata" not in op.lower():
+        if ("gemm" in op.lower() or "attention" in op.lower() or "mhc" in op.lower() or is_nvfp4_kernel or is_streamk_fixup) and "metadata" not in op.lower():
             fwd_cycle_sum += cycle
-            # Decoder contributes time/cycles; efficiency metrics describe the GEMM.
-            if not (include_nvfp4_decode and "dequantize_nvfp4_fp8" in op.lower()):
+            # Helper kernels (NVFP4 decoder, Stream-K fixup) contribute time/cycles;
+            # efficiency metrics describe the GEMM.
+            if not ((include_nvfp4_decode and "dequantize_nvfp4_fp8" in op.lower()) or is_streamk_fixup):
                 fwd_tc_sum = tc_list[i]
                 fwd_hbm_sum = hbm_list[i]
-            # NVFP4 prefill is a decoder followed by GEMM; report their combined time.
-            fwd_time = fwd_time + time_list[i] if include_nvfp4_decode else time_list[i]
+            # Multi-kernel ops (NVFP4 prefill, Tail-Only Split-K) accumulate combined time consistently with cycles.
+            fwd_time = round(fwd_time + time_list[i], 4) if (include_nvfp4_decode or is_streamk_op) else time_list[i]
     # calculate statistics data
     if fwd_cycle_sum != 0:
         # fwd unit case
@@ -1068,7 +1071,7 @@ def run_cycle_on_device(cases, output_file, dev="gpu", mode="metrics", gpu_id="0
     # Kernel filter for the PPU profiler. `attention_` is needed because the C++ JIT emits
     # `ppu00*_attention_mqa_logits_*` / `ppu00*_attention_paged_mqa_logits_*`, which match none of the other terms.
     # Without it the profiler silently reports 0 for these attention kernels.
-    ppu_kernel_name = "--kernel-name 'regex:Kernel|device_kernel|batched_gemvt*|gemm*|attention_|mhc|w4a8_nvfp4|dequantize_nvfp4_fp8'"
+    ppu_kernel_name = "--kernel-name 'regex:Kernel|device_kernel|batched_gemvt*|gemm*|attention_|mhc|w4a8_nvfp4|dequantize_nvfp4_fp8|fp8_dense_streamk_fixup'"
     output_lines = list()
     headers = ["casename","time(us)","cycle","tc efficiency", "hbm efficiency", "dtype", "result", "cmd", "detail"]
     # new_row=["casename"]  metrics.get("name", [])  ["detail"]
@@ -1978,7 +1981,7 @@ def test_gemm(args) -> None:
             else:
                 print("ERROR: Unsupported dtype, please check!")
                 exit(1)
-        t = bench_kineto(test_func, 'gemm', suppress_kineto_output=True)
+        t = sum(bench_kineto(test_func, ('gemm', 'fp8_dense_streamk_fixup'), suppress_kineto_output=True))
         print_dense_performance(args, t)
     return
 
@@ -4420,7 +4423,7 @@ def test_einsum(args) -> None:
 
     if get_benchmark():
         einsum = deep_gemm.int8_einsum if data_type == torch.int8 else deep_gemm.fp8_einsum
-        t = bench_kineto(lambda: einsum(expr, x_fp8, y_fp8, out), 'gemm', suppress_kineto_output=True)
+        t = sum(bench_kineto(lambda: einsum(expr, x_fp8, y_fp8, out), ('gemm', 'fp8_dense_streamk_fixup'), suppress_kineto_output=True))
         # t_cublaslt = bench_kineto(lambda: deep_gemm.einsum(expr, x, y, z, use_cublaslt=True), 'nvjet', suppress_kineto_output=True)
         print(f' > Perf ({b=:4.0f}, {h=}, {r=}, {d=}): ',
                 f'{t * 1e6:4.0f} us | '
