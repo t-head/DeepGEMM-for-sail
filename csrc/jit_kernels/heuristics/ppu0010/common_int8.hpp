@@ -952,3 +952,36 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
 }
 
 } // namespace deep_gemm_int8
+
+namespace deep_gemm {
+
+// Dense and collective Channelwise GEMMs share this accumulator budget.
+inline constexpr bool fp8_dense_needs_promotion(int k) { return k > 4096; }
+
+// The additional FP32 accumulator makes wide warp tiles spill on PPU0015.
+// Apply only to automatic FP8 selection; caller configs and runtime LUTs win.
+template <typename Config>
+inline Config constrain_fp8_promotion_config(Config config, int k, int m, int n) {
+    const auto refine = [k](Config candidate) {
+        auto& [sms, bm, bn, bk, wm, wn, stages, smem] = candidate;
+        if (fp8_dense_needs_promotion(k) && wm * wn > 2048) {
+            bm = std::min(bm, 128);
+            wm = bm % 32 == 0 ? 32 : 16;
+            smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);
+        }
+        return candidate;
+    };
+    config = refine(config);
+    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    if ((bm / wm) * (bn / wn) > deep_gemm_adaptive::MAX_WARPS_PER_BLOCK) {
+        // Reducing WM for FP32 promotion can invalidate an adaptive warp
+        // grid. Reuse the ordinary dense selector for this automatic call.
+        config = refine(deep_gemm_int8::get_best_configs_dense_ppu1v5(m, n, k, 1, get_num_sms()));
+    }
+    TORCH_CHECK((std::get<1>(config) / std::get<4>(config)) *
+                (std::get<2>(config) / std::get<5>(config)) <= deep_gemm_adaptive::MAX_WARPS_PER_BLOCK,
+                "automatic FP8 promotion tile exceeds the CTA thread limit");
+    return config;
+}
+
+} // namespace deep_gemm
