@@ -389,6 +389,16 @@ int int8_checks() {
          deep_gemm_int8::fp8_dense_wave_fit(167, 2560, 4096, wide, warp_k) || warp_k != 0))
         throw std::runtime_error("FP8 dense single-wave pipeline guard changed");
     ++count;
+    auto trim = [&](int m, int bm, int k = 4096) {
+        deep_gemm_int8::DenseTile base{39, bm, 256, 128, bm / 4, 64, 4, {0, 128, 0}};
+        return deep_gemm_int8::fp8_dense_wave_fit(m, 9216, k, base, warp_k);
+    };
+    const auto small = trim(224, 256), large = trim(288, 192), extra_row = trim(289, 192);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? (small || large || extra_row) :
+        (!small || *small != deep_gemm_int8::DenseTile{39, 224, 256, 128, 112, 32, 4, {245760, 128, 0}} ||
+         !large || *large != deep_gemm_int8::DenseTile{39, 288, 256, 128, 144, 32, 3, {208896, 128, 0}} ||
+         !extra_row || std::get<1>(*extra_row) != 320 || trim(224, 256, 2048)))
+        throw std::runtime_error("FP8 dense M padding guard changed");
     using Bias = Fp8ChannelwiseRuntime<Fp8ChannelwiseBias>;
     args.type_info = "cutlass::float_e4m3_t";
     count += check_change<Runtime>(args, [](auto& a) { a.prefetch_next = true; }, "dense FP8 next tile");

@@ -724,8 +724,21 @@ inline std::optional<DenseTile> fp8_dense_wave_fit(int m, int n, int k, DenseTil
         warp_k = wk;
         return tile;
     }
-    if (m > 512 || (!partial_wave && !short_tail))
-        return fp8_dense_compute_tile(m, n, k, num_sms, bm, bn);
+    if (m > 512 || (!partial_wave && !short_tail)) {
+        auto tile = fp8_dense_compute_tile(m, n, k, num_sms, bm, bn);
+        const auto& [sms, tm, tn, tk, wm, wn, stages, smem] = tile ? *tile : base;
+        // Trim a 32-row band only when the CTA grid stays unchanged.
+        // A 2 x 8 warp grid keeps 16 warps and the original K pipeline.
+        // On a single wave, short K loops do not reliably amortize this layout.
+        if (m > 160 && tn == 256 && tk == 128 && (tm == 256 || tm == 320) &&
+            ceil_div(m, tm - 32) == ceil_div(m, tm) &&
+            (k > 4 * stages * tk || int64_t(ceil_div(m, tm)) * ceil_div(n, tn) > sms)) {
+            const int rows = tm - 32;
+            return DenseTile{sms, rows, tn, tk, rows / 2, 32, stages,
+                             get_smem_config(stages, k, rows, tn, tk, 1)};
+        }
+        return tile;
+    }
     auto tile = get_adaptive_configs_int8(m, n, k, num_sms);
     const auto& [sms, tm, tn, tk, wm, wn, stages, smem] = tile;
     // A two-stage pipeline needs enough K iterations and a measurable
