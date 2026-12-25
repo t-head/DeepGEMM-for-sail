@@ -1684,8 +1684,20 @@ template <bool RowBias = false>
         !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
         return false;
     const auto prop = device_runtime->get_prop();
-    const int stages = buffered_output_stages(m, n, k, get_num_tensor_sms_810e(),
-        prop->multiProcessorCount, std::string(prop->name) == "ZW-M890P", true);
+    const int sms = get_num_tensor_sms_810e();
+    const bool p2 = !RowBias && std::strcmp(prop->name, "ZW-M890P2") == 0;
+    const int stages = buffered_output_stages(m, n, k, sms,
+        prop->multiProcessorCount, p2 || std::strcmp(prop->name, "ZW-M890P") == 0, true);
+    if (p2) {
+        // Preserve the adaptive tile when changing the grid would add padding
+        // or waves. Require complete pipeline rings for cross-tile prefetch.
+        if (!stages || k > 8192 || (k / 64) % stages != 0)
+            return false;
+        const auto tile = select_dense_bf16_tile(m, n, k, sms);
+        if (std::get<1>(tile) != 256 || std::get<2>(tile) != 256 ||
+            (k >= 2048 && select_bf16_wave_tile(m, n, sms) != std::pair{256, 256}))
+            return false;
+    }
     if (!stages || deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
                                                    deep_gemm_lut::RuntimeLutKind::BF16)) return false;
     using Runtime = BF16BufferedOutputRuntime<RowBias>;
