@@ -2449,7 +2449,7 @@ def _check_k_grouped_nopad_wgrad_contract():
     try:
         _check_wgrad_invalid_output_modes()
         _check_wgrad_bf16_accumulation()
-        for m, n in ((64, 64), (256, 256), (2560, 640)):
+        for m, n in ((64, 64), (192, 320), (256, 256), (2560, 640)):
             _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n)
         _check_wgrad_fp32_pointer_table_graph_with_changing_expert_ends()
         _check_wgrad_invalid_fp32_pointer_table()

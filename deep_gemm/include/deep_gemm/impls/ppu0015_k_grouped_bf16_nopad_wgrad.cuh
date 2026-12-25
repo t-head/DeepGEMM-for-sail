@@ -5,6 +5,7 @@
 #include <cutlass/bfloat16.h>
 #include <cutlass/arch/memory_ppu.h>
 #include <deep_gemm/common/k_grouped_bf16_nopad_args.cuh>
+#include <deep_gemm/scheduler/k_grouped_nopad_scheduler.cuh>
 #include <deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh>
 
 namespace deep_gemm::k_grouped_nopad_wgrad {
@@ -206,19 +207,16 @@ struct WgradKernel {
     const int warp_id = __shfl_sync(0xFFFFFFFFU, threadIdx.x / 32, 0);
     const int lane = threadIdx.x % 32;
     const int warp_row = warp_id / kWarpsN, warp_col = warp_id % kWarpsN;
-    const int m_blocks = p.shape_m / BLOCK_M;
-    const int n_blocks = Route == PackedWgradRows::Long
-        ? (p.shape_n + BLOCK_N - 1) / BLOCK_N
-        : p.shape_n / BLOCK_N;
-    const int tiles_per_e = m_blocks * n_blocks;
-    const int total = p.num_groups * tiles_per_e;
-    for (int t = blockIdx.x; t < total; t += gridDim.x) {
-      const int expert = t / tiles_per_e;
-      const int tile = t % tiles_per_e;
-      const int m0 = tile / n_blocks * BLOCK_M;
-      const int n0 = tile % n_blocks * BLOCK_N;
-      const int begin = expert == 0 ? 0 : __ldg(p.grouped_layout + expert - 1);
-      const int end = __ldg(p.grouped_layout + expert);
+    // One M tile per swizzle group preserves row-major order. Visit empty
+    // experts for overwrite, separate C and bounds validation.
+    using Scheduler = KGroupedNopadScheduler<0, BLOCK_M, BLOCK_N, 0, 0, 1, true>;
+    Scheduler scheduler(p.grouped_layout, p.shape_m, p.num_groups, math::ceil_div(p.shape_n, BLOCK_N));
+    uint32_t expert, tile_m, tile_n;
+    while (scheduler.fetch_next_work(expert, tile_m, tile_n)) {
+      const int m0 = tile_m * BLOCK_M;
+      const int n0 = tile_n * BLOCK_N;
+      const int begin = scheduler.current_k_start;
+      const int end = scheduler.current_k_start + scheduler.current_shape_k;
       if (begin < 0 || end < begin || end > p.k_capacity) {
         asm("ppu.trap;");
         return;

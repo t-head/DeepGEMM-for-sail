@@ -18,23 +18,33 @@ struct KGroupedNopadScheduler {
     static constexpr uint32_t NUM_N_BLOCKS = kNumNBlocks;
 
     const int32_t* grouped_layout;  // Exclusive K ends in device memory.
-    uint32_t current_iter = 0;
+    uint32_t next_block_idx = blockIdx.x;
     uint32_t num_blocks;
     uint32_t num_m_blocks;
+    const uint32_t num_n_blocks;
     uint32_t curr_group_idx = 0;
     uint32_t current_shape_k = 0;
     uint32_t current_k_start = 0;
     bool group_loaded = false;
 
     __device__ __forceinline__ explicit KGroupedNopadScheduler(const int32_t* grouped_layout_, uint32_t shape_m)
-        : grouped_layout(grouped_layout_) {
+        : KGroupedNopadScheduler(grouped_layout_, shape_m, kNumGroups, NUM_N_BLOCKS) {}
+
+    __device__ __forceinline__ KGroupedNopadScheduler(const int32_t* grouped_layout_, uint32_t shape_m,
+                                                     uint32_t groups, uint32_t n_blocks)
+        : grouped_layout(grouped_layout_), num_n_blocks(n_blocks) {
         num_m_blocks = math::ceil_div(shape_m, BLOCK_M);
-        num_blocks = kNumGroups * num_m_blocks * NUM_N_BLOCKS;
+        num_blocks = groups * num_m_blocks * num_n_blocks;
     }
 
     __device__ __forceinline__ void get_swizzled_block_idx(const uint32_t num_m_blocks, int block_idx,
                                                             uint32_t& m_block_idx, uint32_t& n_block_idx) {
-        constexpr uint32_t num_blocks_per_group = kNumNBlocks * kNum1DBlocksPerGroup;
+        if constexpr (kNum1DBlocksPerGroup == 1) {
+            m_block_idx = block_idx / num_n_blocks;
+            n_block_idx = block_idx % num_n_blocks;
+            return;
+        }
+        const uint32_t num_blocks_per_group = num_n_blocks * kNum1DBlocksPerGroup;
         const uint32_t group_idx = block_idx / num_blocks_per_group;
         const uint32_t first_block_idx = group_idx * kNum1DBlocksPerGroup;
         const uint32_t in_group_idx = block_idx % num_blocks_per_group;
@@ -44,7 +54,8 @@ struct KGroupedNopadScheduler {
     }
 
     __device__ __forceinline__ void load_group_bounds(const uint32_t group_idx) {
-        if (group_loaded && curr_group_idx == group_idx) {
+        // Avoid carrying cached bounds across runtime wgrad tiles with short expert grids.
+        if (kNumGroups != 0 && group_loaded && curr_group_idx == group_idx) {
             return;
         }
         current_k_start = group_idx == 0 ? 0 : static_cast<uint32_t>(grouped_layout[group_idx - 1]);
@@ -54,21 +65,22 @@ struct KGroupedNopadScheduler {
     }
 
     __device__ __forceinline__ bool fetch_next_work(uint32_t& group_idx, uint32_t& m_block_idx, uint32_t& n_block_idx) {
-        const uint32_t blocks_per_group = num_m_blocks * NUM_N_BLOCKS;
+        const uint32_t blocks_per_group = num_m_blocks * num_n_blocks;
         while (true) {
-            const auto next_block_idx = (current_iter++) * gridDim.x + blockIdx.x;
-            if (next_block_idx >= num_blocks) {
+            const auto block = next_block_idx;
+            next_block_idx += gridDim.x;
+            if (block >= num_blocks) {
                 return false;
             }
 
-            group_idx = next_block_idx / blocks_per_group;
+            group_idx = block / blocks_per_group;
             load_group_bounds(group_idx);
-            // Empty groups need an epilogue only when C and D are separate.
+            // Return empty groups when the epilogue must copy C or zero the output.
             if (!kSeparateC && current_shape_k == 0) {
                 continue;
             }
 
-            const uint32_t block_idx_in_group = next_block_idx - group_idx * blocks_per_group;
+            const uint32_t block_idx_in_group = block - group_idx * blocks_per_group;
             get_swizzled_block_idx(num_m_blocks, block_idx_in_group, m_block_idx, n_block_idx);
             return true;
         }
