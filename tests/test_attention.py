@@ -460,6 +460,9 @@ def test_paged_mqa_logits_loop():
         test_paged_mqa_logits(parse_deepgemm_string_re(case))
     test_fp8_paged_mqa_logits_grouped_graph_replay(8, 65)
     test_fp8_paged_mqa_logits_grouped_graph_replay(32, 32769)
+    # H32 needs two waves of three grouped workers per CU to enable both schedules.
+    switch_queries = max(256, 2 * 3 * deep_gemm.get_num_sms())
+    test_fp8_paged_mqa_logits_grouped_graph_replay(32, 1024, num_queries=switch_queries, switch_schedule=True)
     test_fp8_paged_mqa_logits_grouped_graph_replay(32, 513, num_queries=4097)
     test_fp8_paged_mqa_logits_grouped_graph_replay(32, 640, num_queries=321)
     test_fp8_paged_mqa_logits_grouped_graph_replay(32, 65, num_queries=625, page_size=32)
@@ -471,7 +474,7 @@ def test_paged_mqa_logits_loop():
 
 
 def test_fp8_paged_mqa_logits_grouped_graph_replay(
-        num_heads, max_context_len, head_dim=128, num_queries=3, page_size=64):
+        num_heads, max_context_len, head_dim=128, num_queries=3, page_size=64, switch_schedule=False):
     if not is_ppu1v5_device():
         return
     q = torch.ones((num_queries, 1, num_heads, head_dim), device='cuda').to(torch.float8_e4m3fn)
@@ -485,15 +488,15 @@ def test_fp8_paged_mqa_logits_grouped_graph_replay(
     table = (torch.arange(pages, device='cuda', dtype=torch.int32) % 2).expand(num_queries, -1).clone()
     table[2::3].add_(2)
 
-    def make_metadata():
+    def make_metadata(ids):
         return deep_gemm.get_paged_mqa_logits_metadata(
-            lengths, page_size, deep_gemm.get_num_sms(), indices=indices, metadata_extra=(1, num_heads, head_dim, q.dtype))
+            lengths, page_size, deep_gemm.get_num_sms(), indices=ids, metadata_extra=(1, num_heads, head_dim, q.dtype))
 
     # Callers own a fixed-size schedule buffer, sized from the matching plan.
-    meta = torch.empty_like(make_metadata())
+    meta = torch.empty_like(make_metadata(indices))
 
     def run():
-        fresh_meta = make_metadata()
+        fresh_meta = make_metadata(indices)
         assert fresh_meta.shape == meta.shape
         meta.copy_(fresh_meta)
         return deep_gemm.fp8_paged_mqa_logits(q, cache, weights, lengths, table, meta, max_context_len, indices=indices)
@@ -502,16 +505,35 @@ def test_fp8_paged_mqa_logits_grouped_graph_replay(
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         logits = run()
-    # Regroup the second query and update the per-row lengths before replay.
-    indices[1] = 1
-    table[1].copy_(table[2])
-    lengths.copy_(lengths.new_tensor([0, 33, max_context_len]).repeat((num_queries + 2) // 3)[:num_queries, None])
-    logits.fill_(float('nan'))
-    graph.replay()
-    expected = ref_paged_mqa_logits(q.float(), keys, weights, lengths, table, max_context_len)
-    valid = torch.arange(max_context_len, device='cuda') < lengths
-    torch.testing.assert_close(logits[valid], expected[valid], rtol=0, atol=0)
-    assert torch.isnan(logits[::3]).all()
+
+    # Regroup the second query. Singleton replay restores its original page mapping.
+    grouped_ids = indices.clone()
+    grouped_ids[1] = 1
+    if switch_schedule:
+        single_ids = torch.arange(num_queries, device='cuda', dtype=torch.int32)
+        # The two plans share one boundary. The singleton suffix has the ungrouped schedule's size.
+        grouped_workers = meta.size(0) - make_metadata(None).size(0)
+        assert grouped_workers > 0
+
+    for single in ((True, False, True) if switch_schedule else (False,)):
+        if single:
+            indices.copy_(single_ids)
+            lengths.fill_(page_size + 1)
+            table[1].copy_(table[0])
+        else:
+            indices.copy_(grouped_ids)
+            lengths.copy_(lengths.new_tensor([0, 33, max_context_len]).repeat((num_queries + 2) // 3)[:num_queries, None])
+            table[1].copy_(table[2])
+        logits.fill_(float('nan'))
+        graph.replay()
+        expected = ref_paged_mqa_logits(q.float(), keys, weights, lengths, table, max_context_len)
+        valid = torch.arange(max_context_len, device='cuda') < lengths
+        torch.testing.assert_close(logits[valid], expected[valid], rtol=0, atol=0)
+        if not single:
+            assert torch.isnan(logits[::3]).all()
+        if switch_schedule:
+            idle = meta[:grouped_workers + 1] if single else meta[grouped_workers:]
+            assert torch.equal(idle[1:], idle[:-1]), 'idle workers retained tasks from the previous replay'
 
 
 def _run_mqa_avg_cases(prefill_cases, paged_cases):
