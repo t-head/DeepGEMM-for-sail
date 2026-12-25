@@ -1016,6 +1016,25 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     }
                 } else if (!limited && bm == 256 && bn == 256 && wm == 64 && wn == 64 &&
                     bk == 64 && warp_k == bk && nst == 4 && m > 512 && n > 512 &&
+                    k >= 512 && k < 2048 && k % 64 == 0 && n % 8 == 0) {
+                    // Short reductions can trade idle CTA slots for less work
+                    // per CTA while retaining four stages and the wave count.
+                    const auto tiles = [&](int h, int w) {
+                        return ceil_div<int64_t>(m, h) * ceil_div<int64_t>(n, w);
+                    };
+                    const auto budget = ceil_div<int64_t>(tiles(bm, bn), num_sms) * num_sms;
+                    if (tiles(192, bn) <= budget)
+                        bm = 192;
+                    else if (tiles(bm, 192) <= budget)
+                        bn = 192;
+                    if (bm != 256 || bn != 256) {
+                        wm = bm / 4;
+                        wn = bn / 4;
+                        ns = std::min<int64_t>(num_sms, tiles(bm, bn));
+                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    }
+                } else if (!limited && bm == 256 && bn == 256 && wm == 64 && wn == 64 &&
+                    bk == 64 && warp_k == bk && nst == 4 && m > 512 && n > 512 &&
                     k >= 2048 && k % 64 == 0 && n % 8 == 0) {
                     std::tie(bm, bn) = select_bf16_wave_tile(m, n, num_sms);
                     // In long reductions a 320x192 tile keeps the four-stage
