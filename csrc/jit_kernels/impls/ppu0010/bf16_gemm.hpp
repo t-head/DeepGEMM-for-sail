@@ -904,6 +904,20 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     ns = std::min<int64_t>(num_sms, ceil_div<int64_t>(n, bn));
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
+                // Use idle slots in a single wave to reduce N work per CTA.
+                // The smaller input tile also makes room for a fifth stage.
+                if (!limited && bm == 192 && bn == 256 && wm == 48 && wn == 64 &&
+                    bk == 64 && warp_k == bk && nst == 4 && m > 512 && n > 512 &&
+                    k >= 2048 && k % 64 == 0 && n % 8 == 0) {
+                    const auto tiles = ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, 192);
+                    if (tiles <= num_sms) {
+                        bn = 192;
+                        wn = 48;
+                        nst = 5;
+                        ns = tiles;
+                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    }
+                }
                 // Expand the two-warp axis to four warps for more operand reuse.
                 // Require half as many waves with at most 10% more padding work.
                 if (!limited && ((bm == 128 && bn == 256) || (bm == 256 && bn == 128)) &&
