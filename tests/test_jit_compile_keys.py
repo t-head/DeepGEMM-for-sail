@@ -381,8 +381,10 @@ int int8_checks() {
     auto fit = [&](int n, int k) { return deep_gemm_int8::fp8_dense_wave_fit(385, n, k, narrow, warp_k); };
     const deep_gemm_int8::DenseTile wide{39, 64, 256, 128, 32, 64, 3, {122880, 128, 0}};
     const auto one_wave = fit(832, 4096);
-    if (std::getenv("DG_INT8_ADAPTIVE") ? one_wave.has_value() :
+    const auto square = deep_gemm_int8::fp8_dense_wave_fit(380, 1536, 4096, wide, warp_k);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? (one_wave || square) :
         (!one_wave || std::get<6>(*one_wave) != 5 || std::get<0>(std::get<7>(*one_wave)) != 163840 ||
+         !square || *square != deep_gemm_int8::DenseTile{39, 128, 128, 128, 32, 64, 5, {163840, 128, 0}} ||
          fit(848, 4096) || fit(832, 1408) ||
          deep_gemm_int8::fp8_dense_wave_fit(167, 2560, 4096, wide, warp_k) || warp_k != 0))
         throw std::runtime_error("FP8 dense single-wave pipeline guard changed");

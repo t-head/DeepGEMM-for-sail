@@ -688,6 +688,16 @@ inline std::optional<DenseTile> fp8_dense_wave_fit(int m, int n, int k, DenseTil
         deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal))
         return std::nullopt;
 
+    // Use a more balanced eight-warp tile for better A/B reuse. Avoid
+    // a second wave when halving BN or rounding up the M grid.
+    if (m > 160 && base_bk == 128 && depth == 3 && bn == 256 && bm <= 64 &&
+        int64_t(ceil_div(m, bm)) * ceil_div(n, bn) <= num_sms) {
+        const int tm = bm <= 32 ? 64 : 128;
+        if (int64_t(ceil_div(m, tm)) * ceil_div(n, 128) <= num_sms)
+            return DenseTile{num_sms, tm, 128, base_bk, 32, tm / 2, 5,
+                             get_smem_config(5, k, tm, 128, base_bk, 1)};
+    }
+
     // With at most one tile per CU, extra CTA residency cannot hide K latency.
     // Five stages of the largest eligible tile use 200 KiB of the 256 KiB TSM.
     if (m > 160 && base_bk == 128 && depth == 2 && bn == 64 && bm >= 128 && bm <= 256 &&
