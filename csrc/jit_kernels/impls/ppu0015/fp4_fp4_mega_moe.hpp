@@ -55,6 +55,7 @@ public:
         bool apply_clamp = false, wide_offsets = false, warp_pipeline = false;
         bool has_linear_beta = true;
         bool fast_math = true;
+        bool pair_tail = false;
         Stage1RoutePolicy routes = Stage1RoutePolicy::PerToken;
     };
 
@@ -88,7 +89,7 @@ public:
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #include <deep_gemm/impls/ppu0015_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({})>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -105,7 +106,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes),
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), info.pair_tail,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -161,7 +162,8 @@ static void launch_gemm(typename Runtime::Args& args, int expected_m) {
         {info.num_sms, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n,
          info.num_stages, args.launch_args.smem_size}};
     launch_profiled<Runtime>(runtime, args, profile);
-    log_gemm(runtime, name, args.launch_args, profile, blocks);
+    const char* specialization = Runtime::kIsLinear1 ? (info.pair_tail ? " pair_tail:1" : " pair_tail:0") : "";
+    log_gemm(runtime, name, args.launch_args, profile, blocks, specialization);
 }
 
 template <int Ranks, GatedActivation Activation>
@@ -194,6 +196,7 @@ static auto make_linear1_args(
                         .copy_blocks = config.copy_blocks, .k_tiles_per_flag = config.k_tiles_per_flag,
                         .topk = num_topk,
                         .apply_clamp = apply_clamp, .has_linear_beta = has_linear_beta, .fast_math = fast_math,
+                        .pair_tail = config.pair_tail,
                         .routes = select_stage1_routes(scheduler.num_source_tokens, Ranks, num_topk, k / 256, config, true)},
         .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, compact_m,
@@ -288,12 +291,13 @@ static void ppu0015_fp4_fp4_mega_moe(
     float activation_clamp, int expected_m, GatedActivation activation,
     float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
+    const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
+    const bool allow_paired_l1 = !split_sync && !l1_replicas.weights && fast_math && situ_linear_beta > 0;
     const auto& config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                                              hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
-                                             num_tokens, num_topk, activation);
+                                             num_tokens, num_topk, activation, allow_paired_l1);
     const auto& l1_config = config.l1;
     const auto& l2_config = config.l2;
-    const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
 
     auto scheduler = make_mega_moe_scheduler<uint16_t>(mega_buffer, base, num_ranks * num_max_tokens_per_rank);
     auto* masked_m = scheduler.grouped_layout;

@@ -20,6 +20,7 @@
 #include <deep_gemm/impls/ppu0015_fp4_mega_moe_dispatch.cuh>
 #include <deep_gemm/impls/mega_moe_dispatch.cuh>
 #include <deep_gemm/comm/barrier.cuh>
+#include <deep_gemm/impls/ppu0015_fp4_mega_moe_pair.cuh>
 
 namespace deep_gemm {
 using namespace cute;
@@ -32,7 +33,7 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           bool WarpPipeline = false,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
-          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken>
+          Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, bool PairTail = false>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -109,6 +110,11 @@ struct MegaMoEMxfp4Kernel {
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
         Ranks, CopyBlocks, KTilesPerFlag, TopK>;
+    using Rows = sched::Fp4L1Rows;
+    static_assert(!PairTail || (kIsLinear1 && BM == Rows::kCompact && BN == 256 && BK == 64 &&
+                  WM == 64 && WN == 64 && Stages == 4 && !HasReplicas && K / BK <= KTilesPerFlag &&
+                  N % BN == 0 && K % BK == 0), "invalid paired L1 geometry");
+
     struct Kernel {
         using ProblemShape = Shape<int, int, int, int>;
         using TileShape = typename Mainloop::TileShape;
@@ -117,7 +123,7 @@ struct MegaMoEMxfp4Kernel {
         using SchedulerParams = typename Scheduler::Params;
         static constexpr uint32_t MaxThreadsPerBlock =
             WarpPipeline ? scatter_pipeline::kCtaThreads : CUTE_STATIC_V(size(Mma{}));
-        static constexpr uint32_t MinBlocksPerMultiprocessor = 1;
+        static constexpr uint32_t MinBlocksPerMultiprocessor = PairTail ? 2 : 1;
 
         union OverlaidStorage {
             typename Mainloop::SharedStorage mainloop;
@@ -130,8 +136,159 @@ struct MegaMoEMxfp4Kernel {
             typename Epilogue::SharedStorage epilogue;
         };
         using SharedStorage = std::conditional_t<WarpPipeline, PipelineStorage, OverlaidStorage>;
-        static constexpr int SharedStorageSize = cute::max(static_cast<int>(sizeof(SharedStorage)),
+        using Tail = MegaMoEMxfp4Kernel<N, K, Rows::kTail, BN, BK, Rows::kTail / 2, WN,
+            Groups, Stages, Ranks, Stage, CopyBlocks, KTilesPerFlag, TopK,
+            ApplyClamp, WideScatterOffset, WarpPipeline, Activation, kHasLinearBeta, FastMath>;
+        using Pair = Fp4L1PanelPair<MegaMoEMxfp4Kernel, Tail, N, K, BK, Stages>;
+        static constexpr int storage_bytes() {
+            if constexpr (PairTail) return sizeof(typename Pair::Pages);
+            else return sizeof(SharedStorage);
+        }
+        static constexpr int SharedStorageSize = cute::max(storage_bytes(),
             kIsLinear1 ? expert_metadata_smem_bytes(Groups, Ranks) : 0);
+
+        // Split each row into 32-channel stripes. Spread equal offsets from
+        // different stripes over disjoint float4 banks, preserving vector alignment.
+        // Each lane owns two gate/up pairs four columns apart. Arrange
+        // each group of eight as 0,4,1,5,2,6,3,7, then undo in registers.
+        CUTLASS_DEVICE static int permute(int row, int x) {
+            constexpr int width = 4;
+            const int band = (x >> 5) & 3;
+            return x ^ ((band * 8) & 31) ^ ((row & (32 / width - 1)) * width);
+        }
+        // Body and tail have distinct fragment layouts. Both write gate/up pairs
+        // into the same row-major exchange, at disjoint row offsets.
+        template <int TileRows, class Shape, class Acc>
+        CUTLASS_DEVICE static void stage(const Acc& frag, const EpilogueParams& dst, int live,
+                                         float* exchange) {
+            using Act = GatedActivationOp<Activation, ApplyClamp, kHasLinearBeta, FastMath>;
+            constexpr int wm = Shape::WarpOnM::value, wn = Shape::WarpOnN::value;
+            constexpr int pitch = BN / 2;
+            static_assert(wm * wn * 32 == MaxThreadsPerBlock);
+            static_assert(sizeof(float) * TileRows * pitch <= SharedStorageSize);
+            const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+            // The TC02 fragment is interleaved gate/up with 8 rows per lane group.
+    #pragma unroll
+            for (int i = 0; i < TileRows / (16 * wm); ++i) {
+                const int base = (warp % wm + i * wm) * 16;
+                if (base >= live)
+                    break;
+    #pragma unroll
+                for (int j = 0; j < BN / (16 * wn); ++j) {
+    #pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        const int row = base + lane / 4 + half * 8;
+                        const int x = (warp / wm + j * wn) * 8 + (lane % 4) * 2;
+                        const int k = half * 2;
+                        float2 values = make_float2(
+                            Act::apply(frag(k, i, j), frag(k + 1, i, j), dst.activation),
+                            Act::apply(frag(k + 4, i, j), frag(k + 5, i, j), dst.activation));
+                        *reinterpret_cast<float2*>(exchange + row * pitch + permute(row, x)) = values;
+                    }
+                }
+            }
+        }
+        // A warp consumes consecutive channels from the CTA transpose. Each lane
+        // stores a 32-channel group. Two lanes publish adjacent scales together.
+        CUTLASS_DEVICE static void publish(const EpilogueParams& dst, unsigned row0, unsigned col,
+                                           int live, const float* exchange) {
+            constexpr int pitch = BN / 2;
+            constexpr int channels = 32;
+            constexpr int groups_per_row = pitch / channels;
+            constexpr int rows_per_warp = 32 / groups_per_row;
+            const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+            __syncthreads();
+    #pragma unroll 1
+            for (int base = warp * rows_per_warp; base < live;
+                 base += MaxThreadsPerBlock / 32 * rows_per_warp) {
+                const int row = base + lane / groups_per_row;
+                const int group = lane % groups_per_row;
+                // All lanes participate in the scale exchange, including the last partial row group.
+                const int source_row = row < live ? row : 0;
+                float values[channels];
+    #pragma unroll
+                for (int q = 0; q < channels; q += 4) {
+                    const int sw = permute(source_row, group * channels + q);
+                    const float4 v =
+                        *reinterpret_cast<const float4*>(exchange + source_row * pitch + sw);
+                    const int lo = (q / 8) * 8 + (q % 8) / 2;
+                    values[lo] = v.x;
+                    values[lo + 4] = v.y;
+                    values[lo + 1] = v.z;
+                    values[lo + 5] = v.w;
+                }
+                unsigned mx = 0;
+    #pragma unroll
+                for (int q = 0; q < channels; ++q) mx = max(mx, __float_as_uint(fabsf(values[q])));
+                const unsigned scale = deep_gemm::epilogue::quant::mxfp4_scale_bits(mx);
+                const float inv = deep_gemm::epilogue::quant::mxfp4_inverse(scale);
+                const uint32_t high = __shfl_xor_sync(0xffffffffu, scale, 1);
+                const auto output_row = int64_t(row0) + row;
+                if (row < live && !(group & 1)) {
+                    const auto pair = int64_t(col) * (groups_per_row / 2) + group / 2;
+                    dst.ptr_SFD[pair * dst.shape_m + output_row] = (scale >> 23) | ((high >> 23) << 8);
+                }
+                unsigned words[channels / 8] = {};
+    #pragma unroll
+                for (int q = 0; q < channels; q += 2) {
+                    const unsigned b =
+                        deep_gemm::epilogue::quant::fp4_pair(values[q + 1] * inv, values[q] * inv);
+                    words[q / 8] |= b << (4 * (q % 8));
+                }
+                if (row >= live)
+                    continue;
+                auto* dest = dst.ptr_D + output_row * (N / 4) + int64_t(col) * (BN / 4) +
+                             group * (channels / 2);
+                *reinterpret_cast<uint4*>(dest) = make_uint4(words[0], words[1], words[2], words[3]);
+            }
+        }
+        // Keep full and paired fragments in separate instantiations. For
+        // a pair, rebase A and SFA but preserve the full expert scale pitch.
+        template <bool WithTail>
+        CUTLASS_DEVICE static void run_ticket(Scheduler& q, const MainloopArguments& source,
+                EpilogueParams dst, const SchedulerParams& meta, layout::MegaMoESignals* signals,
+                uint32_t row, uint32_t col, char* storage, uint32_t gen) {
+            const uint32_t count = q.curr_problem_m();
+            const uint32_t shift = WithTail ? row : 0;
+            const uint32_t height = count - shift;
+            const auto pos = make_coord((row - shift) / BM, col, _, 0);
+            const int e = q.problem_index();
+            const uint64_t first = q.curr_cumsum_m;
+            typename Mainloop::Params p{};
+            p.problem_shape = {height, N, K};
+            p.ptr_A = reinterpret_cast<const typename Mainloop::ElementA*>(meta.local_data_buf) + (first + shift) * K;
+            p.ptr_B = source.ptr_B + q.curr_offset_b();
+            p.ptr_scale_A = meta.local_sfa_buf + uint64_t(FusedSfaPartitionLayout::row_offset(first, e)) *
+                            ((K + 31u) / 32u) + shift;
+            p.ptr_scale_B = source.ptr_scale_B + q.curr_offset_mxfp4_scaleb();
+            p.dA = source.dA;
+            p.dB = source.dB;
+            p.dSFA = source.dSFA;
+            get<1>(p.dSFA) = FusedSfaPartitionLayout::align_rows(count);
+            p.dSFB = source.dSFB;
+            p.generation = gen;
+            p.copy_ready_flags = meta.copy_ready_flags + q.curr_global_block_m_idx;
+            p.copy_k_tiles_per_flag = KTilesPerFlag;
+            p.sfa_ready_flags = signals->preprocess_ready + 1 + e * FusedSfaPartitionLayout::kNumPartitions;
+            dst.ptr_D += q.curr_offset_c();
+            dst.ptr_SFD += q.curr_offset_c_scales();
+            const int live = min(uint32_t(BM + (WithTail ? Rows::kTail : 0)), count - row);
+            Mma mma;
+            auto head = partition_fragment_C(mma, take<0, 2>(TileShape{}));
+            const ProblemShape problem{height, N, K, 1};
+            static_assert(sizeof(float) * (BM + (WithTail ? Rows::kTail : 0)) * (BN / 2) <= SharedStorageSize);
+            auto* exchange = reinterpret_cast<float*>(storage);
+            if constexpr (WithTail) {
+                auto tail = partition_fragment_C(typename Tail::Mma{}, take<0, 2>(typename Tail::Mainloop::TileShape{}));
+                Pair::multiply(p, problem, pos, head, tail, storage);
+                stage<BM, MegaMoEMxfp4Kernel>(head, dst, BM, exchange);
+                stage<Rows::kTail, Tail>(tail, dst, live - BM, exchange + BM * BN / 2);
+            } else {
+                Mainloop::compute_tile(p, problem, pos, head, threadIdx.x, storage);
+                stage<BM, MegaMoEMxfp4Kernel>(head, dst, live, exchange);
+            }
+            publish(dst, row, col, live, exchange);
+        }
 
         CUTLASS_DEVICE void operator()(MainloopArguments mainloop, const EpilogueParams& epilogue_params,
                                       const SchedulerParams& scheduler_params, layout::MegaMoESignals* signals,
@@ -173,6 +330,31 @@ struct MegaMoEMxfp4Kernel {
                     __ppu_prefetch_KSD((void*)(scheduler_params.grouped_layout + (warp << 5)));
             }
 
+            if constexpr (PairTail) {
+                // Claim the next ticket during the current MMA. The copy
+                // queue still owns one entry for each 128-row panel.
+                Scheduler q(scheduler_params);
+                __shared__ uint32_t next;
+                sched::MegaMoEWorkQueue queue{reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + 1), &next};
+                sched::IndexedMegaMoEBlocks index{scheduler_params.copy_grouped_layout, q.num_aligned_m_blocks};
+                queue.prime(threadIdx.x);
+                while (true) {
+                    const uint32_t ticket = queue.current();
+                    __syncthreads();
+                    uint32_t i, j;
+                    if (!q.template select_work<BM, N / BN, 2>(ticket, i, j, index)) break;
+                    queue.claim(threadIdx.x);
+                    const auto work = Rows::work(i, q.curr_problem_m());
+                    if (work == Rows::Work::Pair)
+                        run_ticket<true>(q, mainloop, epilogue_params, scheduler_params,
+                                         signals, i * BM, j, smem_buf, generation);
+                    if (work == Rows::Work::Independent)
+                        run_ticket<false>(q, mainloop, epilogue_params, scheduler_params,
+                                             signals, i * BM, j, smem_buf, generation);
+                    __syncthreads();
+                }
+                return;
+            }
             auto& shared = *reinterpret_cast<SharedStorage*>(smem_buf);
             auto* epilogue_smem = reinterpret_cast<char*>(&shared.epilogue);
             const int n = kIsLinear1 ? get<1>(mainloop.problem_shape) : N;

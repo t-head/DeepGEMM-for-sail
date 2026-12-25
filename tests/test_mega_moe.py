@@ -1096,6 +1096,110 @@ def test_mega_moe(case, fast_math, mega_moe_group):
                   fast_math=fast_math)
 
 
+@pytest.mark.parametrize("hidden, split_sync, expect_pair", [
+    pytest.param(3072, False, True, id="one_stripe"),
+    pytest.param(4608, False, False, id="multiple_stripes"),
+    pytest.param(3072, True, False, id="split_sync"),
+])
+def test_mega_moe_smoke_paired_fp4_l1(mega_moe_group, hidden, split_sync, expect_pair, capfd, monkeypatch):
+    """Compare changing expert tails with the same data on the standard path."""
+    rank, world = dist.get_rank(), dist.get_world_size()
+    groups, topk, tokens = 16, 4, 512
+    case = MegaMoECase("routed_l1", hidden, 1536, groups * world, topk, 2 * tokens,
+                       activation="situ", situ_beta=4., situ_linear_beta=25., worlds=(2, 4, 8, 16, 32, 64))
+    case.require_world()
+    # Pairing needs copy workers and more than one wave of Stage1 tiles.
+    if expect_pair and not 3 < deep_gemm.get_num_sms() < groups * (2 * case.intermediate // 256):
+        pytest.skip("device cannot exercise pairing with this Stage1 grid")
+    monkeypatch.setenv("DG_MEGAMOE_SPLIT_SYNC", str(int(split_sync)))
+    buf = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, topk,
+                               hidden, case.intermediate, activation=case.activation, mma_type=case.mma_type)
+    device = buf.buffer.device
+    backend = getattr(torch, device.type)
+    rng = torch.Generator(device=device).manual_seed(71 + rank)
+    x = torch.randn(case.capacity, hidden, dtype=torch.bfloat16, device=device, generator=rng) * .5
+    w1 = _make_weights(groups, 2 * case.intermediate, hidden, .5, rng)
+    w2 = _make_weights(groups, hidden, case.intermediate, .125, rng)
+    l1, l2, _ = _transform_weights(w1, w2, case.activation)
+    weights = torch.rand(case.capacity, topk, device=device, generator=rng).softmax(-1)
+    weights[tokens:] = 0
+    ids = torch.full((case.capacity, topk), -1, dtype=torch.int64, device=device)
+    owner = (rank + 1) % world
+    balanced = torch.arange(tokens * topk, device=device).view(tokens, topk) % groups + owner * groups
+    ids[:tokens].copy_(balanced)
+    y = torch.empty_like(x)
+
+    def run(count):
+        _pre_dispatch(x[:count], ids[:count], weights[:count], buf)
+        deep_gemm.fp4_fp4_mega_moe(y[:count], l1, l2, buf, activation=case.activation, fast_math=True,
+                                   situ_beta=case.situ_beta, situ_linear_beta=case.situ_linear_beta)
+        return y[:count]
+
+    def check_launches(expected):
+        lines = capfd.readouterr().out.splitlines()
+        launches = [line for line in lines if line.startswith("[ppu0015_fp4_fp4_mega_moe_l1]")]
+        assert launches and all(f"pair_tail:{int(expected)}" in line.split() for line in launches), lines
+        return launches[-1]
+
+    graph = None
+    try:
+        # Doubling the physical extent with masked rows takes the ordinary
+        # dispatch path while retaining the same inputs and numerical contract.
+        _compile_kernels(lambda: run(tokens), lambda: run(case.capacity))
+        capfd.readouterr()
+        with monkeypatch.context() as env:
+            env.setenv("show_log", "1")
+            graph, result = _capture_pipeline(lambda: run(tokens))
+            captured = check_launches(expect_pair)
+            run(case.capacity)
+            regular = check_launches(False)
+        print(captured, regular, sep="\n")
+
+        for tail in (0, 1, 16, 32, 33, "second", "hot", "empty", "restore"):
+            ids[:tokens].copy_(balanced)
+            if tail == "second":
+                # Exercise a nonzero row origin and a partially filled third
+                # ticket without changing the pitch of the expert scales.
+                step = groups // topk
+                ids[0:tokens:step, 0] += topk
+                ids[2:2 + 17 * step:step, 0] -= topk
+            elif tail == "hot":
+                ids[:tokens] = torch.arange(topk, device=device)
+            elif tail == "empty":
+                ids.fill_(-1)
+            elif isinstance(tail, int):
+                # Transfer rows between experts without duplicating a token's
+                # expert IDs. The receivers have 128 + tail rows each.
+                step = groups // topk
+                ids[:tail * step:step] += topk
+            y.fill_(float("nan"))
+            graph.replay()
+            actual = result.clone()
+            reference = run(case.capacity)[:tokens]
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+            if tail == "empty":
+                assert torch.count_nonzero(actual).item() == 0
+
+        # A rank with zero source rows must still serve its incoming experts.
+        if rank == 0:
+            ids.fill_(-1)
+        count = 0 if rank == 0 else tokens
+        actual = run(count).clone()
+        backend.synchronize(device)
+        dist.barrier()
+        torch.testing.assert_close(actual, run(case.capacity)[:count], rtol=0, atol=0)
+
+        # Return to the captured extent after a rank contributed no rows.
+        ids[:tokens].copy_(balanced)
+        y.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(result.clone(), run(case.capacity)[:tokens], rtol=0, atol=0)
+    finally:
+        backend.synchronize(device)
+        del graph
+        buf.destroy()
+
+
 @pytest.mark.parametrize("linear_beta", [0.25, None], ids=["capped", "uncapped"])
 def test_mega_moe_situ_softcap(linear_beta, mega_moe_group):
     smoke = next(c for c in CASES if c.name == "smoke_situ")

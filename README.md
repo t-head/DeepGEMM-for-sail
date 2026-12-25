@@ -719,6 +719,22 @@ deep_gemm.fp4_fp4_mega_moe(output, l1_weights, l2_weights, buffer)
 
 For UltraEP, pass `l1_weights_replicas` and `l2_weights_replicas` together.
 
+For MXFP4 SiTU on M890, the host can select a 128-row Stage1 tile before
+JIT compilation when the estimated expert load is 128–160 rows. This path
+requires fast math, a bounded linear branch, a single copy stripe and enough
+shared memory for two resident blocks. Explicit copy tuning, split
+synchronization and replica weights retain the regular schedule.
+
+Within this tile configuration, a final 1–32 rows of an expert can use the
+preceding full tile's weights and scales. Both input copies must finish
+before their shared computation starts. Routing changes on graph replay
+affect which work items share weights without requiring another kernel
+launch or a host read of the routing counts.
+
+With `show_log=1`, the Stage1 launch record reports `pair_tail:1` for the
+paired specialization and `pair_tail:0` for the regular schedule. The
+number of experts that actually share weights depends on the routing counts.
+
 See [test_mega_moe.py](tests/test_mega_moe.py) for a complete example.
 
 ##### FP8, W4A8 and W4A16 MegaMoE
