@@ -1690,8 +1690,9 @@ template <bool RowBias = false>
         prop->multiProcessorCount, p2 || std::strcmp(prop->name, "ZW-M890P") == 0, true);
     if (p2) {
         // Preserve the adaptive tile when changing the grid would add padding
-        // or waves. Require complete pipeline rings for cross-tile prefetch.
-        if (!stages || k > 8192 || (k / 64) % stages != 0)
+        // or waves. For short reductions output traffic still dominates
+        // the cost of draining a partial ring between tiles.
+        if (!stages || k > 8192 || (k > 1536 && (k / 64) % stages != 0))
             return false;
         const auto tile = select_dense_bf16_tile(m, n, k, sms);
         if (std::get<1>(tile) != 256 || std::get<2>(tile) != 256 ||
