@@ -876,6 +876,21 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     nst = 6;
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
+                // In a single wave, trade unused CTA slots for smaller N
+                // tiles and keep five K stages to overlap input reads.
+                if (!limited && bm == 64 && bn == 192 && bk == 128 && warp_k == bk &&
+                    wm == 32 && wn == 48 && nst == 4 && m > 128 &&
+                    n >= 192 && n % 8 == 0 && k >= 2048 && k % 128 == 0) {
+                    const auto blocks = ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, 128);
+                    if (blocks <= num_sms) {
+                        bn = 128;
+                        wn = 32;
+                        bk = warp_k = 64;
+                        nst = 5;
+                        ns = blocks;
+                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    }
+                }
                 // Exchange K depth for a wider tile and deeper pipeline at
                 // equal shared memory cost when a third of waves disappear.
                 if (!limited && bm == 192 && bn == 128 && bk == 128 && wm == 48 &&
