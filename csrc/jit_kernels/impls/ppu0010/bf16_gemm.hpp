@@ -831,41 +831,17 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         int warp_k = selected_warp_k > 0 ? selected_warp_k : bk;
         if (!from_runtime_lut && selected_warp_k > 0) {
             use_memory_policies = memory_policies_enabled();
-            // A narrower N tile reduces work per CTA when the extra CTAs
-            // fit into the same waves. Both tiles use 4 x 4 warps
-            // and occupy one CTA per CU at four stages.
             if constexpr (Variant == Bf16GemmVariant::kDefault &&
                           std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
-                if (!limited && bm == 256 && bn == 256 && wm == 64 && wn == 64 && bk == 64 && warp_k == bk &&
-                    nst == 4 && m > 512 && n > 512 && k >= 2048 && k % 64 == 0 && n % 8 == 0) {
-                    const auto rows = ceil_div<int64_t>(m, bm);
-                    const auto waves = [&](int width) {
-                        return ceil_div<int64_t>(rows * ceil_div<int64_t>(n, width), num_sms);
-                    };
-                    if (waves(192) == waves(bn)) {
-                        bn = 192;
-                        wn = 48;
-                        ns = std::min<int64_t>(num_sms, rows * ceil_div<int64_t>(n, bn));
-                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
-                    } else {
-                        // Widen one dimension by 25% only if at least a quarter
-                        // of the waves disappear, covering the larger CTA cost.
-                        const auto cols = ceil_div<int64_t>(n, bn);
-                        const auto wide_n = waves(320);
-                        const auto wide_m = ceil_div<int64_t>(ceil_div<int64_t>(m, 320) * cols, num_sms);
-                        if (4 * std::min(wide_n, wide_m) <= 3 * waves(bn)) {
-                            if (wide_n <= wide_m) {
-                                bn = 320;
-                                wn = 80;
-                            } else {
-                                bm = 320;
-                                wm = 80;
-                            }
-                            ns = std::min<int64_t>(num_sms, ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn));
-                            nst = 3;
-                            sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
-                        }
-                    }
+                if (!limited && bm == 256 && bn == 256 && wm == 64 && wn == 64 &&
+                    bk == 64 && warp_k == bk && nst == 4 && m > 512 && n > 512 &&
+                    k >= 2048 && k % 64 == 0 && n % 8 == 0) {
+                    std::tie(bm, bn) = select_bf16_wave_tile(m, n, num_sms);
+                    wm = bm / 4;
+                    wn = bn / 4;
+                    nst = std::max(bm, bn) > 256 ? 3 : 4;
+                    ns = std::min<int64_t>(num_sms, ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn));
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
             }
         }

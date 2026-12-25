@@ -344,6 +344,37 @@ inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
 std::tuple<int, int, int, int, int, int, int, int, std::tuple<int, int, int>>
 get_gemm_best_configs_v2(const std::vector<int>& shape, int dtype, int num_sms);
 
+// All candidates keep a 4 x 4 warp grid and one resident CTA per CU.
+// Preserve the two high-margin cases before pricing partial waves.
+inline std::pair<int, int> select_bf16_wave_tile(int m, int n, int sms) {
+    const auto waves = [&](int bm, int bn) {
+        return ceil_div<int64_t>(ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn), sms);
+    };
+    const auto base = waves(256, 256);
+    if (waves(256, 192) == base)
+        return {256, 192};
+    const auto wide_n = waves(256, 320), wide_m = waves(320, 256);
+    if (4 * std::min(wide_n, wide_m) <= 3 * base)
+        return wide_n <= wide_m ? std::pair{256, 320} : std::pair{320, 256};
+
+    // Charge per-wave MMA work and operand traffic. A 32-row equivalent
+    // traffic penalty breaks ties in favor of reuse. Require a 4% margin.
+    const auto cost = [&](int bm, int bn) {
+        return waves(bm, bn) * (bm * bn + 32 * (bm + bn));
+    };
+    const auto baseline = cost(256, 256);
+    auto best = baseline;
+    std::pair<int, int> tile{256, 256};
+    for (auto [bm, bn] : {std::pair{256, 192}, {256, 320}, {320, 256}}) {
+        const auto candidate = cost(bm, bn);
+        if (candidate < best && candidate * 104 <= baseline * 100) {
+            tile = {bm, bn};
+            best = candidate;
+        }
+    }
+    return tile;
+}
+
 // Keep measured dense BF16 tiles in the dtype-specific selector. The shared
 // adaptive selector also serves INT8, so these entries must not live there.
 inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, int k, int num_sms) {
