@@ -896,6 +896,18 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         nst = 5;
                         ns = small <= num_sms ? small : blocks;
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    } else if (m > 256) {
+                        // When three 64-column rows spill into another wave,
+                        // keep the CTA area but widen N to recover one wave.
+                        const auto wider = ceil_div<int64_t>(m, 128) * ceil_div<int64_t>(n, 96);
+                        if (wider <= num_sms) {
+                            bm = 128;
+                            bn = 96;
+                            wm = 32;
+                            wn = 48;
+                            ns = wider;
+                            sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                        }
                     }
                 }
                 // Split each K stage in two without increasing the input
