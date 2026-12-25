@@ -980,6 +980,18 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         nst = 5;
                         ns = tiles;
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    } else {
+                        // In multi-wave grids, reuse A across 25% more columns
+                        // only if the wave count drops by at least 20%.
+                        const auto rows = ceil_div<int64_t>(m, bm);
+                        const auto before = rows * ceil_div<int64_t>(n, bn);
+                        const auto after = rows * ceil_div<int64_t>(n, 320);
+                        if (5 * ceil_div<int64_t>(after, num_sms) <= 4 * ceil_div<int64_t>(before, num_sms)) {
+                            bn = 320;
+                            wn = 80;
+                            ns = std::min<int64_t>(num_sms, after);
+                            sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                        }
                     }
                 }
                 // With a single CTA row, narrowing 320 columns to 192
