@@ -37,13 +37,11 @@ __device__ __forceinline__ void score_coords(int tile_token, int tile_expert, in
 #endif
 }
 
-__device__ __forceinline__ uint32_t ordered_score_key(float value) {
-    const uint32_t bits = __float_as_uint(value == 0.0f ? 0.0f : value);
-    return bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
-}
-__device__ __forceinline__ uint32_t warp_max_key(uint32_t key) {
-    return __reduce_max_sync(0xffffffffu, key);
-}
+using epilogue::mega_gate::ordered_score_key;
+using epilogue::mega_gate::warp_max_key;
+using epilogue::mega_gate::TopkCandidate;
+using epilogue::mega_gate::expert_at;
+using epilogue::mega_gate::select_merge_topk;
 
 struct ScoreBarrier {
     // Only for a co-resident cooperative grid. Counts advance monotonically:
@@ -91,168 +89,6 @@ __device__ __forceinline__ float reduced_score(const mega_gate_layout::KernelArg
     for (int s = 1; s < S; ++s) value += p[s * stride];
     return value;
 }
-
-
-template<bool Rounded>
-struct TopkCandidate {
-    using Key = std::conditional_t<Rounded, uint32_t, uint2>;
-    static constexpr uint32_t EmptyScore = 0u;
-    static constexpr uint32_t IdMask = 0xffffu;
-
-    __device__ static Key encode(uint32_t ordered, uint32_t expert) {
-        if constexpr (Rounded)
-            return (ordered & 0xffff0000u) | (IdMask - expert);
-        else
-            return make_uint2(ordered, expert);
-    }
-
-    __device__ static Key empty() {
-        if constexpr (Rounded) return EmptyScore;
-        else return make_uint2(EmptyScore, 0xffffffffu);
-    }
-
-    __device__ static uint32_t expert(Key key) {
-        if constexpr (!Rounded) return key.y;
-        else return IdMask - (key & IdMask);
-    }
-
-    __device__ static float logit(Key key) {
-        uint32_t score;
-        if constexpr (Rounded) score = key;
-        else score = key.x;
-        const uint32_t bits = (score & 0x80000000u) ? score ^ 0x80000000u : ~score;
-        return __uint_as_float(Rounded ? bits & 0xffff0000u : bits);
-    }
-
-    __device__ static bool better(Key a, Key b) {
-        if constexpr (Rounded) return a > b;
-        else if (a.x == b.x) return a.y < b.y;
-        else return a.x > b.x;
-    }
-
-    __device__ static bool same(Key a, Key b) {
-        if constexpr (Rounded) return a == b;
-        else return a.y == b.y;
-    }
-
-    __device__ static Key winner(Key key) {
-        if constexpr (Rounded) return warp_max_key(key);
-        else {
-            const uint32_t score = warp_max_key(key.x);
-            return make_uint2(score, __reduce_min_sync(0xffffffffu, key.x == score ? key.y : 0xffffffffu));
-        }
-    }
-};
-
-// Stripe a partial final wave across lanes. Full waves keep four adjacent experts per lane.
-template<int Tail>
-__device__ __forceinline__ int expert_at(int wave, int lane, int slot, int waves) {
-    return wave * 128 + (Tail && wave == waves - 1 ? lane + 32 * slot : lane * 4 + slot);
-}
-
-// Keep each sorted four-entry list's head in a fixed register slot. Ordered
-// keys avoid the per-round float/key round trip and packed-cursor gathers.
-template<int Waves, int Topk, bool LongMerge, bool ReturnLogit = false, bool Rounded = false, bool Packed = false, int Tail = 0>
-__device__ __forceinline__ float select_merge_topk(float (&scores)[Waves * 4], int& selected) {
-    const int lane = threadIdx.x % 32;
-    static_assert(!Packed || (ReturnLogit && Rounded));
-    constexpr bool FloatHeads = LongMerge && !ReturnLogit && Waves >= 3;
-    static_assert(!Tail || FloatHeads);
-    uint32_t keys[Waves * 4], permutations[Waves];
-    float selected_logit = 0.0f;
-    #pragma unroll
-    for (int w = 0; w < Waves; ++w) {
-        if (Tail && Tail <= 32 && w == Waves - 1) {
-            permutations[w] = 0;
-            continue;
-        }
-        permutations[w] = epilogue::mega_gate::sort4_best_first(
-            scores[w*4], scores[w*4+1], scores[w*4+2], scores[w*4+3]);
-        if constexpr (FloatHeads) continue;
-        #pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            keys[w*4+v] = scores[w*4+v] == scores[w*4+v] ? ordered_score_key(scores[w*4+v]) : 0x007fffffu;
-            // BF16 leaves the low 16 bits free for the tie-breaking expert index.
-            if constexpr (Packed) {
-                const auto expert = w*128 + lane*4 + ((permutations[w] >> (2*v)) & 3);
-                keys[w*4+v] = TopkCandidate<true>::encode(keys[w*4+v], expert);
-            }
-        }
-    }
-    #pragma unroll
-    for (int output = 0; output < Topk; ++output) {
-        if constexpr (FloatHeads) {
-            // Only the winning list advances. Visit higher waves first so
-            // equal scores select the lowest logical expert, even across waves.
-            float best = -INFINITY;
-            #pragma unroll
-            for (int w = 0; w < Waves; ++w) best = fmaxf(best, scores[w*4]);
-            const float key = tix::reduce_max_sync(best);
-            uint32_t id = 0xffffffffu;
-            #pragma unroll
-            for (int w = Waves - 1; w >= 0; --w)
-                if (scores[w*4] == key) id = expert_at<Tail>(w, lane, permutations[w] & 3, Waves);
-            const uint32_t winner = __reduce_min_sync(0xffffffffu, key > -INFINITY ? id : 0xffffffffu);
-            if (lane == output) selected = int(winner);
-            #pragma unroll
-            for (int w = 0; w < Waves; ++w) {
-                const bool last = Tail && w == Waves - 1;
-                if (last ? (winner / 128 == w && winner % 32 == lane) : (winner >> 2) == uint32_t(w * 32 + lane)) {
-                    if (last && Tail <= 32) {
-                        scores[w*4] = -INFINITY;
-                        continue;
-                    }
-                    #pragma unroll
-                    for (int v = 0; v < 3; ++v) scores[w*4+v] = scores[w*4+v+1];
-                    scores[w*4+3] = -INFINITY;
-                    permutations[w] >>= 2;
-                }
-            }
-            continue;
-        }
-        uint32_t best = keys[0];
-        int best_wave = 0;
-        #pragma unroll
-        for (int w = 1; w < Waves; ++w) {
-            if (keys[w*4] > best) best = keys[w*4], best_wave = w;
-        }
-        int offered = 0;
-        #pragma unroll
-        for (int w = 0; w < Waves; ++w)
-            if (!Packed && best_wave == w) offered = w*128 + lane*4 + int(permutations[w] & 3);
-        uint32_t winner_lane;
-        if constexpr (ReturnLogit) {
-            using Candidate = TopkCandidate<Rounded>;
-            typename Candidate::Key head;
-            if constexpr (Packed) head = best;
-            else head = Candidate::encode(best, offered);
-            const auto winner = Candidate::winner(head);
-            const uint32_t expert = Candidate::expert(winner);
-            if (lane == output) {
-                selected = int(expert);
-                selected_logit = Candidate::logit(winner);
-            }
-            winner_lane = (expert / 4) % 32;
-        } else {
-            const uint32_t winner_key = warp_max_key(best);
-            const uint32_t winner = __reduce_min_sync(0xffffffff,
-                best == winner_key and best > 0x007fffffu ? (uint32_t(offered) << 5) | uint32_t(lane) : 0xffffffffu);
-            if (lane == output) selected = int(winner >> 5);
-            winner_lane = winner & 31;
-        }
-        #pragma unroll
-        for (int w = 0; w < Waves; ++w) {
-            if (lane == int(winner_lane) and best_wave == w) {
-                #pragma unroll
-                for (int v = 0; v < 3; ++v) keys[w*4+v] = keys[w*4+v+1];
-                keys[w*4+3] = Packed ? TopkCandidate<true>::empty() : 0x007fffffu;
-                if constexpr (!Packed) permutations[w] >>= 2;
-            }
-        }
-    }
-    return selected_logit;
-}
-
 
 // All CTA warps participate in the barriers, including spare and masked warps.
 // tc02 keeps exponentials read-only. Each warp computes the same inverse sum

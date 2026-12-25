@@ -48,7 +48,8 @@ SCRIPT_SUITES = {
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_routing_controls '
         'tests/test_mega_gate.py::test_mega_gate_softmax_routing_controls '
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_partial_scores '
-        'tests/test_mega_gate.py::test_mega_gate_api_contract',
+        'tests/test_mega_gate.py::test_mega_gate_api_contract '
+        'tests/test_mega_gate.py::test_mega_gate_twopass',
     ],
     'ZW-M890P-GemmRS': [
         f'-m torch.distributed.run --standalone --nproc-per-node={tp} tests/test_gemm_comm.py --smoke'

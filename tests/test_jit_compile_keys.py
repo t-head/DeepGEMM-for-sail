@@ -23,6 +23,7 @@ CPP_SOURCE = r'''
 #include "jit_kernels/impls/ppu0015/fp4_gemm.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_gemm.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_dense_cute_free_runtime.hpp"
+#include "jit_kernels/impls/ppu0010/bf16_mega_gate.hpp"
 
 #include <stdexcept>
 #include <vector>
@@ -608,6 +609,77 @@ void bf16_notsm_810e_checks() {
     expect_epilogue(Standard::generate_impl(args),
                     "GroupedBf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm, GroupedCStage, SHAPE_N>");
 }
+
+int mega_gate_twopass_checks() {
+    int count = 0;
+    {
+        using Runtime = PPU0015_MegaGatePass1Runtime;
+        Runtime::Args args{
+            5120, 384, 6, 192, 192, 64, 48, 48, 4,
+            {dim3(36), dim3(512), 196608},
+            nullptr, nullptr, nullptr, 512};
+#define CHECK_P1(field, value) \
+        count += check_change<Runtime>(args, [](auto& a) { a.field = value; }, #field)
+        CHECK_P1(hidden, 7168);
+        CHECK_P1(experts, 512);
+        CHECK_P1(num_split_k, 3);
+        CHECK_P1(block_m, 128);
+        CHECK_P1(block_n, 128);
+        CHECK_P1(block_k, 128);
+        CHECK_P1(warp_m, 32);
+        CHECK_P1(warp_n, 32);
+        CHECK_P1(stages, 3);
+#undef CHECK_P1
+        count += check_change<Runtime>(args, [](auto& a) {
+            a.launch_args.block_dim = dim3(256);
+        }, "p1 block_dim");
+        count += check_change<Runtime>(args, [](auto& a) {
+            a.launch_args.grid_dim = dim3(24);
+            a.launch_args.smem_size = 131072;
+            a.x = reinterpret_cast<const void*>(uintptr_t(0x1000));
+            a.weight = reinterpret_cast<const void*>(uintptr_t(0x2000));
+            a.scratch = reinterpret_cast<float*>(uintptr_t(0x3000));
+            a.num_tokens = 384;
+        }, "p1 dynamic runtime args", false);
+    }
+    {
+        using Runtime = PPU0015_MegaGatePass2Runtime;
+        Runtime::Args args{
+            384, 6, 6, 4, mega_gate_layout::kSqrtSoftplusScore, true, false, true, false, false,
+            {dim3(128), dim3(128), 0},
+            nullptr, nullptr, nullptr, {}, 512};
+#define CHECK_P2(field, value) \
+        count += check_change<Runtime>(args, [](auto& a) { a.field = value; }, #field)
+        CHECK_P2(experts, 256);
+        CHECK_P2(num_split_k, 3);
+        CHECK_P2(num_topk, 8);
+        CHECK_P2(warps, 8);
+        CHECK_P2(score, mega_gate_layout::kSigmoidScore);
+        CHECK_P2(has_bias, false);
+        CHECK_P2(round_logits_to_bf16, true);
+        CHECK_P2(has_mask, false);
+        CHECK_P2(has_physical_map, true);
+        CHECK_P2(has_unmapped, true);
+#undef CHECK_P2
+        count += check_change<Runtime>(args, [](auto& a) {
+            a.launch_args.block_dim = dim3(256);
+        }, "p2 block_dim");
+        count += check_change<Runtime>(args, [](auto& a) {
+            a.launch_args.grid_dim = dim3(128);
+            a.scratch = reinterpret_cast<const float*>(uintptr_t(0x1000));
+            a.bias = reinterpret_cast<const float*>(uintptr_t(0x2000));
+            a.mask = reinterpret_cast<const bool*>(uintptr_t(0x3000));
+            a.routing.topk_idx = reinterpret_cast<int64_t*>(uintptr_t(0x4000));
+            a.routing.topk_weights = reinterpret_cast<float*>(uintptr_t(0x5000));
+            a.routing.unmapped_topk_idx_stride = 8;
+            a.routing.num_duplicate_experts = 4;
+            a.routing.rank_idx = 2;
+            a.routing.routed_scaling_factor = 2.0f;
+            a.num_tokens = 1024;
+        }, "p2 dynamic runtime args", false);
+    }
+    return count;
+}
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -641,6 +713,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fp4", fp4_checks);
     m.def("gemv", gemv_checks);
     m.def("bf16_notsm_810e", bf16_notsm_810e_checks);
+    m.def("mega_gate_twopass", mega_gate_twopass_checks);
 }
 '''
 
@@ -764,6 +837,9 @@ static_assert(!std::is_same_v<deep_gemm::config_0::Kernel, deep_gemm::config_11:
         if 'ZW810E' not in torch.cuda.get_device_name():
             self.skipTest('requires an 810E device')
         self.native.bf16_notsm_810e()
+
+    def test_mega_gate_twopass_keys(self):
+        self.assertGreater(self.native.mega_gate_twopass(), 0)
 
 
 if __name__ == '__main__':

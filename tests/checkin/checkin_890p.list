@@ -290,13 +290,18 @@ MegaMhc,data_type:fp8,m:65536,hidden:4096,mode:normal,sinkhorn_iters:20,sf_layou
 
 MegaGate,data_type:bf16,num_tokens:16,hidden:5120,num_routed_experts:384,num_topk:6
 MegaGate,data_type:bf16,num_tokens:129,hidden:5120,num_routed_experts:384,num_topk:6,use_shared_as_routed:1,with_image_bias:1,with_mask:1,with_unmapped_topk_idx:1,routed_scaling_factor:1.25,ep_rank:1
+MegaGate,data_type:bf16,num_tokens:512,hidden:5120,num_routed_experts:384,num_topk:6,with_mask:1,with_physical_map:0
+MegaGate,data_type:bf16,num_tokens:1024,hidden:5120,num_routed_experts:384,num_topk:6,with_mask:1,with_unmapped_topk_idx:1
 MegaGate,data_type:bf16,num_tokens:8192,hidden:5120,num_routed_experts:384,num_topk:6
 MegaGate,data_type:bf16,num_tokens:32,hidden:5120,num_routed_experts:128,num_topk:3,with_bias:0,with_physical_map:0
 MegaGate,data_type:bf16,num_tokens:8192,hidden:5120,num_routed_experts:128,num_topk:3
 MegaGate,data_type:bf16,num_tokens:128,hidden:6144,num_routed_experts:256,num_topk:8,scoring_func:sigmoid,with_mask:1,with_unmapped_topk_idx:1,with_fix_routing_mask:1,with_force_random:1
+MegaGate,data_type:bf16,num_tokens:512,hidden:7168,num_routed_experts:256,num_topk:8,scoring_func:sigmoid,with_mask:1,with_unmapped_topk_idx:1
+MegaGate,data_type:bf16,num_tokens:1024,hidden:7168,num_routed_experts:384,num_topk:8,scoring_func:sigmoid,with_mask:1,with_physical_map:0
 MegaGate,data_type:bf16,num_tokens:64,hidden:2560,num_routed_experts:512,num_topk:10,scoring_func:softmax,with_bias:0,with_physical_map:0
 MegaGate,data_type:bf16,num_tokens:128,hidden:2560,num_routed_experts:256,num_topk:8,scoring_func:softmax,with_bias:1,with_mask:1,with_unmapped_topk_idx:1,with_fix_routing_mask:1,with_force_random:1
 MegaGate,data_type:bf16,num_tokens:128,hidden:8192,num_routed_experts:768,num_topk:10,num_shared_experts:0,routed_scaling_factor:1.0,scoring_func:softmax,with_bias:0,with_physical_map:0,round_logits_to_bf16:1
+MegaGate,data_type:bf16,num_tokens:1024,hidden:8192,num_routed_experts:768,num_topk:10,num_shared_experts:0,routed_scaling_factor:1.0,scoring_func:softmax,with_bias:0,with_physical_map:0
 
 # ============ BatchGemm ============
 

@@ -83,6 +83,94 @@ void ppu0010_bf16_mega_gate(deep_gemm::mega_gate_layout::KernelArgs args) {{
     }
 };
 
+class PPU0015_MegaGatePass1Runtime final : public LaunchRuntime<PPU0015_MegaGatePass1Runtime> {
+public:
+    struct Args {
+        int hidden, experts, num_split_k, block_m, block_n, block_k;
+        int warp_m, warp_n, stages;
+        LaunchArgs launch_args;
+        const void* x;
+        const void* weight;
+        float* scratch;
+        int num_tokens;
+    };
+
+    static auto compile_key(const Args& args) {
+        return std::make_tuple(
+            args.hidden, args.experts, args.num_split_k,
+            args.block_m, args.block_n, args.block_k,
+            args.warp_m, args.warp_n, args.stages,
+            args.launch_args.block_dim.x);
+    }
+
+    static std::string generate_impl(const Args& args) {
+        return fmt::format(R"(
+#include <deep_gemm/impls/ppu0015_bf16_mega_gate_twopass.cuh>
+extern "C" __global__ __launch_bounds__({})
+void ppu0015_bf16_mega_gate_p1(
+    const cutlass::bfloat16_t* __restrict__ x,
+    const cutlass::bfloat16_t* __restrict__ weight,
+    float* __restrict__ scratch,
+    int num_tokens) {{
+    deep_gemm::mega_gate_twopass::ppu_bf16_mega_gate_p1_impl<
+        {}, {}, {}, {}, {}, {}, {}, {}, {}
+    >(x, weight, scratch, num_tokens);
+}}
+)", args.launch_args.block_dim.x,
+            args.hidden, args.experts, args.num_split_k,
+            args.block_m, args.block_n, args.block_k,
+            args.warp_m, args.warp_n, args.stages);
+    }
+
+    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, Args args) {
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.x, args.weight, args.scratch, args.num_tokens));
+    }
+};
+
+class PPU0015_MegaGatePass2Runtime final : public LaunchRuntime<PPU0015_MegaGatePass2Runtime> {
+public:
+    struct Args {
+        int experts, num_split_k, num_topk, warps;
+        mega_gate_layout::ScoreFunc score;
+        bool has_bias, round_logits_to_bf16, has_mask, has_physical_map, has_unmapped;
+        LaunchArgs launch_args;
+        const float *scratch, *bias;
+        const bool* mask;
+        mega_gate_layout::RoutingArgs routing;
+        int num_tokens;
+    };
+
+    static auto compile_key(const Args& args) {
+        return std::make_tuple(
+            args.experts, args.num_split_k, args.num_topk, args.warps, static_cast<int>(args.score),
+            args.has_bias, args.round_logits_to_bf16,
+            args.has_mask, args.has_physical_map, args.has_unmapped,
+            args.launch_args.block_dim.x);
+    }
+
+    static std::string generate_impl(const Args& args) {
+        return fmt::format(R"(
+#include <deep_gemm/impls/ppu0015_bf16_mega_gate_twopass.cuh>
+static_assert(sizeof(deep_gemm::mega_gate_layout::RoutingArgs) == {}, "Mega Gate routing layout mismatch");
+extern "C" __global__ __launch_bounds__({})
+void ppu0015_bf16_mega_gate_p2(
+    const float* __restrict__ scratch, const float* __restrict__ bias, const bool* __restrict__ mask,
+    deep_gemm::mega_gate_layout::RoutingArgs routing, int num_tokens) {{
+    deep_gemm::mega_gate_twopass::ppu_bf16_mega_gate_p2_impl<
+        {}, {}, {}, {}, static_cast<deep_gemm::mega_gate_layout::ScoreFunc>({}), {}, {}, {}, {}, {}
+    >(scratch, bias, mask, routing, num_tokens);
+}}
+)", sizeof(mega_gate_layout::RoutingArgs), args.launch_args.block_dim.x,
+            args.experts, args.num_split_k, args.num_topk, args.warps, static_cast<int>(args.score),
+            args.has_bias, args.round_logits_to_bf16,
+            args.has_mask, args.has_physical_map, args.has_unmapped);
+    }
+
+    static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, Args args) {
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.scratch, args.bias, args.mask, args.routing, args.num_tokens));
+    }
+};
+
 inline HgtxRangeGuard profile_mega_gate(
         int tokens, int hidden, int experts, int topk, bool use_shared_as_routed, int num_shared_experts,
         const std::string& scoring_func, bool round_logits_to_bf16, const mega_gate_layout::RoutingArgs& routing,
@@ -128,6 +216,39 @@ inline void ppu0010_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& 
         force_random ? force_random->data_ptr<bool>() : nullptr,
         routing, nullptr, nullptr, uint32_t(tokens)};
     const int sms = device_runtime->get_num_sms();
+    if (get_ppu_arch() == AC_PPU0015) {
+        const int physical_sms = device_runtime->get_prop()->multiProcessorCount;
+        const auto tp = mega_gate::try_get_ppu0015_twopass_config(
+            tokens, hidden, experts, sms, physical_sms, topk, single_producer, kernel_args, score, round_logits_to_bf16);
+        if (tp.enabled) {
+            auto scratch = torch::empty({int64_t(tokens) * tp.num_split_k * experts},
+                                        x.options().dtype(torch::kFloat));
+            float* scratch_ptr = scratch.data_ptr<float>();
+
+            PPU0015_MegaGatePass1Runtime::Args p1_args{
+                hidden, experts, tp.num_split_k, tp.block_m, tp.block_n, tp.block_k,
+                tp.warp_m, tp.warp_n, tp.stages,
+                {dim3(tp.p1_grid), dim3(tp.p1_threads), tp.smem_size},
+                x.data_ptr(), weight.data_ptr(), scratch_ptr, tokens};
+            const int p2_grid = (tokens + tp.p2_warps - 1) / tp.p2_warps;
+            PPU0015_MegaGatePass2Runtime::Args p2_args{
+                experts, tp.num_split_k, topk, tp.p2_warps, score,
+                bias.has_value(), round_logits_to_bf16,
+                mask.has_value(), routing.to_physical_map != nullptr, routing.unmapped_topk_idx != nullptr,
+                {dim3(p2_grid), dim3(tp.p2_warps * 32), 0},
+                scratch_ptr, bias ? bias->data_ptr<float>() : nullptr, mask ? mask->data_ptr<bool>() : nullptr,
+                routing, tokens};
+
+            auto k1 = compiler->build_cached<PPU0015_MegaGatePass1Runtime>("ppu0015_bf16_mega_gate_p1", p1_args);
+            auto k2 = compiler->build_cached<PPU0015_MegaGatePass2Runtime>("ppu0015_bf16_mega_gate_p2", p2_args);
+            const auto profiling_range = profile_mega_gate(tokens, hidden, experts, topk, use_shared_as_routed,
+                num_shared_experts, scoring_func, round_logits_to_bf16, routing, bias, image_bias, image_token_mask,
+                mask, fix_routing_mask, force_random);
+            PPU0015_MegaGatePass1Runtime::launch(k1, p1_args);
+            PPU0015_MegaGatePass2Runtime::launch(k2, p2_args);
+            return;
+        }
+    }
     const auto config = get_ppu_arch() == AC_PPU0010 && !single_producer
         ? mega_gate::get_ppu0010_mega_gate_config(tokens, hidden, experts, sms, topk, kernel_args, score)
         : mega_gate::get_ppu0015_mega_gate_config(tokens, hidden, experts, sms, topk, single_producer,
