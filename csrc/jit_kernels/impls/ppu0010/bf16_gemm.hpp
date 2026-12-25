@@ -982,6 +982,23 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                     }
                 }
+                // With a single CTA row, narrowing 320 columns to 192
+                // allows a fourth stage. Limit wave growth to 50% so that
+                // the padded work on the critical path drops by at least 10%.
+                if (!limited && bm == 256 && bn == 320 && wm == 64 && wn == 80 &&
+                    bk == 64 && warp_k == bk && nst == 3 && m > 128 && m <= bm &&
+                    n > num_sms * bn && n % 8 == 0 && k >= 2048 && k % 64 == 0) {
+                    const auto waves = [&](int width) {
+                        return ceil_div<int64_t>(ceil_div<int64_t>(n, width), num_sms);
+                    };
+                    if (2 * waves(192) <= 3 * waves(bn)) {
+                        bn = 192;
+                        wn = 48;
+                        nst = 4;
+                        ns = num_sms;
+                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    }
+                }
                 // Expand the two-warp axis to four warps for more operand reuse.
                 // Require half as many waves with at most 10% more padding work.
                 if (!limited && ((bm == 128 && bn == 256) || (bm == 256 && bn == 128)) &&
