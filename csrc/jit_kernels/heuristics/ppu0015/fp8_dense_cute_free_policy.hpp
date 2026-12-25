@@ -5,6 +5,8 @@
 #include <limits>
 #include <optional>
 
+#include "../ppu0010/adaptive_tile_selector.hpp"
+
 namespace deep_gemm_fp8_cf {
 
 struct Fp8CuteFreeConfig {
@@ -108,22 +110,43 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
             if (bm == 64) { if (auto c = try_1wave(32, 256, 32, 16, 3)) return c; }
         }
 
+        // Reuse BF16's warp grid to spread N evenly across fewer waves. Keep
+        // BK=128 for FP8 and spend the saved SMEM on a deeper pipeline.
+        auto balance_waves = [&](std::optional<Fp8CuteFreeConfig> base) {
+            if (!base || restricted_sm || tail_safe || n % 16 || k < 4096) return base;
+            const int capacity = physical_sms * cf_smem_occ(base->smem_bytes);
+            const int tail = (base->grid_x - 1) % capacity + 1;
+            // The BN128 baseline (BM64) benefits through a 3/4-full tail.
+            // With BN64, keep the higher residency above half a wave.
+            if (base->grid_x <= capacity || 4 * tail > (bm == 64 ? 3 : 2) * capacity) return base;
+
+            const auto tile = deep_gemm_adaptive::select_tile_memory_bound(n, m, k, physical_sms, false, false);
+            // Wider warps need a longer K loop to amortize pipeline startup.
+            if (tile.warp_n > 16 && k / 128 <= 32) return base;
+            const int stages = std::min(5, kSmemPerCu / ((bm + tile.block_n) * 128));
+            if (stages < 2) return base;
+            auto wide = pick(bm, tile.block_n, 128, tile.warp_m, tile.warp_n, stages);
+            if (wide && cf_ceil_div(wide->grid_x, physical_sms) < cf_ceil_div(base->grid_x, capacity))
+                return wide;
+            return base;
+        };
+
         // Deep-K specialization + single-wave SMEM-occupancy BN ladder.
         if (bm <= 32) {
             if (k >= 8192 && k < 12288 && n >= 4096 && cf_ceil_div(n, 16) <= physical_sms * 9)
                 return pick(bm, 16, 128, 16, 16, 4);
             if (k >= 12288 && n >= 4096 && n < 16384) return pick(bm, 32, 128, 16, 16, 4);
             if (auto c = try_1wave(32, 128, 16, 16, (k >= 4096) ? 6 : 5)) return c;
-            return pick(bm, 64, 128, 16, 32, 5);
+            return balance_waves(pick(bm, 64, 128, 16, 32, 5));
         }
         if (bm == 48) {
             if (auto c = try_1wave(32, 128, 16, 16, 5)) return c;
-            return pick(48, 64, 128, 16, 32, 4);
+            return balance_waves(pick(48, 64, 128, 16, 32, 4));
         }
         for (int bn : {32, 64})
             for (int s : {5, 4})
                 if (auto c = try_1wave(bn, 128, 32, 16, s)) return c;
-        return pick(64, 128, 128, 32, 32, 3);
+        return balance_waves(pick(64, 128, 128, 32, 32, 3));
     }
 
     // Medium-M (64 < M <= 128): short-K shapes where nonpersistent BN=64 beats Cutlass3,

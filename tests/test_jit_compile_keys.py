@@ -461,6 +461,15 @@ int fp8_cute_free_checks() {
     auto narrow = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 1792, 5120, 39, 39);
     if (!narrow || narrow->block_n != 32 || narrow->block_k != 256 || narrow->num_stages != 5 || !narrow->nonpersistent)
         throw std::runtime_error("FP8 CuteFree narrow-N long-K dispatch mismatch");
+    // A 32x64 CTA has four residents per CU. Keep full waves and
+    // rebalance the first partial wave without changing K accumulation.
+    const int capacity_n = 39 * 4 * 64;
+    auto full = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, capacity_n, 5120, 39, 39);
+    auto tail = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, capacity_n + 16, 5120, 39, 39);
+    auto safe = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, capacity_n + 16, 5120, 39, 39, true);
+    if (!full || full->block_n != 64 || !tail || tail->grid_x > 39 || tail->block_k != 128 ||
+        tail->block_n % tail->warp_n || !safe || safe->block_n != full->block_n)
+        throw std::runtime_error("FP8 CuteFree wide-N wave balancing mismatch");
     auto clamped = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 8192, 512, 39, 39);
     if (!clamped || clamped->block_n != 32 || clamped->num_stages != 4 || !clamped->nonpersistent)
         throw std::runtime_error("FP8 CuteFree try_1wave failed to budget clamped stages");
