@@ -23,11 +23,14 @@ def full_m890(monkeypatch):
     dg.set_num_sms(39)
     monkeypatch.setenv('DG_BF16_ADAPTIVE', '1')
     matmul = torch.backends.cuda.matmul
-    if hasattr(matmul, 'allow_tf32'):
-        monkeypatch.setattr(matmul, 'allow_tf32', False)
+    old_allow_tf32 = getattr(matmul, 'allow_tf32', None)
+    if old_allow_tf32 is not None:
+        matmul.allow_tf32 = False
     try:
         yield
     finally:
+        if old_allow_tf32 is not None:
+            matmul.allow_tf32 = old_allow_tf32
         dg.set_num_sms(old)
 
 
