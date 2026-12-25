@@ -11,6 +11,7 @@
 #include "../../../utils/exception.hpp"
 #include "../../../utils/format.hpp"
 #include "../../../utils/system.hpp"
+#include "../../heuristics/ppu0010/common_int8.hpp"
 #include "../../heuristics/ppu0015/fp8_dense_cute_free_policy.hpp"
 #include <deep_gemm/common/fp8_cute_free_params.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
@@ -34,12 +35,16 @@ public:
         Fp8DenseCuteFreeParams kernel_params;
     };
 
+    static bool promote(const Args& args) {
+        return !kIsBatched && fp8_dense_needs_promotion(args.kernel_params.K);
+    }
+
     static auto compile_key(const Args& args) {
         const auto& i = args.launch_info;
         return std::make_tuple(
             i.block_m, i.block_n, i.block_k, i.warp_m, i.warp_n,
             i.num_stages, i.b_cache_policy, i.nonpersistent, i.is_aligned_n,
-            i.min_occ, i.kernel_name);
+            i.min_occ, i.kernel_name, promote(args));
     }
 
     static std::string generate_impl(const Args& args) {
@@ -49,7 +54,7 @@ public:
 
 namespace deep_gemm {{
 using KernelT = fp8_cute_free::Fp8DenseCuteFreeKernel<
-    {0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}>;
+    {0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {13}>;
 static_assert(sizeof(Fp8DenseCuteFreeParams) == {11}, "Fp8DenseCuteFreeParams size mismatch");
 }} // namespace deep_gemm
 
@@ -65,7 +70,7 @@ __global__ void {12}(deep_gemm::Fp8DenseCuteFreeParams params) {{
             i.nonpersistent ? "true" : "false",
             i.is_aligned_n ? "true" : "false",
             kIsBatched ? "true" : "false",
-            i.min_occ, sizeof(Fp8DenseCuteFreeParams), i.kernel_name);
+            i.min_occ, sizeof(Fp8DenseCuteFreeParams), i.kernel_name, promote(args));
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {

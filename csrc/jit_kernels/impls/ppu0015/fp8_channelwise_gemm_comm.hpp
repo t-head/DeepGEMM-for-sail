@@ -22,10 +22,13 @@ class Fp8ChannelwiseGemmRSRuntime final : public LaunchRuntime<Fp8ChannelwiseGem
     }
 
     static std::string generate_impl(const Args& args) {
+        Native::SourceConfig source;
+        source.header = "deep_gemm/gemm_comm/fp8_channelwise_gemm_comm.cuh";
+        source.kernel = "gemm_comm::Fp8ChannelwiseGemmRS";
+        source.min_blocks = "GemmKernel::MinBlocksPerMultiprocessor";
         return gemm_rs_defines(args, args.shared_packets) +
                fmt::format("#define DG_GEMM_RS_WHOLE_OWNER_TILES {}\n", int(args.whole_owner_tiles)) +
-               Native::generate_impl(args, "deep_gemm/gemm_comm/fp8_channelwise_gemm_comm.cuh",
-                                     "gemm_comm::Fp8ChannelwiseGemmRS", "GemmKernel::MinBlocksPerMultiprocessor");
+               Native::generate_base_impl(args, source);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {

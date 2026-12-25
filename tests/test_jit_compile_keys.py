@@ -399,6 +399,15 @@ int int8_checks() {
         segmented.find("Fp8RowBiasEpilogue") != std::string::npos)
         throw std::runtime_error("FP8 segmented kernel selected the wrong mainloop or epilogue");
     ++count;
+
+    count += check_change<Runtime>(args, [](auto& a) {
+        cute::get<2>(a.kernel_params.problem_shape) = 7168;
+    }, "FP8 long-K promotion");
+    cute::get<2>(args.kernel_params.problem_shape) = 7168;
+    const auto promoted = Runtime::generate_impl(args);
+    if (promoted.find("Fp8ChannelwiseMainloop") == std::string::npos ||
+        promoted.find("gemm_comm") != std::string::npos)
+        throw std::runtime_error("Dense FP8 promotion must be independent of communication");
     return count;
 }
 
@@ -501,6 +510,12 @@ int fp8_checks() {
     count += check_change<Segmented>(segmented, [](auto& a) { a.layout = InputLayout::kLinear; }, "linear input");
     count += check_change<Segmented>(segmented, [](auto& a) { a.layout = InputLayout::kColumnPipeline; }, "N pipeline");
     count += check_change<Segmented>(segmented, [](auto& a) { a.group_columns = true; }, "column grouping");
+
+    auto slab = args;
+    slab.launch_info.block_k = 512;
+    const auto scaled = Runtime::generate_impl(slab);
+    if (scaled.find("RebindFp8SlabMma") == std::string::npos || scaled.find("gemm_comm") != std::string::npos)
+        throw std::runtime_error("Dense FP8 BK512 scale layout must be independent of communication");
     count += check_change<Runtime>(args, [](auto& a) {
         cute::get<1>(a.kernel_params.problem_shape) = 768;
     }, "literal N");

@@ -160,18 +160,29 @@ public:
                                info.kernel_name, args.launch_args.smem_size, ScaleAKMajor);
     }
 
-    static std::string generate_impl(const Args& args, const char* header = "deep_gemm/impls/ppu0015_fp8_gemm.cuh",
-                                     const char* kernel = "DeepGemmUniversal", const char* scale_n = "cute::_128",
+    // Native defaults; derived runtimes supply their own kernel and mainloop.
+    struct SourceConfig {
+        std::string header = "deep_gemm/impls/ppu0015_fp8_gemm.cuh";
+        std::string kernel = "DeepGemmUniversal", kernel_arguments, declarations;
+        std::string mainloop = "NativeCollectiveMainloop";
+        std::string min_blocks = "GemmOcc::kMinBlocksPerMultiprocessor";
+        std::string n_expand = "KernelAiuMultistageOnN::N_EXPAND";
+        std::string scale_n = "cute::Int<128>";
+        bool enable_n_stage = true;
+    };
+
+    static std::string generate_impl(const Args& args, const SourceConfig& source,
                                      const Fp8KernelComponents& components = {}) {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
         return fmt::format(
             R"(
 #include <{18}>
-{25}#include <deep_gemm/common/gemm_occ_model.cuh>
+{27}#include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
+{19}
 
 // Injected device hardware constants (host-side hggcDeviceGetAttribute query).
 constexpr int kHwTsmPerCu         = {13};
@@ -193,13 +204,13 @@ static constexpr GemmType kGemmType = GemmType::{9};
 static constexpr KernelStrategy kKernelStrategy = KernelStrategy::{10}; //Default;
 static constexpr bool kEnableSboOverlap = {11};
 
-using ScaleGranularityShape = cute::Shape<cute::_1,{20},cute::_128>;
-using ScaleConfig         = decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, {22}, true>(ScaleGranularityShape{{}}));
+using ScaleGranularityShape = cute::Shape<cute::_1,{24},cute::_128>;
+using ScaleConfig         = decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, {28}, true>(ScaleGranularityShape{{}}));
 using LayoutSFA           = decltype(ScaleConfig::deduce_layoutSFA());                     // Layout type for SFA matrix operand
 using LayoutSFB           = decltype(ScaleConfig::deduce_layoutSFB());
-static constexpr bool kUseNStageKernel = {26} && SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * KernelAiuMultistageOnN::N_EXPAND) == 0)
+static constexpr bool kUseNStageKernel = {25} && SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * {26}) == 0)
                                           && (BLOCK_K == 128) && (SHAPE_K % BLOCK_K == 0) && STAGES == 2;
-constexpr int N_EXPAND = kUseNStageKernel ? KernelAiuMultistageOnN::N_EXPAND : 1;
+constexpr int N_EXPAND = kUseNStageKernel ? {26} : 1;
 
 using DenseScheduler = DeepGemmScheduler<
   kGemmType,
@@ -212,7 +223,7 @@ using DenseScheduler = DeepGemmScheduler<
   2,
   EpilogueType::Default
 >;
-using TileScheduler = {27};
+using TileScheduler = {32};
 
 static constexpr bool UseAIU = true;
 // A matrix configuration
@@ -241,7 +252,7 @@ using ArchTag = cutlass::arch::PPU0015;
 using ElementAccumulator  = float;                                          // Element type for internal accumulation
 using ElementCompute      = float;                                          // Element type for epilogue computation
 using ElementScalar    = ElementCompute;
-using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
+using NativeCollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
   ArchTag, cutlass::arch::OpClassTensorOp,
   ElementA, cute::tuple<LayoutA, LayoutSFA>, AlignmentA,
   ElementB, cute::tuple<LayoutB, LayoutSFB>, AlignmentB,
@@ -251,6 +262,7 @@ using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder
   Int<STAGES>,
   cutlass::gemm::KernelAiuMultistageWithBlockWiseScale
 >::CollectiveOp;
+using CollectiveMainloop = {22};
 
 using EpilogueDispatchPolicy = cutlass::epilogue::EpilogueSimtVectorized;
 using EpilogueTileType = cutlass::epilogue::collective::EpilogueTileAuto;
@@ -274,7 +286,7 @@ using DefaultEpilogueNoTsm = typename cutlass::epilogue::collective::DefaultEpil
     cutlass::epilogue::thread::LinearCombination<ElementC, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing>,
     cutlass::gemm::EpilogueDefault,
     IsAligedN>;
-using CollectiveEpilogueNoTsm = {24};
+using CollectiveEpilogueNoTsm = {30};
 static constexpr bool EpilogueWithTsm = false;
 using CollectiveEpilogue = typename cutlass::platform::conditional<
     EpilogueWithTsm,
@@ -282,16 +294,16 @@ using CollectiveEpilogue = typename cutlass::platform::conditional<
     CollectiveEpilogueNoTsm
 >::type;
 
-using GemmKernel = {19}<
+using GemmKernel = {20}<{21}
   Shape<int,int,int,int>,
-  {23},
+  {29},
   CollectiveEpilogue,
   TileScheduler,
   kEnableSboOverlap,
   kUseNStageKernel
 >;
 static_assert(GemmKernel::SharedStorageSize == {17}, "FP8 shared storage size differs from host");
-static_assert(sizeof(typename CollectiveEpilogue::Params) == {21}, "FP8 epilogue ABI differs from host");
+static_assert(sizeof(typename CollectiveEpilogue::Params) == {31}, "FP8 epilogue ABI differs from host");
 
 // scale-A cp.async address keeps a 64-bit global address and a 32-bit shared
 // address, for 3 VREGs; A/B use the AIU load path.
@@ -303,12 +315,12 @@ using GemmOcc = GemmOccModel<BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, BLOCK_K,
                             true, kVregOverhead>;
 
 extern "C"
-__launch_bounds__(GemmKernel::MaxThreadsPerBlock, GemmOcc::kMinBlocksPerMultiprocessor)
+__launch_bounds__(GemmKernel::MaxThreadsPerBlock, {23})
 __global__ void {12}(
   typename GemmKernel::Params params
 ) {{
   extern __shared__ char smem[];
-  {28} op;
+  {33} op;
   op(params, smem);
 }}
 }}
@@ -318,9 +330,41 @@ __global__ void {12}(
             args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.num_stages, args.launch_info.gemm_type,
             args.launch_info.kernel_strategy, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_name,
             hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-            args.launch_args.smem_size, header, kernel, scale_n, sizeof(EpilogueArgs), ScaleAKMajor,
-            components.mainloop, components.epilogue, components.extra_header, components.allow_n_stage,
+            args.launch_args.smem_size, source.header, source.declarations, source.kernel, source.kernel_arguments,
+            source.mainloop, source.min_blocks, source.scale_n, source.enable_n_stage && components.allow_n_stage, source.n_expand,
+            components.extra_header, ScaleAKMajor, components.mainloop, components.epilogue, sizeof(EpilogueArgs),
             components.scheduler, components.op);
+    }
+
+    static std::string generate_impl(const Args& args, const char* header,
+                                     const char* kernel, const char* scale_n = "cute::_128",
+                                     const Fp8KernelComponents& components = {}) {
+        SourceConfig source;
+        source.header = header;
+        source.kernel = kernel;
+        source.scale_n = scale_n;
+        return generate_impl(args, source, components);
+    }
+
+    static std::string generate_impl(const Args& args) {
+        SourceConfig source;
+        // Standalone scale-layout correction, independent of communication.
+        if (args.launch_info.gemm_type == "Normal" && args.launch_info.block_k == 512) {
+            source.header = "deep_gemm/impls/ppu0015_fp8_blockwise_mainloop.cuh";
+            source.mainloop = "typename cutlass::gemm::collective::RebindFp8SlabMma<NativeCollectiveMainloop>::type";
+        }
+        return generate_impl(args, source);
+    }
+
+    // BK512 binds a different header; its dependencies must enter this source's
+    // cache key even when a native BK128/BK256 kernel was generated first.
+    static std::string generate(const Args& args) {
+        auto code = generate_impl(args);
+        IncludeParser parser;
+        auto source = fmt::format("// Includes' hash value: {}\n{}", parser.get_hash_value(code), code);
+        if (get_env<int>("DG_JIT_DEBUG"))
+            printf("Generated kernel code:\n%s\n", source.c_str());
+        return source;
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
