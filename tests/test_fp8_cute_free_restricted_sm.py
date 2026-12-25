@@ -117,6 +117,8 @@ def test_restricted_sm_dense_accuracy():
         (32, 4608, 5120), (32, 5120, 2304), (32, 1792, 5120), (32, 5120, 8192),
         (32, 2112, 7168), (32, 8192, 512), (48, 1792, 5120), (64, 4608, 5120),
         (96, 5120, 2304), (128, 5120, 2304), (24, 4624, 5120), (32, 128, 256), (32, 1024, 128),
+        # Full-SM WarpOnK=4/2 and the restricted-SM fallback.
+        (73, 1024, 8192), (86, 2624, 6144), (141, 3072, 7168),
     ]
     _check_sms_sweep([("dense", *s) for s in shapes], 100)
     # Wide-N short-K uses Cute-Free only under restricted SM (full SM falls back to Cutlass3).

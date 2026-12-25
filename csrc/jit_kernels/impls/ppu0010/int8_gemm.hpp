@@ -715,17 +715,18 @@ static WorkConfigTuple a8w8_config(const torch::Tensor& lhs, int m, int n, int k
         auto [ns, bm, bn, bk, wm, wn, nst, sc] = deep_gemm_int8::get_best_configs(
             m, n, k, 1, num_sms, GemmType::Normal, 256, lut_kind, &from_runtime_lut);
         bool dense_s2_opt = false;
+        int warp_k = 0;
         if (!from_runtime_lut && is_ppu1v5_device()) {
             dense_s2_opt = deep_gemm_adaptive::int8_adaptive_enabled(m, n, k);
             if (!dense_s2_opt && plain_dense && lut_kind == deep_gemm_lut::RuntimeLutKind::FP8Channelwise &&
                 num_sms == device_runtime->get_prop()->multiProcessorCount) {
-                if (auto tile = deep_gemm_int8::fp8_dense_wave_fit(m, n, k, num_sms, bm, bn)) {
+                if (auto tile = deep_gemm_int8::fp8_dense_wave_fit(m, n, k, num_sms, bm, bn, bk, warp_k)) {
                     std::tie(ns, bm, bn, bk, wm, wn, nst, sc) = *tile;
                     dense_s2_opt = true;
                 }
             }
         }
-        selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, /*warp_k=*/bk, nst, dense_s2_opt, sc);
+        selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k ? warp_k : bk, nst, dense_s2_opt, sc);
     }
 
     return selected_config;
@@ -762,7 +763,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
     cutlass::KernelHardwareInfo hw_info;
     hw_info.device_id = 0;
     hw_info.cu_count = num_sms_new;
-    dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
+    dim3 const block = (block_m / warp_m) * (block_n / warp_n) * (block_k / warp_k) * 32;
     dim3 grid = get_grid_shape(hw_info.cu_count);
     torch::Dtype dtype = lhs.dtype().toScalarType();
 
@@ -845,7 +846,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
             printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
                    args.launch_args.grid_dim.x);
             printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n, block_k,
-                   warp_m, warp_n, block_k, num_stages);
+                   warp_m, warp_n, warp_k, num_stages);
             printf("SMSIZE:%d, vreg:%d, stack:%d\n",int(SMSIZE), int(numRegs), int(localSize));
         }
 

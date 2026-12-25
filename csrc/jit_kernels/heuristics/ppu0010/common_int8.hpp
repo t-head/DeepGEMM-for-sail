@@ -625,17 +625,13 @@ get_best_configs_ppu1v5(int m, int n, int k, int num_groups, int num_sms,
                            best_num_stages, best_smem_config);
 }
 
-// Returns 8-element tuple: (num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config)
-// NOTE: baseline 8-element contract. Adaptive warp_k/dense_s2_opt injection is done in the dense impl
-// (ppu0010_int8_gemm.hpp), so MoE grouped callers unpack this tuple directly without narrowing.
-// Adaptive tile selection for DenseGemm (INT8). warp_k/dense_s2_opt are injected in the dense
-// impl; here we only apply the adaptive tile choice (incl. bk *= 2) and return the 8-tuple.
+// Keep the shared eight-field config. Only plain FP8 dense requests a K split.
 std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>
-get_adaptive_configs_int8(int m, int n, int k, int num_sms) {
+get_adaptive_configs_int8(int m, int n, int k, int num_sms, int* warp_k = nullptr) {
     auto [sms, bm, bn, bk, wm, wn, wk, stages] =
         deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms);
-    // INT8: double BK (bpp=1 vs bf16 bpp=2); WarpOnK=1, TODO: enable adaptive warp_k
-    (void)wk;
+    // Preserve the BF16 selector's byte footprint and K group count.
+    if (warp_k) *warp_k = 2 * wk;
     bk *= 2;
     auto smem = get_smem_config(stages, k, bm, bn, bk, 1);
     return std::make_tuple(sms, bm, bn, bk, wm, wn, stages, smem);
@@ -674,7 +670,7 @@ inline auto fp8_dense_compute_tile(int m, int n, int k, int num_sms, int bm, int
 
 // Limit adaptive search to shallow grids where a 256-column CTA leaves
 // a partial wave or a short second wave. Keep LUT and environment overrides.
-inline auto fp8_dense_wave_fit(int m, int n, int k, int num_sms, int bm, int bn)
+inline auto fp8_dense_wave_fit(int m, int n, int k, int num_sms, int bm, int bn, int base_bk, int& warp_k)
     -> std::optional<decltype(get_adaptive_configs_int8(m, n, k, num_sms))> {
     if (m <= 64 || m > 1024 || n % 16 || k % 128 || k < (m <= 160 ? 4096 : 1536))
         return std::nullopt;
@@ -684,6 +680,23 @@ inline auto fp8_dense_wave_fit(int m, int n, int k, int num_sms, int bm, int bn)
         deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal))
         return std::nullopt;
 
+    // A single row of narrow CTAs has too few MN warps to cover K latency.
+    // Budget six iterations at the largest FP8 BK after doubling the BF16 tile.
+    constexpr int max_bk = 1024;
+    if (m <= 160 && n > 16 * num_sms && n <= 96 * num_sms && base_bk == 128 && k >= 6 * max_bk) {
+        int wk;
+        auto tile = get_adaptive_configs_int8(m, n, k, num_sms, &wk);
+        const auto& [sms, tm, tn, bk, wm, wn, stages, smem] = tile;
+        // Avoid tall tiles with little A reuse. If M already fits, require
+        // at least 25% less padded M work to pay for the K reduction.
+        if (wk == bk || k % bk || tm > 4 * tn || (m <= bm && 4 * tm > 3 * bm))
+            return std::nullopt;
+        // The deepest tile needs at least three quarters of a wave.
+        if (bk == max_bk && 4 * ceil_div(n, tn) < 3 * num_sms)
+            return std::nullopt;
+        warp_k = wk;
+        return tile;
+    }
     if (m > 512 || (!partial_wave && !short_tail))
         return fp8_dense_compute_tile(m, n, k, num_sms, bm, bn);
     auto tile = get_adaptive_configs_int8(m, n, k, num_sms);
