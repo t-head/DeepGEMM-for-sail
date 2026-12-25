@@ -855,7 +855,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                 // tiles and keep five K stages to overlap input reads.
                 if (!limited && bm == 192 && bn == 64 && bk == 128 && warp_k == bk &&
                     wm == 48 && wn == 32 && nst == 4 && m > 128 && m <= 384 &&
-                    n >= 512 && n % 8 == 0 && k >= 2048 && k % 128 == 0) {
+                    n >= 192 && n % 8 == 0 && k >= 2048 && k % 128 == 0) {
                     const auto blocks = ceil_div<int64_t>(m, 128) * ceil_div<int64_t>(n, bn);
                     if (blocks <= num_sms) {
                         bm = 128;
