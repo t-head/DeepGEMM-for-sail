@@ -418,9 +418,19 @@ def check_decode_capture():
                 check_correctness(inputs, outputs, raw)
 
 
+def _check_decode_memory_released(baseline):
+    # Graph user object destruction is asynchronous. Do not issue another
+    # decode on these streams, as that could hide stale cache ownership.
+    deadline = time.monotonic() + 5
+    while torch.cuda.memory_allocated() > baseline and time.monotonic() < deadline:
+        time.sleep(0.01)
+    retained = torch.cuda.memory_allocated() - baseline
+    assert retained <= 0, f'graph teardown retained {retained} bytes'
+
+
 @torch.no_grad()
 def check_decode_teardown():
-    inputs, outputs, _ = make_case(8)
+    inputs, outputs, raw = make_case(8)
     streams = [torch.cuda.Stream() for _ in range(8)]
     # Account for persistent eager state before measuring graph allocations.
     for stream in streams:
@@ -428,6 +438,9 @@ def check_decode_teardown():
         with torch.cuda.stream(stream):
             deep_gemm.mega_hc(**inputs, **outputs)
         stream.synchronize()
+    # Include any persistent workspace used by the reference on the replay stream.
+    with torch.cuda.stream(streams[0]):
+        check_correctness(inputs, outputs, raw)
     baseline = torch.cuda.memory_allocated()
     for stream in streams:
         graph = torch.cuda.CUDAGraph()
@@ -436,13 +449,35 @@ def check_decode_teardown():
         graph.replay()
         torch.cuda.synchronize()
         graph.reset()
-    # Graph user object destruction is asynchronous. Do not issue another
-    # decode on these streams, as that could hide stale cache ownership.
-    deadline = time.monotonic() + 5
-    while torch.cuda.memory_allocated() > baseline and time.monotonic() < deadline:
-        time.sleep(0.01)
-    retained = torch.cuda.memory_allocated() - baseline
-    assert retained <= 0, f'graph teardown retained {retained} bytes'
+    _check_decode_memory_released(baseline)
+
+    # Keep inputs and outputs alive, but drop the graph while its counters
+    # are still in use. Capture enough work to observe an outstanding replay.
+    stream = streams[0]
+    with torch.cuda.stream(stream):
+        done = torch.cuda.Event()
+        done.record(stream)  # Avoid lazy event creation between replay and reset.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            for _ in range(96):
+                deep_gemm.mega_hc(**inputs, **outputs)
+        inputs['gate'].uniform_(0, 2)
+        for tensor in outputs.values():
+            tensor.fill_(float('nan'))
+        stream.synchronize()
+        # Retry only if host scheduling let the whole replay finish first.
+        for _ in range(3):
+            graph.replay()
+            done.record(stream)
+            pending = not done.query()
+            if pending:
+                break
+        graph.reset()
+        stream.synchronize()
+        assert pending, 'replay completed before graph reset'
+        check_correctness(inputs, outputs, raw)
+    _check_decode_memory_released(baseline)
+    print(' > In-flight decode teardown passed (pending at reset, four outputs, memory released)', flush=True)
 
 
 def check_structured():
