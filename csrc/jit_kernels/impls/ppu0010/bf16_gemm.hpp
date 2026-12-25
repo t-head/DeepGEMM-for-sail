@@ -833,6 +833,23 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             use_memory_policies = memory_policies_enabled();
             if constexpr (Variant == Bf16GemmVariant::kDefault &&
                           std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
+                // Exchange K depth for a wider tile and deeper pipeline at
+                // equal shared memory cost when a third of waves disappear.
+                if (!limited && bm == 192 && bn == 128 && bk == 128 && wm == 48 &&
+                    wn == 64 && warp_k == bk && nst == 3 && m > 512 && n > 512 &&
+                    n % 8 == 0 && k >= 1024 && k % 128 == 0) {
+                    const auto rows = ceil_div<int64_t>(m, bm);
+                    const auto before = rows * ceil_div<int64_t>(n, bn);
+                    const auto after = rows * ceil_div<int64_t>(n, 192);
+                    if (3 * ceil_div<int64_t>(after, num_sms) <= 2 * ceil_div<int64_t>(before, num_sms)) {
+                        bn = 192;
+                        wn = 48;
+                        bk = warp_k = 64;
+                        nst = 5;
+                        ns = std::min<int64_t>(num_sms, after);
+                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    }
+                }
                 // For one warp row and at most two waves, halve the column
                 // footprint per warp to fit a third stage without losing warps.
                 if (!limited && m <= bm && bm == wm && wn == 64 && bk == 64 &&
