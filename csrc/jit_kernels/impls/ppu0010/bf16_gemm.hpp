@@ -917,7 +917,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     std::tie(bm, bn) = select_bf16_wave_tile(m, n, num_sms);
                     wm = bm / 4;
                     wn = bn / 4;
-                    nst = std::max(bm, bn) > 256 ? 3 : 4;
+                    nst = std::max(bm, bn) > 256 ? 3 : (bm + bn <= 384 ? 5 : 4);
                     ns = std::min<int64_t>(num_sms, ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn));
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }

@@ -351,8 +351,14 @@ inline std::pair<int, int> select_bf16_wave_tile(int m, int n, int sms) {
         return ceil_div<int64_t>(ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn), sms);
     };
     const auto base = waves(256, 256);
-    if (waves(256, 192) == base)
+    if (waves(256, 192) == base) {
+        // Spend spare CTA slots on the smallest per-wave MMA footprint
+        // that still fits. Keep four warp rows and four warp columns.
+        for (auto tile : {std::pair{128, 128}, {192, 128}, {128, 192}, {256, 128}, {192, 192}})
+            if (waves(tile.first, tile.second) == base)
+                return tile;
         return {256, 192};
+    }
     const auto wide_n = waves(256, 320), wide_m = waves(320, 256);
     if (4 * std::min(wide_n, wide_m) <= 3 * base)
         return wide_n <= wide_m ? std::pair{256, 320} : std::pair{320, 256};
