@@ -22,7 +22,9 @@ def full_m890(monkeypatch):
     old = dg.get_num_sms()
     dg.set_num_sms(39)
     monkeypatch.setenv('DG_BF16_ADAPTIVE', '1')
-    monkeypatch.setattr(torch.backends.cuda.matmul, 'allow_tf32', False)
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, 'allow_tf32'):
+        monkeypatch.setattr(matmul, 'allow_tf32', False)
     try:
         yield
     finally:
@@ -270,7 +272,9 @@ def test_buffered_policy_compile_time_assertions(tmp_path):
 
 
 if __name__ == '__main__':
-    torch.backends.cuda.matmul.allow_tf32 = False
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, 'allow_tf32'):
+        matmul.allow_tf32 = False
     dg.set_num_sms(39)
     a,b = inputs(3072,14336)
     storage,d = output(3072)
