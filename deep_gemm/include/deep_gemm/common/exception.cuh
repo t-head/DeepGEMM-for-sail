@@ -1,13 +1,16 @@
 #pragma once
 
+#ifndef __HGGCCC_RTC__
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <string>
+#endif
 
 #include <hggc_runtime_api.h>
 #include <hggc/std/cstdint>
 
+#ifndef __HGGCCC_RTC__
 class AssertionException : public std::exception {
 private:
     std::string message{};
@@ -17,6 +20,7 @@ public:
 
     const char *what() const noexcept override { return message.c_str(); }
 };
+#endif
 
 #ifndef DG_HOST_ASSERT
 #define DG_HOST_ASSERT(cond)                                                               \
