@@ -85,7 +85,7 @@ public:
             return false;
 
         // Cooperative tails can switch to 128 or 192 columns within a launch.
-        if (info.copy_workers > 1)
+        if (info.copy_workers > 1 && !info.fast_up)
             return false;
 
         // One warp owns 64 gate/up columns. Two MXFP4 groups share a scale word.
@@ -154,7 +154,10 @@ public:
         const int k_tiles_per_flag = merge ? info.k / info.block_k : info.k_tiles_per_flag;
         // Keep the smaller load window on the wide tile without splitting the merged stripe.
         const bool wide_tile = info.block_m == 128 && info.block_n == 512 && info.block_k == 128;
-        const int copy_load_budget = merge && !wide_tile ? 40 : 16;
+        // Skewed decode can already have selected one whole-row stripe.
+        const bool full_row = info.fast_up && info.block_m == 256 &&
+                              k_tiles_per_flag * info.block_k == info.k && info.k % 512 == 0;
+        const int copy_load_budget = (merge || full_row) && !wide_tile ? 40 : 16;
         mega::ReduceConfig reduce;
         if constexpr (!kIsLinear1)
             reduce = mega::select_reduce_config(
@@ -385,7 +388,7 @@ struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime<Ranks, Activation
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE 1
 #define DG_MEGAMOE_FP4_DECODE 1
-#define DG_MEGAMOE_L1_REGISTER_QUANT 0
+#define DG_MEGAMOE_L1_REGISTER_QUANT {}
 #define DG_MEGAMOE_L1_PREFETCH_ONE 0
 #include <deep_gemm/impls/ppu0015_fp4_mega_moe_decode.cuh>
 static void __instantiate_kernel() {{
@@ -394,7 +397,7 @@ static void __instantiate_kernel() {{
         {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}),
         static_cast<deep_gemm::GatedActivation>({}), {}, {}, {}>;
 }}
-)", t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
+)", static_cast<int>(t.copy_workers > 1), t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
             t.block_m, t.block_n, t.block_k, t.warp_m, t.warp_n, t.num_stages,
             t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads,
             d.block_n, d.warp_n, d.num_stages, static_cast<int>(t.routes),

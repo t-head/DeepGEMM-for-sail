@@ -12,7 +12,7 @@ template <int UpN, int UpK, int DownN, int DownK, int Groups, int Ranks, int Top
           GatedActivation Activation, bool ApplyClamp, bool HasLinearBeta, int Workers = 1,
           class Up = MegaMoEMxfp4Kernel<UpN, UpK, BM, BN, BK, WM, WN, Groups, Stages, Ranks,
                                        MegaMoEPhaseKind::Linear1, Copies, Stripe, TopK, ApplyClamp, false, false,
-                                       Activation, HasLinearBeta, true, false, Routes, Workers>,
+                                       Activation, HasLinearBeta, true, false, Routes, Workers, 1, false, (Workers > 1)>,
           class Down = MegaMoEMxfp4Kernel<DownN, DownK, BM, DownBN, BK, WM,
                                          DownWN, Groups, DownStages, Ranks,
                                          MegaMoEPhaseKind::Linear2, 0, 0, TopK>>

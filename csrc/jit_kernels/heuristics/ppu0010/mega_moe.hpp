@@ -505,10 +505,13 @@ static MegaMoEConfig get_skewed_fp4_decode_config(
     int stripe = aligned_copy_ktpf(k, up.block_k, 16, !wide);
     const int blocks = wide ? select_l1_copy_blocks(expected_m, n, k, groups, up, stripe)
                             : (sms - 1) / 4 * 4;
-    // Whole-panel publication enables the cross-tile prefetch for long queues.
-    if (wide && expected_m - 1 >= up.block_m / 4)
+    // Merge a short final stripe when the row is a whole number of bulk waves.
+    // Whole-row publication enables prefetch during register quantization.
+    const int stripe_bytes = stripe * up.block_k;
+    const bool merge = stripe_bytes >= 3 * 512 && k % 512 == 0 && k > stripe_bytes && k < 2 * stripe_bytes;
+    if (wide && (expected_m - 1 >= up.block_m / 4 || merge))
         stripe = stripe_ktpf(k, up.block_k, 0);
-    return {{up, blocks, stripe, wide ? 1 : 2, wide}, {down, true}};
+    return {{up, blocks, stripe, wide ? 1 : 2, true}, {down, true}};
 }
 
 static int bf16_scatter_smem_size(const MegaMoEPhaseConfig& config) {

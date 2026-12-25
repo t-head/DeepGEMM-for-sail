@@ -107,8 +107,8 @@ struct MegaMoEMxfp4Kernel {
 #if DG_MEGAMOE_L1_REGISTER_QUANT
     // Each warp owns 64 consecutive gate/up columns (32 activated values).
     using ContiguousN = Layout<Shape<_16, WarpOnN, _4>, Stride<_1, _64, _16>>;
-    // A single warp along N already owns contiguous columns.
-    using Mma = std::conditional_t<WarpOnN::value == 1, TiledMMA<Atom, WarpLayout>,
+    // Fused decode instantiates both projections in this translation unit.
+    using Mma = std::conditional_t<!kIsLinear1 || WarpOnN::value == 1, TiledMMA<Atom, WarpLayout>,
         TiledMMA<Atom, WarpLayout, Tile<Int<16 * WarpOnM::value>, ContiguousN, _32>>>;
 #else
     using Mma = TiledMMA<Atom, WarpLayout>;
