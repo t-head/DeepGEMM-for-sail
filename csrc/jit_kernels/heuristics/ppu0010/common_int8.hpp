@@ -641,18 +641,51 @@ get_adaptive_configs_int8(int m, int n, int k, int num_sms) {
     return std::make_tuple(sms, bm, bn, bk, wm, wn, stages, smem);
 }
 
+// For large, single-resident CTAs, compare full waves of padded MMA work
+// plus A/B traffic in units of one 128-wide K step. Reuse the spill-tested
+// 16-warp candidates and require 10% headroom for pipeline and tail costs.
+inline auto fp8_dense_compute_tile(int m, int n, int k, int num_sms, int bm, int bn)
+    -> std::optional<decltype(get_adaptive_configs_int8(m, n, k, num_sms))> {
+    if (m <= 160 || n < 2048 || k < 2048 || (bm != 192 && bm != 256) || bn != 256)
+        return std::nullopt;
+    constexpr int bk = 128;
+    auto cost = [&](int x, int y) {
+        const auto waves = ceil_div(ceil_div(m, x) * ceil_div(n, y), num_sms);
+        return int64_t(waves) * (x * y + bk * (x + y));
+    };
+    const auto base = cost(bm, bn);
+    auto best = base;
+    const deep_gemm_adaptive::HardcodedTile* choice = nullptr;
+    for (const auto& t : deep_gemm_adaptive::HARDCODED_COMPUTE_TILES) {
+        if (2 * t.bk != bk || t.bn < 128 || (t.bm / t.wm) * (t.bn / t.wn) != 16)
+            continue;
+        const auto score = cost(t.bm, t.bn);
+        if (score < best) {
+            best = score;
+            choice = &t;
+        }
+    }
+    if (!choice || 10 * best > 9 * base)
+        return std::nullopt;
+    const auto& t = *choice;
+    return std::make_tuple(num_sms, t.bm, t.bn, bk, t.wm, t.wn, t.stages,
+                           get_smem_config(t.stages, k, t.bm, t.bn, bk, 1));
+}
+
 // Limit adaptive search to shallow grids where a 256-column CTA leaves
 // a partial wave or a short second wave. Keep LUT and environment overrides.
 inline auto fp8_dense_wave_fit(int m, int n, int k, int num_sms, int bm, int bn)
     -> std::optional<decltype(get_adaptive_configs_int8(m, n, k, num_sms))> {
-    if (m <= 64 || m > 512 || n % 16 || k % 128 || k < (m <= 160 ? 4096 : 1536))
+    if (m <= 64 || m > 1024 || n % 16 || k % 128 || k < (m <= 160 ? 4096 : 1536))
         return std::nullopt;
     const bool partial_wave = n > 128 * num_sms && n <= 192 * num_sms;
     const bool short_tail = m > 160 && n > 256 * num_sms && n <= 320 * num_sms;
-    if ((!partial_wave && !short_tail) || std::getenv("DG_INT8_ADAPTIVE") ||
+    if (std::getenv("DG_INT8_ADAPTIVE") ||
         deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal))
         return std::nullopt;
 
+    if (m > 512 || (!partial_wave && !short_tail))
+        return fp8_dense_compute_tile(m, n, k, num_sms, bm, bn);
     auto tile = get_adaptive_configs_int8(m, n, k, num_sms);
     const auto& [sms, tm, tn, tk, wm, wn, stages, smem] = tile;
     // A two-stage pipeline needs enough K iterations and a measurable
