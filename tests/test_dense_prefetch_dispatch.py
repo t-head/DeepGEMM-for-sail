@@ -7,14 +7,14 @@ import sys
 import tempfile
 
 
-def check(n, dtype_name, expected):
+def check(m, n, dtype_name, expected):
     import torch
     import deep_gemm
     from deep_gemm.testing import calc_diff
 
     torch.manual_seed(340)
     torch.backends.cuda.matmul.allow_tf32 = False
-    m, k = 513, 5120
+    k = 5120
     dtype = getattr(torch, dtype_name)
     def operand(rows):
         data = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16)
@@ -37,20 +37,28 @@ def check(n, dtype_name, expected):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4:
-        check(int(sys.argv[1]), *sys.argv[2:])
+    if len(sys.argv) == 5:
+        check(int(sys.argv[1]), int(sys.argv[2]), *sys.argv[3:])
     else:
-        # 39 CUs; three M tiles give remainders 3, 15 and 21 respectively.
-        for n, dtype, expected in [
-            (6912, "float8_e4m3fn", "DenseTailKernel4"),
-            (7936, "float8_e4m3fn", "DenseTailKernel2"),
-            (5120, "float8_e4m3fn", "DenseTailKernel1"),
-            (2112, "float8_e4m3fn", "DenseGemmKernel"),
-            (6912, "int8", "DenseGemmKernel"),
+        fp8 = "float8_e4m3fn"
+        for m, n, dtype, expected in [
+            # One valid row in the last tile vs. 193 rows across all splits.
+            (513, 6912, fp8, "DenseTailKernel4"),
+            (513, 7936, fp8, "DenseTailKernel2"),
+            (705, 6912, fp8, "DenseTailKernel4"),
+            (705, 7936, fp8, "DenseTailKernel2"),
+            (513, 5120, fp8, "DenseTailKernel1"),
+            # A single wave on 39 CUs can split, but has no next tile to prefetch.
+            (256, 2048, fp8, "DenseTailKernel4"),
+            (256, 4096, fp8, "DenseTailKernel2"),
+            (512, 4608, fp8, "DenseGemmKernel"),
+            (256, 9984, fp8, "DenseGemmKernel"),
+            (513, 2112, fp8, "DenseGemmKernel"),
+            (513, 6912, "int8", "DenseGemmKernel"),
         ]:
             with tempfile.TemporaryDirectory() as cache:
                 subprocess.run(
-                    [sys.executable, __file__, str(n), dtype, expected],
+                    [sys.executable, __file__, str(m), str(n), dtype, expected],
                     env=dict(os.environ, DG_JIT_CACHE_DIR=cache),
                     check=True,
                 )

@@ -764,7 +764,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     cutlass::KernelHardwareInfo hw_info;
     hw_info.device_id = 0;
     hw_info.cu_count = num_sms_new;
-    dim3 block = (block_m / warp_m) * (block_n / warp_n) * 32;
+    dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
     dim3 grid = get_grid_shape(hw_info.cu_count);
     torch::Dtype dtype = lhs.dtype().toScalarType();
 
@@ -811,24 +811,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         PPU0015_DenseINT8GemmCutlass3Runtime::GemmKernelParams params =
             PPU0015_DenseINT8GemmCutlass3Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
-        // Promote mid-batch aligned shapes (e.g. M=512, N=5120 -> 40 = 39 + 1 tiles) to 256x256/S4
-        // when dynamic tail splitting packs the remaining partial wave into <= 1 split wave.
         const bool allow_prefetch = dtype == torch::kFloat8_e4m3fn && !from_runtime_lut;
-        if (allow_prefetch && !configs.has_value() && m >= 512 && n >= 2048 && k >= 1024 &&
-            n % 256 == 0 && block_m == 128 && block_n == 256 && num_sms_new > 0) {
-            const int blocks_256 = ceil_div(m, 256) * (n / 256);
-            const int rem_256 = blocks_256 % num_sms_new;
-            if (blocks_256 > num_sms_new && (rem_256 == 0 || rem_256 * 2 <= num_sms_new)) {
-                auto smem_256 = deep_gemm_int8::get_smem_config(4, k, 256, 256, 128, 1);
-                if (std::get<0>(smem_256) <= PpuHwParams::instance().tsm_per_cu) {
-                    block_m = 256; block_n = 256; block_k = 128;
-                    warp_m = 64; warp_n = 64; warp_k = 128;
-                    num_stages = 4; dense_s2_opt = false;
-                    SMSIZE = std::get<0>(smem_256);
-                    block = (block_m / warp_m) * (block_n / warp_n) * 32;
-                }
-            }
-        }
         std::string dense_strategy = "Default";
         if (allow_prefetch && m >= 192 && k >= 512 && (n % block_n == 0) &&
             block_m == 256 && block_n == 256 && block_k == 128 &&
@@ -839,7 +822,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
                 dense_strategy = "PrefetchTail4";
             else if (rem > 0 && rem * 2 <= num_sms_new)
                 dense_strategy = "PrefetchTail2";
-            else
+            else if (num_sms_new > 0 && num_blocks > num_sms_new)
                 dense_strategy = "PrefetchTail1";
         }
         auto args = PPU0015_DenseINT8GemmCutlass3Runtime::Args{
