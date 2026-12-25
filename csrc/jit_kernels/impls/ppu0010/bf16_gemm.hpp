@@ -831,6 +831,25 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         int warp_k = selected_warp_k > 0 ? selected_warp_k : bk;
         if (!from_runtime_lut && selected_warp_k > 0) {
             use_memory_policies = memory_policies_enabled();
+            // A narrower N tile reduces work per CTA when the extra CTAs
+            // fit into the same waves. Both tiles use 4 x 4 warps
+            // and occupy one CTA per CU at four stages.
+            if constexpr (Variant == Bf16GemmVariant::kDefault &&
+                          std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
+                if (!limited && bm == 256 && bn == 256 && wm == 64 && wn == 64 && bk == 64 && warp_k == bk &&
+                    nst == 4 && m > 512 && n > 512 && k >= 2048 && k % 64 == 0 && n % 8 == 0) {
+                    const auto rows = ceil_div<int64_t>(m, bm);
+                    const auto waves = [&](int width) {
+                        return ceil_div<int64_t>(rows * ceil_div<int64_t>(n, width), num_sms);
+                    };
+                    if (waves(192) == waves(bn)) {
+                        bn = 192;
+                        wn = 48;
+                        ns = std::min<int64_t>(num_sms, rows * ceil_div<int64_t>(n, bn));
+                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    }
+                }
+            }
         }
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, sc);
         if constexpr (CuteRuntime::kRowBias && std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
