@@ -2,10 +2,13 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-attributes"
 
+#include <type_traits>
+
 #include <deep_gemm/common/exception.cuh>
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/epilogue/epilogue_traits.cuh>
+#include <deep_gemm/common/fp4_fused_pipeline.cuh>
 
 #include <cute/ppu_tensor_mix.hpp>
 #include <cutlass/gemm/config/gemm_operands.hpp>
@@ -14,7 +17,7 @@
 #include <cute/atom/copy_traits_ppu0015_aiu.hpp>
 #include <cute/algorithm/ppu_copy.hpp>
 #include <deep_gemm/impls/fp4_gemm_cutlass3.cuh>
-#include <deep_gemm/epilogue/fp4_epilogue_silu_and_mul_post_quant.cuh>
+#include <deep_gemm/epilogue/fp4_epilogue_silu_and_mul_post_quant_register.cuh>
 
 #include <deep_gemm/scheduler/fused_scheduler.cuh>
 #include <deep_gemm/impls/fused_gemm_util.cuh>
@@ -91,28 +94,37 @@ public:
     ElementSFB, cutlass::detail::TagToStrideB_t<LayoutSFB>, typename GemmOperandSFB::GmemTiledCopy, typename GemmOperandSFB::SmemLayoutAtom>;
 };
 
-// The fused silu_and_mul + mxfp4 post-quant epilogue of the fp4 fused-MoE kernel, shared verbatim
-// with the GroupedNoPad / GroupedMasked fp4 GEMMs. Both the kernel and its host launcher read the
-// activation-tile shared-memory size off this trait; the `Default` specialization below keeps the
-// unfused kernel free of any epilogue instantiation.
+// Activation math and operand layout are independent. Both collectives
+// accept the same output coordinates, strides and activation parameters.
 template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t SHAPE_N,
-          EpilogueType kEpilogueType, bool kApplySwigluLimit>
+          EpilogueType kEpilogueType, bool kApplySwigluLimit, bool kRegisterEpilogue,
+          class ActivationOp>
 struct Fp4FusedMoeEpilogue {
+  using Stride = cutlass::detail::TagToStrideC_t<cutlass::layout::RowMajor>;
   using OutputOp = cutlass::epilogue::thread::LinearCombination<
-      typename EpilogueTraits<EpilogueType::SiluAndMulPostQuantFp4>::ElementD, 2, float, float,
+      typename EpilogueTraits<kEpilogueType>::ElementD, 2, float, float,
       cutlass::epilogue::thread::ScaleType::Nothing, cutlass::FloatRoundStyle::round_to_nearest, float>;
-  using CollectiveEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
-      cutlass::detail::TagToStrideC_t<cutlass::layout::RowMajor>,
-      cutlass::detail::TagToStrideC_t<cutlass::layout::RowMajor>,
-      OutputOp, cutlass::gemm::EpilogueDefault,
-      (SHAPE_N % BLOCK_N == 0), kApplySwigluLimit, kEpilogueType>;
+  using CollectiveEpilogue = std::conditional_t<kRegisterEpilogue,
+      cutlass::epilogue::collective::EpilogueSiluAndMulPostQuantRegister<
+          Stride, Stride, OutputOp, cutlass::gemm::EpilogueDefault,
+          (SHAPE_N % BLOCK_N == 0), kApplySwigluLimit, kEpilogueType, ActivationOp>,
+      cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
+          Stride, Stride, OutputOp, cutlass::gemm::EpilogueDefault,
+          (SHAPE_N % BLOCK_N == 0), kApplySwigluLimit, kEpilogueType, ActivationOp>>;
+
+  static CUTLASS_DEVICE typename ActivationOp::Params activation(const Fp4QuantGemmArgs& args) {
+    if constexpr (ActivationOp::kKind == GatedActivation::SiTU)
+      return {args.situ_beta, args.situ_linear_beta};
+    else
+      return args.swiglu_limit;
+  }
 
   static constexpr bool kEnabled = true;
   static constexpr uint32_t kSmemSize = uint32_t(CollectiveEpilogue::get_shared_storage_size(BLOCK_M, BLOCK_N));
 };
 
-template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t SHAPE_N, bool kApplySwigluLimit>
-struct Fp4FusedMoeEpilogue<BLOCK_M, BLOCK_N, SHAPE_N, EpilogueType::Default, kApplySwigluLimit> {
+template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t SHAPE_N, bool kApplySwigluLimit, class ActivationOp>
+struct Fp4FusedMoeEpilogue<BLOCK_M, BLOCK_N, SHAPE_N, EpilogueType::Default, kApplySwigluLimit, false, ActivationOp> {
   using CollectiveEpilogue = void;
 
   static constexpr bool kEnabled = false;
@@ -124,8 +136,10 @@ template <GemmType kGemmType,
           uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t WARP_M, uint32_t WARP_N,
           uint32_t BLOCK_SIZE, int kNumStages, typename MockMainloopFp4,
-          EpilogueType kEpilogueType = EpilogueType::Default,
-          bool kApplySwigluLimit = false>
+          EpilogueType kEpilogueVariant = EpilogueType::Default,
+          bool kApplySwigluLimit = false, bool kUseSiTU = false,
+          bool kHasLinearBeta = false,
+          bool kRegisterEpilogue = kUseSiTU>
 __device__ __forceinline__ void
 fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
     static constexpr uint32_t GROUP_K = 32; // view as uint16
@@ -152,11 +166,21 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
 
     using TileScheduler = FusedGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N, kNumGroups>;
 
-    // Fused silu_and_mul + mxfp4 post-quant epilogue; see `Fp4FusedMoeEpilogue`.
-    using FusedEpilogueCfg = Fp4FusedMoeEpilogue<BLOCK_M, BLOCK_N, SHAPE_N, kEpilogueType, kApplySwigluLimit>;
+    // The existing SiTU JIT uses Default for the shared-memory variant.
+    // Select the packed output traits without changing the launch ABI.
+    constexpr auto kEpilogueType = kUseSiTU ? EpilogueType::SiluAndMulPostQuantFp4 : kEpilogueVariant;
+    using ActivationOp = std::conditional_t<kUseSiTU,
+        GatedActivationOp<GatedActivation::SiTU, false, kHasLinearBeta, true>,
+        GatedActivationOp<kEpilogueType == EpilogueType::SiluAndMulStepPostQuantFp4
+                              ? GatedActivation::SwiGLUStep : GatedActivation::SwiGLU,
+                          kApplySwigluLimit>>;
+    using FusedEpilogueCfg = Fp4FusedMoeEpilogue<BLOCK_M, BLOCK_N, SHAPE_N, kEpilogueType,
+                                                 kApplySwigluLimit, kRegisterEpilogue, ActivationOp>;
     using FusedEpilogue = typename FusedEpilogueCfg::CollectiveEpilogue;
-
     static constexpr bool kFuseSiluAndMulPostQuant = FusedEpilogueCfg::kEnabled;
+    static_assert(!kUseSiTU || (kRegisterEpilogue && !kApplySwigluLimit));
+    static_assert(!kRegisterEpilogue || (is_act_and_quant_fused(kEpilogueType) &&
+                  fp4_situ_tile(BLOCK_N, WARP_N) && SHAPE_N % 64 == 0));
 
     // Shared memory
     using TsmCfg = GemmSmemConfigFp4<kNumStages, BLOCK_M, BLOCK_N, BLOCK_K, MockMainloopFp4, FusedEpilogueCfg::kSmemSize>;
@@ -170,9 +194,10 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
     int warp_idx = cutlass::canonical_warp_idx_sync();
     int lane_idx = threadIdx.x % 32;
     constexpr int warp_on_m = BLOCK_M / WARP_M;
+    constexpr int warp_on_n = BLOCK_N / WARP_N;
     int warp_m_idx = warp_idx % warp_on_m;
     int warp_n_idx = warp_idx / warp_on_m;
-    constexpr int WARP_NUM = warp_on_m * (BLOCK_N / WARP_N);
+    constexpr int WARP_NUM = warp_on_m * warp_on_n;
     static_assert(((WARP_NUM & 1) == 0) && WARP_NUM > 1, "the number of warp for fp4 fused_moe must be even and greater than 1.");
 
     uint32_t shape_m = args.shape_m;
@@ -315,7 +340,18 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
 
     auto smem_tiled_copy_B = make_tiled_copy_B(SmemCopyAtomB{}, tiled_mma);
     auto smem_thr_copy_B   = smem_tiled_copy_B.get_thread_slice(warp_idx * 32);
-    Tensor tCsB            = smem_thr_copy_B.partition_S(make_mix_tensor_like(sB));                  // (CPY,CPY_N,CPY_K,PIPE)
+    // Transpose the warp-N and iteration-N axes of the B *read*.
+    // Leave the AIU transaction and the stored W13 shared across all BN.
+    auto b_view = make_mix_tensor_like(sB);
+    auto tCsB = [&]() {
+      if constexpr (kRegisterEpilogue) {
+        auto perm = make_layout(make_shape(Int<16>{}, Int<warp_on_n>{}, Int<4>{}),
+                                make_stride(_1{}, Int<64>{}, Int<16>{}));
+        return smem_thr_copy_B.partition_S(composition(b_view, make_tile(perm, _, _)));
+      } else {
+        return smem_thr_copy_B.partition_S(b_view);
+      }
+    }();
     Tensor tCrB_copy_view  = smem_thr_copy_B.retile_D(tCrB);                   // (CPY,CPY_N,CPY_K)
     CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<1>(tCrB_copy_view));            // CPY_N
     CUTE_STATIC_ASSERT_V(size<2>(tCsB) == size<2>(tCrB_copy_view));            // CPY_K
@@ -420,7 +456,10 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
       int base_offset_sfa = 0;
       int base_offset_sfb = 0;
       MockMainloopFp4::cal_ldmat_offset(base_offset_sfa, SmemLayoutSFA{}, lane_idx, warp_m_idx, Int<warp_iter_num_sfa>{}, Int<warp_iter_stride_sfa>{});
-      MockMainloopFp4::cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
+      // Scale addresses follow the same 16-row atom permutation as B.
+      MockMainloopFp4::cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx,
+          kRegisterEpilogue ? warp_n_idx * 4 : warp_n_idx, Int<warp_iter_num_sfb>{},
+          Int<kRegisterEpilogue ? 16 : warp_iter_stride_sfb>{});
 
       // PREFETCH register pipeline
       if (K_BLOCK_MAX > 1) {
@@ -521,7 +560,7 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
                  int64_t(deep_scheduler.curr_block_m_offset) * SHAPE_N_OUT,
              stride_d},
             reinterpret_cast<uint16_t*>(args.sfd_ptr) + deep_scheduler.curr_block_m_offset,
-            args.shape_m_out, args.swiglu_limit};
+            args.shape_m_out, FusedEpilogueCfg::activation(args)};
 
         auto problem_shape_mnkl = cute::make_shape(
             (int)deep_scheduler.valid_m_in_block, (int)SHAPE_N, (int)SHAPE_K, 1);
@@ -531,9 +570,8 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
         FusedEpilogue epilogue{epilogue_params};
         epilogue(problem_shape_mnkl, TileShape{}, make_coord(_0{}, n_block_idx, _, _0{}),
                 accum, tiled_mma, residue_mnk, thread_idx, (char*)smem_buffer);
-        // The epilogue activation tile aliases the A/B segments, so the next tile must not start
-        // loading them before every warp is done reading it.
-        __syncthreads();
+        // Only shared activation scratch aliases the next tile's A/B slots.
+        if constexpr (FusedEpilogueCfg::kSmemSize > 0) __syncthreads();
       } else {
         epilogue_no_tsm<AccT, DstT, SHAPE_N, BLOCK_N, STRIDE_CM>(accum, tCcC, args.c_ptr,
             deep_scheduler.curr_block_m_offset, deep_scheduler.valid_m_in_block, blk_n_offset);

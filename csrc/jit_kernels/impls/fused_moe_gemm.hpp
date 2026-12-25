@@ -17,6 +17,7 @@
 #include "../../utils/utils.hpp"
 #include "../heuristics/common_fp4.hpp"
 #include <deep_gemm/common/fused_gemm_common.cuh>
+#include <deep_gemm/common/fp4_fused_pipeline.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
 
 namespace deep_gemm {
@@ -347,6 +348,8 @@ public:
         int num_stages;
         std::string epilogue_type;
         bool apply_swiglu_limit;
+        bool use_situ;
+        bool has_linear_beta;
         std::string kernel_name;
     };
 
@@ -385,7 +388,7 @@ __global__ void {}(const Fp4QuantGemmArgs args) {{
         kGemmType, SHAPE_N, SHAPE_K, NUM_GROUPS,
         BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N,
         BLOCK_SIZE, STAGES, MockMainloopFp4,
-        EpilogueType::{}, {}>(args);
+        EpilogueType::{}, {}, {}, {}>(args);
 }}
 
 }}  // namespace deep_gemm
@@ -402,7 +405,9 @@ __global__ void {}(const Fp4QuantGemmArgs args) {{
             args.launch_info.num_stages,
             args.launch_info.kernel_name,
             args.launch_info.epilogue_type,
-            args.launch_info.apply_swiglu_limit);
+            args.launch_info.apply_swiglu_limit,
+            args.launch_info.use_situ,
+            args.launch_info.has_linear_beta);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -529,7 +534,9 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     const FusedCommonConfigTuple& configs,
     const torch::Tensor& out_scale,
     float swiglu_limit,
-    std::string activation_type = "silu_and_mul")
+    std::string activation_type = "silu_and_mul",
+    float situ_beta = 0.0f,
+    float situ_linear_beta = 0.0f)
 {
     const auto& [num_token, k] = get_shape<2>(lhs);
     const auto& [num_groups, n, k_] = get_shape<3>(rhs);
@@ -541,7 +548,10 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     const auto [num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages] = configs;
     const bool enable_act_and_quant_fusing = out_scale.defined();
     const bool apply_swiglu_limit = swiglu_limit > 0.0f;
-    const EpilogueType kEpilogueType = enable_act_and_quant_fusing
+    const bool use_situ = activation_type == "situ_w13";
+    // Only the original SwiGLU epilogues use the A/B ring as scratch.
+    const bool shared_epilogue = enable_act_and_quant_fusing && !use_situ;
+    const EpilogueType kEpilogueType = shared_epilogue
         ? deep_gemm_fp4_common::get_epilogue_type(activation_type) : EpilogueType::Default;
     const int topk = static_cast<int>(m_sum / num_token);
     const int block_size = (block_m / warp_m) * (block_n / warp_n) * 32;
@@ -549,7 +559,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
 
     // Shared memory accounts for the pipeline and optional fused epilogue.
     const int smem_size = deep_gemm_fp4_common::get_fused_smem_size_fp4(
-        num_stages, block_m, block_n, block_k, enable_act_and_quant_fusing);
+        num_stages, block_m, block_n, block_k, shared_epilogue);
 
     const std::string kernel_name = "fp4_fused_moe_gemm";
     Fp4QuantGemmArgs kernel_params{};
@@ -565,12 +575,14 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     kernel_params.sfd_ptr = enable_act_and_quant_fusing ? out_scale.data_ptr() : nullptr;
     kernel_params.shape_m_out = static_cast<uint32_t>(m_sum);
     kernel_params.swiglu_limit = swiglu_limit;
+    kernel_params.situ_beta = situ_beta;
+    kernel_params.situ_linear_beta = situ_linear_beta;
 
     auto args = Fp4FusedMoeRuntime::Args{
         .launch_info = {static_cast<int>(n), static_cast<int>(k), static_cast<int>(num_groups),
                         block_m, block_n, block_k, warp_m, warp_n, block_size, num_stages,
                         EpilogueTypeS[static_cast<int>(kEpilogueType)],
-                        apply_swiglu_limit, kernel_name},
+                        apply_swiglu_limit, use_situ, situ_linear_beta > 0.0f, kernel_name},
         .launch_args = {grid, dim3(block_size), smem_size},
         .kernel_params = kernel_params
     };
@@ -592,6 +604,11 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
             m_rows.data_ptr<int32_t>(), current_stream());
         dg_prof_params.add_params("epilogue_type", EpilogueTypeS[static_cast<int>(kEpilogueType)]);
         dg_prof_params.add_params("swiglu_limit", swiglu_limit);
+        if (use_situ) {
+            dg_prof_params.add_params("activation_type", activation_type);
+            dg_prof_params.add_params("situ_beta", situ_beta);
+            dg_prof_params.add_params("situ_linear_beta", situ_linear_beta);
+        }
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
@@ -600,10 +617,22 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
 
     char* pEnv_params = std::getenv("show_log");
     if (pEnv_params && isdigit(*pEnv_params)) {
+        int registers = 0, local_bytes = 0;
+#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
+        hggcFuncAttributes attributes{};
+        DG_HGGC_RUNTIME_CHECK(hggcFuncGetAttributes(&attributes, kernel));
+        registers = attributes.numRegs;
+        local_bytes = attributes.localSizeBytes;
+#else
+        DG_HGGC_DRIVER_CHECK(hgFuncGetAttribute(&registers, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel));
+        DG_HGGC_DRIVER_CHECK(hgFuncGetAttribute(&local_bytes, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel));
+#endif
         printf("[C++ JIT FusedMoeGemm-FP4:]\n");
         printf("group:%d, problem:[%d, %d, %d], gemm_type:GroupedFused, kernel_strategy:Default\n",
                static_cast<int>(num_groups), static_cast<int>(num_token), static_cast<int>(n),
                static_cast<int>(k));
+        printf("activation:%s, vreg:%d, local_bytes:%d\n",
+               enable_act_and_quant_fusing ? activation_type.c_str() : "none", registers, local_bytes);
         printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], kNumStages:%d\n",
                block_m, block_n, block_k, warp_m, warp_n, block_k, num_stages);
         printf("grid:%d, block:%d, smem_size:%d, tb_per_cu:%d\n",

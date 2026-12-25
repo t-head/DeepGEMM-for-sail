@@ -26,6 +26,7 @@ enum class PreprocessMode {
     W4A8_INT8,        // w4a8 int4 weight with per-channel scales
     W4A8_NVFP4,       // Fused E4M3 weight decoder, E4M3 K16 scales
     W4A8_NVFP4_FP8,   // Contiguous W4 layout for standalone E4M3 decoding
+    MXFP4_SITU_W13,   // Gate/up pairs permuted within each 32-value MXFP4 group
 };
 
 struct PreprocessedWeights {
@@ -47,9 +48,19 @@ inline torch::Tensor interleave_gate_up_rows(const torch::Tensor& tensor, int gr
         .view(tensor.sizes());
 }
 
+// One allocation at load time. Keep each 64-row group contiguous so the
+// same tensor also works for small-M kernels with BN=64 or BN=128.
+// [gate/up, group, lane, N iteration, pair] -> [group, iteration, pair, lane, gate/up].
+inline torch::Tensor pack_situ_w13_rows(const torch::Tensor& x) {
+    TORCH_CHECK(x.dim() == 3 && x.size(1) % 64 == 0, "SiTU W13 requires complete 32-pair groups");
+    return x.view({x.size(0), 2, x.size(1) / 64, 4, 4, 2, x.size(2)})
+        .permute({0, 2, 4, 5, 3, 1, 6}).contiguous().view(x.sizes());
+}
+
 inline const char* preprocess_mode_name(const PreprocessMode& mode) {
     switch (mode) {
         case PreprocessMode::MXFP4:           return "mxfp4";
+        case PreprocessMode::MXFP4_SITU_W13: return "mxfp4-situ-w13";
         case PreprocessMode::W4A16_MXFP4:     return "w4a16-mxfp4";
         case PreprocessMode::W4A16_MXFP4_MMA: return "w4a16-mxfp4-mma";
         case PreprocessMode::W4A8_MXFP4_MMA: return "w4a8-mxfp4-mma";
@@ -220,7 +231,9 @@ inline PreprocessedWeights preprocess_weights_and_scales(
         return {weight.defined() ? weight.contiguous() : weight,
                 dense ? rearranged.squeeze(0) : rearranged, std::ldexp(1.0f, -exponent_shift)};
     }
-    if (mode == PreprocessMode::MXFP4) {
+    if (mode == PreprocessMode::MXFP4 || mode == PreprocessMode::MXFP4_SITU_W13) {
+        const bool situ_w13 = mode == PreprocessMode::MXFP4_SITU_W13;
+        TORCH_CHECK(!situ_w13 || fuse_activation, "SiTU W13 requires fused activation");
         TORCH_CHECK(weight_scale.has_value(), "MXFP4 requires scales");
         auto weight_out = weight;
         auto scale_out = *weight_scale;
@@ -255,12 +268,12 @@ inline PreprocessedWeights preprocess_weights_and_scales(
             // do interleaving to make up and gate be adjacent.
             const int64_t num_groups = weight.size(0), n = weight.size(1), k = weight.size(2);
             DG_HOST_ASSERT(n % 2 == 0);  // silu_and_mul splits N in half
-            weight_out = interleave_gate_up_rows(weight);
+            weight_out = situ_w13 ? pack_situ_w13_rows(weight) : interleave_gate_up_rows(weight);
 
             const int64_t sfn = weight_scale->size(1), sfk = weight_scale->size(2);
             // `weight` is uint8, so one byte holds two fp4 values: sfk == ceil_div(2 * k, 32).
             DG_HOST_ASSERT(weight_scale->size(0) == num_groups && sfn == n && sfk == ceil_div<int64_t>(k, 16));
-            scale_out = interleave_gate_up_rows(*weight_scale);
+            scale_out = situ_w13 ? pack_situ_w13_rows(*weight_scale) : interleave_gate_up_rows(*weight_scale);
         }
         // Keep the packed weight unchanged unless gate/up interleaving was requested.
         // The legacy scale-only API uses an undefined weight and returns only the scale.

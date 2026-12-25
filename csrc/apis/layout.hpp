@@ -44,6 +44,7 @@ static void register_apis(pybind11::module_& m) {
           py::arg("scale"));
     py::enum_<deep_gemm_preprocess_common::PreprocessMode>(m, "PreprocessMode")
         .value("MXFP4", deep_gemm_preprocess_common::PreprocessMode::MXFP4)
+        .value("MXFP4_SITU_W13", deep_gemm_preprocess_common::PreprocessMode::MXFP4_SITU_W13)
         .value("W4A16_MXFP4", deep_gemm_preprocess_common::PreprocessMode::W4A16_MXFP4)
         .value("W4A16_MXFP4_MMA", deep_gemm_preprocess_common::PreprocessMode::W4A16_MXFP4_MMA)
         .value("W4A8_MXFP4_MMA", deep_gemm_preprocess_common::PreprocessMode::W4A8_MXFP4_MMA)

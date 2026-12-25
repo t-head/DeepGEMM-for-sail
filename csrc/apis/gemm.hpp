@@ -3,6 +3,7 @@
 #include "../utils/compatibility.hpp"
 #include "../utils/layout.hpp"
 #include <torch/extension.h>
+#include <cmath>
 #include <limits>
 #include <c10/core/DeviceGuard.h>
 #include "../jit_kernels/impls/epilogue_class.hpp"
@@ -1543,7 +1544,9 @@ void m_grouped_fp4_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>& 
                                  FusedCommonConfigTuple configs,
                                  std::optional<torch::Tensor> out_scale = std::nullopt,
                                  std::optional<float> swiglu_limit = std::nullopt,
-                                 std::optional<std::string> activation_type = std::nullopt) {
+                                 std::optional<std::string> activation_type = std::nullopt,
+                                 std::optional<float> situ_beta = std::nullopt,
+                                 std::optional<float> situ_linear_beta = std::nullopt) {
 
     const auto& lhs = lhs_.first;
     const auto& lhs_scales = lhs_.second;
@@ -1557,6 +1560,19 @@ void m_grouped_fp4_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>& 
     const bool enable_act_and_quant_fusing =
         out_scale.has_value() && out_scale->defined();
     const float swiglu_limit_value = swiglu_limit.value_or(0.0f);
+    TORCH_CHECK(activation_type != "situ", "SiTU requires MXFP4_SITU_W13 weights and activation_type='situ_w13'");
+    if (activation_type == "situ_w13") {
+        TORCH_CHECK(n % 64 == 0 && fp4_situ_tile(std::get<2>(configs), std::get<5>(configs)),
+                    "SiTU W13 requires N divisible by 64, BN=128 or 256 and WN=64");
+        TORCH_CHECK(enable_act_and_quant_fusing, "SiTU requires out_scale");
+        TORCH_CHECK(swiglu_limit_value == 0.0f, "SiTU does not support swiglu_limit");
+        TORCH_CHECK(situ_beta && std::isfinite(*situ_beta) && *situ_beta > 0,
+                    "situ_beta must be positive and finite");
+        TORCH_CHECK(!situ_linear_beta || (std::isfinite(*situ_linear_beta) && *situ_linear_beta > 0),
+                    "situ_linear_beta must be positive and finite or None");
+    } else {
+        TORCH_CHECK(!situ_beta && !situ_linear_beta, "SiTU parameters apply only to situ");
+    }
 
     DG_HOST_ASSERT(k == k_);
     DG_HOST_ASSERT(lhs.scalar_type() == torch::kUInt8);
@@ -1626,7 +1642,8 @@ void m_grouped_fp4_gemm_nt_fused(const std::pair<torch::Tensor, torch::Tensor>& 
     m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
         lhs, lhs_scales, rhs, rhs_scales, out, m_rows, expert_ids_and_cumsum,
         sorted_token_ids, aligned_num_m_blocks, configs, out_scale_tensor,
-        swiglu_limit_value, activation_type.value_or("silu_and_mul"));
+        swiglu_limit_value, activation_type.value_or("silu_and_mul"),
+        situ_beta.value_or(0.0f), situ_linear_beta.value_or(0.0f));
 
     if (enable_act_and_quant_fusing) {
         out_scale_tensor.as_strided_({sfm, sfn}, {1, sfm});
@@ -2408,11 +2425,15 @@ independent of execution. See docs/api/nvfp4_w4a8.md for examples.
           py::arg("aligned_num_m_blocks"), py::arg("configs"));
     // FP4 Fused MoE GEMM
     m.def("m_grouped_fp4_gemm_nt_fused", &m_grouped_fp4_gemm_nt_fused,
+          "Grouped FP4 GEMM with token gathering. For fused SiTU and MXFP4 output, "
+          "pass MXFP4_SITU_W13 weights and scales, out_scale, activation_type='situ_w13', "
+          "a positive situ_beta and optional situ_linear_beta (None disables the up softcap).",
           py::arg("lhs"), py::arg("rhs"), py::arg("out"), py::arg("m_rows"),
           py::arg("expert_ids_and_cumsum"), py::arg("sorted_token_ids"),
           py::arg("aligned_num_m_blocks"), py::arg("configs"),
           py::arg("out_scale") = std::nullopt, py::arg("swiglu_limit") = std::nullopt,
-          py::arg("activation_type") = std::nullopt);
+          py::arg("activation_type") = std::nullopt, py::kw_only(),
+          py::arg("situ_beta") = std::nullopt, py::arg("situ_linear_beta") = std::nullopt);
     // moe_align preprocessing (C++ JIT)
     m.def("moe_align_block_size", &moe_align_block_size,
           "Prepare fused routing metadata and return the matching GEMM config. "

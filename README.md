@@ -221,6 +221,16 @@ Use `m_grouped_gemm_fp8_fp8_bf16_nt_masked` for this purpose and consult the rel
 
 For the FP4 masked GEMM, the `silu_and_mul` activation and the MXFP4 quantization that follows it can optionally be fused into the epilogue, so that MoE gemm1 writes the packed FP4 values and their E8M0 scales directly instead of a BF16 tensor that a standalone kernel has to read back. The fusion is **disabled by default**; pass an `out_scale` tensor to `deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_masked` to enable it, and interleave the gemm1 weight once with `deep_gemm.preprocess_weights_and_scales(mode=deep_gemm.PreprocessMode.MXFP4, fuse_activation=True)` beforehand. Refer to the `m_grouped_gemm_fp4_fp4_bf16_nt_masked` documentation for the tensor layouts, the `swiglu_limit` argument and the current limitations. The fused epilogue is also available on `m_grouped_gemm_fp4_fp4_bf16_nt_nopad` and `m_grouped_gemm_fp4_fp4_bf16_nt_fused`; use `activation_type="silu_and_mul_step"` for STEP-series models, which clamp `silu(gate)` from above instead of clamping the gate before silu.
 
+GroupedFused SiTU uses a register-only MXFP4 epilogue. Prepare W13 and its raw
+scales with `preprocess_weights_and_scales(PreprocessMode.MXFP4_SITU_W13, True, w13, scales)`.
+Use the ordinary BF16-output `moe_align_block_size` configuration. For
+BN128/BN256 with WN64, pass `activation_type="situ_w13"` to the fused GEMM
+with `out_scale`, `situ_beta=4.0` and `situ_linear_beta=25.0` for Kimi-K3.
+For other tiles, SGLang runs the same gathered FC1 with BF16 output, reads
+the packed pairs in its standalone SiTU kernel, then quantizes to MXFP4.
+Both paths reuse the same W13 and alignment metadata. The register-only
+GEMM rejects incompatible tiles and the former `"situ"` layout.
+
 The grouped FP4 GEMMs (`nopad` and `masked`) support an optional **B-swizzled epilogue** (`swizzle_b=True`) that halves store requests via coalesced b64 writes. Preprocess weights with `preprocess_weights_and_scales(mode=MXFP4, fuse_activation=False, weight=w, weight_scale=s, swizzle_b=True)`, then pass `swizzle_b=True` to every GEMM call consuming those weights. Requires N%16==0, no bias, no fused epilogue. Stacks with OverlapPrologue.
 
 #### K-grouped GEMMs (contiguous layout)

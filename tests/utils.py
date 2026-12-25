@@ -2815,7 +2815,59 @@ def test_m_grouped_gemm_masked(args) -> None:
             f'{(valid_m * k + num_groups * k * n + valid_m * n * 2) / 1e9 / t:4.0f} GB/s')
     return
 
+def _check_fp4_situ_w13(args):
+    # Compare two register tile shapes with the same sorted routes.
+    e, m, n, k = args['groups'], args['num_token'], args['n'], args['k'] // 2
+    assert args['topk'] == 2 and e >= 3
+
+    def data(*shape):
+        return torch.randint(256, shape, device='cuda', dtype=torch.uint8)
+
+    def scales(*shape):
+        return torch.randint(123, 126, shape, device='cuda', dtype=torch.uint8)
+
+    w, s = data(e, n, k), scales(e, n, k // 16)
+    rhs = deep_gemm.preprocess_weights_and_scales(deep_gemm.PreprocessMode.MXFP4_SITU_W13, True, w, s)
+    if _acc_check:
+        p = torch.arange(n // 2, device='cuda')
+        i = p // 32 * 32 + p % 4 * 8 + p % 32 // 4
+        perm = torch.stack((i, i + n // 2), dim=1).flatten()
+        assert torch.equal(rhs[0], w.index_select(1, perm))
+        assert torch.equal(rhs[1].contiguous().view(torch.uint8), s.index_select(1, perm))
+
+    lhs = data(m, k), scales(m, k // 16).view(torch.uint16)
+    ids = torch.zeros((m, 2), device='cuda', dtype=torch.int32)
+    ids[:, 1] = 1 + torch.arange(m, device='cuda') % 2  # hot expert 0, empty expert 3
+    cfg, rows, offsets, tokens, blocks, _, _ = deep_gemm.moe_align_block_size(lhs[0], rhs[0], ids)
+
+    def run(bn, wn):
+        tile = (cfg[0], cfg[1], bn, 128, cfg[4], wn, 3)
+        out = torch.full((ids.numel(), n // 4), bn - 1, dtype=torch.uint8, device='cuda')
+        sf = torch.full((ids.numel(), ceil_div(n, 128)), (bn - 1) * 257, dtype=torch.uint16, device='cuda')
+        deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_fused(
+            lhs, rhs, out, rows, offsets, tokens, blocks, tile, out_scale=sf,
+            activation_type='situ_w13', situ_beta=4.0, situ_linear_beta=args.get('situ_linear_beta'))
+        return out, sf
+
+    reference, actual = run(128, 64), run(256, 64)
+    if _acc_check:
+        assert torch.equal(reference[0], actual[0]), args
+        assert reference[1].stride() == actual[1].stride() == (1, ids.numel())
+        assert torch.equal(reference[1].view(torch.int16), actual[1].view(torch.int16)), args
+        if n % 128:
+            assert not actual[1].contiguous().view(torch.uint8)[:, -1].any()
+        if m == 1:
+            try:
+                run(64, 32)
+            except RuntimeError as error:
+                assert 'WN=64' in str(error), error
+            else:
+                raise AssertionError('Register SiTU accepted a split quantization group')
+
+
 def test_m_grouped_gemm_fused(args) -> None:
+    if args['data_type'] == torch.uint8 and args.get('case') == 'situ_w13':
+        return _check_fp4_situ_w13(args)
     if args['data_type'] == 'w4a8_nvfp4':
         return run_nvfp4_case(args)
     print('Testing grouped fuse permute GEMM:')
