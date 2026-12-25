@@ -553,7 +553,7 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
         }
       };
 
-      auto process_kblock_iterations = [&](auto k_block) {
+      auto process_kblock_iterations = [&](auto k_block, auto tail) {
         bool load_next_fragments = true;
         // Load A, B shmem->regs for k_block+1
         // Copy gmem to smem before computing gemm on each k-pipe
@@ -561,12 +561,12 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
 
           // The last fragment does not read a following stage. Waiting here
           // would serialize the first group of the next tile before its epilogue.
-          if (!kCarry || k_tile_count + kNumStages > 1)
+          if (!tail || k_tile_count + kNumStages > 1)
             cp_async_wait<kNumStages-2>();
           __syncthreads();
 
           // Commit the smem for smem_pipe_read
-          if (k_tile_count > 0) {
+          if (kCarry ? !tail : k_tile_count > 0) {
             copy_A_to_tsm<SrcT, ACopyInst, TilerA, BLOCK_M, BLOCK_K, STRIDE_AM>(
                 tAsA(_,_,_,a_slot), args.a_ptr, a_rows,
                 BLOCK_K * k_tile_iter, shape_m, thread_idx, Int<BLOCK_SIZE>{});
@@ -612,17 +612,23 @@ fp4_gemm_fused_moe_kernel_impl(const Fp4QuantGemmArgs args) {
       //
       // Split out the first loop iteration to facilitate the use of mm instructions
       for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
-        process_kblock_iterations(k_block);
+        process_kblock_iterations(k_block, Int<0>{});
       }); // for_each
 
       CUTLASS_PRAGMA_NO_UNROLL
-      while (k_tile_count > -kNumStages) {
-        // All current GMEM loads have been issued. Prepare the next
-        // tile's indices once, before the first of the tail iterations.
-        if (kCarry && k_tile_count == 0) prepare_next_tile();
+      while (k_tile_count > (kCarry ? 0 : -kNumStages)) {
         for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto k_block) {
-          process_kblock_iterations(k_block);
+          process_kblock_iterations(k_block, Int<0>{});
         });
+      }
+      if constexpr (kCarry) {
+        prepare_next_tile();
+        CUTLASS_PRAGMA_NO_UNROLL
+        while (k_tile_count > -kNumStages) {
+          for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
+            process_kblock_iterations(k_block, Int<1>{});
+          });
+        }
       }
       if constexpr (kEnableBReuse) {
         if (has_next_tile) b_pipeline.advance_tile(!prefetch_next_b);
