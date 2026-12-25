@@ -109,6 +109,7 @@ public:
         LaunchArgs launch_args;
         GemmKernelParams kernel_params;
         std::string type_info;
+        bool prefetch_next = false;
     };
 
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace) {
@@ -139,7 +140,7 @@ public:
         const bool is_aligned_n = cute::get<1>(args.kernel_params.problem_shape) % info.block_n == 0;
         return std::make_tuple(args.type_info, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
-                               info.dense_s2_opt, is_aligned_n, info.kernel_name);
+                               info.dense_s2_opt, is_aligned_n, info.kernel_name, args.prefetch_next);
     }
 
     struct Components {
@@ -251,7 +252,7 @@ using GemmKernel = {16}<
     Shape<int,int,int,int>,
     {19},
     {20},
-    TileScheduler>;
+    TileScheduler{22}>;
 
 // scale-A/B cp.async addresses: each stream keeps a 64-bit global address and a
 // 32-bit shared address, for 2 * 3 = 6 VREGs; A/B use the AIU load path.
@@ -286,7 +287,7 @@ __global__ void {10}(
                        args.launch_info.kernel_name,
                        hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
                        header, kernel, min_blocks, Kernel::extra_header, Kernel::mainloop, Kernel::epilogue,
-                       sizeof(EpilogueArgs));
+                       sizeof(EpilogueArgs), args.prefetch_next ? ", true" : "");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -737,7 +738,8 @@ template <typename Launch = std::nullptr_t>
 static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
                                        const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                        const torch::Tensor& out, int m, int n, int k,
-                                       const WorkConfigTuple& selected_config, Launch launch = nullptr) {
+                                       const WorkConfigTuple& selected_config, Launch launch = nullptr,
+                                       bool allow_prefetch = false) {
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
     auto SMSIZE = std::get<0>(smem_config);
     // std::cout << "num_sms_new is " << num_sms_new << " block_m is " << block_m << " block_n is " << block_n << "
@@ -820,6 +822,11 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         if constexpr (!std::is_same_v<Launch, std::nullptr_t>)
             return launch(args);
 
+        // Require more than two waves to amortize next-tile scheduling.
+        args.prefetch_next = allow_prefetch && block_k == 128 && warp_k == block_k &&
+            (num_stages == 3 || num_stages == 4) && k % block_k == 0 && k >= num_stages * block_k &&
+            n % 16 == 0 && block_m >= 192 && block_n >= 192 &&
+            int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n) > 2 * num_sms_new;
         const auto& runtime = compiler->build_cached<PPU0015_DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
         const auto& kernel = runtime->kernel;
         int blocks_per_cu = 0;
@@ -922,16 +929,18 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     }
     int num_sms = get_num_sms();
 
-    if (is_ppu1v5_device() && !configs.has_value() && !has_c &&
+    const bool plain_fp8 = is_ppu1v5_device() && !configs.has_value() && !has_c &&
         lhs.scalar_type() == torch::kFloat8_e4m3fn &&
         !deep_gemm_lut::get_runtime_config(
-            m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value() &&
-        try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
+            m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value();
+    if (plain_fp8 && try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
         return;
     }
 
     const auto config = a8w8_config(lhs, m, n, k, num_sms, configs, !has_c);
-    launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config);
+    const bool allow_prefetch = plain_fp8 && num_sms == device_runtime->get_prop()->multiProcessorCount &&
+        !std::getenv("DG_INT8_ADAPTIVE") && !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal);
+    launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config, nullptr, allow_prefetch);
 }
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,

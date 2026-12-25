@@ -376,6 +376,7 @@ int int8_checks() {
     ++count;
     using Bias = Fp8ChannelwiseRuntime<Fp8ChannelwiseBias>;
     args.type_info = "cutlass::float_e4m3_t";
+    count += check_change<Runtime>(args, [](auto& a) { a.prefetch_next = true; }, "dense FP8 next tile");
     const auto plain = Runtime::generate_impl(args);
     auto biased = args;
     biased.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x1000));

@@ -299,7 +299,8 @@ struct CollectiveMma<
     class FrgTensorD,
     class FrgTensorC,
     class KTileIterator,
-    class ResidueMNK
+    class ResidueMNK,
+    class NextInputs = decltype(nullptr)
   >
   CUTLASS_DEVICE void
   operator() (
@@ -309,7 +310,9 @@ struct CollectiveMma<
       KTileIterator k_tile_iter, int k_tile_count,
       ResidueMNK residue_mnk,
       int thread_idx,
-      char *smem_buf) {
+      char *smem_buf,
+      NextInputs const& next_inputs = nullptr, int phase = 0, bool first = true, bool has_next = false) {
+    constexpr bool PrefetchNext = !std::is_same_v<NextInputs, decltype(nullptr)>;
     using namespace cute;
 
     static_assert(is_rmem<FrgTensorD>::value, "D tensor must be rmem resident.");
@@ -356,7 +359,9 @@ struct CollectiveMma<
     Tensor cSFA = get<2, 1>(load_inputs);
     Tensor cSFB = get<3, 1>(load_inputs);
 
-    int last_stage = k_tile_count % DispatchPolicy::Stages;
+    // The scale copy owns the first slot released during drain. Its
+    // address already includes the ring offset, so index its layout at 0.
+    int last_stage = (phase + k_tile_count) % DispatchPolicy::Stages;
     ElementScale * scale_a_smem_ptr = reinterpret_cast<ElementScale*>(tAsA(_,_,_,last_stage).data().get());
     ElementScale * scale_b_smem_ptr = reinterpret_cast<ElementScale*>(tBsB(_,_,_,last_stage).data().get());
     Tensor sSA = make_tensor(make_smem_ptr(scale_a_smem_ptr), SmemLayoutScaleA{});
@@ -383,17 +388,21 @@ struct CollectiveMma<
     }
     bool scaleCopySendDone = false;
 
-    // Start async loads for all pipes but the last
+    // After the first tile, S-1 groups are already in flight. Commit
+    // only the final group to preserve the wait_group<S-1> invariant.
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
-      if (k_tile_count > 0) {
+      const bool load = !PrefetchNext || first || k_pipe == DispatchPolicy::Stages - 1;
+      // The prefetched path requires at least S full K blocks at dispatch.
+      if (PrefetchNext ? load : k_tile_count > 0) {
+        const int dest = (phase + k_pipe) % DispatchPolicy::Stages;
         copy_aiu<SplitAIU>(
-          gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
-          gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
+          gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,dest),
+          gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,dest),
           warp_idx
         );
       }
-      cp_async_fence();
+      if (load) cp_async_fence();
       --k_tile_count;
       ++k_tile_iter;
     }
@@ -465,14 +474,14 @@ struct CollectiveMma<
     //
 
     // Current pipe index in smem to read from
-    int smem_pipe_read  = 0;
+    int smem_pipe_read  = phase;
     // Current pipe index in smem to write to
-    int smem_pipe_write = 0;
+    int smem_pipe_write = phase;
 
     Tensor tCsA_p = tCsA(_,_,_,smem_pipe_read);
     Tensor tCsB_p = tCsB(_,_,_,smem_pipe_read);
-    Tensor tCsSA_p = tCsSA(_,_,_,smem_pipe_read);
-    Tensor tCsSB_p = tCsSB(_,_,_,smem_pipe_read);
+    Tensor tCsSA_p = tCsSA(_,_,_,Int<0>{});
+    Tensor tCsSB_p = tCsSB(_,_,_,Int<0>{});
 
     // Size of the register pipeline
     auto K_BLOCK_MAX = size<2>(tCrA_copy_view);
@@ -541,6 +550,17 @@ CUTLASS_PRAGMA_UNROLL
           copy_if(gmem_tiled_copy_scaleA, tSpSA, tSgSA(_,_,_,0), tSsSA(_,_,_,0));
           copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_,_,_,0), tSsSB(_,_,_,0));
           scaleCopySendDone = true;
+        } else if constexpr (PrefetchNext) {
+          if (has_next) {
+            const int next_k = -1 - k_tile_count;
+            auto next_a = gmem_thr_copy_A.partition_S(get<0>(next_inputs));
+            auto next_b = gmem_thr_copy_B.partition_S(get<1>(next_inputs));
+            copy_aiu<SplitAIU>(
+              gmem_tiled_copy_A, next_a(_,_,_,next_k), tAsA(_,_,_,smem_pipe_write),
+              gmem_tiled_copy_B, next_b(_,_,_,next_k), tBsB(_,_,_,smem_pipe_write),
+              warp_idx
+            );
+          }
         }
         cp_async_fence();
 
@@ -567,8 +587,9 @@ CUTLASS_PRAGMA_UNROLL
       }); // for_each
     }
 
-    // TODO: original cutlass3 miss this sync
-    cp_async_wait<0>();
+    // Wait for scales, leaving only the next tile's A/B groups in flight.
+    if (PrefetchNext && has_next) cp_async_wait<DispatchPolicy::Stages - 1>();
+    else cp_async_wait<0>();
     __syncthreads();
 
     // if (thread0()) {
@@ -617,7 +638,8 @@ template <
   class ProblemShape_,
   class CollectiveMainloop_,
   class CollectiveEpilogue_,
-  class TileScheduler_
+  class TileScheduler_,
+  bool PrefetchNext = false
 >
 class DenseGemmKernel {
 public:
@@ -775,7 +797,11 @@ public:
 
     uint32_t m_block_idx, n_block_idx;
     constexpr uint32_t L = 1;
-    while (deep_scheduler.fetch_next_work(m_block_idx, n_block_idx)) {
+    static_assert(!PrefetchNext || WarpOnK == 1, "K reduction reuses the A/B storage");
+    bool active = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
+    bool first = true;
+    int phase = 0;
+    while (active) {
 
       auto m_coord = m_block_idx;
       auto n_coord = n_block_idx;
@@ -814,16 +840,21 @@ public:
       auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gA));
       int  k_tile_count = size<2>(gA);
 
-      // Perform the collective scoped MMA
-      collective_mma(
-        accumulators,
-        load_inputs,
-        accumulators,
-        k_tile_iter, k_tile_count,
-        residue_mnk,
-        thread_idx,
-        smem_buf
-      );
+      if constexpr (PrefetchNext) {
+        // Dense has fixed offsets and an epilogue that does not use TSM.
+        active = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
+        auto next_coord = make_coord(active ? m_block_idx : m_coord, active ? n_block_idx : n_coord, _, l_coord);
+        auto next_inputs = collective_mma.load_init(problem_shape_MNKL, next_coord, params.mainloop,
+                                                    M, offset_m, offset_b, ptr_A, ptr_B);
+        collective_mma(
+            accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count, residue_mnk,
+            thread_idx, smem_buf, next_inputs, phase, first, active);
+        phase = (phase + k_tile_count + 1) % DispatchPolicy::Stages;
+        first = false;
+      } else {
+        collective_mma(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
+                       residue_mnk, thread_idx, smem_buf);
+      }
 
       int warp_idx = canonical_warp_idx_sync();
       constexpr int WarpsPerK = WarpOnM * WarpOnN;
@@ -860,6 +891,8 @@ public:
           (char*)&shared_storage.tensors.epilogue
         );
       }
+      if constexpr (!PrefetchNext)
+        active = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
     } // Scheduler work fetch loop
   }
 };
