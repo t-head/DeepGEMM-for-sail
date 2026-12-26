@@ -148,7 +148,17 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(const torch::Tensor
     auto stride_D = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, n, 1));
 
     int32_t* grouped_layout = reinterpret_cast<int32_t*>(m_indices.data_ptr<int32_t>());
-    cutlass::bfloat16_t* input_b = reinterpret_cast<cutlass::bfloat16_t*>(rhs.data_ptr<at::BFloat16>());
+    // The validated no-pad overload passes one device address per expert in B.
+    const bool indirect_b = rhs.scalar_type() == torch::kInt64;
+    if (indirect_b) {
+        // Sum of ceil(rows_i / block_m) is bounded by rounding once plus
+        // one extra tile per split. Reserve a final grid stride for termination.
+        const int64_t row_tiles = std::min<int64_t>(m, ceil_div<int64_t>(m, block_m) + num_groups - 1);
+        const int64_t column_tiles = ceil_div<int64_t>(n, block_n);
+        TORCH_CHECK(row_tiles * column_tiles + num_sms_new <= INT_MAX,
+                    "expert projection exceeds the scheduler tile limit");
+    }
+    const auto* input_b = reinterpret_cast<const cutlass::bfloat16_t*>(rhs.data_ptr());
     cutlass::bfloat16_t* input_a = reinterpret_cast<cutlass::bfloat16_t*>(lhs.data_ptr<at::BFloat16>());
     cutlass::bfloat16_t* output = reinterpret_cast<cutlass::bfloat16_t*>(out.data_ptr<at::BFloat16>());
 
@@ -190,7 +200,7 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(const torch::Tensor
     auto params = Runtime::to_underlying_arguments_rtc(gemm_args, nullptr, with_c);
     auto args = typename Runtime::Args{
         .launch_info = {block_m, block_n, block_k, warp_m, warp_n, kNumGroups, num_stages,
-                        use_psum_layout ? "MGroupedContiguousWithPsumLayout" : "MGroupedContiguous",
+                        indirect_b ? "MGroupedIndirect" : use_psum_layout ? "MGroupedContiguousWithPsumLayout" : "MGroupedContiguous",
                         "Default", kernel_name, enable_sbo_overlap, with_c, stage_c},
         .launch_args = {grid, block, SMSIZE},
         .kernel_params = params};
@@ -240,6 +250,39 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(const torch::Tensor
         printf("SMSIZE:%d, vreg:%d, stack:%d\n",int(SMSIZE), int(numRegs), int(localSize));
     }
 
+}
+
+template <bool TransposeWeight>
+static void grouped_bf16_expert_projection(const torch::Tensor& input, const torch::Tensor& weight_ptrs,
+                                          const torch::Tensor& output, const torch::Tensor& ends) {
+    TORCH_CHECK(input.is_cuda() && input.dim() == 2 && output.dim() == 2 && input.device() == output.device() &&
+                input.scalar_type() == torch::kBFloat16 && output.scalar_type() == torch::kBFloat16 &&
+                input.is_contiguous() && output.is_contiguous() && !input.is_neg() && !output.is_neg() && input.size(0) == output.size(0),
+                "expected contiguous BF16 input and output on the same device with matching row counts");
+    TORCH_CHECK(weight_ptrs.device() == input.device() && weight_ptrs.scalar_type() == torch::kInt64 &&
+                weight_ptrs.dim() == 1 && weight_ptrs.is_contiguous() && !weight_ptrs.is_neg() &&
+                ends.device() == input.device() && ends.scalar_type() == torch::kInt32 && ends.dim() == 1 &&
+                ends.is_contiguous() && !ends.is_neg() && ends.numel() == weight_ptrs.numel() && ends.numel() > 0,
+                "one device int64 weight address and int32 exclusive end per expert required");
+    const auto m = input.size(0), n = output.size(1), k = input.size(1);
+    TORCH_CHECK(m <= INT_MAX && n > 0 && n <= INT_MAX && n % 128 == 0 && k >= 192 && k <= INT_MAX &&
+                k % 64 == 0 && ends.numel() <= INT_MAX - m / 128 && n / 128 <= 65535,
+                "BF16 expert projection requires N divisible by 128 and K divisible by 64 with at least three stages");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(input.data_ptr()) | reinterpret_cast<uintptr_t>(output.data_ptr())) % 128 == 0,
+                "BF16 expert projection requires aligned input and output");
+    TORCH_CHECK(!output.is_alias_of(input) && !output.is_alias_of(ends) && !output.is_alias_of(weight_ptrs),
+                "expert projection output requires separate storage");
+    const c10::DeviceGuard guard(input.device());
+    TORCH_CHECK(get_ppu_arch() == AC_PPU0015, "expert projection requires PPU1.5");
+    validate_compact_group_ends(ends, m);
+    if (m == 0) return;
+    // Large expert projections can use a full 256 x 256 tile and three load stages.
+    std::optional<ConfigTuple> configs;
+    if (m >= 256 * ends.numel() && n >= 256 && k >= 256)
+        configs = ConfigTuple{get_num_sms(), 256, 256, 64, 64, 64, 3, {}};
+
+    m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl<!TransposeWeight, false>(
+        input, weight_ptrs, output, ends, m, n, k, ends.numel(), configs, std::nullopt, /*use_psum_layout=*/true);
 }
 
 static std::pair<int, int> m_grouped_gemm_bf16_bf16_bf16_nt_masked_impl(const torch::Tensor& lhs, const torch::Tensor& rhs,

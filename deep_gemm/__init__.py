@@ -68,6 +68,7 @@ from ._C import (
     m_grouped_bf16_gemm_nn_contiguous,
     m_grouped_bf16_gemm_nt_masked,
     m_grouped_bf16_gemm_nt_nopad,
+    m_grouped_bf16_gemm_nn_nopad,
     m_grouped_bf16_gemm_nt_fused,
     # BF16 x FP32 GEMM
     bf16xfp32_gemm_nt,
