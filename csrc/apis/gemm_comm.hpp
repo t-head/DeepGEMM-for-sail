@@ -21,18 +21,21 @@ inline void fp8_gemm_nt_reduce_scatter(const GemmCommFp8Operand& a, const GemmCo
         fp8_blockwise_gemm_rs(a, b, out, ctx.state, shape, ctx.rank, ctx.world, ctx.configs);
 }
 
-inline void bf16_gemm_nt_reduce_scatter(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out,
-                                       GemmRSContext& ctx) {
-    const auto shape = validate_gemm_rs_operands(a, b, out, ctx.world, torch::kBFloat16);
+template <bool BMajorN>
+inline void bf16_gemm_reduce_scatter(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out,
+                                    GemmRSContext& ctx) {
+    const auto shape = validate_gemm_rs_operands(a, b, out, ctx.world, torch::kBFloat16, BMajorN);
     ctx.validate(shape, a);
     validate_gemm_rs_output_storage(out, {&a, &b, &ctx.state}, ctx.buffer);
     if (ctx.world == 1 && device_runtime->get_arch_major() != 8)
         DG_HOST_UNREACHABLE("Unsupported architecture");
-    bf16_gemm_rs(a, b, out, ctx.state, shape, ctx.rank, ctx.world, ctx.configs);
+    const auto [lhs, rhs, target] = prepare_bf16_comm_operands(a, b, out, !is_compile_only());
+    bf16_gemm_rs(lhs, rhs, target, ctx.state, shape, ctx.rank, ctx.world, ctx.configs, BMajorN);
+    finish_bf16_comm_output(out, target);
 }
 
 // Compile-only inspection and replay can supply the recorded kernel configuration.
-template <GemmCommKind Kind, typename Operand, typename Config>
+template <GemmCommKind Kind, typename Operand, typename Config, bool BMajorN = false>
 inline std::tuple<int, int, int, int> launch_recorded_gemm_rs(const Operand& a, const Operand& b,
                                                               const torch::Tensor& out, const GemmRSContext& ctx,
                                                               int m, const Config& config, bool launch) {
@@ -40,11 +43,14 @@ inline std::tuple<int, int, int, int> launch_recorded_gemm_rs(const Operand& a, 
     const int rank = ctx.rank, world = ctx.world;
     TORCH_CHECK(world > 1, "GEMM/RS configured replay requires TP2/4/8");
     if constexpr (Kind == GemmCommKind::BF16) {
-        const auto shape = validate_gemm_rs_operands(a, b, out, world, torch::kBFloat16);
+        const auto shape = validate_gemm_rs_operands(a, b, out, world, torch::kBFloat16, BMajorN);
         TORCH_CHECK(shape.m == m, "GEMM/RS replay M differs from the operands");
         ctx.validate(shape, a, launch);
         validate_gemm_rs_output_storage(out, {&a, &b, &state}, ctx.buffer);
-        return launch_bf16_gemm_rs(a, b, out, state, shape, rank, world, config, launch);
+        const auto [lhs, rhs, target] = prepare_bf16_comm_operands(a, b, out, launch && !is_compile_only());
+        const auto result = launch_bf16_gemm_rs(lhs, rhs, target, state, shape, rank, world, config, launch, BMajorN);
+        if (launch) finish_bf16_comm_output(out, target);
+        return result;
     } else {
         const auto shape = validate_gemm_rs_operands(a.first, b.first, out, world, torch::kFloat8_e4m3fn);
         constexpr bool channelwise = Kind == GemmCommKind::FP8Channelwise;
@@ -61,18 +67,20 @@ inline std::tuple<int, int, int, int> launch_recorded_gemm_rs(const Operand& a, 
 
 inline pybind11::object inspect_gemm_rs_config(const std::string& kind, int m, int n, int k, int world,
                                                const std::optional<GemmCommTileConfig>& configs) {
-    const auto type = gemm_comm_kind(kind);
-    const auto selected = select_gemm_rs_config(type, {m, n, k}, world, configs);
+    const bool nn = kind == "bf16_nn";
+    const auto type = nn ? GemmCommKind::BF16 : gemm_comm_kind(kind);
+    const auto selected = select_gemm_rs_config(type, {m, n, k}, world, configs, nn);
     return type == GemmCommKind::BF16 ? pybind11::cast(selected) : pybind11::cast(selected.first);
 }
 
-inline GemmAGResources bf16_all_gather_gemm_nt(const torch::Tensor& a, const torch::Tensor& b,
-                                              const torch::Tensor& out, GemmAGContext& ctx,
-                                              const std::optional<GemmCommTileConfig>& configs,
-                                              int chunk_rows, bool launch) {
+template <bool BMajorN>
+inline GemmAGResources bf16_all_gather_gemm(const torch::Tensor& a, const torch::Tensor& b,
+                                           const torch::Tensor& out, GemmAGContext& ctx,
+                                           const std::optional<GemmCommTileConfig>& configs,
+                                           int chunk_rows, bool launch) {
     TORCH_CHECK(ctx.kind == GemmCommKind::BF16 && chunk_rows >= 0, "invalid BF16 AllGather workspace or chunk size");
-    const auto shape = ctx.validate(a, b, out);
-    return bf16_gemm_ag(a, b, out, ctx, shape, configs, chunk_rows, launch);
+    const auto shape = ctx.validate(a, b, out, BMajorN);
+    return bf16_gemm_ag(a, b, out, ctx, shape, configs, chunk_rows, launch, BMajorN);
 }
 
 inline GemmAGResources fp8_all_gather_gemm_nt(const std::variant<torch::Tensor, GemmCommFp8Operand>& lhs,
@@ -106,7 +114,8 @@ inline void register_apis(pybind11::module_& m) {
     m.def("_get_gemm_rs_workspace_size", &get_gemm_rs_workspace_size);
     m.def("_init_gemm_rs_workspace", &init_gemm_rs_workspace);
     m.def("_fp8_gemm_nt_reduce_scatter", &fp8_gemm_nt_reduce_scatter);
-    m.def("_bf16_gemm_nt_reduce_scatter", &bf16_gemm_nt_reduce_scatter);
+    m.def("_bf16_gemm_nt_reduce_scatter", &bf16_gemm_reduce_scatter<false>);
+    m.def("_bf16_gemm_nn_reduce_scatter", &bf16_gemm_reduce_scatter<true>);
     m.def("_gemm_comm_gemm_rs_config", &inspect_gemm_rs_config, py::arg("kind"), py::arg("m"), py::arg("n"),
           py::arg("k"), py::arg("world"), py::arg("configs") = std::nullopt);
     const auto register_recorded = [&](const char* name, auto kernel) {
@@ -114,6 +123,7 @@ inline void register_apis(pybind11::module_& m) {
               py::arg("m"), py::arg("config"), py::arg("launch") = true);
     };
     register_recorded("_gemm_comm_bf16_gemm_rs", &launch_recorded_gemm_rs<GemmCommKind::BF16, torch::Tensor, Bf16GemmRSConfig>);
+    register_recorded("_gemm_comm_bf16_nn_gemm_rs", &launch_recorded_gemm_rs<GemmCommKind::BF16, torch::Tensor, Bf16GemmRSConfig, true>);
     register_recorded("_gemm_comm_fp8_blockwise_gemm_rs",
                       &launch_recorded_gemm_rs<GemmCommKind::FP8Blockwise, GemmCommFp8Operand, Fp8GemmRSConfig>);
     register_recorded("_gemm_comm_fp8_channelwise_gemm_rs",
@@ -126,7 +136,9 @@ inline void register_apis(pybind11::module_& m) {
              py::arg("device"), py::arg("rank"), py::arg("world"), py::arg("max_rows"), py::arg("k"),
              py::arg("precision"), py::arg("n"), py::arg("compute_sms"), py::arg("backend"), py::arg("storage"),
              py::arg("tile") = std::nullopt, py::arg("chunk_rows") = 0);
-    m.def("_bf16_all_gather_gemm_nt", &bf16_all_gather_gemm_nt, py::arg("a"), py::arg("b"), py::arg("out"),
+    m.def("_bf16_all_gather_gemm_nt", &bf16_all_gather_gemm<false>, py::arg("a"), py::arg("b"), py::arg("out"),
+          py::arg("workspace"), py::arg("configs") = std::nullopt, py::arg("chunk_rows") = 0, py::arg("launch") = true);
+    m.def("_bf16_all_gather_gemm_nn", &bf16_all_gather_gemm<true>, py::arg("a"), py::arg("b"), py::arg("out"),
           py::arg("workspace"), py::arg("configs") = std::nullopt, py::arg("chunk_rows") = 0, py::arg("launch") = true);
     m.def("_fp8_all_gather_gemm_nt", &fp8_all_gather_gemm_nt, py::arg("a"), py::arg("b"), py::arg("out"),
           py::arg("workspace"), py::arg("configs") = std::nullopt, py::arg("launch") = true);
