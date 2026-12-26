@@ -804,6 +804,16 @@ static bool bf16_short_grid_rows(int m, int n, int sms) {
            rows * ceil_div<int64_t>(n, 224) > waves * sms;
 }
 
+// For ordinary multi-wave squares, use the vacant slots in the last
+// wave to reduce both axes without extending the wave budget.
+static bool bf16_compact_square(int m, int n, int sms) {
+    const auto blocks = [&](int side) {
+        return ceil_div<int64_t>(m, side) * ceil_div<int64_t>(n, side);
+    };
+    const auto waves = ceil_div<int64_t>(blocks(256), sms);
+    return waves > 1 && blocks(240) <= waves * sms;
+}
+
 // 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 template <typename ElementOutput, Bf16GemmVariant Variant = Bf16GemmVariant::kDefault>
@@ -1404,6 +1414,10 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         bm = 224;
                         wm = 112;
                         wn = 32;
+                    } else if (bm == 256 && bn == 256 && k > m && bf16_compact_square(m, n, num_sms)) {
+                        bm = bn = 240;
+                        wm = 80;
+                        wn = 48;
                     } else {
                         wm = bm / 4;
                         wn = bn / 4;
