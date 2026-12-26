@@ -931,6 +931,22 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     nst = 6;
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
+                // Small split-K grids can spread the reduction warps over
+                // independent output tiles when all four-warp CTAs fit one wave.
+                if (!limited && m > 64 && m <= bm && bm <= 128 && n >= 128 &&
+                    n % 8 == 0 && k >= 2048 && k % 256 == 0 && warp_k == 128 &&
+                    ((bn == 16 && bk == 512 && wm == bm && wn == 16 && nst == 2) ||
+                     (bm == 128 && bn == 32 && bk == 256 && wm == 64 && wn == 32 && nst == 3))) {
+                    const auto blocks = ceil_div<int64_t>(m, 32) * ceil_div<int64_t>(n, 32);
+                    if (blocks <= num_sms) {
+                        bm = bn = 32;
+                        wm = wn = 16;
+                        bk = warp_k;
+                        nst = 6;
+                        ns = blocks;
+                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    }
+                }
                 // For a single narrow output column, distribute spatial
                 // work over idle CUs before splitting K. Keep four warps
                 // per CTA and choose the smallest tile that fits one wave.
