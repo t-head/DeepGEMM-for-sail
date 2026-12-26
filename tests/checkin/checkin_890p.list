@@ -330,6 +330,15 @@ BatchGemm,data_type:fp8,groups:16,m:4096,n:1024,k:4096,quant_type:block,expr:bhr
 # Alternate batch output layout (groups=h, m=b, n=d, k=r).
 BatchGemm,data_type:fp8,groups:8,m:32,n:128,k:512,quant_type:channel,expr:bhr,hdr->hbd
 BatchGemm,data_type:fp8,groups:8,m:32,n:128,k:512,quant_type:block,expr:bhr,hdr->hbd
+# Multi-wave channel einsum with a partial M tile: aligned N vs. Default fallback.
+BatchGemm,data_type:fp8,groups:8,m:1025,n:1024,k:4096,quant_type:channel,expr:bhr,hdr->bhd
+BatchGemm,data_type:fp8,groups:8,m:1025,n:1040,k:4096,quant_type:channel,expr:bhr,hdr->bhd
+BatchGemm,data_type:fp8,groups:8,m:1025,n:1024,k:4096,quant_type:channel,expr:bhr,hdr->hbd
+BatchGemm,data_type:fp8,groups:8,m:1025,n:1040,k:4096,quant_type:channel,expr:bhr,hdr->hbd
+BatchGemm,data_type:int8,groups:8,m:1025,n:1024,k:4096,quant_type:channel,expr:bhr,hdr->bhd
+BatchGemm,data_type:int8,groups:8,m:1025,n:1040,k:4096,quant_type:channel,expr:bhr,hdr->bhd
+BatchGemm,data_type:int8,groups:8,m:1025,n:1024,k:4096,quant_type:channel,expr:bhr,hdr->hbd
+BatchGemm,data_type:int8,groups:8,m:1025,n:1040,k:4096,quant_type:channel,expr:bhr,hdr->hbd
 
 # ============ GroupedMasked ============
 
@@ -422,6 +431,8 @@ GroupedNoPad,data_type:w4fa16_mma,groups:384,m:3072,n:512,k:7168,quant_type:grou
 GroupedNoPad,data_type:w4fa8_mma,groups:4,m:35,n:64,k:128,distribution:[0,1,17,17],quant_type:group,group_size:32
 GroupedNoPad,data_type:w4fa8_mma,groups:4,m:83,n:768,k:128,distribution:[0,1,17,65],quant_type:group,group_size:32
 GroupedNoPad,data_type:w4fa8_mma,groups:384,m:3072,n:512,k:7168,distribution:uniform,quant_type:group,group_size:32
+# Streamed NoPad: one empty expert and a partial M tile in the following expert.
+GroupedNoPad,data_type:w4fa8_mma,groups:3,m:3073,n:4096,k:1024,distribution:[0,2049,1024],quant_type:group,group_size:32
 
 # --- GroupedNoPad / w4a8_nvfp4 ---
 GroupedNoPad,data_type:w4a8_nvfp4,groups:4,m:17,n:256,k:192,distribution:[0,4,5,8],quant_type:channel,lhs_scale_group_size:16,execution:fused
