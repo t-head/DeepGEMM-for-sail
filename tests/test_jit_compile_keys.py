@@ -603,6 +603,13 @@ int int8_checks() {
         prefer_fp8_compact_three_rows(448, 9984, 7168, 39) ||
         prefer_fp8_compact_three_rows(448, 12288, 7168, 38))
         throw std::runtime_error("Dense FP8 four-to-three guard mismatch");
+    if (prefer_fp8_s2_prefetch(76 * 832, 1536, 832, 96, 64) ||
+        !prefer_fp8_s2_prefetch(76 * 832 - 16, 1536, 832, 96, 64) ||
+        !prefer_fp8_s2_prefetch(76 * 624, 1024, 624, 96, 48) ||
+        !prefer_fp8_s2_prefetch(114 * 576, 2048, 576, 112, 48) ||
+        prefer_fp8_s2_prefetch(76 * 624, 896, 624, 96, 48) ||
+        prefer_fp8_s2_prefetch(76 * 624, 2176, 624, 96, 48))
+        throw std::runtime_error("Dense FP8 two-stage prefetch guard mismatch");
     if (prefer_fp8_compact_prefetch(468, 4, 39) ||
         !prefer_fp8_compact_prefetch(471, 4, 39) ||
         !prefer_fp8_compact_prefetch(468, 4, 36))

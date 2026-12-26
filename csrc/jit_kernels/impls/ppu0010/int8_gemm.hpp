@@ -921,17 +921,19 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
              (!compact_m && prefer_fp8_three_rows(m, n, k, num_sms_new, block_m, block_n))) ? 16 : 0;
         if (three_panels)
             args.group_m_tiles = num_sms_new / 3;
-        // Require more than two waves to amortize next-tile scheduling.
         const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
         // Unroll four BK128 tiles per FP32 promotion without changing the reduction order.
         // Keep the rolled loop on the 24-warp 192x192 tile to limit register pressure.
         args.grouped_promotion = two_row_fit || (rotate && trim_n != 192) || compact_m != 0 ||
             ((wide_tile || square_tile) && prefer_fp8_unroll(m, n, k, num_sms_new, tiles, block_n));
+        // A single row of wide, two-stage CTAs can overlap the second wave.
+        // The larger three- and four-stage tiles need more than two waves.
+        const bool prefetch_s2 = num_stages == 2 && dense_s2_opt && m <= 128 && m <= block_m &&
+            tiles > num_sms_new && prefer_fp8_s2_prefetch(n, k, block_n, warp_m, warp_n);
         args.prefetch_next = allow_dense_opt && !fp8_dense_needs_promotion(k) &&
-            block_k == 128 && warp_k == block_k &&
-            (num_stages == 3 || num_stages == 4) && k % block_k == 0 && k >= num_stages * block_k &&
-            n % 16 == 0 && block_m >= 192 && block_n >= 192 &&
-            tiles > 2 * num_sms_new;
+            block_k == 128 && warp_k == block_k && k % block_k == 0 && k >= num_stages * block_k &&
+            n % 16 == 0 && (prefetch_s2 || ((num_stages == 3 || num_stages == 4) &&
+                block_m >= 192 && block_n >= 192 && tiles > 2 * num_sms_new));
         if (args.group_m_tiles && tiles > 2LL * num_sms_new)
             args.prefetch_next = three_panels || prefer_fp8_panel_prefetch(m, n, k, num_sms_new);
         if (args.group_m_tiles == 16 && args.prefetch_next) {

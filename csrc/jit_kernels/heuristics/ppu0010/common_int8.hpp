@@ -1110,6 +1110,12 @@ inline int64_t fp8_panel_wave_bytes(int k, int sms) {
     return (int64_t(ceil_div(sms, 3)) * 128 + 3 * 256) * k;
 }
 
+// A two-stage pipeline carries one A/B pair into the next N tile.
+// On the aligned-N specialization, prefetch spills with 192 FP32 accumulators per lane.
+inline bool prefer_fp8_s2_prefetch(int n, int k, int bn, int wm, int wn) {
+    return k >= 1024 && k <= 2048 && (n % bn != 0 || wm * wn < 192 * 32);
+}
+
 // Overlap the next streamed B panel only after three full M groups.
 inline bool prefer_fp8_panel_prefetch(int m, int n, int k, int sms) {
     if (sms <= 0 || m < 3 * 16 * 128 || int64_t(n) * k <= (64 << 20))
