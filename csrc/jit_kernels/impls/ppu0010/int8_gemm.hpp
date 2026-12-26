@@ -107,6 +107,7 @@ public:
         LaunchArgs launch_args;
         GemmKernelParams kernel_params;
         std::string type_info;
+        bool vector_store = false;
     };
 
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace) {
@@ -130,14 +131,13 @@ public:
     }
 
     // Keep this key in sync with the arguments formatted by generate_impl below.
-    // Raw N only affects code through its tile alignment; M, K and all pointers are
-    // runtime arguments. PpuHwParams and the generated include hash are immutable.
+    // Cache the store eligibility, never the output address itself.
     static auto compile_key(const Args& args) {
         const auto& info = args.launch_info;
         const bool is_aligned_n = cute::get<1>(args.kernel_params.problem_shape) % info.block_n == 0;
         return std::make_tuple(args.type_info, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
-                               info.dense_s2_opt, is_aligned_n, info.kernel_name);
+                               info.dense_s2_opt, is_aligned_n, info.kernel_name, args.vector_store);
     }
 
     static std::string generate_impl(const Args& args,
@@ -241,7 +241,7 @@ using GemmKernel = {16}<
     Shape<int,int,int,int>,
     CollectiveMainloop,
     CollectiveEpilogue,
-    TileScheduler>;
+    TileScheduler{18}>;
 
 // scale-A/B cp.async addresses: each stream keeps a 64-bit global address and a
 // 32-bit shared address, for 2 * 3 = 6 VREGs; A/B use the AIU load path.
@@ -275,7 +275,7 @@ __global__ void {10}(
                        is_aligned_n ? "true" : "false",
                        args.launch_info.kernel_name,
                        hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-                       header, kernel, min_blocks);
+                       header, kernel, min_blocks, args.vector_store ? ", true" : "");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -726,6 +726,27 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             dense_s2_opt = true;
             // warp_k remains = block_k (WarpOnK=1 for INT8; adaptive warp_k TODO)
         }
+        // Compare the resident square and wide tiles only when widening the last row removes a wave.
+        if (!from_runtime_lut && !dense_s2_opt && is_ppu1v5_device() && !has_c &&
+            lhs.scalar_type() == torch::kFloat8_e4m3fn && bm == 256 && bn == bm && bk == 128 && nst == 4) {
+            constexpr int wide_m = 192, wide_n = 384, tail_m = 128, tail_n = wide_n + 64;
+            const int rows = m % wide_m;
+            if (m > wide_m && rows && rows <= tail_m && (m - rows) % tail_m == 0 &&
+                (n % wide_n || n % tail_n == 0)) {
+                const auto waves = [num_sms](int64_t tiles) { return ceil_div<int64_t>(tiles, num_sms); };
+                const int64_t full = int64_t(m / wide_m) * ceil_div(n, wide_n);
+                const auto balanced = waves(full + ceil_div(n, tail_n));
+                if (balanced < waves(full + ceil_div(n, wide_n)) &&
+                    balanced * wide_m * wide_n < waves(int64_t(ceil_div(m, bm)) * ceil_div(n, bn)) * bm * bn) {
+                    bm = wide_m;
+                    bn = wide_n;
+                    wm = bm / 4;
+                    wn = bn / 4;
+                    nst = 3;
+                    sc = deep_gemm_int8::get_smem_config(nst, k, bm, bn, bk);
+                }
+            }
+        }
         selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, dense_s2_opt, sc);
     }
 
@@ -807,6 +828,9 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             .launch_args = {grid, block, SMSIZE},
             .kernel_params = params,
             .type_info = type_info,
+            // Four consecutive BF16 outputs per store, including the last valid group.
+            .vector_store = dtype == torch::kFloat8_e4m3fn && warp_k == block_k &&
+                            n % 4 == 0 && reinterpret_cast<uintptr_t>(converted_output) % 8 == 0,
         };
         const auto& runtime = compiler->build_cached<PPU0015_DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
         const auto& kernel = runtime->kernel;

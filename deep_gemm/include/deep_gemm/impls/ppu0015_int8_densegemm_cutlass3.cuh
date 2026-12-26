@@ -295,11 +295,12 @@ struct CollectiveMma<
   }
   /// Perform a collective-scoped matrix multiply-accumulate
   template <
+    bool PrimeOnly = false, bool SingleIssuer = false,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
     class KTileIterator,
-    class ResidueMNK
+    class ResidueMNK, class Store = decltype(nullptr)
   >
   CUTLASS_DEVICE void
   operator() (
@@ -309,7 +310,7 @@ struct CollectiveMma<
       KTileIterator k_tile_iter, int k_tile_count,
       ResidueMNK residue_mnk,
       int thread_idx,
-      char *smem_buf) {
+      char *smem_buf, bool primed = false, Store store = nullptr) {
     using namespace cute;
 
     static_assert(is_rmem<FrgTensorD>::value, "D tensor must be rmem resident.");
@@ -383,20 +384,27 @@ struct CollectiveMma<
     }
     bool scaleCopySendDone = false;
 
-    // Start async loads for all pipes but the last
-    CUTLASS_PRAGMA_UNROLL
-    for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
-      if (k_tile_count > 0) {
-        copy_aiu<SplitAIU>(
-          gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
-          gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
-          warp_idx
-        );
+    // The previous tile can start the AIU loads before its register-only epilogue.
+    if (!primed) {
+      CUTLASS_PRAGMA_UNROLL
+      for (int stage = 0; stage < DispatchPolicy::Stages; ++stage) {
+        if (k_tile_count > 0) {
+          copy_aiu<SplitAIU && !SingleIssuer>(
+            gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,stage),
+            gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,stage), warp_idx);
+        }
+        cp_async_fence();
+        --k_tile_count;
+        ++k_tile_iter;
       }
-      cp_async_fence();
-      --k_tile_count;
-      ++k_tile_iter;
+    } else {
+      CUTLASS_PRAGMA_UNROLL
+      for (int stage = 0; stage < DispatchPolicy::Stages; ++stage) {
+        --k_tile_count;
+        ++k_tile_iter;
+      }
     }
+    if constexpr (PrimeOnly) return;
 
     //
     // MMA Atom partitioning
@@ -532,7 +540,7 @@ CUTLASS_PRAGMA_UNROLL
         }
 
         if (k_tile_count > 0) {
-          copy_aiu<SplitAIU>(
+          copy_aiu<SplitAIU && !SingleIssuer>(
             gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,smem_pipe_write),
             gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,smem_pipe_write),
             warp_idx
@@ -553,18 +561,24 @@ CUTLASS_PRAGMA_UNROLL
       }
     };
 
-    for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
-      process_kblock_iterations(k_block);
-    }); // for_each
-
+    constexpr int blocks = decltype(K_BLOCK_MAX)::value;
+    constexpr bool can_trim = cute::is_same_v<ElementA, cutlass::float_e4m3_t> &&
+        DispatchPolicy::Stages == 2 && blocks >= 4 && blocks % 2 == 0 &&
+        size<3>(typename TiledMma::ThrLayoutVMNK{}) == 1;
+    // Keep a full step for a single tile so the scales are still issued.
+    const bool half_tail = can_trim && int(get<2>(residue_mnk)) <= -int(CTA_K / 2) &&
+                           k_tile_count > 1 - DispatchPolicy::Stages;
+    if constexpr (!can_trim) {
+      for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto kb) { process_kblock_iterations(kb); });
+    }
     CUTLASS_PRAGMA_NO_UNROLL
-    while (k_tile_count > -(DispatchPolicy::Stages)) {
-      // Pipeline the outer products with a static for loop.
-      //
-      // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
-      for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
-        process_kblock_iterations(k_block);
-      }); // for_each
+    while (k_tile_count > int(half_tail) - DispatchPolicy::Stages) {
+      for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto kb) { process_kblock_iterations(kb); });
+    }
+    if constexpr (can_trim) {
+      if (half_tail) {
+        for_each(make_int_sequence<blocks / 2>{}, [&] (auto kb) { process_kblock_iterations(kb); });
+      }
     }
 
     // TODO: original cutlass3 miss this sync
@@ -581,14 +595,23 @@ CUTLASS_PRAGMA_UNROLL
     copy(smem_tiled_copy_ScaleA, tCsSA_p(_,_,Int<0>{}), tCrSA_copy_view(_,_,Int<0>{}));
     copy(smem_tiled_copy_ScaleB, tCsSB_p(_,Int<0>{},_), tCrSB_copy_view(_,Int<0>{},_));
 
-    // dequantize
+    auto dequant = [&](auto i, int m, int n) {
+      return mma_acc(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
+    };
+    if constexpr (!cute::is_same_v<Store, decltype(nullptr)>) {
+      // All warps must finish reading scales before the next AIU prologue reuses SMEM.
+      __syncthreads();
+      store(dequant);
+      return;
+    }
+
     CUTLASS_PRAGMA_UNROLL
     for (int n = 0; n < cute::size<2>(accum); ++n) {
       CUTLASS_PRAGMA_UNROLL
       for (int m = 0; m < cute::size<1>(accum); ++m) {
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < cute::size<0>(accum); ++i) {
-          accum(i,m,n) = mma_acc(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
+          accum(i,m,n) = dequant(i,m,n);
         }
       }
     }
@@ -617,7 +640,7 @@ template <
   class ProblemShape_,
   class CollectiveMainloop_,
   class CollectiveEpilogue_,
-  class TileScheduler_
+  class TileScheduler_, bool VectorStore = false
 >
 class DenseGemmKernel {
 public:
@@ -750,6 +773,52 @@ public:
     return dim3(MaxThreadsPerBlock, 1, 1);
   }
 
+  // A lane owns two BF16 pairs eight columns apart. Adjacent lanes exchange
+  // one pair so the even lane stores columns 0..3 and the odd lane 8..11.
+  template <class Block = TileShape, class Mma = TiledMma, class Coord, class Residue, class Value>
+  CUTLASS_DEVICE static void store_bf16x4(Params const& params, Coord coord, Residue remain,
+                                        int thread_idx, Value value) {
+    using namespace cute;
+    auto d = make_tensor(make_gmem_ptr(params.epilogue.ptr_D),
+                         make_shape(params.scheduler.shape_m, params.scheduler.shape_n, 1), params.epilogue.dD);
+    auto tiles = local_tile(d, Block{}, make_coord(_,_,_), Step<_1,_1,Underscore>{});
+    auto tile = tiles(_,_,get<0>(coord),get<1>(coord),0);
+    auto thr = Mma{}.get_thread_slice(thread_idx);
+    auto dst = thr.partition_C(tile);
+    auto c = thr.partition_C(make_identity_tensor(make_shape(size<0>(tile),size<1>(tile))));
+    typename CollectiveEpilogue::ThreadEpilogueOp convert(params.epilogue.thread);
+    constexpr auto tv = typename Mma::AtomLayoutC_TV{};
+    constexpr int rows = size<0>(typename Mma::AtomShape_MNK{});
+    constexpr int delta = (stride<1,2>(tv) - stride<0,0>(tv)) / rows;
+    const int odd = thread_idx & 1;
+    CUTLASS_PRAGMA_UNROLL
+    for (int n = 0; n < size<2>(dst); ++n) {
+      CUTLASS_PRAGMA_UNROLL
+      for (int m = 0; m < size<1>(dst); ++m) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size<1,1>(tv); ++i) {
+          unsigned p[2];
+          CUTLASS_PRAGMA_UNROLL
+          for (int j = 0; j < size<1,2>(tv); ++j) {
+            typename CollectiveEpilogue::FragmentAccumulator pair;
+            pair[0] = value(make_coord(Int<0>{},i,j), m, n);
+            pair[1] = value(make_coord(Int<1>{},i,j), m, n);
+            auto packed = convert(pair);
+            p[j] = *reinterpret_cast<unsigned*>(packed.data());
+          }
+          // Shuffle with the full warp before predicating the output.
+          const unsigned peer = __shfl_xor_sync(0xffffffff, odd ? p[0] : p[1], 1);
+          const auto pos = c(make_coord(0,i,0),m,n);
+          const int shift = delta * odd;
+          if (get<0>(pos) < get<0>(remain) && get<1>(pos) + shift < get<1>(remain)) {
+            auto ptr = dst(make_coord(_,i,0),m,n).data().get() + shift;
+            *reinterpret_cast<uint2*>(ptr) = make_uint2(odd ? peer : p[0], odd ? p[1] : peer);
+          }
+        }
+      }
+    }
+  }
+
   CUTLASS_DEVICE
   void operator()(Params const& params, char* smem_buf) {
     using X = Underscore;
@@ -772,9 +841,95 @@ public:
     auto blk_shape = TileShape{};
 
     TileScheduler deep_scheduler(params.scheduler);
+    constexpr bool fp8 = cute::is_same_v<ElementA, cutlass::float_e4m3_t> && WarpOnK == 1;
+    constexpr bool vector_store = VectorStore && fp8 &&
+        cute::is_same_v<typename TiledMma::AtomLayoutC_TV, cute::PPU0015_16x16_Row>;
+    constexpr bool overlap = fp8 && DispatchPolicy::Stages >= 3 &&
+        std::is_empty_v<typename CollectiveEpilogue::SharedStorage>;
+    // For wide FP8 tiles a single warp can issue both AIU loads in the three-stage pipeline.
+    constexpr int bm_main = TileScheduler::BLOCK_M, bn_main = TileScheduler::BLOCK_N;
+    constexpr bool four_by_four = fp8 && WarpOnM == 4 && WarpOnN == 4 && size<2>(TileShape{}) == 128;
+    constexpr bool wide = four_by_four && DispatchPolicy::Stages == 3 && bn_main >= 2 * bm_main;
+    // Trade one 4-warp strip of rows for columns without increasing the shared storage.
+    constexpr int strip = 4 * 16, tail_m = 2 * strip, tail_n = bn_main + strip;
+    constexpr bool balance = (wide || (four_by_four && DispatchPolicy::Stages == 4 && bm_main == bn_main)) &&
+        bm_main >= tail_m + strip && bn_main % strip == 0 && tail_n <= 4 * 112;
+    uint32_t tail = 0;
+    if constexpr (balance) {
+      const uint32_t m = deep_scheduler.curr_problem_m();
+      const uint32_t rows = m % bm_main;
+      const uint32_t full = deep_scheduler.num_blocks - deep_scheduler.num_n_blocks;
+      const uint32_t cols = cute::ceil_div(N, uint32_t(tail_n));
+      // Only reuse a predication-free epilogue for complete columns. Save at least one wave.
+      if (rows && rows <= tail_m && (m - rows) % tail_m == 0 &&
+          (!CollectiveEpilogue::kIsAlignedN || N % tail_n == 0) &&
+          cute::ceil_div(full + cols, gridDim.x) < cute::ceil_div(deep_scheduler.num_blocks, gridDim.x)) {
+        tail = cols;
+        --deep_scheduler.num_aligned_m_blocks;
+        deep_scheduler.num_blocks = full;
+      }
+    }
 
     uint32_t m_block_idx, n_block_idx;
     constexpr uint32_t L = 1;
+    // For a CTA switching tile shapes, prime the first tail tile during the last main store.
+    auto run_tail = [&](auto prime) {
+      constexpr bool prime_only = decltype(prime)::value;
+      if constexpr (balance) {
+        if (!tail) return;
+        constexpr int bm = tail_m, bn = tail_n, bk = size<2>(TileShape{});
+        using Chip = cutlass::arch::PPU0015;
+        using OpA = cutlass::gemm::config::DefaultGemm_AIU_Operand<Chip, ElementA, false, Int<bm>, Int<bk>, false, bm * bk>;
+        using OpB = cutlass::gemm::config::DefaultGemm_AIU_Operand<Chip, ElementB, false, Int<bn>, Int<bk>, true, bn * bk>;
+        using Inst = typename cutlass::gemm::config::GetAiuMmaInst<Chip, ElementA, ElementB, ElementAccumulator>::type;
+        constexpr int wm = 4, wn = 4;
+        using TailMma = TiledMMA<MMA_Atom<Inst>, Layout<Shape<Int<wm>, Int<wn>, _1>>,
+                                 Tile<Int<wm * 16>, Int<wn * 16>, _32>>;
+        using TailTile = Shape<Int<bm>, Int<bn>, Int<bk>>;
+        using TailPolicy = cutlass::gemm::MainloopPPUAiuA8W8<DispatchPolicy::Stages, cutlass::gemm::KernelAiuMultistage, false>;
+        using Tail = cutlass::gemm::collective::CollectiveMma<Chip, TailPolicy, TailTile,
+            ElementA, StrideA, ElementB, StrideB, TailMma,
+            typename OpA::GmemTiledCopy, typename OpA::SmemLayoutAtom, typename OpA::SmemCopyAtom, cute::identity,
+            typename OpB::GmemTiledCopy, typename OpB::SmemLayoutAtom, typename OpB::SmemCopyAtom, cute::identity>;
+        static_assert(size(TailMma{}) == MaxThreadsPerBlock);
+        static_assert(sizeof(typename Tail::SharedStorage) <= sizeof(typename CollectiveMainloop::SharedStorage));
+
+        // Continue the linear work queue so CTAs with one fewer main tile take the tail first.
+        const int M = params.scheduler.shape_m;
+        const uint32_t row = deep_scheduler.num_aligned_m_blocks * bm_main / bm;
+        const uint32_t first = (blockIdx.x + gridDim.x - deep_scheduler.num_blocks % gridDim.x) % gridDim.x;
+        for (uint32_t col = first; col < tail; col += gridDim.x) {
+          if constexpr (!prime_only) __syncthreads();
+          auto coord = make_coord(row, col, _, 0);
+          auto shape = ProblemShape{M, N, K, L};
+          auto const& p = params.mainloop;
+          typename Tail::Params sp = {p.ptr_A, p.dA, p.ptr_B, p.dB, p.ptr_scale_A, p.ptr_scale_B};
+          Tail mm(sp, take<0,3>(shape));
+          auto inputs = mm.load_init(shape, coord, sp, M, 0, 0, p.ptr_A, p.ptr_B);
+          auto acc = make_fragment_like<ElementCompute>(partition_fragment_C(TailMma{}, take<0,2>(TailTile{})));
+          clear(acc);
+          auto iter = cute::make_coord_iterator(cute::shape<2>(get<0>(inputs)));
+          auto steps = size<2>(get<0>(inputs));
+          auto residue = make_tuple(M - int(row * bm), int(N - col * bn), int(K - bk * steps));
+          // CTAs without a main tile and later iterations still need their own prologue.
+          const bool primed = !prime_only && wide && overlap && blockIdx.x < deep_scheduler.num_blocks && col == first;
+          if constexpr (vector_store && !prime_only &&
+                        cute::is_same_v<typename TailMma::AtomLayoutC_TV, cute::PPU0015_16x16_Row>) {
+            mm.template operator()<false, wide>(acc, inputs, acc, iter, steps, residue, thread_idx, smem_buf,
+                primed, [&](auto value) {
+                  store_bf16x4<TailTile, TailMma>(params, coord, residue, thread_idx, value);
+                });
+          } else {
+            mm.template operator()<prime_only, wide>(acc, inputs, acc, iter, steps, residue, thread_idx, smem_buf, primed);
+            if constexpr (prime_only) break;
+            auto ep = params.epilogue;
+            CollectiveEpilogue epi{ep, shared_storage.tensors.epilogue};
+            epi(shape, TailTile{}, coord, acc, TailMma{}, residue, thread_idx, (char*)&shared_storage.tensors.epilogue);
+          }
+        }
+      }
+    };
+
     while (deep_scheduler.fetch_next_work(m_block_idx, n_block_idx)) {
 
       auto m_coord = m_block_idx;
@@ -814,16 +969,41 @@ public:
       auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gA));
       int  k_tile_count = size<2>(gA);
 
+      auto prime_next = [&] {
+        if constexpr (overlap) {
+          auto ahead = deep_scheduler;
+          uint32_t next_m, next_n;
+          if (ahead.fetch_next_work(next_m, next_n)) {
+            auto next = collective_mma.load_init(problem_shape_MNKL, make_coord(next_m, next_n, _, 0),
+                params.mainloop, M, offset_m, offset_b, ptr_A, ptr_B);
+            collective_mma.template operator()<true, wide>(accumulators, next, accumulators,
+                k_tile_iter, k_tile_count, residue_mnk, thread_idx, smem_buf);
+          } else if constexpr (wide) {
+            run_tail(Int<1>{});
+          }
+        }
+      };
+      if constexpr (vector_store) {
+        collective_mma.template operator()<false, wide>(
+            accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count, residue_mnk,
+            thread_idx, smem_buf, overlap && deep_scheduler.current_iter > 1, [&](auto value) {
+              prime_next();
+              store_bf16x4(params, blk_coord_mnkl, residue_mnk, thread_idx, value);
+            });
+        continue;
+      }
+
       // Perform the collective scoped MMA
-      collective_mma(
+      collective_mma.template operator()<false, wide>(
         accumulators,
         load_inputs,
         accumulators,
         k_tile_iter, k_tile_count,
         residue_mnk,
         thread_idx,
-        smem_buf
+        smem_buf, overlap && deep_scheduler.current_iter > 1
       );
+      prime_next();
 
       int warp_idx = canonical_warp_idx_sync();
       constexpr int WarpsPerK = WarpOnM * WarpOnN;
@@ -848,6 +1028,18 @@ public:
         params_epilogue_local.ptr_D += deep_scheduler.curr_offset_c();
 
         // Epilogue and write to gD
+        if constexpr (fp8 && WarpOnN == 1 && !CollectiveEpilogue::kIsAlignedN) {
+          if (n_max_coord >= TileScheduler::BLOCK_N) {
+            using Full = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
+                typename CollectiveEpilogue::StrideC, typename CollectiveEpilogue::StrideD,
+                typename CollectiveEpilogue::ThreadEpilogueOp, typename CollectiveEpilogue::EpilogueSchedule, true>;
+            auto const& p = params_epilogue_local;
+            Full ep{typename Full::Params{p.thread, p.ptr_C, p.dC, p.ptr_D, p.dD}};
+            ep(problem_shape_MNKL, blk_shape, blk_coord_mnkl, accumulators, tiled_mma,
+               residue_mnk, thread_idx, (char*)&shared_storage.tensors.epilogue);
+            continue;
+          }
+        }
         CollectiveEpilogue epilogue{params_epilogue_local, shared_storage.tensors.epilogue};
         epilogue(
           problem_shape_MNKL,
@@ -861,6 +1053,8 @@ public:
         );
       }
     } // Scheduler work fetch loop
+
+    run_tail(Int<0>{});
   }
 };
 
