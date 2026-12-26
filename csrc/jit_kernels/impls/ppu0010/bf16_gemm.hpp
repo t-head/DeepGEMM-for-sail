@@ -786,6 +786,14 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
     return true;
 }
 
+// Once a square grid needs three waves, use the vacant slots in
+// its last wave to remove an eighth of the per-CTA output work.
+static bool bf16_three_wave_columns(int m, int n, int sms) {
+    const auto rows = ceil_div<int64_t>(m, 256);
+    return rows * ceil_div<int64_t>(n, 256) > 2LL * sms &&
+           rows * ceil_div<int64_t>(n, 224) <= 3LL * sms;
+}
+
 // 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 template <typename ElementOutput, Bf16GemmVariant Variant = Bf16GemmVariant::kDefault>
@@ -1362,8 +1370,15 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                             bn = 320;
                         }
                     }
-                    wm = bm / 4;
-                    wn = bn / 4;
+                    if (bm == 256 && bn == 256 && k > m && bf16_three_wave_columns(m, n, num_sms)) {
+                        // Eight warp rows and two columns keep 16 warps and four stages.
+                        bn = 224;
+                        wm = 32;
+                        wn = 112;
+                    } else {
+                        wm = bm / 4;
+                        wn = bn / 4;
+                    }
                     nst = bm + bn > 512 ? 3 : (bm + bn <= 384 ? 5 : 4);
                     ns = std::min<int64_t>(num_sms, ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn));
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
@@ -2235,7 +2250,8 @@ template <bool RowBias = false>
             } else {
                 // Keep the adaptive tile when it reduces the total MMA
                 // work across waves relative to the buffered square.
-                if (std::min(waves(320, 192), waves(192, 320)) <= budget ||
+                if (bf16_three_wave_columns(m, n, sms) ||
+                    std::min(waves(320, 192), waves(192, 320)) <= budget ||
                     5 * std::min(waves(320, 256), waves(256, 320)) < 4 * budget)
                     return false;
             }
