@@ -917,11 +917,14 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         bm = h;
                         bn = w;
                         wm = h / 2;
-                        wn = w / 2;
+                        // For the largest tile use three warp columns to
+                        // reduce per-warp accumulators and overlap six loads.
+                        const bool wide = h == 64 && w == 96;
+                        wn = wide ? 32 : w / 2;
                         bk = warp_k;
                         // The smallest square halves the work per warp.
                         // Use the input space it frees for two more stages.
-                        nst = w == 32 ? 6 : 4;
+                        nst = wide || w == 32 ? 6 : 4;
                         ns = blocks;
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                         break;
