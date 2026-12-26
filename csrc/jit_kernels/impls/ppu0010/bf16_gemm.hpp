@@ -876,6 +876,23 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     ns = ceil_div<int64_t>(n, bn);
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
+                // Double the stages by halving K at fixed input depth
+                // for a single wave of narrow CTAs. Above 96 rows, align
+                // to two 64-row warp groups to limit per-warp output work.
+                if (!limited && m > 64 && m <= bm && bm <= 128 && bn == 192 &&
+                    bk == 128 && warp_k == bk && nst == 3 &&
+                    ((bm == wm && wn == 16) || (bm == 2 * wm && wn == 32)) &&
+                    k >= 2048 && k % 128 == 0 && n % 8 == 0 &&
+                    n > (num_sms / 2) * bn && n <= num_sms * bn) {
+                    if (bm > 96) {
+                        bm = 128;
+                        wm = 64;
+                        wn = 32;
+                    }
+                    bk = warp_k = 64;
+                    nst = 6;
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                }
                 // Replace split-K warps with two column warps and four
                 // shorter stages. Fill idle slots with the smallest M tile
                 // that keeps all 32-column blocks in a single wave.
