@@ -181,7 +181,7 @@ struct BufferedBf16Epilogue {
 // and vector-aligned N. Incomplete K rings restart instead of carrying a
 // prefetched prefix across the epilogue.
 template <int N, int K, int Stages, template <int, bool> class BufferedEpilogue = BufferedBf16Epilogue,
-          bool TN = false, bool SplitLastPair = false>
+          bool TN = false, bool SplitLastPair = false, bool TallPartial = false>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
     cutlass::platform::integral_constant<GemmType, GemmType::Normal>> {
@@ -221,6 +221,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
   }
 
   __device__ void operator()(Params const& p, char* smem, const Element* c = nullptr) {
+    static_assert(!TallPartial || (!TN && !SplitLastPair), "incompatible tail layouts");
     static_assert(!SplitLastPair || (!TN && kCarry), "split pairs require a complete NT ring");
     constexpr int group = TN && K >= 4096 ? 7 : 2;
     DenseGemmScheduler<256, 256, group> scheduler(p.scheduler);
@@ -252,7 +253,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     const bool linear_tail = !TN && p.M >= 1024 &&
         (p.M % 256 == 0 || (((p.M + 255) / 256) % 2 == 1 && p.M % 256 <= 192));
     // TN always has full output tiles. Only NT can advance a tail by gridDim.x.
-    if (kCarry && (TN || SplitLastPair || linear_tail)) {
+    if (!TallPartial && kCarry && (TN || SplitLastPair || linear_tail)) {
       bool ready = false;
       uint32_t ar[2][4][4], br[2][4][4];
       while (valid && m + 256 <= p.M) {
@@ -287,7 +288,8 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
       uint32_t ar[2][4][4], br[2][4][4];
       uint32_t ta[2][3][4], tb[2][4][4];
       while (valid) {
-        const bool compact = m + 256 > p.M && p.M - m <= 192;
+        // A tall partial block still needs the row predicate on stores.
+        const bool compact = !TallPartial && m + 256 > p.M && p.M - m <= 192;
         const bool next = fetch(mb, nb);
         const int next_m = int(mb) * 256, next_n = int(nb) * 256;
         if (compact) {

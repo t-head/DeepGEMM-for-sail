@@ -577,9 +577,10 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
 template <bool RowBias>
 class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime<RowBias>> {
 public:
+    enum class Tail { Generic, SplitPair, TallPartial };
     struct Args : PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args {
         bool wide = false;
-        bool split_last_pair = false;
+        Tail tail = Tail::Generic;
     };
     struct Params {
         const cutlass::bfloat16_t *a, *b;
@@ -590,7 +591,7 @@ public:
     static auto compile_key(const Args& args) {
         return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
             cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages,
-            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major, args.wide, args.split_last_pair);
+            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major, args.wide, static_cast<int>(args.tail));
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
@@ -615,7 +616,8 @@ __global__ void {3}(typename Kernel::Params params{6}) {{
                 args.wide ? "Bf16WideNtKernel" : "BufferedBf16Kernel",
             args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major,
             RowBias ? "" : "#include <deep_gemm/impls/bf16_wide_nt.cuh>\n",
-            args.split_last_pair ? ", deep_gemm::BufferedBf16Epilogue, false, true" : "");
+            args.tail == Tail::SplitPair ? ", deep_gemm::BufferedBf16Epilogue, false, true" :
+            args.tail == Tail::TallPartial ? ", deep_gemm::BufferedBf16Epilogue, false, false, true" : "");
     }
 };
 
@@ -2258,9 +2260,14 @@ template <bool RowBias = false, bool TN = false>
     // the grid has an even number of rows. Use the linear tail loop only
     // when the input pipeline can carry a prefix between output tiles.
     const int pair_rows = m % (2 * 256);
-    args.split_last_pair = p2 && m >= 1024 && pair_rows > 256 && pair_rows <= 256 + 192 &&
-                           (k / 64) % stages == 0;
-    if (args.split_last_pair) args.launch_info.kernel_name += "_split_pair";
+    if (p2 && m >= 1024 && pair_rows > 256 && pair_rows <= 256 + 192 && (k / 64) % stages == 0) {
+        args.tail = Runtime::Tail::SplitPair;
+        args.launch_info.kernel_name += "_split_pair";
+    } else if (p2 && m % 256 > 192) {
+        // All full and partial rows use the same 256-row loop.
+        args.tail = Runtime::Tail::TallPartial;
+        args.launch_info.kernel_name += "_tall_partial";
+    }
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;
