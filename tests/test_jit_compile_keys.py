@@ -574,6 +574,8 @@ int int8_checks() {
     count += check_change<Runtime>(grouped, [](auto& a) { a.prefetch_next = true; }, "grouped FP8 next tile");
     grouped.grouped_promotion = true;
     count += check_change<Runtime>(grouped, [](auto& a) { a.group_m_tiles = 13; }, "dense FP8 scheduler group width");
+    grouped.group_m_tiles = 13;
+    count += check_change<Runtime>(grouped, [](auto& a) { a.prefetch_next = true; }, "three-panel FP8 next tile");
     const auto promoted = Runtime::generate_impl(args);
     if (promoted.find("Fp8ChannelwiseMainloop") == std::string::npos ||
         promoted.find("gemm_comm") != std::string::npos)
