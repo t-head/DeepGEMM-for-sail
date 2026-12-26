@@ -192,6 +192,7 @@ def test_full_sm_and_batched_graph_replay_updated_inputs():
     _check_graph_replay(
         phys_sms,
         [("dense", 9, 768, 7168), ("dense", 48, 1792, 5120),
+         ("dense", 86, 12288, 6144),  # Preloaded row/column scales and a partial N tile.
          ("einsum", 8, 32, 1024, 4096, "bhr,hdr->bhd"), ("einsum", 8, 32, 128, 512, "bhr,hdr->hbd")],
         (810, 811, 812),
     )

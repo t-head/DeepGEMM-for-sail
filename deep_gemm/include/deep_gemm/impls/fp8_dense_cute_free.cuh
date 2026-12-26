@@ -292,9 +292,12 @@ struct Fp8DenseCuteFreeKernel {
     }
   }
 
-  // Preload per-token/per-channel scales after prologue AIU issue to hide scale latency
-  // inside the prologue wait when per-warp scale register footprint is small.
-  static constexpr bool kPreloadScales = NonPersistent && (2 * kMmasM + kMmasN <= 6);
+  // Hide scale loads behind the prologue AIU wait. The promoted 2x4 warp
+  // tile also fits all eight scales without spilling.
+  // Keep the smaller budget for other layouts, notably 3x2.
+  static constexpr bool kPreloadScales = NonPersistent &&
+      (2 * kMmasM + kMmasN <= 6 ||
+       (Promote && !kIsBatched && BLOCK_K == 128 && kMmasM == 2 && kMmasN == 4));
   struct ScaleCache { float sa_lo[kMmasM], sa_hi[kMmasM], sb[kMmasN]; };
 
   __device__ __forceinline__ void load_scales(
