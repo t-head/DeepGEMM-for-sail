@@ -150,6 +150,14 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(const torch::Tensor
     int32_t* grouped_layout = reinterpret_cast<int32_t*>(m_indices.data_ptr<int32_t>());
     // The validated no-pad overload passes one device address per expert in B.
     const bool indirect_b = rhs.scalar_type() == torch::kInt64;
+    if (indirect_b) {
+        // Sum of ceil(rows_i / block_m) is bounded by rounding once plus
+        // one extra tile per split. Reserve a final grid stride for termination.
+        const int64_t row_tiles = std::min<int64_t>(m, ceil_div<int64_t>(m, block_m) + num_groups - 1);
+        const int64_t column_tiles = ceil_div<int64_t>(n, block_n);
+        TORCH_CHECK(row_tiles * column_tiles + num_sms_new <= INT_MAX,
+                    "expert projection exceeds the scheduler tile limit");
+    }
     const auto* input_b = reinterpret_cast<const cutlass::bfloat16_t*>(rhs.data_ptr());
     cutlass::bfloat16_t* input_a = reinterpret_cast<cutlass::bfloat16_t*>(lhs.data_ptr<at::BFloat16>());
     cutlass::bfloat16_t* output = reinterpret_cast<cutlass::bfloat16_t*>(out.data_ptr<at::BFloat16>());
@@ -266,8 +274,8 @@ static void grouped_bf16_expert_projection(const torch::Tensor& input, const tor
                 "expert projection output requires separate storage");
     const c10::DeviceGuard guard(input.device());
     TORCH_CHECK(get_ppu_arch() == AC_PPU0015, "expert projection requires PPU1.5");
-    if (m == 0) return;
     validate_compact_group_ends(ends, m);
+    if (m == 0) return;
     // Large expert projections can use a full 256 x 256 tile and three load stages.
     std::optional<ConfigTuple> configs;
     if (m >= 256 * ends.numel() && n >= 256 && k >= 256)

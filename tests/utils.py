@@ -2478,8 +2478,35 @@ def test_k_grouped_gemm_contiguous(args) -> None:
 
 
 def _check_unstacked_bf16_projections():
+    # Device assertions poison the context. Check the zero-row fast path in a child.
+    import json
+    import sys
+
+    child = """
+import json, sys, torch
+sys.path[:] = json.loads(sys.argv[1])
+import deep_gemm
+torch.cuda.set_device(int(sys.argv[2]))
+x = torch.empty((0, 256), device="cuda", dtype=torch.bfloat16)
+weights = torch.empty((2, 256, 256), device="cuda", dtype=x.dtype)
+ptrs = torch.tensor([w.data_ptr() for w in weights], device="cuda", dtype=torch.int64)
+ends = torch.zeros(2, device="cuda", dtype=torch.int32)
+deep_gemm.m_grouped_bf16_gemm_nn_nopad(x, ptrs, torch.empty_like(x), ends)
+torch.cuda.synchronize()
+print("valid empty projection passed", flush=True)
+ends[1] = 1
+deep_gemm.m_grouped_bf16_gemm_nn_nopad(x, ptrs, torch.empty_like(x), ends)
+torch.cuda.synchronize()
+"""
+    proc = subprocess.run([sys.executable, "-c", child, json.dumps(sys.path), str(torch.cuda.current_device())],
+                          capture_output=True, text=True, timeout=180)
+    log = proc.stdout + proc.stderr
+    assert proc.returncode != 0 and "valid empty projection passed" in log, log
+    assert "cu_seqlens must" in log or "device-side assert" in log, log
+
     # FC1 and FC2. Empty experts and tails straddling a 256-row boundary.
-    for k, n, counts in ((1280, 2560, [0, 3, 1025, 0]), (2560, 640, [0, 3, 265, 0])):
+    for k, n, counts in ((1280, 2560, [0, 3, 1025, 0]), (2560, 640, [0, 3, 265, 0]),
+                         (640, 1280, [0, 1, 2, 0] * 64)):
         ends = _wgrad_expert_ends(counts)
         dy = torch.randn((sum(counts), k), device="cuda", dtype=torch.bfloat16)
         weights = [torch.randn((k, n), device=dy.device, dtype=dy.dtype) for _ in counts]
@@ -2499,8 +2526,16 @@ def _check_unstacked_bf16_projections():
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs, out=y, ends=ends)
+        dx_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(dx_graph):
+            deep_gemm.m_grouped_bf16_gemm_nn_nopad(dy, ptrs, dx, ends)
         ptrs.copy_(ptrs.flip(0))
         ends.copy_(_wgrad_expert_ends(counts[::-1]))
+        dx.fill_(float("nan"))
+        dx_graph.replay()
+        ref = torch.cat([part.float() @ w.float()
+                         for part, w in zip(dy.split(counts[::-1]), reversed(weights), strict=True)])
+        assert (dx.float() - ref).norm() < 0.004 * ref.norm()
         y.fill_(float("nan"))
         graph.replay()
         ref = torch.cat([part.float() @ w.float().T
