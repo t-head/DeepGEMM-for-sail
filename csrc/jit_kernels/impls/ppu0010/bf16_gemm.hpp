@@ -2155,13 +2155,24 @@ template <bool RowBias = false>
             return false;
         // Preserve the adaptive grid if it can trim either axis by
         // one quarter without adding a wave. All smaller tiles need at least as many CTAs.
-        if (k > m && k < 2048) {
+        if (k > m) {
             const auto tiles = [&](int h, int w) {
                 return ceil_div<int64_t>(m, h) * ceil_div<int64_t>(n, w);
             };
-            const auto budget = ceil_div<int64_t>(tiles(256, 256), sms) * sms;
-            if (tiles(192, 256) <= budget || tiles(256, 192) <= budget)
-                return false;
+            const auto waves = [&](int h, int w) {
+                return ceil_div<int64_t>(tiles(h, w), sms);
+            };
+            const auto budget = waves(256, 256);
+            if (k < 2048) {
+                if (waves(192, 256) <= budget || waves(256, 192) <= budget)
+                    return false;
+            } else {
+                // Keep the adaptive tile when it reduces the total MMA
+                // work across waves relative to the buffered square.
+                if (std::min(waves(320, 192), waves(192, 320)) <= budget ||
+                    5 * std::min(waves(320, 256), waves(256, 320)) < 4 * budget)
+                    return false;
+            }
         }
         const auto tile = select_dense_bf16_tile(m, n, k, sms);
         if (std::get<1>(tile) != 256 || std::get<2>(tile) != 256 ||
@@ -2306,10 +2317,11 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs, nullptr, layout);
     else {
         if (layout.nt() && buffered_output_shape_stages(m, n, k) &&
-            // On P2 a complete three-stage ring can prefetch across tiles
-            // even when a short reduction extends past the row count.
+            // A complete ring can prefetch across output tiles even
+            // when the reduction extends past the row count on P2.
             (buffered_output_automatic(m, n, k) ||
-             (k > m && k < 2048 && k % (3 * 64) == 0 && buffered_output_grid(m, n) &&
+             (k > m && buffered_output_grid(m, n) &&
+              (k < 2048 ? k % (3 * 64) == 0 : k <= 4096 && k % 256 == 0 && n >= k) &&
               std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0)) &&
             bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
         bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, nullptr, layout);
