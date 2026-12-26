@@ -2153,6 +2153,16 @@ template <bool RowBias = false>
         // the cost of draining a partial ring between tiles.
         if (!stages || k > 8192 || (k > 1536 && (k / 64) % stages != 0))
             return false;
+        // Preserve the adaptive grid if it can trim either axis by
+        // one quarter without adding a wave. All smaller tiles need at least as many CTAs.
+        if (k > m && k < 2048) {
+            const auto tiles = [&](int h, int w) {
+                return ceil_div<int64_t>(m, h) * ceil_div<int64_t>(n, w);
+            };
+            const auto budget = ceil_div<int64_t>(tiles(256, 256), sms) * sms;
+            if (tiles(192, 256) <= budget || tiles(256, 192) <= budget)
+                return false;
+        }
         const auto tile = select_dense_bf16_tile(m, n, k, sms);
         if (std::get<1>(tile) != 256 || std::get<2>(tile) != 256 ||
             (k >= 2048 && select_bf16_wave_tile(m, n, sms) != std::pair{256, 256}))
@@ -2296,7 +2306,11 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs, nullptr, layout);
     else {
         if (layout.nt() && buffered_output_shape_stages(m, n, k) &&
-            buffered_output_automatic(m, n, k) &&
+            // On P2 a complete three-stage ring can prefetch across tiles
+            // even when a short reduction extends past the row count.
+            (buffered_output_automatic(m, n, k) ||
+             (k > m && k < 2048 && k % (3 * 64) == 0 && buffered_output_grid(m, n) &&
+              std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0)) &&
             bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
         bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, nullptr, layout);
     }
