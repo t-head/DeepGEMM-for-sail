@@ -14,10 +14,11 @@ enum class GemmCommKind { BF16, FP8Blockwise, FP8Channelwise };
 using GemmRSConfig = std::pair<GemmCommTileConfig, int>;
 
 inline GemmRSConfig select_gemm_rs_config(GemmCommKind kind, const GemmCommShape& shape, int world,
-                                         const std::optional<GemmCommTileConfig>& configs = std::nullopt) {
+                                         const std::optional<GemmCommTileConfig>& configs = std::nullopt,
+                                         bool b_n_major = false) {
     const auto [m, n, k] = shape;
     if (kind == GemmCommKind::BF16)
-        return get_bf16_gemm_rs_config(m, n, k, world, configs);
+        return get_bf16_gemm_rs_config(m, n, k, world, configs, b_n_major);
     if (kind == GemmCommKind::FP8Channelwise)
         return {get_channelwise_gemm_rs_config(m, n, k, world, configs), 0};
     return {get_blockwise_gemm_rs_config(m, n, k, world, configs), 0};
@@ -36,20 +37,20 @@ inline bool bf16_ag_direct_local(const Bf16GemmAGConfig& plan, GemmCommShape sha
 inline GemmAGConfig select_gemm_ag_config(GemmCommKind kind, const GemmCommShape& shape, int world,
                                          const std::optional<GemmCommTileConfig>& configs,
                                          bool quantize, bool ce_available, const std::string& backend = "auto",
-                                         int compute_sms = 0, int chunk_rows = 0) {
+                                         int compute_sms = 0, int chunk_rows = 0, bool b_n_major = false) {
     const auto [m, n, k] = shape;
     TORCH_CHECK((world == 2 || world == 4 || world == 8) && m > 0 && m % world == 0,
                 "AllGather requires TP2/4/8 and M divisible by TP");
     if (kind == GemmCommKind::BF16) {
-        const auto native = get_bf16_gemm_ag_native_config(m, n, k, configs);
+        const auto native = get_bf16_gemm_ag_native_config(m, n, k, configs, b_n_major, m / world);
         TORCH_CHECK(backend == "auto" || backend == "ce", "invalid BF16 AllGather backend");
         if (configs || backend == "ce" || compute_sms || chunk_rows) {
-            Bf16GemmAGConfig plan{native};
+            Bf16GemmAGConfig plan{native, b_n_major};
             if (compute_sms) std::get<0>(plan.selected.first) = compute_sms;
             if (chunk_rows) plan.chunk_rows = chunk_rows;
             return plan;
         }
-        auto plan = select_bf16_gemm_ag_config(m, n, k, world, native, ce_available);
+        auto plan = select_bf16_gemm_ag_config(m, n, k, world, native, ce_available, b_n_major);
         plan.local_first = true;
         plan.direct_local = bf16_ag_direct_local(plan, shape, world);
         return plan;

@@ -80,9 +80,10 @@ def gemm_rs_smoke_cases(world, num_sms=None):
     ):
         spec = (f'GemmReduceScatter,data_type:{dtype},quant_type:{quant},m:{m},n:{n},k:{k},'
                 f'tp:{world},rank:0')
-        if tile:
-            spec += ',configs:[' + ','.join(map(str, (num_sms, *tile))) + ']'
-        cases.append(spec)
+        config = ',configs:[' + ','.join(map(str, (num_sms, *tile))) + ']' if tile else ''
+        cases.append(spec + config)
+        if dtype == 'bf16':
+            cases.append(spec + (config if world > 1 else '') + ',layout:nn')
     return cases
 
 
