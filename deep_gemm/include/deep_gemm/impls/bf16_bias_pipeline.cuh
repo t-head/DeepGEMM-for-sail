@@ -150,25 +150,26 @@ namespace deep_gemm {
 
 template <int BM, int BN, int BK, int WM, int WN, int WK, int Stages,
           bool S2, bool Overlap, bool Aligned, bool Packed, typename Tag,
-          typename Out, int Cache, bool NonPersistent>
+          typename Out, int Cache, bool NonPersistent, bool AMajorM = false, bool BMajorN = false>
 using BF16RowBias = kernel::BiasGemm<BF16GemmWithEpilogue<
     BM, BN, BK, WM, WN, WK, Stages, S2, Overlap, Tag,
     kernel::RowBiasEpilogue<epilogue::Epilogue<Out, mma::Bf16MmaAtom::CLayout, WM, WN, Aligned, Packed>>,
-    Cache, NonPersistent>>;
+    Cache, NonPersistent, false, false, AMajorM, BMajorN>>;
 
 template <int BM, int BN, int BK, int WM, int WN, int WK, int Stages,
           bool S2, bool Overlap, bool Aligned, bool Packed, typename Tag,
-          typename Out, int Cache, bool NonPersistent>
+          typename Out, int Cache, bool NonPersistent, bool AMajorM = false, bool BMajorN = false>
 using BF16PreloadBias = kernel::BiasSingleWave<
     BF16GemmCuteFreeKernel<BM, BN, BK, WM, WN, WK, Stages, S2, Overlap, Aligned, Packed,
-                           Tag, Out, Cache, NonPersistent>,
+                           Tag, Out, Cache, NonPersistent, false, false, AMajorM, BMajorN>,
     BM, BN, BK, Stages>;
 
 template <int BM, int BN, int BK, int WM, int WN, int WK, int Stages,
           bool S2, bool Overlap, bool Aligned, bool Packed, typename Tag,
-          typename Out, int Cache, bool NonPersistent>
+          typename Out, int Cache, bool NonPersistent, bool AMajorM = false, bool BMajorN = false>
 using BF16StreamBias = kernel::BiasTilePipeline<
-    BF16RowBias<BM, BN, BK, WM, WN, WK, Stages, S2, Overlap, Aligned, Packed, Tag, Out, Cache, NonPersistent>,
+    BF16RowBias<BM, BN, BK, WM, WN, WK, Stages, S2, Overlap, Aligned, Packed, Tag, Out, Cache, NonPersistent,
+                AMajorM, BMajorN>,
     BM, BN, BK, Stages>;
 
 }  // namespace deep_gemm

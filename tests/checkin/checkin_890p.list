@@ -21,6 +21,12 @@ V41fWvOProj,data_type:fp8,m:2049
 
 # ============ DenseGemm ============
 DenseFused,data_type:bf16,variant:dense_bf16_bias,m:1,n:1024,k:1024
+DenseFused,data_type:bf16,variant:add_norm,m:17,n:1024,k:2816
+DenseFused,data_type:bf16,variant:bias_add_norm,m:17,n:1024,k:1024
+DenseFused,data_type:bf16,variant:swiglu,m:17,n:5632,k:1024
+DenseFused,data_type:fp8,variant:dense_fp8_bias,m:17,n:80,k:256,channelwise:0,fp32_out:0
+DenseFused,data_type:bf16,variant:segmented_k256_blockwise,m:17,n:144,k:256
+DenseFused,data_type:bf16,variant:segmented_k256_channelwise,m:129,n:11520,k:256
 
 # --- DenseGemm / BF16xFP32 representative cases ---
 # Decode, prefill, a small aligned GEMM, and explicit config with both output types.
@@ -223,6 +229,13 @@ DenseGemm,data_type:w4a8_nvfp4,m:17,n:192,k:160,execution:dequantize
 DenseGemm,data_type:bf16,m:259,n:264,k:288,device:m890p,accumulate:separate,pattern:rounding,graph_replays:3
 DenseGemm,data_type:bf16,m:259,n:264,k:288,device:m890p,accumulate:alias,pattern:rounding,repeats:20
 DenseGemm,data_type:bf16,m:259,n:263,k:288,device:m890p,accumulate:separate,pattern:rounding,c_broadcast:1,offset_d:1
+DenseGemm,data_type:bf16,m:259,n:263,k:288,device:m890p,accumulate:bias,pattern:rounding,offset_d:1
+DenseGemm,data_type:bf16,layout:nn,m:37,n:264,k:288,device:m890p,accumulate:bias,pattern:rounding,graph_replays:3
+DenseGemm,data_type:bf16_bf16_fp32,layout:tn,m:37,n:264,k:73,device:m890p,accumulate:bias,pattern:rounding,offset_d:1
+DenseGemm,data_type:bf16,layout:tt,m:37,n:137,k:73,device:m890p,accumulate:bias,pattern:rounding
+DenseGemm,data_type:bf16,m:4,n:4608,k:4096,device:m890p,accumulate:bias,pattern:rounding
+DenseGemm,data_type:bf16,m:2,n:1152,k:1024,device:m890p,accumulate:bias,pattern:rounding
+DenseGemm,data_type:bf16,m:3,n:8,k:0,device:m890p,accumulate:bias
 DenseGemm,data_type:bf16,m:3,n:8,k:0,device:m890p,accumulate:separate
 DenseGemm,data_type:bf16,m:3,n:8,k:0,device:m890p,accumulate:alias
 DenseGemm,data_type:bf16,m:3328,n:3072,k:4096,device:m890p,accumulate:alias,pattern:pipeline,repeats:20,graph_replays:3
@@ -271,6 +284,9 @@ DenseGemm,data_type:bf16,m:259,n:264,k:288,device:m890p,accumulate:alias
 DenseGemm,data_type:bf16_bf16_fp32,m:259,n:264,k:288,device:m890p,accumulate:separate,pattern:rounding,check_contract:1,graph_replays:3
 DenseGemm,data_type:bf16_bf16_fp32,m:259,n:264,k:288,device:m890p,accumulate:alias,pattern:rounding,repeats:20
 DenseGemm,data_type:bf16_bf16_fp32,m:259,n:263,k:288,device:m890p,accumulate:separate,pattern:rounding,c_broadcast:1,offset_d:1
+DenseGemm,data_type:bf16_bf16_fp32,m:259,n:263,k:288,device:m890p,accumulate:bias,pattern:rounding,offset_d:1,check_contract:1
+DenseGemm,data_type:bf16_bf16_fp32,m:259,n:263,k:288,device:m890p,accumulate:bias,num_sms:4,pattern:rounding
+DenseGemm,data_type:bf16_bf16_fp32,m:4,n:4608,k:4096,device:m890p,accumulate:bias,pattern:rounding
 DenseGemm,data_type:bf16_bf16_fp32,m:3,n:8,k:0,device:m890p,accumulate:separate
 DenseGemm,data_type:bf16_bf16_fp32,m:3,n:8,k:0,device:m890p,accumulate:alias
 DenseGemm,data_type:bf16_bf16_fp32,m:3328,n:3072,k:4096,device:m890p,accumulate:alias,pattern:pipeline,repeats:20,graph_replays:3
@@ -523,20 +539,29 @@ GroupedContiguous,data_type:bf16,groups:3,m:146,n:137,k:64,distribution:[17,0,12
 GroupedContiguous,data_type:bf16,groups:3,m:146,n:136,k:72,distribution:[17,0,129],bf16_regression:layout,b_layout:mn_major,c_offset:1,accumulation_modes:["overwrite","separate","alias"]
 GroupedContiguous,data_type:bf16,groups:3,m:146,n:136,k:72,distribution:[17,0,129],bf16_regression:layout,b_layout:mn_major,use_psum_layout:1,accumulation_modes:["overwrite","separate","alias"]
 
+# NN reads contiguous [G, K, N] weights directly for both grouped layouts.
+GroupedContiguous,data_type:bf16,groups:3,m:146,n:136,k:72,distribution:[17,0,129],bf16_regression:layout,layout:nn,accumulation_modes:["overwrite","separate","alias"]
+GroupedContiguous,data_type:bf16,groups:3,m:146,n:136,k:72,distribution:[17,0,129],bf16_regression:layout,layout:nn,use_psum_layout:1,accumulation_modes:["overwrite","separate","alias"]
+
 # Independent A/D capacities and Graph replay with dynamic prefix sums.
 GroupedContiguous,data_type:bf16,groups:2,m:392,n:136,k:72,distribution:[256,136],bf16_regression:layout,a_rows:400,d_rows:408,configs:[1,256,256,64,64,64,3],graph_ends:[[128,136],[0,0],[256,392]]
 GroupedContiguous,data_type:bf16,groups:2,m:392,n:136,k:72,distribution:[256,136],bf16_regression:layout,a_rows:408,d_rows:400,configs:[1,256,256,64,64,64,3]
+GroupedContiguous,data_type:bf16,groups:2,m:392,n:136,k:72,distribution:[256,136],bf16_regression:layout,layout:nn,a_rows:400,d_rows:408,graph_ends:[[128,136],[0,0],[256,392]]
+GroupedContiguous,data_type:bf16,groups:2,m:392,n:136,k:72,distribution:[256,136],bf16_regression:layout,layout:nn,a_rows:408,d_rows:400
 
 # Odd N no-C writeback must preserve the spare output row.
 GroupedContiguous,data_type:bf16,groups:1,m:1,n:137,k:64,distribution:[1],bf16_regression:layout,a_rows:2,d_rows:2,accumulate:none
+GroupedContiguous,data_type:bf16,groups:1,m:1,n:137,k:64,distribution:[1],bf16_regression:layout,layout:nn,a_rows:2,d_rows:2,accumulate:none
 
 # All-padding no-C tile and wide tile spanning experts with C.
 GroupedContiguous,data_type:bf16,groups:1,m:256,n:256,k:64,distribution:[128],bf16_regression:layout,a_rows:384,d_rows:400,leading_padding:128,configs:[1,128,128,64,32,32,3]
+GroupedContiguous,data_type:bf16,groups:1,m:256,n:256,k:64,distribution:[128],bf16_regression:layout,layout:nn,a_rows:384,d_rows:400,leading_padding:128,configs:[1,128,128,64,32,32,3]
 GroupedContiguous,data_type:bf16,groups:2,m:319,n:256,k:192,distribution:[128,63],bf16_regression:layout,a_rows:319,d_rows:319,leading_padding:128,configs:[1,256,256,64,64,64,3],accumulate:alias
 
 # API compatibility and prefix sums exceeding either buffer's capacity.
 GroupedContiguous,data_type:bf16,groups:1,m:128,n:128,k:64,distribution:[128],bf16_regression:accumulation,regression_part:interface,configs:[1,128,128,64,32,32,3]
 GroupedContiguous,data_type:bf16,groups:3,m:5,n:136,k:72,distribution:[0,3,2],bf16_regression:accumulation,regression_part:invalid_ends
+GroupedContiguous,data_type:bf16,groups:3,m:5,n:136,k:72,distribution:[0,3,2],bf16_regression:accumulation,regression_part:invalid_ends,layout:nn
 
 # --- GroupedContiguous / int8 ---
 GroupedContiguous,data_type:int8,groups:4,m:128,n:512,k:1024,distribution:uniform
@@ -693,18 +718,25 @@ MqaAvgLogits,data_type:fp4,seq_len_q:1025,seq_len_kv:2049,num_heads:8,head_dim:1
 # ============ PagedMqaAvgLogits ============
 
 # --- PagedMqaAvgLogits / fp8 ---
+AttentionRegression,data_type:fp8,case:unscaled_fp8_paged_avg
+PagedMqaAvgLogits,data_type:fp8,batch_size:6,next_n:5,num_heads:4,head_dim:128,distribution:[15,16,17,63,64,65],page_kv:16,unscaled_kv:1,max_context_len:128,logits_dtype:fp32
+PagedMqaAvgLogits,data_type:fp8,batch_size:6,next_n:1,num_heads:4,head_dim:64,distribution:[15,16,17,63,64,65],page_kv:16,max_context_len:128,logits_dtype:bf16
+PagedMqaAvgLogits,data_type:fp8,batch_size:6,next_n:4,num_heads:4,head_dim:128,distribution:[15,16,17,63,64,65],page_kv:64,unscaled_kv:1,max_context_len:128,logits_dtype:bf16
 PagedMqaAvgLogits,data_type:fp8,batch_size:4,next_n:1,num_heads:4,head_dim:64,distribution:[0,1,127,512],page_kv:64,max_context_len:1024,logits_dtype:bf16
 PagedMqaAvgLogits,data_type:fp8,batch_size:8,next_n:5,num_heads:4,head_dim:128,avg_context_len:1024,logits_dtype:bf16,page_kv:128
 PagedMqaAvgLogits,data_type:fp8,batch_size:4,next_n:1,num_heads:4,head_dim:128,distribution:[0,1,127,1024],page_kv:32,logits_dtype:fp32
 
 # --- PagedMqaAvgLogits / fp4 ---
 # Both Q layouts/dtypes, page sizes, empty contexts, page tails and request switches.
+PagedMqaAvgLogits,data_type:fp4,batch_size:8,next_n:1,num_heads:4,head_dim:128,page_kv:16,logits_dtype:bf16,context_pattern:[0,1,15,16,17,33,49,65],max_context_len:80
+PagedMqaAvgLogits,data_type:fp4,batch_size:8,next_n:5,num_heads:4,head_dim:128,page_kv:16,logits_dtype:bf16,context_pattern:[0,1,15,16,17,33,49,65],max_context_len:80
 PagedMqaAvgLogits,data_type:fp4,batch_size:1249,next_n:1,num_heads:4,head_dim:128,context_pattern:[17],page_kv:32,max_context_len:128,logits_dtype:bf16
 PagedMqaAvgLogits,data_type:fp4,batch_size:7,next_n:4,num_heads:4,head_dim:128,distribution:[513,1,65,0,63,131,64],page_kv:64,max_context_len:1024,logits_dtype:bf16
 PagedMqaAvgLogits,data_type:fp4,batch_size:1249,next_n:5,num_heads:4,head_dim:128,context_pattern:[17,0,1,63,64,65,129,257,513],page_kv:64,max_context_len:1024,logits_dtype:bf16
 PagedMqaAvgLogits,data_type:fp4,batch_size:1,next_n:6,num_heads:4,head_dim:128,distribution:[129],page_kv:128,max_context_len:256,logits_dtype:bf16
 
 # --- PagedMqaAvgLogits / fp4 H8 ---
+PagedMqaAvgLogits,data_type:fp4,batch_size:8,next_n:6,num_heads:8,head_dim:128,page_kv:16,logits_dtype:bf16,context_pattern:[0,1,15,16,17,33,49,65],max_context_len:80
 # next_n 1/3/5 cover each pair, partial Q tiles, page boundaries and request switches.
 PagedMqaAvgLogits,data_type:fp4,batch_size:1249,next_n:1,num_heads:8,head_dim:128,page_kv:32,logits_dtype:bf16,context_pattern:[0,1,63,31,32,33,65],max_context_len:96
 PagedMqaAvgLogits,data_type:fp4,batch_size:7,next_n:3,num_heads:8,head_dim:128,page_kv:192,logits_dtype:bf16,context_pattern:[0,1,63,191,192,193,385],max_context_len:576

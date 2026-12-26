@@ -15,11 +15,13 @@ template <typename ElementQK, typename ElementAcc, typename ElementLogits, typen
           uint32_t kNumQStages, uint32_t kNumKVStages,
           bool SPLIT_MBLOCK = false,
           uint32_t kScaleMode = deep_gemm::kScaleModeWeights,
-          bool kDirectScale = false, bool kGrouped = false, typename TableOffset = uint32_t>
+          bool kDirectScale = false, bool kGrouped = false, bool kHasKVScale = true, typename TableOffset = uint32_t>
 class PPU0010_PagedMqaLogits {
 public:
-    static_assert(PAGE_KV == 32 || (PAGE_KV > 0 && PAGE_KV % BLOCK_KV == 0),
-                  "KV page must be 32 rows or a positive multiple of the compute tile");
+  static constexpr bool kIsFP8Avg = kNumHeads == 4 && cute::is_same_v<ElementQK, cutlass::float_e4m3_t> && kScaleMode == deep_gemm::kScaleModeUnity;
+  static_assert(kHasKVScale || kIsFP8Avg, "Only FP8 AVG supports unscaled K");
+  static_assert(PAGE_KV == 16 || PAGE_KV == 32 || (PAGE_KV > 0 && PAGE_KV % BLOCK_KV == 0),
+                "KV page must be 16, 32 or a positive multiple of the compute tile");
   static_assert(not SPLIT_MBLOCK, "SPLIT_MBLOCK is only supported for FP4");
   // Avg variant (kScaleMode = kScaleModeUnity): no per-head weights,
   // logits = sum_h(relu(qk)) * k_scale / sqrt(kHeadDim)
@@ -78,7 +80,7 @@ public:
   static constexpr bool WarpInterleaving = (MaxThreadsPerBlock == 512);
   static_assert(!(WarpInterleaving && kNumQStages == 1), "warp-interleave does not support stage_q = 1");
 
-  // Match each page32 transfer's swizzle.
+  // Match each physical page transfer's swizzle.
   static constexpr int kKVSmemRows = PAGE_KV < BLOCK_KV ? PAGE_KV : BLOCK_KV;
   // A stage spans the complete compute tile, even when AIU copies one smaller
   // page at a time. The page-sized default advances ldmatrix into the wrong
@@ -379,15 +381,16 @@ public:
             const uint32_t row_in_page = token % PAGE_KV;
             auto kv_offset = __ldg(params.block_table + table_row_offset(q_idx) + token / PAGE_KV);
             tAgA.data() = tKgK.data() + kv_offset * params.kv_cache_stride_bytes + static_cast<uint64_t>(row_in_page) * BLOCK_K;
-            tSFAgSFA.data() = tSFKgSFK.data() + kv_offset * params.kv_cache_stride_bytes / 4 + row_in_page;
             // Split the value/scale AIU copies across warps 0/1 only when the group
             // has >= 2 warps; otherwise warp 0 issues both (as fp4's SPLIT_AIU)
             constexpr bool SPLIT_AIU = (WarpOnGroup >= 2);
-            if constexpr (kDirectScale)
+            if constexpr (kDirectScale || !kHasKVScale) {
                 copy_aiu(gmem_tiled_copy_A, tAgA(_,_,_,0), tAsA(_,_,_,smem_pipe_write_kv), local_warp_idx);
-            else
+            } else {
+                tSFAgSFA.data() = tSFKgSFK.data() + kv_offset * params.kv_cache_stride_bytes / 4 + row_in_page;
                 copy_aiu<SPLIT_AIU>(gmem_tiled_copy_A, tAgA(_,_,_,0), tAsA(_,_,_,smem_pipe_write_kv),
                     gmem_tiled_copy_SFA, tSFAgSFA(_,_,_,0), tSFAsSFA(_,_,_,smem_pipe_write_kv), local_warp_idx);
+            }
             if (thread_print) {
                 printf("  copy_k q_idx = %d, kv_idx = %d, kv_offset = %d, wg = %d, stage = %d\n", q_idx, kv_idx, kv_offset, warp_group_idx, smem_pipe_write_kv);
             }
@@ -421,6 +424,8 @@ public:
                         ChunkKVCopy::copy(dst_k, src, kv_desc, k, 0, 0);
                     }
                 }
+                if constexpr (!kHasKVScale)
+                    continue;
                 cute::AiuDesc sf_desc;
                 sf_desc.template init<float, false, 1, kCopyRows>(
                     nullptr, 1, kCopyRows, Stride<Int<kCopyRows>, _1>{});
@@ -557,6 +562,7 @@ public:
                 if (key < query_length)
                     query_logits[key] = value * scale_kv_array[m];
             } else if constexpr (kWq4 && kScaleMode == deep_gemm::kScaleModeUnity) {
+                const float scale = kHasKVScale ? scale_kv_array[m] : kInvSqrtHeadDim;
                 // 4-head avg epilogue, parity split as the non-paged kernel: each lane
                 // stores its own parity's kv row; the token guard skips pad tokens
                 static constexpr int kQPerLane = 2;
@@ -572,7 +578,7 @@ public:
                         const uint32_t token = warp_q_idx * WARP_Q + 2 * t + lane_in_quad / 2;
                         if (token < kNextN) {
                             auto kv_offset = (q_idx * kNextN + token) * params.logits_stride + kv_idx * BLOCK_KV;
-                            params.logits[kv_offset + warp_offset + mma_offset + v_offset_mine] = total * scale_kv_array[m];
+                            params.logits[kv_offset + warp_offset + mma_offset + v_offset_mine] = total * scale;
                         }
                     } else {
                         // BF16: cvt relu-packs the two rows of one head (lo = v_0,
@@ -589,7 +595,7 @@ public:
                         if (token < kNextN) {
                             auto kv_offset = (q_idx * kNextN + token) * params.logits_stride + kv_idx * BLOCK_KV;
                             params.logits[kv_offset + warp_offset + mma_offset + v_offset_mine] =
-                                __hmul(total, (__ppu_bfloat16)scale_kv_array[m]);
+                                __hmul(total, (__ppu_bfloat16)scale);
                         }
                     }
                 }
@@ -701,7 +707,8 @@ public:
 
         deep_gemm::warp_interleave_arrive<WarpInterleaving>(warp_group_id, MaxThreadsPerBlock);
 
-        load_kv_scale_s2r();
+        if constexpr (kHasKVScale)
+            load_kv_scale_s2r();
         epilogue(q_idx, actual_kv);
 
         cp_async_wait<kNumKVStages - 2>();

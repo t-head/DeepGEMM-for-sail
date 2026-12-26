@@ -18,9 +18,9 @@ namespace deep_gemm::attention {
 // across the 32-row cubes assembled from page32. Reject this layout until
 // actlize provides a validated cross-cube copy implementation.
 static void check_paged_mqa_page_size(int page_kv) {
-    // A 64-row compute tile must fit within a page; page32 uses two copies.
-    TORCH_CHECK(page_kv == 32 or (page_kv > 0 and page_kv % 64 == 0),
-                "page_kv must be 32 or a positive multiple of 64");
+    // A 64-row compute tile must fit within a page; page32 uses two copies; page16 uses four copies.
+    TORCH_CHECK(page_kv == 16 or page_kv == 32 or (page_kv > 0 and page_kv % 64 == 0),
+                "page_kv must be 16, 32 or a positive multiple of 64");
     TORCH_CHECK(page_kv != 32 or get_ppu_arch() != AC_PPU0010,
                 "page_kv=32 is unsupported on 810E due to an actlize TSM cross-cube addressing issue; use a positive multiple of 64");
 }
@@ -230,7 +230,8 @@ static torch::Tensor mqa_logits_common(const torch::Tensor& q, const torch::Tens
 //                                  where head_dim_packed = original_head_dim / 2 = 64
 //   fused_kv_cache: FP8/INT8: uint8 [num_kv_blocks, page_kv, 1, head_dim + 4]
 //                   FP4:      uint8 [num_kv_blocks, page_kv, 1, head_dim_packed + 4]
-//                   Each quantized page stores all rows' values first, then all rows' scales:
+//                   FP8 AVG:  float8_e4m3fn [num_kv_blocks, page_kv, 1, head_dim] (unscaled)
+//                   Each scaled page stores all rows' values first, then all rows' scales:
 //                     [page_kv * value_bytes][page_kv * 4 scale bytes].
 //                   FP8/INT8 scales are float32; FP4 scales are packed UE8M0 (int32).
 //                   The shape above is a storage view, not an interleaved per-row layout.
@@ -290,7 +291,12 @@ static torch::Tensor paged_mqa_logits_common(const torch::Tensor& q, const torch
     DG_HOST_ASSERT(fused_kv_cache.stride(1) == kv_last_dim);
     DG_HOST_ASSERT(fused_kv_cache.stride(2) == kv_last_dim);
     DG_HOST_ASSERT(fused_kv_cache.stride(3) == 1);
-    if (is_fp4) {
+    if (fused_kv_cache.scalar_type() == torch::kFloat8_e4m3fn) {
+        TORCH_CHECK(not is_fp4 and is_avg and qk_dtype == torch::kFloat8_e4m3fn and kv_last_dim == head_dim,
+                    "unscaled E4M3 cache requires FP8 AVG and shape [pages, page_kv, 1, head_dim]");
+        TORCH_CHECK(fused_kv_cache.device() == q.device(), "KV cache must be on the same device as q");
+        DG_HOST_ASSERT(fused_kv_cache.stride(0) % 4 == 0);
+    } else if (is_fp4) {
         DG_HOST_ASSERT(head_dim == 64);
         DG_HOST_ASSERT(kv_last_dim - head_dim == 4);
         DG_HOST_ASSERT(qk_dtype == torch::kInt8);

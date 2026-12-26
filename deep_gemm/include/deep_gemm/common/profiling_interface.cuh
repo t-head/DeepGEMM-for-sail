@@ -456,7 +456,7 @@ void distribution() {
     outDist << "[" ;
 
     // Check if this is for paged_mqa_logits (using batch_size and context_lens)
-    if (is_paged_mqa_logits()) {
+    if (is_paged_mqa_logits() || op_name_ == "PagedMqaAvgLogits") {
         // For paged_mqa_logits, batch_size is stored in group_ and context_lens in grouped_layout_
         int batch_size = group_;
         int sum_context_len = 0;

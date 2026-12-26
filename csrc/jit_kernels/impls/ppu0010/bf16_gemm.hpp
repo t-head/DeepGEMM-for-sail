@@ -2,7 +2,7 @@
 
 #include <torch/python.h>
 #include <ATen/TensorSubclassLikeUtils.h>
-#include <c10/core/InferenceMode.h>
+#include <c10/core/GradMode.h>
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -561,6 +561,7 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
             use_packed_store ? "true" : "false",
             info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
             info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
+                             : kRowBias ? fmt::format(", {}, {}", info.layout.a_m_major, info.layout.b_n_major)
                              : fmt::format(", {}, {}, {}, {}", WithC, WithC && info.prefetch_c_in_prologue,
                                            info.layout.a_m_major, info.layout.b_n_major),
             kRowBias ? ", const deep_gemm::Kernel::ElementOutput* bias" : "",
@@ -1626,15 +1627,15 @@ static void record_bf16_output_write(const torch::Tensor& d) {
 }
 
 // Raw stores bypass ATen's autograd and tensor subclass dispatch.
-static bool needs_aten_epilogue(const torch::Tensor& d, const std::optional<torch::Tensor>& c) {
-    const auto needs_aten = [](const torch::Tensor& t) {
-        return at::isTensorSubclassLike(t) || t.requires_grad() || t._fw_grad(0).defined();
+static bool needs_aten_epilogue(const torch::Tensor& d, const std::optional<torch::Tensor>& c, bool row_bias) {
+    const auto needs_aten = [](const torch::Tensor& t, bool check_reverse_grad = true) {
+        return at::isTensorSubclassLike(t) || (check_reverse_grad && t.requires_grad()) || t._fw_grad(0).defined();
     };
-    return needs_aten(d) || (c && needs_aten(*c));
+    return needs_aten(d) || (c && needs_aten(*c, !row_bias || c10::GradMode::is_enabled()));
 }
 
 static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional<torch::Tensor>& c,
-                                       const torch::Tensor& d) {
+                                       const torch::Tensor& d, bool row_bias) {
     const int sms = device_runtime->get_num_simt_sms();
     const auto prop = device_runtime->get_prop();
     const bool limited = sms < prop->multiProcessorCount;
@@ -1642,7 +1643,6 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
     // Large unrestricted outputs retain ATen's vectorized memory path.
     const int64_t fusionLimit = d.scalar_type() == torch::kBFloat16 ? 1 << 20 : 1 << 16;
     const bool fuseSmallOutput = product && is_810e_device() && d.numel() <= fusionLimit;
-    const bool row_bias = c && is_ppu1v5_device() && bf16_bias::is_row_bias(*c, d);
     if (!row_bias && !limited && !fuseSmallOutput) return false;
     const int threads = std::min(256, prop->maxThreadsPerBlock);
     const int blocks = int(std::min<int64_t>(limited ? sms : prop->maxGridSize[0],
@@ -1662,8 +1662,8 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
 }
 
 static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::Tensor>& c) {
-    if (c && c->data_ptr() == d.data_ptr()) return;
-    if ((needs_aten_epilogue(d, c) || !bf16_gemm_bounded_epilogue(nullptr, c, d)) && !is_compile_only())
+    const bool row_bias = c && is_ppu1v5_device() && bf16_bias::is_row_bias(*c, d);
+    if ((needs_aten_epilogue(d, c, row_bias) || !bf16_gemm_bounded_epilogue(nullptr, c, d, row_bias)) && !is_compile_only())
         c ? d.copy_(*c) : d.zero_();
 }
 
@@ -1732,8 +1732,7 @@ static bool can_fuse_c(const torch::Tensor& a, const torch::Tensor& b,
         reinterpret_cast<uintptr_t>(c.data_ptr()) % pair_bytes ||
         reinterpret_cast<uintptr_t>(d.data_ptr()) % pair_bytes)
         return false;
-    return !at::areAnyTensorSubclassLike({a, b}) && !d.is_view() &&
-           (!d.is_inference() || c10::InferenceMode::is_enabled());
+    return !at::areAnyTensorSubclassLike({a, b}) && !d.is_view();
 }
 
 static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
@@ -1760,11 +1759,11 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
                         "BF16 tile exceeds device resources");
         }
     }
-    const bool has_row_bias = ppu1v5 && layout.nt() && c && bf16_bias::is_row_bias(*c, d);
+    const bool has_row_bias = ppu1v5 && c && bf16_bias::is_row_bias(*c, d);
     // Record the original output and C even when accumulation needs an FP32 temporary.
     auto guard = [&] {
         if (!ppu1v5 || !profiling_enabled() || is_compile_only()) return HgtxRangeGuard{};
-        if (has_row_bias) return bf16_bias::profile(d, *c, m, n, k, configs.has_value());
+        if (has_row_bias) return bf16_bias::profile(d, m, n, k, configs.has_value(), layout);
         DgProfParam params;
         params.set_params(GemmType::Normal, false, d.scalar_type() == torch::kFloat ? "bf16_bf16_fp32" : "bf16",
                           1, m, n, k, 0, nullptr, current_stream());
@@ -1781,13 +1780,13 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
                         "BF16 dense explicit/LUT configs require vector-aligned output");
     }
     if (c) {
-        const bool use_aten = needs_aten_epilogue(d, c);
+        const bool use_aten = needs_aten_epilogue(d, c, has_row_bias);
         if (has_row_bias && !use_aten) {
             bf16_bias::launch<BF16GemmEpilogueRuntime,
                               bf16_gemm_impl<float, Bf16GemmVariant::kSplitKPartial>,
                               bf16_gemm_impl<float, Bf16GemmVariant::kRowBias>,
                               bf16_gemm_impl<cutlass::bfloat16_t, Bf16GemmVariant::kRowBias>,
-                              bf16_gemm_buffered<true>>(a, b, d, *c, m, n, k, configs);
+                              bf16_gemm_buffered<true>>(a, b, d, *c, m, n, k, configs, layout);
             record_bf16_output_write(d);
             return;
         }
@@ -1807,7 +1806,7 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
             bf16_gemm_impl<float>(a, b, accum, m, n, k, configs, nullptr, layout);
         else
             bf16_gemm(a, b, accum, m, n, k, configs);
-        if ((use_aten || !bf16_gemm_bounded_epilogue(accum.data_ptr<float>(), c, d)) && !is_compile_only()) {
+        if ((use_aten || !bf16_gemm_bounded_epilogue(accum.data_ptr<float>(), c, d, has_row_bias)) && !is_compile_only()) {
             if (!use_aten && is_810e_device()) {
                 // TensorIterator adds in FP32 and casts directly to D, avoiding
                 // a separate copy while retaining vectorized full-budget stores.

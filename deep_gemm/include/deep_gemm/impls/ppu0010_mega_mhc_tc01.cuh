@@ -102,8 +102,8 @@ __device__ __forceinline__ void ppu0010_mega_mhc_tc01_prenorm_device(Args a) {
     }
     const auto coeff=[&](int i) {if constexpr(Chunk==512) return local_coeff[i];else return shared_coeff[i];};
     const auto copy=[&](void* dst,const void* src) {
-        if constexpr(Chunk==512) cute::PPU_CP_ASYNC_CACHEGLOBAL<Pack>::copy(*reinterpret_cast<const Pack*>(src),*reinterpret_cast<Pack*>(dst));
-        else cutlass::arch::cp_async_zfill<16, cutlass::arch::CacheOperation::Global>(dst,src,true);
+        if constexpr(Chunk==512) cute::PPU_CP_ASYNC_CACHEREADONLY<Pack>::copy(*reinterpret_cast<const Pack*>(src),*reinterpret_cast<Pack*>(dst));
+        else cutlass::arch::cp_async_zfill<16, cutlass::arch::CacheOperation::ReadOnly>(dst,src,true);
     };
     const auto load=[&](int base,int stage) {
         #pragma unroll

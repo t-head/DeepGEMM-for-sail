@@ -77,13 +77,13 @@ class V41fProjection {
 
   // ScaleA
   using GmemTiledCopyScaleA = decltype(
-    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
+    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEREADONLY<ScaleCopyAtomWidth>, ElementScale>{},
                     Layout<Shape <Int<CTA_M / ScaleMsPerThread>, _1>>{},
                     Layout<Shape <Int<ScaleMsPerThread>,_1>>{}));
 
   // ScaleB
   using GmemTiledCopyScaleB = decltype(
-    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
+    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEREADONLY<ScaleCopyAtomWidth>, ElementScale>{},
                     Layout<Shape <Int<CTA_N / ScaleNsPerThread>, _1>>{},
                     Layout<Shape <Int<ScaleNsPerThread>,_1>>{}));
 
@@ -399,32 +399,39 @@ CUTLASS_PRAGMA_UNROLL
       }
     };
 
-    for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
-      process_kblock_iterations(k_block);
-    }); // for_each
+    const auto next_k_tile = [&] {
+      for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
+        process_kblock_iterations(k_block);
+      });
+    };
 
-    if constexpr (UnrolledK > 0) {
-      static_assert(UnrolledK % CTA_K == 0);
-      // The first tile has already run. Process the fixed reduction in pairs
-      // and handle the remaining stage at compile time.
-      constexpr int remaining_tiles = UnrolledK / CTA_K - 1;
-      auto next_k_tile = [&] {
-        for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
-          process_kblock_iterations(k_block);
-        });
-      };
+    if constexpr (FixedK == kV41Hidden) {
+      // Match dense FP8's FP32 reduction before normalization and requantization.
+      constexpr int segment_k = 512;
+      static_assert(FixedK % segment_k == 0 && segment_k % CTA_K == 0);
       CUTLASS_PRAGMA_NO_UNROLL
-      for (int i = 0; i < remaining_tiles / 2; ++i)
+      for (int group = 0; group < FixedK / segment_k; ++group) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int tile = 0; tile < segment_k / CTA_K; ++tile)
+          next_k_tile();
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size(mma_acc); ++i)
+          accum(i) += mma_acc(i);
+        clear(mma_acc);
+      }
+      copy(accum, mma_acc);
+    } else if constexpr (UnrolledK > 0) {
+      static_assert(UnrolledK % CTA_K == 0);
+      constexpr int tiles = UnrolledK / CTA_K;
+      CUTLASS_PRAGMA_NO_UNROLL
+      for (int i = 0; i < tiles / 2; ++i)
         for_each(make_int_sequence<2>{}, [&](auto) { next_k_tile(); });
-      if constexpr (remaining_tiles % 2)
+      if constexpr (tiles % 2)
         next_k_tile();
     } else {
       CUTLASS_PRAGMA_NO_UNROLL
-      while (k_tile_count > -(Stages)) {
-        for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
-          process_kblock_iterations(k_block);
-        });
-      }
+      while (k_tile_count > -(Stages))
+        next_k_tile();
     }
 
     // Retire the scale copies before consuming them.

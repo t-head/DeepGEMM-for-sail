@@ -1,7 +1,128 @@
+import json
+import math
+
 import pytest
 import torch
 import deep_gemm as dg
-from dense_gemm_case import check_row_bias
+from dense_gemm_case import check_row_bias, make_bias_inputs
+from utils import gemm_call_with_sms, is_ppu1v5_device
+
+
+def _single_kernel(tmp_path, call):
+    torch.cuda.synchronize()
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        call()
+        torch.cuda.synchronize()
+    trace = tmp_path / "bias_trace.json"
+    prof.export_chrome_trace(str(trace))
+    kernels = [event for event in json.loads(trace.read_text())["traceEvents"] if event.get("cat") == "kernel"]
+    assert len(kernels) == 1, [event["name"] for event in kernels]
+    return kernels[0]
+
+
+@pytest.mark.skipif(not is_ppu1v5_device(), reason="requires M890")
+class TestBiasLaunches:
+    @pytest.mark.parametrize("layout", ["nt", "nn", "tn", "tt"])
+    @pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode])
+    def test_fused_parameter_bias(self, tmp_path, layout, mode):
+        m, n, k = 259, 263, 288
+        a, b = make_bias_inputs(m, n, k, layout)
+        bias = torch.nn.Parameter(a.new_ones((n,)))
+        d = a.new_empty((m * n + 1,))[1:].view(m, n).detach()
+        gemm = getattr(dg, f"bf16_gemm_{layout}")
+        with mode():
+            c = bias.view(1, n)
+            assert c.requires_grad
+            gemm(a, b, d, c=c)
+            kernel = _single_kernel(tmp_path, lambda: gemm(a, b, d, c=c))
+        assert "_bias" in kernel["name"], kernel["name"]
+
+    @pytest.mark.parametrize("layout", ["nn", "tn", "tt"])
+    @pytest.mark.parametrize("m,n,k", [(1, 97, 128), (97, 1, 128), (2, 97, 128),
+                                       (0, 97, 128), (3, 0, 128), (3, 97, 0)])
+    def test_transposed_bias_boundaries(self, layout, m, n, k):
+        # A singleton axis can make a packed transpose contiguous again.
+        gemm = getattr(dg, f"bf16_gemm_{layout}")
+        a, b = make_bias_inputs(m, n, k, layout)
+        a.fill_(1)
+        b.fill_(1)
+        bias = torch.arange(1, n + 1, device=a.device, dtype=a.dtype).view(1, n)
+        original = bias.clone()
+        d = a.new_full((m, n), -1.)
+        version = d._version
+        gemm(a, b, d, c=bias)
+        assert torch.equal(d, (original + k).expand_as(d))
+        assert torch.equal(bias, original)
+        assert d._version == version + int(m > 0 and n > 0)
+        if m == 1:
+            # Same shape as bias, but exact C=D must accumulate in place.
+            gemm(a, b, d, c=d)
+            assert torch.equal(d, (original + k) + k)
+
+    @pytest.mark.parametrize("layout", ["nt", "nn", "tn", "tt"])
+    @torch.no_grad()
+    def test_inference_output_write_guard(self, layout):
+        m, n, k = 259, 263, 288
+        gemm = getattr(dg, f"bf16_gemm_{layout}")
+        a, b = make_bias_inputs(m, n, k, layout)
+        c = torch.nn.Parameter(a.new_ones((n,))).view(1, n)
+        expected = a.new_full((m, n), -3.)
+        with torch.inference_mode():
+            d = expected.clone()
+            negative_alias = torch._neg_view(d)
+        a0, b0 = make_bias_inputs(m, n, 0, layout)
+        for budget in (0, 4):
+            for lhs, rhs in ((a, b), (a0, b0)):
+                with pytest.raises(RuntimeError, match="inference tensor"):
+                    gemm_call_with_sms({"num_sms": budget}, lambda: gemm(lhs, rhs, d, c=c))
+                torch.testing.assert_close(d, expected, atol=0, rtol=0)
+        gemm(a0, b0, d, c=d)
+        gemm(a[:, :0] if layout[0] == "t" else a[:0], b, d[:0], c=c)
+        with pytest.raises(RuntimeError, match="inference tensor"):
+            gemm(a0, b0, d, c=negative_alias)
+        previous = dg.get_compile_mode()
+        try:
+            dg.set_compile_mode(1)
+            gemm(a, b, d, c=c)
+        finally:
+            dg.set_compile_mode(previous)
+        torch.testing.assert_close(d, expected, atol=0, rtol=0)
+
+    @torch.no_grad()
+    def test_empty_k_cu_limit(self, tmp_path):
+        m, n = 259, 263
+        a, b = make_bias_inputs(m, n, 0, "nt")
+        c = torch.nn.Parameter(a.new_ones((n,))).view(1, n)
+        d = a.new_empty((m * n + 1,))[1:].view(m, n).detach()
+
+        def launch():
+            gemm_call_with_sms({"num_sms": 4}, lambda: dg.bf16_gemm_nt(a, b, d, c=c))
+
+        launch()
+        d.fill_(-3.)
+        kernel = _single_kernel(tmp_path, launch)
+        assert 0 < math.prod(kernel["args"]["grid"]) <= 4, kernel
+        torch.testing.assert_close(d, c.expand_as(d), atol=0, rtol=0)
+
+    def test_expanded_bias_replay(self):
+        import os
+        import re
+        import subprocess
+        import sys
+
+        # Profiling is enabled at process startup. Capture a single expanded-C call.
+        runner = os.path.join(os.path.dirname(__file__), "run_deep_gemm.py")
+        cmd = [sys.executable, runner, "--require_supported", "--format"]
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+        case = "DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:37,n:137,k:73,accumulate:separate,c_broadcast:1"
+        log = subprocess.check_output([*cmd, case, "--disable_acc"], text=True, env=dict(env, PPU_LIB_SHOW_PARAMS="1"))
+        records = re.findall(r"\[DeepGemm\] --format=(DenseFused,.*)", log)
+        assert len(records) == 1, log
+        record = records[0]
+        assert "variant:dense_bf16_bias" in record and "layout:nn" in record and "fp32_out:1" in record
+        log = subprocess.check_output([*cmd, record, "--benchmark"], text=True, env=env)
+        for beta in (0, 1):
+            assert f"beta={beta}, accumulate=bias: median=" in log, log
 
 
 @pytest.mark.parametrize("m", [1, 17])
@@ -117,17 +238,11 @@ def test_nt_rejects_nonpacked_inputs(operand, with_bias):
 
 
 @pytest.mark.parametrize("layout", ["nn", "tn", "tt"])
-def test_row_bias_requires_nt(layout):
-    """Checks that the selected non-NT BF16 layout rejects a row bias.
-
-    Args:
-        layout: Transpose suffix of the BF16 entry point under test.
-    """
-    a = torch.empty(8, 8, device="cuda", dtype=torch.bfloat16)
-    b = torch.empty_like(a)
-    out = torch.empty_like(a)
-    with pytest.raises(RuntimeError, match="row bias requires the NT entry point"):
-        getattr(dg, f"bf16_gemm_{layout}")(a, b, out, c=out.new_empty((1, 8)))
+@pytest.mark.parametrize("m,n,k,fp32", [(37, 137, 73, False), (37, 137, 73, True),
+                                        (192, 256, 1024, False), (2113, 2304, 1088, False)])
+def test_transposed_row_bias(layout, m, n, k, fp32):
+    """Cover scalar tails, single-wave bias preload and a multi-tile ring."""
+    check_row_bias(m, n, k, fp32, layout=layout)
 
 
 VIT_WEIGHT_ROWS = (1024, 3072)

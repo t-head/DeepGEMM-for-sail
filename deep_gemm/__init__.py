@@ -42,6 +42,10 @@ from .gemm_comm import (
     get_workspace_for_gemm_reduce_scatter,
     fp8_gemm_nt_reduce_scatter,
     bf16_gemm_nt_reduce_scatter,
+    GemmAllGatherWorkspace,
+    get_workspace_for_all_gather_gemm,
+    fp8_all_gather_gemm_nt,
+    bf16_all_gather_gemm_nt,
 )
 
 # acblasLt GEMMs
@@ -61,6 +65,7 @@ from ._C import (
     k_grouped_bf16_gemm_tn_contiguous,
     k_grouped_bf16_gemm_tn_nopad,
     m_grouped_bf16_gemm_nt_contiguous,
+    m_grouped_bf16_gemm_nn_contiguous,
     m_grouped_bf16_gemm_nt_masked,
     m_grouped_bf16_gemm_nt_nopad,
     m_grouped_bf16_gemm_nt_fused,
@@ -170,7 +175,6 @@ _C.init(
 
 #     # M-grouped NN
 #     m_grouped_fp8_gemm_nn_contiguous,
-#     m_grouped_bf16_gemm_nn_contiguous,
 # )
 
 def unimplemented(*args, **kwargs):
