@@ -461,6 +461,14 @@ int int8_checks() {
          constrain_fp8_promotion_config(shallow, 7168, 120, 78 * 320 - 16) != shallow ||
          constrain_fp8_promotion_config(shallow, 4096, 120, 78 * 320 - 16, 39) != shallow))
         throw std::runtime_error("FP8 promotion wave guard mismatch");
+    if (!prefer_tall_fp8_tile(256, 49152, 7168, 39) ||
+        !prefer_tall_fp8_tile(1024, 8192, 8192, 39) ||
+        prefer_tall_fp8_tile(1024, 8208, 8192, 39) ||
+        prefer_tall_fp8_tile(513, 7168, 6144, 39) ||
+        prefer_tall_fp8_tile(256, 2048, 7168, 39) ||
+        prefer_tall_fp8_tile(1024, 7168, 6272, 39) ||
+        prefer_tall_fp8_tile(1024, 7168, 4096, 39))
+        throw std::runtime_error("Dense FP8 tall tile guard mismatch");
     const auto promoted = Runtime::generate_impl(args);
     if (promoted.find("Fp8ChannelwiseMainloop") == std::string::npos ||
         promoted.find("gemm_comm") != std::string::npos)

@@ -784,8 +784,15 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
                                        const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                        const torch::Tensor& out, int m, int n, int k,
                                        const WorkConfigTuple& selected_config, Launch launch = nullptr,
-                                       bool allow_prefetch = false) {
+                                       bool allow_dense_opt = false) {
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
+    const bool tall_tile = allow_dense_opt && !dense_s2_opt && block_m == 128 && block_n == 256 &&
+        block_k == 128 && warp_m == 32 && warp_n == 64 && warp_k == block_k && num_stages == 4 &&
+        prefer_tall_fp8_tile(m, n, k, num_sms_new);
+    if (tall_tile) {
+        std::swap(block_m, block_n);
+        std::swap(warp_m, warp_n);
+    }
     auto SMSIZE = std::get<0>(smem_config);
     // std::cout << "num_sms_new is " << num_sms_new << " block_m is " << block_m << " block_n is " << block_n << "
     // block_k is " << block_k << std::endl; std::cout << " warp_m is " << warp_m << " warp_n is " << warp_n << "
@@ -869,7 +876,8 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
 
         // Require more than two waves to amortize next-tile scheduling.
         const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
-        args.prefetch_next = allow_prefetch && block_k == 128 && warp_k == block_k &&
+        args.prefetch_next = allow_dense_opt && !fp8_dense_needs_promotion(k) &&
+            block_k == 128 && warp_k == block_k &&
             (num_stages == 3 || num_stages == 4) && k % block_k == 0 && k >= num_stages * block_k &&
             n % 16 == 0 && block_m >= 192 && block_n >= 192 &&
             tiles > 2 * num_sms_new;
@@ -989,10 +997,10 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     }
 
     const auto config = a8w8_config(lhs, m, n, k, num_sms, configs, !has_c);
-    const bool allow_prefetch = plain_fp8 && !fp8_dense_needs_promotion(k) &&
+    const bool allow_dense_opt = plain_fp8 &&
         num_sms == device_runtime->get_prop()->multiProcessorCount &&
         !std::getenv("DG_INT8_ADAPTIVE") && !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal);
-    launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config, nullptr, allow_prefetch);
+    launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config, nullptr, allow_dense_opt);
 }
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,

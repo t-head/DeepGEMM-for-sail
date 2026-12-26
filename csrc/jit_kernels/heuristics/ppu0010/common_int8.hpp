@@ -1069,6 +1069,21 @@ namespace deep_gemm {
 // Dense and collective Channelwise GEMMs share this accumulator budget.
 inline constexpr bool fp8_dense_needs_promotion(int k) { return k > 4096; }
 
+// The 128x256 and 256x128 orientations both use 16 warps and 192 KiB.
+// With multiple M tiles the taller layout loses on large streamed B matrices.
+inline bool prefer_tall_fp8_tile(int m, int n, int k, int sms) {
+    if (m <= 160 || !fp8_dense_needs_promotion(k) || k % 512 || n % 16 || sms <= 0)
+        return false;
+    if (m > 256 && int64_t(n) * k > (64LL << 20))
+        return false;
+    auto waves = [&](int bm, int bn) {
+        const int64_t tiles = int64_t(ceil_div(m, bm)) * ceil_div(n, bn);
+        return (tiles + sms - 1) / sms;
+    };
+    const auto current = waves(128, 256);
+    return current > 1 && waves(256, 128) <= current;
+}
+
 // The additional FP32 accumulator makes wide warp tiles spill on PPU0015.
 // Apply only to automatic FP8 selection; caller configs and runtime LUTs win.
 template <typename Config>
