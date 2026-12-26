@@ -162,6 +162,12 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         return balance_waves(pick(64, 128, 128, 32, 32, 3));
     }
 
+    // With four full waves at two CTAs per CU, trim M padding while
+    // keeping a four-stage pipeline and the 512-element promotion interval.
+    if (m <= 96 && !restricted_sm && !tail_safe && n % 16 == 0 &&
+        n >= 4LL * physical_sms * 2 * 128 && k >= 5120 && k % 512 == 0)
+        return m <= 80 ? pick(80, 128, 128, 16, 64, 4) : pick(96, 128, 128, 32, 32, 4);
+
     // Medium-M (64 < M <= 128): short-K shapes where nonpersistent BN=64 beats Cutlass3,
     // plus a tail-safe fallback whenever odd N or 2B-aligned output prevents 32-bit stores.
     if (n >= 4096 && n <= 7168 && k >= 2048 && k <= 3072)
