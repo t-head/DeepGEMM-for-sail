@@ -1304,6 +1304,21 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                             3 * waves(384) <= 2 * waves(bm))
                             bm = 384;
                     }
+                    // Three narrow waves and two 2:1 waves cost the same
+                    // scheduled MMA work. Prefer the smaller padded grid.
+                    if (bm == 256 && bn == 192 && k > m) {
+                        const auto blocks = [&](int h, int w) {
+                            return ceil_div<int64_t>(m, h) * ceil_div<int64_t>(n, w);
+                        };
+                        if (blocks(256, 256) > 2LL * num_sms &&
+                            blocks(256, 192) <= 3LL * num_sms) {
+                            const auto tall = blocks(384, 192), wide = blocks(192, 384);
+                            if (std::min(tall, wide) <= 2LL * num_sms) {
+                                bm = tall <= wide ? 384 : 192;
+                                bn = tall <= wide ? 192 : 384;
+                            }
+                        }
+                    }
                     // In long reductions a 320x192 tile keeps the four-stage
                     // input footprint but removes 1/16 of the MMA work per wave.
                     if (bm == 256 && bn == 256 && k > m) {
