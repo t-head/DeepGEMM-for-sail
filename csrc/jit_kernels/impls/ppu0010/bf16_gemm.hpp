@@ -833,6 +833,18 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             use_memory_policies = memory_policies_enabled();
             if constexpr (Variant == Bf16GemmVariant::kDefault &&
                           std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
+                // In wide single-row grids, expose four shorter K stages
+                // at the same shared-memory footprint. Give each warp 32
+                // columns to keep the number of consumer warps bounded.
+                if (!limited && m > 64 && m <= bm && bm <= 128 && bn >= 256 && bn <= 384 &&
+                    bn % 32 == 0 && bk == 128 && warp_k == bk && nst == 2 &&
+                    ((bm == wm && wn == 16) || (bm == 2 * wm && wn == 32)) &&
+                    k >= 2048 && k % 128 == 0 && n % 8 == 0 && n <= 2LL * num_sms * bn) {
+                    wn = 32;
+                    bk = warp_k = 64;
+                    nst = 4;
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                }
                 // Replace split-K warps with two column warps and four
                 // shorter stages. Fill idle slots with the smallest M tile
                 // that keeps all 32-column blocks in a single wave.
