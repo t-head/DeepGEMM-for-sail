@@ -794,6 +794,16 @@ static bool bf16_three_wave_columns(int m, int n, int sms) {
            rows * ceil_div<int64_t>(n, 224) <= 3LL * sms;
 }
 
+// Trim the rows of a short square grid only if the last wave can
+// absorb the extra row tiles but cannot absorb a column split.
+static bool bf16_short_grid_rows(int m, int n, int sms) {
+    const auto rows = ceil_div<int64_t>(m, 256);
+    const auto cols = ceil_div<int64_t>(n, 256);
+    const auto waves = ceil_div<int64_t>(rows * cols, sms);
+    return waves <= 3 && ceil_div<int64_t>(m, 224) * cols <= waves * sms &&
+           rows * ceil_div<int64_t>(n, 224) > waves * sms;
+}
+
 // 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 template <typename ElementOutput, Bf16GemmVariant Variant = Bf16GemmVariant::kDefault>
@@ -1390,6 +1400,10 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         bn = 224;
                         wm = 32;
                         wn = 112;
+                    } else if (bm == 256 && bn == 256 && k > m && bf16_short_grid_rows(m, n, num_sms)) {
+                        bm = 224;
+                        wm = 112;
+                        wn = 32;
                     } else {
                         wm = bm / 4;
                         wn = bn / 4;
@@ -2265,7 +2279,7 @@ template <bool RowBias = false>
             } else {
                 // Keep the adaptive tile when it reduces the total MMA
                 // work across waves relative to the buffered square.
-                if (bf16_three_wave_columns(m, n, sms) ||
+                if (bf16_three_wave_columns(m, n, sms) || bf16_short_grid_rows(m, n, sms) ||
                     std::min(waves(320, 192), waves(192, 320)) <= budget ||
                     5 * std::min(waves(320, 256), waves(256, 320)) < 4 * budget)
                     return false;
