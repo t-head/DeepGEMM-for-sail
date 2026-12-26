@@ -814,8 +814,14 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         warp_m = 32;
         warp_n = trim_n == 128 ? 64 : 48;
     }
-    if (compact_m || trim_m)
+    if (compact_m || trim_m) {
+        // Keep 16 warps for grouped promotion on the wider grid.
+        if (prefer_two_wave_fp8_square(m, n, num_sms_new, block_m, block_n)) {
+            block_n = block_m;
+            warp_m = warp_n = 48;
+        }
         smem_config = deep_gemm_int8::get_smem_config(num_stages, k, block_m, block_n, block_k, 1);
+    }
     auto SMSIZE = std::get<0>(smem_config);
     // std::cout << "num_sms_new is " << num_sms_new << " block_m is " << block_m << " block_n is " << block_n << "
     // block_k is " << block_k << std::endl; std::cout << " warp_m is " << warp_m << " warp_n is " << warp_n << "
