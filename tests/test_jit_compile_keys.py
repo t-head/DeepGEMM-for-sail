@@ -486,6 +486,14 @@ int int8_checks() {
         !prefer_fp8_unroll(160, 10000, 6144, 39, 158, 128) ||
         prefer_fp8_unroll(160, 10000, 4224, 39, 158, 128))
         throw std::runtime_error("Dense FP8 square tile residency mismatch");
+    const auto trim_tall = [](int m, int n) { return trim_tall_fp8_tile(m, n, 39); };
+    if (trim_tall(192, 39 * 192) != std::pair{192, 192} || trim_tall(384, 19 * 192) != std::pair{192, 192} ||
+        trim_tall(224, 78 * 96) != std::pair{224, 96} || trim_tall(225, 78 * 96) != std::pair{256, 96} ||
+        trim_tall(449, 39 * 96) != std::pair{256, 96} || trim_tall(449, 39 * 96 + 16).first ||
+        trim_tall(192, 39 * 192 + 16) != std::pair{192, 128} || trim_tall(193, 39 * 192 + 16).first ||
+        trim_tall(384, 7168) != std::pair{192, 128} || trim_tall(385, 7168).first ||
+        trim_tall(512, 3072).first || trim_tall_fp8_tile(192, 7168, 0).first)
+        throw std::runtime_error("Dense FP8 tall tile wave guard mismatch");
     count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");
     count += check_change<Runtime>(args, [](auto& a) { a.group_m_tiles = true; }, "dense FP8 M grouping");
     if (!prefer_fp8_b_reuse(2048, 8208, 8192) || prefer_fp8_b_reuse(2047, 8208, 8192) ||

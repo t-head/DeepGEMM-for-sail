@@ -1116,6 +1116,23 @@ inline bool prefer_tall_fp8_tile(int m, int n, int k, int sms) {
     return current > 1 && waves(256, 128) <= current;
 }
 
+// Refine a rotated 256x128 tile after compact selection. Prefer one wave,
+// then fill two waves with narrower N tiles. Otherwise trim M without
+// adding another pass over B.
+inline std::pair<int, int> trim_tall_fp8_tile(int m, int n, int sms) {
+    if (m >= 2 * 256 || sms <= 0)
+        return {};
+    const int rows = ceil_div(m, 256);
+    const int tiles = rows * ceil_div(n, 128);
+    if (tiles > sms && tiles <= 2 * sms) {
+        if (ceil_div(m, 192) * ceil_div(n, 192) <= sms)
+            return {192, 192};
+        if (rows * ceil_div(n, 96) <= 2 * sms)
+            return {m <= 224 ? 224 : 256, 96};
+    }
+    return ceil_div(m, 192) == rows ? std::pair{192, 128} : std::pair{0, 0};
+}
+
 // The additional FP32 accumulator makes wide warp tiles spill on PPU0015.
 // Apply only to automatic FP8 selection; caller configs and runtime LUTs win.
 template <typename Config>

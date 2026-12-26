@@ -801,13 +801,21 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         std::swap(warp_m, warp_n);
     }
     const int compact_m = wide_tile ? compact_fp8_block_m(m, n, k, num_sms_new, block_m, block_n) : 0;
+    const auto [trim_m, trim_n] = tall_tile && !compact_m ?
+        trim_tall_fp8_tile(m, n, num_sms_new) : std::pair{0, 0};
     if (compact_m) {
         block_m = compact_m;
         block_n = block_m == 160 ? 192 : 160;
         warp_m = block_m == 160 ? 32 : 64;
         warp_n = block_m == 160 ? 64 : 32;
-        smem_config = deep_gemm_int8::get_smem_config(num_stages, k, block_m, block_n, block_k, 1);
+    } else if (trim_m) {
+        block_m = trim_m;
+        block_n = trim_n;
+        warp_m = 32;
+        warp_n = trim_n == 128 ? 64 : 48;
     }
+    if (compact_m || trim_m)
+        smem_config = deep_gemm_int8::get_smem_config(num_stages, k, block_m, block_n, block_k, 1);
     auto SMSIZE = std::get<0>(smem_config);
     // std::cout << "num_sms_new is " << num_sms_new << " block_m is " << block_m << " block_n is " << block_n << "
     // block_k is " << block_k << std::endl; std::cout << " warp_m is " << warp_m << " warp_n is " << warp_n << "
@@ -893,7 +901,8 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         // Require more than two waves to amortize next-tile scheduling.
         const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
         // Unroll four BK128 tiles per FP32 promotion without changing the reduction order.
-        args.grouped_promotion = tall_tile || compact_m != 0 ||
+        // Keep the rolled loop on the 24-warp 192x192 tile to limit register pressure.
+        args.grouped_promotion = (tall_tile && trim_n != 192) || compact_m != 0 ||
             ((wide_tile || square_tile) && prefer_fp8_unroll(m, n, k, num_sms_new, tiles, block_n));
         args.prefetch_next = allow_dense_opt && !fp8_dense_needs_promotion(k) &&
             block_k == 128 && warp_k == block_k &&
