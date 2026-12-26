@@ -596,11 +596,20 @@ int fp8_cute_free_checks() {
     auto medium = single_wave(81, four_waves, 7168);
     if (!compact || compact->block_m != 80 || compact->warp_n != 64 || compact->num_stages != 4 ||
         !medium || medium->block_m != 96 || medium->warp_n != 32 || medium->num_stages != 4 ||
-        single_wave(80, four_waves - 16, 5120) || single_wave(97, four_waves, 7168) ||
+        single_wave(80, four_waves - 16, 5120) || single_wave(97, four_waves, 5120) ||
         single_wave(80, four_waves, 4608) || single_wave(80, four_waves + 2, 7168) ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(80, four_waves, 7168, 6, 39) ||
         single_wave(80, four_waves, 7168, true).value().block_n != 64)
         throw std::runtime_error("FP8 CuteFree medium-M wave guard mismatch");
+    constexpr int panel = 39 * 320;
+    if (single_wave(80, panel, 6144).value().block_n != 320 ||
+        single_wave(81, 2 * panel, 7168).value().num_stages != 4 ||
+        single_wave(81, 2 * panel + 16, 7168) || single_wave(80, 3 * panel, 7168) ||
+        single_wave(97, four_waves, 7168).value().block_n != 256 ||
+        single_wave(128, four_waves, 8192).value().num_stages != 5 ||
+        single_wave(97, four_waves + 16, 7168) ||
+        single_wave(97, four_waves, 7168, true).value().block_n != 64)
+        throw std::runtime_error("FP8 CuteFree wide column fill mismatch");
     auto clamped = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 8192, 512, 39, 39);
     if (!clamped || clamped->block_n != 32 || clamped->num_stages != 4 || !clamped->nonpersistent)
         throw std::runtime_error("FP8 CuteFree try_1wave failed to budget clamped stages");

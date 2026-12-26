@@ -173,6 +173,16 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         return balance_waves(pick(64, 128, 128, 32, 32, 3));
     }
 
+    // One CTA per CU. Avoid paying for a sparse last wave with a wide N tile.
+    if (!restricted_sm && !tail_safe && n % 16 == 0 && k >= 6144 && k % 512 == 0) {
+        const int64_t wave_n = int64_t(physical_sms) * (m <= 96 ? 320 : 256);
+        const auto padded_n = (n + wave_n - 1) / wave_n * wave_n;
+        if (m <= 96 && n <= 2 * wave_n && 100LL * n >= 98 * padded_n)
+            return m <= 80 ? pick(80, 320, 128, 16, 64, 5) : pick(96, 320, 128, 32, 64, 4);
+        if (m > 96 && n >= 4 * wave_n && 100LL * n >= 96 * padded_n)
+            return pick(128, 256, 128, 32, 64, 5);
+    }
+
     // With four full waves at two CTAs per CU, trim M padding while
     // keeping a four-stage pipeline and the 512-element promotion interval.
     if (m <= 96 && !restricted_sm && !tail_safe && n % 16 == 0 &&
