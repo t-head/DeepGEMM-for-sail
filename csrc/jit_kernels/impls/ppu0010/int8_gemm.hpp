@@ -805,9 +805,9 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         trim_tall_fp8_tile(m, n, num_sms_new) : std::pair{0, 0};
     if (compact_m) {
         block_m = compact_m;
-        block_n = block_m == 160 ? 192 : 160;
-        warp_m = block_m == 160 ? 32 : 64;
-        warp_n = block_m == 160 ? 64 : 32;
+        block_n = block_m == 96 ? 320 : (block_m == 160 ? 192 : 160);
+        warp_m = block_m == 192 ? 64 : 32;
+        warp_n = block_m == 192 ? 32 : 64;
     } else if (trim_m) {
         block_m = trim_m;
         block_n = trim_n;
@@ -897,7 +897,9 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         if constexpr (!std::is_same_v<Launch, std::nullptr_t>)
             return launch(args);
 
-        args.group_m_tiles = wide_tile && !tall_tile && prefer_fp8_b_reuse(m, n, k);
+        args.group_m_tiles = wide_tile && !tall_tile &&
+            (prefer_fp8_b_reuse(m, n, k) || compact_m == 96 ||
+             (!compact_m && prefer_fp8_three_rows(m, n, k, num_sms_new, block_m, block_n)));
         // Require more than two waves to amortize next-tile scheduling.
         const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
         // Unroll four BK128 tiles per FP32 promotion without changing the reduction order.

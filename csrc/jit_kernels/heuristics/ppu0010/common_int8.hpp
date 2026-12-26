@@ -1075,9 +1075,16 @@ inline bool prefer_fp8_b_reuse(int m, int n, int k) {
     return m >= 16 * 128 && n % 16 == 0 && fp8_dense_needs_promotion(k) && k % 512 == 0;
 }
 
-// Both orientations use 15 warps, BK128, four stages and 176 KiB.
-// With at most two M tiles, prefer fewer waves
-// or fewer passes over B at the same wave count.
+// The scheduler clamps its 16-row group to the three actual rows. Keep a
+// complete wave of A and B panels within the 32 MiB LLC reuse budget.
+inline bool prefer_fp8_three_rows(int m, int n, int k, int sms, int bm, int bn) {
+    return sms > 0 && sms % 3 == 0 && ceil_div(m, bm) == 3 && n > int64_t(sms) * 256 &&
+           n % 16 == 0 && fp8_dense_needs_promotion(k) && k % 512 == 0 &&
+           (3LL * bm + int64_t(sms / 3) * bn) * k <= (32 << 20);
+}
+
+// Compact tiles keep 15 warps and four BK128 stages. Prefer fewer waves,
+// or fewer M tiles at the same wave count.
 inline int compact_fp8_block_m(int m, int n, int k, int sms, int bm, int bn) {
     if (m <= 128 || m > 2 * 192 || sms <= 0 || !fp8_dense_needs_promotion(k) || k % 512 || n % 16)
         return 0;
@@ -1090,7 +1097,12 @@ inline int compact_fp8_block_m(int m, int n, int k, int sms, int bm, int bn) {
     };
     const auto before = waves(old_rows, bn);
     const auto after = waves(rows, tn);
-    return after < before || (after == before && rows < old_rows) ? tm : 0;
+    if (after > before || (after == before && rows >= old_rows))
+        return 0;
+    // Three 96-row tiles can use BN320 without reloading a B panel.
+    if (old_rows == 3 && tm == 160 && prefer_fp8_three_rows(m, n, k, sms, 96, 320) && waves(3, 320) < after)
+        return 96;
+    return tm;
 }
 
 // At four stages the 128x128 tile fits two CTAs per CU, the 128x256 tile one.

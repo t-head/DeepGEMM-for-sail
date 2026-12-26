@@ -476,8 +476,18 @@ int int8_checks() {
         compact_fp8_block_m(176, 6256, 7168, 39, 256, 128) ||
         compact_fp8_block_m(376, 49408, 7168, 39, 128, 256) ||
         compact_fp8_block_m(385, 6144, 7168, 39, 128, 256) ||
+        compact_fp8_block_m(288, 12480, 7168, 39, 128, 256) != 96 ||
+        compact_fp8_block_m(289, 12480, 7168, 39, 128, 256) != 160 ||
+        compact_fp8_block_m(288, 12496, 7168, 39, 128, 256) != 160 ||
+        compact_fp8_block_m(288, 12480, 7680, 39, 128, 256) != 160 ||
         compact_fp8_block_m(160, 6144, 4224, 39, 128, 256))
         throw std::runtime_error("Dense FP8 compact tile wave guard mismatch");
+    if (!prefer_fp8_three_rows(384, 10000, 8704, 39, 128, 256) ||
+        prefer_fp8_three_rows(385, 10000, 8704, 39, 128, 256) ||
+        prefer_fp8_three_rows(384, 9984, 8704, 39, 128, 256) ||
+        prefer_fp8_three_rows(384, 10000, 9216, 39, 128, 256) ||
+        prefer_fp8_three_rows(384, 12288, 7168, 40, 128, 256))
+        throw std::runtime_error("Dense FP8 three-row grouping guard mismatch");
     if (!prefer_fp8_unroll(512, 6144, 4608, 39, 96, 256) ||
         prefer_fp8_unroll(512, 6144, 4608, 48, 96, 256) || prefer_fp8_unroll(513, 6144, 4608, 39, 120, 256) ||
         prefer_fp8_unroll(512, 6144, 4096, 39, 96, 256) || prefer_fp8_unroll(512, 6152, 4608, 39, 100, 256))
