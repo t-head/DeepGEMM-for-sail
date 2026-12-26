@@ -18,8 +18,10 @@ using namespace cute;
 // transitions and converts FP32 accumulators to the caller's BF16 output.
 template <int FixedN, int FixedK, int BM, int BN, int BK, int WM, int WN,
           int Stages, int MGroup, bool DenseS2Opt, bool PrefetchNextTile,
-          bool StoreScaled, bool PackFp32Scale>
+          bool StoreScaled, bool PackFp32Scale, bool SplitIndex = false>
 class V41fProjection {
+  static_assert(!SplitIndex || (StoreScaled && FixedN == 36864 && FixedK == 1280 &&
+                                32768 % BN == 0 && 4096 % BN == 0));
   using X = Underscore;
   using ElementA = cutlass::float_e4m3_t;
   using ElementB = ElementA;
@@ -498,8 +500,18 @@ CUTLASS_PRAGMA_UNROLL
 
   CUTLASS_DEVICE static auto output_tile(const V41fProjectionArgs& args, uint32_t m,
                                         uint32_t mt, uint32_t nt) {
-    auto out = make_tensor(make_gmem_ptr(static_cast<ElementD*>(args.output)),
-                           make_shape(m, uint32_t(FixedN), _1{}), kStrideD);
+    auto* dst = static_cast<ElementD*>(args.output);
+    uint32_t cols = FixedN;
+    if constexpr (SplitIndex) {
+      // Keep the scheduler and scale loads in combined N coordinates.
+      // Translate only the output tile: every CTA writes one dense buffer.
+      const bool index = nt >= 32768u / BN;
+      cols = index ? 4096 : 32768;
+      dst = index ? static_cast<ElementD*>(args.index_output) : dst;
+      if (index) nt -= 32768u / BN;
+    }
+    auto out = make_tensor(make_gmem_ptr(dst), make_shape(m, cols, _1{}),
+                           StrideD{int64_t(cols), Int<1>{}, 0});
     return local_tile(out, TileShape{}, make_coord(_, _, _), Step<_1, _1, X>{})(_, _, mt, nt, 0u);
   }
 
