@@ -293,6 +293,9 @@ static MegaMoEL1GemmConfig tune_l1_pipeline(
 
     // Spread the same CTA tile over one warp per engine without widening WarpN.
     if (!gemm.slots || base.num_warps() > deep_gemm_adaptive::WE_PER_CU) return gemm;
+    // Keep 3-stage BM>=128 tiles with register-quant warp width so Stage1
+    // prefetch-one stays active instead of trading it for a 4th stage.
+    if (base.block_m >= 128 && base.num_stages == 3 && base.warp_n == 64) return gemm;
     const int bm = base.block_m, bn = base.block_n;
     const int wn = bn * (bm / base.warp_m) / deep_gemm_adaptive::WE_PER_CU;
     if (wn < 16) return gemm;
