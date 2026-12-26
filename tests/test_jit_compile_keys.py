@@ -813,6 +813,17 @@ int fp8_cute_free_checks() {
         single_wave(64, panel, 5632).value().block_n != 128 ||
         single_wave(64, panel, 7168, true).value().block_n != 128)
         throw std::runtime_error("FP8 CuteFree BM64 panel fallback mismatch");
+    auto wide80 = single_wave(65, panel + 16, 6144);
+    auto wide96 = single_wave(96, 39 * 336, 7168);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? (wide80 || wide96) :
+        (!wide80 || wide80->block_m != 80 || wide80->block_n != 336 || wide80->warp_m != 80 ||
+         wide80->warp_n != 16 || wide80->num_stages != 4 || wide80->grid_x != 38 ||
+         !wide96 || wide96->block_m != 96 || wide96->warp_m != 32 || wide96->warp_n != 48 ||
+         wide96->block_n != 336 || wide96->num_stages != 4 || wide96->grid_x != 39))
+        throw std::runtime_error("FP8 CuteFree medium-M short tail mismatch");
+    if (single_wave(80, 39 * 336 + 16, 7168) || single_wave(81, panel + 16, 5632) ||
+        single_wave(96, panel + 16, 7168, true).value().block_n != 64)
+        throw std::runtime_error("FP8 CuteFree medium-M short tail fallback mismatch");
     auto filled = single_wave(97, panel - 240, 6144);
     auto widened = single_wave(128, panel + 16, 7168);
     if (std::getenv("DG_INT8_ADAPTIVE") ? (filled || widened) :

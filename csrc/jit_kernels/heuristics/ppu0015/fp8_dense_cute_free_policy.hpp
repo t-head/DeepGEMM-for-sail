@@ -210,16 +210,19 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         const auto padded_n = (n + wave_n - 1) / wave_n * wave_n;
         if (m <= 96 && n <= 2 * wave_n && 100LL * n >= 98 * padded_n)
             return m <= 80 ? pick(80, 320, 128, 16, 64, 5) : pick(96, 320, 128, 32, 64, 4);
-        // A 4x4 warp grid leaves enough registers for the promoted 32x80 tile.
-        // Beyond one full panel, widen by one MMA column to avoid a second wave.
+        // Widen by one MMA column if the tail would force a second wave.
+        // BM80 and BM96 both use 21 warps, with four stages fitting in 256 KiB.
         const int64_t panel = 320LL * physical_sms;
-        if (m > 96 && n <= 3 * panel) {
+        if (n <= 3 * panel) {
             const auto padded = (n + panel - 1) / panel * panel;
-            const bool full = 100LL * n >= 98 * padded;
+            const bool full = m > 96 && 100LL * n >= 98 * padded;
             const bool short_tail = n > panel && n <= 336LL * physical_sms;
             if ((full || short_tail) && !std::getenv("DG_INT8_ADAPTIVE") &&
-                !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
+                !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal)) {
+                if (m <= 80) return pick(80, 336, 128, 80, 16, 4);
+                if (m <= 96) return pick(96, 336, 128, 32, 48, 4);
                 return full ? pick(128, 320, 128, 32, 80, 4) : pick(128, 336, 128, 32, 48, 4);
+            }
         }
         if (m > 96 && n >= 4 * wave_n && 100LL * n >= 96 * padded_n)
             return pick(128, 256, 128, 32, 64, 5);
