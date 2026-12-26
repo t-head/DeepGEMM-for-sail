@@ -33,6 +33,7 @@ struct Args {
 
 #ifndef DG_HC_ARGS_ONLY
 #include <type_traits>
+#include <deep_gemm/common/api_builtin.cuh>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/cute_free/arch/ppu_tc02_copy.cuh>
@@ -44,8 +45,8 @@ struct Args {
 
 namespace deep_gemm::hc {
 
-__device__ float f(BF x) { return __bfloat162float(x); }
-__device__ BF bf(float x) { return __float2bfloat16_rn(x); }
+__device__ float f(BF x) { return DG_BF162FLOAT(x); }
+__device__ BF bf(float x) { return DG_FLOAT2BF16_RN(x); }
 __device__ float sig(float x) { return __ppu_sgmdf(x); }
 __device__ void mma(float *d, const uint32_t (&a)[4], const uint32_t (&b)[4]) {
     cute::PPU0015_16x16x16_F32BF16BF16F32_TN::fma(
@@ -65,9 +66,9 @@ __device__ __forceinline__ float update_and_sum(uint4 input, uint4 residual, flo
     float sums[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float2 b = __bfloat1622float2(x[i]), v = __bfloat1622float2(r[i]);
-        u[i] = __floats2bfloat162_rn(fmaf(b.x, gate, v.x), fmaf(b.y, gate, v.y));
-        const float2 q = __bfloat1622float2(u[i]);
+        const float2 b = DG_BF1622FLOAT2(x[i]), v = DG_BF1622FLOAT2(r[i]);
+        u[i] = DG_FLOATS2BF162_RN(fmaf(b.x, gate, v.x), fmaf(b.y, gate, v.y));
+        const float2 q = DG_BF1622FLOAT2(u[i]);
         sums[i] = q.x * q.x + q.y * q.y;
     }
     return ((sums[0] + sums[1]) + sums[2]) + sums[3];
@@ -80,8 +81,8 @@ __device__ __forceinline__ uint4 normalize(uint4 updated, uint4 weight, float in
     auto *out = reinterpret_cast<__ppu_bfloat162 *>(&result);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float2 v = __bfloat1622float2(u[i]), q = __bfloat1622float2(w[i]);
-        out[i] = __floats2bfloat162_rn(v.x * inv * (1.f + q.x), v.y * inv * (1.f + q.y));
+        const float2 v = DG_BF1622FLOAT2(u[i]), q = DG_BF1622FLOAT2(w[i]);
+        out[i] = DG_FLOATS2BF162_RN(v.x * inv * (1.f + q.x), v.y * inv * (1.f + q.y));
     }
     return result;
 }
@@ -324,7 +325,7 @@ __device__ __forceinline__ __ppu_bfloat162 mix_pair(const float *d, const float2
         value = fmaf(s3, i ? v[3].y : v[3].x, value);
         result[i] = value * .25f;
     }
-    return __floats2bfloat162_rn(result[0], result[1]);
+    return DG_FLOATS2BF162_RN(result[0], result[1]);
 }
 
 template <int H, int Rows, int SK, bool Stagger, bool Pipeline, bool FullTile, bool CacheNorm>
@@ -502,8 +503,8 @@ __device__ __forceinline__ void decode(Args a) {
                         return x * sig(x);
                     };
                     auto *out = reinterpret_cast<__ppu_bfloat162 *>(a.activation + row * L + col);
-                    out[0] = __floats2bfloat162_rn(act(sum.x), act(sum.y));
-                    if constexpr (!Pair) out[1] = __floats2bfloat162_rn(act(sum.z), act(sum.w));
+                    out[0] = DG_FLOATS2BF162_RN(act(sum.x), act(sum.y));
+                    if constexpr (!Pair) out[1] = DG_FLOATS2BF162_RN(act(sum.z), act(sum.w));
                 }
             }
             if (!gate) {
@@ -559,7 +560,7 @@ __device__ __forceinline__ void decode(Args a) {
             float2 v[4];
 #pragma unroll
             for (int branch = 0; branch < 4; ++branch) {
-                v[branch] = __bfloat1622float2(Full ? values[part][branch]
+                v[branch] = DG_BF1622FLOAT2(Full ? values[part][branch]
                                                     : *reinterpret_cast<const __ppu_bfloat162 *>(x + branch * H));
             }
             const int off = ng / 2 * 32 + ng % 2 * 8 + z;
@@ -662,7 +663,7 @@ __device__ __forceinline__ void split_down(Args a, int n, int k) {
 }
 
 // One vector per thread. Only the final vector of each row writes gates.
-__device__ float roundbf(float a) { return __bfloat162float(__float2bfloat16(a)); }
+__device__ float roundbf(float a) { return DG_BF162FLOAT(DG_FLOAT2BF16(a)); }
 template <int N> __device__ __forceinline__ void reduce_act(Args args) {
     const auto* p = reinterpret_cast<const float4*>(args.partials);
     auto* g = reinterpret_cast<float4*>(args.next_gate);
@@ -686,7 +687,7 @@ template <int N> __device__ __forceinline__ void reduce_act(Args args) {
     } else {
         auto silu = [](float x) {
             x = roundbf(x) * .25f;
-            return __float2bfloat16(x * __ppu_sgmdf(x));
+            return DG_FLOAT2BF16(x * __ppu_sgmdf(x));
         };
         alignas(8) BF out[4] = {silu(v.x), silu(v.y), silu(v.z), silu(v.w)};
         reinterpret_cast<uint2 *>(a)[i - row] = *reinterpret_cast<uint2 *>(out);
@@ -806,7 +807,7 @@ __device__ __forceinline__ void prefill_up_mix(Args args) {
                 float2 v[4];
 #pragma unroll
                 for (int c = 0; c < 4; ++c)
-                    v[c] = __bfloat1622float2(reinterpret_cast<const __ppu_bfloat162 *>(&values[mg][r][c])[ng]);
+                    v[c] = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162 *>(&values[mg][r][c])[ng]);
                 reinterpret_cast<__ppu_bfloat162 *>(&result)[ng] = mix_pair<4 * Vec>(d + ng * 8 + r * 2, v);
             }
             *reinterpret_cast<Pack *>(y + row * H + col) = result;

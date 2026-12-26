@@ -454,7 +454,7 @@ public:
             };
             auto tc02_pack = [&](uint32_t lo, uint32_t hi) -> __ppu_bfloat16 {
                 const uint32_t rv = (t0 & 1u) ? hi : lo;
-                return __low2bfloat16(reinterpret_cast<const __ppu_bfloat162&>(rv));
+                return DG_LOW2BF16(reinterpret_cast<const __ppu_bfloat162&>(rv));
             };
 
             uint32_t cvt_prev[1][16], sfa0 = 0u, sfa1 = 0u;
