@@ -139,6 +139,14 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
             if (4 * tail > (bm == 64 ? 3 : 2) * capacity) return base;
 
             const auto tile = deep_gemm_adaptive::select_tile_memory_bound(n, m, k, physical_sms, false, false);
+            // Split a wide two-stage panel in half when both halves fill the
+            // grid. Five stages hide more K latency at the same warp width.
+            if (bm >= 48 && tile.block_n == 640 && k >= 6144 && k % 512 == 0) {
+                const int64_t wave_n = int64_t(physical_sms) * 640;
+                const auto padded_n = (n + wave_n - 1) / wave_n * wave_n;
+                if (n <= 2 * wave_n && 100LL * n >= 98 * padded_n)
+                    return pick(bm, 320, 128, bm == 64 ? 32 : 16, 32, 5);
+            }
             // Wider warps need a longer K loop to amortize pipeline startup.
             if (tile.warp_n > 16 && k / 128 <= 32) return base;
             const int stages = std::min(5, kSmemPerCu / ((bm + tile.block_n) * 128));

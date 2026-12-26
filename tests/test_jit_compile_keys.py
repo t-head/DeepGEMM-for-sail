@@ -572,7 +572,9 @@ int fp8_cute_free_checks() {
     auto bounded = single_wave(64, wide_limit + 16, 7168);
     if (!bounded || bounded->block_n != 128 || bounded->warp_m != 32 ||
         bounded->num_stages != 5 || bounded->smem_bytes != 122880 ||
-        single_wave(64, 39 * 20 * 32, 7168).value().block_n != 640 ||
+        single_wave(64, 39 * 20 * 32, 7168).value().block_n != 320 ||
+        single_wave(48, 39 * 640, 6144).value().num_stages != 5 ||
+        single_wave(64, 39 * 640, 5120).value().block_n != 640 ||
         single_wave(48, wide_limit + 16, 7168).value().block_n != 800 ||
         single_wave(64, wide_limit + 16, 4096).value().num_stages != 3 ||
         single_wave(64, wide_limit + 16, 7168, true).value().num_stages != 3)
