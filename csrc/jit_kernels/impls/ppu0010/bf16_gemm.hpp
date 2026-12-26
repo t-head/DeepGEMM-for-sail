@@ -573,12 +573,13 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
 
 // LaunchRuntime caches a single include hash per Derived runtime. Keep the
 // specialized include graph separate from the unchanged legacy BF16 runtime.
-// Only N/K/stages are compile-time; M stays runtime so varying prefill sizes
-// share one kernel per (N, K, stages).
+// M stays dynamic within each layout and pipeline.
 template <bool RowBias>
 class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime<RowBias>> {
 public:
-    using Args = PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args;
+    struct Args : PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args {
+        bool wide = false;
+    };
     struct Params {
         const cutlass::bfloat16_t *a, *b;
         cutlass::bfloat16_t* d;
@@ -587,18 +588,19 @@ public:
     };
     static auto compile_key(const Args& args) {
         return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
-            cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages);
+            cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages,
+            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major, args.wide);
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/{5}.cuh>
-using Kernel = deep_gemm::{8}<{0}, {1}, {2}>;
+{11}using Kernel = deep_gemm::{8}<{0}, {1}, {2}>;
 static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 __global__ void {3}(typename Kernel::Params params{6}) {{
   extern __shared__ char smem[];
   params.N={0}; params.K={1};
-  params.lda={1}; params.ldb={1}; params.ldd={0};
+  params.lda={9} ? params.M : {1}; params.ldb={10} ? {0} : {1}; params.ldd={0};
   params.scheduler={{uint32_t(params.M),{0},{1},nullptr}};
   Kernel kernel;
   kernel(params, smem{7});
@@ -607,7 +609,11 @@ __global__ void {3}(typename Kernel::Params params{6}) {{
             args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params),
             RowBias ? "bf16_bias_buffered" : "bf16_buffered_output",
             RowBias ? ", const cutlass::bfloat16_t* bias" : "", RowBias ? ", bias" : "",
-            RowBias ? "BufferedBf16BiasKernel" : "BufferedBf16Kernel");
+            RowBias ? "BufferedBf16BiasKernel" :
+                args.launch_info.layout.a_m_major && args.launch_info.layout.b_n_major ? "BufferedBf16TnKernel" :
+                args.wide ? "Bf16WideNtKernel" : "BufferedBf16Kernel",
+            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major,
+            RowBias ? "" : "#include <deep_gemm/impls/bf16_wide_nt.cuh>\n");
     }
 };
 
@@ -811,6 +817,8 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
 
     Config cfg;
     bool use_memory_policies = false;
+    const bool allow_wave = Variant == Bf16GemmVariant::kDefault && !WithC &&
+        std::is_same_v<ElementOutput, cutlass::bfloat16_t> && ppu1v5 && !limited && is_full_m890p(num_sms);
     if (configs.has_value()) {
         // Explicit config path: unpack the 8-element public tuple and force warp_k = block_k;
         // adaptive selection is not re-evaluated here.
@@ -820,14 +828,14 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, /*warp_k=*/bk, nst, smem);
     } else if (!layout.nt()) {
         // The dense LUT and GEMV specializations describe packed K-major inputs only.
-        auto [ns, bm, bn, bk, wm, wn, wk, stages] = select_transposed_bf16_tile(m, n, k, num_sms, layout, WithC, limited);
+        auto [ns, bm, bn, bk, wm, wn, wk, stages] = select_transposed_bf16_tile(m, n, k, num_sms, layout, WithC, limited, allow_wave);
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, wk, stages,
             deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk));
     } else {
         int selected_warp_k = 0;
         bool from_runtime_lut = false;
         auto best = deep_gemm_bf16_common::get_best_configs(
-            m, n, k, 1, num_sms, kGemmType, 256, &from_runtime_lut, &selected_warp_k);
+            m, n, k, 1, num_sms, kGemmType, 256, &from_runtime_lut, &selected_warp_k, allow_wave);
         auto [ns, bm, bn, bk, wm, wn, nst, sc] = best;
         int warp_k = selected_warp_k > 0 ? selected_warp_k : bk;
         if (!from_runtime_lut && selected_warp_k > 0) {
@@ -1661,7 +1669,7 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
 
 // Keep the retained strategy out of the legacy dispatcher's stack frame and
 // shortcut cache. The caller checks output dtype and handles C accumulation.
-template <bool RowBias = false>
+template <bool RowBias = false, bool TN = false>
 [[gnu::noinline]] static bool bf16_gemm_buffered(const torch::Tensor& a, const torch::Tensor& b,
         const torch::Tensor& d, int m, int n, int k, const std::optional<ConfigTuple>& configs,
         const cutlass::bfloat16_t* row_bias = nullptr) {
@@ -1671,15 +1679,22 @@ template <bool RowBias = false>
         !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
         return false;
     const auto prop = device_runtime->get_prop();
-    const int stages = buffered_output_stages(m, n, k, get_num_tensor_sms_810e(),
-        prop->multiProcessorCount, std::string(prop->name) == "ZW-M890P", true);
-    if (!stages || deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
-                                                   deep_gemm_lut::RuntimeLutKind::BF16)) return false;
+    const int ring_stages = buffered_output_stages(m, n, k, get_num_tensor_sms_810e(),
+        prop->multiProcessorCount, std::string(prop->name) == "ZW-M890P", true, TN);
+    if (!ring_stages || (!TN && deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
+                                                           deep_gemm_lut::RuntimeLutKind::BF16))) return false;
     using Runtime = BF16BufferedOutputRuntime<RowBias>;
     typename Runtime::Args args{};
+    args.wide = !RowBias && !TN && wide_nt_pipeline(m, n, k);
+    const int stages = args.wide ? 4 : ring_stages;
     args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
         "ppu0015_bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
+    if constexpr (TN) {
+        args.launch_info.layout = {true, true};
+        args.launch_info.kernel_name += "_tn";
+    }
     args.kernel_params.problem_shape = {m,n,k,1};
+    if (args.wide) args.launch_info.kernel_name += "_wide";
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;
@@ -1809,6 +1824,9 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
     else if (d.scalar_type() == torch::kFloat)
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs, nullptr, layout);
     else {
+        if (layout.a_m_major && layout.b_n_major && buffered_output_shape_stages(m, n, k, true) &&
+            buffered_output_automatic(m, n, k, true) &&
+            bf16_gemm_buffered<false, true>(a, b, d, m, n, k, configs)) return;
         if (layout.nt() && buffered_output_shape_stages(m, n, k) &&
             buffered_output_automatic(m, n, k) &&
             bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;

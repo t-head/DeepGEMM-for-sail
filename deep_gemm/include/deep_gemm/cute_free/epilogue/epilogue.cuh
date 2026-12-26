@@ -29,7 +29,8 @@ namespace epilogue {
 //   IsAlignedN: whether N is a multiple of BLOCK_N (eliminates col checks)
 // =============================================================================
 
-template <typename Element, typename CLayoutT, int WARP_M, int WARP_N, bool IsAlignedN, bool UsePackedStore>
+template <typename Element, typename CLayoutT, int WARP_M, int WARP_N, bool IsAlignedN, bool UsePackedStore,
+          bool VectorStore = false>
 struct Epilogue {
   using ElementOutput = Element;
   using CLayout = CLayoutT;
@@ -69,13 +70,20 @@ struct Epilogue {
   ///   - ptr_D / ldd       : output base pointer and leading dimension
   ///   - max_row / max_col : output extents (M, N) for boundary checks
   ///   - accum             : per-thread accumulator fragment
-  template <bool WithC = false>
+  template <bool WithC = false, bool Vector = VectorStore>
   static __device__ __forceinline__ void store(
       int m_offset, int n_offset, int warp_row, int warp_col, int lane,
       Element* ptr_D, int ldd, int max_row, int max_col,
       float const (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
       Element const* ptr_C = nullptr) {
     static_assert(!WithC || UsePackedStore, "With-C requires pair-aligned C/D and even N");
+    if constexpr (Vector && !WithC && cutlass::platform::is_same_v<Element, cutlass::bfloat16_t> &&
+                  kIsAlignedN && kMmasPerWarpN % 2 == 0) {
+      if (reinterpret_cast<uintptr_t>(ptr_D) % 16 == 0 && ldd % 8 == 0) {
+        store_bf16_vector(m_offset, n_offset, warp_row, warp_col, lane, ptr_D, ldd, max_row, accum);
+        return;
+      }
+    }
     const int t_row = lane / kThreadsCol;  // 0..kThreadsRow-1
     const int t_col = lane % kThreadsCol;  // 0..kThreadsCol-1
 
@@ -227,14 +235,7 @@ struct Epilogue {
       Element* ptr_D, int ldd, int max_row, int max_col,
       float const (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
       Element const* ptr_C = nullptr) {
-    if constexpr (!ReadGlobalC && cutlass::platform::is_same_v<Element, cutlass::bfloat16_t> &&
-                  kIsAlignedN && kMmasPerWarpN % 2 == 0) {
-      if (reinterpret_cast<uintptr_t>(ptr_D) % 16 == 0 && ldd % 8 == 0) {
-        store_bf16_vector(m_offset, n_offset, warp_row, warp_col, lane, ptr_D, ldd, max_row, accum);
-        return;
-      }
-    }
-    store<ReadGlobalC>(m_offset, n_offset, warp_row, warp_col, lane,
+    store<ReadGlobalC, true>(m_offset, n_offset, warp_row, warp_col, lane,
                       ptr_D, ldd, max_row, max_col, accum, ptr_C);
   }
 

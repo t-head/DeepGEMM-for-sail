@@ -324,3 +324,22 @@ def test_transposed_matrix_c(layout):
     getattr(dg, f"bf16_gemm_{layout}")(a.t().contiguous() if layout[0] == "t" else a,
                                       b.t().contiguous() if layout[1] == "n" else b, d, c=d)
     assert torch.equal(d, torch.full_like(d, 131))
+
+
+@pytest.mark.parametrize("expanded", [False, True])
+@pytest.mark.parametrize("k", [0, 512])
+def test_inference_output(expanded, k):
+    """Reject writes to inference tensors before launching the row-bias kernel."""
+    a = torch.zeros((128, k), device="cuda", dtype=torch.bfloat16)
+    b = torch.zeros_like(a)
+    bias = a.new_ones((1, 128))
+    if expanded:
+        bias = bias.expand(128, -1)
+    with torch.inference_mode():
+        d = a.new_zeros((128, 128))
+    with pytest.raises(RuntimeError, match="inference tensor"):
+        dg.bf16_gemm_nt(a, b, d, c=bias)
+    assert not d.count_nonzero().item()
+    with torch.inference_mode():
+        dg.bf16_gemm_nt(a, b, d, c=bias)
+    assert torch.equal(d, bias.expand_as(d))

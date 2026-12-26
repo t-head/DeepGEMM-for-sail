@@ -105,6 +105,80 @@ DenseGemm,data_type:bf16,m:64,n:7168,k:8192
 # M=2 GEMV with one/two output rows per thread.
 DenseGemm,data_type:bf16,m:2,n:256,k:2048
 DenseGemm,data_type:bf16,m:2,n:1024,k:2048
+# BF16 wave selection, TN reduction tails and layout changes.
+DenseGemm,data_type:bf16,m:5377,n:21504,k:5376,graph_replays:2
+DenseGemm,data_type:bf16,m:4097,n:16384,k:4096,graph_replays:2
+DenseGemm,data_type:bf16,m:4257,n:4352,k:4096,graph_replays:2
+DenseGemm,data_type:bf16,m:4544,n:4096,k:4096
+DenseGemm,data_type:bf16,layout:tn,m:4352,n:4096,k:4097,graph_replays:2
+DenseGemm,data_type:bf16,m:256,n:5120,k:5120
+DenseGemm,data_type:bf16,m:1025,n:5376,k:7168,graph_replays:2
+DenseGemm,data_type:bf16,layout:tn,m:5376,n:7168,k:97
+DenseGemm,data_type:bf16,layout:tn,m:5376,n:7168,k:64
+DenseGemm,data_type:bf16,layout:tn,m:5376,n:7168,k:257,graph_replays:2
+DenseGemm,data_type:bf16,m:4096,n:2048,k:256
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:256
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:257
+DenseGemm,data_type:bf16,m:256,n:5120,k:5120,accumulate:separate,c_broadcast:1
+# NN wave-selection coverage for HGRTC/PCH accuracy.
+DenseGemm,data_type:bf16,layout:nn,m:128,n:5376,k:7168
+DenseGemm,data_type:bf16,layout:nn,m:1025,n:4096,k:4096
+DenseGemm,data_type:bf16,layout:nn,m:1025,n:5376,k:7168
+# Short-K tile and stage-cap coverage.
+DenseGemm,data_type:bf16,m:1025,n:2048,k:1024
+DenseGemm,data_type:bf16,layout:nn,m:1025,n:1024,k:2048
+DenseGemm,data_type:bf16,layout:tn,m:2048,n:1024,k:1025
+# Streamed row bias, narrow NT/NN grids and partial TN output tiles.
+DenseGemm,data_type:bf16,m:102,n:129280,k:5120,accumulate:separate,c_broadcast:1
+DenseGemm,data_type:bf16,m:102,n:64640,k:5120,accumulate:separate,c_broadcast:1
+DenseGemm,data_type:bf16,m:102,n:129280,k:256,accumulate:separate,c_broadcast:1
+DenseGemm,data_type:bf16,m:640,n:256,k:4096
+DenseGemm,data_type:bf16,m:1024,n:512,k:4096
+DenseGemm,data_type:bf16,layout:nn,m:640,n:256,k:4096
+DenseGemm,data_type:bf16,layout:nn,m:1024,n:512,k:4096
+DenseGemm,data_type:bf16,layout:nn,m:512,n:2048,k:2048
+DenseGemm,data_type:bf16,layout:tn,m:4097,n:2048,k:4096
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2056,k:4096
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:4096
+# Short M wave boundaries for NT and NN.
+DenseGemm,data_type:bf16,m:96,n:6400,k:4096
+DenseGemm,data_type:bf16,m:97,n:6400,k:4096
+DenseGemm,data_type:bf16,m:128,n:7424,k:4096
+DenseGemm,data_type:bf16,m:129,n:7424,k:4096
+DenseGemm,data_type:bf16,m:192,n:4096,k:4096
+DenseGemm,data_type:bf16,m:193,n:4096,k:4096
+DenseGemm,data_type:bf16,m:257,n:5120,k:5120
+DenseGemm,data_type:bf16,layout:nn,m:97,n:5120,k:4096
+DenseGemm,data_type:bf16,layout:nn,m:129,n:5120,k:4096
+# One, two and three column grids, a constrained CU budget and the wave cutoff.
+DenseGemm,data_type:bf16,m:513,n:512,k:4096
+DenseGemm,data_type:bf16,m:640,n:768,k:4096
+DenseGemm,data_type:bf16,layout:nn,m:640,n:768,k:4096
+DenseGemm,data_type:bf16,layout:nn,m:1025,n:4096,k:4096,num_sms:20
+DenseGemm,data_type:bf16,layout:nn,m:8192,n:1024,k:4096
+DenseGemm,data_type:bf16,layout:nn,m:8193,n:1024,k:4096
+# Streamed bias tile boundaries, broadcast replay and a misaligned destination.
+DenseGemm,data_type:bf16,m:96,n:129280,k:5120,accumulate:separate,c_broadcast:1
+DenseGemm,data_type:bf16,m:112,n:64640,k:5120,accumulate:separate,c_broadcast:1
+DenseGemm,data_type:bf16,m:113,n:64640,k:5120,accumulate:separate,c_broadcast:1
+DenseGemm,data_type:bf16,m:102,n:64768,k:256,accumulate:separate,c_broadcast:1,graph_replays:3
+DenseGemm,data_type:bf16,m:102,n:129280,k:256,accumulate:separate,c_broadcast:1,offset_d:1
+# Wide NT selection on either side of N = 4K and a shared NT/TN JIT key prefix.
+DenseGemm,data_type:bf16,m:4096,n:16128,k:4096
+DenseGemm,data_type:bf16,m:4096,n:16640,k:4096
+DenseGemm,data_type:bf16,layout:tn,m:1024,n:16384,k:4096
+# TN buffer eligibility, complete and incomplete rings, and the group-order cutoff.
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:191
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:192
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:193
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:4095
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:4097
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:4161
+# Transposed stores with C, FP32 accumulation, and odd output strides.
+DenseGemm,data_type:bf16,layout:nn,m:1025,n:4096,k:4096,accumulate:alias,repeats:2
+DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:257,accumulate:separate,graph_replays:2
+DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:1025,n:1024,k:2048,accumulate:separate
+DenseGemm,data_type:bf16,layout:tt,m:1025,n:513,k:2049,offset_d:1
 
 # --- DenseGemm / int8 ---
 # Small M with N/K tails, retained from the legacy shape sweep.
