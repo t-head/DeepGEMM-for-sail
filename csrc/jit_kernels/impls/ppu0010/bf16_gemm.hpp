@@ -1370,6 +1370,21 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                             bn = 320;
                         }
                     }
+                    // Keep the three-stage input footprint and 4x4 warp grid.
+                    // A 2:1 tile does 10% less MMA work per wave. Choose its
+                    // lower-padding orientation only if it costs no extra wave.
+                    if (k > m && std::min(bm, bn) == 256 && std::max(bm, bn) == 320) {
+                        const auto blocks = [&](int h, int w) {
+                            return ceil_div<int64_t>(m, h) * ceil_div<int64_t>(n, w);
+                        };
+                        const auto tall = blocks(384, 192);
+                        const auto wide = blocks(192, 384);
+                        if (ceil_div<int64_t>(std::min(tall, wide), num_sms) <=
+                            ceil_div<int64_t>(blocks(bm, bn), num_sms)) {
+                            bm = tall <= wide ? 384 : 192;
+                            bn = tall <= wide ? 192 : 384;
+                        }
+                    }
                     if (bm == 256 && bn == 256 && k > m && bf16_three_wave_columns(m, n, num_sms)) {
                         // Eight warp rows and two columns keep 16 warps and four stages.
                         bn = 224;
