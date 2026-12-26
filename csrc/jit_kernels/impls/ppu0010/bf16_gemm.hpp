@@ -1224,6 +1224,15 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     bk == 64 && warp_k == bk && nst == 4 && m > 512 && n > 512 &&
                     k >= 2048 && k % 64 == 0 && n % 8 == 0) {
                     std::tie(bm, bn) = select_bf16_wave_tile(m, n, num_sms);
+                    // A larger tile pays for its extra work if the entire
+                    // two-wave grid can run in a single wave.
+                    if (bm == 256 && bn == 192 &&
+                        ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, 256) > num_sms &&
+                        ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn) <= 2 * num_sms &&
+                        ceil_div<int64_t>(m, 320) * ceil_div<int64_t>(n, 256) <= num_sms) {
+                        bm = 320;
+                        bn = 256;
+                    }
                     // Reuse B over 50% more rows only when the extra work
                     // per CTA is offset by cutting at least a third of the waves.
                     if (bm == 256 && bn == 192 && k > m) {
