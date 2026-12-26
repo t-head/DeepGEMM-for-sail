@@ -1093,6 +1093,12 @@ inline int compact_fp8_block_m(int m, int n, int k, int sms, int bm, int bn) {
     return after < before || (after == before && rows < old_rows) ? tm : 0;
 }
 
+// On unchanged wide tiles, amortize the four-tile loop over more than two waves.
+inline bool prefer_wide_fp8_unroll(int m, int n, int k, int sms, int64_t tiles) {
+    return m > 128 && m <= 4 * 128 && sms > 0 && tiles > 2 * sms &&
+           fp8_dense_needs_promotion(k) && k % 512 == 0 && n % 16 == 0;
+}
+
 // The 128x256 and 256x128 orientations both use 16 warps and 192 KiB.
 // With multiple M tiles the taller layout loses on large streamed B matrices.
 inline bool prefer_tall_fp8_tile(int m, int n, int k, int sms) {

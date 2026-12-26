@@ -887,11 +887,12 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         if constexpr (!std::is_same_v<Launch, std::nullptr_t>)
             return launch(args);
 
-        // Unroll four BK128 tiles per FP32 promotion without changing the reduction order.
-        args.grouped_promotion = tall_tile || compact_m != 0;
         args.group_m_tiles = wide_tile && !tall_tile && prefer_fp8_b_reuse(m, n, k);
         // Require more than two waves to amortize next-tile scheduling.
         const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
+        // Unroll four BK128 tiles per FP32 promotion without changing the reduction order.
+        args.grouped_promotion = tall_tile || compact_m != 0 ||
+            (wide_tile && prefer_wide_fp8_unroll(m, n, k, num_sms_new, tiles));
         args.prefetch_next = allow_dense_opt && !fp8_dense_needs_promotion(k) &&
             block_k == 128 && warp_k == block_k &&
             (num_stages == 3 || num_stages == 4) && k % block_k == 0 && k >= num_stages * block_k &&

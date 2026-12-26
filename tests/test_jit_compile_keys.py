@@ -478,6 +478,10 @@ int int8_checks() {
         compact_fp8_block_m(385, 6144, 7168, 39, 128, 256) ||
         compact_fp8_block_m(160, 6144, 4224, 39, 128, 256))
         throw std::runtime_error("Dense FP8 compact tile wave guard mismatch");
+    if (!prefer_wide_fp8_unroll(512, 6144, 4608, 39, 96) ||
+        prefer_wide_fp8_unroll(512, 6144, 4608, 48, 96) || prefer_wide_fp8_unroll(513, 6144, 4608, 39, 120) ||
+        prefer_wide_fp8_unroll(512, 6144, 4096, 39, 96) || prefer_wide_fp8_unroll(512, 6152, 4608, 39, 100))
+        throw std::runtime_error("Dense FP8 wide tile unroll guard mismatch");
     count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");
     count += check_change<Runtime>(args, [](auto& a) { a.group_m_tiles = true; }, "dense FP8 M grouping");
     if (!prefer_fp8_b_reuse(2048, 8208, 8192) || prefer_fp8_b_reuse(2047, 8208, 8192) ||
