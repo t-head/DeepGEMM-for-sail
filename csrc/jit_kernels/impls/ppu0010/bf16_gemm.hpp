@@ -839,9 +839,22 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                 if (!limited && bm == 64 && bn == 160 && bk == 256 && warp_k == 128 &&
                     wm == 32 && wn == 80 && nst == 2 && n <= bn && n % 8 == 0 &&
                     m > (num_sms / 2) * bm && m <= num_sms * bm && k >= 2048 && k % 256 == 0) {
-                    wn = 32;
-                    bk = warp_k = 64;
-                    nst = 6;
+                    // When both half-width columns fit in one wave,
+                    // grow M just enough to spread the work across CUs.
+                    const auto blocks = ceil_div<int64_t>(m, 96) * ceil_div<int64_t>(n, 80);
+                    if (blocks <= num_sms) {
+                        bm = 96;
+                        bn = 80;
+                        wm = 48;
+                        wn = 16;
+                        bk = warp_k;
+                        nst = 4;
+                        ns = blocks;
+                    } else {
+                        wn = 32;
+                        bk = warp_k = 64;
+                        nst = 6;
+                    }
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
                 // Use four stages instead of splitting K between warps
