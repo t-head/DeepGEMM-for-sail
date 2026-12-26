@@ -572,12 +572,14 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
 
 // LaunchRuntime caches a single include hash per Derived runtime. Keep the
 // specialized include graph separate from the unchanged legacy BF16 runtime.
-// Only N/K/stages are compile-time; M stays runtime so varying prefill sizes
-// share one kernel per (N, K, stages).
+// M stays dynamic. Isolate the final-pair traversal from the original
+// kernel so other tail geometries retain their original loop.
 template <bool RowBias>
 class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime<RowBias>> {
 public:
-    using Args = PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args;
+    struct Args : PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args {
+        bool split_last_pair = false;
+    };
     struct Params {
         const cutlass::bfloat16_t *a, *b;
         cutlass::bfloat16_t* d;
@@ -586,12 +588,12 @@ public:
     };
     static auto compile_key(const Args& args) {
         return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
-            cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages);
+            cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages, args.split_last_pair);
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/{5}.cuh>
-using Kernel = deep_gemm::{8}<{0}, {1}, {2}>;
+using Kernel = deep_gemm::{8}<{0}, {1}, {2}{9}>;
 static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 __global__ void {3}(typename Kernel::Params params{6}) {{
@@ -606,7 +608,8 @@ __global__ void {3}(typename Kernel::Params params{6}) {{
             args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params),
             RowBias ? "bf16_bias_buffered" : "bf16_buffered_output",
             RowBias ? ", const cutlass::bfloat16_t* bias" : "", RowBias ? ", bias" : "",
-            RowBias ? "BufferedBf16BiasKernel" : "BufferedBf16Kernel");
+            RowBias ? "BufferedBf16BiasKernel" : "BufferedBf16Kernel",
+            args.split_last_pair ? ", deep_gemm::BufferedBf16Epilogue, true" : "");
     }
 };
 
@@ -2213,6 +2216,13 @@ template <bool RowBias = false>
     args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
         "ppu0015_bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
     args.kernel_params.problem_shape = {m,n,k,1};
+    // A compact final row shares a swizzle group with a full row when
+    // the grid has an even number of rows. Use the linear tail loop only
+    // when the input pipeline can carry a prefix between output tiles.
+    const int pair_rows = m % (2 * 256);
+    args.split_last_pair = p2 && m >= 1024 && pair_rows > 256 && pair_rows <= 256 + 192 &&
+                           (k / 64) % stages == 0;
+    if (args.split_last_pair) args.launch_info.kernel_name += "_split_pair";
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;

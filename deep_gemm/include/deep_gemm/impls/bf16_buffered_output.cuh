@@ -164,7 +164,8 @@ struct BufferedBf16Epilogue {
 // Reuse the existing atoms, Params ABI and scheduler for arbitrary M tails
 // and vector-aligned N. Incomplete K rings restart instead of carrying a
 // prefetched prefix across the epilogue.
-template <int N, int K, int Stages, template <int, bool> class BufferedEpilogue = BufferedBf16Epilogue>
+template <int N, int K, int Stages, template <int, bool> class BufferedEpilogue = BufferedBf16Epilogue,
+          bool SplitLastPair = false>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
     cutlass::platform::integral_constant<GemmType, GemmType::Normal>> {
@@ -207,20 +208,32 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     const int warp = __shfl_sync(0xffffffffU, threadIdx.x / 32, 0), lane = threadIdx.x % 32;
     typename Loop<64>::Params q{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
     uint32_t mb = 0, nb = 0;
-    bool valid = scheduler.fetch_next_work(mb, nb);
+    // In a compact even-row grid, finish the last full row before
+    // visiting the short row. Prior two-row groups keep their swizzle.
+    static_assert(!SplitLastPair || kCarry, "a linear tail requires a complete input ring");
+    const auto fetch = [&]() {
+      const bool available = scheduler.fetch_next_work(mb, nb);
+      if (SplitLastPair && available && mb >= scheduler.num_aligned_m_blocks - 2) {
+        // Recover the original position in the pair, then split it by row.
+        constexpr uint32_t columns = 1 + (N - 1) / 256;
+        const uint32_t pos = 2 * nb + (mb & 1);
+        mb = scheduler.num_aligned_m_blocks - 2 + (pos >= columns);
+        nb = pos >= columns ? pos - columns : pos;
+      }
+      return available;
+    };
+    bool valid = fetch();
     int m = int(mb) * 256, n = int(nb) * 256;
     if (valid) Loop<64>::issue_buffered_prefix(smem, warp, q, m, n);
-    // With a full M tile or an odd number of M tiles, the scheduler's
-    // final partial row is a standalone swizzle group. Keep the original
-    // full-then-tail loop, avoiding per-tile geometry branches in this case.
+    // The final compact row now runs contiguously for either parity.
     // M is a runtime parameter, so this geometry test runs per launch.
     const bool linear_tail = p.M >= 1024 &&
         (p.M % 256 == 0 || (((p.M + 255) / 256) % 2 == 1 && p.M % 256 <= 192));
-    if (kCarry && linear_tail) {
+    if (kCarry && (SplitLastPair || linear_tail)) {
       bool ready = false;
       uint32_t ar[2][4][4], br[2][4][4];
       while (valid && m + 256 <= p.M) {
-        const bool next = scheduler.fetch_next_work(mb, nb);
+        const bool next = fetch();
         const int next_m = int(mb) * 256, next_n = int(nb) * 256;
         float acc[4][4][8] = {};
         Loop<64>::run_buffered(q, smem, warp, warp / 4, warp % 4, m, n, acc,
