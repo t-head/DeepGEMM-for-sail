@@ -1685,7 +1685,7 @@ template <bool RowBias = false, bool TN = false>
                                                            deep_gemm_lut::RuntimeLutKind::BF16))) return false;
     using Runtime = BF16BufferedOutputRuntime<RowBias>;
     typename Runtime::Args args{};
-    args.wide = !RowBias && !TN && wide_nt_pipeline(n, k);
+    args.wide = !RowBias && !TN && wide_nt_pipeline(m, n, k);
     const int stages = args.wide ? 4 : ring_stages;
     args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
         "ppu0015_bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};

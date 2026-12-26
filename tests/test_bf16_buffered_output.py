@@ -224,6 +224,14 @@ def test_buffered_cache_order_independent(tmp_path):
 
 
 POLICY_ASSERTIONS = '''
+using deep_gemm_bf16_common::wide_nt_pipeline;
+static_assert(wide_nt_pipeline(4096, 16384, 4096));
+static_assert(!wide_nt_pipeline(4097, 16384, 4096));
+static_assert(!wide_nt_pipeline(4096 + 192, 16384, 4096));
+static_assert(wide_nt_pipeline(4096 + 193, 16384, 4096));
+static_assert(wide_nt_pipeline(4096 + 257, 16384, 4096));
+static_assert(wide_nt_pipeline(38 * 256 + 1, 16384, 4096));
+static_assert(wide_nt_pipeline(5377, 21504, 5376));
 using deep_gemm_bf16_common::buffered_output_stages;
 static_assert(buffered_output_stages(27280,14336,3072,39,39,true,true) == 3);
 static_assert(buffered_output_stages(27280,3072,14336,39,39,true,true) == 4);

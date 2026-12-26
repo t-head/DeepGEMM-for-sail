@@ -2,8 +2,13 @@
 
 namespace deep_gemm_bf16_common {
 
+constexpr int buffered_ctas = 39;
+
 // Four full stages can carry an entire weight panel across output tiles.
-constexpr bool wide_nt_pipeline(int n, int k) {
+constexpr bool wide_nt_pipeline(int m, int n, int k) {
+    // Buffered NT can run a standalone M tail with four 48-row warps.
+    const int tail = m % (2 * 256);
+    if (tail > 0 && tail <= 192 && m / 256 + 1 < buffered_ctas && k % 512 == 0) return false;
     return k >= 4096 && k % 256 == 0 && n % 256 == 0 && n >= 4LL * k;
 }
 
@@ -22,7 +27,6 @@ constexpr int buffered_output_shape_stages(int m, int n, int k, bool tn = false)
 // columns and two full waves of complete tiles to amortize startup and tails.
 constexpr bool buffered_output_automatic(int m, int n, int k, bool tn = false) {
     constexpr int tile_size = 256;
-    constexpr int buffered_ctas = 39;
     return m >= 1024 && n / tile_size >= 3 &&
            (tn || k <= m) &&
            1LL * (m / tile_size) * (n / tile_size) >= 2 * buffered_ctas;
@@ -30,7 +34,7 @@ constexpr bool buffered_output_automatic(int m, int n, int k, bool tn = false) {
 
 constexpr int buffered_output_stages(int m, int n, int k, int scheduled_cus,
                                     int physical_cus, bool m890, bool eligible, bool tn = false) {
-    return eligible && m890 && scheduled_cus == 39 && physical_cus == 39
+    return eligible && m890 && scheduled_cus == buffered_ctas && physical_cus == buffered_ctas
         ? buffered_output_shape_stages(m, n, k, tn) : 0;
 }
 

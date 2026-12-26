@@ -157,6 +157,7 @@ def test_bf16_buffered_offsets(monkeypatch):
         ('nt', 128, 7168, 5376), ('nt', 256, 5120, 5120), ('nn', 1025, 4096, 4096),
         ('nn', 4097, 4096, 4096), ('tn', 4097, 2048, 4096),
         ('tn', 4096, 2048, 257), ('tn', 5376, 7168, 193), ('nt', 4097, 16384, 4096),
+        ('nt', 5377, 21504, 5376),
     )
     for layout, m, n, k in cases:
         gemm = getattr(deep_gemm, 'bf16_gemm_' + layout)
