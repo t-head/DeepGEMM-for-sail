@@ -1072,7 +1072,7 @@ inline constexpr bool fp8_dense_needs_promotion(int k) { return k > 4096; }
 // The additional FP32 accumulator makes wide warp tiles spill on PPU0015.
 // Apply only to automatic FP8 selection; caller configs and runtime LUTs win.
 template <typename Config>
-inline Config constrain_fp8_promotion_config(Config config, int k, int m, int n) {
+inline Config constrain_fp8_promotion_config(Config config, int k, int m, int n, int dense_sms = 0) {
     const auto refine = [k](Config candidate) {
         auto& [sms, bm, bn, bk, wm, wn, stages, smem] = candidate;
         if (fp8_dense_needs_promotion(k) && wm * wn > 2048) {
@@ -1084,10 +1084,14 @@ inline Config constrain_fp8_promotion_config(Config config, int k, int m, int n)
     };
     config = refine(config);
     const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
-    if ((bm / wm) * (bn / wn) > deep_gemm_adaptive::MAX_WARPS_PER_BLOCK) {
-        // Reducing WM for FP32 promotion can invalidate an adaptive warp
-        // grid. Reuse the ordinary dense selector for this automatic call.
-        config = refine(deep_gemm_int8::get_best_configs_dense_ppu1v5(m, n, k, 1, get_num_sms()));
+    const int warps = (bm / wm) * (bn / wn);
+    // Above 24 warps, the 128-register limit spills the second accumulator
+    // for a 2048-element warp tile. Keep explicit policies and collectives.
+    const bool spills = dense_sms > 0 && fp8_dense_needs_promotion(k) && warps > 24 && wm * wn == 2048 &&
+        !std::getenv("DG_INT8_ADAPTIVE") && !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal);
+    if (warps > deep_gemm_adaptive::MAX_WARPS_PER_BLOCK || spills) {
+        const int budget = dense_sms > 0 ? dense_sms : get_num_sms();
+        config = refine(deep_gemm_int8::get_best_configs_dense_ppu1v5(m, n, k, 1, budget));
     }
     TORCH_CHECK((std::get<1>(config) / std::get<4>(config)) *
                 (std::get<2>(config) / std::get<5>(config)) <= deep_gemm_adaptive::MAX_WARPS_PER_BLOCK,

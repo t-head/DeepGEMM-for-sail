@@ -443,6 +443,16 @@ int int8_checks() {
         cute::get<2>(a.kernel_params.problem_shape) = 7168;
     }, "FP8 long-K promotion");
     cute::get<2>(args.kernel_params.problem_shape) = 7168;
+    // The fourth group of eight warps caps a promoted warp at 128 registers.
+    deep_gemm_int8::DenseTile wide_grid{39, 128, 448, 128, 64, 32, 3, {0, 128, 0}};
+    auto smaller = wide_grid;
+    std::get<2>(smaller) = 384;
+    if (!std::getenv("DG_INT8_ADAPTIVE") &&
+        (constrain_fp8_promotion_config(wide_grid, 7168, 120, 17472, 39) == wide_grid ||
+         constrain_fp8_promotion_config(wide_grid, 7168, 120, 17472) != wide_grid ||
+         constrain_fp8_promotion_config(wide_grid, 4096, 120, 17472, 39) != wide_grid ||
+         constrain_fp8_promotion_config(smaller, 7168, 120, 14976, 39) != smaller))
+        throw std::runtime_error("FP8 dense promotion register budget mismatch");
     const auto promoted = Runtime::generate_impl(args);
     if (promoted.find("Fp8ChannelwiseMainloop") == std::string::npos ||
         promoted.find("gemm_comm") != std::string::npos)

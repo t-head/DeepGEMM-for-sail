@@ -761,7 +761,9 @@ static WorkConfigTuple a8w8_config(const torch::Tensor& lhs, int m, int n, int k
                         }
                     }
                 }
-                const auto adjusted = constrain_fp8_promotion_config(config, k, m, n);
+                const bool adaptive_dense = dense_s2_opt && plain_dense &&
+                    num_sms == device_runtime->get_prop()->multiProcessorCount;
+                const auto adjusted = constrain_fp8_promotion_config(config, k, m, n, adaptive_dense ? num_sms : 0);
                 if (adjusted != config) {
                     config = adjusted;
                     dense_s2_opt = false;
