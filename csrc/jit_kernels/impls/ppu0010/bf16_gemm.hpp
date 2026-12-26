@@ -837,6 +837,17 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             use_memory_policies = memory_policies_enabled();
             if constexpr (Variant == Bf16GemmVariant::kDefault &&
                           std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
+                // One column of eight-warp CTAs cannot hide memory latency
+                // behind a second wave. Split the three stages into six
+                // at constant input footprint and keep the warp layout.
+                if (!limited && bk == 128 && warp_k == bk && nst == 3 &&
+                    bm == 4 * wm && bn == 2 * wn && n <= bn && n % 8 == 0 &&
+                    m > (num_sms / 2) * bm && m <= num_sms * bm &&
+                    k >= 2048 && k % 128 == 0) {
+                    bk = warp_k = 64;
+                    nst = 6;
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                }
                 // A tall single column already fills most of a wave.
                 // Partition the output into five warp columns instead of
                 // splitting the reduction, and overlap six smaller loads.
