@@ -794,6 +794,22 @@ int fp8_cute_free_checks() {
         single_wave(97, four_waves + 16, 7168) ||
         single_wave(97, four_waves, 7168, true).value().block_n != 64)
         throw std::runtime_error("FP8 CuteFree wide column fill mismatch");
+    auto filled = single_wave(97, panel - 240, 6144);
+    auto widened = single_wave(128, panel + 16, 7168);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? (filled || widened) :
+        (!filled || filled->block_m != 128 || filled->block_n != 320 || filled->block_k != 128 ||
+        filled->warp_m != 32 || filled->warp_n != 80 || filled->num_stages != 4 || filled->grid_x != 39 ||
+        !widened || widened->block_n != 336 || widened->warp_n != 48 || widened->grid_x > 39 ||
+        single_wave(128, 39 * 336, 7168).value().grid_x != 39 ||
+        single_wave(128, 2 * panel, 7168).value().grid_x != 78 ||
+        single_wave(128, 3 * panel, 8192).value().grid_x != 117))
+        throw std::runtime_error("FP8 CuteFree promoted panel dispatch mismatch");
+    if (single_wave(128, 4 * panel, 8192).value().block_n != 256 ||
+        single_wave(97, panel - 256, 6144) || single_wave(128, 39 * 336 + 16, 7168) ||
+        single_wave(128, panel, 5632) || single_wave(128, panel, 6272) ||
+        single_wave(128, panel - 2, 7168) || single_wave(128, panel, 7168, true).value().block_n != 64 ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(128, panel, 7168, 12, 39))
+        throw std::runtime_error("FP8 CuteFree promoted panel fallback mismatch");
     auto clamped = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 8192, 512, 39, 39);
     if (!clamped || clamped->block_n != 32 || clamped->num_stages != 4 || !clamped->nonpersistent)
         throw std::runtime_error("FP8 CuteFree try_1wave failed to budget clamped stages");
