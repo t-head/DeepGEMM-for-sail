@@ -453,6 +453,14 @@ int int8_checks() {
          constrain_fp8_promotion_config(wide_grid, 4096, 120, 17472, 39) != wide_grid ||
          constrain_fp8_promotion_config(smaller, 7168, 120, 14976, 39) != smaller))
         throw std::runtime_error("FP8 dense promotion register budget mismatch");
+    deep_gemm_int8::DenseTile shallow{39, 128, 320, 256, 64, 32, 2, {0, 128, 0}};
+    if (!std::getenv("DG_INT8_ADAPTIVE") &&
+        (constrain_fp8_promotion_config(shallow, 7168, 120, 39 * 320 - 16, 39) != shallow ||
+         constrain_fp8_promotion_config(shallow, 7168, 120, 78 * 320, 39) != shallow ||
+         constrain_fp8_promotion_config(shallow, 7168, 120, 78 * 320 - 16, 39) == shallow ||
+         constrain_fp8_promotion_config(shallow, 7168, 120, 78 * 320 - 16) != shallow ||
+         constrain_fp8_promotion_config(shallow, 4096, 120, 78 * 320 - 16, 39) != shallow))
+        throw std::runtime_error("FP8 promotion wave guard mismatch");
     const auto promoted = Runtime::generate_impl(args);
     if (promoted.find("Fp8ChannelwiseMainloop") == std::string::npos ||
         promoted.find("gemm_comm") != std::string::npos)

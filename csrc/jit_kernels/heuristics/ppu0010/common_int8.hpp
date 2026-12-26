@@ -1085,9 +1085,12 @@ inline Config constrain_fp8_promotion_config(Config config, int k, int m, int n,
     config = refine(config);
     const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
     const int warps = (bm / wm) * (bn / wn);
-    // Above 24 warps, the 128-register limit spills the second accumulator
-    // for a 2048-element warp tile. Keep explicit policies and collectives.
-    const bool spills = dense_sms > 0 && fp8_dense_needs_promotion(k) && warps > 24 && wm * wn == 2048 &&
+    // Above 24 warps the second accumulator spills. With double-buffered
+    // BK256 the predicated N tail also increases stack usage. Keep the
+    // wider grid for one wave or an aligned epilogue.
+    const bool shallow_multiwave = bk == 256 && stages == 2 && n % bn != 0 && n > int64_t(bn) * dense_sms;
+    const bool spills = dense_sms > 0 && fp8_dense_needs_promotion(k) && wm * wn == 2048 &&
+        (warps > 24 || shallow_multiwave) &&
         !std::getenv("DG_INT8_ADAPTIVE") && !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal);
     if (warps > deep_gemm_adaptive::MAX_WARPS_PER_BLOCK || spills) {
         const int budget = dense_sms > 0 ? dense_sms : get_num_sms();
