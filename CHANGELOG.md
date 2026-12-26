@@ -6,6 +6,23 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ## unreleased
 
+### Fixed
+
+- [M890 masked MXFP4 GEMM](docs/api/masked_fp4.md) keeps scheduler arguments
+  alive during dynamic execution and honors explicit static tiles, compatible
+  LUT entries and `max_block_n`. Odd N uses WithTsm. Invalid explicit tiles,
+  SBO overlap and nonempty signals raise errors before compilation.
+- M890P MXFP4 GEMMs and routing require HGCC (`DG_JIT_USE_HGRTC=0`).
+  They reject HGRTC before creating JIT files. FP4 four-phase routing
+  initializes each padding slot once. Other routing kernels are unchanged.
+- MXFP4 checks input scale byte pitches before JIT. GroupedFused uses
+  64-bit expert and token offsets, including weights beyond 4 GiB.
+  It zero-pads partial K tiles and bounds compact writes. Regenerate FP4
+  routing metadata with `moe_align_block_size` to get the flat token vector
+  that preserves the exact output row count.
+  Mixed-width dynamic builders construct their own epilogue parameters.
+  None and empty `out_scale` select BF16 across grouped MXFP4 paths.
+
 ### Added
 
 - **M890 M-grouped BF16 GEMM** adds `m_grouped_bf16_gemm_nn_contiguous`

@@ -3,6 +3,8 @@
 #include <torch/python.h>
 #include <cstdint>
 #include <cstring>
+#include <new>
+#include <cstddef>
 #include <string>
 #include "cute/tensor.hpp"
 #include "../../../jit/compiler.hpp"
@@ -159,10 +161,32 @@ public:
         int32_t* ptr_sync_ce{nullptr};
     };
 
+    using WithTsmParams = GemmKernelParamsT<EpilogueArgsWithTsm>;
+    using NoTsmParams = GemmKernelParamsT<EpilogueArgsNoTsm>;
+    using FusedParams = GemmKernelParamsT<EpilogueArgsSiluAndMulPostQuant>;
+    static_assert(sizeof(WithTsmParams) == 280 && sizeof(NoTsmParams) == 320 && sizeof(FusedParams) == 336);
+    static_assert(offsetof(WithTsmParams, collective_epilogue_params) == 136 &&
+                  offsetof(NoTsmParams, collective_epilogue_params) == 136 &&
+                  offsetof(FusedParams, collective_epilogue_params) == 136);
+    static_assert(offsetof(WithTsmParams, scheduler) == 240 && offsetof(NoTsmParams, scheduler) == 280 &&
+                  offsetof(FusedParams, scheduler) == 296);
+
+    // Assignment cannot start a non-trivially default-constructed union member's lifetime.
+    // Construct in-place and use the pointer returned by placement new.
     union KernelParams {
         GemmKernelParamsT<EpilogueArgsWithTsm> with_tsm;
         GemmKernelParamsT<EpilogueArgsNoTsm> no_tsm;
         GemmKernelParamsT<EpilogueArgsSiluAndMulPostQuant> silu_and_mul_post_quant;
+
+        auto& init_with_tsm() {
+            return *::new (static_cast<void*>(&with_tsm)) decltype(with_tsm){};
+        }
+        auto& init_no_tsm() {
+            return *::new (static_cast<void*>(&no_tsm)) decltype(no_tsm){};
+        }
+        auto& init_silu_and_mul_post_quant() {
+            return *::new (static_cast<void*>(&silu_and_mul_post_quant)) decltype(silu_and_mul_post_quant){};
+        }
     };
 
     // fused -> CollectiveEpilogueSiluAndMulPostQuant, whose Arguments derives from the NoTsm ones
@@ -185,8 +209,20 @@ public:
     union DynamicTileKernelParams {
         DynamicTileParamsT<EpilogueArgsNoTsm> dynamic_tile_no_tsm;
         DynamicTileParamsT<EpilogueArgsSiluAndMulPostQuant> dynamic_tile_silu_and_mul_post_quant;
+
+        auto& init_dynamic_tile_no_tsm() {
+            return *::new (static_cast<void*>(&dynamic_tile_no_tsm)) decltype(dynamic_tile_no_tsm){};
+        }
+        auto& init_dynamic_tile_silu_and_mul_post_quant() {
+            return *::new (static_cast<void*>(&dynamic_tile_silu_and_mul_post_quant)) decltype(dynamic_tile_silu_and_mul_post_quant){};
+        }
     };
 
+    static_assert(sizeof(KernelParams) == 336 && sizeof(DynamicTileKernelParams) == 264);
+    static_assert(offsetof(KernelParams, with_tsm) == 0 && offsetof(KernelParams, no_tsm) == 0 &&
+                  offsetof(KernelParams, silu_and_mul_post_quant) == 0);
+    static_assert(offsetof(DynamicTileKernelParams, dynamic_tile_no_tsm) == 0 &&
+                  offsetof(DynamicTileKernelParams, dynamic_tile_silu_and_mul_post_quant) == 0);
     static_assert(sizeof(DynamicTileParamsT<EpilogueArgsNoTsm>) == 248
         && sizeof(DynamicTileParamsT<EpilogueArgsSiluAndMulPostQuant>) == 264, "DynamicTile params layout changed");
     static_assert(offsetof(DynamicTileParamsT<EpilogueArgsNoTsm>, epi_params) == 96
@@ -223,7 +259,9 @@ public:
         // whenever AlignmentD is 1 (the bias / odd-N configurations).
         const std::string fused_smem_guard =
             args.launch_info.epilogue_type != "Default"
-                ? "static_assert(CollectiveEpilogueSiluAndMulPostQuant::get_shared_storage_size(BLOCK_M, BLOCK_N)\n"
+                ? "static_assert(BLOCK_N == 64 || (BLOCK_N > 0 && BLOCK_N % 128 == 0),\n"
+                  "              \"invalid fused FP4 scale-slot width\");\n"
+                  "static_assert(CollectiveEpilogueSiluAndMulPostQuant::get_shared_storage_size(BLOCK_M, BLOCK_N)\n"
                   "                  <= GemmKernel::SharedStorageSize,\n"
                   "              \"fused epilogue act tile exceeds the kernel shared storage\");\n"
                 : "";
@@ -406,7 +444,7 @@ using CollectiveEpilogue = typename cutlass::platform::conditional<
 // fused epilogue's SFD addressing.
 using TileScheduler = DeepGemmScheduler<
     kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N * N_EXPAND, NUM_GROUPS,
-    ceil_div(SHAPE_N, BLOCK_N * N_EXPAND), 2, kEpilogueType>;
+    1 + (SHAPE_N - 1) / (BLOCK_N * N_EXPAND), 2, kEpilogueType>;
 
 // Both the collective and the kernel are chosen on the device from DispatchPolicy::Schedule
 // (same contract as the INT8/BF16 overlap-prologue kernels); the host only picks the policy.
@@ -416,8 +454,7 @@ using GemmKernel = deep_gemm::Fp4GemmKernelSelector<
 
 // This kernel declares `extern __shared__`, so its dynamic smem size comes from the launch, and the
 // host can only supply an estimate (get_smem_config_fp4) -- it cannot see SharedStorageSize.
-// Assert the two agree: an under-estimate corrupts memory, an over-estimate silently costs
-// occupancy.
+// Match the allocation to the kernel layout without reserving extra space that lowers occupancy.
 static_assert(GemmKernel::SharedStorageSize == {},
               "host get_smem_config_fp4() disagrees with the kernel's SharedStorageSize -- "
               "update csrc/jit_kernels/heuristics/ppu0015/common_fp4.hpp");
@@ -489,6 +526,14 @@ public:
         DynamicTileKernelParams kernel_params;
     };
 
+    static auto compile_key(const Args& args) {
+        const auto& info = args.launch_info;
+        return std::make_tuple(info.n, info.k, info.num_groups, info.dynamic_tile_id,
+                               info.gemm_type, info.kernel_name, info.epilogue_type,
+                               info.apply_swiglu_limit, info.swizzle_b,
+                               args.launch_args.smem_size, args.launch_args.block_dim.x);
+    }
+
     static std::string generate_impl(const Args& args) {
         return fmt::format(
             R"(
@@ -523,10 +568,9 @@ using GemmKernel = cutlass::gemm::kernel::Fp4DeepGemmDynamicTile<
     kSwizzleB
 >;
 
-// The dynamic-tile kernel decides its own tile shape from kDynamicTileId, so get_smem_config_fp4()
-// cannot compute SharedStorageSize. The host looks up a table (dynamic_tile_shared_storage_size)
-// populated by hgcc probing each variant; this static_assert pins the expectation so any device-
-// side change fails to compile rather than corrupting memory at launch.
+// Keep both host launch constants in sync with the selected family.
+static_assert(GemmKernel::MaxThreadsPerBlock == {},
+              "update dynamic_tile_launch_const block_threads in common_fp4.hpp");
 static_assert(GemmKernel::SharedStorageSize == {},
               "host dynamic_tile_shared_storage_size disagrees with the kernel's SharedStorageSize "
               "-- update the table in csrc/jit_kernels/heuristics/ppu0015/common_fp4.hpp");
@@ -546,7 +590,7 @@ __global__ void {}(
             args.launch_info.dynamic_tile_id, args.launch_info.gemm_type,
             args.launch_info.epilogue_type, args.launch_info.apply_swiglu_limit,
             args.launch_info.swizzle_b,
-            args.launch_args.smem_size,
+            args.launch_args.block_dim.x, args.launch_args.smem_size,
             args.launch_info.kernel_name);
     }
 
@@ -562,6 +606,7 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
                      const int& m, const int& n, const int& k,
                      std::optional<ConfigTuple> configs = std::nullopt) {
     int num_sms = get_num_sms();
+    deep_gemm_fp4_common::check_fp4_scale_pitches(m, n);
     // Determine bias
     bool hasBias = bias.numel() > 0;
 
@@ -632,8 +677,7 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
     // Branch exactly like the device-side CollectiveEpilogue conditional in generate_impl:
     // the TSM fallback claims `hasBias || SHAPE_N % 2 != 0` first, everything else is the fast path.
     if (hasBias || n % 2 != 0) {
-        auto& params = args.kernel_params.with_tsm;
-        params = {};
+        auto& params = args.kernel_params.init_with_tsm();
         params.mode = cutlass::gemm::GemmUniversalMode::kGemm;
         params.problem_shape = {m, n, k, 1};
         params.collective_mainloop_params = mainloop_params;
@@ -651,8 +695,7 @@ static void fp4_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
         params.workspace = nullptr;
         params.signal = nullptr;
     } else {
-        auto& params = args.kernel_params.no_tsm;
-        params = {};
+        auto& params = args.kernel_params.init_no_tsm();
         params.mode = cutlass::gemm::GemmUniversalMode::kGemm;
         params.problem_shape = {m, n, k, 1};
         params.collective_mainloop_params = mainloop_params;

@@ -2806,6 +2806,9 @@ def make_grouped_fp4_bias(args):
 
 
 def test_m_grouped_gemm_masked(args) -> None:
+    if args.get('fp4_regression') == 'dynamic_tile':
+        from test_fp4_core import test_masked_dynamic_tile
+        return test_masked_dynamic_tile(check_accuracy=get_acc_check())
     if args['data_type'] == 'w4a8_nvfp4':
         return run_nvfp4_case(args)
     print('Testing grouped masked GEMM:')

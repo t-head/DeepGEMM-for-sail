@@ -18,6 +18,9 @@
 #include "../../heuristics/ppu0015/common_fp4.hpp"
 #include <deep_gemm/common/fused_gemm_common.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
+#define DEEP_GEMM_FP4_FUSED_MOE_ARGS_ONLY
+#include <deep_gemm/impls/ppu0015_fused_moe_fp4_gemm.cuh>
+#undef DEEP_GEMM_FP4_FUSED_MOE_ARGS_ONLY
 
 namespace deep_gemm {
 
@@ -353,7 +356,7 @@ public:
     struct Args {
         LaunchInfo launch_info;
         LaunchArgs launch_args;
-        Fp4QuantGemmArgs kernel_params;
+        Fp4FusedMoeArgs kernel_params;
     };
 
     static std::string generate_impl(const Args& args) {
@@ -380,7 +383,7 @@ static constexpr GemmType kGemmType = GemmType::MGroupedFused;
 
 extern "C"
 __launch_bounds__(BLOCK_SIZE, 1)
-__global__ void {}(const Fp4QuantGemmArgs args) {{
+__global__ void {}(const Fp4FusedMoeArgs args) {{
     fp4_gemm_fused_moe_kernel_impl<
         kGemmType, SHAPE_N, SHAPE_K, NUM_GROUPS,
         BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N,
@@ -516,6 +519,17 @@ static void m_grouped_gemm_perchannel_nt_fused_impl(
 // --------------------------------------------------------------------------
 // FP4 fused MoE GEMM
 // --------------------------------------------------------------------------
+static void check_grouped_fused_fp4_config(const FusedCommonConfigTuple& config,
+                                            int groups, int n, int k, int64_t rows, bool fused) {
+    const auto& [sms, bm, bn, bk, wm, wn, stages] = config;
+    TORCH_CHECK(sms > 0 && sms <= device_runtime->get_num_sms() &&
+                deep_gemm_fp4_common::valid_grouped_fused_fp4_tile(bm, bn, bk, wm, wn, stages, fused),
+                "invalid GroupedFused FP4 tile configuration");
+    deep_gemm_fp4_common::check_fp4_expert_addresses(groups, n, k, rows, bm, bn);
+    TORCH_CHECK(!fused || deep_gemm_fp4_common::valid_fused_fp4_addressing(rows, n, bm, bn, wm, wn),
+                "invalid fused FP4 output strides");
+}
+
 static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     const torch::Tensor& lhs,
     const torch::Tensor& lhs_scales,
@@ -535,11 +549,8 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     const auto& [num_groups, n, k_] = get_shape<3>(rhs);
     const int64_t m_sum = out.size(0);
 
-    // Return before JIT compilation for an empty sorted output.
-    if (m_sum == 0) return;
-
     const auto [num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages] = configs;
-    const bool enable_act_and_quant_fusing = out_scale.defined();
+    const bool enable_act_and_quant_fusing = out_scale.defined() && out_scale.numel() > 0;
     const bool apply_swiglu_limit = swiglu_limit > 0.0f;
     const EpilogueType kEpilogueType = enable_act_and_quant_fusing
         ? deep_gemm_fp4_common::get_epilogue_type(activation_type) : EpilogueType::Default;
@@ -552,7 +563,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
         num_stages, block_m, block_n, block_k, enable_act_and_quant_fusing);
 
     const std::string kernel_name = "ppu0015_fp4_fused_moe_gemm";
-    Fp4QuantGemmArgs kernel_params{};
+    Fp4FusedMoeArgs kernel_params{};
     kernel_params.a_ptr = lhs.data_ptr();
     kernel_params.b_ptr = rhs.data_ptr();
     kernel_params.c_ptr = out.data_ptr();
@@ -563,7 +574,8 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     kernel_params.scale_a_ptr = lhs_scales.data_ptr();
     kernel_params.scale_b_ptr = rhs_scales.data_ptr();
     kernel_params.sfd_ptr = enable_act_and_quant_fusing ? out_scale.data_ptr() : nullptr;
-    kernel_params.shape_m_out = static_cast<uint32_t>(m_sum);
+    kernel_params.out_rows = static_cast<uint32_t>(m_sum);
+    kernel_params.route_blocks = static_cast<uint32_t>(std::min<int64_t>(expert_ids_and_cumsum.size(0), m_sum));
     kernel_params.swiglu_limit = swiglu_limit;
 
     auto args = Fp4FusedMoeRuntime::Args{
@@ -582,6 +594,7 @@ static void m_grouped_gemm_fp4_fp4_bf16_nt_fused_impl(
     int blocks_per_cu = 0;
     DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
         &blocks_per_cu, kernel, block_size, smem_size));
+    TORCH_CHECK(blocks_per_cu > 0, "GroupedFused FP4 kernel has zero occupancy");
     args.launch_args.grid_dim.x *= blocks_per_cu;
 
     DgProfParam dg_prof_params;

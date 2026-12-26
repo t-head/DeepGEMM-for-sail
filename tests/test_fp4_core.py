@@ -159,6 +159,533 @@ def test_m_grouped_gemm_nopad(args) -> None:
     print(f"Passed with acc_check. diff: {diff}\n")
     return
 
+def _check_grouped_fused_bounds(reject, trace=None):
+    """Exercise both packed K tails, compact destinations and empty scale tensors."""
+    cfg = (deep_gemm.get_num_sms(), 16, 64, 128, 16, 32, 3)
+
+    def full(shape, value, dtype=torch.uint8):
+        return torch.full(shape, value, dtype=dtype, device='cuda')
+
+    def inputs(p):
+        pairs = (p + 31) // 32
+        return ((full((1, p), 0x22), full((1, pairs), 0x7f7f, torch.uint16)),
+                (full((3, 128, p), 0x22), full((3, pairs, 128), 0x7f7f, torch.uint16).transpose(1, 2)))
+
+    def align(topk, tile=cfg):
+        return moe_align_block_size(a[0], b[0], full((1, topk), 2, torch.int32), config=tile)
+
+    def call(out, scales):
+        deep_gemm.m_grouped_fp4_gemm_nt_fused(a, b, out, rows, meta, order, blocks, cfg, out_scale=scales)
+
+    a, b = inputs(64)
+    empty = full((0, 7), 0, torch.uint16)
+    for bk, wn in ((128, 64), (384, 32)):
+        reject('invalid GroupedFused FP4 tile', lambda: align(1, (cfg[0], 16, 64, bk, 16, wn, 3)))
+    _, rows, meta, order, blocks, _, _ = align(3)
+    packed, scales = full((3, 32), 0), full((3, 1), 0, torch.uint16)
+    reject('output capacity', lambda: call(full((2, 128), 0, torch.bfloat16), empty))
+    reject('output capacity', lambda: call(packed[:2], scales[:2]))
+    reject('out_scale shape', lambda: call(packed, scales[:2]))
+
+    for p in (400, 64):  # Pipeline refill and a tightly allocated single tile.
+        a, b = inputs(p)
+        _, rows, meta, order, blocks, _, _ = align(1)
+        assert a[0].untyped_storage().nbytes() == p
+        out = full((1, 128), float('nan'), torch.bfloat16)
+        if trace:
+            trace('ThreadblockShape[16, 64, 128], WarpShape[16, 32, 128]', lambda: call(out, empty))
+        else:
+            call(out, empty)
+        lhs = dequantize_fp4_torch(a[0], a[1].view(torch.uint8), torch.float32)
+        rhs = dequantize_fp4_torch(b[0][2], b[1][2].contiguous().view(torch.uint8), torch.float32)
+        ref = lhs @ rhs.T
+        diff = float(calc_diff(out, ref))
+        assert abs(diff) < 0.001 and torch.equal(out.float(), ref) and empty.shape == (0, 7)
+        print('exact FP32 tail', p * 2, diff)
+    out.fill_(float('nan'))
+    deep_gemm.m_grouped_fp4_gemm_nt_nopad(a, b, None, out, full((1,), 2, torch.int32), rows, out_scale=empty)
+    assert torch.equal(out.float(), ref) and empty.shape == (0, 7)
+    print('empty out_scale passed NoPad GroupedFused')
+
+    # Shift the compact row start and check all guard rows in the underlying storage.
+    _, rows, meta, order, blocks, _, _ = align(3)
+    for fused in (False, True):
+        buf = full((6, 32 if fused else 128), 0, torch.uint8 if fused else torch.bfloat16)
+        scales = full((6, 1), 0, torch.uint16)
+        for start in (0, 2, 3):
+            buf.zero_()
+            scales.zero_()
+            meta[0, 3] = start
+            call(buf[:3], scales[:3] if fused else empty)
+            idx = torch.arange(6, device='cuda')
+            valid = (idx >= start) & (idx < 3)
+            assert torch.equal(buf.ne(0).all(1), valid) and not buf[~valid].any()
+            if fused:
+                assert torch.equal(scales.view(torch.int16).ne(0).flatten(), valid)
+        print('guard passed', 'D+SFD' if fused else 'BF16')
+
+
+def _check_grouped_fused_storage(tile, trace):
+    """Compare packed D and paired E8M0 scales for a full tile and its final row."""
+    cfg = (deep_gemm.get_num_sms(), *tile)
+    m, n, k = 129, 256, 256
+    x = torch.full((m, k // 2), 0x22, dtype=torch.uint8, device='cuda')
+    sx = torch.full((m, k // 64), 0x7f7f, dtype=torch.uint16, device='cuda')
+    w = torch.full((1, n, k // 2), 0x22, dtype=torch.uint8, device='cuda')
+    sw = torch.full((1, n, k // 32), 127, dtype=torch.uint8, device='cuda')
+    # Exact dot products. Vary sign and exponent across the four up-projection groups.
+    for j in range(4):
+        cols = slice(n // 2 + 32 * j, n // 2 + 32 * (j + 1))
+        sw[:, cols] = 121 - j
+        if j % 2:
+            w[:, cols] = 0xaa
+    x[-1].fill_(0x11)
+    lhs = dequantize_fp4_torch(x, sx.view(torch.uint8), torch.float32)
+    rhs = dequantize_fp4_torch(w[0], sw[0], torch.float32)
+    ref, sf = silu_and_mul_post_quant_torch(lhs @ rhs.T, swiglu_limit=8.)
+    weights = preprocess_weights_and_scales(PreprocessMode.MXFP4, True, w, sw)
+    ids = torch.zeros((m, 1), device='cuda', dtype=torch.int32)
+    selected, rows, meta, order, blocks, inv, _ = moe_align_block_size(
+        x, w, ids, config=cfg, enable_act_and_quant_fusing=True)
+    assert tuple(selected) == cfg
+    out = torch.zeros((m, n // 4), device='cuda', dtype=torch.uint8)
+    scales = torch.zeros((m, n // 128), device='cuda', dtype=torch.uint16)
+    trace('smem_size:70976,', lambda: deep_gemm.m_grouped_fp4_gemm_nt_fused(
+        (x, sx), weights, out, rows, meta, order, blocks, cfg, out_scale=scales, swiglu_limit=8.))
+    assert torch.equal(out.index_select(0, inv.long()), ref)
+    actual = scales.view(torch.int16).index_select(0, inv.long()).contiguous().view(torch.uint8)
+    assert torch.equal(actual, sf)
+    print('GroupedFused 70976 packed D and SFD exact')
+
+
+def _fp4_fallback_inputs(tokens, topk, groups):
+    """Reference in original route order, independent of the device's expert-local scatter order."""
+    rng = torch.Generator(device='cpu').manual_seed(42)
+
+    def packed(shape):
+        return torch.randint(256, shape, dtype=torch.uint8, device='cpu', generator=rng).cuda()
+
+    a = packed((tokens, 64)), torch.full((tokens, 2), 0x7f7f, device='cuda', dtype=torch.uint16)
+    b = packed((groups, 128, 64)), torch.full((groups, 2, 128), 0x7f7f, device='cuda', dtype=torch.uint16).transpose(1, 2)
+    ids = torch.arange(tokens * topk, device='cuda', dtype=torch.int32).view(tokens, topk) % groups
+    return a, b, ids, _fp4_route_reference(a, b, ids)
+
+
+def _fp4_route_reference(a, b, ids):
+    lhs = dequantize_fp4_torch(a[0], a[1].view(torch.uint8), torch.float32)
+    rhs = dequantize_fp4_torch(b[0], b[1].contiguous().view(torch.uint8), torch.float32)
+    products = (lhs @ rhs.flatten(0, 1).T).view(len(lhs), len(rhs), -1)
+    return products[torch.arange(len(lhs), device='cuda')[:, None], ids.long()].flatten(0, 1)
+
+
+def _check_grouped_fused_graph():
+    """Capture routing, GEMM and inverse permutation with fixed tensor addresses."""
+    a, b, ids, original = _fp4_fallback_inputs(35, 2, 4)
+    cfg = (deep_gemm.get_num_sms(), 16, 64, 128, 16, 32, 3)
+    out = torch.empty_like(original, dtype=torch.bfloat16)
+
+    def routed():
+        _, rows, meta, order, blocks, inv, _ = moe_align_block_size(a[0], b[0], ids, config=cfg)
+        deep_gemm.m_grouped_fp4_gemm_nt_fused(a, b, out, rows, meta, order, blocks, cfg)
+        return out.index_select(0, inv.long())
+
+    assert abs(float(calc_diff(routed(), original))) < 0.001
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = routed()
+    # Rotate experts, then concentrate all rows on two experts. Both the
+    # destination mapping and the number of padded blocks change.
+    for i, updated in enumerate(((ids + 1) % 4, ids % 2), 1):
+        ids.copy_(updated)
+        ref = _fp4_route_reference(a, b, ids)
+        assert float(calc_diff(original, ref)) > 0.1
+        original = ref
+        out.fill_(float('nan'))
+        actual.fill_(float('nan'))
+        graph.replay()
+        diff = float(calc_diff(actual, ref))
+        assert abs(diff) < 0.001, diff
+        print('GroupedFused graph FP32', i, diff)
+
+
+def _check_fp4_output_alignment(cache, trace=None):
+    """Use a fresh HGCC cache. A contiguous view can still start two bytes into storage."""
+    def operand(rows):
+        return (torch.full((4, rows, 1536), 0x22, device='cuda', dtype=torch.uint8),
+                torch.full((4, 48, rows), 0x7f7f, device='cuda', dtype=torch.uint16).transpose(1, 2))
+
+    a, b = operand(96), operand(512)
+    mask = torch.tensor([0, 1, 7, 40], device='cuda', dtype=torch.int32)
+    ids = torch.zeros(96, device='cuda', dtype=torch.int32)
+    storage = torch.empty(4 * 96 * 512 + 1, dtype=torch.bfloat16, device='cuda')
+    unaligned = storage[1:].view(4, 96, 512)
+    assert unaligned.is_contiguous() and unaligned.data_ptr() % 4 == 2
+    storage = torch.empty(4 * 96 * 512 + 2, dtype=torch.bfloat16, device='cuda')
+    aligned = storage[2:].view(4, 96, 512)
+    assert aligned.data_ptr() % 8 == 4
+    lhs, rhs = tuple(x[0] for x in a), tuple(x[0] for x in b)
+    gemm = deep_gemm.m_grouped_fp4_gemm_nt_masked
+    for alignment, call in (
+        (4, lambda: deep_gemm.fp4_gemm_nt(lhs, rhs, None, unaligned[0])),
+        (4, lambda: deep_gemm.m_grouped_fp4_gemm_nt_nopad(lhs, b, None, unaligned[0], ids)),
+        (4, lambda: gemm(a, b, None, unaligned, mask, 28)),
+        (8, lambda: gemm(a, b, None, aligned, mask, 28, swizzle_b=True)),
+    ):
+        try:
+            call()
+        except RuntimeError as exc:
+            assert f'{alignment}-byte align' in str(exc), exc
+        else:
+            raise AssertionError('accepted misaligned BF16 output')
+        assert not any(f.is_file() for f in cache.rglob('*'))
+    print('BF16 alignment rejected dense nopad masked swizzle before JIT, 0 files')
+    if trace is None:
+        return
+
+    storage = torch.empty(4 * 96 * 513 + 1, dtype=torch.bfloat16, device='cuda')
+    odd = storage[1:].view(4, 96, 513)
+    assert odd.data_ptr() % 4 == 2
+    valid = torch.arange(96, device='cuda')[None, :] < mask[:, None]
+    cfg = (deep_gemm.get_num_sms(), 32, 256, 128, 32, 32, 3, (0, 0, 0))
+    for path, weight, out, options in (
+        ('kernel:Static, epilogue:NoTsm', b, aligned, dict(configs=cfg)),
+        ('dynamic_tile_id:LargeK_G2', b, aligned, {}),
+        ('kernel:Static, epilogue:WithTsm', operand(513), odd, {}),
+    ):
+        out.fill_(-1232)
+        trace(path, lambda: gemm(a, weight, None, out, mask, 28, **options))
+        # Packed 0x22 with unit E8M0 scales gives 3072 unit products.
+        assert (out[valid] == 3072).all() and (out[~valid] == -1232).all()
+    print('BF16 views passed Static DynamicTile WithTsm')
+
+
+def _check_mxfp4_backend(*, latch=False):
+    """Run in a fresh process with a dedicated JIT directory."""
+    import os
+    from pathlib import Path
+
+    cache = Path(os.environ['DG_JIT_CACHE_DIR'])
+    a, b, ids, ref = _fp4_fallback_inputs(17, 1, 1)
+    cfg = (deep_gemm.get_num_sms(), 16, 64, 128, 16, 32, 3)
+    out = torch.full_like(ref, float('nan'), dtype=torch.bfloat16)
+    if os.environ['DG_JIT_USE_HGRTC'] == '0':
+        if os.environ['DG_JIT_DISABLE_PCH'] == '0':
+            _check_fp4_output_alignment(cache)
+        _, rows, meta, order, blocks, inv, _ = moe_align_block_size(a[0], b[0], ids, config=cfg)
+        deep_gemm.m_grouped_fp4_gemm_nt_fused(a, b, out, rows, meta, order, blocks, cfg)
+        diff = float(calc_diff(out.index_select(0, inv.long()), ref))
+        assert abs(diff) < 0.001, diff
+        print('HGCC FP32', os.environ['DG_JIT_DISABLE_PCH'], diff)
+        return
+
+    mask = torch.tensor([17], dtype=torch.int32, device='cuda')
+    meta = torch.tensor([[0, 17, 0, 0], [0, 17, 0, 0]], dtype=torch.int32, device='cuda')
+    order = torch.arange(32, dtype=torch.int32, device='cuda').clamp_max_(17)
+    blocks = torch.tensor([2], dtype=torch.int32, device='cuda')
+    batched = a[0][None], a[1].T.contiguous().T[None]
+    for call in (
+        lambda: deep_gemm.fp4_gemm_nt((a[0], batched[1][0]), (b[0][0], b[1][0]), None, out),
+        lambda: deep_gemm.m_grouped_fp4_gemm_nt_masked(batched, b, None, out[None], mask, 17),
+        lambda: deep_gemm.m_grouped_fp4_gemm_nt_nopad(a, b, None, out, ids.flatten()),
+        lambda: deep_gemm.m_grouped_fp4_gemm_nt_fused(a, b, out, mask, meta, order, blocks, cfg),
+        lambda: moe_align_block_size(a[0], b[0], ids, config=cfg),
+    ):
+        try:
+            call()
+        except RuntimeError as exc:
+            assert 'MXFP4 GEMM requires HGCC. Set DG_JIT_USE_HGRTC=0.' in str(exc), exc
+        else:
+            raise AssertionError('expected pre-JIT HGRTC rejection')
+        assert not any(f.is_file() for f in cache.rglob('*'))
+    print('HGRTC rejected dense masked nopad fused align before JIT, 0 files')
+
+    if latch:
+        # Reach the compiler through a non-FP4 operator. SDK 2.2.1 may
+        # leave an unreadable binary, but the compiler was already selected.
+        try:
+            moe_align_block_size(out, out[None], ids, config=cfg)
+            torch.cuda.synchronize()
+        except RuntimeError as exc:
+            assert 'Failed to inspect' in str(exc) and 'not recognized as a valid object file' in str(exc), exc
+        sources = list(cache.rglob('kernel.cu'))
+        assert len(sources) == 1 and 'ppu0010_moe_align_single_block' in sources[0].read_text()
+        def snapshot():
+            return {p: p.stat().st_mtime_ns for p in cache.rglob('*') if p.is_file()}
+        before = snapshot()
+        os.environ['DG_JIT_USE_HGRTC'] = '0'
+        try:
+            deep_gemm.m_grouped_fp4_gemm_nt_masked(batched, b, None, out[None], mask, 17)
+        except RuntimeError as exc:
+            assert 'MXFP4 GEMM requires HGCC' in str(exc), exc
+        else:
+            raise AssertionError('accepted a cached HGRTC compiler')
+        assert snapshot() == before
+        print('Cached HGRTC rejected after 1 -> 0, no new files')
+
+
+def test_masked_dynamic_tile(check_accuracy=True, *, lut_only=False):
+    """Check the actual selected path as the legacy return tuple can alias a static tile."""
+    import ctypes
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+
+    def operand(rows):
+        data = torch.randint(256, (4, rows, 1536), dtype=torch.uint8, device='cuda')
+        scales = torch.randint(125, 128, (4, 48, rows, 2), dtype=torch.uint8, device='cuda')
+        return data, scales.view(torch.uint16).squeeze(-1).transpose(1, 2)
+
+    def decode(pair):
+        data, scales = pair
+        return dequantize_fp4_torch(data, scales.contiguous().view(torch.uint8), torch.float32)
+
+    def check(out, counts):
+        lhs, rhs = decode(a), decode(b)
+        for g, rows in enumerate(counts):
+            assert (out[g, rows:] == sentinel).all(), f'invalid rows overwritten in group {g}'
+            if rows:
+                ref = lhs[g, :rows] @ rhs[g].T
+                assert calc_diff(out[g, :rows], ref) < 0.001, (g, rows)
+
+    def traced(path, fn):
+        # Capture C++ printf as well as the returned geometry. Restore stdout even on JIT failure.
+        flush = ctypes.CDLL(None).fflush
+        with tempfile.TemporaryFile() as log, patch.dict(os.environ, show_log='1'):
+            flush(None)
+            saved = os.dup(1)
+            try:
+                os.dup2(log.fileno(), 1)
+                result = fn()
+            finally:
+                flush(None)
+                os.dup2(saved, 1)
+                os.close(saved)
+                log.seek(0)
+                trace = log.read().decode(errors='replace')
+                print(trace)
+        if check_accuracy:
+            assert path in trace, trace
+        return result
+
+    def run(path, em=28, **options):
+        out.fill_(sentinel)
+        result = traced(path, lambda: gemm(a, b, None, out, mask, em, **options))
+        if check_accuracy:
+            check(out, counts)
+        return result
+
+    def fused_scales(path, em, **options):
+        # 2048 unit products. Clamp the gate to 8 and vary the up projection
+        # by 32-column group. Each packed scale slot has two distinct bytes.
+        x = torch.zeros_like(a[0])
+        x[..., :1024] = 0x22
+        w = torch.full_like(b[0], 0x22)
+        raw = torch.full((4, 512, 96), 127, device='cuda', dtype=torch.uint8)
+        for j in range(8):
+            start = 256 + 32 * j
+            raw[:, start:start + 32] = 118 - j
+            if j % 2:
+                w[:, start:start + 32] = 0xaa
+        y = preprocess_weights_and_scales(PreprocessMode.MXFP4, True, w, raw)
+        packed = torch.full((4, 64, 128), 255, device='cuda', dtype=torch.uint8)
+        post = torch.zeros((4, 64, 4), device='cuda', dtype=torch.uint16)
+        lhs = (x, torch.full_like(a[1], 0x7f7f))
+        traced(path, lambda: gemm(lhs, y, None, packed, mask, em, out_scale=post,
+                                  swiglu_limit=8., **options))
+        if check_accuracy:
+            assert post.stride() == (256, 1, 64)
+            scales = post.contiguous().view(torch.uint8)
+            # silu(8) * (+/- 4 * 2**-j) rounds to +/-4 with exponent 3-j.
+            expected = torch.tensor(list(range(130, 122, -1)), device='cuda', dtype=torch.uint8)
+            values = torch.tensor([0x66, 0xee] * 4, device='cuda', dtype=torch.uint8).repeat_interleave(16)
+            for g, rows in enumerate(counts):
+                assert (scales[g, :rows] == expected).all() and (packed[g, :rows] == values).all()
+                assert (scales[g, rows:] == 0).all() and (packed[g, rows:] == 255).all()
+
+    def test_m_grouped_gemm_masked_dynamic_tile_contracts():
+        def reject(message, fn):
+            try:
+                fn()
+            except RuntimeError as exc:
+                assert message in str(exc), exc
+            else:
+                raise AssertionError(f'expected {message}')
+            print('rejected', message)
+
+        # Backend selection and the cache root are initialized on import.
+        for rtc, disable in (('1', '0'), ('0', '0'), ('0', '1')):
+            with tempfile.TemporaryDirectory() as directory:
+                env = dict(os.environ, DG_JIT_USE_HGRTC=rtc, DG_JIT_DISABLE_PCH=disable,
+                           DG_JIT_CACHE_DIR=directory,
+                           PYTHONPATH=os.pathsep.join(os.path.abspath(p) for p in sys.path))
+                subprocess.run([sys.executable, '-B', '-c',
+                                'from test_fp4_core import _check_mxfp4_backend; _check_mxfp4_backend()'],
+                               cwd=directory, env=env, check=True)
+        _check_grouped_fused_graph()
+        _check_grouped_fused_bounds(reject)
+        _check_grouped_fused_storage((128, 256, 64, 64, 64, 2), traced)
+        tokens, topk, groups = 2049, 8, 9
+        a, b, ids, ref = _fp4_fallback_inputs(tokens, topk, groups)
+        cfg = (deep_gemm.get_num_sms(), 16, 64, 128, 16, 32, 3)
+        numel = tokens * topk
+        assert numel > 16384
+        _, rows, meta, order, blocks, inv, _ = traced(
+            'numel=16392, path=4kernel', lambda: moe_align_block_size(a[0], b[0], ids, config=cfg))
+        assert order.ndim == 1 and order.numel() == numel + groups * (cfg[1] - 1)
+        assert torch.equal(inv.sort().values, torch.arange(numel, device='cuda', dtype=inv.dtype))
+        out = torch.full((numel, 128), float('nan'), device='cuda', dtype=torch.bfloat16)
+
+        def launch(d):
+            deep_gemm.m_grouped_fp4_gemm_nt_fused(a, b, d, rows, meta, order, blocks, cfg)
+
+        # The second short buffer still has an integral number of routes per token.
+        for short in (out[:-1], out[:-tokens]):
+            reject('output capacity', lambda: launch(short))
+        launch(out)
+        diff = float(calc_diff(out.index_select(0, inv.long()), ref))
+        assert abs(diff) < 0.001, diff
+        print('fallback FP32', numel, order.numel(), diff)
+
+    gemm = deep_gemm.m_grouped_fp4_gemm_nt_masked
+    sentinel = -1232
+    counts = [0, 1, 7, 40]
+    mask = torch.tensor(counts, dtype=torch.int32, device='cuda')
+    a, b = operand(64), operand(512)
+    storage = torch.empty(4 * 64 * 512 + 2, dtype=torch.bfloat16, device='cuda')
+    out = storage[2:].view(4, 64, 512)
+    assert out.data_ptr() % 4 == 0 and out.data_ptr() % 8 == 4
+    with patch.dict(os.environ, DG_USE_MOE_DYNAMIC_TILE='1'):
+        config = (deep_gemm.get_num_sms(), 32, 256, 128, 32, 32, 3, (0, 0, 0))
+        if lut_only:
+            # A valid hit proves the table loaded before we check incompatible entries.
+            hit = run('kernel:Static', em=28)
+            override = run('kernel:Static', em=28, configs=config)
+            bounded = run('kernel:Static', em=28, max_block_n=64)
+            if check_accuracy:
+                assert hit == (64, 4)
+                assert override == (32, 2)
+                assert bounded[1] >= 8
+            fused_scales('dynamic_tile_id:LargeK_G2', 26)
+            for em in (24, 25, 33):
+                run('dynamic_tile_id:LargeK_G2', em=em)
+            return
+
+        # The LUT path and table are cached once per process. Isolate them from other cases.
+        with tempfile.TemporaryDirectory() as directory:
+            table = Path(directory) / f'{torch.cuda.get_device_name()}_fp4_groupedmasked.lut'
+            table.write_text('4 24 512 3072 64 128 128 32 64 1\n'
+                             '4 25 512 3072 64 128 96 32 64 3\n'
+                             '4 26 512 3072 32 192 128 32 48 3\n'
+                             '4 32 512 3072 64 128 128 32 64 3\n')
+            env = dict(os.environ, SAIL_DEEPGEMM_LUT_PATH=directory,
+                       PYTHONPATH=os.pathsep.join(os.path.abspath(p) for p in sys.path))
+            subprocess.run([sys.executable, '-c',
+                            'from test_fp4_core import test_masked_dynamic_tile; '
+                            f'test_masked_dynamic_tile({bool(check_accuracy)}, lut_only=True)'],
+                           cwd=directory, env=env, check=True)
+
+        fused_scales('kernel:Static, epilogue:Fused', 28,
+                     configs=(config[0], 64, 128, 128, 32, 64, 3, config[-1]))
+        if check_accuracy:
+            signal = torch.zeros(24, device='cuda', dtype=torch.int32)
+
+            def reject(message, target=out, lhs=a, rhs=b, bias=None, **options):
+                try:
+                    gemm(lhs, rhs, bias, target, mask, 28, **options)
+                except RuntimeError as exc:
+                    assert message in str(exc), exc
+                else:
+                    raise AssertionError(f'accepted unsupported {message}')
+
+            reject('enable_sbo_overlap', enable_sbo_overlap=True)
+            reject('nonempty signal', signal=signal)
+            reject('exceeds max_block_n', configs=config, max_block_n=128)
+            reject('max_block_n', max_block_n=16)
+            # Reject nonpositive dimensions, partial warps, misaligned K and one-stage pipelines.
+            for field, value in [(0, 0), (1, 16), (1, 33), (2, 16), (2, 255),
+                                 (3, 0), (3, 96), (4, 0), (5, -1), (6, 1)]:
+                bad = (*config[:field], value, *config[field + 1:])
+                reject('invalid masked FP4', configs=bad)
+
+            reject('CU count', configs=(config[0] + 1, *config[1:]))
+            for tile in [(32, 96, 128, 32, 32, 3), (32, 256, 320, 32, 32, 3),
+                         (256, 256, 128, 64, 64, 4), (64, 64, 128, 32, 32, 8388608),
+                         (32, 256, 128, 32, 128, 3), (128, 128, 128, 128, 32, 3),
+                         (256, 256, 64, 16, 16, 2)]:
+                reject('invalid masked FP4 tile', configs=(config[0], *tile, config[-1]))
+            for rows, name, key, data in [(64, 'A', 'lhs', a[0]), (512, 'B', 'rhs', b[0])]:
+                short = torch.empty((4, 1, rows), device='cuda', dtype=torch.uint16).transpose(1, 2)
+                proper = torch.empty((4, rows, 48), dtype=torch.uint16, device='cuda')
+                for bad in (short, proper.float(), proper.cpu()):
+                    reject(f'invalid masked FP4 {name} scales', **{key: (data, bad)})
+            reject('invalid masked FP4 B scales', rhs=(b[0], b[1][:, :64, :1].contiguous()))
+            bias = torch.ones((4, 512), device='cuda', dtype=torch.float32)
+            reject('invalid masked FP4 tile', bias=bias,
+                   configs=(config[0], 32, 192, 128, 32, 48, 3, config[-1]))
+            for bad in (bias[:1], bias.bfloat16(), bias.cpu(), bias.T.contiguous().T):
+                reject('masked FP4 bias', bias=bad)
+
+            packed = torch.empty((4, 64, 128), device='cuda', dtype=torch.uint8)
+            scales = torch.empty((4, 64, 4), device='cuda', dtype=torch.uint16)
+            for tile in [(32, 32, 128, 32, 32, 3), (32, 96, 128, 32, 32, 3),
+                         (32, 192, 128, 32, 48, 3),
+                         (128, 256, 64, 64, 64, 2)]:
+                bad = (config[0], *tile, config[-1])
+                reject('invalid masked FP4', target=packed, configs=bad, out_scale=scales)
+
+        result = run('kernel:Static', configs=config)
+        if check_accuracy:
+            assert result == (32, 2)
+        bounded = run('kernel:Static', max_block_n=128)
+        if check_accuracy:
+            assert bounded[1] >= 4
+        narrow = run('kernel:Static', em=5, max_block_n=32)
+        if check_accuracy:
+            assert narrow[1] == 16
+        run('kernel:Static', em=22)
+        with patch.dict(os.environ, DG_USE_MOE_DYNAMIC_TILE='0'):
+            run('kernel:Static', em=28)
+        run('dynamic_tile_id:LargeK_G2', em=23, signal=mask[:0])
+        run('dynamic_tile_id:LargeK_G2', em=28, out_scale=None)
+        saved = out.clone()
+        empty = torch.empty((0, 4), device='cuda', dtype=torch.uint16)
+        layout = empty.shape, empty.stride()
+        run('dynamic_tile_id:LargeK_G2', em=28, out_scale=empty)
+        assert (empty.shape, empty.stride()) == layout
+        if check_accuracy:
+            assert torch.equal(saved, out)
+        wider = operand(96)
+        for target, source in zip(wider, a):
+            target[:, :64].copy_(source)
+        a = wider
+        out = torch.empty((4, 96, 512), dtype=torch.bfloat16, device='cuda')
+        run('dynamic_tile_id:LargeK_G2', em=28)
+        if check_accuracy:
+            assert torch.equal(saved, out[:, :64])
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                gemm(a, b, None, out, mask, 28)
+            for counts in ([33, 0, 14, 1], [0, 2, 0, 46]):
+                a[0].random_(0, 256)
+                mask.copy_(torch.tensor(counts, dtype=torch.int32, device='cuda'))
+                out.fill_(sentinel)
+                graph.replay()
+                torch.cuda.synchronize()
+                check(out, counts)
+
+        b = operand(513)
+        storage = torch.empty(4 * 96 * 513 + 1, dtype=torch.bfloat16, device='cuda')
+        out = storage[1:].view(4, 96, 513)
+        assert out.data_ptr() % 4 == 2
+        run('kernel:Static, epilogue:WithTsm')
+        if check_accuracy:
+            print('BF16 views passed Static DynamicTile WithTsm')
+            test_m_grouped_gemm_masked_dynamic_tile_contracts()
+
+
 def test_m_grouped_gemm_masked(args) -> None:
     num_groups, m, n, k, distribution = args['groups'], args['m'], args['n'], args['k'], args['distribution']
     enable_sbo_overlap = args['enable_sbo_overlap'] if 'enable_sbo_overlap' in args else False
@@ -560,14 +1087,18 @@ def test_m_grouped_gemm_nopad_silu_and_mul_post_quant_loop(num_groups: int = Non
     print("Passed\n")
 
 if __name__ == '__main__':
-    test_mxfp4_preprocessing()
     parser = argparse.ArgumentParser(description="Process target function api test.")
+    parser.add_argument('--TestDynamicTile', action='store_true', help='Run the focused MXFP4 check-in case')
     parser.add_argument('--func', default=None, choices=["DenseGemm", "GroupedNoPad", "GroupedMasked", "GroupedFused", "GroupedMaskedSiluAndMulPostQuant", "GroupedNoPadSiluAndMulPostQuant", "GroupedFusedSiluAndMulPostQuant"], required=False, help='target test func')
     parser.add_argument('--num_groups', type=int, help='Number of groups for Grouped GEMM')
     parser.add_argument('--m', type=int, help='M dimension')
     parser.add_argument('--n', type=int, help='N dimension')
     parser.add_argument('--k', type=int, help='K dimension')
     args = parser.parse_args()
+    if args.TestDynamicTile:
+        test_masked_dynamic_tile()
+        raise SystemExit(0)
+    test_mxfp4_preprocessing()
 
     num_groups = args.num_groups
     m, n, k = args.m, args.n, args.k

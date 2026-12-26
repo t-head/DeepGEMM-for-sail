@@ -17,6 +17,13 @@
 #include <deep_gemm/epilogue/ppu0015_fp4_epilogue_silu_and_mul_post_quant.cuh>
 #include <deep_gemm/epilogue/epilogue_no_tsm_swizzle_b.cuh>
 
+namespace deep_gemm {
+// A 64-column tile writes half a pair. Larger tiles advance by whole scale pairs.
+constexpr bool valid_fp4_scale_tile(int block_n) {
+  return block_n == 64 || (block_n > 0 && block_n % 128 == 0);
+}
+} // namespace deep_gemm
+
 namespace cutlass::gemm {
 
 constexpr static int Fp4TileLength = 5;
@@ -121,6 +128,8 @@ struct Fp4TypeBuilder {
   static constexpr int WARP_N = KernelAiuFp4DynamicTile::TileConfigList[TileId][3];
   static constexpr int BLOCK_K = KernelAiuFp4DynamicTile::TileConfigList[TileId][4];
   static constexpr int kNumStages = KernelAiuFp4DynamicTile::TileConfigList[TileId][5];
+  static_assert(!deep_gemm::EpilogueTraits<kEpilogueType>::needs_sfd_offset ||
+                deep_gemm::valid_fp4_scale_tile(BLOCK_N), "Invalid MXFP4 scale tile width");
   static_assert(deep_gemm::EpilogueTraits<kEpilogueType>::is_valid_config(SHAPE_N, BLOCK_N, N_EXPAND, hasBias),
                 "SiluAndMulPostQuantFp4 Epilogue only support BLOCK_N >= 64, SHAPE_N % 64 == 0, "
                 "N_EXPAND == 1 and hasBias == false.");
@@ -329,11 +338,19 @@ struct Fp4TypeBuilder {
       }
     }();
 
-    // update params.epilogue for ptrC and ptrD
-    auto params_epilogue_local = *(reinterpret_cast<typename CollectiveEpilogue::Params*>(&(params.epi_params)));
-    params_epilogue_local.ptr_D += offset_c;
+    // Builder4 owns the launch parameters. A different N alignment makes
+    // this builder's Params a distinct type, even with identical fields.
+    const auto& src = params.epi_params;
+    typename CollectiveEpilogue::Params params_epilogue_local{};
+    params_epilogue_local.thread = src.thread;
+    params_epilogue_local.ptr_C = src.ptr_C;
+    params_epilogue_local.dC = src.dC;
+    params_epilogue_local.ptr_D = src.ptr_D + offset_c;
+    params_epilogue_local.dD = src.dD;
     if constexpr (deep_gemm::EpilogueTraits<kEpilogueType>::needs_sfd_offset) {
-      params_epilogue_local.ptr_SFD += offset_scalec;
+      params_epilogue_local.ptr_SFD = src.ptr_SFD + offset_scalec;
+      params_epilogue_local.shape_m = src.shape_m;
+      params_epilogue_local.activation = src.activation;
     }
 
     // Epilogue and write to gD
@@ -397,7 +414,19 @@ struct Fp4DeepGemmDynamicTile {
   using Builder4 = Fp4TypeBuilder<kGemmType, ElementA, ElementB, ElementC, ElementD, ElementAcc, ElementCompute,
                                   SHAPE_N, SHAPE_K, kNumGroups, KernelAiuFp4DynamicTile, 4,
                                   false /*has_bias*/, 1 /*n_expand*/, kEpilogueType, kApplySwigluLimit, kSwizzleB>;
+  // The base swizzle uses Builder4's N count. Earlier builders only handle one M
+  // block (first fitting builder), so they may use a prefix of that N range.
+  static_assert(Builder0::BLOCK_N >= Builder4::BLOCK_N && Builder1::BLOCK_N >= Builder4::BLOCK_N &&
+                Builder2::BLOCK_N >= Builder4::BLOCK_N && Builder3::BLOCK_N >= Builder4::BLOCK_N,
+                "DynamicTile swizzle requires Builder4 to have the smallest BLOCK_N");
+  static_assert(SHAPE_N % 2 == 0, "odd N requires the static WithTsm epilogue");
+
   static constexpr uint32_t MaxThreadsPerBlock = Builder4::MaxThreadsPerBlock;
+  static_assert(Builder0::MaxThreadsPerBlock == MaxThreadsPerBlock &&
+                Builder1::MaxThreadsPerBlock == MaxThreadsPerBlock &&
+                Builder2::MaxThreadsPerBlock == MaxThreadsPerBlock &&
+                Builder3::MaxThreadsPerBlock == MaxThreadsPerBlock,
+                "all builders must match the launch and fused stride warp count");
 
   using CollectiveEpilogue = typename Builder4::CollectiveEpilogue;
   using ElementSFA         = typename Builder4::CollectiveMainloop::ElementSFA;
@@ -458,7 +487,9 @@ struct Fp4DeepGemmDynamicTile {
   CUTLASS_DEVICE
   void
   operator()(Params const& params, char* smem_buf) {
-    TileScheduler deep_scheduler({params.shape_m, params.grouped_layout});
+    // The scheduler holds a reference for the entire persistent loop.
+    const typename TileScheduler::Params scheduler_args{params.shape_m, params.grouped_layout};
+    TileScheduler deep_scheduler(scheduler_args);
 
     uint32_t m_block_idx = 0, n_block_idx = 0;
     int builder_idx = 4;

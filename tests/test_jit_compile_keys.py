@@ -558,6 +558,43 @@ int fp4_checks() {
     return count;
 }
 
+// Only scalar metadata reaches the production selector. In particular, no
+// tensor or JIT source is needed for the 64 GiB packed B counterexample.
+void fp4_fused_plan(int capacity, int n, int warp, bool fused = true) {
+    using namespace deep_gemm_fp4_common;
+    const deep_gemm_fp4_common::ConfigResult tile{39, 64, 256, 128, warp, warp, 3, {}};
+    select_masked_fp4_plan(capacity, 28, n, 64, 1, 39, false, fused, 256, tile);
+}
+
+int fp4_dynamic_tile_checks() {
+    using Runtime = FP4DynamicTileRuntime;
+    Runtime::Args args{};
+    args.launch_info = {512, 1536, 4, "LargeK_G2", "MGroupedMasked", "test_dynamic", "Default", false, false};
+    args.launch_args = {dim3(39), dim3(256), 130912};
+    int count = 0;
+#define CHECK_DYNAMIC_FP4(field, value) \
+    count += check_change<Runtime>(args, [](auto& a) { a.launch_info.field = value; }, #field)
+    CHECK_DYNAMIC_FP4(n, 768);
+    CHECK_DYNAMIC_FP4(k, 2048);
+    CHECK_DYNAMIC_FP4(num_groups, 8);
+    CHECK_DYNAMIC_FP4(dynamic_tile_id, "LargeK");
+    CHECK_DYNAMIC_FP4(gemm_type, "MGroupedNoPad");
+    CHECK_DYNAMIC_FP4(kernel_name, "another_entry");
+    CHECK_DYNAMIC_FP4(epilogue_type, "SiluAndMulPostQuantFp4");
+    CHECK_DYNAMIC_FP4(apply_swiglu_limit, true);
+    CHECK_DYNAMIC_FP4(swizzle_b, true);
+#undef CHECK_DYNAMIC_FP4
+    count += check_change<Runtime>(args, [](auto& a) { a.launch_args.smem_size++; }, "SharedStorageSize");
+    count += check_change<Runtime>(args, [](auto& a) { a.launch_args.block_dim.x *= 2; }, "MaxThreadsPerBlock");
+    count += check_change<Runtime>(args, [](auto& a) {
+        a.launch_args.grid_dim.x = 19;
+        auto& params = a.kernel_params.init_dynamic_tile_no_tsm();
+        params.shape_m = 96;
+        params.grouped_layout = reinterpret_cast<int32_t*>(uintptr_t(0x1000));
+    }, "grid, capacity and mask address", false);
+    return count;
+}
+
 int gemv_checks() {
     using Runtime = PPU0010_DenseGemvRuntime;
     int count = 0;
@@ -720,6 +757,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fp8_cute_free", [] { return fp8_cute_free_checks<false>() + fp8_cute_free_checks<true>(); });
     m.def("fp8_block", fp8_checks);
     m.def("fp4", fp4_checks);
+    m.def("grouped_fused_tile", &deep_gemm_fp4_common::valid_grouped_fused_fp4_tile);
+    m.def("route_capacity", &deep_gemm_fp4_common::check_fp4_route_capacity);
+    m.def("fp4_fused_plan", fp4_fused_plan, pybind11::arg("capacity"), pybind11::arg("n"),
+          pybind11::arg("warp"), pybind11::arg("fused") = true);
+    m.def("fp4_dynamic_tile", fp4_dynamic_tile_checks);
     m.def("gemv", gemv_checks);
     m.def("bf16_notsm_810e", bf16_notsm_810e_checks);
 }
@@ -840,6 +882,59 @@ static_assert(!std::is_same_v<deep_gemm::config_0::Kernel, deep_gemm::config_11:
 
     def test_fp4(self):
         self.assertGreater(self.native.fp4(), 0)
+
+    def test_fp4_fused_strides(self):
+        plan = self.native.fp4_fused_plan
+        # Test the pitch separately from fused N alignment and SFD capacity.
+        plan(1073741823, 64, 64, False)
+        plan(17, 1073741822, 64, False)
+        plan(17, 1073741760, 64)
+        for m, n, fused in [(1073741824, 64, False), (17, 1073741824, False),
+                            (17, 1073741824, True)]:  # four warps still fit
+            with self.assertRaisesRegex(RuntimeError, 'input scale byte pitch'):
+                plan(m, n, 64, fused)
+        plan(17, 536870848, 32)  # 16 warps, last aligned N below the limit
+        plan(17, 536870912, 64)  # four warps at the same N
+        with self.assertRaisesRegex(RuntimeError, 'invalid fused FP4 output strides'):
+            plan(17, 536870912, 32)
+        plan(511, 536870912, 64)  # 2**22 uint16 scale columns
+        with self.assertRaisesRegex(RuntimeError, 'invalid fused FP4 output strides'):
+            plan(512, 536870912, 64)
+
+    def test_fp4_grouped_fused(self):
+        tile = self.native.grouped_fused_tile
+        self.assertTrue(tile(128, 256, 64, 64, 64, 2, True))
+        for fused in (False, True):
+            for bk in (64, 128, 256, 512):
+                self.assertTrue(tile(16, 64, bk, 16, 32, 3, fused))
+            for bad in (
+                (16, 64, 128, 16, 64, 3),   # one warp
+                (48, 64, 128, 16, 64, 3),   # odd warp count
+                (16, 64, 384, 16, 32, 3),   # 12 scale lanes
+                (16, 64, 32, 16, 32, 3),    # only one MMA K step
+                (16, 64, 96, 16, 32, 3),    # incomplete copy panel
+                (128, 64, 128, 128, 32, 3), # too many A fragments
+                (32, 128, 128, 16, 128, 3), # too many B fragments
+                (32, 64, 128, 0, 32, 3),
+                (32, 64, 128, 16, 0, 3),
+                (32, 64, 128, 24, 32, 3),
+                (32, 64, 128, 16, 48, 3),
+                (128, 256, 64, 16, 16, 3),  # too many threads
+                (16, 64, 128, 16, 32, 1),
+                (16, 64, 128, 16, 32, 9),
+                (256, 256, 128, 64, 64, 4), # shared memory
+            ):
+                self.assertFalse(tile(*bad, fused), bad)
+        self.assertFalse(tile(32, 192, 128, 32, 48, 3, True))
+        # Three routes and two routes both need a single padded block.
+        capacity = self.native.route_capacity
+        capacity(1, 1, 16, 18, 1, 3, 3)
+        for rows, scales in ((2, 2), (3, 2), (4, 4), (0, 0)):
+            with self.assertRaises(RuntimeError):
+                capacity(1, 1, 16, 18, 1, rows, scales)
+
+    def test_fp4_dynamic_tile(self):
+        self.assertEqual(self.native.fp4_dynamic_tile(), 12)
 
     def test_gemv_both_m_and_output_types(self):
         self.assertGreater(self.native.gemv(), 0)

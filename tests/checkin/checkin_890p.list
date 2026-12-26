@@ -353,6 +353,7 @@ GroupedMasked,data_type:fp8,groups:4,m:1024,n:4096,k:7168,em:256,enable_sbo_over
 GroupedMasked,data_type:fp8,groups:4,m:1024,n:4096,k:7168,em:256,enable_sbo_overlap:true,quant_type:channel
 
 # --- GroupedMasked / fp4 ---
+GroupedMasked,data_type:fp4,fp4_regression:dynamic_tile
 # FP4 masked overlap has no device-kernel specialization yet.
 GroupedMasked,data_type:fp4,groups:32,m:16384,n:4096,k:4096,em:512,distribution:uniform
 GroupedMasked,data_type:fp4,groups:32,m:16384,n:4096,k:2048,em:512,distribution:uniform
