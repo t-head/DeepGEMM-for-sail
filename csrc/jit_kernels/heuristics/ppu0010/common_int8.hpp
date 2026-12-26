@@ -1107,6 +1107,12 @@ inline bool prefer_fp8_compact_three_rows(int m, int n, int k, int sms) {
     return m > 3 * 128 && prefer_fp8_three_rows(m, n, k, sms, 160, 192);
 }
 
+// Prefetch on long three-row grids. Short grids do not reliably
+// amortize the extra scheduling and staging of the next tile.
+inline bool prefer_fp8_compact_prefetch(int64_t tiles, int stages, int sms) {
+    return tiles > 3LL * stages * sms;
+}
+
 // Compact tiles keep 15 warps and four BK128 stages. Prefer fewer waves,
 // or fewer M tiles at the same wave count.
 inline int compact_fp8_block_m(int m, int n, int k, int sms, int bm, int bn) {

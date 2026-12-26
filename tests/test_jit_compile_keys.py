@@ -568,6 +568,10 @@ int int8_checks() {
         prefer_fp8_compact_three_rows(448, 9984, 7168, 39) ||
         prefer_fp8_compact_three_rows(448, 12288, 7168, 38))
         throw std::runtime_error("Dense FP8 four-to-three guard mismatch");
+    if (prefer_fp8_compact_prefetch(468, 4, 39) ||
+        !prefer_fp8_compact_prefetch(471, 4, 39) ||
+        !prefer_fp8_compact_prefetch(468, 4, 36))
+        throw std::runtime_error("Dense FP8 compact prefetch wave guard mismatch");
     count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");
     count += check_change<Runtime>(args, [](auto& a) { a.group_m_tiles = 16; }, "dense FP8 M grouping");
     if (!prefer_fp8_b_reuse(2048, 8208, 8192) || prefer_fp8_b_reuse(2047, 8208, 8192) ||
@@ -596,6 +600,11 @@ int int8_checks() {
     count += check_change<Runtime>(grouped, [](auto& a) { a.group_m_tiles = 13; }, "dense FP8 scheduler group width");
     grouped.group_m_tiles = 13;
     count += check_change<Runtime>(grouped, [](auto& a) { a.prefetch_next = true; }, "three-panel FP8 next tile");
+    grouped.group_m_tiles = 0;
+    grouped.launch_info.block_m = 160;
+    grouped.launch_info.block_n = 192;
+    grouped.kernel_params.problem_shape = cute::make_tuple(448, 33792, 7168, 1);
+    count += check_change<Runtime>(grouped, [](auto& a) { a.prefetch_next = true; }, "compact FP8 next tile");
     const auto promoted = Runtime::generate_impl(args);
     if (promoted.find("Fp8ChannelwiseMainloop") == std::string::npos ||
         promoted.find("gemm_comm") != std::string::npos)

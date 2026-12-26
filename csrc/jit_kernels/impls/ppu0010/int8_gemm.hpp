@@ -939,6 +939,8 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
             if (prefer_fp8_streamed_groups(k, num_sms_new))
                 args.group_m_tiles = num_sms_new / 3;
         }
+        if (compact_three_rows)
+            args.prefetch_next = prefer_fp8_compact_prefetch(tiles, num_stages, num_sms_new);
         // The 16-warp tile supports four BF16 elements per aligned store.
         // Keep the lighter epilogue for short grids.
         args.vector_store = args.prefetch_next && block_m == 256 && block_n == 256 &&
