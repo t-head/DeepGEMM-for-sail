@@ -181,7 +181,7 @@ struct BufferedBf16Epilogue {
 // and vector-aligned N. Incomplete K rings restart instead of carrying a
 // prefetched prefix across the epilogue.
 template <int N, int K, int Stages, template <int, bool> class BufferedEpilogue = BufferedBf16Epilogue,
-          bool TN = false>
+          bool TN = false, bool SplitLastPair = false>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
     cutlass::platform::integral_constant<GemmType, GemmType::Normal>> {
@@ -221,10 +221,20 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
   }
 
   __device__ void operator()(Params const& p, char* smem, const Element* c = nullptr) {
+    static_assert(!SplitLastPair || (!TN && kCarry), "split pairs require a complete NT ring");
     constexpr int group = TN && K >= 4096 ? 7 : 2;
     DenseGemmScheduler<256, 256, group> scheduler(p.scheduler);
     auto fetch = [&](uint32_t& mb, uint32_t& nb) __attribute__((always_inline)) {
       if (!scheduler.fetch_next_work(mb, nb)) return false;
+      if constexpr (SplitLastPair) {
+        if (mb >= scheduler.num_aligned_m_blocks - 2) {
+          // Split the last swizzle pair into a full row and a compact row.
+          constexpr uint32_t columns = 1 + (N - 1) / 256;
+          const uint32_t pos = 2 * nb + (mb & 1);
+          mb = scheduler.num_aligned_m_blocks - 2 + (pos >= columns);
+          nb = pos >= columns ? pos - columns : pos;
+        }
+      }
       // Reverse alternate TN groups to reuse lines at the boundary.
       if constexpr (TN && K >= 4096) {
         if ((mb / group) & 1) nb = scheduler.num_n_blocks - 1 - nb;
@@ -237,14 +247,12 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     bool valid = fetch(mb, nb);
     int m = int(mb) * 256, n = int(nb) * 256;
     if (valid) Loop<64>::issue_buffered_prefix(smem, warp, q, m, n);
-    // With a full M tile or an odd number of M tiles, the scheduler's
-    // final partial row is a standalone swizzle group. Keep the original
-    // full-then-tail loop, avoiding per-tile geometry branches in this case.
+    // The final compact row now runs contiguously for either parity.
     // M is a runtime parameter, so this geometry test runs per launch.
     const bool linear_tail = !TN && p.M >= 1024 &&
         (p.M % 256 == 0 || (((p.M + 255) / 256) % 2 == 1 && p.M % 256 <= 192));
     // TN always has full output tiles. Only NT can advance a tail by gridDim.x.
-    if (kCarry && (TN || linear_tail)) {
+    if (kCarry && (TN || SplitLastPair || linear_tail)) {
       bool ready = false;
       uint32_t ar[2][4][4], br[2][4][4];
       while (valid && m + 256 <= p.M) {

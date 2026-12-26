@@ -579,6 +579,7 @@ class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputR
 public:
     struct Args : PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args {
         bool wide = false;
+        bool split_last_pair = false;
     };
     struct Params {
         const cutlass::bfloat16_t *a, *b;
@@ -589,12 +590,12 @@ public:
     static auto compile_key(const Args& args) {
         return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
             cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages,
-            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major, args.wide);
+            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major, args.wide, args.split_last_pair);
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/{5}.cuh>
-{11}using Kernel = deep_gemm::{8}<{0}, {1}, {2}>;
+{11}using Kernel = deep_gemm::{8}<{0}, {1}, {2}{12}>;
 static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 __global__ void {3}(typename Kernel::Params params{6}) {{
@@ -613,7 +614,8 @@ __global__ void {3}(typename Kernel::Params params{6}) {{
                 args.launch_info.layout.a_m_major && args.launch_info.layout.b_n_major ? "BufferedBf16TnKernel" :
                 args.wide ? "Bf16WideNtKernel" : "BufferedBf16Kernel",
             args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major,
-            RowBias ? "" : "#include <deep_gemm/impls/bf16_wide_nt.cuh>\n");
+            RowBias ? "" : "#include <deep_gemm/impls/bf16_wide_nt.cuh>\n",
+            args.split_last_pair ? ", deep_gemm::BufferedBf16Epilogue, false, true" : "");
     }
 };
 
@@ -2227,7 +2229,7 @@ template <bool RowBias = false, bool TN = false>
                                                            deep_gemm_lut::RuntimeLutKind::BF16))) return false;
     using Runtime = BF16BufferedOutputRuntime<RowBias>;
     typename Runtime::Args args{};
-    args.wide = !RowBias && !TN && wide_nt_pipeline(m, n, k);
+    args.wide = !p2 && !RowBias && !TN && wide_nt_pipeline(m, n, k);
     const int stages = args.wide ? 4 : ring_stages;
     args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
         "ppu0015_bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
@@ -2237,6 +2239,13 @@ template <bool RowBias = false, bool TN = false>
     }
     args.kernel_params.problem_shape = {m,n,k,1};
     if (args.wide) args.launch_info.kernel_name += "_wide";
+    // A compact final row shares a swizzle group with a full row when
+    // the grid has an even number of rows. Use the linear tail loop only
+    // when the input pipeline can carry a prefix between output tiles.
+    const int pair_rows = m % (2 * 256);
+    args.split_last_pair = p2 && m >= 1024 && pair_rows > 256 && pair_rows <= 256 + 192 &&
+                           (k / 64) % stages == 0;
+    if (args.split_last_pair) args.launch_info.kernel_name += "_split_pair";
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;
