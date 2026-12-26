@@ -529,6 +529,18 @@ int int8_checks() {
             prefer_two_row_fp8_square(384, 7168, 0, 192, bn))
             throw std::runtime_error("Dense FP8 square wave guard mismatch");
     }
+    if (!prefer_fp8_two_row_fit(385, 5120, 8192, 39, 256, 128) ||
+        !prefer_fp8_two_row_fit(480, 18432, 7168, 39, 128, 256) ||
+        prefer_fp8_two_row_fit(384, 5120, 8192, 39, 256, 128) ||
+        prefer_fp8_two_row_fit(481, 18432, 7168, 39, 128, 256) ||
+        prefer_fp8_two_row_fit(448, 49408, 7168, 39, 128, 256) ||
+        prefer_fp8_two_row_fit(448, 6144, 7168, 39, 256, 128) ||
+        prefer_fp8_two_row_fit(448, 5120, 4096, 39, 256, 128) ||
+        prefer_fp8_two_row_fit(448, 5120, 6272, 39, 256, 128) ||
+        prefer_fp8_two_row_fit(448, 5128, 8192, 39, 256, 128) ||
+        prefer_fp8_two_row_fit(448, 5120, 8192, 39, 192, 128) ||
+        prefer_fp8_two_row_fit(448, 5120, 8192, 0, 256, 128))
+        throw std::runtime_error("Dense FP8 two-row fit guard mismatch");
     count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");
     count += check_change<Runtime>(args, [](auto& a) { a.group_m_tiles = true; }, "dense FP8 M grouping");
     if (!prefer_fp8_b_reuse(2048, 8208, 8192) || prefer_fp8_b_reuse(2047, 8208, 8192) ||

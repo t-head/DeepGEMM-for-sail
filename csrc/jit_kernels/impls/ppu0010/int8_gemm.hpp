@@ -803,7 +803,14 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
     const int compact_m = wide_tile ? compact_fp8_block_m(m, n, k, num_sms_new, block_m, block_n) : 0;
     const auto [trim_m, trim_n] = tall_tile && !compact_m ?
         trim_tall_fp8_tile(m, n, num_sms_new) : std::pair{0, 0};
-    if (compact_m) {
+    const bool two_row_fit = wide_tile && !compact_m && !trim_m &&
+        prefer_fp8_two_row_fit(m, n, k, num_sms_new, block_m, block_n);
+    if (two_row_fit) {
+        // BM + BN stays at 384, preserving the 192 KiB shared memory allocation.
+        block_m = 240;
+        block_n = 144;
+        warp_m = warp_n = 48;
+    } else if (compact_m) {
         block_m = compact_m;
         block_n = block_m == 96 ? 320 : (block_m == 160 ? 192 : 160);
         warp_m = block_m == 192 ? 64 : 32;
@@ -910,7 +917,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
         // Unroll four BK128 tiles per FP32 promotion without changing the reduction order.
         // Keep the rolled loop on the 24-warp 192x192 tile to limit register pressure.
-        args.grouped_promotion = (tall_tile && trim_n != 192) || compact_m != 0 ||
+        args.grouped_promotion = two_row_fit || (tall_tile && trim_n != 192) || compact_m != 0 ||
             ((wide_tile || square_tile) && prefer_fp8_unroll(m, n, k, num_sms_new, tiles, block_n));
         args.prefetch_next = allow_dense_opt && !fp8_dense_needs_promotion(k) &&
             block_k == 128 && warp_k == block_k &&

@@ -1161,6 +1161,19 @@ inline bool prefer_two_row_fp8_square(int m, int n, int sms, int bm, int bn) {
     return waves(bm) < waves(bn);
 }
 
+// The 15-warp 240x144 grid costs more per wave. Require at least 1/8
+// fewer waves than the current four-row or rotated two-row grid.
+inline bool prefer_fp8_two_row_fit(int m, int n, int k, int sms, int bm, int bn) {
+    if (m <= 3 * 128 || m > 2 * 240 || sms <= 0 || !fp8_dense_needs_promotion(k) || k % 512 || n % 16)
+        return false;
+    if (!((bm == 128 && bn == 256) || (bm == 256 && bn == 128)))
+        return false;
+    const auto waves = [=](int rows, int cols) {
+        return (int64_t(rows) * ceil_div(n, cols) + sms - 1) / sms;
+    };
+    return 8 * waves(2, 144) <= 7 * waves(ceil_div(m, bm), bn);
+}
+
 // The additional FP32 accumulator makes wide warp tiles spill on PPU0015.
 // Apply only to automatic FP8 selection; caller configs and runtime LUTs win.
 template <typename Config>
