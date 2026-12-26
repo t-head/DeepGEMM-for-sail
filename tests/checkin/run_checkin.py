@@ -44,6 +44,9 @@ SCRIPT_SUITES = {
     'ZW-M890P-MegaMoE': [
         '-m pytest -q -s --disable-warnings -x -k smoke tests/test_mega_moe.py',
         '-m pytest -q -s --disable-warnings -x '
+        'tests/test_mega_moe_precisions.py::test_mega_moe_blockwise_activation_tail '
+        'tests/test_mega_moe_precisions.py::test_mega_moe_blockwise_scatter_reuse',
+        '-m pytest -q -s --disable-warnings -x '
         'tests/test_mega_gate.py::test_mega_gate_scoring_modes '
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_infinite_logits '
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_routing_controls '

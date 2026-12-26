@@ -21,11 +21,11 @@ CUTLASS_DEVICE FP8Scale fp8_block_scale(float amax) {
 }
 
 template <int Lanes = 32>
-CUTLASS_DEVICE float warp_amax(float value) {
+CUTLASS_DEVICE float warp_amax(float value, uint32_t mask = 0xffffffffu) {
     static_assert(Lanes > 0 && Lanes <= 32 && (Lanes & (Lanes - 1)) == 0);
     #pragma unroll
     for (int offset = Lanes / 2; offset > 0; offset >>= 1)
-        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset, Lanes));
+        value = fmaxf(value, __shfl_xor_sync(mask, value, offset, Lanes));
     return value;
 }
 

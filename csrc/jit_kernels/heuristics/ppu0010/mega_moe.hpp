@@ -505,7 +505,6 @@ struct ScatterConfig {
     int block_k = 0;
     int block_m = 0;
     int block_n = 0;
-    int scratch_rows = 0;
     int smem_size = 0;
     bool check_packed_routes = false;
     int k = 0;
@@ -729,16 +728,15 @@ inline ScatterConfig fp8_blockwise_scatter_config(int n, int k, int groups, int 
     c.warp_m = std::max(16, c.block_m / 4);
     c.warp_n = 64;
     c.num_threads = threads(c.block_m, c.block_n, c.warp_m, c.warp_n);
-    // Mainloop and native epilogue share a prefix; scatter adds a disjoint,
-    // 128-byte-aligned BF16 tile. Prefer a full tile when the arena fits.
+    // Match BlockwiseScatterEpilogue: keep the BF16 tile disjoint when it fits,
+    // otherwise reuse the mainloop storage after its last read.
     const int prefix = std::get<0>(deep_gemm_fp8_common::get_smem_config(
         c.num_stages, k, c.block_m, c.block_n, c.block_k));
-    const auto smem_size = [&](int rows) {
-        return ceil_div(prefix, 128) * 128 + ceil_div(rows * c.block_n * 2, 128) * 128;
-    };
+    const int mainloop_bytes = ceil_div(prefix, 128) * 128;
+    const int scatter_bytes = c.block_m * c.block_n * int(sizeof(uint16_t));
+    const int separate_bytes = mainloop_bytes + scatter_bytes;
     constexpr int smem_capacity = 256 * 1024;
-    c.scratch_rows = smem_size(c.block_m) <= smem_capacity ? 0 : 32;
-    c.smem_size = smem_size(c.scratch_rows ? c.scratch_rows : c.block_m);
+    c.smem_size = separate_bytes <= smem_capacity ? separate_bytes : std::max(mainloop_bytes, scatter_bytes);
     TORCH_CHECK(c.smem_size <= smem_capacity, "FP8 blockwise scatter exceeds shared-memory capacity");
     return c;
 }
