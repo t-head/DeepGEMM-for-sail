@@ -75,7 +75,6 @@ public:
         // LaunchRuntime caches one include hash per runtime specialization.
         constexpr auto includes = R"(
 #include <deep_gemm/impls/k_grouped_bf16_nopad_gemm.cuh>
-#include <deep_gemm/impls/ppu0015_k_grouped_bf16_nopad_wgrad.cuh>
 )";
         const auto& l = args.launch_info;
         if (l.mode != KGroupedNopadMode::DefaultFP32) {

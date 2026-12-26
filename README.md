@@ -373,7 +373,8 @@ An expanded view of the first gradient suffices. The kernel reads and
 updates the destinations listed in `d_ptrs` directly by default. Pass
 `overwrite=True` for a fresh FP32 gradient without reading previous values.
 On PPU1.5, this mode passes the expert's address to the existing K-grouped
-epilogue. FP32 accumulation still stages the previous gradient in shared
+epilogue. The same epilogue header houses the staged stores for accumulation.
+FP32 accumulation still stages the previous gradient in shared
 memory, and BF16 uses packed vector stores.
 
 This flag is specific to separate FP32 outputs. For BF16 use the existing
