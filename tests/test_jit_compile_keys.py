@@ -724,7 +724,10 @@ int fp8_cute_free_checks() {
         throw std::runtime_error("FP8 CuteFree single-wave K depth mismatch");
     if (single_wave(49, 39 * 32 + 16, 5120).value().warp_m != 16 ||
         single_wave(64, 39 * 48, 6144).value().warp_m != 16 ||
-        single_wave(64, 39 * 32, 5120).value().warp_m != 32 ||
+        single_wave(64, 39 * 32, 5120).value().warp_m != 16 ||
+        single_wave(49, 39 * 32 - 16, 5120).value().warp_m != 16 ||
+        single_wave(64, 39 * 32, 4352).value().warp_m != 32 ||
+        single_wave(64, 39 * 32, 5120, true).value().warp_m != 32 ||
         single_wave(64, 39 * 48 + 16, 6144).value().warp_m != 32 ||
         single_wave(64, 39 * 48, 4608).value().warp_m != 32 ||
         single_wave(64, 39 * 48, 6144, true).value().warp_m != 32)

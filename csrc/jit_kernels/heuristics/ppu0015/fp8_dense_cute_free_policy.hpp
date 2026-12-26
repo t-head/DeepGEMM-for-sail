@@ -117,8 +117,9 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
             const int s_hi = (bm <= 32) ? 5 : 4;
             // With at most one CTA per CU, trade spare SMEM for fewer K iterations.
             if (!tail_safe && n % 16 == 0 && k % 512 == 0) {
+                // Use four warp rows on BM64 so a single resident CTA has eight warps.
                 if (cf_ceil_div(n, 32) <= physical_sms)
-                    return pick(bm, 32, 512, wm, 16, s_hi);
+                    return pick(bm, 32, 512, 16, 16, s_hi);
                 // Round N up to whole warp columns so one CTA covers each CU's share.
                 if (k >= 5120 && cf_ceil_div(n, 64) <= physical_sms) {
                     const int bn = cf_ceil_div(cf_ceil_div(n, physical_sms), 16) * 16;
