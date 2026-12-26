@@ -894,7 +894,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                 // In wide single-row grids, expose four shorter K stages
                 // at the same shared-memory footprint. Give each warp 32
                 // columns to keep the number of consumer warps bounded.
-                if (!limited && m > 64 && m <= bm && bm <= 128 && bn >= 256 && (bm + bn) * 64 * 4 <= 128 * 1024 &&
+                if (!limited && m > 64 && m <= bm && (bm <= 128 || bm == 2 * wm) && bn >= 256 && (bm + bn) * 64 * 4 <= 128 * 1024 &&
                     bn % 32 == 0 && bk == 128 && warp_k == bk && nst == 2 &&
                     ((bm == wm && wn == 16) || (bm == 2 * wm && wn == 32)) &&
                     k >= 2048 && k % 128 == 0 && n % 8 == 0 && n <= 2LL * num_sms * bn) {
