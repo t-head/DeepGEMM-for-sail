@@ -469,6 +469,19 @@ int int8_checks() {
         prefer_tall_fp8_tile(1024, 7168, 6272, 39) ||
         prefer_tall_fp8_tile(1024, 7168, 4096, 39))
         throw std::runtime_error("Dense FP8 tall tile guard mismatch");
+    for (int k : {4224, 4352, 4480}) {
+        if (!prefer_tall_fp8_tile(141, 7168, k, 39) || !prefer_tall_fp8_tile(511, 7168, k, 39) ||
+            prefer_tall_fp8_tile(128, 7168, k, 39) || prefer_tall_fp8_tile(512, 7168, k, 39) ||
+            prefer_tall_fp8_tile(193, 2048, k, 39) || prefer_tall_fp8_tile(273, 7168 + 8, k, 39) ||
+            prefer_tall_fp8_tile(273, 7168, k, 0) || prefer_tall_fp8_tile(273, 16384, k, 39) ||
+            compact_fp8_block_m(141, 7168, k, 39, 256, 128) ||
+            compact_fp8_block_m(273, 7168, k, 39, 128, 256) ||
+            compact_fp8_block_m(273, 7168, k, 39, 256, 128) != 160)
+            throw std::runtime_error("Dense FP8 partial promotion wave guard mismatch");
+    }
+    if (prefer_tall_fp8_tile(141, 7168, 4608, 39) || prefer_tall_fp8_tile(197, 7168, 4288, 39) ||
+        compact_fp8_block_m(273, 7168, 4288, 39, 256, 128))
+        throw std::runtime_error("Dense FP8 partial promotion alignment mismatch");
     // Equal waves require fewer M tiles. A rotated grid must shed a wave.
     if (compact_fp8_block_m(320, 12288, 7168, 39, 128, 256) != 160 ||
         compact_fp8_block_m(321, 12288, 7168, 39, 128, 256) != 192 ||

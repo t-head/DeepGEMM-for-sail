@@ -1086,7 +1086,11 @@ inline bool prefer_fp8_three_rows(int m, int n, int k, int sms, int bm, int bn) 
 // Compact tiles keep 15 warps and four BK128 stages. Prefer fewer waves,
 // or fewer M tiles at the same wave count.
 inline int compact_fp8_block_m(int m, int n, int k, int sms, int bm, int bn) {
-    if (m <= 128 || m > 2 * 192 || sms <= 0 || !fp8_dense_needs_promotion(k) || k % 512 || n % 16)
+    if (m <= 128 || m > 2 * 192 || sms <= 0 || !fp8_dense_needs_promotion(k) || k % 128 || n % 16)
+        return 0;
+    // For partial promotion groups, only compact a rotated grid with multiple
+    // M tiles. Leave a single rotated row to trim_tall_fp8_tile.
+    if (k % 512 && (bm != 256 || m <= bm))
         return 0;
     const int rows = ceil_div(m, 192);
     const int tm = m <= rows * 160 ? 160 : 192;
@@ -1116,7 +1120,11 @@ inline bool prefer_fp8_unroll(int m, int n, int k, int sms, int64_t tiles, int b
 // The 128x256 and 256x128 orientations both use 16 warps and 192 KiB.
 // With multiple M tiles the taller layout loses on large streamed B matrices.
 inline bool prefer_tall_fp8_tile(int m, int n, int k, int sms) {
-    if (m <= 160 || !fp8_dense_needs_promotion(k) || k % 512 || n % 16 || sms <= 0)
+    // The final one to three BK128 tiles drain in the existing tile loop.
+    // Only extend rotated grids in the transition range.
+    if (m <= 128 || !fp8_dense_needs_promotion(k) || k % 128 || n % 16 || sms <= 0)
+        return false;
+    if (k % 512 ? m >= 512 : m <= 160)
         return false;
     if (m > 256 && int64_t(n) * k > (64LL << 20))
         return false;
