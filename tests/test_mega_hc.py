@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
+import subprocess
+import sys
+import time
 from contextlib import contextmanager
 
 import torch
 import torch.nn.functional as F
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import deep_gemm
 from deep_gemm.testing import assert_bitwise_equal, bench, calc_diff
@@ -283,6 +288,198 @@ def check_chain(tokens, hidden=2560):
     assert torch.equal(bo['new_gate'][-1], torch.ones_like(bo['new_gate'][-1]))
 
 
+class DecodeResets(TorchDispatchMode):
+    """Observe counter allocations without adding test hooks to the runtime."""
+
+    def __init__(self):
+        super().__init__()
+        self.states = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        result = func(*args, **kwargs)
+        if func is torch.ops.aten.zeros.default and kwargs.get('dtype') == torch.int32:
+            self.states.append(result)
+        return result
+
+
+def check_decode_rollover():
+    # A check-in worker can have eager counters on every pooled stream.
+    # Start with an empty cache and use the same module paths and device.
+    child = ("import json, sys; sys.path[:] = json.loads(sys.argv[1]); "
+             "import torch; torch.cuda.set_device(int(sys.argv[2])); "
+             "from test_mega_hc import _check_decode_rollover; _check_decode_rollover()")
+    subprocess.run([sys.executable, '-c', child, json.dumps(sys.path), str(torch.cuda.current_device())],
+                   check=True, timeout=600)
+
+
+@torch.no_grad()
+def _check_decode_rollover():
+    # PR #390: switch from 12 to 16 splits at wrap. Also exercise 13 splits
+    # and the other hidden size with 16 splits.
+    shapes = [(64, 2560), (6, 2560), (8, 2560), (1, 2048)]
+    cases = [make_case(m, h, seed=110 + i) for i, (m, h) in enumerate(shapes)]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+
+    def launch(i):
+        inputs, outputs, _ = cases[i]
+        deep_gemm.mega_hc(**inputs, **outputs)
+
+    def cross_zero(states):
+        # After one launch every published word is 512. Negating the
+        # actual state preserves untouched zeros, including unused flags.
+        for i, state in enumerate(states):
+            state.mul_(-2 if i == 0 else -1)
+        # Force new results at wrap even though the output addresses are reused.
+        for _, outputs, _ in cases:
+            for tensor in outputs.values():
+                tensor.fill_(float('nan'))
+        launch(0)  # M=64 ends one generation before wrap.
+        launch(1)  # M=6 wraps to zero immediately after M=64.
+        launch(0)
+        launch(2)
+        launch(3)
+
+    def verify(states):
+        for state, case in zip(states, cases):
+            assert not torch.count_nonzero(state), 'expected a wrapped epoch'
+            check_correctness(*case)
+
+    with torch.cuda.stream(stream):
+        with DecodeResets() as eager:
+            for i in range(len(cases)):
+                launch(i)
+        assert len(eager.states) == len(cases), len(eager.states)
+        cross_zero(eager.states)
+        verify(eager.states)
+        for i, case in enumerate(cases):
+            launch(i)
+            check_correctness(*case)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        with DecodeResets() as captured:
+            for i in range(len(cases)):
+                launch(i)
+        assert len(captured.states) == len(cases)
+        cross_zero(captured.states)
+
+    stream.synchronize()
+    for _ in range(5):
+        for inputs, _, _ in cases:
+            inputs['gate'].uniform_(0, 2)
+        graph.replay()
+        verify(captured.states)
+    print(' > Decode rollover passed (graph replays=5, eager injection=True)', flush=True)
+
+
+@torch.no_grad()
+def check_decode_capture():
+    # At H=2560 the 13-split group spans 16-, 32-, 64- and 128-row
+    # tiles. The two hidden sizes must keep separate 16-split groups.
+    shapes = [(1, 2560), (8, 2560), (1, 2048), (24, 2560), (51, 2560), (96, 2560), (4, 2560)]
+    batches = [[make_case(m, h, seed=seed + i) for i, (m, h) in enumerate(shapes)]
+               for seed in (11, 21)]
+    stream, side = torch.cuda.Stream(), torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+
+    def launch(batch):
+        for inputs, outputs, _ in batch:
+            deep_gemm.mega_hc(**inputs, **outputs)
+
+    with torch.cuda.stream(stream):
+        launch(batches[0])
+    graphs = []
+    for batch in batches:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream), DecodeResets() as resets:
+            launch(batch)
+            launch(batch)
+        assert len(resets.states) == 3, len(resets.states)
+        del resets
+        graphs.append(graph)
+
+    # Drop the capture cache with an eager call, then replay both graphs
+    # concurrently. Neither may use the other's counters or eager state.
+    with torch.cuda.stream(stream):
+        launch(batches[0])
+    stream.synchronize()
+    for _ in range(3):
+        for s, graph, batch in zip((stream, side), graphs, batches):
+            with torch.cuda.stream(s):
+                for inputs, _, _ in batch:
+                    inputs['gate'].uniform_(0, 2)
+                graph.replay()
+        stream.synchronize()
+        side.synchronize()
+        for batch in batches:
+            for inputs, outputs, raw in batch:
+                check_correctness(inputs, outputs, raw)
+
+
+def _check_decode_memory_released(baseline):
+    # Graph user object destruction is asynchronous. Do not issue another
+    # decode on these streams, as that could hide stale cache ownership.
+    deadline = time.monotonic() + 5
+    while torch.cuda.memory_allocated() > baseline and time.monotonic() < deadline:
+        time.sleep(0.01)
+    retained = torch.cuda.memory_allocated() - baseline
+    assert retained <= 0, f'graph teardown retained {retained} bytes'
+
+
+@torch.no_grad()
+def check_decode_teardown():
+    inputs, outputs, raw = make_case(8)
+    streams = [torch.cuda.Stream() for _ in range(8)]
+    # Account for persistent eager state before measuring graph allocations.
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            deep_gemm.mega_hc(**inputs, **outputs)
+        stream.synchronize()
+    # Include any persistent workspace used by the reference on the replay stream.
+    with torch.cuda.stream(streams[0]):
+        check_correctness(inputs, outputs, raw)
+    baseline = torch.cuda.memory_allocated()
+    for stream in streams:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            deep_gemm.mega_hc(**inputs, **outputs)
+        graph.replay()
+        torch.cuda.synchronize()
+        graph.reset()
+    _check_decode_memory_released(baseline)
+
+    # Keep inputs and outputs alive, but drop the graph while its counters
+    # are still in use. Capture enough work to observe an outstanding replay.
+    stream = streams[0]
+    with torch.cuda.stream(stream):
+        done = torch.cuda.Event()
+        done.record(stream)  # Avoid lazy event creation between replay and reset.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            for _ in range(96):
+                deep_gemm.mega_hc(**inputs, **outputs)
+        inputs['gate'].uniform_(0, 2)
+        for tensor in outputs.values():
+            tensor.fill_(float('nan'))
+        stream.synchronize()
+        # Retry only if host scheduling let the whole replay finish first.
+        for _ in range(3):
+            graph.replay()
+            done.record(stream)
+            pending = not done.query()
+            if pending:
+                break
+        graph.reset()
+        stream.synchronize()
+        assert pending, 'replay completed before graph reset'
+        check_correctness(inputs, outputs, raw)
+    _check_decode_memory_released(baseline)
+    print(' > In-flight decode teardown passed (pending at reset, four outputs, memory released)', flush=True)
+
+
 def check_structured():
     inputs, outputs, raw = make_case(6, flat=True)
     inputs['gate'].copy_(torch.tensor([.25, .5, 1., 1.5], device='cuda'))
@@ -315,6 +512,9 @@ def run_checkin(args, *, check_accuracy, benchmark, ref_backend):
         if case == 'interface_graph' and check_accuracy:
             check_interface()
             check_structured()
+            check_decode_capture()
+            check_decode_teardown()
+            check_decode_rollover()
         if case == 'chain':
             if check_accuracy:
                 return check_chain(args['m'], hidden)
@@ -327,6 +527,9 @@ def run_checkin(args, *, check_accuracy, benchmark, ref_backend):
 def test_mega_hc(benchmark=False):
     check_interface()
     check_structured()
+    check_decode_capture()
+    check_decode_teardown()
+    check_decode_rollover()
     for m in (8, 128, 129, 256):
         check_compile_only(m)
     for m in (24, 51, 128, 1025):
