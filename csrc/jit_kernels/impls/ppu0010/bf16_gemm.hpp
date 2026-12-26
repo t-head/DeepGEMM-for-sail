@@ -916,14 +916,14 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
                 // A nearly full single wave cannot hide load latency behind
-                // another wave. Replace split-K with eight spatial warps and
-                // pipeline seven shorter stages within the input budget.
+                // another wave. Keep seven short stages and use only the
+                // warp rows needed to cover the output.
                 if (!limited && bm == 160 && bn == 96 && bk == 256 && warp_k == 128 &&
                     wm == 80 && wn == 32 && nst == 2 && m > 128 && m <= bm &&
                     n > (num_sms / 2) * bn && n <= num_sms * bn && n % 8 == 0 &&
                     k >= 2048 && k % 256 == 0) {
-                    bm = 192;
                     wm = wn = 48;
+                    bm = ceil_div(m, wm) * wm;
                     bk = warp_k = 64;
                     nst = 7;
                     ns = ceil_div<int64_t>(n, bn);
