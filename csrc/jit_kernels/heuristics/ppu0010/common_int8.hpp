@@ -1093,9 +1093,11 @@ inline int compact_fp8_block_m(int m, int n, int k, int sms, int bm, int bn) {
     return after < before || (after == before && rows < old_rows) ? tm : 0;
 }
 
-// On unchanged wide tiles, amortize the four-tile loop over more than two waves.
-inline bool prefer_wide_fp8_unroll(int m, int n, int k, int sms, int64_t tiles) {
-    return m > 128 && m <= 4 * 128 && sms > 0 && tiles > 2 * sms &&
+// At four stages the 128x128 tile fits two CTAs per CU, the 128x256 tile one.
+// Amortize the four-tile loop over more than two resident waves.
+inline bool prefer_fp8_unroll(int m, int n, int k, int sms, int64_t tiles, int bn) {
+    const int blocks_per_cu = bn == 128 ? 2 : 1;
+    return m > 128 && m <= 4 * 128 && sms > 0 && tiles > 2LL * sms * blocks_per_cu &&
            fp8_dense_needs_promotion(k) && k % 512 == 0 && n % 16 == 0;
 }
 

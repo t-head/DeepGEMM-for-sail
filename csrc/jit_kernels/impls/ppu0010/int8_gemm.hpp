@@ -791,8 +791,10 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
                                        const WorkConfigTuple& selected_config, Launch launch = nullptr,
                                        bool allow_dense_opt = false) {
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
-    const bool wide_tile = allow_dense_opt && !dense_s2_opt && block_m == 128 && block_n == 256 &&
-        block_k == 128 && warp_m == 32 && warp_n == 64 && warp_k == block_k && num_stages == 4;
+    const bool dense_128 = allow_dense_opt && !dense_s2_opt && block_m == 128 && block_k == 128 &&
+        warp_m == 32 && warp_n == 64 && warp_k == block_k && num_stages == 4;
+    const bool wide_tile = dense_128 && block_n == 256;
+    const bool square_tile = dense_128 && block_n == 128;
     const bool tall_tile = wide_tile && prefer_tall_fp8_tile(m, n, k, num_sms_new);
     if (tall_tile) {
         std::swap(block_m, block_n);
@@ -892,7 +894,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
         // Unroll four BK128 tiles per FP32 promotion without changing the reduction order.
         args.grouped_promotion = tall_tile || compact_m != 0 ||
-            (wide_tile && prefer_wide_fp8_unroll(m, n, k, num_sms_new, tiles));
+            ((wide_tile || square_tile) && prefer_fp8_unroll(m, n, k, num_sms_new, tiles, block_n));
         args.prefetch_next = allow_dense_opt && !fp8_dense_needs_promotion(k) &&
             block_k == 128 && warp_k == block_k &&
             (num_stages == 3 || num_stages == 4) && k % block_k == 0 && k >= num_stages * block_k &&
