@@ -1508,6 +1508,19 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         const int blocks_per_wave = num_sms_new * blocks_per_cu;
         const int waves = blocks_per_wave > 0 ? (num_tiles + blocks_per_wave - 1) / blocks_per_wave : 0;
         bool overlap_on = (waves > 3) && (k <= 2048);
+        // With a full row of tiles in one wave, the M-pair swizzle
+        // revisits a B panel within two waves. On three-stage rectangles
+        // start the next tile's first load under the output stores.
+        if constexpr (Variant == Bf16GemmVariant::kDefault &&
+                      std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
+            if (use_memory_policies && !limited && k > m && k > 2048 && k <= 8192 &&
+                k % 64 == 0 && waves > 3 && tiles_n <= blocks_per_wave &&
+                num_stages == 3 && block_k == 64 && warp_k == block_k &&
+                block_m == 4 * warp_m && block_n == 4 * warp_n &&
+                std::min(block_m, block_n) == 256 && std::max(block_m, block_n) == 320 &&
+                n % block_n == 0)
+                overlap_on = true;
+        }
         MemoryExecutionPolicy memory_policy;
         if (use_memory_policies) {
             const auto prop = device_runtime->get_prop();
