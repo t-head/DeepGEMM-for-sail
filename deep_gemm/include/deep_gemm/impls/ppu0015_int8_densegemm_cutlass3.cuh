@@ -300,7 +300,7 @@ struct CollectiveMma<
     class FrgTensorC,
     class KTileIterator,
     class ResidueMNK,
-    class NextInputs = decltype(nullptr)
+    class NextInputs = decltype(nullptr), class Store = decltype(nullptr)
   >
   CUTLASS_DEVICE void
   operator() (
@@ -311,7 +311,7 @@ struct CollectiveMma<
       ResidueMNK residue_mnk,
       int thread_idx,
       char *smem_buf,
-      NextInputs const& next_inputs = nullptr, int phase = 0, bool first = true, bool has_next = false) {
+      NextInputs const& next_inputs = nullptr, int phase = 0, bool first = true, bool has_next = false, Store store = nullptr) {
     constexpr bool PrefetchNext = !std::is_same_v<NextInputs, decltype(nullptr)>;
     using namespace cute;
 
@@ -602,14 +602,23 @@ CUTLASS_PRAGMA_UNROLL
     copy(smem_tiled_copy_ScaleA, tCsSA_p(_,_,Int<0>{}), tCrSA_copy_view(_,_,Int<0>{}));
     copy(smem_tiled_copy_ScaleB, tCsSB_p(_,Int<0>{},_), tCrSB_copy_view(_,Int<0>{},_));
 
-    // dequantize
+    auto dequant = [&](auto i, int m, int n) {
+      return mma_acc(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
+    };
+    if constexpr (!cute::is_same_v<Store, decltype(nullptr)>) {
+      // All warps must finish reading scales before the next AIU prologue reuses SMEM.
+      __syncthreads();
+      store(dequant);
+      return;
+    }
+
     CUTLASS_PRAGMA_UNROLL
     for (int n = 0; n < cute::size<2>(accum); ++n) {
       CUTLASS_PRAGMA_UNROLL
       for (int m = 0; m < cute::size<1>(accum); ++m) {
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < cute::size<0>(accum); ++i) {
-          accum(i,m,n) = mma_acc(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
+          accum(i,m,n) = dequant(i,m,n);
         }
       }
     }
@@ -639,7 +648,8 @@ template <
   class CollectiveMainloop_,
   class CollectiveEpilogue_,
   class TileScheduler_,
-  bool PrefetchNext = false
+  bool PrefetchNext = false,
+  bool VectorStore = false
 >
 class DenseGemmKernel {
 public:
@@ -772,6 +782,53 @@ public:
     return dim3(MaxThreadsPerBlock, 1, 1);
   }
 
+  // A lane owns two BF16 pairs eight columns apart. Adjacent lanes exchange
+  // one pair so the even lane stores columns 0..3 and the odd lane 8..11.
+  template <class Block = TileShape, class Mma = TiledMma, class Coord, class Residue, class Value>
+  CUTLASS_DEVICE static void store_bf16x4(Params const& params, Coord coord, Residue remain,
+                                        int thread_idx, Value value) {
+    using namespace cute;
+    auto d = make_tensor(make_gmem_ptr(params.epilogue.ptr_D),
+                         make_shape(params.scheduler.shape_m, params.scheduler.shape_n, 1), params.epilogue.dD);
+    auto tiles = local_tile(d, Block{}, make_coord(_,_,_), Step<_1,_1,Underscore>{});
+    auto tile = tiles(_,_,get<0>(coord),get<1>(coord),0);
+    auto thr = Mma{}.get_thread_slice(thread_idx);
+    auto dst = thr.partition_C(tile);
+    auto c = thr.partition_C(make_identity_tensor(make_shape(size<0>(tile),size<1>(tile))));
+    typename CollectiveEpilogue::ThreadEpilogueOp convert(params.epilogue.thread);
+    constexpr auto tv = typename Mma::AtomLayoutC_TV{};
+    constexpr int rows = size<0>(typename Mma::AtomShape_MNK{});
+    constexpr int delta = (stride<1,2>(tv) - stride<0,0>(tv)) / rows;
+    static_assert(size<1,2>(tv) == 2 && delta == 6, "Expected adjacent BF16 pairs eight columns apart");
+    const int odd = thread_idx & 1;
+    CUTLASS_PRAGMA_UNROLL
+    for (int n = 0; n < size<2>(dst); ++n) {
+      CUTLASS_PRAGMA_UNROLL
+      for (int m = 0; m < size<1>(dst); ++m) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size<1,1>(tv); ++i) {
+          unsigned p[2];
+          CUTLASS_PRAGMA_UNROLL
+          for (int j = 0; j < size<1,2>(tv); ++j) {
+            typename CollectiveEpilogue::FragmentAccumulator pair;
+            pair[0] = value(make_coord(Int<0>{},i,j), m, n);
+            pair[1] = value(make_coord(Int<1>{},i,j), m, n);
+            auto packed = convert(pair);
+            p[j] = *reinterpret_cast<unsigned*>(packed.data());
+          }
+          // Shuffle with the full warp before predicating the output.
+          const unsigned peer = __shfl_xor_sync(0xffffffff, odd ? p[0] : p[1], 1);
+          const auto pos = c(make_coord(0,i,0),m,n);
+          const int shift = delta * odd;
+          if (get<0>(pos) < get<0>(remain) && get<1>(pos) + shift + 3 < get<1>(remain)) {
+            auto ptr = dst(make_coord(_,i,0),m,n).data().get() + shift;
+            *reinterpret_cast<uint2*>(ptr) = make_uint2(odd ? peer : p[0], odd ? p[1] : peer);
+          }
+        }
+      }
+    }
+  }
+
   CUTLASS_DEVICE
   void operator()(Params const& params, char* smem_buf) {
     using X = Underscore;
@@ -797,6 +854,7 @@ public:
 
     uint32_t m_block_idx, n_block_idx;
     constexpr uint32_t L = 1;
+    static_assert(!VectorStore || PrefetchNext, "Vector store requires the dense prefetch path");
     static_assert(!PrefetchNext || WarpOnK == 1, "K reduction reuses the A/B storage");
     bool active = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
     bool first = true;
@@ -846,9 +904,17 @@ public:
         auto next_coord = make_coord(active ? m_block_idx : m_coord, active ? n_block_idx : n_coord, _, l_coord);
         auto next_inputs = collective_mma.load_init(problem_shape_MNKL, next_coord, params.mainloop,
                                                     M, offset_m, offset_b, ptr_A, ptr_B);
-        collective_mma(
-            accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count, residue_mnk,
-            thread_idx, smem_buf, next_inputs, phase, first, active);
+        if constexpr (VectorStore) {
+          collective_mma(
+              accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count, residue_mnk,
+              thread_idx, smem_buf, next_inputs, phase, first, active, [&](auto value) {
+                  store_bf16x4(params, blk_coord_mnkl, residue_mnk, thread_idx, value);
+              });
+        } else {
+          collective_mma(
+              accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count, residue_mnk,
+              thread_idx, smem_buf, next_inputs, phase, first, active);
+        }
         phase = (phase + k_tile_count + 1) % DispatchPolicy::Stages;
         first = false;
       } else {
@@ -872,7 +938,7 @@ public:
             accumulators, reinterpret_cast<float*>(smem_buf), warp_idx, lane_idx);
       }
 
-      if (warp_k_idx == 0) {
+      if (!VectorStore && warp_k_idx == 0) {
         // update params.epilogue for ptrC and ptrD
         auto params_epilogue_local = params.epilogue;
         params_epilogue_local.ptr_C += deep_scheduler.curr_offset_c();

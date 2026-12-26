@@ -110,6 +110,7 @@ public:
         GemmKernelParams kernel_params;
         std::string type_info;
         bool prefetch_next = false;
+        bool vector_store = false;
     };
 
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace) {
@@ -145,7 +146,8 @@ public:
         const bool is_aligned_n = cute::get<1>(args.kernel_params.problem_shape) % info.block_n == 0;
         return std::make_tuple(args.type_info, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
-                               info.dense_s2_opt, is_aligned_n, info.kernel_name, needs_fp8_promotion(args), args.prefetch_next);
+                               info.dense_s2_opt, is_aligned_n, info.kernel_name, needs_fp8_promotion(args),
+                               args.prefetch_next, args.vector_store);
     }
 
     struct Components {
@@ -292,7 +294,7 @@ __global__ void {10}(
                            hw.total_vreg_per_cu, source.header, source.declarations, source.kernel,
                            source.kernel_arguments, source.dispatch, source.dispatch_arguments, source.min_blocks,
                            Kernel::extra_header, Kernel::mainloop, Kernel::epilogue, sizeof(EpilogueArgs),
-                           args.prefetch_next ? ", true" : "");
+                           args.vector_store ? ", true, true" : args.prefetch_next ? ", true" : "");
     }
 
     template <class Kernel = Components>
@@ -864,10 +866,16 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
             return launch(args);
 
         // Require more than two waves to amortize next-tile scheduling.
+        const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
         args.prefetch_next = allow_prefetch && block_k == 128 && warp_k == block_k &&
             (num_stages == 3 || num_stages == 4) && k % block_k == 0 && k >= num_stages * block_k &&
             n % 16 == 0 && block_m >= 192 && block_n >= 192 &&
-            int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n) > 2 * num_sms_new;
+            tiles > 2 * num_sms_new;
+        // The 16-warp tile supports four BF16 elements per aligned store.
+        // Keep the lighter epilogue for short grids.
+        args.vector_store = args.prefetch_next && block_m == 256 && block_n == 256 &&
+            warp_m == 64 && warp_n == 64 && num_stages == 4 && tiles > 8 * num_sms_new &&
+            out.is_contiguous() && reinterpret_cast<uintptr_t>(converted_output) % 8 == 0;
         const auto& runtime = compiler->build_cached<PPU0015_DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
         const auto& kernel = runtime->kernel;
         int blocks_per_cu = 0;
