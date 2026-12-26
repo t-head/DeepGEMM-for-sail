@@ -1,10 +1,10 @@
-# AllGather + QKV GEMM on PPU0015
+# AllGather + GEMM on PPU0015
 
-This single-host operation gathers equal row shards of activations and computes
-one column-parallel projection per rank. `M` is the global row count, `K` is the
+This single-host operation gathers equal row shards for a column-parallel QKV
+projection or a row-parallel input gradient. `M` is the global row count, `K` is the
 input width, and `N` is the output width local to each rank. Output is BF16.
 
-Both execution functions take `(lhs, rhs, out, *, workspace)` and return
+All execution functions take `(lhs, rhs, out, *, workspace)` and return
 `None`. Choose the workspace geometry from the activation representation.
 
 | Activation | Workspace arguments after `group` | Reuse |
@@ -17,9 +17,9 @@ For FP8 weights, choose `mode="channelwise"` or `mode="blockwise"`.
 The activation representation determines whether the operation quantizes.
 Fixed shapes reserve the matching wire format before the first call.
 
-The top-level API mirrors ReduceScatter with four names:
+The top-level API exports
 `GemmAllGatherWorkspace`, `get_workspace_for_all_gather_gemm`,
-`bf16_all_gather_gemm_nt` and `fp8_all_gather_gemm_nt`.
+`bf16_all_gather_gemm_nt`, `bf16_all_gather_gemm_nn` and `fp8_all_gather_gemm_nt`.
 The common factory creates a `GemmAllGatherWorkspace` for BF16, channelwise
 or blockwise execution. Its C++ context owns the plan and configuration cache.
 
@@ -41,9 +41,16 @@ workspace = deep_gemm.get_workspace_for_all_gather_gemm(
 deep_gemm.bf16_all_gather_gemm_nt(a, b, out, workspace=workspace)
 ```
 
+For row-parallel input gradients, pass contiguous BF16 `dy[M/TP,K]` and
+`w[K,N]` to `deep_gemm.bf16_all_gather_gemm_nn(dy, w, dx, workspace=workspace)`.
+Each rank writes `dx[M,N] = AllGather(dy) @ w` using its local output width N.
+The kernel reads W directly. NT and NN can reuse the same BF16 workspace
+sequentially. Use the same layout on all ranks and warm each layout and
+shape before Graph capture. FP8 supports NT only.
+
 BF16 automatic dispatch uses resident communication/GEMM kernels for suitable
 small problems. Larger problems use CE transfers with a readiness-aware GEMM
-consumer, or overlap local computation with peer transport. Some narrow
+consumer, or overlap local computation with peer transport. Some narrow NT
 projections exchange weights and outputs to reduce traffic. Generic and partial
 row tiles use these optimized paths as well. A cold capture of an unprepared
 plan raises a warm-up error.
@@ -126,8 +133,16 @@ heuristics. Both use `GemmCommKind` and `GemmCommShape`. Explicit tiles take
 precedence for BF16 and prequantized FP8. With BF16 inputs and FP8 weights,
 the workspace selects the fixed-shape configuration at construction.
 
-BF16 queries the native GEMM tile once. An explicit tile goes directly to CE
-validation. Automatic selection considers three families in this order.
+BF16 starts with the dense selector for the requested layout. If a dense
+NN refinement would make a tile span ranks, the planner keeps the initial
+candidate when it fits whole rank shards. AllGather can also fold one tail
+row per rank. NT and NN then share the communication-specific refinements.
+Both layouts require BK to be 32 or a multiple of 64. NN also requires
+this alignment for BN. The planner skips incompatible candidates and
+validates explicit replay tiles as supplied.
+
+For AllGather, weight exchange and tiny split-K kernels require NT.
+Automatic selection considers three families in this order.
 
 1. Exchange weights and outputs for narrow projections when the current input
    and weights exceed LLC, exchanging them at least halves peer traffic, and
@@ -343,7 +358,7 @@ SGLang's quantization kernels.
 ## Profiling and replay
 
 Set `PPU_LIB_SHOW_PARAMS=1` to export one `[DeepGemm] --format=AllGatherGemm,...`
-record per host launch. Set `show_log=1` to inspect the selected route, tile
+record per host launch. BF16 NN records include `layout:nn`. Set `show_log=1` to inspect the selected route, tile
 and launch resources. `PPU_LIB_PERF_INSTRUMENT=1` enables the HGTX range
 around the complete operation. A captured Graph emits records at capture time.
 

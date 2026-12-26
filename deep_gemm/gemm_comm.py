@@ -4,6 +4,11 @@ Obtain workspaces collectively after setting the current device. Calls must use
 matching shapes, configurations and order on every rank and be serialized across
 streams. Warm up before Graph capture and retain workspaces, inputs and outputs
 until pending work and captured graphs using them have been released.
+
+BF16 NT and NN resolve lazy negative inputs and reject lazy negative outputs.
+Eager writes update the output version. Inference outputs require inference
+mode. Graph replay runs only device work, so keep outputs saved for backward
+alive and unchanged until backward completes.
 """
 
 import torch
@@ -16,10 +21,12 @@ __all__ = [
     'get_workspace_for_gemm_reduce_scatter',
     'fp8_gemm_nt_reduce_scatter',
     'bf16_gemm_nt_reduce_scatter',
+    'bf16_gemm_nn_reduce_scatter',
     'GemmAllGatherWorkspace',
     'get_workspace_for_all_gather_gemm',
     'fp8_all_gather_gemm_nt',
     'bf16_all_gather_gemm_nt',
+    'bf16_all_gather_gemm_nn',
 ]
 
 
@@ -140,7 +147,7 @@ def fp8_gemm_nt_reduce_scatter(lhs, rhs, out, *, workspace):
 
 
 def bf16_gemm_nt_reduce_scatter(lhs, rhs, out, *, workspace):
-    """Write the BF16 [M/TP,N] row shard of BF16 A[M,K] @ B[N,K].
+    """Write the BF16 [M/TP,N] row shard of BF16 A[M,K] @ B[N,K].T.
 
     Each rank rounds its complete GEMM partial to native BF16 before the
     FP32 reduction across sources and final BF16 rounding. Calls and
@@ -149,6 +156,17 @@ def bf16_gemm_nt_reduce_scatter(lhs, rhs, out, *, workspace):
     if not isinstance(workspace, GemmReduceScatterWorkspace):
         raise ValueError('workspace must be a GemmReduceScatterWorkspace')
     cpp._bf16_gemm_nt_reduce_scatter(lhs, rhs, out, workspace._context)
+
+
+def bf16_gemm_nn_reduce_scatter(lhs, rhs, out, *, workspace):
+    """Write the BF16 [M/TP,N] row shard of A[M,K] @ B[K,N] on M890.
+
+    Both operands are contiguous BF16. The reduction, rounding and workspace
+    contract match ``bf16_gemm_nt_reduce_scatter``.
+    """
+    if not isinstance(workspace, GemmReduceScatterWorkspace):
+        raise ValueError('workspace must be a GemmReduceScatterWorkspace')
+    cpp._bf16_gemm_nn_reduce_scatter(lhs, rhs, out, workspace._context)
 
 
 def _tensor_span(tensor):
@@ -346,6 +364,14 @@ def bf16_all_gather_gemm_nt(lhs, rhs, out, *, workspace):
         raise ValueError("workspace must be a BF16 GemmAllGatherWorkspace")
     _check_ag_storage(workspace, (lhs, rhs), out)
     cpp._bf16_all_gather_gemm_nt(lhs, rhs, out, workspace._context)
+
+
+def bf16_all_gather_gemm_nn(lhs, rhs, out, *, workspace):
+    """Write AllGather(lhs[M/TP,K]) @ rhs[K,Nlocal] into BF16 out[M,Nlocal] on M890."""
+    if not isinstance(workspace, GemmAllGatherWorkspace) or workspace.mode != "bf16":
+        raise ValueError("workspace must be a BF16 GemmAllGatherWorkspace")
+    _check_ag_storage(workspace, (lhs, rhs), out)
+    cpp._bf16_all_gather_gemm_nn(lhs, rhs, out, workspace._context)
 
 
 def fp8_all_gather_gemm_nt(lhs, rhs, out, *, workspace):

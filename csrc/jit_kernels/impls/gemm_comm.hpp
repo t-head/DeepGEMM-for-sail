@@ -15,6 +15,7 @@
 #include "../../utils/hggc_copy_engine.hpp"
 #include <ATen/cuda/CUDAEvent.h>
 #include <hggc_runtime_api.h>
+#include "ppu0010/bf16_gemm.hpp"
 #include "ppu0015/fp8_gemm.hpp"
 #include <deep_gemm/common/utils_cutlass3.cuh>
 #include <numeric>
@@ -86,11 +87,13 @@ class GemmCommConfigCache {
     }
 };
 
-using GemmRSConfigCache = GemmCommConfigCache<GemmRSConfig>;
+using GemmRSConfigCache = GemmCommConfigCache<GemmRSConfig, bool>;
 
 inline const GemmRSConfig& get_gemm_rs_config(GemmRSConfigCache& cache, GemmCommKind kind,
-                                              GemmCommShape shape, int world) {
-    return cache.get(kind, shape, world, {}, [&] { return select_gemm_rs_config(kind, shape, world); });
+                                              GemmCommShape shape, int world, bool b_n_major = false) {
+    return cache.get(kind, shape, world, b_n_major, [&] {
+        return select_gemm_rs_config(kind, shape, world, std::nullopt, b_n_major);
+    });
 }
 
 template <class NativeRuntime> struct Fp8GemmRSArgs {
@@ -144,13 +147,35 @@ inline void validate_gemm_rs_output_storage(const torch::Tensor& out,
                 "GEMM/RS output must not overlap the workspace buffer");
 }
 
+// Validate storage on the original views before resolving any lazy input signs.
+inline std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> prepare_bf16_comm_operands(
+        const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out, bool launch) {
+    TORCH_CHECK(!out.is_neg(), "BF16 communication output must not be a lazy negative view");
+    if (!launch) return {a, b, out};
+    TORCH_CHECK(!out.is_inference() || c10::InferenceMode::is_enabled(),
+                "Inplace update to inference tensor outside InferenceMode is not allowed.");
+    // As in dense BF16, dispatch modes must see the write before saved storage changes.
+    return {a.is_neg() ? a.resolve_neg() : a, b.is_neg() ? b.resolve_neg() : b,
+            at::isTensorSubclassLike(out) ? torch::empty_like(out) : out};
+}
+
+inline void finish_bf16_comm_output(const torch::Tensor& out, const torch::Tensor& target, bool raw_store = true) {
+    if (!out.is_same(target))
+        out.copy_(target);
+    else if (raw_store)
+        record_bf16_output_write(out);
+}
+
 inline GemmCommShape validate_gemm_rs_operands(const torch::Tensor& a, const torch::Tensor& b,
-                                            const torch::Tensor& out, int world, torch::ScalarType dtype) {
+                                            const torch::Tensor& out, int world, torch::ScalarType dtype,
+                                            bool b_n_major = false) {
     TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "GEMM/RS requires matrix operands");
+    TORCH_CHECK(!b_n_major || is_ppu1v5_device(), "BF16 NN GEMM/RS requires PPU0015");
     constexpr int limit = std::numeric_limits<int>::max() - 4096;
-    TORCH_CHECK(a.size(0) <= limit && b.size(0) <= limit && a.size(1) <= limit && a.size(1) == b.size(1),
+    const auto n = b.size(b_n_major ? 1 : 0);
+    TORCH_CHECK(a.size(0) <= limit && n <= limit && a.size(1) <= limit && a.size(1) == b.size(b_n_major ? 0 : 1),
                 "GEMM/RS requires matching K and int32 tile and loop dimensions");
-    const GemmCommShape shape{int(a.size(0)), int(b.size(0)), int(a.size(1))};
+    const GemmCommShape shape{int(a.size(0)), int(n), int(a.size(1))};
     validate_gemm_rs_shape(shape.m, shape.n, shape.k, world, false);
     TORCH_CHECK(a.is_cuda() && a.device() == b.device() && a.device() == out.device() &&
                     a.is_contiguous() && b.is_contiguous() &&
@@ -232,7 +257,7 @@ struct GemmCommLaunchPlan {
 template <class Runtime>
 inline auto inspect_or_launch_gemm_rs(const GemmCommLaunchPlan<Runtime>& plan, bool launch,
                                       int shared_packets = 0, int warp_k = 0,
-                                      const GemmCommLaunchPlan<Runtime>* local = nullptr) {
+                                      const GemmCommLaunchPlan<Runtime>* local = nullptr, bool b_n_major = false) {
     const auto& [args, runtime, num_sms] = plan;
     TORCH_CHECK(args.launch_args.grid_dim.x > 0, "GEMM/RS kernel cannot reside");
     const auto launch_kernels = [&] {
@@ -252,6 +277,8 @@ inline auto inspect_or_launch_gemm_rs(const GemmCommLaunchPlan<Runtime>& plan, b
                     i.block_m, i.block_n, i.block_k, i.warp_m, i.warp_n, i.num_stages));
             if (warp_k > 0)
                 profile.add_params("warp_k", warp_k);
+            if (b_n_major)
+                profile.add_params("layout", "nn");
             auto profiling_guard = show_gemm_ut(profile);
             launch_kernels();
         } else {
@@ -825,7 +852,7 @@ inline void log_gemm_ag_tile(const GemmCommTileConfig& config) {
 template <class Context, class Launch>
 inline GemmAGResources launch_gemm_ag(const Context& ctx, GemmCommShape shape, bool launch,
                                      const std::optional<GemmCommTileConfig>& configs, int chunk_rows,
-                                     const char* route, const Launch& run) {
+                                     const char* route, const Launch& run, bool b_n_major = false) {
     if (!launch) return run();
     if (get_env<int>("show_log", 0))
         printf("[AllGatherGemm] rank:%d, TP:%d, problem:[%d, %d, %d], path:%s\n",
@@ -839,7 +866,9 @@ inline GemmAGResources launch_gemm_ag(const Context& ctx, GemmCommShape shape, b
         .add_params("num_sms", ctx.num_sms).add_params("route", route);
     if (!bf16)
         profile.add_params("quantize", ctx.n != 0);
-    if (bf16 && !ctx.transport->retire_during_prepare)
+    if (b_n_major)
+        profile.add_params("layout", "nn");
+    if (bf16 && ctx.transport && !ctx.transport->retire_during_prepare)
         profile.add_params("backend", "ce");
     if (ctx.compute_sms)
         profile.add_params("compute_sms", ctx.compute_sms);
@@ -1549,7 +1578,7 @@ struct Bf16GemmAGWorkspace final {
 };
 
 using GemmAGWorkspace = std::variant<Bf16GemmAGWorkspace, Fp8GemmAGWorkspace>;
-using GemmAGOptions = std::tuple<std::optional<GemmCommTileConfig>, int>;
+using GemmAGOptions = std::tuple<std::optional<GemmCommTileConfig>, int, bool>;
 using GemmAGConfigCache = GemmCommConfigCache<GemmAGWorkspace, GemmAGOptions>;
 
 struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
@@ -1574,7 +1603,8 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
 
     bool channelwise() const { return kind == GemmCommKind::FP8Channelwise; }
 
-    GemmCommShape validate(const torch::Tensor& input, const torch::Tensor& weight, const torch::Tensor& out) const {
+    GemmCommShape validate(const torch::Tensor& input, const torch::Tensor& weight, const torch::Tensor& out,
+                           bool b_n_major = false) const {
         validate_device(input);
         const auto weight_type = kind == GemmCommKind::BF16 ? torch::kBFloat16 : torch::kFloat8_e4m3fn;
         if (!input.is_cuda() || input.device() != weight.device() || input.device() != out.device() ||
@@ -1585,21 +1615,21 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
             throw pybind11::value_error("AllGather GEMM requires a 4-byte-aligned output");
         TORCH_CHECK(get_num_sms() == num_sms, "set the SM budget before allocating the workspace");
         if (input.dim() != 2 || weight.dim() != 2 || out.dim() != 2 || input.size(0) <= 0 ||
-            input.size(0) > max_rows / world || input.size(1) != k || weight.size(1) != k ||
-            weight.size(0) <= 0 || weight.size(0) > std::numeric_limits<int>::max() || weight.size(0) % 2 ||
-            out.size(0) != input.size(0) * world || out.size(1) != weight.size(0) ||
-            (n && (weight.size(0) != n || out.size(0) != max_rows)))
+            input.size(0) > max_rows / world || input.size(1) != k || weight.size(b_n_major ? 0 : 1) != k ||
+            out.size(1) <= 0 || out.size(1) > std::numeric_limits<int>::max() || out.size(1) % 2 ||
+            out.size(0) != input.size(0) * world || out.size(1) != weight.size(b_n_major ? 1 : 0) ||
+            (n && (out.size(1) != n || out.size(0) != max_rows)))
             throw pybind11::value_error("invalid AllGather operand shapes or workspace capacity");
         return {int(out.size(0)), int(out.size(1)), k};
     }
 
     GemmAGWorkspace& get(GemmCommShape shape, const std::optional<GemmCommTileConfig>& tile,
-                         int chunk_rows = 0) {
-        return configs.get(kind, shape, world, {tile, chunk_rows}, [&]() -> GemmAGWorkspace {
+                         int chunk_rows = 0, bool b_n_major = false) {
+        return configs.get(kind, shape, world, {tile, chunk_rows, b_n_major}, [&]() -> GemmAGWorkspace {
             require_gemm_ag_warmup();
             auto selected = select_gemm_ag_config(kind, shape, world, recorded_tile ? recorded_tile : tile,
                                                   n != 0, storage.ce_available, backend, compute_sms,
-                                                  recorded_chunk ? recorded_chunk : chunk_rows);
+                                                  recorded_chunk ? recorded_chunk : chunk_rows, b_n_major);
             if (auto* plan = std::get_if<Bf16GemmAGConfig>(&selected))
                 return prepare_bf16(*plan, shape);
             return prepare_fp8_gemm_ag(std::get<Fp8GemmAGConfig>(selected), shape, rank, world, channelwise(),
@@ -1608,7 +1638,7 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
     }
 
     Bf16GemmAGWorkspace prepare_bf16(const Bf16GemmAGConfig& plan, GemmCommShape shape) {
-        storage.owner.attr("check_plan")(shape.m, shape.n, shape.k, plan.selected, plan.resident,
+        storage.owner.attr("check_plan")(shape.m, shape.n, shape.k, plan.b_n_major, plan.selected, plan.resident,
                                          int(plan.route), plan.block_k, plan.weight_stages, plan.chunk_rows,
                                          plan.warp_k, plan.vector_store, plan.persistent, plan.direct_local, plan.local_first);
         TORCH_CHECK(storage.ce_available || plan.route == Bf16GemmAGRoute::Resident,
@@ -1656,15 +1686,20 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
 
 inline GemmAGResources bf16_gemm_ag(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out,
                                     GemmAGContext& ctx, GemmCommShape shape,
-                                    const std::optional<GemmCommTileConfig>& configs, int chunk_rows, bool launch) {
-    auto& p = std::get<Bf16GemmAGWorkspace>(ctx.get(shape, configs, chunk_rows));
-    // Both epilogues share one collective allocation. Each must be warmed before capture.
-    auto& warmed = p.warmed[reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0];
-    if (!warmed) require_gemm_ag_warmup();
+                                    const std::optional<GemmCommTileConfig>& configs, int chunk_rows, bool launch, bool b_n_major) {
     launch = launch && !is_compile_only();
+    const auto [lhs, rhs, target] = prepare_bf16_comm_operands(a, b, out, launch);
+    auto& p = std::get<Bf16GemmAGWorkspace>(ctx.get(shape, configs, chunk_rows, b_n_major));
+    // Both epilogues share one collective allocation. Each must be warmed before capture.
+    auto& warmed = p.warmed[reinterpret_cast<uintptr_t>(target.data_ptr()) % 16 == 0];
+    if (!warmed) require_gemm_ag_warmup();
     auto resources = launch_gemm_ag(ctx, shape, launch, configs, chunk_rows, bf16_ag_route_name(p.plan.route),
-                                    [&] { return p.run(a, b, out, launch); });
-    if (launch) warmed = true;
+                                    [&] { return p.run(lhs, rhs, target, launch); }, b_n_major);
+    if (launch) {
+        // Weight exchange already writes the result through ATen copy_.
+        finish_bf16_comm_output(out, target, p.plan.route != Bf16GemmAGRoute::WeightExchange);
+        warmed = true;
+    }
     return resources;
 }
 
@@ -1711,9 +1746,10 @@ inline pybind11::dict fp8_gemm_ag_config_dict(const Fp8GemmAGConfig& plan) {
 
 inline pybind11::dict inspect_gemm_ag_config(const std::string& kind, int m, int n, int k, int world,
                                             const std::optional<GemmCommTileConfig>& configs, bool quantize) {
-    const auto type = gemm_comm_kind(kind);
+    const bool nn = kind == "bf16_nn";
+    const auto type = nn ? GemmCommKind::BF16 : gemm_comm_kind(kind);
     const GemmCommShape shape{m, n, k};
-    auto selected = select_gemm_ag_config(type, shape, world, configs, quantize, HggcCopyEngine::available());
+    auto selected = select_gemm_ag_config(type, shape, world, configs, quantize, HggcCopyEngine::available(), "auto", 0, 0, nn);
     pybind11::dict result;
     if (auto* fp8 = std::get_if<Fp8GemmAGConfig>(&selected)) {
         if (quantize) return fp8_gemm_ag_config_dict(*fp8);
@@ -1723,7 +1759,7 @@ inline pybind11::dict inspect_gemm_ag_config(const std::string& kind, int m, int
     const auto& p = std::get<Bf16GemmAGConfig>(selected);
     result["route"] = bf16_ag_route_name(p.route);
     result["selected"] = p.selected;
-    result["native_selected"] = get_bf16_gemm_ag_native_config(m, n, k, configs);
+    result["native_selected"] = get_bf16_gemm_ag_native_config(m, n, k, configs, nn, m / world);
     result["resident"] = p.resident;
     result["block_k"] = p.block_k;
     result["warp_k"] = p.warp_k;

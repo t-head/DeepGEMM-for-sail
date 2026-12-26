@@ -1461,6 +1461,53 @@ def check_dense_810e_layouts(a, b, out):
     gemm_assert_exact(out, saved)
 
 
+def check_bf16_comm_contract(op, a, b, workspace, expected):
+    """Check eager writes, including tensors saved by an earlier operation."""
+    out = torch.ones_like(expected)
+    with torch.enable_grad():
+        x = torch.ones_like(out, requires_grad=True)
+        loss = (x * out).sum()
+        version = out._version
+        op(a, b, out, workspace=workspace)
+        assert out._version == version + 1, op.__name__
+        assert torch.equal(out, expected)
+        with np.testing.assert_raises_regex(RuntimeError, 'modified by an inplace operation'):
+            loss.backward()
+
+    out.fill_(1)
+    with torch.enable_grad(), torch.autograd.graph.allow_mutation_on_saved_tensors():
+        loss = (x * out).sum()
+        op(a, b, out, workspace=workspace)
+        assert torch.equal(out, expected)
+        loss.backward()
+        assert torch.equal(x.grad, torch.ones_like(x))
+
+    with torch.inference_mode():
+        inference = torch.empty_like(out)
+        op(a, b, inference, workspace=workspace)
+        assert torch.equal(inference, expected)
+        inference.fill_(7)
+    with np.testing.assert_raises_regex(RuntimeError, 'inference tensor'):
+        op(a, b, inference, workspace=workspace)
+    assert bool((inference == 7).all())
+
+    for lhs, rhs in ((torch._neg_view(a), b), (a, torch._neg_view(b))):
+        out.zero_()
+        op(lhs, rhs, out, workspace=workspace)
+        assert torch.equal(out, -expected), op.__name__
+
+    out.fill_(7)
+    previous, version = deep_gemm.get_compile_mode(), out._version
+    with np.testing.assert_raises_regex(RuntimeError, 'lazy negative'):
+        op(a, b, torch._neg_view(out), workspace=workspace)
+    try:
+        deep_gemm.set_compile_mode(1)
+        op(a, b, out, workspace=workspace)
+    finally:
+        deep_gemm.set_compile_mode(previous)
+    assert out._version == version and bool((out == 7).all())
+
+
 def check_dense_contract(gemm, a, b, out, initial_c, product):
     """Exercise tensor metadata and mutation contracts through the public API."""
     def exact(actual, expected):

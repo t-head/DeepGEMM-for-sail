@@ -239,17 +239,17 @@ def make_configs(tile):
 
 
 def gemm_rs_config(quantization, *args, **kwargs):
-    kind = 'bf16' if quantization == 'bf16' else f'fp8_{quantization}'
+    kind = quantization if quantization in ('bf16', 'bf16_nn') else f'fp8_{quantization}'
     return deep_gemm._C._gemm_comm_gemm_rs_config(kind, *args, **kwargs)
 
 
 def launch_configured_gemm_rs(prefix, lhs, rhs, out, workspace, config):
     """Use the recorded tile in tests, including TP1's native GEMM path."""
-    if workspace.world > 1:
+    if workspace.world > 1 or prefix == 'bf16_nn':
         entry = getattr(deep_gemm._C, f'_gemm_comm_{prefix}_gemm_rs')
-        m = lhs.size(0) if prefix == 'bf16' else lhs[0].size(0)
-        entry(lhs, rhs, out, workspace._context, m, config)
-    elif prefix == 'bf16':
+        m = lhs.size(0) if isinstance(lhs, torch.Tensor) else lhs[0].size(0)
+        entry(lhs, rhs.T if prefix == 'bf16_nn' else rhs, out, workspace._context, m, config)
+    elif isinstance(lhs, torch.Tensor):
         bf16_source_reference(lhs, rhs, out, config)
     else:
         deep_gemm.fp8_gemm_nt(lhs, rhs, out, configs=config)
@@ -269,7 +269,21 @@ def check_config_guards():
         ('blockwise', (32, 64, 256, 16, 16, 2)),
         ('channelwise', (32, 64, 32, 16, 16, 2)),
         ('bf16', (16, 64, 128, 0, 16, 2)),
+        ('bf16_nn', (64, 96, 64, 32, 32, 2)),
     ]
+    # BN96 is legal with a K-major weight but cannot form whole NN swizzle planes.
+    gemm_rs_config('bf16', 32, 272, 768, world, configs=make_configs((64, 96, 64, 32, 32, 2)))
+    if world == 2 and sm_budget == 39:
+        # Each warp has one owner, with space left for staged sends.
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        capacity = max(props.shared_memory_per_block, props.shared_memory_per_block_optin)
+        for m in (4096, 8192):
+            tile, _ = gemm_rs_config('bf16_nn', m, 2048, 1024, world)
+            _, _, _, _, wm, _, _, smem = tile
+            assert (m // world) % wm == 0 and smem[0] < capacity, tile
+        # The split-M refinement proposes BN224 from a legal BN128 seed.
+        tile, _ = gemm_rs_config('bf16_nn', 400, 8192, 1024, world)
+        assert tile[2] == 32 or tile[2] % 64 == 0, tile
     if world == 1:
         invalid.append(('blockwise', (32, 192, 128, 16, 48, 2)))
     for kind, tile in invalid:
@@ -298,6 +312,7 @@ def check_public_api():
         (get_workspace_for_gemm_reduce_scatter, (dist.group.WORLD, 32, 272), {}, 'tile_policy'),
         (fp8_gemm_nt_reduce_scatter, (None, None, None), {'workspace': None}, 'configs'),
         (deep_gemm.bf16_gemm_nt_reduce_scatter, (None, None, None), {'workspace': None}, 'configs'),
+        (deep_gemm.bf16_gemm_nn_reduce_scatter, (None, None, None), {'workspace': None}, 'configs'),
     ]
     for function, args, kwargs, keyword in cases:
         try:
@@ -307,6 +322,21 @@ def check_public_api():
                 raise
         else:
             raise RuntimeError(f'{function.__name__} accepted the removed {keyword} keyword')
+
+
+def check_bf16_nn(workspace):
+    from utils import check_bf16_comm_contract
+
+    # Small integer products give an exact reference even with a partial K tile.
+    rng = torch.Generator(device='cuda').manual_seed(137 + workspace.rank)
+    a = torch.randint(-2, 3, (3 * workspace.world, 96), device='cuda', generator=rng).bfloat16()
+    b = torch.randint(-2, 3, (96, 80), device='cuda', generator=rng).bfloat16()
+    out = a.new_empty((3, 80))
+    assert deep_gemm.bf16_gemm_nn_reduce_scatter(a, b, out, workspace=workspace) is None
+    expected = source_sum_reference((a.float() @ b.float()).bfloat16())[0].bfloat16()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    check_bf16_comm_contract(deep_gemm.bf16_gemm_nn_reduce_scatter, a, b, workspace, expected)
+    check_bf16_comm_contract(deep_gemm.bf16_gemm_nt_reduce_scatter, a, b.T.contiguous(), workspace, expected)
 
 
 def check_output_alignment():
@@ -344,7 +374,8 @@ def check_public_output_overlap():
         outputs.append(ws.buffer[:32 * 128 * 2].view(torch.bfloat16).view(32, 128))
     for out in outputs:
         out.fill_(1)
-        calls = [partial(deep_gemm.bf16_gemm_nt_reduce_scatter, a, b, out, workspace=ws)]
+        calls = [partial(deep_gemm.bf16_gemm_nt_reduce_scatter, a, b, out, workspace=ws),
+                 partial(deep_gemm.bf16_gemm_nn_reduce_scatter, a, b, out, workspace=ws)]
         if world > 1:
             selected = gemm_rs_config('bf16', a.size(0), b.size(0), a.size(1), world)
             calls.append(partial(launch_configured_gemm_rs, 'bf16', a, b, out, ws, selected))
@@ -363,6 +394,15 @@ def check_public_output_overlap():
 def check_recorded_launch_guards():
     world, rank = dist.get_world_size(), dist.get_rank()
     if world == 1:
+        item = dict(m=1024, n=4096, k=768, tp=1, layout='nn', data_type=torch.bfloat16)
+        for override in (dict(configs=[deep_gemm.get_num_sms(), 64, 64, 128, 32, 32, 3]), dict(warp_k=64)):
+            try:
+                replay_case({**item, **override}, check_accuracy=False)
+            except ValueError as error:
+                if 'TP1 NN' not in str(error):
+                    raise
+            else:
+                raise AssertionError(f'TP1 NN accepted {override}')
         return
     m, n, k = 4 * world, 272, 768
     item = dict(m=m, n=n, k=k, tp=world, data_type=torch.float8_e4m3fn, quant_type='block')
@@ -390,7 +430,11 @@ def check_recorded_launch_guards():
 def replay_inputs(item):
     m, n, k, world = (int(item[key]) for key in ('m', 'n', 'k', 'tp'))
     a = torch.empty((m, k), dtype=item['data_type'], device='cuda')
-    b = torch.empty((n, k), dtype=a.dtype, device='cuda')
+    layout = item.get('layout', 'nt')
+    if layout != 'nt' and not (layout == 'nn' and a.dtype == torch.bfloat16):
+        raise ValueError('GEMM/RS supports NT and BF16 NN')
+    # The source-rounding fixtures address logical B[N,K]. Keep NN storage packed [K,N].
+    b = a.new_empty((k, n)).T if layout == 'nn' else a.new_empty((n, k))
     out = torch.empty((m // world, n), dtype=torch.bfloat16, device='cuda')
     if a.dtype == torch.bfloat16:
         return a, b, out
@@ -413,6 +457,8 @@ def fill_inputs(lhs, rhs, seed):
 def case_launcher(prefix, lhs, rhs, out, workspace, selected):
     if selected is not None:
         return partial(launch_configured_gemm_rs, prefix, lhs, rhs, out, workspace, selected)
+    if prefix == 'bf16_nn':
+        return partial(deep_gemm.bf16_gemm_nn_reduce_scatter, lhs, rhs.T, out, workspace=workspace)
     operation = deep_gemm.bf16_gemm_nt_reduce_scatter if prefix == 'bf16' else fp8_gemm_nt_reduce_scatter
     return partial(operation, lhs, rhs, out, workspace=workspace)
 
@@ -423,8 +469,12 @@ def replay_config(item):
     quantization = 'channelwise' if item.get('quant_type') == 'channel' else 'blockwise'
     prefix = 'bf16' if bf16 else f'fp8_{quantization}'
     raw = item.get('configs')
+    if item.get('layout') == 'nn':
+        if world == 1 and (raw is not None or 'warp_k' in item):
+            raise ValueError('TP1 NN GEMM/RS uses native GEMM and does not support configs or warp_k')
+        prefix = 'bf16_nn'
     configs = (*raw, (0, 0, 0)) if raw is not None else None
-    selected = gemm_rs_config('bf16' if bf16 else quantization, m, n, k, world, configs=configs)
+    selected = deep_gemm._C._gemm_comm_gemm_rs_config(prefix, m, n, k, world, configs=configs)
     if bf16 and 'warp_k' in item:
         selected = (selected[0], int(item['warp_k']))
     return prefix, selected
@@ -436,12 +486,16 @@ def precompile_case(item):
         raise ValueError('GEMM/RS precompilation requires compile-only mode')
     lhs, rhs, out = replay_inputs(item)
     prefix, selected = replay_config(item)
+    bf16 = isinstance(lhs, torch.Tensor)
     if item['tp'] == 1:
-        if prefix == 'bf16' and 'warp_k' in item:
+        if prefix == 'bf16_nn':
+            ctx = deep_gemm._C._GemmRSContext(torch.cuda.current_device(), 0, 1, item['m'], item['n'], None, None)
+            deep_gemm._C._bf16_gemm_nn_reduce_scatter(lhs, rhs.T, out, ctx)
+        elif bf16 and 'warp_k' in item:
             bf16_source_reference(lhs, rhs, out, selected)
         else:
             raw = item.get('configs')
-            if prefix == 'bf16':
+            if bf16:
                 deep_gemm.bf16_gemm_nt(lhs, rhs, out, configs=selected[0] if raw is not None else None)
             else:
                 deep_gemm.fp8_gemm_nt(lhs, rhs, out, configs=selected if raw is not None else None)
@@ -451,12 +505,12 @@ def precompile_case(item):
     entry = getattr(deep_gemm._C, f'_gemm_comm_{prefix}_gemm_rs')
     ctx = deep_gemm._C._GemmRSContext(torch.cuda.current_device(), item.get('rank', 0), item['tp'],
                                        item['m'], item['n'], None, state)
-    entry(lhs, rhs, out, ctx, item['m'], selected, launch=False)
+    entry(lhs, rhs.T if prefix == 'bf16_nn' else rhs, out, ctx, item['m'], selected, launch=False)
     if item.get('rank', 0) == 0:
         partial = torch.empty((item['m'], item['n']), dtype=out.dtype, device='cuda')
-        native = deep_gemm.bf16_gemm_nt if prefix == 'bf16' else deep_gemm.fp8_gemm_nt
+        native = deep_gemm.bf16_gemm_nt if bf16 else deep_gemm.fp8_gemm_nt
         native(lhs, rhs, partial)  # Cancellation uses native automatic tiles.
-        if prefix == 'bf16':
+        if bf16:
             bf16_source_reference(lhs, rhs, partial, selected)
         else:
             deep_gemm.fp8_gemm_nt(lhs, rhs, partial, configs=selected if selected[2] != 192 else None)
@@ -565,7 +619,7 @@ def benchmark_case(item, workspace, args):
     prefix, selected = replay_config(item)
     raw = item.get('configs') is not None or 'warp_k' in item
     fused = case_launcher(prefix, lhs, rhs, out, workspace, selected if raw else None)
-    native = deep_gemm.bf16_gemm_nt if prefix == 'bf16' else deep_gemm.fp8_gemm_nt
+    native = deep_gemm.bf16_gemm_nt if isinstance(lhs, torch.Tensor) else deep_gemm.fp8_gemm_nt
     partial_out = torch.empty((item['m'], item['n']), dtype=out.dtype, device=out.device)
     reduced = torch.empty_like(out)
 
@@ -688,6 +742,7 @@ def main():
                 if world == 1:
                     assert ws.buffer is None and ws.handle is None and ws._state is None
                 ws.reset_state()
+                check_bf16_nn(ws)
                 # Exercise the explicit replay path's capacity guard.
                 oversized = dict(shape_cases[-1], n=ws.num_max_cols + 16)
                 try:

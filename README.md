@@ -90,9 +90,8 @@ Then, import `deep_gemm` in your Python project, and enjoy!
 
 ## Interfaces
 
-BF16 and FP8 activation AllGather + column-parallel QKV GEMM are described in
-[the AllGather guide](docs/ALL_GATHER_GEMM.md), including workspace lifetimes,
-Graph capture, supported dispatch and complete-operator benchmarks.
+The [AllGather guide](docs/ALL_GATHER_GEMM.md) covers BF16 and FP8 QKV projections,
+BF16 NN input gradients, workspace lifetimes, Graph capture, dispatch and benchmarks.
 
 #### Notices
 
@@ -196,6 +195,8 @@ M890P accepts FP32 block-wise or channel-wise scales. See the [scale shapes](doc
 
 `deep_gemm.bf16_gemm_nt_reduce_scatter(a, b, out, workspace=workspace)` accepts contiguous BF16 `a[M,Klocal]` and `b[N,Klocal]` with the same output and workspace contract. It follows native dense BF16 accumulation, rounds each source partial to BF16, reduces source partials in FP32, then rounds the output to BF16. Klocal must be a positive multiple of 32. The BF16 fused path is validated on M890 with offline JIT compilation.
 
+For column-parallel input gradients on M890, `deep_gemm.bf16_gemm_nn_reduce_scatter(dy, w, dx, workspace=workspace)` computes `ReduceScatter(dy @ w)`. It reads packed BF16 `dy[M,Klocal]` and `w[Klocal,N]` directly and writes BF16 `dx[M/TP,N]`. NN and NT share the same row partition, rounding rules and workspace. All ranks must use the same layout per call.
+
 The workspace owns the symmetric allocation, communication handle, peer pointer tables and synchronization state. `num_max_rows` and `num_max_cols` specify capacity; each call can use different M/N/K within that capacity. Fixed phase offsets allow different shapes and captured graphs to reuse the workspace sequentially. TP1 runs the native dense GEMM without communication or a symmetric-memory dependency.
 
 C++ selects and caches tiles for each workspace. General shapes require positive M/N/K, M divisible by TP, N divisible by 16, and any positive integer local M (`M/TP`). Output shards have equal row counts; the caller handles framework token padding. Packet indices, including padded rows, must fit in int32. Blockwise K must exceed 512 and be divisible by 128; channelwise K can be any positive multiple of 32. Communication overlap is selected from tile alignment, successor work and shared-memory capacity, without a per-shape dispatch table. For TP>1, two BF16 packet phases reserve `4 * ceil(TP * packet_rows * num_max_cols / 128) * 128` bytes per rank, where `local_capacity = ceil(num_max_rows / TP)`, `R` is 4/8/16 for capacities below 8/below 16/otherwise, and `packet_rows = R * ceil((local_capacity + R - 1) / R)` includes boundary-packet padding, plus control state and the caller output.
@@ -235,11 +236,13 @@ Set `show_log=1` to print the final transport path, tile, grid and resource use.
 With `PPU_LIB_SHOW_PARAMS=1`, fused TP2/4/8 calls emit `GemmReduceScatter` cases;
 `PPU_LIB_PERF_INSTRUMENT=1` adds the corresponding HGTX launch ranges.
 Replay an emitted format with `torchrun --standalone --nproc-per-node=<tp> tests/run_deep_gemm.py --format='<emitted format>'`.
-Here K is local and M is global. Replay restores tile/SM and BF16 warp-K settings
+Here K is local and M is global. BF16 NN records include `layout:nn`. Replay restores tile/SM and BF16 warp-K settings
 and rebuilds symmetric storage collectively; rank is informational. It checks
 fresh random, structured and zero inputs, including Graph replay. Original input
 contents, peer addresses, epoch history, process-group topology and surrounding
 stream/Graph dependencies are not serialized. TP1 retains native GEMM dump/replay.
+TP1 NN `GemmReduceScatter` test cases use automatic tiling and reject
+explicit `configs` or `warp_k` overrides.
 
 #### Grouped GEMMs (contiguous layout)
 

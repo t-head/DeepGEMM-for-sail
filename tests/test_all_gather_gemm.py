@@ -67,7 +67,7 @@ def finish(args, records):
 
 
 def inspect_config(mode, *args, **kwargs):
-    kind = mode if mode == "bf16" else "fp8_" + mode
+    kind = mode if mode in ("bf16", "bf16_nn") else "fp8_" + mode
     return deep_gemm._C._gemm_comm_gemm_ag_config(kind, *args, **kwargs)
 
 
@@ -91,13 +91,14 @@ def workspace(group, mode, m, n, k, route="auto", *, chunk_rows=0, compute_sms=0
     return ws
 
 
-def execute(ws, mode, x, weight, output, **kwargs):
+def execute(ws, mode, x, weight, output, *, layout="nt", **kwargs):
+    name = f'{"bf16" if mode == "bf16" else "fp8"}_all_gather_gemm_{layout}'
     if kwargs:
         # Only replay and explicit-tile validation use the private tuning API.
-        op = deep_gemm._C._bf16_all_gather_gemm_nt if mode == "bf16" else deep_gemm._C._fp8_all_gather_gemm_nt
+        op = getattr(deep_gemm._C, "_" + name)
         op(x, weight, output, ws._context, **kwargs)
         return
-    op = deep_gemm.bf16_all_gather_gemm_nt if mode == "bf16" else deep_gemm.fp8_all_gather_gemm_nt
+    op = getattr(deep_gemm, name)
     assert op(x, weight, output, workspace=ws) is None
 
 
@@ -225,7 +226,10 @@ def replay_case(item, *, check_accuracy=True, compile_only=False):
     m, n, k = item["m"], item["n"], item["k"]
     if m % tp or min(m, n, k) <= 0:
         raise ValueError("AllGatherGemm requires positive M/N/K and TP-divisible M")
-    options = {}
+    layout = item.get("layout", "nt")
+    if layout != "nt" and not (layout == "nn" and mode == "bf16"):
+        raise ValueError("AllGather GEMM supports NT and BF16 NN")
+    options = dict(layout=layout)
     if "configs" in item:
         options["configs"] = (*item["configs"], (0, 0, 0))
     if "chunk_rows" in item:
@@ -248,6 +252,8 @@ def replay_case(item, *, check_accuracy=True, compile_only=False):
         rng = torch.Generator(device=ws.device).manual_seed(939001 + k)
         raw = torch.randn((m, k), device=ws.device, dtype=torch.bfloat16, generator=rng)
         weight = make_weight(n, k, mode, rng.manual_seed(937721 + rank))
+        if layout == "nn":
+            weight = weight.T.contiguous()
         source = raw.chunk(tp)[rank]
         if mode != "bf16" and not quantize:
             source = tuple(t.chunk(tp)[rank] for t in quantize_activation(raw, mode))
@@ -261,7 +267,7 @@ def replay_case(item, *, check_accuracy=True, compile_only=False):
             stack.callback(setattr, matmul, "allow_bf16_reduced_precision_reduction",
                            matmul.allow_bf16_reduced_precision_reduction)
             matmul.allow_bf16_reduced_precision_reduction = False
-            reference(raw, weight, expected, mode)
+            reference(raw, weight.T if layout == "nn" else weight, expected, mode)
             check_output(output, expected)
 
 
@@ -746,6 +752,83 @@ def check_generic_reuse(group):
         graphs.clear()
         ws.close()
     return dict(mixed_graphs=True, reset_state=True, offset_source=True)
+
+
+def check_bf16_short_k(group, *, compile_only=False):
+    from utils import check_bf16_comm_contract
+
+    # These odd numbers of BK64 stages cannot be merged into complete BK128 tiles.
+    m, n = 128, 1536
+    for k in (320, 448):
+        ws = deep_gemm.get_workspace_for_all_gather_gemm(group, m, k)
+        try:
+            x = torch.ones(m // group.size(), k, device=ws.device, dtype=torch.bfloat16)
+            for layout, shape in (("nt", (n, k)), ("nn", (k, n))):
+                w = x.new_ones(shape)
+                out = x.new_full((m, n), 7)
+                if compile_only:
+                    compile_and_check(ws, "bf16", x, w, out, layout=layout)
+                else:
+                    execute(ws, "bf16", x, w, out, layout=layout)
+                    assert bool((out == k).all()), (layout, k)
+                    if k == 320:
+                        op = getattr(deep_gemm, f"bf16_all_gather_gemm_{layout}")
+                        check_bf16_comm_contract(op, x, w, ws, out)
+        finally:
+            ws.close()
+    return dict(short_k=True, compile_only=compile_only)
+
+
+def check_bf16_nn(group, *, compile_only=False):
+    tp, rank = group.size(), group.rank()
+    sms = deep_gemm.get_num_sms()
+    if tp == 2 and sms == 39:
+        # Whole owner tiles let the local projection start before remote data arrives.
+        plan = inspect_config("bf16_nn", 8192, 1024, 2048, tp)
+        assert (8192 // tp) % plan["native_selected"][0][1] == 0, plan
+        if plan["route"] == "ce":
+            assert (8192 // tp) % plan["selected"][0][1] == 0, plan
+    # K-major inputs need complete K planes. NN also needs complete N planes.
+    for layout, bn, bk in (("bf16_nn", 96, 64), ("bf16", 64, 96), ("bf16_nn", 64, 96)):
+        tile = (sms, 64, bn, bk, 32, 32, 2, (0, 0, 0))
+        try:
+            inspect_config(layout, 64, 256, 192, tp, tile)
+        except RuntimeError as error:
+            assert "operand layout" in str(error)
+        else:
+            raise AssertionError((layout, tile))
+    k = 192
+    ws = deep_gemm.get_workspace_for_all_gather_gemm(group, 257 * tp, k)
+    rng = torch.Generator(device=ws.device).manual_seed(4201 + rank)
+    graph = None
+    try:
+        for rows, n in ((4, 128), (257, 258)):
+            x = torch.randn(rows, k, device=ws.device, dtype=torch.bfloat16, generator=rng)
+            w = torch.randn(k, n, device=ws.device, dtype=torch.bfloat16, generator=rng)
+            out = x.new_empty((rows * tp, n))
+            if compile_only:
+                out.fill_(7)
+                compile_and_check(ws, "bf16", x, w.T.contiguous(), out)
+                compile_and_check(ws, "bf16", x, w, out, layout="nn")
+                continue
+            full = x.new_empty((rows * tp, k))
+            dist.all_gather_into_tensor(full, x, group=group)
+            deep_gemm.bf16_all_gather_gemm_nt(x, w.T.contiguous(), out, workspace=ws)
+            out.fill_(float("nan"))
+            assert deep_gemm.bf16_all_gather_gemm_nn(x, w, out, workspace=ws) is None
+            expected = full @ w
+            check_output(out, expected)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                deep_gemm.bf16_all_gather_gemm_nn(x, w, out, workspace=ws)
+            x.neg_()
+            graph.replay()
+            check_output(out, -expected)
+            graph = None
+        return dict(layout="nn", mixed_layout_workspace=True, compile_only=compile_only)
+    finally:
+        graph = None
+        ws.close()
 
 
 def check_capacity(group, mode):
@@ -1414,6 +1497,9 @@ def main():
                                  ((tp * 256, 4096, 4096), "packet"), ((tp * 257, 4096, 4096), "native")]
                     if args.compile_only:
                         results = [compile_case(group, precision, shape, route) for shape, route in cases]
+                        if precision == "bf16":
+                            results.append(check_bf16_short_k(group, compile_only=True))
+                            results.append(check_bf16_nn(group, compile_only=True))
                         records.append(dict(precision=precision, checks=results))
                         continue
                     results = [check_case(group, args, precision, shape, route, wrap=True)
@@ -1424,6 +1510,9 @@ def main():
                         results.append(check_compile_only_release(group))
                 else:
                     results = checks[precision](args, group)
+                if precision == "bf16":
+                    results.append(check_bf16_short_k(group))
+                    results.append(check_bf16_nn(group))
                 results.append(check_capacity(group, precision))
                 records.append(dict(precision=precision, checks=results))
             finish(args, records)

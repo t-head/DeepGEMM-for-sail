@@ -293,8 +293,10 @@ struct DenseBf16Layout {
 };
 
 inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
-        int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c, bool limited) {
+        int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c, bool limited,
+        deep_gemm_adaptive::AdaptiveResult* initial_tile = nullptr) {
     auto tile = deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms, layout.a_m_major, layout.b_n_major);
+    if (initial_tile) *initial_tile = tile;
     const int small_dim = std::min(m, n);
     if (small_dim <= 512) {
         const int bm = std::get<1>(tile), bn = std::get<2>(tile);
