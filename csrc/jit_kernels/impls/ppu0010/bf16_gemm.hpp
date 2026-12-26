@@ -1092,6 +1092,23 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                     }
                 }
+                // For tall grids, double the warp rows and halve BK to
+                // cut a third of the waves without expanding the N tile.
+                if (!limited && bm == 128 && bn == 192 && bk == 128 && warp_k == bk &&
+                    wm == 64 && wn == 48 && nst == 3 && m > n && n > 512 &&
+                    n % 8 == 0 && k >= 2048 && k % 128 == 0) {
+                    const auto cols = ceil_div<int64_t>(n, bn);
+                    const auto before = ceil_div<int64_t>(m, bm) * cols;
+                    const auto after = ceil_div<int64_t>(m, 192) * cols;
+                    if (3 * ceil_div<int64_t>(after, num_sms) <= 2 * ceil_div<int64_t>(before, num_sms)) {
+                        bm = 192;
+                        wm = 48;
+                        bk = warp_k = 64;
+                        nst = 5;
+                        ns = std::min<int64_t>(num_sms, after);
+                        sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    }
+                }
                 // Exchange K depth for a wider tile and deeper pipeline at
                 // equal shared memory cost when a third of waves disappear.
                 if (!limited && bm == 192 && bn == 128 && bk == 128 && wm == 48 &&
