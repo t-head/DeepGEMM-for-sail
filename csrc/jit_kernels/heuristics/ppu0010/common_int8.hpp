@@ -1075,6 +1075,15 @@ inline bool prefer_fp8_b_reuse(int m, int n, int k) {
     return m >= 16 * 128 && n % 16 == 0 && fp8_dense_needs_promotion(k) && k % 512 == 0;
 }
 
+// Overlap the next streamed B panel only after three full M groups.
+inline bool prefer_fp8_panel_prefetch(int m, int n, int k, int sms) {
+    if (sms <= 0 || m < 3 * 16 * 128 || int64_t(n) * k <= (64 << 20))
+        return false;
+    // Estimate the working set of a wave balanced over three B panels.
+    const int64_t panel_rows = int64_t(ceil_div(sms, 3)) * 128 + 3 * 256;
+    return panel_rows * k <= (32 << 20);
+}
+
 // The scheduler clamps its 16-row group to the three actual rows. Keep a
 // complete wave of A and B panels within the 32 MiB LLC reuse budget.
 inline bool prefer_fp8_three_rows(int m, int n, int k, int sms, int bm, int bn) {

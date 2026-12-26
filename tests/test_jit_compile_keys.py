@@ -547,6 +547,19 @@ int int8_checks() {
         !prefer_fp8_b_reuse(2048, 8192, 8192) || prefer_fp8_b_reuse(2048, 32768, 4096) ||
         prefer_fp8_b_reuse(2048, 32768, 4224) || prefer_fp8_b_reuse(2048, 8209, 8192))
         throw std::runtime_error("Dense FP8 M grouping guard mismatch");
+    if (prefer_fp8_panel_prefetch(6143, 12288, 7168, 39) ||
+        !prefer_fp8_panel_prefetch(6144, 12288, 7168, 39) ||
+        prefer_fp8_panel_prefetch(6144, 8192, 8192, 39) ||
+        !prefer_fp8_panel_prefetch(6144, 7168, 13312, 39) ||
+        prefer_fp8_panel_prefetch(6144, 7168, 13824, 39) ||
+        prefer_fp8_panel_prefetch(6144, 12288, 7168, 0))
+        throw std::runtime_error("Dense FP8 panel prefetch guard mismatch");
+    auto grouped = args;
+    grouped.group_m_tiles = true;
+    grouped.launch_info.block_n = 256;
+    grouped.launch_info.block_k = grouped.launch_info.warp_k = 128;
+    grouped.kernel_params.problem_shape = cute::make_tuple(6144, 12288, 7168, 1);
+    count += check_change<Runtime>(grouped, [](auto& a) { a.prefetch_next = true; }, "grouped FP8 next tile");
     const auto promoted = Runtime::generate_impl(args);
     if (promoted.find("Fp8ChannelwiseMainloop") == std::string::npos ||
         promoted.find("gemm_comm") != std::string::npos)

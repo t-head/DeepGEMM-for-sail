@@ -211,13 +211,27 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
 
     using Base::initialize_workspace;
 
-    /// Perform a collective-scoped matrix multiply-accumulate
+    // DenseGemmKernel supplies a second input tuple only for persistent CTAs
+    // with a TSM-free epilogue. Keep the existing readiness interface for RS.
     template <class... Ts, class FrgTensorD, class FrgTensorC, class KTileIterator, class ResidueMNK,
-              class Readiness = cute::tuple<>>
+              class NextInputs>
+    CUTLASS_DEVICE void operator()(FrgTensorD &accum, cute::tuple<Ts...> const &load_inputs,
+                                   FrgTensorC const &src_accum, KTileIterator k_tile_iter, int k_tile_count,
+                                   ResidueMNK residue_mnk, int thread_idx, char *smem_buf, NextInputs const &next_inputs,
+                                   int phase, bool first, bool has_next) {
+        static_assert(DispatchPolicy::Stages == 4 && CTA_K == 128 && !DenseS2Opt);
+        (*this)(accum, load_inputs, src_accum, k_tile_iter, k_tile_count, residue_mnk, thread_idx, smem_buf,
+                cute::tuple<>{}, 0, &next_inputs, phase, first, has_next);
+    }
+
+    template <class... Ts, class FrgTensorD, class FrgTensorC, class KTileIterator, class ResidueMNK,
+              class Readiness = cute::tuple<>, class NextInputs = decltype(nullptr)>
     CUTLASS_DEVICE void operator()(FrgTensorD &accum, cute::tuple<Ts...> const &load_inputs,
                                    FrgTensorC const &src_accum, KTileIterator k_tile_iter, int k_tile_count,
                                    ResidueMNK residue_mnk, int thread_idx, char *smem_buf, Readiness const &ready = {},
-                                   int row0 = 0) {
+                                   int row0 = 0, NextInputs const *next_inputs = nullptr, int phase = 0,
+                                   bool first = true, bool has_next = false) {
+        constexpr bool PrefetchNext = !cute::is_same_v<NextInputs, decltype(nullptr)>;
         using namespace cute;
 
         static_assert(is_rmem<FrgTensorD>::value, "D tensor must be rmem resident.");
@@ -266,7 +280,7 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
             FullKTiles && Policy::M >= 32 * CTA_M && Policy::K > 2048 && Policy::K <= 4096 && FixedKTiles > DispatchPolicy::Stages;
         if constexpr (FixedRefill || UnrollShortK)
             k_tile_count = FixedKTiles;
-        int last_stage = k_tile_count % DispatchPolicy::Stages;
+        int last_stage = (phase + k_tile_count) % DispatchPolicy::Stages;
         ElementScale *scale_a_smem_ptr = reinterpret_cast<ElementScale *>(tAsA(_, _, _, last_stage).data().get());
         ElementScale *scale_b_smem_ptr = reinterpret_cast<ElementScale *>(tBsB(_, _, _, last_stage).data().get());
         Tensor sSA = make_tensor(make_smem_ptr(scale_a_smem_ptr), SmemLayoutScaleA{});
@@ -298,14 +312,17 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
         constexpr bool SplitInitialAIU = SplitAIU || (Policy::SplitPrologue && WARP_NUM >= 2);
         CUTLASS_PRAGMA_UNROLL
         for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
-            if (k_tile_count > 0) {
-                {
-                    copy_aiu<SplitInitialAIU>(gmem_tiled_copy_A, tAgA(_, _, _, *k_tile_iter), tAsA(_, _, _, k_pipe),
-                                              gmem_tiled_copy_B, tBgB(_, _, _, *k_tile_iter), tBsB(_, _, _, k_pipe),
+            // S-1 blocks arrived from the previous tile. The last slot still
+            // held its scales until every warp passed the final sync.
+            if (!PrefetchNext || first || k_pipe == DispatchPolicy::Stages - 1) {
+                if (PrefetchNext || k_tile_count > 0) {
+                    const int dest = (phase + k_pipe) % DispatchPolicy::Stages;
+                    copy_aiu<SplitInitialAIU>(gmem_tiled_copy_A, tAgA(_, _, _, *k_tile_iter), tAsA(_, _, _, dest),
+                                              gmem_tiled_copy_B, tBgB(_, _, _, *k_tile_iter), tBsB(_, _, _, dest),
                                               warp_idx);
                 }
+                cp_async_fence();
             }
-            cp_async_fence();
             --k_tile_count;
             ++k_tile_iter;
         }
@@ -401,14 +418,14 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
         //
 
         // Current pipe index in smem to read from
-        int smem_pipe_read = 0;
+        int smem_pipe_read = phase;
         // Current pipe index in smem to write to
-        int smem_pipe_write = 0;
+        int smem_pipe_write = phase;
 
         Tensor tCsA_p = tCsA(_, _, _, smem_pipe_read);
         Tensor tCsB_p = tCsB(_, _, _, smem_pipe_read);
-        Tensor tCsSA_p = tCsSA(_, _, _, smem_pipe_read);
-        Tensor tCsSB_p = tCsSB(_, _, _, smem_pipe_read);
+        Tensor tCsSA_p = tCsSA(_, _, _, Int<0>{});
+        Tensor tCsSB_p = tCsSB(_, _, _, Int<0>{});
 
         // Size of the register pipeline
         auto K_BLOCK_MAX = size<2>(tCrA_copy_view);
@@ -491,6 +508,15 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
                     copy_if(gmem_tiled_copy_scaleA, tSpSA, tSgSA(_, _, _, 0), tSsSA(_, _, _, 0));
                     copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_, _, _, 0), tSsSB(_, _, _, 0));
                     scaleCopySendDone = true;
+                } else if constexpr (PrefetchNext) {
+                    if (has_next) {
+                        const int next_k = -1 - k_tile_count;
+                        auto next_a = gmem_thr_copy_A.partition_S(get<0>(*next_inputs));
+                        auto next_b = gmem_thr_copy_B.partition_S(get<1>(*next_inputs));
+                        copy_aiu<SplitAIU>(gmem_tiled_copy_A, next_a(_, _, _, next_k), tAsA(_, _, _, smem_pipe_write),
+                                           gmem_tiled_copy_B, next_b(_, _, _, next_k), tBsB(_, _, _, smem_pipe_write),
+                                           warp_idx);
+                    }
                 }
                 cp_async_fence();
 
@@ -554,8 +580,11 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
                 process_tile(NativeCopy);
         }
 
-        // TODO: original cutlass3 miss this sync
-        cp_async_wait<0>();
+        // Complete scales but carry the next S-1 operand groups into the next tile.
+        if (PrefetchNext && has_next)
+            cp_async_wait<DispatchPolicy::Stages - 1>();
+        else
+            cp_async_wait<0>();
         Policy::sync();
 
         copy(smem_tiled_copy_ScaleA, tCsSA_p(_, _, Int<0>{}), tCrSA_copy_view(_, _, Int<0>{}));
