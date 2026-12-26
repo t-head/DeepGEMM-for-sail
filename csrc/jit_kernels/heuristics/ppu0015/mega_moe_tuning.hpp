@@ -90,7 +90,13 @@ inline TuningConfig select_tuning(const TuningWorkload& w) {
     static const Tile w4a8_native160{160, 256, 128, 160, 32, 3};
     // W4A4 BLOCK_K counts packed FP4 bytes, matching its native selector.
     static const Tile w4a4_qwen38_g2_decode{16, 128, 64, 16, 64, 3};
+    static const Tile w4a4_ep8_h2048_g1_decode{128, 256, 64, 64, 64, 4};
+    static const Tile w4a4_ep8_h2048_g2_decode{256, 256, 128, 64, 64, 3};
     static const TuningEntry entries[] = {
+        {"w4a4_ep8_e576_h2048", P::W4A4, 8, 576, 16, 2048, 2048, "swiglu",
+         {{1024, {w4a4_ep8_h2048_g1_decode}, {w4a4_ep8_h2048_g2_decode}}}, true},
+        {"w4a4_ep8_e608_h2048", P::W4A4, 8, 608, 16, 2048, 2048, "swiglu",
+         {{1024, {w4a4_ep8_h2048_g1_decode}, {w4a4_ep8_h2048_g2_decode}}}, true},
         {"qwen38_flash", P::W4A4, 4, 512, 10, 2560, 640, "swiglu",
          {{0},
           {8, {}, {w4a4_qwen38_g2_decode}},
