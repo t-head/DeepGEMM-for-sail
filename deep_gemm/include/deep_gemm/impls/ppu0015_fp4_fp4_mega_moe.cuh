@@ -118,7 +118,7 @@ struct MegaMoEMxfp4Kernel {
         ? cutlass::gemm::collective::default_fp4_split_loads(BM, BN) : true;
     // Direct scatter defers store waits until scatter_release, including replica and split-sync runs.
 #if defined(DG_MEGAMOE_FP4_DECODE)
-    // The fused consumer uses the entire scratch buffer and loads its own routes.
+    // The fused consumer uses the entire scratch buffer for its queue and MMA.
     static constexpr bool kDirectScatter = false;
 #else
     static constexpr bool kDirectScatter = !kIsLinear1 && !WarpPipeline;
@@ -148,6 +148,21 @@ struct MegaMoEMxfp4Kernel {
     using Mainloop = MainloopFor<BM>;
     static constexpr bool kFourStageTail = CopyWorkers > 1 && kUseLinearScales<BM> && Stages == 4 &&
         (BM == 128 || BM == 144) && BN == 256 && BK == 64;
+
+    // The fused projections share a panel index. Only shorten it to a
+    // divisor of BM so its origin is still representable in tile units.
+    template <class Run>
+    CUTLASS_DEVICE static void decode_panel(uint32_t live, const Run& run) {
+        constexpr int atom_rows = 16 * WarpOnM::value;
+        if constexpr (BM > atom_rows && BM % atom_rows == 0) {
+            if (live <= atom_rows) return run(Int<atom_rows>{});
+        }
+        if constexpr (BM > 2 * atom_rows && BM % (2 * atom_rows) == 0) {
+            if (live <= 2 * atom_rows) return run(Int<2 * atom_rows>{});
+        }
+        run(Int<BM>{});
+    }
+
     static constexpr bool kWideTail = BM == 144 && kFourStageTail;
     static constexpr bool kSplitLast = kWideTail && WeightGroupM == 1;
     static constexpr bool kCanSplit = kSplitLast || (kDeepTail && BN == 256 && WeightGroupM > 1);
@@ -175,7 +190,19 @@ struct MegaMoEMxfp4Kernel {
     static_assert(!kPrefetchStages || (kSlabA + kSlabBytes <= offsetof(MainStorage, smem_b) &&
                                       kSlabB + kSlabBytes <= offsetof(MainStorage, smem_sfa)));
     // The same warp must load the route and later scatter its row.
-    static constexpr bool kEarlyRoute = kDirectScatter && BM <= CUTE_STATIC_V(size(Mma{}));
+    static constexpr bool kEarlyRoute = !kIsLinear1 && !WarpPipeline && BM <= CUTE_STATIC_V(size(Mma{}));
+
+    CUTLASS_DEVICE static layout::TokenSrcMetadata load_scatter_route(
+            const layout::TokenSrcMetadata* src, int64_t offset, uint32_t block, uint32_t rows, int tid) {
+        // Warp w scatters rows w, w + num_warps, ... . The final expert has no padding.
+        constexpr int warps = CUTE_STATIC_V(size(Mma{})) / 32;
+        const unsigned lane_row = tid / 32 + (tid % 32) * warps;
+        const unsigned row = block * BM + lane_row;
+        if (lane_row < BM && row < rows)
+            return src[offset + row];
+        return {};
+    }
+
     using ScatterTile = Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>;
     // The 32-byte swizzle preserves each lane's contiguous eight BF16 elements.
     using ScatterLayout = std::conditional_t<(kPrefetchStages > 0) && BM == 256,
@@ -469,13 +496,8 @@ struct MegaMoEMxfp4Kernel {
                     typename Loop::Params tile{};
                     init_tile(tile, m);
                     layout::TokenSrcMetadata route{};
-                    if constexpr (kEarlyRoute) {
-                        // Each warp scatters rows warp_id, warp_id + num_warps, ...
-                        const unsigned row = tid / 32 + (tid % 32) * (MaxThreadsPerBlock / 32);
-                        const unsigned mr = m_block * BM + row;
-                        if (row < BM && mr < m)
-                            route = epilogue_params.src_info[scheduler.curr_offset_m() + mr];
-                    }
+                    if constexpr (kEarlyRoute)
+                        route = load_scatter_route(epilogue_params.src_info, scheduler.curr_offset_m(), m_block, m, tid);
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(ComputeShape{}));
                     auto residue = Loop::template compute_tile<0, kPrefetchL1 ? KTilesPerFlag : 0>(
@@ -673,6 +695,9 @@ struct MegaMoEMxfp4Kernel {
                             group_tiles(scheduler, m_block, n_block, 0, 2);
                         }
                     }
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                    decode_panel(m - m_block * BM, [&](auto height) { compute(height, Int<BN>{}); });
+#else
                     // A short final block can keep every warp busy with a smaller A tile.
                     // Preserve the original block index for copy flags and the next ticket.
                     if constexpr ((kDeepTail || kFourStageTail) &&
@@ -684,6 +709,7 @@ struct MegaMoEMxfp4Kernel {
                         }
                     }
                     compute(Int<BM>{}, Int<BN>{});
+#endif
                 }
 
                 // Only producers drain, including initially-free slots on CTAs without work.

@@ -303,6 +303,12 @@ static MegaMoEL1CopyConfig select_l1_copy_config(
         ? aligned_copy_ktpf(k, tile.block_k, min_k_tiles, /*balance=*/true)
         : stripe_ktpf(k, tile.block_k, min_k_tiles);
 
+    // When independent panels can already feed multiple compute waves,
+    // splitting each copy across CTAs competes with MMA. Keep one
+    // producer per panel and the register quantization path.
+    if (gemm.slots && gemm.tasks >= 4LL * gemm.slots && tile.block_m >= 128)
+        return {blocks, stripe};
+
     // With a single resident CTA per CU, each producer displaces an entire compute CU.
     // Use pairs and stop once the first M blocks can feed every remaining compute CTA.
     const bool single_resident = gemm.slots == tile.num_sms;
@@ -450,50 +456,56 @@ static MegaMoEL1Config get_l1_config(
     return {wider.tile, plan.num_blocks, copy.k_tiles_per_flag, plan.workers};
 }
 
-// Preserve the short decode cutoff independently of the two-stage L1 tile.
-static bool prefer_fp4_wide_up(int rows, int gate_up, int hidden, int groups, int ranks) {
-    return ranks == 32 && groups < ranks && gate_up % 256 == 0 && hidden % 512 == 0 &&
-           3LL * rows * std::max(gate_up, hidden) >= 2LL * 64 * gate_up;
-}
-
-// The shared CTA needs complete 256-column tiles for both projections
-// and 64-byte packed K tiles. Keep the uniform estimate rank-local.
-static int fp4_decode_block_m(int tokens, int expected_m, int hidden, int intermediate,
-                              int groups, int ranks, int topk, int sms) {
-    if (tokens <= 0 || tokens > 512 || ranks < 8 || ranks > 32 ||
-        hidden % 512 != 0 || intermediate % 128 != 0 || intermediate < 384 || topk > 16 || sms <= 4)
-        return 0;
+// Choose the shared M geometry from the two work queues. This is a
+// profitability decision only. Shape and workspace checks live at launch.
+static int fp4_decode_block_m(int expected_m, int hidden, int intermediate, int groups, int sms) {
+    constexpr int narrow = 64, wide = 128;
     const int rows = expected_m - 1;
-    if (3 * rows >= 128 || prefer_fp4_wide_up(rows, 2 * intermediate, hidden, groups, ranks))
+    // Once even uniform routing is likely to overflow a 64-row panel, let
+    // each projection tune its own K depth and reuse the wide L1 pipeline.
+    const int slack = narrow - rows;
+    if (slack < 0 || slack * slack < rows)
         return 0;
-    // An almost empty expert needs only one M warp. With a longer queue,
-    // avoid reading a wide down projection for too many short M panels.
-    if (!rows && groups < ranks)
+    const int64_t panels = int64_t(groups) * (std::max(hidden, 2 * intermediate) / 256);
+    if (!rows && panels <= 2LL * sms)
         return 32;
-    const int reuse = std::max(1, ceil_div(hidden, intermediate));
-    const int threshold = groups < ranks ? ceil_div(32, reuse) : 32;
-    return rows < std::min(threshold, groups) ? 64 : 128;
+    // For wide projections two M panels already cover the CUs along N.
+    // Once the expected rows cover a narrow grid, favor reuse of B.
+    const int cols = std::min(hidden, 2 * intermediate) / 256;
+    if (2 * cols >= sms && int64_t(rows) * cols >= 4LL * sms)
+        return wide;
+    // Otherwise promote earlier only for a single wave at OCC 2 or a
+    // dominant gate/up. Both projections can trim a short final panel.
+    const bool promote = panels <= 2LL * sms || intermediate >= hidden;
+    return rows >= narrow / 2 || (promote && 3 * rows >= narrow) ? wide : narrow;
 }
 
 // The projections reuse the same CTA and shared memory. SFB streams
 // without padding, but SFA keeps its usual bank-conflict padding.
-static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int bm) {
-    constexpr int bn = 256, bk = 64, wn = 64, stages = 3;
+static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int intermediate, int bm, int groups, bool balanced) {
+    constexpr int bn = 256, bk = 64, wn = 64;
+    // The wide accumulator already limits occupancy to two CTAs per CU.
+    // Use that SMEM headroom for a fourth stage without shrinking the grid.
+    const int stages = bm == 128 && !balanced && intermediate / 2 >= 4 * bk ? 4 : 3;
     const int wm = std::max(32, bm / 2);
     const auto [sfa, tail] = deep_gemm_fp4_common::get_sf_per_stage_size(bm, bk);
     constexpr int sfb = bn * (bk / kFp4PackedBytesPerScale) * sizeof(uint16_t);
     const int mainloop = stages * ((bm + bn) * bk + sfa + sfb) - tail;
     const int scatter = 2 * (bm / wm) * 16 * bn * int(sizeof(cutlass::bfloat16_t));
     const MegaMoEPhaseConfig tile{sms, bm, bn, bk, wm, wn, stages, std::max(mainloop, scatter)};
-    return {{tile, 4, aligned_copy_ktpf(packed_k, bk, 16)}, {tile, false}};
+    const int workers = balanced ? 4 : std::max(1, bm / 64);
+    // Keep half the CUs available for MMA with two producers per panel.
+    const int teams = balanced ? (sms - 1) / workers : std::min(groups, workers == 1 ? 4 : (sms - 1) / (2 * workers));
+    const int stripe = balanced ? 16 : aligned_copy_ktpf(packed_k, bk, 16);
+    return {{tile, teams * workers, stripe, workers}, {tile, false}};
 }
 
 // A skewed decode can have many tiles for a single expert. Let L1 and L2
 // use independent queues, and keep the scatter pipeline off the L1 critical path.
 static MegaMoEConfig get_skewed_fp4_decode_config(
-    int sms, int expected_m, int hidden, int intermediate, int groups, int ranks) {
+    int sms, int expected_m, int hidden, int intermediate, int groups) {
     const int n = 2 * intermediate, k = hidden / 2;
-    const bool wide = prefer_fp4_wide_up(expected_m - 1, n, hidden, groups, ranks);
+    const bool wide = 3LL * (expected_m - 1) * std::max(n, hidden) >= 2LL * 64 * n;
     const auto tile = [sms](int bm, int bk, int stages, int cols) {
         const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
             stages, bm, 256, 64, 64, bk, cols, false, false));
@@ -627,9 +639,11 @@ static MegaMoEL2Config select_fp4_l2_tile(const deep_gemm_fp4_common::GroupedFP4
     const bool long_queue = load.long_queue;
     // A dedicated scatter group costs one resident CTA. Prefer it only
     // with enough independent N tasks and a sufficiently long K loop.
+    // Compare against four waves of the two-resident direct scatter tile.
+    const int64_t n_tasks = blocks * (n / 256);
     const bool prefer_pipeline = bm == 128 && ranks > 1 &&
-        n % 256 == 0 && k % 128 == 0 && k >= 3 * 128 && int64_t(groups) * (n / 256) >= num_sms &&
-        !long_queue && (!load.register_limited || load.paired);
+        n % 256 == 0 && k % 128 == 0 && k >= 3 * 128 && n_tasks >= num_sms &&
+        n_tasks <= 4LL * 2 * num_sms && !long_queue && (!load.register_limited || load.paired);
     const double missing = groups * std::exp(-em);
     const bool dense = missing < 1.0;
     // Once most experts are active, the extra N tasks of BN128 no

@@ -22,7 +22,6 @@ void ppu0015_fp4_mega_moe_decode(
         sched::MegaMoESchedulerArguments scheduler, typename Down::Kernel::MainloopArguments down,
         typename Down::Kernel::EpilogueParams scatter, layout::MegaMoESignals* signals,
         layout::SymBuffer<Ranks> peers, MegaMoEReduceParams reduce) {
-    using Tile = typename Down::Kernel::TileShape;
     // Both K dimensions count packed FP4 bytes. Gated activation halves UpN.
     static_assert(UpK * 2 == DownN && UpN == 4 * DownK);
     static_assert(BM >= 32 && BN == 256 && BK == 64);
@@ -64,13 +63,29 @@ void ppu0015_fp4_mega_moe_decode(
             while (tix::ld_acq(done) != Up::Scheduler::kNumNBlocks) {}
         }
         __syncthreads();
-        typename Down::Mma mma;
-        auto acc = partition_fragment_C(mma, take<0, 2>(Tile{}));
-        auto coord = make_coord(m_block, n_block, _, 0);
-        auto shape = make_shape(rows, DownN, DownK, 1);
-        auto residue = Down::Mainloop::compute_tile(tile, shape, coord, acc, tid, scratch);
-        typename Down::Epilogue ep{scatter, *reinterpret_cast<typename Down::Epilogue::SharedStorage*>(scratch)};
-        ep(shape, Tile{}, coord, acc, mma, residue, tid, scratch, state.problem_index(), state.curr_offset_m(), peers);
+        // Fetch the route after publication but before the down projection.
+        layout::TokenSrcMetadata route{};
+        if constexpr (Down::kEarlyRoute)
+            route = Down::load_scatter_route(scatter.src_info, state.curr_offset_m(), m_block, rows, tid);
+
+        // Keep one completion counter per original panel. Only the local
+        // MMA shape changes, so the shortened tile must retain its row origin.
+        auto compute = [&](auto height) {
+            constexpr int h = decltype(height)::value;
+            using Loop = typename Down::template MainloopFor<h>;
+            using Tile = typename Loop::TileShape;
+            static_assert(BM % h == 0 && sizeof(typename Loop::SharedStorage) <= Smem);
+            typename Loop::Params params{tile.problem_shape, tile.ptr_A, tile.dA, tile.ptr_B, tile.dB,
+                                         tile.ptr_scale_A, tile.dSFA, tile.ptr_scale_B, tile.dSFB};
+            typename Down::Mma mma;
+            auto acc = partition_fragment_C(mma, take<0, 2>(Tile{}));
+            auto coord = make_coord(m_block * (BM / h), n_block, _, 0);
+            auto shape = make_shape(rows, DownN, DownK, 1);
+            auto residue = Loop::compute_tile(params, shape, coord, acc, tid, scratch);
+            typename Down::Epilogue ep{scatter, *reinterpret_cast<typename Down::Epilogue::SharedStorage*>(scratch)};
+            ep(shape, Tile{}, coord, acc, mma, residue, tid, scratch, state.problem_index(), state.curr_offset_m(), peers, route);
+        };
+        Up::decode_panel(rows - m_block * BM, compute);
     }
     comm::scatter_release<Ranks>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, DownBN == 256);
     comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation, reinterpret_cast<uint32_t*>(scratch));

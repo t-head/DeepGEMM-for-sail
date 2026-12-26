@@ -1135,6 +1135,10 @@ def test_mega_moe_fp4_scale_layout(case, mega_moe_group):
 @pytest.mark.parametrize("model", [
     next(c for c in CASES if c.name == "deepseek_v41_flash"),
     next(c for c in CASES if c.name == "kimi_k3"),
+    MegaMoECase("short_panel", 2048, 1024, 64, 6, 1024),  # BM32 with a single M warp at EP8.
+    MegaMoECase("kimi_k32", 2048, 2048, 576, 16, 4096),
+    MegaMoECase("flash_redundant", 5120, 2304, 448, 6, 4096, clamp=10.0),
+    MegaMoECase("step", 4096, 1536, 352, 8, 1024, activation="swiglu_step", clamp=7.0),
     MegaMoECase("mini_m3", 6144, 3072, 128, 4, 1024, activation="swiglu_oai", activation_alpha=1.702, clamp=7.0),
     MegaMoECase("qwen4_max", 8192, 2048, 768, 10, 1024),
 ], ids=lambda c: c.name)
@@ -1145,7 +1149,7 @@ def test_fp4_mega_moe_decode_graph(model, mega_moe_group, monkeypatch):
     if world not in (8, 16, 32):
         pytest.skip("FP4 decode requires EP8, EP16 or EP32")
     case = replace(model, worlds=(8, 16, 32), routing="random",
-                   tokens=(1, 8, 32, 64, 128, 192, 256, 384, 512, 1024))
+                   tokens=(1, 8, 32, 64, 112, 128, 192, 224, 256, 384, 512, 513, 1024))
     case.require_world()
     rng = torch.Generator(device="cuda").manual_seed(20261212 + dist.get_rank())
     local = case.experts // mega_moe_group.size()
@@ -1155,6 +1159,7 @@ def test_fp4_mega_moe_decode_graph(model, mega_moe_group, monkeypatch):
     buffer = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, case.topk,
                                   case.hidden, case.intermediate, mma_type=case.mma_type)
     monkeypatch.setenv("DG_MEGAMOE_SPLIT_SYNC", "0")
+    monkeypatch.delenv("DG_MEGAMOE_DECODE_ROUTE", raising=False)
     try:
         # Different ranks may choose different BM or fall back to two launches.
         mixed = (8, 32, 128, 512)[dist.get_rank() % 4]
