@@ -3,7 +3,6 @@
 #include <deep_gemm/common/exception.cuh>
 #include <deep_gemm/common/math.cuh>
 #include <deep_gemm/tix/utils.cuh>
-#include <deep_gemm/impls/mqa_logits_types.cuh>
 #include <deep_gemm/impls/sparse_mqa_logits_layout.cuh>
 
 // Sparse MQA logits metadata kernel, ported from open-source DeepGEMM 26/09
@@ -88,7 +87,7 @@ __device__ __forceinline__ uint32_t cta_exclusive_sum_u32(const uint32_t value, 
 template <uint32_t kNumSlots, uint32_t kNumThreads>
 __device__ __forceinline__ bool schedule_paged_groups(
     ScheduleEntry* schedule, const QBlockInfo* infos, const uint32_t* indices,
-    uint32_t rows, uint32_t splits, uint32_t* heads, uint32_t capacity,
+    uint32_t rows, uint32_t splits, bool merge_scattered, uint32_t* heads, uint32_t capacity,
     uint32_t* warp_sums, uint32_t* heights) {
     const uint32_t tid = threadIdx.x;
     const uint32_t first = rows * tid / kNumThreads, last = rows * (tid + 1) / kNumThreads;
@@ -117,7 +116,8 @@ __device__ __forceinline__ bool schedule_paged_groups(
     // hint only changes placement, including for mixed request lengths.
     const bool triples = groups % 3 == 0 &&
         (groups * 5 == rows * 3 || (groups * 2 == rows && indices[0] == indices[5]));
-    const uint32_t lanes = triples ? 3u : 2u;
+    // For scattered pairs, use all slots on a CU for the same KV range.
+    const uint32_t lanes = merge_scattered ? kNumTbPerCuPPU0015 : (triples ? 3u : 2u);
     const uint32_t columns = kNumSlots / lanes;
     const uint32_t bundles = math::ceil_div(groups, lanes);
     // A column intersects at most one partial bundle beyond its rounded
@@ -125,13 +125,15 @@ __device__ __forceinline__ bool schedule_paged_groups(
     if (math::ceil_div(bundles, columns) + 1 > math::ceil_div(splits, kNumSlots))
         return false;
     for (uint32_t slot = tid; slot < kNumSlots; slot += kNumThreads) {
-        // Put six tasks (three pairs or two triples) on each CU. Assign
-        // the seventh round separately, leaving one idle slot for pairs.
+        // Prefix lists keep their pair/triple placement. Merged scattered
+        // lists assign one bundle of neighboring groups to each CU.
         constexpr uint32_t rounds = kNumTbPerCuPPU0015 - 1;
         static_assert(rounds % 6 == 0);
-        const uint32_t cu = slot % kM890PIndexerCUs, round = slot / kM890PIndexerCUs;
-        const uint32_t task = round == rounds / 2 ? rounds * kM890PIndexerCUs + cu
-                                                 : rounds * cu + round - (round > rounds / 2);
+        constexpr uint32_t cus = kNumSlots / kNumTbPerCuPPU0015;
+        const uint32_t cu = slot % cus, round = slot / cus;
+        const uint32_t prefix_task = round == rounds / 2 ? rounds * cus + cu
+                                                        : rounds * cu + round - (round > rounds / 2);
+        const uint32_t task = merge_scattered ? cu * kNumTbPerCuPPU0015 + round : prefix_task;
         const uint32_t col = task / lanes;
         const uint32_t begin = bundles * col, end = begin + bundles;
         uint32_t wave = 0;
@@ -225,7 +227,8 @@ __device__ __forceinline__ uint32_t build_balanced_schedule(
 }
 
 template <uint32_t kNumThreads, uint32_t kNumMaxBlocksCap, uint32_t kNumSlots,
-          uint32_t SPARSE_BLOCK_KV, bool kUseUnalignedKs, bool kIsPaged, uint32_t PAGE_KV>
+          uint32_t SPARSE_BLOCK_KV, bool kUseUnalignedKs, bool kIsPaged, uint32_t PAGE_KV,
+          bool kIndependent, bool kTuned>
 __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     const uint32_t num_q_tokens, const uint32_t num_kv_tokens,
     const uint32_t* cu_seq_len_k_start, const uint32_t* cu_seq_len_k_end,
@@ -235,7 +238,6 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     const uint32_t* sparse_kv_block_indices, const uint32_t num_max_sparse_blocks,
     uint8_t* metadata, uint8_t* workspace) {
     constexpr uint32_t kNumKVBlocksPerSplit = kSplitKV / SPARSE_BLOCK_KV;
-    constexpr bool kTuned = SPARSE_BLOCK_KV == 8 && kNumSlots == kM890PIndexerCUs * kNumTbPerCuPPU0015;
     constexpr bool kPagedP128 = kTuned && kIsPaged && PAGE_KV == 128;
     constexpr uint32_t kNumMergedBlocksCap = kBlockQ * kNumMaxBlocksCap;
     constexpr uint32_t kNumKVBlocksPerThread = (kNumMergedBlocksCap + kNumThreads - 1) / kNumThreads;
@@ -243,6 +245,101 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     DG_STATIC_ASSERT(not kIsPaged or not kUseUnalignedKs, "Paged sparse MQA does not use ks");
 
     const uint32_t tid = threadIdx.x;
+
+    bool merge_scattered = false, aligned_pairs = false;
+    if constexpr (kIndependent) {
+        static_assert(kPagedP128);
+        // Long page tables may still select only a dense prefix. Probe the
+        // last valid block of evenly spaced full lists, identically in every
+        // warp. Favor merging until the span adds at least one extra block
+        // per independent gather step. Both schedules handle all rows.
+        constexpr uint32_t blocks_per_step = kNumKVBlocksPerSplit / kBlockQ;
+        const uint32_t dense_span = num_max_sparse_blocks + num_max_sparse_blocks / blocks_per_step;
+        const uint32_t sample = (num_q_tokens - 1) * (tid % warpSize) / (warpSize - 1);
+        const bool scattered = context_lens[sample] > dense_span * SPARSE_BLOCK_KV &&
+            sparse_kv_block_indices[uint64_t(sample + 1) * num_max_sparse_blocks - 1] >= dense_span;
+        const bool gather = __ballot_sync(0xffffffffu, scattered);
+        // Global pairs match the producer's request-relative pairs only
+        // when every request begins on a pair boundary.
+        if (gather && num_max_sparse_blocks >= kNumThreads) {
+            const uint32_t tail = math::ceil_div(num_q_tokens, kBlockQ) % kNumSlots;
+            const bool near_wave = min(tail, kNumSlots - tail) <= kNumTbPerCuPPU0015;
+            // A short tail can already split each pair across a full CU of workers.
+            const bool split_tail = !near_wave && tail * kNumTbPerCuPPU0015 <= kNumSlots;
+            if (!split_tail && gridDim.x < 2 * kNumSlots) {
+                bool aligned = true;
+                for (uint32_t i = tid * kBlockQ; i + 1 < num_q_tokens; i += kNumThreads * kBlockQ)
+                    aligned &= indices[i] == indices[i + 1];
+                aligned_pairs = __syncthreads_and(aligned);
+            }
+            // Every CTA must agree on the layout. Sample the same windows,
+            // requiring reuse beyond one pair when pair alignment is unknown
+            // or the independent schedule can cheaply split the tail.
+            constexpr uint32_t windows = kNumThreads / warpSize;
+            const uint32_t center = 2 * (tid / warpSize) + 1;
+            const uint32_t q = kBlockQ * ((num_q_tokens / kBlockQ) * center / (2 * windows));
+            bool hit = false;
+            if (indices[q] == indices[q + 1] &&
+                min(context_lens[q], context_lens[q + 1]) >= num_max_sparse_blocks * SPARSE_BLOCK_KV) {
+                const auto* row = sparse_kv_block_indices + uint64_t(q) * num_max_sparse_blocks;
+                const auto* next = row + num_max_sparse_blocks;
+                const uint32_t slot = (num_max_sparse_blocks - warpSize) * center / (2 * windows) + tid % warpSize;
+                const uint32_t id = row[slot];
+                // Limit the probe to one scheduling unit of the competing path.
+                const uint32_t span = split_tail ? blocks_per_step : aligned_pairs ? kNumKVBlocksPerSplit : 0;
+                uint32_t lo = slot > span ? slot - span : 0;
+                uint32_t hi = min(num_max_sparse_blocks, slot + span + 1), mid = slot;
+                while (lo < hi) {
+                    const uint32_t value = next[mid];
+                    if (value == id) {
+                        hit = true;
+                        break;
+                    }
+                    if (value < id)
+                        lo = mid + 1;
+                    else
+                        hi = mid;
+                    mid = (lo + hi) / 2;
+                }
+                if (!aligned_pairs)
+                    hit = hit && q + kBlockQ < num_q_tokens && indices[q] == indices[q + kBlockQ] &&
+                          context_lens[q + kBlockQ] >= num_max_sparse_blocks * SPARSE_BLOCK_KV &&
+                          next[num_max_sparse_blocks + slot] == id;
+            }
+            // Allow one extra block per query only when a partial wave
+            // benefits from balancing. The merge still checks every ID.
+            const uint32_t slack = near_wave || split_tail ? 1 : kBlockQ;
+            merge_scattered = __syncthreads_count(hit) >= kNumThreads - slack * kNumThreads / kNumKVBlocksPerSplit;
+        }
+        if (gather && !merge_scattered) {
+            // Translate each row once, before its consumer layers reuse it. Never
+            // dereference padded TopK IDs, even on an all-empty graph replay.
+            constexpr uint32_t per_page = PAGE_KV / SPARSE_BLOCK_KV;
+            for (uint32_t q = blockIdx.x; q < num_q_tokens; q += gridDim.x) {
+                const uint32_t count = min(num_max_sparse_blocks, math::ceil_div(context_lens[q], SPARSE_BLOCK_KV));
+                auto* header = reinterpret_cast<MetadataHeader*>(metadata);
+                if (!q && !tid)
+                    header->num_kv_splits = kRowSchedule;
+                auto* ids = reinterpret_cast<uint32_t*>(header + 1);
+                if (!tid)
+                    ids[uint64_t(num_q_tokens) * num_max_sparse_blocks + q] = count;
+                // Overlap independent page-table lookups across successive tiles.
+                #pragma unroll 4
+                for (uint32_t slot = tid; slot < num_max_sparse_blocks; slot += kNumThreads) {
+                    const uint64_t offset = uint64_t(q) * num_max_sparse_blocks + slot;
+                    uint32_t id = 0;
+                    if (slot < count) {
+                        const uint32_t block = sparse_kv_block_indices[offset];
+                        DG_DEVICE_ASSERT(block / per_page < block_table_width);
+                        const auto page = block_table[uint64_t(q) * block_table_stride + block / per_page];
+                        id = page * per_page + block % per_page;
+                    }
+                    ids[offset] = id;
+                }
+            }
+            return;
+        }
+    }
 
     const auto workspace_state = reinterpret_cast<WorkspaceState*>(workspace);
     const auto q_block_infos = reinterpret_cast<QBlockInfo*>(workspace + sizeof(WorkspaceState));
@@ -276,10 +373,13 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     const auto next_paged_query = [&]() {
         if (num_q_tokens <= gridDim.x)
             return num_q_tokens;
-        // With short lists, an odd stride alternates even and odd rows without atomics.
+        // Odd grids alternate pair leaders naturally. Swap neighbors on
+        // even grids so a CTA never owns only the second rows of pairs.
         if constexpr (kPagedP128 && kNumMaxBlocksCap <= 1024) {
-            if (gridDim.x == kNumSlots)
-                return q_token_idx + gridDim.x;
+            if (gridDim.x < 2 * kNumSlots) {
+                const uint32_t swap = gridDim.x % kBlockQ == 0;
+                return (q_token_idx ^ swap) + gridDim.x;
+            }
         }
         return gridDim.x + atomic_add_relaxed_global_u32(&workspace_state->next_q_offset, 1u);
     };
@@ -295,7 +395,8 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
                 while (q_token_idx < num_q_tokens) {
                     const uint32_t request_idx = __shfl_sync(
                         0xffffffffu, tid == 0 ? indices[q_token_idx] : 0u, 0);
-                    uint32_t request_q_token_base = q_token_idx;
+                    // A verified pair boundary makes global and request-relative parity identical.
+                    uint32_t request_q_token_base = aligned_pairs ? 0 : q_token_idx;
                     while (request_q_token_base > cached_q_token_idx) {
                         const uint32_t count = min(32u, request_q_token_base - cached_q_token_idx);
                         const bool different = tid < count and
@@ -334,22 +435,30 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
                     break;
                 }
             }
-        } else if (tid == 0) {
-            q_block.num_q_tokens = 0;
-            while (q_token_idx < num_q_tokens) {
-                uint32_t num_q_block_tokens = min(kBlockQ, num_q_tokens - q_token_idx);
-                const auto get_num_kv_blocks = [&](const uint32_t q_idx) {
-                    const uint32_t kv_begin = min(cu_seq_len_k_start[q_idx], num_kv_tokens);
-                    const uint32_t kv_end = max(kv_begin, min(cu_seq_len_k_end[q_idx], num_kv_tokens));
-                    if constexpr (not kUseUnalignedKs)
-                        DG_DEVICE_ASSERT(kv_end == kv_begin or kv_begin % SPARSE_BLOCK_KV == 0);
-                    return min(num_max_sparse_blocks, math::ceil_div(kv_end - kv_begin, SPARSE_BLOCK_KV));
-                };
+        } else {
+            // Non-paged CTAs own one query pair. Load both windows together
+            // on the tuned path and clear the missing row of an odd tail.
+            constexpr uint32_t lanes = kTuned ? kBlockQ : 1;
+            const uint32_t count = min(kBlockQ, num_q_tokens - q_token_idx);
+            if (tid == 0) {
                 q_block.q_token_base = q_token_idx;
-                q_block.num_q_tokens = num_q_block_tokens;
-                q_block.num_kv_blocks[0] = get_num_kv_blocks(q_token_idx);
-                q_block.num_kv_blocks[1] = num_q_block_tokens == kBlockQ ? get_num_kv_blocks(q_token_idx + 1) : 0;
-                break;
+                q_block.num_q_tokens = count;
+            }
+            if (tid < lanes) {
+                #pragma unroll
+                for (uint32_t i = 0; i < kBlockQ / lanes; ++i) {
+                    const uint32_t row = tid + i * lanes;
+                    uint32_t blocks = 0;
+                    if (row < count) {
+                        const uint32_t q = q_token_idx + row;
+                        const uint32_t begin = min(cu_seq_len_k_start[q], num_kv_tokens);
+                        const uint32_t end = max(begin, min(cu_seq_len_k_end[q], num_kv_tokens));
+                        if constexpr (!kUseUnalignedKs)
+                            DG_DEVICE_ASSERT(end == begin || begin % SPARSE_BLOCK_KV == 0);
+                        blocks = min(num_max_sparse_blocks, math::ceil_div(end - begin, SPARSE_BLOCK_KV));
+                    }
+                    q_block.num_kv_blocks[row] = blocks;
+                }
             }
         }
         __syncthreads();
@@ -627,13 +736,41 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     const uint32_t total_kv_splits = workspace_state->num_kv_splits;
     const auto schedule_entries = reinterpret_cast<ScheduleEntry*>(kv_splits + total_kv_splits);
     bool scheduled = false;
+    if constexpr (kTuned && !kIsPaged) {
+        // Each query pair owns one disjoint range of splits. Invert the
+        // balanced cuts to find the first column, then scatter its entries
+        // in parallel instead of chasing split headers down each column.
+        // Keep the original walk for small grids and 64-bit cut arithmetic.
+        if (num_q_tokens >= kBlockQ * kNumSlots && total_kv_splits >= kNumSlots &&
+            total_kv_splits <= (UINT32_MAX - kNumSlots) / kNumSlots) {
+            for (uint32_t slot = tid; slot < kNumSlots; slot += kNumThreads)
+                smem_max_entries[slot] = 0;
+            __syncthreads();
+            for (uint32_t row = tid * kBlockQ; row < num_q_tokens; row += kNumThreads * kBlockQ) {
+                const auto info = q_block_infos[row];
+                uint32_t start = info.kv_split_base;
+                const uint32_t end = start + info.num_kv_splits;
+                uint32_t slot = start * kNumSlots / total_kv_splits;
+                while (start < end) {
+                    const uint32_t limit = math::ceil_div((slot + 1) * total_kv_splits, kNumSlots);
+                    const uint32_t next = min(limit, end);
+                    const uint32_t wave = atomicAdd(smem_max_entries + slot, 1u);
+                    schedule_entries[wave * kNumSlots + slot] =
+                        ScheduleEntry(start, next, row, min(kBlockQ, num_q_tokens - row));
+                    start = next;
+                    ++slot;
+                }
+            }
+            scheduled = true;
+        }
+    }
     if constexpr (kPagedP128 && kNumMaxBlocksCap >= 256) {
         // Each group spans at most two rows. Limit the scan to twice the scratch capacity.
         if (num_q_tokens >= 128 && num_q_tokens <= 2 * kNumMergedBlocksCap &&
             block_table_width >= 128 && total_kv_splits >= 2 * kNumSlots) {
             __syncthreads();  // All lanes have read the last-CTA flag in warp_sums.
             scheduled = schedule_paged_groups<kNumSlots, kNumThreads>(
-                schedule_entries, q_block_infos, indices, num_q_tokens, total_kv_splits,
+                schedule_entries, q_block_infos, indices, num_q_tokens, total_kv_splits, merge_scattered,
                 smem_dynamic, kNumMergedBlocksCap, warp_sums, smem_max_entries);
         }
     }

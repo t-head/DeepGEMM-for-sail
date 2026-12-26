@@ -3929,6 +3929,26 @@ def verify_sparse_metadata(decoded: dict, ref: dict, total_q_tokens: int) -> Non
         print(f"ERROR: schedule covers [0,{expect_begin}) but total splits = {total}")
         exit(1)
 
+
+def check_paged_sparse_metadata(metadata, indices, counts, lengths, table, requests, page, block):
+    """Verify the complete physical mapping and row lengths in either schedule."""
+    rows, capacity = indices.shape
+    words = metadata.view(torch.int32)
+    if words[0].item() == -1:  # kRowSchedule
+        assert is_ppu1v5_device() and page == 128 and block == 8
+        data = words[4:]
+        expected_counts = indices.new_tensor(counts)
+        assert torch.equal(data[indices.numel():indices.numel() + rows], expected_counts)
+        valid = torch.arange(capacity, device=indices.device) < expected_counts[:, None]
+        logical = indices.masked_fill(~valid, 0)
+        per_page = page // block
+        expected = table.gather(1, (logical // per_page).long()) * per_page + logical % per_page
+        assert torch.equal(data[:indices.numel()].view_as(indices), expected.masked_fill(~valid, 0))
+        return
+    ref = ref_paged_sparse_metadata(indices, counts, lengths, table, requests, page, block, capacity)
+    verify_paged_sparse_metadata(decode_sparse_metadata(metadata, block), ref, rows, requests)
+
+
 def ref_paged_sparse_metadata(sparse_indices: torch.Tensor, num_blocks_per_q: list,
                               context_lens: torch.Tensor, block_table: torch.Tensor,
                               request_ids: torch.Tensor, page_kv: int, sparse_block_kv: int,
@@ -4229,11 +4249,8 @@ def test_sparse_mqa_logits(args) -> None:
             context_lens=context_lens, block_table=block_table, indices=request_ids, page_kv=page_kv,
             sparse_kv_block_indices=sparse_indices, qk_dtype=torch.int8, sparse_block_kv=sparse_block_kv)
         if args.get('check_metadata', 0) and get_acc_check():
-            decoded = decode_sparse_metadata(metadata, sparse_block_kv)
-            ref_meta = ref_paged_sparse_metadata(
-                sparse_indices, num_blocks_per_q, context_lens, block_table, request_ids, page_kv,
-                sparse_block_kv, num_max_sparse_blocks)
-            verify_paged_sparse_metadata(decoded, ref_meta, seq_len_q, request_ids)
+            check_paged_sparse_metadata(metadata, sparse_indices, num_blocks_per_q, context_lens,
+                                        block_table, request_ids, page_kv, sparse_block_kv)
             print("Metadata check passed")
         sparse_kernel = deep_gemm.int8_paged_sparse_mqa_logits if is_int8 else deep_gemm.fp8_fp4_paged_sparse_mqa_logits
         sparse_logits = sparse_kernel(

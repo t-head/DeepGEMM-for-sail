@@ -587,6 +587,10 @@ MqaLogits,data_type:fp8,seq_len_q:8192,seq_len_kv:8192,num_heads:64,head_dim:128
 # --- MqaLogits / fp4 ---
 MqaLogits,data_type:fp4,seq_len_q:8192,seq_len_kv:8192,num_heads:64,head_dim:128
 MqaLogits,data_type:fp4,seq_len_q:2048,seq_len_kv:4096,num_heads:32,head_dim:128
+# Partial query tiles with H32 paired reduction and H64 balanced scheduling.
+MqaLogits,data_type:fp4,seq_len_q:1249,seq_len_kv:4096,num_heads:64,head_dim:128
+MqaLogits,data_type:fp4,seq_len_q:2497,seq_len_kv:4096,num_heads:32,head_dim:128
+MqaLogits,data_type:fp4,seq_len_q:1873,seq_len_kv:8712,num_heads:32,head_dim:128
 MqaLogits,data_type:fp4,seq_len_q:1024,seq_len_kv:8192,num_heads:64,head_dim:128
 # Wide 512x128 compressed FP4 DSA path (max_seqlen_k >= 8192) with Q/KV tails.
 MqaLogits,data_type:fp4,seq_len_q:257,seq_len_kv:8712,num_heads:32,head_dim:128
@@ -671,6 +675,7 @@ PagedMqaAvgLogits,data_type:fp4,batch_size:7,next_n:5,num_heads:8,head_dim:128,p
 # ============ SparseMqaLogits ============
 
 # --- SparseMqaLogits / fp4 ---
+SparseMqaLogits,data_type:fp4,seq_len_q:1025,seq_len_kv:8192,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:256,use_unaligned_ks:0,check_metadata:1
 SparseMqaLogits,data_type:fp4,seq_len_q:512,seq_len_kv:1024,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:256,use_unaligned_ks:0,check_metadata:1
 SparseMqaLogits,data_type:fp4,seq_len_q:9,seq_len_kv:639,num_heads:32,head_dim:128,sparse_block_kv:16,num_max_sparse_blocks:128,use_unaligned_ks:1,check_metadata:1
 SparseMqaLogits,data_type:fp4,seq_len_q:512,seq_len_kv:1024,num_heads:32,head_dim:128,sparse_block_kv:16,num_max_sparse_blocks:256,use_unaligned_ks:0,check_metadata:1
@@ -685,6 +690,7 @@ PagedSparseMqaLogits,data_type:fp4,seq_len_q:313,seq_len_kv:1023,num_heads:32,he
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:512,seq_len_kv:65536,num_heads:32,head_dim:128,sparse_block_kv:16,num_max_sparse_blocks:128,check_metadata:1
 # P128 block-8 gathers with two and three KV stages on M890P.
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:9,seq_len_kv:639,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,page_kv:128,check_metadata:1
+PagedSparseMqaLogits,data_type:fp4,seq_len_q:547,seq_len_kv:8192,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:256,page_kv:128,check_metadata:1
 PagedSparseMqaLogits,data_type:fp4,seq_len_q:313,seq_len_kv:1023,num_heads:32,head_dim:128,sparse_block_kv:8,num_max_sparse_blocks:128,page_kv:128,check_metadata:1
 
 # ============ Preprocess ============
