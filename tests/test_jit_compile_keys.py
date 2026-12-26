@@ -582,6 +582,11 @@ int fp8_cute_free_checks() {
     if (!full || full->block_n != 64 || !tail || tail->grid_x > 39 || tail->block_k != 128 ||
         tail->block_n % tail->warp_n || !safe || safe->block_n != full->block_n)
         throw std::runtime_error("FP8 CuteFree wide-N wave balancing mismatch");
+    if (single_wave(17, 4 * capacity_n, 7168).value().warp_m != 32 ||
+        single_wave(32, 3 * capacity_n, 7168).value().warp_m != 16 ||
+        single_wave(32, 4 * capacity_n, 4096).value().warp_m != 16 ||
+        single_wave(32, 4 * capacity_n, 7168, true).value().warp_m != 16)
+        throw std::runtime_error("FP8 CuteFree multi-wave BM32 dispatch mismatch");
     constexpr int four_waves = 4 * 39 * 2 * 128;
     auto compact = single_wave(80, four_waves, 5120);
     auto medium = single_wave(81, four_waves, 7168);

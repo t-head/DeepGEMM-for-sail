@@ -125,6 +125,10 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
             // For BM16 a 24 KiB two-warp CTA doubles residency from 5 to 10.
             // Halving BN keeps the same 320 columns per CU per wave.
             if (bm == 16 && 2 * tail > capacity) return pick(bm, 32, 128, 16, 16, 4);
+            // On long grids with a busy tail, let a warp cover all 32 rows.
+            // Preserve the partial-wave rebalance below.
+            if (bm == 32 && k >= 5120 && base->grid_x >= 4 * capacity && 2 * tail > capacity)
+                return pick(32, 64, 128, 32, 32, 5);
             if (4 * tail > (bm == 64 ? 3 : 2) * capacity) return base;
 
             const auto tile = deep_gemm_adaptive::select_tile_memory_bound(n, m, k, physical_sms, false, false);
