@@ -1079,6 +1079,11 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     const bool allow_dense_opt = plain_fp8 &&
         num_sms == device_runtime->get_prop()->multiProcessorCount &&
         !std::getenv("DG_INT8_ADAPTIVE") && !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal);
+    // Unlike CuTe-Free, the dense CUTLASS3 mainloop indexes scales with unit stride.
+    if (!lhs_scales.is_contiguous() && lhs.scalar_type() == torch::kFloat8_e4m3fn &&
+        is_ppu1v5_device() && !is_compile_only())
+        return launch_a8w8_per_channel_nt(lhs, lhs_scales.contiguous(), rhs, rhs_scales, out, m, n, k,
+                                         config, nullptr, allow_dense_opt);
     launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config, nullptr, allow_dense_opt);
 }
 

@@ -259,6 +259,21 @@ def test_restricted_sm_grid_occupancy_and_compile_only():
 
 
 @_skip_non_ppu1v5
+def test_dense_fallback_strided_lhs_scales():
+    from deep_gemm.utils import SMEM_CONFIG_UNUSED
+
+    # Force CUTLASS3 regardless of the default tile policy.
+    cfg = (torch.cuda.get_device_properties(0).multi_processor_count, 64, 64, 128, 32, 32, 2, SMEM_CONFIG_UNUSED)
+    for k in (256, 5120):
+        (a, sa), b, ref, shape = _make_case(("dense", 32, 256, k), 950 + k)
+        scales = sa.new_full((len(sa), 2), float("nan"))
+        scales[:, :1].copy_(sa)
+        out = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+        deep_gemm.fp8_gemm_nt((a, scales[:, :1]), b, out, configs=cfg)
+        assert torch.isfinite(out).all() and calc_diff(out, ref) <= 1e-4
+
+
+@_skip_non_ppu1v5
 def test_fallback_contracts():
     from deep_gemm.utils import SMEM_CONFIG_UNUSED
 
