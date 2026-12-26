@@ -910,7 +910,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                 if (!limited && bm == 32 && bn == 160 && bk == 256 && warp_k == 128 &&
                     wm == 32 && wn == 80 && nst == 2 && m > 128 && n <= bn &&
                     n % 8 == 0 && k >= 2048 && k % 256 == 0) {
-                    for (auto [h, w] : {std::pair{32, 64}, {32, 96}, {64, 64}, {64, 96}}) {
+                    for (auto [h, w] : {std::pair{32, 32}, {32, 64}, {32, 96}, {64, 64}, {64, 96}}) {
                         const auto blocks = ceil_div<int64_t>(m, h) * ceil_div<int64_t>(n, w);
                         if (blocks > num_sms)
                             continue;
@@ -919,7 +919,9 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         wm = h / 2;
                         wn = w / 2;
                         bk = warp_k;
-                        nst = 4;
+                        // The smallest square halves the work per warp.
+                        // Use the input space it frees for two more stages.
+                        nst = w == 32 ? 6 : 4;
                         ns = blocks;
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                         break;
