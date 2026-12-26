@@ -2331,7 +2331,7 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
             // when the reduction extends past the row count on P2.
             (buffered_output_automatic(m, n, k) ||
              (k > m && buffered_output_grid(m, n) &&
-              (k < 2048 ? k % (3 * 64) == 0 : k <= 4096 && k % 256 == 0 && n >= k) &&
+              (k < 2048 ? k % (3 * 64) == 0 : k <= 8192 && k % 256 == 0 && n >= k) &&
               std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0)) &&
             bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
         bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, nullptr, layout);
