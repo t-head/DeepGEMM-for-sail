@@ -801,6 +801,18 @@ int fp8_cute_free_checks() {
         single_wave(97, four_waves + 16, 7168) ||
         single_wave(97, four_waves, 7168, true).value().block_n != 64)
         throw std::runtime_error("FP8 CuteFree wide column fill mismatch");
+    auto bm64_full = single_wave(49, panel - 240, 6144).value();
+    auto bm64_wide = single_wave(64, panel + 16, 7168).value();
+    if (std::getenv("DG_INT8_ADAPTIVE") ? (bm64_full.block_n != 128 || bm64_wide.block_n != 128) :
+        (bm64_full.block_n != 320 || bm64_full.warp_n != 32 || bm64_full.num_stages != 5 ||
+         bm64_full.grid_x != 39 || bm64_wide.block_n != 336 || bm64_wide.warp_n != 48 ||
+         bm64_wide.num_stages != 5 || bm64_wide.grid_x > 39 || single_wave(64, 39 * 336, 7168).value().grid_x != 39))
+        throw std::runtime_error("FP8 CuteFree BM64 panel dispatch mismatch");
+    if (single_wave(49, panel - 256, 6144).value().block_n != 128 ||
+        single_wave(64, 39 * 336 + 16, 7168).value().block_n != 128 ||
+        single_wave(64, panel, 5632).value().block_n != 128 ||
+        single_wave(64, panel, 7168, true).value().block_n != 128)
+        throw std::runtime_error("FP8 CuteFree BM64 panel fallback mismatch");
     auto filled = single_wave(97, panel - 240, 6144);
     auto widened = single_wave(128, panel + 16, 7168);
     if (std::getenv("DG_INT8_ADAPTIVE") ? (filled || widened) :

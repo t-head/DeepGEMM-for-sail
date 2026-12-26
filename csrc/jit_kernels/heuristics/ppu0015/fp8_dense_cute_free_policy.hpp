@@ -139,6 +139,14 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         // BK=128 for FP8 and spend the saved SMEM on a deeper pipeline.
         auto balance_waves = [&](std::optional<Fp8CuteFreeConfig> base) {
             if (!base || restricted_sm || tail_safe || n % 16 || k < 4096) return base;
+            // On BM64, replace up to three resident BN128 CTAs with one
+            // five-stage CTA. Widen by one MMA column to avoid a second wave.
+            const int64_t panel = 320LL * physical_sms;
+            if (bm == 64 && k >= 6144 && k % 512 == 0 && 100LL * n >= 98 * panel &&
+                n <= 336LL * physical_sms && !std::getenv("DG_INT8_ADAPTIVE") &&
+                !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
+                return n <= panel ? pick(bm, 320, 128, 32, 32, 5) : pick(bm, 336, 128, 32, 48, 5);
+
             const int capacity = physical_sms * cf_smem_occ(base->smem_bytes);
             const int tail = (base->grid_x - 1) % capacity + 1;
             // The BN128 baseline (BM64) benefits through a 3/4-full tail.
