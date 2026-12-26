@@ -1114,6 +1114,17 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     bk == 64 && warp_k == bk && nst == 4 && m > 512 && n > 512 &&
                     k >= 2048 && k % 64 == 0 && n % 8 == 0) {
                     std::tie(bm, bn) = select_bf16_wave_tile(m, n, num_sms);
+                    // Reuse B over 50% more rows only when the extra work
+                    // per CTA is offset by cutting at least a third of the waves.
+                    if (bm == 256 && bn == 192 && k > m) {
+                        const auto cols = ceil_div<int64_t>(n, bn);
+                        const auto waves = [&](int h) {
+                            return ceil_div<int64_t>(ceil_div<int64_t>(m, h) * cols, num_sms);
+                        };
+                        if (waves(bm) > ceil_div<int64_t>(ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, 256), num_sms) &&
+                            3 * waves(384) <= 2 * waves(bm))
+                            bm = 384;
+                    }
                     // In long reductions a 320x192 tile keeps the four-stage
                     // input footprint but removes 1/16 of the MMA work per wave.
                     if (bm == 256 && bn == 256 && k > m) {
