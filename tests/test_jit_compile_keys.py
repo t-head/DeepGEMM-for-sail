@@ -559,6 +559,15 @@ int int8_checks() {
         prefer_fp8_streamed_groups(8192, 48) ||
         prefer_fp8_streamed_groups(8192, 0))
         throw std::runtime_error("Dense FP8 streamed group guard mismatch");
+    if (prefer_fp8_compact_three_rows(384, 12288, 7168, 39) ||
+        !prefer_fp8_compact_three_rows(385, 12288, 7168, 39) ||
+        !prefer_fp8_compact_three_rows(480, 12288, 11264, 39) ||
+        prefer_fp8_compact_three_rows(481, 12288, 7168, 39) ||
+        prefer_fp8_compact_three_rows(448, 12288, 11776, 39) ||
+        prefer_fp8_compact_three_rows(448, 12288, 7296, 39) ||
+        prefer_fp8_compact_three_rows(448, 9984, 7168, 39) ||
+        prefer_fp8_compact_three_rows(448, 12288, 7168, 38))
+        throw std::runtime_error("Dense FP8 four-to-three guard mismatch");
     count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");
     count += check_change<Runtime>(args, [](auto& a) { a.group_m_tiles = 16; }, "dense FP8 M grouping");
     if (!prefer_fp8_b_reuse(2048, 8208, 8192) || prefer_fp8_b_reuse(2047, 8208, 8192) ||

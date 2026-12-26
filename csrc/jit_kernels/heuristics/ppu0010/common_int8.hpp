@@ -1101,6 +1101,12 @@ inline bool prefer_fp8_three_rows(int m, int n, int k, int sms, int bm, int bn) 
            (3LL * bm + int64_t(sms / 3) * bn) * k <= (32 << 20);
 }
 
+// With sms divisible by three, 3 rows of BN192 cover as many columns
+// per full wave as 4 rows of BN256 without rounding up another wave.
+inline bool prefer_fp8_compact_three_rows(int m, int n, int k, int sms) {
+    return m > 3 * 128 && prefer_fp8_three_rows(m, n, k, sms, 160, 192);
+}
+
 // Compact tiles keep 15 warps and four BK128 stages. Prefer fewer waves,
 // or fewer M tiles at the same wave count.
 inline int compact_fp8_block_m(int m, int n, int k, int sms, int bm, int bn) {

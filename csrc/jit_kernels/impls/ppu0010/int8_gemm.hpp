@@ -802,11 +802,15 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         std::swap(block_m, block_n);
         std::swap(warp_m, warp_n);
     }
-    const int compact_m = wide_tile ? compact_fp8_block_m(m, n, k, num_sms_new, block_m, block_n) : 0;
+    int compact_m = wide_tile ? compact_fp8_block_m(m, n, k, num_sms_new, block_m, block_n) : 0;
     const auto [trim_m, trim_n] = tall_tile && !compact_m ?
         trim_tall_fp8_tile(m, n, num_sms_new) : std::pair{0, 0};
     const bool two_row_fit = wide_tile && !compact_m && !trim_m &&
         prefer_fp8_two_row_fit(m, n, k, num_sms_new, block_m, block_n);
+    const bool compact_three_rows = wide_tile && !tall_tile && !two_row_fit &&
+        prefer_fp8_compact_three_rows(m, n, k, num_sms_new);
+    if (compact_three_rows)
+        compact_m = 160;
     if (two_row_fit) {
         // BM + BN stays at 384, preserving the 192 KiB shared memory allocation.
         block_m = 240;
