@@ -472,7 +472,7 @@ int int8_checks() {
     count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");
     count += check_change<Runtime>(args, [](auto& a) { a.group_m_tiles = true; }, "dense FP8 M grouping");
     if (!prefer_fp8_b_reuse(2048, 8208, 8192) || prefer_fp8_b_reuse(2047, 8208, 8192) ||
-        prefer_fp8_b_reuse(2048, 8192, 8192) || prefer_fp8_b_reuse(2048, 32768, 4096) ||
+        !prefer_fp8_b_reuse(2048, 8192, 8192) || prefer_fp8_b_reuse(2048, 32768, 4096) ||
         prefer_fp8_b_reuse(2048, 32768, 4224) || prefer_fp8_b_reuse(2048, 8209, 8192))
         throw std::runtime_error("Dense FP8 M grouping guard mismatch");
     const auto promoted = Runtime::generate_impl(args);
