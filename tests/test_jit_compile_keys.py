@@ -537,7 +537,10 @@ int int8_checks() {
         prefer_fp8_unroll(512, 6144, 4608, 48, 96, 256) || prefer_fp8_unroll(513, 6144, 4608, 39, 120, 256) ||
         prefer_fp8_unroll(512, 6144, 4096, 39, 96, 256) || prefer_fp8_unroll(512, 6152, 4608, 39, 100, 256))
         throw std::runtime_error("Dense FP8 tile unroll guard mismatch");
-    if (prefer_fp8_unroll(160, 9984, 6144, 39, 156, 128) ||
+    if (prefer_fp8_unroll(128, 19968, 5120, 39, 156, 128) ||
+        !prefer_fp8_unroll(128, 19984, 5120, 39, 157, 128) ||
+        prefer_fp8_unroll(128, 20224, 5120, 39, 79, 256) ||
+        prefer_fp8_unroll(160, 9984, 6144, 39, 156, 128) ||
         !prefer_fp8_unroll(160, 10000, 6144, 39, 158, 128) ||
         prefer_fp8_unroll(160, 10000, 4224, 39, 158, 128))
         throw std::runtime_error("Dense FP8 square tile residency mismatch");
