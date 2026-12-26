@@ -1065,6 +1065,15 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         }
                     }
                 }
+                // With only one CTA row, drop the last pair of warps if
+                // both cover padding. Keep the grid and K pipeline intact.
+                if (!limited && bm == 256 && bn == 96 && wm == 32 && wn == 48 &&
+                    bk == 64 && warp_k == bk && nst == 4 && m > 6 * wm && m <= 7 * wm &&
+                    n > (num_sms / 2) * bn && n <= num_sms * bn && n % 8 == 0 &&
+                    k >= 2048 && k % 128 == 0) {
+                    bm = 7 * wm;
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                }
                 // Split each K stage in two without increasing the input
                 // footprint for a single CTA row with no reuse across M.
                 if (!limited && bm == 192 && bn == 96 && bk == 128 && warp_k == bk &&
