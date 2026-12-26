@@ -5,144 +5,58 @@
 
 namespace deep_gemm {
 
-// Grouped FP8 uses contiguous query rows within a request. Workers start on
-// group boundaries, so a bounded forward scan also handles the final tail.
-template <uint32_t GroupQ>
-__device__ __forceinline__ uint32_t paged_mqa_group_size(
-        const uint32_t* indices, uint32_t row, uint32_t nq) {
-    static_assert(GroupQ > 0 && GroupQ < 32);
-    const uint32_t id = __ldg(indices + row);
-    const uint32_t available = min(GroupQ, nq - row);
-    // Read the small window independently. The sentinel ends a tail with no ID change.
-    uint32_t boundaries = 1u << available;
-    #pragma unroll
-    for (uint32_t i = 1; i < GroupQ; ++i) {
-        const uint32_t next_id = __ldg(indices + row + min(i, available - 1));
-        boundaries |= static_cast<uint32_t>(next_id != id) << i;
-    }
-    return __ffs(boundaries) - 1;
-}
-
-__device__ __forceinline__ uint32_t paged_mqa_group_context(
-        const uint32_t* lengths, uint32_t row, uint32_t count) {
-    uint32_t length = 0;
-    for (uint32_t i = 0; i < count; ++i)
-        length = max(length, __ldg(lengths + row + i));
-    return length;
-}
-
 // The C++ JIT emits its own `extern "C" __global__` entry that forwards here.
-template <uint32_t SPLIT_KV, uint32_t kNumSMs, uint32_t GroupQ = 0>
+template <uint32_t SPLIT_KV, uint32_t kNumSMs>
 __device__ __forceinline__
 void smxx_paged_mqa_logits_metadata_device(const uint32_t batch_size, const uint32_t next_n,
-                                          const uint32_t* context_lens, uint32_t* schedule_metadata,
-                                          const uint32_t* indices = nullptr) {
+                                          const uint32_t* context_lens, uint32_t* schedule_metadata) {
     extern __shared__ uint32_t prefix_sum[];
     const uint32_t tid = threadIdx.x;
 
-    if constexpr (GroupQ != 0) {
-        for (uint32_t q = tid; q < batch_size; q += blockDim.x)
-            prefix_sum[q] = 0;
-        __syncthreads();
-        // A run head owns its group's task counts. Interior rows contribute
-        // zero so the same prefix scan emits flattened group starts.
-        for (uint32_t q = tid; q < batch_size; q += blockDim.x) {
-            const uint32_t id = __ldg(indices + q);
-            if (q > 0 && __ldg(indices + q - 1) == id)
-                continue;
-            for (uint32_t row = q; row < batch_size && __ldg(indices + row) == id; row += GroupQ) {
-                const uint32_t count = paged_mqa_group_size<GroupQ>(indices, row, batch_size);
-                prefix_sum[row] = math::ceil_div(paged_mqa_group_context(context_lens, row, count), SPLIT_KV);
-                if (count < GroupQ)
-                    break;
-            }
-        }
-    } else {
-        for (uint32_t q = tid; q < batch_size; q += blockDim.x)
-            prefix_sum[q] = math::ceil_div(__ldg(context_lens + q * next_n + next_n - 1), SPLIT_KV);
-    }
+    for (uint32_t q = tid; q < batch_size; q += blockDim.x)
+        prefix_sum[q] = math::ceil_div(__ldg(context_lens + q * next_n + next_n - 1), SPLIT_KV);
     __syncthreads();
 
-    // Grouped launches use whole warps. Scan within each warp, then
-    // carry its total to the following warps and chunks.
     uint32_t sum = 0;
-    if constexpr (GroupQ != 0) {
-        const uint32_t lane = tid % 32, warp = tid / 32;
-        const uint32_t warps = blockDim.x / 32;
-        const auto warp_prefix_sum = [lane](uint32_t value) {
-            #pragma unroll
-            for (int offset = 1; offset < 32; offset <<= 1) {
-                const uint32_t previous = __shfl_up_sync(0xffffffffu, value, offset);
-                if (lane >= offset)
-                    value += previous;
+    // calculate prefix sum
+    uint32_t* temp_prefix_sum = prefix_sum;
+    uint32_t loop_num = batch_size / blockDim.x;
+    for (uint32_t k = 0; k < loop_num; k++) {
+        uint32_t val = temp_prefix_sum[tid];
+        for (uint32_t offset = 1; offset < blockDim.x; offset <<= 1) {
+            uint32_t temp = 0;
+            if (tid >= offset) {
+                temp = temp_prefix_sum[tid - offset];
             }
-            return value;
-        };
-        for (uint32_t base = 0; base < batch_size; base += blockDim.x) {
-            const uint32_t row = base + tid;
-            const uint32_t val = warp_prefix_sum(row < batch_size ? prefix_sum[row] : 0);
-            // Reuse the first entries of this chunk for warp totals after
-            // every lane has loaded its input. Only live warps need a slot.
-            const uint32_t live_warps = min(warps, math::ceil_div(batch_size - base, 32u));
-            __syncthreads();
-            if (lane == 31 && warp < live_warps)
-                prefix_sum[base + warp] = val;
-            __syncthreads();
-            if (warp == 0) {
-                const uint32_t total = warp_prefix_sum(lane < live_warps ? prefix_sum[base + lane] : 0);
-                if (lane < live_warps)
-                    prefix_sum[base + lane] = total;
-            }
-            __syncthreads();
-            const uint32_t before = warp && warp < live_warps ? prefix_sum[base + warp - 1] : 0;
-            const uint32_t chunk = prefix_sum[base + live_warps - 1];
-            __syncthreads();
-            if (row < batch_size)
-                prefix_sum[row] = sum + before + val;
-            sum += chunk;
-        }
-        __syncthreads();
-    } else {
-        // calculate prefix sum
-        uint32_t* temp_prefix_sum = prefix_sum;
-        uint32_t loop_num = batch_size / blockDim.x;
-        for (uint32_t k = 0; k < loop_num; k++) {
-            uint32_t val = temp_prefix_sum[tid];
-            for (uint32_t offset = 1; offset < blockDim.x; offset <<= 1) {
-                uint32_t temp = 0;
-                if (tid >= offset) {
-                    temp = temp_prefix_sum[tid - offset];
-                }
-                __syncthreads();
-                val += temp;
-                temp_prefix_sum[tid] = val;
-                // Publish this round before other warps read it in the next round.
-                __syncthreads();
-            }
-            temp_prefix_sum[tid] += sum;
-            __syncthreads();
-            sum = temp_prefix_sum[blockDim.x - 1];
-            temp_prefix_sum += blockDim.x;
-        }
-        // blockDim.x < 1024: only last loop
-        uint32_t last = batch_size - loop_num * blockDim.x;
-        uint32_t val = (tid < last) ? temp_prefix_sum[tid] : 0;
-        for (uint32_t offset = 1; offset < last; offset <<= 1) {
-            uint32_t temp = (tid >= offset && tid < last) ? temp_prefix_sum[tid - offset] : 0;
             __syncthreads();
             val += temp;
-            if (tid < last) {
-                temp_prefix_sum[tid] = val;
-            }
-            // All threads must participate, including those outside the tail.
+            temp_prefix_sum[tid] = val;
+            // Publish this round before other warps read it in the next round.
             __syncthreads();
         }
-        if (tid < last) {
-            temp_prefix_sum[tid] += sum;
-        }
+        temp_prefix_sum[tid] += sum;
         __syncthreads();
-        sum = prefix_sum[batch_size - 1];
+        sum = temp_prefix_sum[blockDim.x - 1];
+        temp_prefix_sum += blockDim.x;
     }
+    // blockDim.x < 1024: only last loop
+    uint32_t last = batch_size - loop_num * blockDim.x;
+    uint32_t val = (tid < last) ? temp_prefix_sum[tid] : 0;
+    for (uint32_t offset = 1; offset < last; offset <<= 1) {
+        uint32_t temp = (tid >= offset && tid < last) ? temp_prefix_sum[tid - offset] : 0;
+        __syncthreads();
+        val += temp;
+        if (tid < last) {
+            temp_prefix_sum[tid] = val;
+        }
+        // All threads must participate, including those outside the tail.
+        __syncthreads();
+    }
+    if (tid < last) {
+        temp_prefix_sum[tid] += sum;
+    }
+    __syncthreads();
+    sum = prefix_sum[batch_size - 1];
 
     // binary search
     const uint32_t& q = sum / kNumSMs, r = sum % kNumSMs;
@@ -173,23 +87,21 @@ void smxx_paged_mqa_logits_metadata_device(const uint32_t batch_size, const uint
 
 
 template <uint32_t BLOCK_KV, uint32_t kNumMathWarpGroups, uint32_t kNextN,
-          bool kSkipEmpty = false, uint32_t GroupQ = 0>
+          bool kSkipEmpty = false>
 struct PagedMQALogitsScheduler {
     uint32_t batch_size;
     const uint32_t* context_lens;
-    const uint32_t* indices;
-
     uint32_t current_q_idx, current_kv_idx;
     uint32_t end_q_idx, end_kv_idx;
     uint32_t current_num_kv;
 
     __device__ __forceinline__ explicit PagedMQALogitsScheduler(const uint32_t& batch_size, const uint32_t& sm_idx,
                                                                 const uint32_t* context_lens, const uint32_t* schedule_meta,
-                                                                const uint32_t* indices = nullptr)
-        : batch_size(batch_size), context_lens(context_lens), indices(indices) {
+                                                                uint32_t worker_stride = 1)
+        : batch_size(batch_size), context_lens(context_lens) {
 
         const auto& current_pack = __ldg(reinterpret_cast<const uint2*>(schedule_meta) + sm_idx);
-        const auto& end_pack = __ldg(reinterpret_cast<const uint2*>(schedule_meta) + sm_idx + 1);
+        const auto& end_pack = __ldg(reinterpret_cast<const uint2*>(schedule_meta) + sm_idx + worker_stride);
         current_q_idx = current_pack.x, current_kv_idx = current_pack.y * kNumMathWarpGroups;
         end_q_idx = end_pack.x, end_kv_idx = end_pack.y * kNumMathWarpGroups;
 
@@ -207,7 +119,7 @@ struct PagedMQALogitsScheduler {
 
         current_kv_idx += kNumMathWarpGroups;
         const bool advance_q = current_kv_idx >= current_num_kv;
-        if (GroupQ != 0 ? __builtin_expect(advance_q, false) : advance_q) {
+        if (advance_q) {
             current_q_idx = next_q_idx(current_q_idx);
             current_kv_idx = 0;
             current_num_kv = current_q_idx < batch_size ? math::ceil_div(
@@ -217,29 +129,14 @@ struct PagedMQALogitsScheduler {
         return true;
     }
 
-    __device__ __forceinline__ uint32_t group_size(uint32_t row) const {
-        if constexpr (GroupQ != 0)
-            return paged_mqa_group_size<GroupQ>(indices, row, batch_size);
-        return 1;
-    }
-
     __device__ __forceinline__ uint32_t context_len(uint32_t row) const {
-        if constexpr (GroupQ != 0)
-            return paged_mqa_group_context(context_lens, row, group_size(row));
         const uint32_t idx = row * kNextN + kNextN - 1;
         return __ldg(context_lens + idx);
     }
 
     __device__ __forceinline__ uint32_t next_q_idx(uint32_t q_idx) const {
-        q_idx += group_size(q_idx);
-        if constexpr (GroupQ != 0) {
-            while (q_idx < end_q_idx) {
-                const uint32_t count = group_size(q_idx);
-                if (paged_mqa_group_context(context_lens, q_idx, count) != 0)
-                    break;
-                q_idx += count;
-            }
-        } else if constexpr (kSkipEmpty) {
+        ++q_idx;
+        if constexpr (kSkipEmpty) {
             // H8 metadata assigns no KV tasks to empty requests. Keep the
             // scheduler and Q lookahead on the same next nonempty request.
             if (__builtin_expect(q_idx < end_q_idx &&
@@ -466,43 +363,341 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
     __syncthreads();
 }
 
-// Owns worker permutation, request ranges and two-Q-block reuse windows.
+template <uint32_t BlockQ, uint32_t QueriesPerWarp = 1, uint32_t MaxKVPack = BlockQ>
+__device__ __forceinline__ uint32_t paged_mqa_kv_pack(uint32_t valid) {
+    constexpr uint32_t QueryShift = QueriesPerWarp == 4 ? 2 : (QueriesPerWarp == 2 ? 1 : 0);
+    const uint32_t shift = max(fp4_varlen_q_shift<BlockQ>(valid), QueryShift) - QueryShift;
+    return min(MaxKVPack, math::ceil_div(BlockQ, QueriesPerWarp) >> shift);
+}
+
+// Most requests fit one Q block; keep that path free of dynamic division.
+__device__ __forceinline__ uint32_t paged_mqa_balanced_q_size(uint32_t count, uint32_t blocks) {
+    return blocks == 1 ? count : count / blocks;
+}
+
+// A task's source row is its position in the sparse prefix array.
+struct PagedMqaCostInfo {
+    uint32_t unit, q_span;
+};
+
+template <uint32_t Width = 32>
+__device__ __forceinline__ uint64_t paged_mqa_warp_prefix(uint64_t value, uint32_t lane) {
+#pragma unroll
+    for (uint32_t offset = 1; offset < Width; offset <<= 1) {
+        const uint32_t lo = __shfl_up_sync(0xffffffffu, uint32_t(value), offset);
+        const uint32_t hi = __shfl_up_sync(0xffffffffu, uint32_t(value >> 32), offset);
+        if (lane >= offset)
+            value += (uint64_t(hi) << 32) | lo;
+    }
+    return value;
+}
+
+// Short KV uses independent query workers with a fixed grid stride.
+template <uint32_t BK, uint32_t MathGroups>
+struct PagedMqaGridScheduler {
+    const uint32_t* lengths;
+    uint32_t current_q_idx, current_kv_idx = 0, current_num_kv, end_q_idx;
+    const uint32_t q_stride;
+    static constexpr uint32_t end_kv_idx = 0;
+    __device__ uint32_t next_q_idx(uint32_t q) const {
+        do { q += q_stride; } while (q < end_q_idx && __ldg(lengths + q) == 0);
+        return q;
+    }
+    __device__ PagedMqaGridScheduler(uint32_t n, uint32_t cta, const uint32_t* lens,
+                                    const uint32_t*, const uint32_t*)
+        : lengths(lens), current_q_idx(cta * gridDim.y + blockIdx.y), end_q_idx(n),
+          q_stride(gridDim.x * gridDim.y) {
+        if (current_q_idx < n && __ldg(lengths + current_q_idx) == 0)
+            current_q_idx = next_q_idx(current_q_idx);
+        current_num_kv = current_q_idx < n ? math::ceil_div(__ldg(lengths + current_q_idx), BK) : 0;
+    }
+    __device__ uint32_t map_kv(uint32_t kv, uint32_t) const { return kv; }
+    __device__ uint32_t context_len(uint32_t q) const { return __ldg(lengths + q); }
+    __device__ bool exist_q_idx(uint32_t q) const { return q < end_q_idx; }
+    __device__ bool is_last_task(uint32_t q, uint32_t) const { return q >= end_q_idx; }
+    __device__ bool fetch_next_task(uint32_t& q, uint32_t& kv, uint32_t& n) {
+        if (current_q_idx >= end_q_idx) return false;
+        q = current_q_idx; kv = current_kv_idx; n = current_num_kv;
+        current_kv_idx += MathGroups;
+        if (current_kv_idx >= current_num_kv) {
+            current_q_idx = next_q_idx(current_q_idx); current_kv_idx = 0;
+            current_num_kv = current_q_idx < end_q_idx ? math::ceil_div(__ldg(lengths + current_q_idx), BK) : 0;
+        }
+        return true;
+    }
+};
+
+// FP8 schedules each balanced Q block independently, using its maximum live KV length.
+template <uint32_t BlockQ, uint32_t SplitKV, uint32_t NumWorkers, uint32_t SingletonSetupSteps,
+          uint32_t QueriesPerWarp, uint32_t MaxKVPack, uint32_t Threads, uint32_t ScratchRows, uint32_t SingleWorkers>
+__device__ __forceinline__ void fp8_varlen_metadata(uint32_t nq, const uint32_t *lengths, const uint32_t *indices,
+                                                    FP4VarlenCTAStart *metadata, PagedMqaCostInfo *costs,
+                                                    uint64_t *prefix) {
+    const uint32_t tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    constexpr uint32_t Warps = Threads / 32;
+    __shared__ uint64_t warp_cost[Warps];
+    __shared__ PagedMqaCostInfo local_costs[ScratchRows ? ScratchRows : 1];
+    __shared__ uint64_t local_prefix[ScratchRows ? ScratchRows : 1];
+    // The metadata API accepts up to 65536 Q rows. Even when costs spill to
+    // global scratch, their request boundary bitmap fits in 8 KiB.
+    constexpr uint32_t HeadWords = math::ceil_div(ScratchRows ? ScratchRows : 65536u, 32u);
+    __shared__ uint32_t request_heads[HeadWords];
+    if constexpr (ScratchRows != 0) {
+        costs = local_costs;
+        prefix = local_prefix;
+    }
+    constexpr bool GroupRequests = BlockQ > 1;
+    // The ordinary Q scheduler needs one nonempty row per request.
+    bool single = SingleWorkers != 0;
+    if constexpr (GroupRequests) {
+        for (uint32_t base = 0; base < nq; base += Threads) {
+            const uint32_t q = base + tid;
+            if (q < nq) {
+                prefix[q] = 0;
+                if constexpr (ScratchRows != 0) costs[q].unit = lengths[q];
+            }
+            const uint32_t id = q < nq ? __ldg(indices + q) : 0;
+            const uint32_t previous = __shfl_up_sync(0xffffffffu, id, 1);
+            const bool head = q < nq && (!q || id != (lane ? previous : __ldg(indices + q - 1)));
+            if constexpr (SingleWorkers != 0)
+                single &= q >= nq || (head && lengths[q] != 0);
+            const uint32_t heads = __ballot_sync(0xffffffffu, head);
+            if (lane == 0 && q < nq) request_heads[q / 32] = heads;
+        }
+        if constexpr (SingleWorkers != 0) {
+            // The grouped and singleton ranges share one boundary. Give idle
+            // workers empty ranges before Q=0 or after Q=nq, respectively.
+            single = __syncthreads_and(single);
+            const uint32_t idle = single ? NumWorkers : SingleWorkers;
+            for (uint32_t w = tid; w < idle; w += Threads)
+                metadata[single ? w : NumWorkers + 1 + w] = {single ? 0u : nq, 0};
+        } else {
+            __syncthreads();
+        }
+    }
+    const auto context_len = [&](uint32_t q) {
+        if constexpr (GroupRequests && ScratchRows != 0) return costs[q].unit;
+        else return lengths[q];
+    };
+    // Parallelize costly packed-KV records; single-pack plans retain one pass.
+    constexpr bool ParallelCost = BlockQ > 1 && MaxKVPack > 1;
+    static_assert(SingleWorkers == 0 || ParallelCost);
+    const auto write_cost = [&](uint32_t start, uint32_t valid) {
+        uint32_t context = 0;
+        #pragma unroll
+        for (uint32_t i = 0; i < BlockQ; ++i)
+            if (i < valid) context = max(context, context_len(start + i));
+        const uint32_t pack = paged_mqa_kv_pack<BlockQ, QueriesPerWarp, MaxKVPack>(valid);
+        const uint32_t unit = MaxKVPack == 1 ? BlockQ : valid * pack;
+        costs[start] = PagedMqaCostInfo{unit, valid};
+        const uint32_t setup = valid == 1 ? SingletonSetupSteps : 0;
+        prefix[start] = context ? (uint64_t(math::ceil_div(context, SplitKV * pack)) + setup) * unit : 0;
+    };
+    const auto emit = [&](uint32_t start, uint32_t valid) {
+        if constexpr (ParallelCost) {
+            costs[start].q_span = valid;
+            prefix[start] = valid;
+        } else {
+            write_cost(start, valid);
+        }
+    };
+    const auto emit_run = [&](uint32_t q, uint32_t count, uint32_t b, uint32_t stride) {
+        const uint32_t blocks = math::ceil_div(count, BlockQ);
+        const uint32_t base = paged_mqa_balanced_q_size(count, blocks), remainder = count - base * blocks;
+        for (; b < blocks; b += stride)
+            emit(q + b * base + min(b, remainder), base + (b < remainder));
+    };
+    constexpr bool GlobalGroups = GroupRequests && !ScratchRows;
+    const uint32_t words = math::ceil_div(nq, 32u);
+    for (uint32_t q = tid; !single && (GlobalGroups ? q - lane : q) < nq; q += Threads) {
+        if constexpr (!GroupRequests) {
+            emit(q, 1);
+        } else {
+            uint32_t word = q / 32;
+            const uint32_t heads = request_heads[word];
+            uint32_t following = heads & (0xfffffffeu << lane);
+            if constexpr (GlobalGroups) {
+                if (!heads) continue;
+                // A full word of singletons needs no boundary search.
+                if (heads == 0xffffffffu && (word + 1 == words || (request_heads[word + 1] & 1))) {
+                    emit(q, 1);
+                    continue;
+                }
+                // Only the last request starting in this word can cross its boundary.
+                const uint32_t last = word * 32 + 31 - __clz(heads);
+                uint32_t next = word + 1;
+                while (next < words && !request_heads[next]) {
+                    const uint32_t w = next + lane;
+                    const uint32_t mask = __ballot_sync(0xffffffffu, w < words && request_heads[w]);
+                    next += mask ? __ffs(mask) - 1 : 32;
+                }
+                const uint32_t end = next < words ? next * 32 + __ffs(request_heads[next]) - 1 : nq;
+                if (end - last > BlockQ) {
+                    emit_run(last, end - last, lane, 32);
+                    if (!following) continue;
+                }
+                if (heads & (1u << lane)) {
+                    const uint32_t count = (following ? word * 32 + __ffs(following) - 1 : end) - q;
+                    if (count <= BlockQ) emit(q, count);
+                    else emit_run(q, count, 0, 1);
+                }
+            } else {
+                if (!(heads & (1u << lane))) continue;
+                while (!following && ++word < words) following = request_heads[word];
+                const uint32_t end = following ? word * 32 + __ffs(following) - 1 : nq;
+                emit_run(q, end - q, 0, 1);
+            }
+        }
+    }
+    __syncthreads();
+    if constexpr (ParallelCost) {
+        for (uint32_t q = tid; q < nq; q += Threads) {
+            // In the singleton plan each cost unit is exactly one KV split.
+            if (single) prefix[q] = math::ceil_div(lengths[q], SplitKV);
+            else if (prefix[q]) write_cost(q, costs[q].q_span);
+        }
+        __syncthreads();
+    }
+    // Empty rows contribute zero, so one scan can retain Q-block positions.
+    // Scan each thread's consecutive rows in registers, then scan thread totals.
+    // Shared scratch bounds the register array; global scratch retains one row per thread.
+    constexpr uint32_t Items = ScratchRows ? math::ceil_div(ScratchRows, Threads) : 1;
+    uint64_t carried_cost = 0;
+    for (uint32_t base = 0; base < nq; base += Threads * Items) {
+        const uint32_t first = base + tid * Items;
+        uint64_t partial[Items], thread_cost = 0;
+        #pragma unroll
+        for (uint32_t i = 0; i < Items; ++i) {
+            if (first + i < nq) thread_cost += prefix[first + i];
+            partial[i] = thread_cost;
+        }
+        const uint64_t cost = paged_mqa_warp_prefix(thread_cost, lane);
+        if (lane == 31)
+            warp_cost[warp] = cost;
+        __syncthreads();
+        if (warp == 0) {
+            const uint64_t c = paged_mqa_warp_prefix<Warps>(lane < Warps ? warp_cost[lane] : 0, lane);
+            if (lane < Warps)
+                warp_cost[lane] = c;
+        }
+        __syncthreads();
+        const uint64_t before = carried_cost + (warp ? warp_cost[warp - 1] : 0) + cost - thread_cost;
+        #pragma unroll
+        for (uint32_t i = 0; i < Items; ++i)
+            if (first + i < nq) prefix[first + i] = before + partial[i];
+        carried_cost += warp_cost[Warps - 1];
+        __syncthreads();
+    }
+    const uint64_t total = carried_cost;
+    // Prefixes stay uint64; monotonic costs fit uint32 whenever total does.
+    const auto emit_boundaries = [&](auto cost_total) {
+        using Cost = decltype(cost_total);
+        const uint32_t workers = single ? SingleWorkers : NumWorkers;
+        const Cost quotient = cost_total / workers;
+        const uint32_t remainder = uint32_t(cost_total % workers);
+        for (uint32_t worker = threadIdx.x; worker <= workers; worker += blockDim.x) {
+            // The remainder product fits uint32 for practical worker counts.
+            const Cost fraction = NumWorkers <= UINT16_MAX && SingleWorkers <= UINT16_MAX
+                ? Cost(remainder * worker / workers)
+                : Cost(uint64_t(remainder) * worker / workers);
+            const Cost target = quotient * worker + fraction;
+            uint32_t lo = 0, hi = nq;
+            while (lo < hi) {
+                const uint32_t mid = lo + (hi - lo) / 2;
+                if (Cost(prefix[mid]) <= target)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            const Cost before = lo ? Cost(prefix[lo - 1]) : 0;
+            uint32_t split = 0;
+            if (single) {
+                split = uint32_t(target - before);
+            } else if (lo < nq) {
+                const uint32_t unit = MaxKVPack == 1 ? BlockQ : costs[lo].unit;
+                const Cost from_start = target - before, to_end = Cost(prefix[lo]) - target;
+                // Align a nearby request boundary by at most one split and
+                // half a worker's cost budget, preserving the existing schedule.
+                const Cost margin = min(Cost(unit), quotient / 2);
+                if (min(from_start, to_end) <= margin) {
+                    if (to_end < from_start) {
+                        const Cost boundary = Cost(prefix[lo]);
+                        do { lo += costs[lo].q_span; } while (lo < nq && Cost(prefix[lo]) <= boundary);
+                    }
+                } else {
+                    const Cost setup = costs[lo].q_span == 1 ? Cost(SingletonSetupSteps) * unit : 0;
+                    split = uint32_t((from_start > setup ? from_start - setup : 0) / unit);
+                }
+            }
+            metadata[(single ? NumWorkers : 0) + worker] = FP4VarlenCTAStart{lo, split};
+        }
+    };
+    if (total <= UINT32_MAX)
+        emit_boundaries(uint32_t(total));
+    else
+        emit_boundaries(total);
+    __syncthreads();
+}
+
+// Shared request traversal and two-Q-block dispatch for FP4 and FP8.
 template <uint32_t BlockQ, uint32_t SplitKV, uint32_t BlockKV, uint32_t WorkersPerCU,
-          uint32_t MaxResidentQBlocks = 2>
+          uint32_t MaxResidentQBlocks = 2, uint32_t QueriesPerWarp = 1, uint32_t MaxKVPack = BlockQ,
+          uint32_t WorkerStride = 1>
 struct FP4GroupedPagedScheduler {
     static_assert(MaxResidentQBlocks == 1 || MaxResidentQBlocks == 2);
     const FP4VarlenCTAStart* starts;
     const uint32_t* indices;
     const uint32_t* lengths;
     uint32_t nq;
-    template <typename RequestFn, typename SingleFn>
+    template <bool PairQBlocks = true, typename RequestFn, typename SingleFn>
     __device__ __forceinline__ void for_each_task(RequestFn&& on_request, SingleFn&& on_single) const {
         const uint32_t num_cus = gridDim.x / WorkersPerCU;
         const uint32_t slot = blockIdx.x / num_cus;
         // Offset each scheduling layer to spread sparse nonempty ranges
         // across CU positions while preserving the original cost mixing.
         const uint32_t worker = slot * num_cus + (blockIdx.x % num_cus + slot) % num_cus;
-        const FP4VarlenCTAStart first = starts[worker], last = starts[worker + 1];
+        const FP4VarlenCTAStart first = starts[worker * WorkerStride], last = starts[(worker + 1) * WorkerStride];
         constexpr uint32_t MathGroups = SplitKV / BlockKV;
+        constexpr bool GroupRequests = PairQBlocks || BlockQ > 1;
         for (uint32_t q = first.source_q; q <= last.source_q && q < nq;) {
             if (q == last.source_q && last.kv_split == 0) break;
             const uint32_t id = __ldg(indices + q);
             uint32_t run_end = q + 1;
-            while (run_end < nq && __ldg(indices + run_end) == id) ++run_end;
+            // Above (BlockQ - 1)^2 rows the first balanced block is always full.
+            // Unpaired execution consumes only that block.
+            constexpr uint32_t FullBlockRows = (BlockQ - 1) * (BlockQ - 1) + 1;
+            const uint32_t limit = PairQBlocks ? nq : q + min(nq - q, FullBlockRows);
+            uint32_t context = 0;
+            while (GroupRequests && run_end < limit && __ldg(indices + run_end) == id)
+                ++run_end;
             const uint32_t count = run_end - q;
             const uint32_t blocks = math::ceil_div(count, BlockQ);
-            // One or two Q blocks can split the run without dynamic division.
-            const uint32_t base = blocks <= 2 ? count >> (blocks - 1) : count / blocks;
+            const uint32_t base = PairQBlocks ? (blocks <= 2 ? count >> (blocks - 1) : count / blocks)
+                                              : paged_mqa_balanced_q_size(count, blocks);
             const uint32_t remainder = count - base * blocks;
             const uint32_t valid = base + (remainder != 0);
-            const uint32_t context = __ldg(lengths + run_end - 1);
-            // Match the split granularity used by fp4_varlen_metadata.
-            const uint32_t pack = fp4_varlen_full_window<BlockQ>(nq, valid) ? 4u : (valid <= BlockQ / 2 ? 2u : 1u);
+            uint32_t pack;
+            if constexpr (!PairQBlocks) {
+                // A suffix beginning at a balanced Q-block boundary has the
+                // same first block size, so no request-head lookup is needed.
+                run_end = q + valid;
+                context = __ldg(lengths + q);
+                #pragma unroll
+                for (uint32_t i = 1; i < BlockQ; ++i)
+                    if (i < valid) context = max(context, __ldg(lengths + q + i));
+                pack = paged_mqa_kv_pack<BlockQ, QueriesPerWarp, MaxKVPack>(valid);
+            } else {
+                context = __ldg(lengths + run_end - 1);
+                // Match the split granularity used by fp4_varlen_metadata.
+                pack = fp4_varlen_full_window<BlockQ>(nq, valid) ? 4u : (valid <= BlockQ / 2 ? 2u : 1u);
+            }
             const uint32_t begin = q == first.source_q ? first.kv_split * MathGroups * pack : 0;
             const uint32_t end = q == last.source_q ? last.kv_split * MathGroups * pack
                 : deep_gemm::math::ceil_div(context, BlockKV);
             if (begin < end) {
-                if (blocks > 1 || (BlockQ == 4 && valid == 3)) {
+                if constexpr (!PairQBlocks) {
+                    on_single(FP4VarlenQBlock{q, valid, context, q}, begin, end);
+                } else if (blocks > 1 || (BlockQ == 4 && valid == 3)) {
                     uint32_t source = q;
                     for (uint32_t block = 0; block < blocks; block += MaxResidentQBlocks) {
                         const uint32_t count0 = base + (block < remainder);
@@ -521,13 +716,17 @@ struct FP4GroupedPagedScheduler {
     }
 };
 
+template <uint32_t BQ, uint32_t Split, uint32_t BK, uint32_t Workers, uint32_t QueriesPerWarp = 1, uint32_t MaxKVPack = BQ, uint32_t WorkerStride = 1>
+using FP8GroupedPagedScheduler = FP4GroupedPagedScheduler<BQ, Split, BK, Workers, 1, QueriesPerWarp, MaxKVPack, WorkerStride>;
+
 template <uint32_t BlockKV, uint32_t MathGroups, uint32_t BlockQ> struct FP4SingleGroupScheduler {
-    const uint32_t current_q_idx, end_kv_idx, current_num_kv, step;
+    const uint32_t current_q_idx, end_kv_idx, current_num_kv, step, request_context;
     uint32_t current_kv_idx;
     __device__ __forceinline__ FP4SingleGroupScheduler(uint32_t q, uint32_t begin, uint32_t end, uint32_t context,
                                                        uint32_t pack)
         : current_q_idx(q), end_kv_idx(end), current_num_kv(math::ceil_div(context, BlockKV)), step(MathGroups * pack),
-          current_kv_idx(begin) {}
+          request_context(context), current_kv_idx(begin) {}
+    __device__ __forceinline__ uint32_t context_len(uint32_t) const { return request_context; }
     __device__ __forceinline__ uint32_t next_q(uint32_t q) const { return q + 1; }
     __device__ __forceinline__ bool exist_q_idx(uint32_t) const { return false; }
     __device__ __forceinline__ bool is_last_task(uint32_t, uint32_t kv) const { return kv >= end_kv_idx; }

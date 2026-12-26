@@ -241,7 +241,7 @@ static torch::Tensor mqa_logits_common(const torch::Tensor& q, const torch::Tens
 //   context_lens:   int32 [batch_size, next_n]
 //   block_table:    int32 [batch_size, max_block_len]
 //   schedule_meta:  opaque int32 metadata from `get_paged_mqa_logits_metadata`;
-//                   two columns, one row per CTA plus an end sentinel.
+//                   two columns, one row per logical worker plus an end sentinel.
 //   max_context_len: output capacity; caller guarantees every context_lens entry
 //                    is in [0, max_context_len]
 //   clean_logits:   whether to mask out-of-range logits with -inf (unsupported here, see below)
