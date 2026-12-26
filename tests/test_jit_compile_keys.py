@@ -469,6 +469,7 @@ int int8_checks() {
         prefer_tall_fp8_tile(1024, 7168, 6272, 39) ||
         prefer_tall_fp8_tile(1024, 7168, 4096, 39))
         throw std::runtime_error("Dense FP8 tall tile guard mismatch");
+    count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");
     const auto promoted = Runtime::generate_impl(args);
     if (promoted.find("Fp8ChannelwiseMainloop") == std::string::npos ||
         promoted.find("gemm_comm") != std::string::npos)

@@ -111,6 +111,7 @@ public:
         std::string type_info;
         bool prefetch_next = false;
         bool vector_store = false;
+        bool grouped_promotion = false;
     };
 
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace) {
@@ -147,7 +148,7 @@ public:
         return std::make_tuple(args.type_info, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, info.kernel_name, needs_fp8_promotion(args),
-                               args.prefetch_next, args.vector_store);
+                               args.prefetch_next, args.vector_store, args.grouped_promotion);
     }
 
     struct Components {
@@ -304,6 +305,8 @@ __global__ void {10}(
         if (std::is_same_v<Kernel, Components> && needs_fp8_promotion(args)) {
             source.header = "deep_gemm/impls/ppu0015_fp8_channelwise_mainloop.cuh";
             source.dispatch = "cutlass::gemm::Fp8ChannelwiseMainloop";
+            if (args.grouped_promotion)
+                source.dispatch_arguments = ", cutlass::gemm::Fp8Promotion<true, true, true>";
         }
         return generate_base_impl<Kernel>(args, source);
     }
@@ -874,6 +877,8 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         if constexpr (!std::is_same_v<Launch, std::nullptr_t>)
             return launch(args);
 
+        // Unroll four BK128 tiles per FP32 promotion without changing the reduction order.
+        args.grouped_promotion = tall_tile;
         // Require more than two waves to amortize next-tile scheduling.
         const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
         args.prefetch_next = allow_dense_opt && !fp8_dense_needs_promotion(k) &&
