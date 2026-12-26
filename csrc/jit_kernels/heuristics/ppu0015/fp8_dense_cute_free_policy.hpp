@@ -121,7 +121,11 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
             const int tail = (base->grid_x - 1) % capacity + 1;
             // The BN128 baseline (BM64) benefits through a 3/4-full tail.
             // With BN64, keep the higher residency above half a wave.
-            if (base->grid_x <= capacity || 4 * tail > (bm == 64 ? 3 : 2) * capacity) return base;
+            if (base->grid_x <= capacity) return base;
+            // For BM16 a 24 KiB two-warp CTA doubles residency from 5 to 10.
+            // Halving BN keeps the same 320 columns per CU per wave.
+            if (bm == 16 && 2 * tail > capacity) return pick(bm, 32, 128, 16, 16, 4);
+            if (4 * tail > (bm == 64 ? 3 : 2) * capacity) return base;
 
             const auto tile = deep_gemm_adaptive::select_tile_memory_bound(n, m, k, physical_sms, false, false);
             // Wider warps need a longer K loop to amortize pipeline startup.

@@ -521,6 +521,16 @@ int fp8_cute_free_checks() {
         single_wave(16, 39 * 32, 4352).value().block_k != 256 ||
         single_wave(16, 39 * 32, 4096, true).value().block_k != 256)
         throw std::runtime_error("FP8 CuteFree single-wave K depth mismatch");
+    // BM16 keeps the same column coverage with twice as many resident CTAs.
+    const int wave = 39 * 5 * 64;
+    auto narrow_warp = single_wave(16, 2 * wave, 7168);
+    if (!narrow_warp || narrow_warp->block_n != 32 || narrow_warp->warp_n != 16 ||
+        narrow_warp->num_stages != 4 || narrow_warp->smem_bytes != 24576 ||
+        single_wave(16, wave, 7168).value().block_n != 64 ||
+        single_wave(16, 2 * wave, 3968).value().block_n != 64 ||
+        single_wave(16, 2 * wave, 7168, true).value().block_n != 64 ||
+        single_wave(17, 2 * 39 * 4 * 64, 7168).value().block_n != 64)
+        throw std::runtime_error("FP8 CuteFree multi-wave BM16 dispatch mismatch");
     // A 32x64 CTA has four residents per CU. Keep full waves and
     // rebalance the first partial wave without changing K accumulation.
     const int capacity_n = 39 * 4 * 64;
