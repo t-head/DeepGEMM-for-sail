@@ -51,7 +51,7 @@ template <typename Element,
           int WARP_M, int WARP_N, int WARP_K, int STAGES,
           bool DenseS2Opt, bool OverlapPrologue, class BlockSync = DefaultBlockSync,
           bool UseCPrefetchPipeline = false, typename COutput = Element,
-          bool PrefetchCInPrologue = false>
+          bool PrefetchCInPrologue = false, typename ASource = Element const*>
 struct Mainloop {
   static_assert(!PrefetchCInPrologue || UseCPrefetchPipeline, "C prefill requires paired A/B stages");
   // ---- Constants derived from the MMA atom + tile config ----
@@ -132,7 +132,7 @@ struct Mainloop {
   // C state exists only in the independent-C specialization. The original
   // A/B parameters and every no-C pipeline operation remain unchanged.
   struct Params {
-    Element const* ptr_A;
+    ASource ptr_A;
     Element const* ptr_B;
     int M, N, K;
     int lda, ldb;

@@ -116,6 +116,8 @@ inline void register_apis(pybind11::module_& m) {
     m.def("_fp8_gemm_nt_reduce_scatter", &fp8_gemm_nt_reduce_scatter);
     m.def("_bf16_gemm_nt_reduce_scatter", &bf16_gemm_reduce_scatter<false>);
     m.def("_bf16_gemm_nn_reduce_scatter", &bf16_gemm_reduce_scatter<true>);
+    m.def("_bf16_gemm_nt_all_gather", &bf16_gemm_comm<false>);
+    m.def("_bf16_reduce_scatter_gemm_nn", &bf16_gemm_comm<true>);
     m.def("_gemm_comm_gemm_rs_config", &inspect_gemm_rs_config, py::arg("kind"), py::arg("m"), py::arg("n"),
           py::arg("k"), py::arg("world"), py::arg("configs") = std::nullopt);
     const auto register_recorded = [&](const char* name, auto kernel) {

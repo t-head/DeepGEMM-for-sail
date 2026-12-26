@@ -27,6 +27,11 @@ __all__ = [
     'fp8_all_gather_gemm_nt',
     'bf16_all_gather_gemm_nt',
     'bf16_all_gather_gemm_nn',
+    'GemmKVWorkspace',
+    'get_workspace_for_gemm_all_gather',
+    'bf16_gemm_nt_all_gather',
+    'get_workspace_for_reduce_scatter_gemm',
+    'bf16_reduce_scatter_gemm_nn',
 ]
 
 
@@ -93,9 +98,9 @@ class GemmReduceScatterWorkspace:
         self._ready()
 
     def _ready(self):
-        if self.handle is not None:
-            self.handle.barrier(channel=0)
+        # Finish local writes before any rank can reuse the peer buffers.
         torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.group)
 
     def reset_state(self):
         """Collectively reset epochs before 2**31 calls, outside Graph capture.
@@ -109,7 +114,6 @@ class GemmReduceScatterWorkspace:
             raise RuntimeError('reset_state requires the workspace device to be current')
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError('reset_state cannot run during Graph capture')
-        torch.cuda.synchronize(self.device)
         self._ready()
         for tensor in self._reset_tensors:
             tensor.zero_()
@@ -167,6 +171,65 @@ def bf16_gemm_nn_reduce_scatter(lhs, rhs, out, *, workspace):
     if not isinstance(workspace, GemmReduceScatterWorkspace):
         raise ValueError('workspace must be a GemmReduceScatterWorkspace')
     cpp._bf16_gemm_nn_reduce_scatter(lhs, rhs, out, workspace._context)
+
+
+class GemmKVWorkspace(GemmReduceScatterWorkspace):
+    """Double-buffered KV rows. Capacity is global rows by KV width."""
+
+    _ranges = ()
+    _ce_workspace = None
+
+    # Epochs and flags must remain mutable after an inference-only warm-up.
+    @torch.inference_mode(False)
+    def _init_communication(self, num_max_rows, num_max_cols):
+        # Each source sends whole 16-row MMA packets, even for a one-row shard.
+        super()._init_communication(max(num_max_rows, 16 * self.world), num_max_cols)
+        self._ranges = tuple(map(_tensor_span, (*self._views, self.peer_ptrs, self._completed,
+                                                 self._flag_peers, self._state)))
+
+    @torch.inference_mode(False)
+    def _get_ce_context(self):
+        if self._ce_workspace is None:
+            # The CE transport uses independent reader grants and fixed Graph addresses.
+            width = (self.num_max_cols + 63) // 64 * 64
+            self._ce_workspace = GemmAllGatherWorkspace(self.group, self.num_max_rows, width)
+            self._ce_workspace._storage.ranges.extend(self._ranges)
+            self._ranges = self._ce_workspace._storage.ranges
+        return self._ce_workspace._context
+
+    def reset_state(self):
+        super().reset_state()
+        if self._ce_workspace is not None:
+            self._ce_workspace.reset_state()
+
+
+def _shard_context(workspace, lhs, rhs, out):
+    if not isinstance(workspace, GemmKVWorkspace):
+        raise ValueError('workspace must be a GemmKVWorkspace')
+    if any(not isinstance(t, torch.Tensor) or t.ndim != 2 for t in (lhs, rhs, out)):
+        raise ValueError('GEMM operands must be matrices')
+    _validate_storage((lhs, rhs), out, workspace._ranges)
+    return workspace._context
+
+
+def get_workspace_for_gemm_all_gather(group, num_max_rows, num_max_cols):
+    """Allocate storage for the full gathered BF16 projection collectively."""
+    return GemmKVWorkspace(group, num_max_rows, num_max_cols)
+
+
+def bf16_gemm_nt_all_gather(lhs, rhs, out, *, workspace):
+    """Write AllGather(lhs[M/TP,K] @ rhs[N,K].T) to BF16 out[M,N] in rank order."""
+    cpp._bf16_gemm_nt_all_gather(lhs, rhs, out, _shard_context(workspace, lhs, rhs, out), workspace)
+
+
+def get_workspace_for_reduce_scatter_gemm(group, num_max_rows, k):
+    """Allocate storage for the full BF16 gradient [num_max_rows, k] collectively."""
+    return GemmKVWorkspace(group, num_max_rows, k)
+
+
+def bf16_reduce_scatter_gemm_nn(lhs, rhs, out, *, workspace):
+    """Write ReduceScatter(SUM, lhs[M,K]) @ rhs[K,N] to BF16 out[M/TP,N]."""
+    cpp._bf16_reduce_scatter_gemm_nn(lhs, rhs, out, _shard_context(workspace, lhs, rhs, out), workspace)
 
 
 def _tensor_span(tensor):

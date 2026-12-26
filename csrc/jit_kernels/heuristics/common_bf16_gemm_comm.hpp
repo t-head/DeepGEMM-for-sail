@@ -121,15 +121,16 @@ inline GemmCommTileConfig get_bf16_gemm_comm_tile(int m, int n, int k, bool b_n_
 
 // Compare against the final communication grid. A smaller dense tile can
 // fill idle CUs, but it must not turn a single wave into two.
-inline void adapt_bf16_nn_comm_wave(GemmCommTileConfig& config, int& warp_k, int m, int n, int k, int ag_rows = 0) {
+inline void adapt_bf16_comm_wave(GemmCommTileConfig& config, int& warp_k, int m, int n, int k,
+                                 bool b_n_major, int shard_rows = 0) {
     const int budget = get_num_sms();
     if (!deep_gemm_bf16_common::is_full_m890p(budget) || !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
         return;
-    const auto wave = deep_gemm_bf16_common::select_bf16_wave_tile(m, n, k, budget, false);
+    const auto wave = deep_gemm_bf16_common::select_bf16_wave_tile(m, n, k, budget, !b_n_major);
     if (!wave) return;
     const auto& [sms, bm, bn, bk, wm, wn, wk, stages] = *wave;
-    // AG must be able to start an entire tile from a single rank's rows.
-    if (ag_rows % bm) return;
+    // Input collectives need whole row tiles within each shard for CE transfers.
+    if (shard_rows % bm) return;
     const auto current = gemm_rs_tile_resources(config);
     const GemmRSTileResources candidate{{bm, bn, bk, wm, wn, stages},
         deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk)};
@@ -143,11 +144,12 @@ inline void adapt_bf16_nn_comm_wave(GemmCommTileConfig& config, int& warp_k, int
 }
 
 inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, std::optional<GemmCommTileConfig> configs,
-                                               bool b_n_major) {
+                                               bool b_n_major, int shard_rows = 0) {
     validate_gemm_rs_shape(m, n, k, world, false);
     const int budget = get_num_sms();
     int warp_k = 0;
-    auto config = configs ? *configs : get_bf16_gemm_comm_tile(m, n, k, b_n_major, warp_k, world > 1 ? m / world : 0, false);
+    auto config = configs ? *configs : get_bf16_gemm_comm_tile(
+        m, n, k, b_n_major, warp_k, world > 1 ? m / world : shard_rows, false);
     auto &[sms, bm, bn, bk, wm, wn, stages, smem] = config;
     validate_bf16_gemm_rs_config(config, b_n_major, false);
     if (warp_k == 0)
@@ -677,7 +679,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
         }
     }
     if (b_n_major && !owner_tail)
-        adapt_bf16_nn_comm_wave(config, warp_k, m, n, k);
+        adapt_bf16_comm_wave(config, warp_k, m, n, k, b_n_major);
     return finish();
 }
 
@@ -737,6 +739,221 @@ inline Bf16GemmRSKernelConfig get_bf16_gemm_rs_kernel_config(
     return {launch, shared_packets, input_overlap,
             memory_policy.b_cache_policy, compact_partial ? 16 : wm,
             single_tile, split_owner_shards};
+}
+
+struct Bf16GemmCommConfig {
+    Bf16GemmRSConfig tile;
+    int shared_packets = 0;
+    int ce_rows = 0;
+    bool sum_in_registers = false;
+};
+
+// One row tile has no successor to overlap. Trade K parallelism for
+// more warps moving packets, subject to the operand layout.
+inline bool adapt_bf16_single_wave(Bf16GemmRSConfig& tile, int m, int n, int k, bool nn) {
+    auto& [config, wk] = tile;
+    auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    const int warps = bm / wm * (bn / wn) * (bk / wk);
+    if (m != bm || ceil_div(n, bn) > sms || wm % 32 || wm <= wn || warps >= deep_gemm_adaptive::WE_PER_CU)
+        return false;
+    if (wk == bk && bk >= 256 && stages <= 3 && k >= 2 * bk) {
+        bk /= 2;
+        wk = bk;
+        stages = 4;
+        wm /= 2;
+        smem = deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk);
+    } else if (!nn && bk == 2 * wk && wn % 32 == 0) {
+        wk = bk;
+        wm /= 2;
+        wn /= 2;
+    }
+    return true;
+}
+
+inline void adapt_bf16_comm_n_grid(GemmCommTileConfig& config, int m, int n, int k, bool b_n_major, int max_grid) {
+    auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    const int original = bn;
+    adapt_gemm_rs_n_grid(config, m, n, max_grid, false, bf16_comm_n_filter(b_n_major), max_grid, !b_n_major);
+    if (bn != original) {
+        sms = get_num_sms();
+        smem = deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk);
+    }
+}
+
+inline Bf16GemmCommConfig get_bf16_reduce_scatter_gemm_nn_config(
+        const Bf16GemmRSConfig& dense, int m, int n, int k, int world) {
+    Bf16GemmCommConfig plan{dense};
+    auto& [config, wk] = plan.tile;
+    auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    adapt_bf16_comm_wave(config, wk, m, n, k, /*b_n_major=*/true, world > 2 ? m : 0);
+    if (adapt_bf16_single_wave(plan.tile, m, n, k, true) || wk != bk) return plan;
+
+    const int budget = get_num_sms();
+    const int columns = ceil_div(n, bn);
+    // A short K loop leaves little work to hide reduction. Let two blocks share a CU's memory.
+    if (k <= 4 * bk && m >= 4 * bm && wm >= wn && int64_t(ceil_div(m, bm)) * columns > sms) {
+        const int rows = bm / wm * wn;
+        const auto bytes = deep_gemm_bf16_common::get_smem_config(2, k, rows, bn, bk);
+        if (m % rows == 0 && GemmRSSmemBudget{}.fits(bytes, 2)) {
+            bm = rows;
+            wm = wn;
+            stages = 2;
+            smem = bytes;
+        }
+    }
+    const int64_t tiles = int64_t(ceil_div(m, bm)) * columns;
+    const int64_t row_bytes = int64_t(k) * sizeof(at::BFloat16);
+    const int64_t tile_bytes = bm * row_bytes, shard_bytes = m * row_bytes;
+    constexpr int min_chunk = 512 * 1024, min_shard = 8 * 1024 * 1024;
+    // Group complete tiles so a narrow projection can still amortize a CE transfer.
+    const int chunk_tiles = int(ceil_div<int64_t>(min_chunk, tile_bytes));
+    const bool can_stream = m >= 4 * bm && sms >= 2 && columns <= std::min(32, sms) && chunk_tiles <= 4;
+    const int stripes = world == 2 ? 4 : columns;
+    const bool uniform = (int64_t(bm) * k / 256) % stripes == 0;
+    // Direct exchange has only K/16 flag slots. With fewer producers, CE pays off sooner.
+    const int producers = std::min<int64_t>(tiles, sms);
+    const bool enough_traffic = (world - 1) * shard_bytes * producers >=
+        2LL * min_shard * std::min(producers, k / 16);
+    if (world > 2 && can_stream && m % bm == 0 && columns <= bm &&
+        ((uniform && tile_bytes >= min_chunk) || enough_traffic)) {
+        // Publish a large first tile sooner on short shards.
+        plan.ce_rows = tile_bytes >= 2 * min_chunk && shard_bytes <= 2 * min_shard
+            ? bm : std::max(2, chunk_tiles) * bm;
+        // At most double the stripes without triggering the kernel's lookahead reduction.
+        if (plan.ce_rows == bm) {
+            const int max_columns = std::min({2 * columns, 32, bm, budget / 2});
+            const int max_grid = std::min((m / bm) * max_columns, stages * budget);
+            adapt_bf16_comm_n_grid(config, m, n, k, /*b_n_major=*/true, max_grid);
+        }
+        return plan;
+    }
+    if (n % bn) return plan;
+
+    // Retain the dense N/K tiles and warp grid. Fit both A streams and B
+    // in shared memory, keeping at least three stages to overlap their loads.
+    if (world == 2 && m % 16 == 0 && sms >= 2 && shard_bytes >= min_shard &&
+        columns >= 2 && columns <= 4 && stages >= 3) {
+        const int capacity = gemm_comm_smem_capacity() / (bk * sizeof(at::BFloat16));
+        const int levels = std::clamp(capacity / (2 * bm + bn), 3, stages);
+        const int row_warps = bm / wm;
+        const int warp_m = std::min(wm, (capacity / levels - bn) / (2 * row_warps * 16) * 16);
+        const int rows = row_warps * warp_m;
+        // A tall warp repeats more A loads and adds than its N reuse can hide.
+        if (warp_m <= wn && 2 * rows * row_bytes >= min_chunk && ceil_div(m, rows) * columns > 2 * sms) {
+            bm = rows;
+            wm = warp_m;
+            stages = levels;
+            smem = deep_gemm_bf16_common::get_smem_config(stages, k, 2 * bm, bn, bk);
+            plan.ce_rows = 2 * bm;
+            plan.sum_in_registers = true;
+            return plan;
+        }
+    }
+
+    // Dedicated reducers need enough complete transfers to cover their startup.
+    const int chunk_rows = chunk_tiles * bm;
+    if (world == 2 && can_stream && uniform && m % 16 == 0 && tiles > 2 * sms &&
+        m / chunk_rows >= min_shard / min_chunk) {
+        plan.ce_rows = chunk_rows;
+        return plan;
+    }
+
+    // Direct transfers share the GEMM grid. Give short reductions more warps.
+    const int warps = bm / wm * (bn / wn);
+    if (wm * 2 != wn || 2 * warps > deep_gemm_adaptive::MAX_WARPS_PER_BLOCK) return plan;
+    if (tiles <= sms && m % bm == 0 && warps <= deep_gemm_adaptive::WE_PER_CU) {
+        wn /= 2;
+    } else if (2 * tiles > 3 * budget && tiles <= 2 * budget && m % (2 * bm) == 0) {
+        // Merging a sparse second wave would leave too few blocks to move the shard.
+        const auto merged = deep_gemm_bf16_common::get_smem_config(stages, k, 2 * bm, bn, bk);
+        if (GemmRSSmemBudget{}.fits_warps(merged, 1, wn, wm, 2 * warps)) {
+            bm *= 2;
+            std::swap(wm, wn);
+            smem = merged;
+        }
+    }
+    return plan;
+}
+
+inline Bf16GemmCommConfig get_bf16_gemm_nt_all_gather_config(
+        const Bf16GemmRSConfig& dense, int m, int n, int k, int world) {
+    Bf16GemmCommConfig plan{dense};
+    auto& [config, wk] = plan.tile;
+    auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    if (adapt_bf16_single_wave(plan.tile, m, n, k, false) || wk != bk) return plan;
+    const int budget = get_num_sms();
+    const auto size = [&](int depth) { return deep_gemm_bf16_common::get_smem_config(depth, k, bm, bn, bk); };
+
+    const int64_t capacity = gemm_comm_smem_capacity();
+    const bool single_wave = int64_t(ceil_div(m, bm)) * ceil_div(n, bn) <= sms;
+    // Balance the input panels of a single direct wave when K can cover a pipeline per rank.
+    const int slots = budget / ceil_div(m, 128);
+    const bool fit_tail = m % bm && n % bn == 0;
+    if (single_wave && !fit_tail && bk == 128 && slots && m % 128 == 0 && k >= 4 * world * bk) {
+        const int cols = std::max(128, align(ceil_div(n, slots), 16));
+        const int warp_n = cols % 32 == 0 ? 32 : 48;
+        const int levels = std::min(4, int(capacity / (2 * (128 + cols) * bk)));
+        if (cols % warp_n == 0 && 128 + cols < bm + bn && 128 * cols <= bm * bn && levels >= 3) {
+            const auto input = deep_gemm_bf16_common::get_smem_config(levels, k, 128, cols, bk);
+            return {{{budget, 128, cols, bk, warp_n == 32 ? 64 : 32, warp_n, levels, input}, wk}};
+        }
+    }
+    // A 2x4 warp grid can stage a wider tile if its successor can drain all peer sends.
+    const int compact = 512 / world;
+    if (world > 2 && m >= compact) {
+        for (int cols = 256; cols >= compact; cols -= 64) {
+            if (n % cols) continue;
+            const int columns = n / cols;
+            // Allow two sends per K step when there is a full wave per rank.
+            const int64_t successors = int64_t(ceil_div(m, 128) - 1) * columns;
+            const int burst = successors >= world * budget ? 2 : 1;
+            const bool wide = cols > compact && successors >= budget &&
+                burst * ceil_div(k, 64) >= (cols / 16) * (world - 1);
+            const int64_t tiles = int64_t(ceil_div(m, compact)) * columns;
+            if (!wide && (cols > 128 || tiles <= budget || (cols > compact && tiles < 2 * budget))) continue;
+            const int rows = wide ? 128 : compact, depth = wide ? 64 : 128;
+            // Extra padded work only pays off with at least two waves of successor tiles.
+            const int64_t work = int64_t(ceil_div(m, rows)) * columns;
+            if (single_wave && work - columns < 2 * budget &&
+                ceil_div<int64_t>(work, budget) * rows * cols > bm * bn) break;
+            const int packets = (rows / 2) * (cols / 4) / 256;
+            const int levels = std::min(4, int((capacity - 2 * rows * cols) / (2 * (rows + cols) * depth)));
+            if (levels < 2 || ceil_div(k, depth) < packets) continue;
+            const auto input = deep_gemm_bf16_common::get_smem_config(levels, k, rows, cols, depth);
+            return {{{budget, rows, cols, depth, rows / 2, cols / 4, levels, input}, depth}, packets};
+        }
+    }
+
+    adapt_bf16_comm_n_grid(config, m, n, k, /*b_n_major=*/false, budget);
+    adapt_bf16_comm_wave(config, wk, m, n, k, /*b_n_major=*/false);
+    if (n % bn) return plan;
+    const auto fit_rows = [&](int row_tiles) {
+        const int row_warps = bm / wm;
+        wm = align(ceil_div(m, row_tiles * row_warps), 16);
+        bm = wm * row_warps;
+        smem = size(stages);
+    };
+    const int row_tiles = ceil_div(m, bm), columns = n / bn, waves = ceil_div(row_tiles * columns, sms);
+    if (m % bm && waves == 1) {
+        fit_rows(row_tiles);
+        return plan;
+    }
+    const int output_warps = (bm / wm) * (bn / wn);
+    if (wm == wn && wn % 64 == 0 && bm % (2 * wm) == 0 &&
+        deep_gemm_adaptive::tile_spill_ok(2 * wm, wn / 2, output_warps)) {
+        wm *= 2;
+        wn /= 2;
+    }
+    // Use idle slots in the last TP2 wave to give more senders a successor
+    // K loop. Keep the warp count and never add another wave.
+    if (world == 2 && m >= bm && waves > 1 && ceil_div(k, bk) >= wm * wn / 256) {
+        fit_rows(waves * sms / columns);
+        const int packets = get_gemm_rs_preferred_shared_packets(config);
+        // Keep three input stages when available, even if fewer packets fit.
+        adapt_gemm_rs_stages(config, 3, 1, int64_t(packets) * output_warps * 32 * 16, size);
+        plan.shared_packets = std::min(packets, get_bf16_gemm_rs_packet_capacity(config, capacity));
+    }
+    return plan;
 }
 
 inline auto get_bf16_gemm_ag_native_config(int m, int n, int k, std::optional<GemmCommTileConfig> configs,
@@ -1325,7 +1542,7 @@ inline Bf16GemmAGConfig select_bf16_gemm_ag_config(int m, int n, int k, int worl
     if (bounded_shard && (bounded_grid || !ce_available))
         select_bf16_ag_resident(plan, m, n, k, world);
     if (b_n_major && plan.route == Bf16GemmAGRoute::CopyEngine)
-        adapt_bf16_nn_comm_wave(plan.selected.first, plan.selected.second, m, n, k, rows);
+        adapt_bf16_comm_wave(plan.selected.first, plan.selected.second, m, n, k, b_n_major, rows);
     return plan;
 }
 

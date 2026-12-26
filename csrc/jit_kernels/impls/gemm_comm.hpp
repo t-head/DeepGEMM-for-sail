@@ -338,6 +338,8 @@ struct GemmCommContext {
     Cache configs;
 };
 
+class GemmAGTransport;
+
 struct GemmRSContext : GemmCommContext<GemmRSConfigCache> {
     GemmRSContext(int device, int rank, int world, int64_t max_rows, int64_t max_cols,
                   std::optional<torch::Tensor> buffer, std::optional<torch::Tensor> state)
@@ -355,6 +357,8 @@ struct GemmRSContext : GemmCommContext<GemmRSConfigCache> {
 
     const int64_t max_cols;
     const torch::Tensor buffer, state;
+    GemmCommConfigCache<Bf16GemmCommConfig, bool> shard_configs;
+    std::shared_ptr<GemmAGTransport> rs_transport;
 };
 
 class GemmAGEpochRuntime final : public LaunchRuntime<GemmAGEpochRuntime> {

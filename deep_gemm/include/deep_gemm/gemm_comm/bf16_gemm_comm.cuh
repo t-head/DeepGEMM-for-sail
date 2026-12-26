@@ -501,15 +501,6 @@ struct Bf16GemmCommMainloop : public Mainloop<Element, G2SAtomA, G2SAtomB, S2RAt
 #endif
 
 namespace deep_gemm::gemm_comm {
-// Shared host/device launch payload; dimensions and contiguous strides are
-// already part of the fused runtime's compile key and generated definitions.
-struct Bf16GemmRSParams {
-    const void *ptr_A;
-    const void *ptr_B;
-    void *ptr_D;
-    void *workspace;
-};
-
 struct AgGemmParams {
     const void *input;
     const void *weight;
@@ -694,44 +685,6 @@ using Bf16PacketAtom = typename cutlass::gemm::config::GetAiuMmaInst<cutlass::ar
 struct Bf16PacketMma {
     CUTLASS_DEVICE auto get_slice(int) const {
         return cute::make_tiled_mma(cute::MMA_Atom<Bf16PacketAtom>{}).get_slice(0);
-    }
-};
-#endif
-
-#if __HGGC_ARCH__ == 150
-// Expose the native warp rectangle through the common packet reducer view.
-template <int WM, int WN, int WarpsN> struct Bf16RectangleMma {
-    struct Coordinates {
-        int row, col;
-        CUTLASS_DEVICE auto operator()(int value) const {
-            const int packet = value / 8;
-            return cute::make_coord(row + packet / (WN / 16) * 16, col + packet % (WN / 16) * 16);
-        }
-    };
-    struct Slice {
-        int warp;
-        template <class Tensor> CUTLASS_DEVICE auto partition_C(Tensor const&) const {
-            return Coordinates{warp / WarpsN * WM, warp % WarpsN * WN};
-        }
-    };
-    CUTLASS_DEVICE auto get_slice(int thread) const { return Slice{thread / 32}; }
-};
-
-struct Bf16NoSend {
-    CUTLASS_DEVICE void progress() const {}
-    CUTLASS_DEVICE void flush() const {}
-};
-
-template <bool DrainInput> struct Bf16RSBlockSync : GemmRSBlockSync {
-    static __device__ __forceinline__ void join_input_stage() {
-        if constexpr (DrainInput) {
-            // The AIU wait remains at the call site. Drain input loads while
-            // allowing the previous tile's remote output stores to progress.
-            __ppu_wait_vldcnt(0);
-            __ppu_wait_sldcnt(0);
-            __ppu_wait_tsmcnt(0);
-        }
-        sync();
     }
 };
 #endif

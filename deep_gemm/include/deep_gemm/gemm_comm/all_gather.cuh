@@ -7,7 +7,6 @@
 #include <cutlass/numeric_conversion.h>
 #include <cute/numeric/numeric_types.hpp>
 #include <cute/tensor.hpp>
-#include <hggc_stdint.h>
 #include <type_traits>
 #include <cute/arch/copy_ppu.hpp>
 #endif
@@ -1565,8 +1564,8 @@ struct InlineQuantContext : Context<AG, M, K, World, Rank, AG::Channelwise ? 1 :
 
 template <class AG, int Threads>
 using ContextFor =
-    std::conditional_t<AG::Quantize, InlineQuantContext<AG, AG::M, AG::K, AG::World, AG::Rank, Threads>,
-                       std::conditional_t<AG::CopyEngine, CeContext<AG, AG::M, AG::K, AG::World, AG::Rank, AG::Groups>,
+    cute::conditional_t<AG::Quantize, InlineQuantContext<AG, AG::M, AG::K, AG::World, AG::Rank, Threads>,
+                        cute::conditional_t<AG::CopyEngine, CeContext<AG, AG::M, AG::K, AG::World, AG::Rank, AG::Groups>,
                                           Context<AG, AG::M, AG::K, AG::World, AG::Rank, AG::Groups>>>;
 
 template <class Stage> __device__ __forceinline__ void stage_native(gemm_comm::Fp8GemmAGStageParams p) {

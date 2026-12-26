@@ -157,7 +157,8 @@ public:
     }
 
     static std::string bf16_gemm_comm_mma_reuse_flag(const std::string& name) {
-        const bool use_reuse = name == "ppu0015_bf16_gemm_rs" || name == "ppu0015_dma_all_gather_gemm_unmasked" ||
+        const bool use_reuse = name == "ppu0015_bf16_gemm_rs" || name == "ppu0015_bf16_gemm_nt_all_gather" ||
+            name == "ppu0015_bf16_reduce_scatter_gemm_nn" || name == "ppu0015_dma_all_gather_gemm_unmasked" ||
             name == "ppu0015_dma_all_gather_gemm" || name == "ppu0015_resident_serial_all_gather_gemm";
         return get_ppu_arch() == AC_PPU0015 && use_reuse ? "-ppu-pref-mma-reuse=true" : "";
     }

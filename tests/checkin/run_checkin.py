@@ -66,6 +66,10 @@ SCRIPT_SUITES = {
         f'-m torch.distributed.run --standalone --nproc-per-node={tp} tests/test_gemm_comm.py --smoke'
         for tp in (1, 2, 4, 8)
     ],
+    'ZW-M890P-GemmKV': [
+        f'-m torch.distributed.run --standalone --nproc-per-node={tp} tests/test_gemm_kv.py'
+        for tp in (1, 2, 4, 8)
+    ],
 }
 _worker_context = threading.local()
 
@@ -93,19 +97,22 @@ def gemm_rs_smoke_cases(world, num_sms=None):
     return cases
 
 
+KV_OPS = ('GemmAllGather', 'ReduceScatterGemm')
+
+
 def gemm_comm_world(spec):
-    if not spec.startswith(('GemmReduceScatter,', 'AllGatherGemm,')):
+    if spec.partition(',')[0] not in ('GemmReduceScatter', 'AllGatherGemm', *KV_OPS):
         return None
     match = re.search(r'(?:^|,)\s*tp:\s*(1|2|4|8)\s*(?:,|$)', spec)
     if match is None or (match[1] == '1' and spec.startswith('AllGatherGemm,')):
-        raise ValueError('GEMM communication requires tp:2, 4 or 8 (also tp:1 for ReduceScatter)')
+        raise ValueError('GEMM communication requires tp:1, 2, 4 or 8 (AllGatherGemm requires tp:2, 4 or 8)')
     return int(match[1])
 
 
 def compile_cases(cases):
     expanded = []
     for spec in cases:
-        if spec.startswith('AllGatherGemm,'):
+        if spec.partition(',')[0] in ('AllGatherGemm', *KV_OPS):
             continue  # Needs distributed compilation with live peer mappings.
         world = gemm_comm_world(spec)
         if world is None:
@@ -342,20 +349,24 @@ def execute(cases, workers, log_dir, timeout, phase='all', runner=run_case):
             local_cases.append(spec)
             continue
         op = spec.split(',', 1)[0]
-        if op == 'AllGatherGemm':
+        if op in ('AllGatherGemm', *KV_OPS):
             spec = re.sub(r',\s*rank:\s*\d+\s*(?=,|$)', '', spec)
         collectives.setdefault((op, world), []).append(spec)
 
     def run_collectives(stage):
         for (op, world), specs in collectives.items():
             ag = op == 'AllGatherGemm'
-            if stage == 'compile' and not ag:
+            if stage == 'compile' and op == 'GemmReduceScatter':
                 continue  # RS can precompile each rank in the worker pool.
             name = f'gemm-ag-tp{world}-{stage}' if ag else f'gemm-rs-tp{world}'
+            if op in KV_OPS:
+                name = f'{op}-tp{world}-{stage}'
             path = Path(log_dir).resolve() / f'{name}.list'
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('\n'.join(dict.fromkeys(specs)) + '\n')
             script = 'test_all_gather_gemm.py' if ag else 'test_gemm_comm.py'
+            if op in KV_OPS:
+                script = 'test_gemm_kv.py'
             command = (f'-m torch.distributed.run --standalone --nproc-per-node={world} '
                        f'tests/{script} --caselist {shlex.quote(str(path))}')
             if ag:
@@ -471,9 +482,12 @@ def main(argv=None):
     if args.suite in SCRIPT_SUITES and args.suite not in SUITES:
         gemm_rs = args.suite == 'ZW-M890P-GemmRS'
         gemm_ag = args.suite == 'ZW-M890P-GemmAG'
-        if args.phase == 'compile' and not (gemm_rs or gemm_ag):
+        gemm_kv = args.suite == 'ZW-M890P-GemmKV'
+        if args.phase == 'compile' and not (gemm_rs or gemm_ag or gemm_kv):
             parser.error('Script suites run compilation and correctness together; use --phase all or run')
         cases = SCRIPT_SUITES[args.suite]
+        if gemm_kv and args.phase == 'compile':
+            cases = [spec + ' --compile-only' for spec in cases]
         if gemm_ag and args.phase == 'compile':
             cases = [spec.replace('--smoke', '--smoke --compile-only').replace('gemm_ag_tp', 'gemm_ag_compile_tp')
                      for spec in cases]
@@ -487,7 +501,7 @@ def main(argv=None):
         if gemm_rs and args.phase in ('all', 'compile'):
             warmup = [spec for tp in (2, 4, 8) for spec in gemm_rs_smoke_cases(tp)]
             results = execute(warmup, args.compile_workers, args.log_dir.resolve(), args.timeout, 'compile')
-        if (gemm_ag or args.phase != 'compile') and not any(result.error for result in results):
+        if (gemm_ag or gemm_kv or args.phase != 'compile') and not any(result.error for result in results):
             results.extend(execute_scripts(cases, args.log_dir.resolve(), args.timeout))
         write_report(results, args.output_xml)
         return int(any(result.error for result in results))
