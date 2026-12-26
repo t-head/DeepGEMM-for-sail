@@ -1,12 +1,10 @@
 #pragma once
 
-#include <type_traits>
 #include <deep_gemm/common/api_builtin.cuh>
 #include <cute/arch/copy.hpp>
 #include <cutlass/arch/barrier.h>
 #include <deep_gemm/tix/ld_st.cuh>
 #include <deep_gemm/tix/utils.cuh>
-#include <deep_gemm/common/exception.cuh>
 #include <deep_gemm/impls/mqa_logits_utils.cuh>
 #include <deep_gemm/scheduler/paged_mqa_logits_scheduler.cuh>
 
@@ -47,7 +45,7 @@ template <typename ElementQK, typename ElementAcc, typename ElementLogits, typen
           uint32_t kHeadDim, uint32_t PAGE_KV, uint32_t SPLIT_KV, uint32_t BLOCK_KV, uint32_t WARP_KV,
           uint32_t kNumQStages, uint32_t kNumKVStages,
           bool SPLIT_MBLOCK, uint32_t kScaleMode = deep_gemm::kScaleModeWeights, bool kGrouped = false, typename TableOffset = uint32_t,
-          bool TuneWindows = false, uint32_t PrefetchMaxQSpan = 0>
+          bool TuneWindows = false, uint32_t PrefetchMaxQSpan = 0, bool PairedPages = false, bool UnrollKV = false>
 class PPU0015_PagedMqaLogitsFP4 {
 public:
     static_assert(cute::is_same_v<ElementLogits, __ppu_bfloat16>, "FP4 paged MQA requires BF16 output");
@@ -136,9 +134,11 @@ public:
 
     // Packed K bytes precede page-local scales. P128 shares one 8704-byte
     // page between the two 64-row math groups; P64 copies each 4352-byte page.
-    static constexpr bool kShortTile = kDirectGroupedWeights && SPLIT_MBLOCK && BLOCK_KV == 64 && WARP_KV == 64 &&
-        (PAGE_KV == 64 || PAGE_KV == 128) && (SPLIT_KV == PAGE_KV || SPLIT_KV == 128);
-    static constexpr bool kCombinedPageCopy = kShortTile && SPLIT_KV == 128 && (PAGE_KV == 128 || kNumKVStages == 4);
+    static constexpr bool kShortTile = (kDirectGroupedWeights || PairedPages ||
+        (kGrouped && kNumHeads == 32 && PAGE_KV == 64 && SPLIT_KV == PAGE_KV)) && SPLIT_MBLOCK &&
+        BLOCK_KV == 64 && WARP_KV == 64 && (PAGE_KV == 64 || PAGE_KV == 128);
+    static constexpr bool kCombinedPageCopy = kShortTile && (SPLIT_KV == 128 || SPLIT_KV == PAGE_KV) &&
+        (PAGE_KV == 128 || kNumKVStages == 4);
     static constexpr bool kCombinedP128PageCopy = kCombinedPageCopy && PAGE_KV == 128;
     static constexpr int kRawPageBytes = (kCombinedP128PageCopy ? PAGE_KV : BLOCK_M) * (BLOCK_K + sizeof(uint32_t));
     static constexpr int kRawCopyRows = kRawPageBytes / BLOCK_K;
@@ -209,8 +209,7 @@ public:
         Copy_Atom<UniversalCopy<WeightCopyAtomType>, ElementWeights>{},
         Layout<Shape<Shape<_4, Int<WarpOnN>>, _1>, Stride<Stride<_1, _4>, _1>>{}, Layout<Shape<_2, _1>>{}));
 
-    static_assert(kNumQStages <= 2 && (kNumKVStages >= 3 ||
-                  (kNumKVStages == 2 && kShortTile)), "invalid pipeline stages");
+    static_assert(kNumQStages <= 2 && kNumKVStages >= 3, "invalid pipeline stages");
 
     // Kernel level shared memory storage
     struct SplitPages {
@@ -328,6 +327,10 @@ public:
                                  deep_gemm::FP4VarlenQBlock second = {}) {
         constexpr uint32_t kFixedQSpan = QSpan::value;
         constexpr bool kReuseRequest = ReuseKV::value;
+        // A full page64 tile consumes one KV page per warp group without
+        // remapping lanes or sharing a KV window with another Q block.
+        constexpr bool kPagePair64 = PairedPages && kNumQStages == 2;
+        constexpr bool kFullTile = kPagePair64 && !kReuseRequest && kFixedQSpan == kNextN;
         constexpr bool kTensorHeadReduction = kGrouped && SPLIT_MBLOCK;
         constexpr bool kPreloadNextM = kTensorHeadReduction && !kDirectGroupedWeights;
         constexpr uint32_t kRequestValid0 = Valid0::value, kRequestValid1 = Valid1::value;
@@ -339,12 +342,14 @@ public:
         // The short P128 pipelines share a page and finish every step
         // together, including the last read before the next task overwrites Q.
         constexpr bool kIndependentFullQGroups = kGrouped && kNumHeads == 32 &&
-            kFixedQSpan == kNextN && !kReuseRequest && !WarpInterleaving && !kCombinedP128PageCopy;
+            (kFixedQSpan == kNextN || (kPagePair64 && kFixedQSpan == 1)) &&
+            !kReuseRequest && !WarpInterleaving && !kCombinedP128PageCopy;
         // A singleton uses pairs of Q-axis warps for the two M halves. This
-        // needs two KV chunks per step. A two-slot pipeline must finish
-        // reading both before it stages the next pair.
+        // needs two KV chunks per step.
         constexpr bool FoldSingleQ = kGrouped && !kReuseRequest && kFixedQSpan == 1 &&
             kNextN == 4 && kNumHeads == 32 && WARP_M == 64 && SPLIT_MBLOCK;
+        // A singleton on the short path always uses the first descriptor.
+        constexpr bool kShortSingleton = kPagePair64 && FoldSingleQ && !UnrollKV;
         constexpr int StorageQSpan = FoldSingleQ ? 2 : kFixedQSpan;
         static_assert(!kReuseRequest || !WarpInterleaving);
 #if __HGGC_ARCH__ == 100
@@ -522,7 +527,7 @@ public:
             if constexpr (kGrouped) return scheduler.next_q(q);
             else return q + 1;
         };
-        DG_STATIC_ASSERT(SPLIT_KV % BLOCK_KV == 0, "Unaligned SPLIT_KV");
+        static_assert(SPLIT_KV % BLOCK_KV == 0, "Unaligned SPLIT_KV");
 
         constexpr int elem_weights = WARP_N / 4;
         alignas(4) ElementLogits weights[elem_weights];
@@ -571,7 +576,7 @@ public:
             const uint32_t q_idx = uint32_t(q_key);
             auto q_offset = (kGrouped ? group_desc(q_idx).source_q : q_idx * kNextN) * kNumHeads;
             if constexpr (kGrouped) {
-                const uint32_t rows = group_desc(q_idx).valid_q * kNumHeads;
+                const uint32_t rows = (kShortSingleton ? 1 : group_desc(q_idx).valid_q) * kNumHeads;
                 gmem_tiled_copy_B.desc_.dim_h = rows;
                 gmem_tiled_copy_SFB.desc_.dim_w = rows;
                 gmem_tiled_copy_weight.desc_.dim_w = rows;
@@ -638,15 +643,15 @@ public:
                 params.block_table + table_row * params.block_table_stride;
             const uint32_t q_span = kGrouped ? issued_q_span : WarpOnN;
             const uint32_t kv_slot = warp_group_idx;
-            const uint32_t packed_write_stage = kGrouped && !kReuseRequest
+            const uint32_t packed_write_stage = kGrouped && !kReuseRequest && !kFullTile
                 ? smem_pipe_write_kv * request_pack + (warp_n_idx >> issued_q_shift) : smem_pipe_write_kv;
-            int issue_warp = kGrouped && !kReuseRequest ?
+            int issue_warp = kGrouped && !kReuseRequest && !kFullTile ?
                 local_warp_idx & (q_span * WarpOnM - 1) : local_warp_idx;
             auto target_k = gmem_thr_copy_A.partition_D(sA_full(_, _, _, kv_slot));
             auto target_sf = gmem_thr_copy_SFA.partition_D(sSFA_full(_, _, _, kv_slot));
             if constexpr (kCombinedPageCopy) {
                 const uint32_t token = kv_idx * BLOCK_KV;
-                const uint32_t physical_page = __ldg(block_table + token / PAGE_KV);
+                const uint32_t physical_page = __ldg((kShortSingleton ? request_table : block_table) + token / PAGE_KV);
                 if (issue_warp == 0 && lane_idx == 0 && (!kCombinedP128PageCopy || warp_group_idx == 0)) {
                     auto* dst = shared_storage.smem_k.data() +
                         (packed_write_stage + (kCombinedP128PageCopy ? 0 : kv_slot * kNumKVStages)) * kRawPageBytes;
@@ -724,6 +729,10 @@ public:
             }
         };
 
+        // A full second Q tile has a fixed lane mapping. On the single-stage
+        // Page64 path keep its fragment in registers while the tail uses smem.
+        constexpr bool kCacheSecondQ = kReuseRequest && kNumQStages == 1 && kRequestValid1 == kNextN;
+        auto second_q = make_fragment_like(tCrB_copy_view);
         // Load Q from smem to vreg + read weights
         auto load_q_s2r = [&]() {
             const uint32_t q_lane = kReuseRequest ? request_q_lane : (FoldSingleQ ? 0 : (kGrouped ? warp_n_idx & (output_q_span_cached - 1) : warp_n_idx));
@@ -732,7 +741,12 @@ public:
             auto sf_copy = smem_tiled_copy_SFB.get_slice(q_lane * 32 + lane_idx);
             auto sf_source = sf_copy.partition_S(sSFBTrans);
             const uint32_t source_q = kGrouped ? (kStaticRequest ? request_source_q : group_desc(q_idx).source_q) : 0;
-            copy(smem_tiled_copy_B, q_source(_, _, _, smem_pipe_read_q), tCrB_copy_view);
+            if constexpr (kCacheSecondQ) {
+                if (smem_pipe_read_q) copy(second_q, tCrB_copy_view);
+                else copy(smem_tiled_copy_B, q_source(_, _, _, 0), tCrB_copy_view);
+            } else {
+                copy(smem_tiled_copy_B, q_source(_, _, _, smem_pipe_read_q), tCrB_copy_view);
+            }
             if constexpr (kGrouped) {
                 if (smem_pipe_read_q == 0) {
                     // Unused selectors in the last Q lane can point beyond the scale tile.
@@ -983,7 +997,8 @@ public:
             }
         };
 
-        constexpr bool kWideReduction = kDirectGroupedWeights || kNumHeads == 64;
+        constexpr bool kWideReduction = kDirectGroupedWeights || kNumHeads == 64 || kFullTile ||
+            (kPagePair64 && UnrollKV && kReuseRequest && !kRequestValid1);
         // Outside the multi-window pipeline, let adjacent lanes store both
         // columns. The vector reduction needs the original XOR-2 lane pairing.
         constexpr bool kColumnFirst = kTensorHeadReduction && !TuneWindows;
@@ -991,13 +1006,14 @@ public:
             if constexpr (kTensorHeadReduction) {
                 using HeadMma = PPU0015_16x8x16_BF16BF16BF16BF16_TN;
                 uint32_t lo = 0, hi = 0;
-                // H64 and single-stage H32 convert all head fragments before
+                // Wide reductions convert all head fragments before
                 // the first MMA. Keep the same BF16 accumulation order.
                 constexpr int kTransforms = kWideReduction ? 4 * size<2>(accum) : 4;
                 uint32_t scores[kTransforms];
                 if constexpr (kWideReduction) {
                     deep_gemm::cvt_accum_to_bf16x2_buf<kTransforms>(accum, m, scores);
-                    __ppu_sched_bound();
+                    // Let the compiler overlap conversions and independent K loads on full tiles.
+                    if constexpr (!kFullTile) __ppu_sched_bound();
                 }
                 for_each(make_int_sequence<size<2>(accum)>{}, [&](auto n) {
                     if constexpr (!kWideReduction) {
@@ -1096,7 +1112,19 @@ public:
         };
         // A request window keeps two Q blocks resident while its KV is streamed once.
         if constexpr (kReuseRequest) {
-            for (uint32_t q = only_q; q < last_q; ++q) load_q_g2s(q);
+            if constexpr (kCacheSecondQ) {
+                load_q_g2s(1);
+                cp_async_fence();
+                cp_async_wait<0>();
+                __syncthreads();
+                auto q_copy = smem_tiled_copy_B.get_thread_slice(local_warp_idx * 32);
+                auto src = q_copy.partition_S(make_mix_tensor_like(sB));
+                copy(smem_tiled_copy_B, src(_, _, _, 0), second_q);
+                __syncthreads();
+                load_q_g2s(0);
+            } else {
+                for (uint32_t q = only_q; q < last_q; ++q) load_q_g2s(q);
+            }
         }
         if constexpr (kReuseRequest) {
             issue_request_kv(kv_begin, 0);
@@ -1114,7 +1142,7 @@ public:
         // Fixed two-tile windows can read the output row's own length.
         // Keep the distributed lookup for a three-row trailing tile, whose
         // spare warp changes rows as it consumes the cluster.
-        constexpr bool kDirectLength = TuneWindows && kStaticRequest &&
+        constexpr bool kDirectLength = (TuneWindows || kCacheSecondQ) && kStaticRequest &&
             kRequestValid1 != 0 && kRequestValid1 != 3;
         uint32_t warp_context_lens = 0;
         if constexpr (kReuseRequest && kNumHeads == 32 && !kDirectLength) {
@@ -1162,7 +1190,8 @@ public:
                 if constexpr (!kReuseRequest)
                     output_context_cached = min(output_context_cached, first.context_len);
             }
-            if constexpr (kNumQStages > 1 && !kReuseRequest) {
+            // A folded singleton has no next Q and already waits for both KV slots.
+            if constexpr (kNumQStages > 1 && !kReuseRequest && !(kPagePair64 && FoldSingleQ)) {
                 if (scheduler.exist_q_idx(next_q_idx(q_idx))) {
                     load_q_g2s(next_q_idx(q_idx));
                 }
@@ -1311,7 +1340,7 @@ public:
                 // Both math groups share this page. AIU waits precede the
                 // ready barrier; recycling follows the final operand read.
                 __ppu_barrier_sync(6, MaxThreadsPerBlock, 0);
-            } else if constexpr ((kReuseRequest && kNumQStages == 2) || kIndependentFullQGroups) {
+            } else if constexpr ((kReuseRequest && (PairedPages || kNumQStages == 2)) || kIndependentFullQGroups) {
                 // Barrier IDs 6 and above are assigned per KV warp group.
                 constexpr uint32_t kFirstKvGroupBarrier = 6;
                 // Reuse ready waits explicitly for KV and recycle follows the last MMA.
@@ -1325,7 +1354,7 @@ public:
             // Static counts unroll common request shapes; the same traversal
             // also handles arbitrary run lengths through runtime counts.
             auto for_each_index = [&](auto count, auto body) {
-                if constexpr (std::is_integral_v<decltype(count)>) {
+                if constexpr (!cute::is_static_v<decltype(count)>) {
                     for (uint32_t i = 0; i < uint32_t(count); ++i) body(i);
                 } else {
                     for_each(make_int_sequence<decltype(count)::value>{}, body);
@@ -1340,7 +1369,7 @@ public:
                 if constexpr (PrefetchMaxQSpan != 0 && !(kLinearSlots && kRequestValid1 == 4 && kRequestValid0 == 2))
                     prefetch_pages(cluster, Int<4>{});
                 auto process_q_block = [&](auto qi, auto valid_count, auto blocks) {
-                    constexpr bool StaticCount = !std::is_integral_v<decltype(valid_count)>;
+                    constexpr bool StaticCount = cute::is_static_v<decltype(valid_count)>;
                     constexpr uint32_t StaticValid = [&]() {
                         if constexpr (StaticCount) return uint32_t(decltype(valid_count)::value);
                         else return 0u;
@@ -1400,7 +1429,7 @@ public:
                             if (uint32_t(qi) + 1 == uint32_t(blocks)) {
                                 request_kv_sync();
                                 auto free_count = [&]() {
-                                    if constexpr (StaticCount && !std::is_integral_v<decltype(step_index)>) {
+                                    if constexpr (StaticCount && cute::is_static_v<decltype(step_index)>) {
                                         constexpr uint32_t Step = decltype(step_index)::value;
                                         return Int<(kNextN == 4 && StaticValid == 3 ? (Step == 2 ? 2 : 1)
                                             : kNextN / StaticSpan)>{};
@@ -1488,6 +1517,13 @@ public:
         if (!scheduler.is_last_task(q_idx, kv_idx_base)) {
             mainloop(cute::true_type{});
         }
+        if constexpr (UnrollKV && kPagePair64 && (kFullTile || FoldSingleQ)) {
+            // A folded singleton consumes two slots per step. Unroll one full rotation.
+            constexpr int Steps = Stages / (kNextN / StorageQSpan);
+            while (kv_idx_base + (Steps - 1) * kNumMathWarpGroups * request_pack < kv_end) {
+                for_each(make_int_sequence<Steps>{}, [&](auto) { mainloop(cute::false_type{}); });
+            }
+        }
         while (!scheduler.is_last_task(q_idx, kv_idx_base)) {
             mainloop(cute::false_type{});
             if constexpr (kPagePair) {
@@ -1511,10 +1547,10 @@ template <typename Q, typename Acc, typename Out, typename W, uint32_t BQ, uint3
           uint32_t D, uint32_t Page, uint32_t Split, uint32_t BK, uint32_t WK,
           uint32_t SQ, uint32_t SK, bool SplitM, uint32_t Scale,
           uint32_t WorkersPerCU, typename TableOffset = uint32_t,
-          bool TuneWindows = false, uint32_t PrefetchMaxQSpan = 0>
+          bool TuneWindows = false, uint32_t PrefetchMaxQSpan = 0, bool PairedPages = false, bool UnrollKV = false, bool CacheSecondQ = false>
 class PPU0015_GroupedPagedMqaLogitsFP4 {
     using Kernel = PPU0015_PagedMqaLogitsFP4<Q, Acc, Out, W, BQ, H, D,
-        Page, Split, BK, WK, SQ, SK, SplitM, Scale, true, TableOffset, TuneWindows, PrefetchMaxQSpan>;
+        Page, Split, BK, WK, SQ, SK, SplitM, Scale, true, TableOffset, TuneWindows, PrefetchMaxQSpan, PairedPages, UnrollKV>;
     static_assert(!TuneWindows || (H == 32 && Page == 128 && BQ == 4 && SQ == 2 && SK == 4));
     static_assert(PrefetchMaxQSpan == 0 ||
                   (H == 32 && Page == 128 && BQ == 4 && Split == Page && BK == 64 &&
@@ -1525,7 +1561,7 @@ public:
     static constexpr int MaxThreadsPerBlock = Kernel::MaxThreadsPerBlock;
     static constexpr int MinBlocksPerMultiprocessor = WorkersPerCU;
     CUTLASS_DEVICE void operator()(Params const& p, char* smem) {
-        deep_gemm::FP4GroupedPagedScheduler<BQ, Split, BK, WorkersPerCU, SQ> scheduler{
+        deep_gemm::FP4GroupedPagedScheduler<BQ, Split, BK, WorkersPerCU, SQ, PairedPages, CacheSecondQ> scheduler{
             reinterpret_cast<const deep_gemm::FP4VarlenCTAStart*>(p.schedule_meta),
             p.indices, p.context_lens, p.batch_size};
         Kernel op;
@@ -1554,8 +1590,14 @@ public:
                 const uint32_t blocks = count1 ? 2 : 1;
                 auto run_request = [&](auto valid0, auto valid1) {
                     if constexpr (SQ == 1) {
-                        // The single-stage scheduler only supplies one Q block.
                         static_assert(BQ == 4 && H == 32);
+                        if constexpr (CacheSecondQ) {
+                            if (count1) {
+                                op.run_task(p, smem, 0, begin, end, 2, Int<BQ>{}, cute::true_type{},
+                                            Int<1>{}, Int<BQ>{}, first, second);
+                                return;
+                            }
+                        }
                         run_single(first, begin, end);
                     } else if constexpr (decltype(valid0)::value == 3 &&
                                          ((TuneWindows && (PrefetchMaxQSpan != 0 || decltype(valid1)::value == 3)) ||

@@ -49,6 +49,11 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Fixed
 
+- M890P H32 MXFP4 grouped decode with 64-token pages reuses KV across
+  consecutive Q blocks. On 39 CUs the schedule now has 235 rows for up to
+  four queries and 313 rows for larger inputs. Regenerate
+  metadata and recapture graphs after upgrading.
+
 - Dense BF16 GEMM respects lazy negative inputs, rejects lazy negative
   outputs and tracks writes to the output for PyTorch autograd.
 

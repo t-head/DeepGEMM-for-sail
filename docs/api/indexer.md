@@ -152,12 +152,20 @@ with `indices=None`. FP8 and INT8 H32/H64 accept optional IDs and always schedul
 Metadata is opaque; do not construct or modify its internal format.
 
 On M890, metadata generated with MXFP4 DSA indices schedules consecutive
-request runs together. The returned int32 tensor has shape
-`[num_sms * tb_per_cu + 1, 2]` with a single schedule and an end sentinel.
-On 39 CUs, H32 uses six CTAs per CU on page64 and on page128 with
-power-of-two query counts from 32 through 4096. All other H32 plans
-use five. H64 uses three. The largest grouped MXFP4 schedule is therefore
-235 rows on 39 CUs, within an `8 * num_sms + 1` allocation (313 rows).
+request runs together. Metadata is an int32 tensor with two columns.
+On 39 CUs, H32 page64 returns 235 rows for up to four queries. For larger
+inputs, one scan builds five- and six-CTA schedules in 313 rows, fitting
+the existing `8 * num_sms + 1` buffer. Page64 estimates work from the
+query count and the table width capped at the output range. When the table
+covers that range, resizing the KV pool alone cannot change the schedule.
+For shorter tables and large workloads, the scorer still favors two shared
+Q stages if the pool covers less than half of the logical table entries.
+Long streams on the six-CTA grid can keep a full Q block in registers and
+reuse KV for one additional row in the same request.
+
+H32 page128 uses six CTAs per CU for
+power-of-two query counts from 32 through 4096 and five otherwise.
+H64 uses three. Single schedules have `num_sms * tb_per_cu + 1` rows.
 For a reusable buffer, copy and pass only the slice matching the returned
 shape. Regenerate metadata when query counts, request groups or lengths
 change, and recapture graphs after upgrading. The page table and cache
@@ -804,6 +812,12 @@ The UT fields describe flattened query rows and their request grouping:
 - `distribution` contains one base context per request, using the first
   query's length. A UT without `context_lens` expands base+j for query j of
   that request. When both fields exist, `context_lens` takes precedence.
+- Grouped MXFP4 dumps include `pool_pages` and `block_table_cols`. These
+  optional fields restore the visible KV pool size and logical table width
+  for replay. Older dumps allocate pages per request and use the
+  longest live context for the table width. Replay generates new page IDs
+  and can reuse pages across requests. It does not reproduce physical page
+  placement or cache locality.
 
 Replay accepts dense consecutive request runs.
 The compute API also supports arbitrary labels and nonconsecutive occurrences;
