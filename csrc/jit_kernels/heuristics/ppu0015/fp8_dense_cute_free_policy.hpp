@@ -102,13 +102,20 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
             return tail_safe ? pick(bm, 64, 128, (bm == 64) ? 32 : 16, 32, 3, false) : std::nullopt;
         }
 
-        // Narrow-N long-K: keep BN=32 and budget the K depth for one wave.
+        // Narrow-N long-K: size the N tile and K depth for one wave.
         if (!restricted_sm && n <= 3072 && k >= 4096 && (k % 256) == 0) {
             const int wm = (bm == 64) ? 32 : 16;
             const int s_hi = (bm <= 32) ? 5 : 4;
             // With at most one CTA per CU, trade spare SMEM for fewer K iterations.
-            if (!tail_safe && n % 16 == 0 && k % 512 == 0 && cf_ceil_div(n, 32) <= physical_sms)
-                return pick(bm, 32, 512, wm, 16, s_hi);
+            if (!tail_safe && n % 16 == 0 && k % 512 == 0) {
+                if (cf_ceil_div(n, 32) <= physical_sms)
+                    return pick(bm, 32, 512, wm, 16, s_hi);
+                // Round N up to whole warp columns so one CTA covers each CU's share.
+                if (k >= 5120 && cf_ceil_div(n, 64) <= physical_sms) {
+                    const int bn = cf_ceil_div(cf_ceil_div(n, physical_sms), 16) * 16;
+                    return pick(bm, bn, 512, wm, 16, s_hi);
+                }
+            }
             if (auto c = try_1wave(32, 256, wm, 16, s_hi)) return c;
             if (bm == 64) { if (auto c = try_1wave(32, 256, 32, 16, 3)) return c; }
         }

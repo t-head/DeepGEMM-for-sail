@@ -541,7 +541,7 @@ int fp8_cute_free_checks() {
         !deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(193, 257, 4096, 8, 39, 39))
         throw std::runtime_error("FP8 CuteFree tail-safe/in-scope policy rejected valid shape");
     auto narrow = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 1792, 5120, 39, 39);
-    if (!narrow || narrow->block_n != 32 || narrow->block_k != 256 || narrow->num_stages != 5 || !narrow->nonpersistent)
+    if (!narrow || narrow->block_n != 48 || narrow->block_k != 512 || narrow->num_stages != 5 || !narrow->nonpersistent)
         throw std::runtime_error("FP8 CuteFree narrow-N long-K dispatch mismatch");
     auto single_wave = [](int m, int n, int k, bool safe = false) {
         return deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(m, n, k, 39, 39, safe);
@@ -550,6 +550,10 @@ int fp8_cute_free_checks() {
     if (!one || one->block_k != 512 || one->num_stages != 5 || one->smem_bytes != 163840 ||
         !wide_m || wide_m->block_k != 512 || wide_m->num_stages != 4 || wide_m->smem_bytes != 196608 ||
         single_wave(16, 39 * 32 + 16, 4096).value().block_k != 256 ||
+        single_wave(16, 39 * 48, 6144).value().block_n != 48 ||
+        single_wave(32, 39 * 48 + 16, 6144).value().block_n != 64 ||
+        single_wave(64, 39 * 64, 7168).value().smem_bytes != 262144 ||
+        single_wave(32, 39 * 64 + 16, 6144).value().block_k != 256 ||
         single_wave(16, 39 * 32, 4352).value().block_k != 256 ||
         single_wave(16, 39 * 32, 4096, true).value().block_k != 256)
         throw std::runtime_error("FP8 CuteFree single-wave K depth mismatch");
