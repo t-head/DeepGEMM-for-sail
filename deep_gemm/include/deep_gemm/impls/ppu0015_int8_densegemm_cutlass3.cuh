@@ -856,10 +856,10 @@ public:
     constexpr uint32_t L = 1;
     static_assert(!VectorStore || PrefetchNext, "Vector store requires the dense prefetch path");
     static_assert(!PrefetchNext || WarpOnK == 1, "K reduction reuses the A/B storage");
-    bool active = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
+    bool active = PrefetchNext && deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
     bool first = true;
     int phase = 0;
-    while (active) {
+    while (PrefetchNext ? active : deep_scheduler.fetch_next_work(m_block_idx, n_block_idx)) {
 
       auto m_coord = m_block_idx;
       auto n_coord = n_block_idx;
@@ -957,8 +957,6 @@ public:
           (char*)&shared_storage.tensors.epilogue
         );
       }
-      if constexpr (!PrefetchNext)
-        active = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
     } // Scheduler work fetch loop
   }
 };
