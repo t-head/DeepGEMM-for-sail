@@ -679,7 +679,8 @@ inline std::optional<DenseTile> fp8_dense_compute_tile(int m, int n, int k, int 
 // Limit adaptive search to shallow grids where a 256-column CTA leaves
 // a partial wave or a short second wave. Keep LUT and environment overrides.
 inline std::optional<DenseTile> fp8_dense_wave_fit(int m, int n, int k, DenseTile base, int& warp_k) {
-    if (m <= 64 || m > 1024 || n % 16 || k % 128 || k < (m <= 160 ? 4096 : 1536))
+    const bool short_decode = m <= 128 && k >= 3 * 256 && k < 2048;
+    if (m <= 64 || m > 1024 || n % 16 || k % 128 || (!short_decode && k < (m <= 160 ? 4096 : 1536)))
         return std::nullopt;
     auto& [num_sms, bm, bn, base_bk, base_wm, base_wn, depth, storage] = base;
     const bool partial_wave = n > 128 * num_sms && n <= 192 * num_sms;
@@ -687,6 +688,19 @@ inline std::optional<DenseTile> fp8_dense_wave_fit(int m, int n, int k, DenseTil
     if (std::getenv("DG_INT8_ADAPTIVE") ||
         deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal))
         return std::nullopt;
+
+    // Fit one row of BF16-derived tiles in a wave. Keep 16-column warp
+    // groups paired. With no M padding saved, require two pipeline passes.
+    if (short_decode) {
+        if (!partial_wave || bm != 128 || bn != 128 || base_bk != 128 || depth != 4)
+            return std::nullopt;
+        auto tile = get_adaptive_configs_int8(m, n, k, num_sms);
+        const auto& [sms, tm, tn, tk, wm, wn, stages, smem] = tile;
+        const int min_steps = tm == bm ? 2 * stages : (4 * tm <= 3 * bm ? 3 : 4);
+        if (tm < m || tn % 32 || ceil_div(n, tn) > num_sms || k % tk || k < min_steps * tk)
+            return std::nullopt;
+        return tile;
+    }
 
     // Use a more balanced eight-warp tile for better A/B reuse. Avoid
     // a second wave when halving BN or rounding up the M grid.

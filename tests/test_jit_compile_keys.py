@@ -389,6 +389,21 @@ int int8_checks() {
          deep_gemm_int8::fp8_dense_wave_fit(167, 2560, 4096, wide, warp_k) || warp_k != 0))
         throw std::runtime_error("FP8 dense single-wave pipeline guard changed");
     ++count;
+    const deep_gemm_int8::DenseTile decode_base{39, 128, 128, 128, 32, 64, 4, {131072, 128, 0}};
+    auto short_decode = [&](int m, int n, int k) {
+        return deep_gemm_int8::fp8_dense_wave_fit(m, n, k, decode_base, warp_k);
+    };
+    const auto compact_decode = short_decode(96, 7168, 768);
+    const auto full_decode = short_decode(128, 7168, 1536);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? (compact_decode || full_decode) :
+        (!compact_decode || std::get<1>(*compact_decode) != 96 || std::get<2>(*compact_decode) != 192 ||
+         !full_decode || std::get<3>(*full_decode) != 256 || short_decode(97, 7168, 768) ||
+         short_decode(64, 7168, 1536) || short_decode(129, 7168, 1536) || short_decode(96, 4992, 1536) ||
+         short_decode(96, 7504, 1536) || short_decode(96, 7168, 1152) || short_decode(96, 7168, 2048) ||
+         short_decode(80, 5504, 1536) || short_decode(80, 6656, 1536) ||
+         short_decode(128, 7168, 1280) || !short_decode(112, 7168, 1024) || warp_k != 0))
+        throw std::runtime_error("Short FP8 decode wave guard mismatch");
+    ++count;
     auto trim = [&](int m, int bm, int k = 4096) {
         deep_gemm_int8::DenseTile base{39, bm, 256, 128, bm / 4, 64, 4, {0, 128, 0}};
         return deep_gemm_int8::fp8_dense_wave_fit(m, 9216, k, base, warp_k);
