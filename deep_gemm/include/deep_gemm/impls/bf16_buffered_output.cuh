@@ -225,9 +225,9 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
         float acc[4][4][8] = {};
         Loop<64>::run_buffered(q, smem, warp, warp / 4, warp % 4, m, n, acc,
             ar, br, ready, ready, next, next_m, next_n);
-        // The loop proves every root row valid. Keep W11d's qualified checked
-        // epilogue; only the three-stage plan removes those predicates.
-        write<64, !kDouble>(p, smem, warp, lane, m, n, acc, c);
+        // The loop bound proves all 256 rows valid for either stage count.
+        // Column predicates and the separate partial-row loop are unchanged.
+        write<64, false>(p, smem, warp, lane, m, n, acc, c);
         valid = next; ready = next; m = next_m; n = next_n;
       }
       if (valid) {
