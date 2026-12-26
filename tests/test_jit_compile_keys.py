@@ -27,11 +27,32 @@ CPP_SOURCE = r'''
 #include "jit_kernels/impls/ppu0015/fp8_gemm_segmented.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_dense_cute_free_runtime.hpp"
 
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
 using namespace deep_gemm;
+
+struct ScopedEnvVar {
+    const char* name;
+    bool had_value;
+    std::string old_value;
+    ScopedEnvVar(const char* n, const char* value) : name(n), had_value(false) {
+        if (const char* current = std::getenv(n)) {
+            had_value = true;
+            old_value = current;
+        }
+        setenv(n, value, 1);
+    }
+    ~ScopedEnvVar() {
+        if (had_value)
+            setenv(name, old_value.c_str(), 1);
+        else
+            unsetenv(name);
+    }
+};
 
 template <typename Runtime, typename Change>
 int check_change(const typename Runtime::Args& base, Change change,
@@ -450,6 +471,8 @@ int fp8_cute_free_checks() {
 
     // Verify policy host-side boundaries, clamped-stage 1-wave budgeting, tail-safe odd-N fallback,
     // and restricted-SM persistent fallback.
+    {
+        ScopedEnvVar opt_out("DG_FP8_CUTE_FREE_MED_M", "0");
     if (deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(0, 4608, 5120, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 5120, 39, 0) ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 192, 39, 39) ||
@@ -480,6 +503,46 @@ int fp8_cute_free_checks() {
         !restricted_wide || restricted_wide->nonpersistent ||
         !full_sm || !full_sm->nonpersistent || full_sm->b_cache_policy != 3)
         throw std::runtime_error("FP8 CuteFree restricted/full-SM dispatch mismatch");
+    }
+
+    {
+        ScopedEnvVar opt_in("DG_FP8_CUTE_FREE_MED_M", "1");
+        const auto check_tile = [](int m, int n, int k, int num_sms, int physical_sms,
+                                   int bm, int bn, int wn, bool nonpersistent = true) {
+            auto cfg = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(
+                m, n, k, num_sms, physical_sms);
+            if (!cfg || cfg->block_m != bm || cfg->block_n != bn || cfg->warp_n != wn ||
+                cfg->nonpersistent != nonpersistent)
+                throw std::runtime_error("FP8 CuteFree opt-in extended-M tile mismatch");
+        };
+
+        // BN=128 ladder, including the M=96/97 boundary and M=128/BN=128 WN32 tile.
+        check_tile(97, 4096, 1280, 39, 39, 128, 128, 32);
+        check_tile(96, 4608, 5120, 39, 39, 96, 128, 32);
+        check_tile(97, 4608, 5120, 39, 39, 128, 128, 32);
+
+        // BN=144 ladder across the M=96/97 boundary.
+        check_tile(96, 5184, 5120, 39, 39, 96, 144, 48);
+        check_tile(97, 5184, 5120, 39, 39, 128, 144, 48);
+
+        // BN=160 ladder across the M=96/97 boundary.
+        check_tile(96, 5120, 5120, 39, 39, 96, 160, 32);
+        check_tile(97, 5120, 5120, 39, 39, 128, 160, 32);
+
+        // SM utilization floor/ceiling acceptance and rejection.
+        if (deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(128, 1280, 5120, 39, 39))
+            throw std::runtime_error("FP8 CuteFree opt-in accepted underutilized tile");
+        check_tile(128, 2560, 5120, 39, 39, 128, 128, 32);
+        check_tile(128, 4992, 5120, 39, 39, 128, 128, 32);
+        if (deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(128, 6400, 5120, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(256, 4608, 5120, 39, 39))
+            throw std::runtime_error("FP8 CuteFree opt-in accepted oversized tile");
+
+        // Restricted-SM persistent-scheduling gate across BN=128/144/160.
+        check_tile(97, 4608, 5120, 6, 39, 128, 128, 32, false);
+        check_tile(97, 5184, 5120, 6, 39, 128, 144, 48, false);
+        check_tile(97, 5120, 5120, 6, 39, 128, 160, 32, false);
+    }
     return count + 1;
 }
 
