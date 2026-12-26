@@ -102,6 +102,15 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
             return tail_safe ? pick(bm, 64, 128, (bm == 64) ? 32 : 16, 32, 3, false) : std::nullopt;
         }
 
+        // Cover each CU's columns with one CTA. The five-warp case needs
+        // at least four passes through the six-stage pipeline.
+        if (bm == 16 && !restricted_sm && !tail_safe && n % 16 == 0 && k >= 5120 && k % 512 == 0 &&
+            n > 64LL * physical_sms && n <= 96LL * physical_sms) {
+            const int bn = n <= 80LL * physical_sms ? 80 : 96;
+            if (bn == 96 || k >= 4 * 6 * 256)
+                return pick(16, bn, 256, 16, 16, 6);
+        }
+
         // Narrow-N long-K: size the N tile and K depth for one wave.
         if (!restricted_sm && n <= 3072 && k >= 4096 && (k % 256) == 0) {
             const int wm = (bm == 64) ? 32 : 16;
