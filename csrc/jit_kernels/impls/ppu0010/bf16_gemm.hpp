@@ -2453,12 +2453,18 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
     else if (d.scalar_type() == torch::kFloat)
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs, nullptr, layout);
     else {
+        // Below four full tile rows, amortize startup over two full waves
+        // and require a partially filled last row above 75% and a complete prefetch ring.
+        const bool partial_short_ring = m > 512 && m < 1024 && m % 256 > 192 &&
+            k < 2048 && (k % (3 * 64) == 0 || k % (4 * 64) == 0) &&
+            1LL * (m / 256) * (n / 256) >= 2 * 39;
         if (layout.nt() && buffered_output_shape_stages(m, n, k) &&
             // A complete ring can prefetch across output tiles even
             // when the reduction extends past the row count on P2.
             (buffered_output_automatic(m, n, k) ||
-             (k > m && buffered_output_grid(m, n) &&
-              (k < 2048 ? k % (3 * 64) == 0 : k <= 8192 && k % 256 == 0 && n >= k) &&
+             (k > m &&
+              (partial_short_ring || (buffered_output_grid(m, n) &&
+               (k < 2048 ? k % (3 * 64) == 0 : k <= 8192 && k % 256 == 0 && n >= k))) &&
               std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0)) &&
             bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
         bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs, nullptr, layout);
