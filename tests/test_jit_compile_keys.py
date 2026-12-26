@@ -557,6 +557,13 @@ int fp8_cute_free_checks() {
         single_wave(16, 39 * 32, 4352).value().block_k != 256 ||
         single_wave(16, 39 * 32, 4096, true).value().block_k != 256)
         throw std::runtime_error("FP8 CuteFree single-wave K depth mismatch");
+    if (single_wave(49, 39 * 32 + 16, 5120).value().warp_m != 16 ||
+        single_wave(64, 39 * 48, 6144).value().warp_m != 16 ||
+        single_wave(64, 39 * 32, 5120).value().warp_m != 32 ||
+        single_wave(64, 39 * 48 + 16, 6144).value().warp_m != 32 ||
+        single_wave(64, 39 * 48, 4608).value().warp_m != 32 ||
+        single_wave(64, 39 * 48, 6144, true).value().warp_m != 32)
+        throw std::runtime_error("FP8 CuteFree single-wave warp height mismatch");
     // BM16 keeps the same column coverage with twice as many resident CTAs.
     const int wave = 39 * 5 * 64;
     auto narrow_warp = single_wave(16, 2 * wave, 7168);

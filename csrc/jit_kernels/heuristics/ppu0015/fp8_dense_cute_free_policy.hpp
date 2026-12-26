@@ -113,7 +113,10 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
                 // Round N up to whole warp columns so one CTA covers each CU's share.
                 if (k >= 5120 && cf_ceil_div(n, 64) <= physical_sms) {
                     const int bn = cf_ceil_div(cf_ceil_div(n, physical_sms), 16) * 16;
-                    return pick(bm, bn, 512, wm, 16, s_hi);
+                    // A single resident 64x48 CTA can use four warp rows.
+                    // Each of its twelve warps accumulates one 16x16 fragment.
+                    const int warp_m = (bm == 64 && bn == 48) ? 16 : wm;
+                    return pick(bm, bn, 512, warp_m, 16, s_hi);
                 }
             }
             if (auto c = try_1wave(32, 256, wm, 16, s_hi)) return c;
