@@ -1391,18 +1391,29 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         }
                     }
                     // Keep the three-stage input footprint and 4x4 warp grid.
-                    // A 2:1 tile does 10% less MMA work per wave. Choose its
-                    // lower-padding orientation only if it costs no extra wave.
+                    // A 2:1 tile does 10% less MMA work per CTA. With a non-overlapping
+                    // prologue, allow a little more scheduling work if both total and
+                    // wave-padded MMA drop by at least 1/40. Bound each operand's
+                    // panel reads separately so a cheap grid cannot hide poor reuse.
                     if (k > m && std::min(bm, bn) == 256 && std::max(bm, bn) == 320) {
                         const auto blocks = [&](int h, int w) {
                             return ceil_div<int64_t>(m, h) * ceil_div<int64_t>(n, w);
                         };
                         const auto tall = blocks(384, 192);
                         const auto wide = blocks(192, 384);
-                        if (ceil_div<int64_t>(std::min(tall, wide), num_sms) <=
-                            ceil_div<int64_t>(blocks(bm, bn), num_sms)) {
-                            bm = tall <= wide ? 384 : 192;
-                            bn = tall <= wide ? 192 : 384;
+                        const auto new_m = tall <= wide ? 384 : 192;
+                        const auto new_n = tall <= wide ? 192 : 384;
+                        const auto before = blocks(bm, bn), after = std::min(tall, wide);
+                        const auto waves = ceil_div<int64_t>(before, num_sms);
+                        const auto next = ceil_div<int64_t>(after, num_sms);
+                        const auto keeps_reuse = [](int64_t dim, int old_size, int new_size) {
+                            return 3 * ceil_div<int64_t>(dim, new_size) <= 4 * ceil_div<int64_t>(dim, old_size);
+                        };
+                        if (next <= waves ||
+                            (k > 2048 && 12 * next <= 13 * waves && 12 * after <= 13 * before &&
+                             keeps_reuse(m, bm, new_m) && keeps_reuse(n, bn, new_n))) {
+                            bm = new_m;
+                            bn = new_n;
                         }
                     }
                     if (bm == 256 && bn == 256 && k > m && bf16_three_wave_columns(m, n, num_sms)) {
