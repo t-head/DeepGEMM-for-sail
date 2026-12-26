@@ -360,10 +360,24 @@ public:
                                 " -Xllvm -ppu-enable-rewrite-partial-reg-uses=true"
                                 " -Xllvm -enable-threadIdx-x-div32-always-uniform=true -Xllvm -disable-expensive-opts=true";
         }
+        if (name == "ppu0015_mega_mhc_decode" || name == "ppu0015_mega_mhc_fn_bf16")
+            per_kernel_flags += " -Xllvm -enable-threadIdx-x-div32-always-uniform=true"
+                                " -Xllvm -ppu-fix-uninit=false";
+        if (name == "ppu0015_mega_mhc_large_tsm")
+            per_kernel_flags += " -Xllvm -ppu-force-vregrr=true"
+                                " -Xllvm -ppu-reassign-subregs=true"
+                                " -Xllvm -ppu-enable-rewrite-partial-reg-uses=true"
+                                " -Xllvm -ppu-blksync-schedule-boundary=false"
+                                " -Xllvm -enable-threadIdx-x-div32-always-uniform=true"
+                                " -Xllvm -ppu-fix-uninit=false";
         if (name == "ppu0015_mega_mhc_single")
             per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true"
                                 " -Xllvm -ppu-pref-fma-reuse=true"
-                                " -Xllvm -ppu-pref-mma-reuse=true";
+                                " -Xllvm -ppu-pref-mma-reuse=true"
+                                " -Xllvm -ppu-blksync-schedule-boundary=false"
+                                " -Xllvm -ppu-enable-rewrite-partial-reg-uses=true"
+                                " -Xllvm -enable-threadIdx-x-div32-always-uniform=true"
+                                " -Xllvm -ppu-fix-uninit=false";
         // Include paths for actlize and DeepGEMM headers
         std::string include_flags;
         for (const auto& path: actlize_include_paths())

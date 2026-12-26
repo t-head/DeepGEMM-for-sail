@@ -28,6 +28,12 @@ struct MegaMhcConfig {
     int tc01_stages = 2;
     bool store_fp4 = false;
     bool store_int8 = false;
+    bool large_tsm = false;
+    int large_tsm_sched = 0;
+    bool large_tsm_fp32_res = false;
+    bool large_tsm_fuse_fn = false;
+    int large_tsm_sms = 0;
+    bool large_tsm_die_isolated = false;
 };
 
 struct MegaMhcPlan {
@@ -106,7 +112,7 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
                                        bool tc01, bool store_bf16, bool store_fp8,
                                        int shared_sf_block_m, bool per_token_fp8,
                                        int physical_sms, bool shifted, bool store_fp4 = false,
-                                       bool store_int8 = false) {
+                                       bool store_int8 = false, bool allow_large_tsm = true) {
     const int sms = tc01 && !shifted ? std::min(num_sms, tensor_cu_count) : num_sms;
     DG_HOST_ASSERT(t > 0 and sms > 0);
     if (tc01) {
@@ -150,14 +156,15 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         plan.finish_launch = {dim3(shifted ? ceil_div(t, splits < 32 ? 8 : 4) : t), dim3(128), 0};
         return plan;
     }
-    // Low-latency decode kernel (TileM=32 or 64, KWarps=5, S=32):
-    // fits 1-2 groups in 32-64 CTAs with in-CTA K-reduction and fused Norm || Mix.
-    // For t=33..64 per-token FP8, TileM=64 shares fn weights across both 32-row groups in 32 CTAs.
+    // Low-latency decode kernel (TileM=16/32/48/64, KWarps=5, S=32):
+    // fits 1-2 groups in 32-64 CTAs with in-CTA K-reduction, wbinv-free CG barrier,
+    // shared async weight[H], and fused Norm || Mix (SplitNormMix for TileM=16).
     if (shifted && iterations == 20 && h == 5120 && t >= 1 && t <= 64 && ceil_div(t, 32) * 32 <= sms * 3) {
         constexpr int kDecodeSplits = 32;
         constexpr int kDecodeKWarps = 5;
         const bool share_weights = t > 32 && store_fp8 && per_token_fp8 && sms >= kDecodeSplits;
-        const int kDecodeTileM = share_weights ? 64 : 32;
+        const int kDecodeTileM = (t <= 16 && store_fp4) ? 16
+            : (share_weights ? ((t <= 48) ? 48 : 64) : 32);
         const int kDecodeThreads = (kDecodeTileM / 16) * kDecodeKWarps * 32;
         const int d_groups = ceil_div(t, kDecodeTileM);
         MegaMhcPlan plan{};
@@ -185,21 +192,65 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         plan.launch_args = {dim3(d_groups, kDecodeSplits), dim3(kDecodeThreads), 0};
         plan.num_sms = sms;
         plan.num_counters = d_groups + 4;
-        plan.num_partials = ceil_div<int64_t>(t, 64) * kDecodeSplits * 64 * 33 +
+        plan.num_partials = ceil_div<int64_t>(t, kDecodeTileM) * kDecodeSplits * kDecodeTileM * 33 +
                             (align<int64_t>(t, kDecodeTileM) - t) * 5 * h / 2;
         return plan;
     }
-    // Cooperative TileM=64 shifted compact-K path (128 threads, 28 KB SMEM, 6 CTAs/SM):
-    // halves fn weight traffic and pairs 2 tokens per Norm CTA for 2-group (M=97..128) and 3-4 group (M=161..256).
-    if (shifted && iterations == 20 && h == 5120 && ((t > 96 && t <= 128) || (t > 160 && t <= 256))) {
+    // Single-group KWarps=1 compact-K path for t=65..96 per-token FP8 (TileM=80/96):
+    // loads fn weights ONCE across all tokens and finishes 1 token/CTA with fused Norm || Mix.
+    if (shifted && iterations == 20 && h == 5120 && t > 64 && t <= 96 && store_fp8 && per_token_fp8) {
+        const int kTileM = (t <= 80) ? 80 : 96;
+        if (sms * 3 >= kTileM) {
+            const int kSplits = std::min(kTileM == 96 ? 96 : 160, sms * 3);
+            const int kThreads = (kTileM / 16) * 32;
+            MegaMhcPlan plan{};
+            auto& c = plan.config;
+            c.hidden = h;
+            c.splits = kSplits;
+            c.iterations = iterations;
+            c.tile_m = kTileM;
+            c.task_splits = 1;
+            c.full_rows = false;
+            c.single = true;
+            c.local = true;
+            c.tail_rows = (t % kTileM != 0);
+            c.tail_tokens = (t % (kTileM / 8) != 0);
+            c.vector_coefficients = true;
+            c.store_bf16 = store_bf16;
+            c.store_fp8 = store_fp8;
+            c.store_fp4 = store_fp4;
+            c.shared_sf_block_m = shared_sf_block_m;
+            c.per_token_fp8 = per_token_fp8;
+            c.shifted = true;
+            c.stream_chunk = 0;
+            c.compact_k = true;
+            c.decode_k_warps = 1;
+            plan.launch_args = {dim3(1, kSplits), dim3(kThreads), 0};
+            plan.num_sms = sms;
+            plan.num_counters = 5;
+            plan.num_partials = int64_t(kSplits) * kTileM * 26 +
+                                (align<int64_t>(t, kTileM) - t) * 5 * h / 2;
+            return plan;
+        }
+    }
+    // Cooperative TileM=64 shifted compact-K path (128 threads, 28-40 KB SMEM, 6 CTAs/SM):
+    // halves fn weight traffic and pairs 2 tokens per Norm CTA for 2-4 groups (M=97..256).
+    // Split counts are tuned for single-wave packing (up to 6 CTAs/CU) to minimize per-CU K-tile
+    // imbalance and finish/barrier overhead while keeping <=2 K-tiles/split for 2 groups and
+    // <=3 K-tiles/split for 3-4 groups: S=84 (2 groups), S=58/54 (3 groups), S=55 (4 groups, all
+    // <=84 so the double-buffered fn-weight path remains active).
+    if (shifted && iterations == 20 && h == 5120 && t > 96 && t <= 256) {
         constexpr int kHighMTileM = 64;
         const int hm_groups = ceil_div(t, kHighMTileM);
         const int hm_max_splits = std::min(160, (sms * 6) / hm_groups);
         if (hm_max_splits >= 48) {
             int hm_splits = hm_max_splits;
-            if (hm_groups == 4 && hm_max_splits >= 58) hm_splits = 58;
-            else if (hm_groups == 3 && hm_max_splits >= 64) hm_splits = 64;
-            else if (hm_groups == 2 && hm_max_splits >= 96) hm_splits = 96;
+            if ((hm_groups == 3 || hm_groups == 4) && hm_max_splits >= 54) {
+                if (hm_groups == 4 && hm_max_splits >= 55) hm_splits = 55;
+                else if (hm_groups == 3 && (t % kHighMTileM) > 0 && (t % kHighMTileM) <= 32 && hm_max_splits >= 58) hm_splits = 58;
+                else hm_splits = 54;
+            }
+            else if (hm_groups == 2 && hm_max_splits >= 84) hm_splits = 84;
             else if (hm_groups == 2 && hm_max_splits >= 58) hm_splits = 58;
             else if (hm_splits % 2 != 0) --hm_splits;
             MegaMhcPlan plan{};
@@ -300,6 +351,78 @@ static MegaMhcPlan select_mega_mhc_plan(int t, int h, int iterations, int num_sm
         const int pair_waves = ceil_div(groups * (splits / 2), single_slots);
         if (100 * fine_waves * ceil_div(80, splits) <
             98 * pair_waves * ceil_div(160, splits)) task_splits = 1;
+    }
+    // Unified 256T LLC-resident TileM=32 K=64 kernel for PPU1.5 (16..40 CUs, t >= 257):
+    // - Sched 2 (OneWave): single-wave WSK (S in {16,8,4,2}, <= 4*sms CTAs), fused fn_bf16, FP32 residual for t<2048.
+    // - Sched 1 (Persistent S=4): sms-group S=4 (4*sms CTAs), fused fn_bf16.
+    // - Sched 0 (Persistent S=2): 2*sms-group CU-coalesced S=2 (or 76-group die-isolated on harvested 39-SM dual-die).
+    const bool large_tsm_layout_ok = (!store_fp8 || per_token_fp8) && !store_int8;
+    if (allow_large_tsm && shifted && iterations == 20 && h == 5120 && large_tsm_layout_ok && sms >= 16 && sms <= 40) {
+        constexpr int kLlcTileM = 32;
+        const int num_mb = ceil_div(t, kLlcTileM);
+        const int slots = sms * 4;
+        const bool die_isolated_s0 = (physical_sms == sms && sms == 39);
+        const int s0_groups = die_isolated_s0 ? 76 : (sms * 2);
+        const int s1_groups = sms;
+        const int max_mb_s16 = slots / 16;
+        const int max_mb_s8  = slots / 8;
+        const int max_mb_s4  = slots / 4;
+        auto make_large_tsm_plan = [&](int k_splits, int sched, bool fp32_res, bool fuse_fn, bool die_iso,
+                                       dim3 grid, int64_t num_counters, int64_t active_groups) {
+            MegaMhcPlan plan{};
+            auto& c = plan.config;
+            c.hidden = h;
+            c.splits = k_splits;
+            c.iterations = iterations;
+            c.tile_m = kLlcTileM;
+            c.task_splits = 1;
+            c.full_rows = (t % 64 == 0);
+            c.single = true;
+            c.local = false;
+            c.tail_rows = (t % kLlcTileM != 0);
+            c.tail_tokens = false;
+            c.vector_coefficients = true;
+            c.store_bf16 = store_bf16;
+            c.store_fp8 = store_fp8;
+            c.store_fp4 = store_fp4;
+            c.shared_sf_block_m = shared_sf_block_m;
+            c.per_token_fp8 = per_token_fp8;
+            c.shifted = true;
+            c.stream_chunk = 0;
+            c.compact_k = false;
+            c.per_group_barrier = true;
+            c.fn_bf16 = true;
+            c.large_tsm = true;
+            c.large_tsm_sched = sched;
+            c.large_tsm_fp32_res = fp32_res;
+            c.large_tsm_fuse_fn = fuse_fn;
+            c.large_tsm_sms = sms;
+            c.large_tsm_die_isolated = die_iso;
+            plan.launch_args = LaunchArgs{grid, dim3(256), 0};
+            plan.num_counters = num_counters;
+            plan.num_partials = active_groups * (int64_t(kLlcTileM) * h / 2 + k_splits * kLlcTileM * 26);
+            plan.num_sms = sms;
+            return plan;
+        };
+        if (num_mb >= 9 && num_mb <= s0_groups) {
+            const int k_splits = (num_mb <= max_mb_s16) ? 16
+                               : (num_mb <= max_mb_s8)  ? 8
+                               : (num_mb <= max_mb_s4)  ? 4 : 2;
+            return make_large_tsm_plan(k_splits, 2, t < 2048, true, false,
+                                       dim3(num_mb * k_splits, 1, 1), num_mb + 4, num_mb);
+        }
+        const int s1_max_mb = s1_groups * 5;
+        const int s0_2w_lo  = (s0_groups * 18 + 9) / 10;
+        const int s0_2w_hi  = s0_groups * 2;
+        if (num_mb > s0_groups && num_mb <= s1_max_mb && !(num_mb >= s0_2w_lo && num_mb <= s0_2w_hi)) {
+            return make_large_tsm_plan(4, 1, t < 2048, true, false,
+                                       dim3(slots, 1, 1), s1_groups + 4, s1_groups);
+        }
+        if (num_mb >= s0_2w_lo) {
+            const int64_t s0_counters = die_isolated_s0 ? 104 : (s0_groups + 4);
+            return make_large_tsm_plan(2, 0, t < 2048, false, die_isolated_s0,
+                                       dim3(slots, 1, 1), s0_counters, s0_groups);
+        }
     }
     const bool fn_bf16 = shifted && iterations == 20 && !compact_k && h == 5120 && t >= 2048;
     if (fn_bf16) {

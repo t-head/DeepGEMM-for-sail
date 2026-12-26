@@ -110,6 +110,11 @@ __device__ __forceinline__ void st_global_cs_v4(void* dst, uint4 v) {
                  :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
 
+__device__ __forceinline__ void st_global_cs_v2(void* dst, uint2 v) {
+    asm volatile("ppu.st.global.cs.v2.u32 [%0], {%1,%2};"
+                 :: "l"(dst), "r"(v.x), "r"(v.y));
+}
+
 __device__ __forceinline__ void st_global_cs_u32(void* dst, uint32_t v) {
     asm volatile("ppu.st.global.cs.u32 [%0], %1;" :: "l"(dst), "r"(v));
 }

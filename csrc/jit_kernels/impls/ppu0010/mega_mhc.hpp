@@ -37,6 +37,7 @@ public:
             return "ppu0010_mega_mhc_tc01";
         }
         if (c.phase == MegaMhcPhase::FnBf16) return "ppu0015_mega_mhc_fn_bf16";
+        if (c.large_tsm) return "ppu0015_mega_mhc_large_tsm";
         if (c.decode_k_warps > 0) return "ppu0015_mega_mhc_decode";
         if (c.fn_bf16 && c.single && c.shifted && !c.local && c.stream_chunk == 0) {
             return c.phase == MegaMhcPhase::Finish ? "ppu0015_mega_mhc_prefill_finish" : "ppu0015_mega_mhc_prefill_main";
@@ -72,9 +73,9 @@ __global__ __launch_bounds__(128) void ppu0010_mega_mhc_tc01(deep_gemm::mhc::Arg
 #include <deep_gemm/impls/ppu0010_mega_mhc_tc01.cuh>
 extern "C"
 __global__ __launch_bounds__(256) void ppu0015_mega_mhc_fn_bf16(deep_gemm::mhc::Args args) {{
-    deep_gemm::mhc::ppu0015_mega_mhc_fn_bf16_device<{}>(args);
+    deep_gemm::mhc::ppu0015_mega_mhc_fn_bf16_device<{}, {}>(args);
 }}
-)", c.hidden);
+)", c.hidden, c.large_tsm);
         if (c.decode_k_warps > 0) {
             const auto spec = fmt::format(
                 "ppu0015_mega_mhc_decode_device<{},{},{},{},{},{},{},{},{},{}>",
@@ -88,6 +89,21 @@ __global__ __launch_bounds__({}) void {}(deep_gemm::mhc::Args args) {{
     deep_gemm::mhc::{}(args);
 }}
 )", args.launch_args.block_dim.x, kernel_name(c), spec);
+        }
+        if (c.large_tsm) {
+            const auto spec = fmt::format(
+                "ppu0015_mega_mhc_large_tsm_device<{},{},{},{},{},{},{},{},{},{},{},{},{}>",
+                c.hidden, c.splits, c.iterations, c.tail_rows,
+                c.store_bf16, c.store_fp8, c.per_token_fp8, c.store_fp4,
+                c.large_tsm_sched, c.large_tsm_fp32_res, c.large_tsm_fuse_fn,
+                c.large_tsm_sms, c.large_tsm_die_isolated);
+            return fmt::format(R"(
+#include <deep_gemm/impls/ppu0010_mega_mhc_tc01.cuh>
+extern "C"
+__global__ __launch_bounds__(256, 4) void {}(deep_gemm::mhc::Args args) {{
+    deep_gemm::mhc::{}(args);
+}}
+)", kernel_name(c), spec);
         }
         if (c.fn_bf16 && c.single && c.shifted && !c.local && c.stream_chunk == 0) {
             if (c.phase == MegaMhcPhase::Finish) {
@@ -180,8 +196,25 @@ static PreparedMegaMhc prepare_mega_mhc(PPU0010_MegaMhcRuntime::Args args, int n
     static auto mhc_compiler = LazyInit<HGCCCompiler>([]() { return std::make_shared<HGCCCompiler>(); });
     auto name = PPU0010_MegaMhcRuntime::kernel_name(args.config);
     auto runtime = mhc_compiler->build(name, PPU0010_MegaMhcRuntime::generate(args));
-    if (args.config.single && args.config.phase == MegaMhcPhase::Main && cooperative_supported &&
-        !(args.config.fn_bf16 && !args.config.local)) {
+    if (args.config.large_tsm && args.config.phase == MegaMhcPhase::Main) {
+        if (cooperative_supported) {
+            int resident_blocks = 0;
+#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
+            DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
+                &resident_blocks, runtime->kernel, args.launch_args.block_dim.x, args.launch_args.smem_size));
+#else
+            DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
+                &resident_blocks, runtime->kernel, args.launch_args.block_dim.x, args.launch_args.smem_size));
+#endif
+            const uint64_t total_ctas = uint64_t(args.launch_args.grid_dim.x) * args.launch_args.grid_dim.y;
+            args.cooperative = resident_blocks > 0 && uint64_t(resident_blocks) * physical_num_sms >= total_ctas;
+        }
+        if (!args.cooperative) {
+            return {runtime, args};
+        }
+    }
+    if (!args.config.large_tsm && args.config.single && args.config.phase == MegaMhcPhase::Main &&
+        cooperative_supported && !(args.config.fn_bf16 && !args.config.local)) {
         int resident_blocks = 0;
 #if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
         DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -201,6 +234,10 @@ static PreparedMegaMhc prepare_mega_mhc(PPU0010_MegaMhcRuntime::Args args, int n
         }
         if (args.config.compact_k)
             args.config.splits = std::min(args.config.splits, args.config.hidden / 64);
+        const int t = args.kernel_args.tokens;
+        args.config.full_rows = (t % 64 == 0);
+        args.config.tail_rows = (t % args.config.tile_m != 0);
+        args.config.tail_tokens = (t % (args.config.tile_m / 8) != 0);
         const unsigned int total_blocks = args.launch_args.grid_dim.x * args.launch_args.grid_dim.y;
         args.launch_args.grid_dim.y = 1;
         args.config.local = false;
@@ -245,6 +282,7 @@ static PreparedMegaMhc prepare_mega_mhc(PPU0010_MegaMhcRuntime::Args args, int n
         const char* path = c.phase == MegaMhcPhase::Pre ? "prenorm" :
             c.phase == MegaMhcPhase::Finish ? "coefficient" :
             c.phase == MegaMhcPhase::FnBf16 ? "fn_bf16" :
+            c.large_tsm ? "large_tsm" :
             c.decode_k_warps > 0 ? "decode" :
             c.tc01 ? "projection" : c.single ? (c.local ? "local" : "persistent") : "general";
         const char* sf_layout = c.store_int8 || c.per_token_fp8 ? "token" :
@@ -287,7 +325,7 @@ static std::mutex mega_mhc_submit_mutex;
 // requiring per-split warmup or aliasing different monotonic strides.
 static bool use_phase_barrier(const MegaMhcConfig& c) {
     if (c.tc01 || c.phase != MegaMhcPhase::Main) return false;
-    if (c.decode_k_warps > 0) return true;
+    if (c.large_tsm || c.decode_k_warps > 0) return true;
     return c.single && c.shifted && c.local && c.stream_chunk == 0 &&
            (c.tile_m == 32 || (c.tile_m == 64 && c.compact_k)) &&
            c.task_splits == 1 && c.splits >= 24 && !c.fn_bf16;
@@ -299,7 +337,7 @@ static int* mega_mhc_counters(int64_t count, int64_t base_reserve, int64_t phase
                               const torch::TensorOptions& options) {
     const auto stream = at::cuda::getCurrentCUDAStream();
     constexpr int64_t kMaxPhaseSplits = 256;
-    constexpr int64_t kDefaultCap = 64;
+    constexpr int64_t kDefaultCap = 128;
     static std::unordered_map<c10::cuda::CUDAStream, std::vector<torch::Tensor>> counters;
     static std::unordered_map<c10::cuda::CUDAStream, std::vector<torch::Tensor>> phase_pools;
 
@@ -337,71 +375,115 @@ static int* mega_mhc_counters(int64_t count, int64_t base_reserve, int64_t phase
 static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
                          const torch::TensorOptions& options) {
     std::lock_guard<std::mutex> lock(mega_mhc_submit_mutex);
-    const bool is_prefill_split = plan.config.fn_bf16 && plan.config.single && plan.config.shifted && !plan.config.local && plan.config.stream_chunk == 0;
-    const int64_t partial_bytes = align<int64_t>(plan.num_partials * sizeof(float), 128);
-    const int64_t output_bytes = (!kernel_args.y && !plan.config.tc01) ?
-        align<int64_t>(int64_t(kernel_args.tokens) * plan.config.hidden * sizeof(__ppu_bfloat16), 128) : 0;
+    const auto* prop = at::cuda::getCurrentDeviceProperties();
+    MegaMhcPlan active_plan = plan;
+    const int num_sms = active_plan.num_sms;
+    std::array<PreparedMegaMhc, 3> kernels;
+    int num_kernels = 0;
+    MegaMhcConfig final_cfg = active_plan.config;
+    if (!active_plan.config.tc01) {
+        PPU0010_MegaMhcRuntime::Args main_args{active_plan.config, active_plan.launch_args, kernel_args};
+        auto main_k = prepare_mega_mhc(main_args, num_sms, prop->multiProcessorCount,
+                                       prop->cooperativeLaunch);
+        if (active_plan.config.large_tsm && !main_k.args.cooperative) {
+            const auto& c = active_plan.config;
+            active_plan = select_mega_mhc_plan(
+                kernel_args.tokens, c.hidden, c.iterations, num_sms, 0, false,
+                c.store_bf16, c.store_fp8, c.shared_sf_block_m, c.per_token_fp8,
+                prop->multiProcessorCount, c.shifted, c.store_fp4, c.store_int8,
+                /*allow_large_tsm=*/false);
+            main_args = {active_plan.config, active_plan.launch_args, kernel_args};
+            main_k = prepare_mega_mhc(main_args, num_sms, prop->multiProcessorCount,
+                                      prop->cooperativeLaunch);
+        }
+        final_cfg = main_k.args.config;
+        if (active_plan.config.local && !final_cfg.local) {
+            const int t = kernel_args.tokens;
+            active_plan.num_counters = ceil_div<int64_t>(t, final_cfg.tile_m) + 4;
+            active_plan.num_partials =
+                ceil_div<int64_t>(t, kMegaMhcGeneralTileM) * final_cfg.splits * kMegaMhcGeneralTileM * 26 +
+                (align<int64_t>(t, final_cfg.tile_m) - t) * 5 * final_cfg.hidden / 2;
+        }
+        const bool need_fn_kernel = final_cfg.fn_bf16 && !(final_cfg.large_tsm && final_cfg.large_tsm_fuse_fn);
+        if (need_fn_kernel) {
+            auto fn_args = main_k.args;
+            fn_args.config.phase = MegaMhcPhase::FnBf16;
+            fn_args.launch_args = {dim3(final_cfg.hidden == 5120 ? 240 : num_sms * 4), dim3(256), 0};
+            fn_args.cooperative = false;
+            kernels[num_kernels++] = prepare_mega_mhc(fn_args, num_sms, prop->multiProcessorCount, false);
+        }
+        kernels[num_kernels++] = std::move(main_k);
+        if (!final_cfg.large_tsm && final_cfg.fn_bf16 && final_cfg.single && final_cfg.shifted &&
+            !final_cfg.local && final_cfg.stream_chunk == 0) {
+            auto fin_args = main_args;
+            fin_args.config = final_cfg;
+            fin_args.config.phase = MegaMhcPhase::Finish;
+            fin_args.launch_args = active_plan.finish_launch;
+            fin_args.cooperative = false;
+            kernels[num_kernels++] = prepare_mega_mhc(fin_args, num_sms, prop->multiProcessorCount, false);
+        }
+    } else {
+        PPU0010_MegaMhcRuntime::Args tc_args{active_plan.config, active_plan.launch_args, kernel_args};
+        tc_args.config.phase = MegaMhcPhase::Pre;
+        tc_args.launch_args = active_plan.pre_launch;
+        kernels[num_kernels++] = prepare_mega_mhc(tc_args, num_sms, prop->multiProcessorCount, false);
+        tc_args.config.phase = MegaMhcPhase::Main;
+        tc_args.launch_args = active_plan.launch_args;
+        kernels[num_kernels++] = prepare_mega_mhc(tc_args, num_sms, prop->multiProcessorCount, false);
+        tc_args.config.phase = MegaMhcPhase::Finish;
+        tc_args.launch_args = active_plan.finish_launch;
+        kernels[num_kernels++] = prepare_mega_mhc(tc_args, num_sms, prop->multiProcessorCount, false);
+    }
+
+    const bool is_large_tsm = final_cfg.large_tsm;
+    const bool is_prefill_split = !is_large_tsm && final_cfg.fn_bf16 && final_cfg.single &&
+                                  final_cfg.shifted && !final_cfg.local && final_cfg.stream_chunk == 0;
+    const int64_t partial_bytes = align<int64_t>(active_plan.num_partials * sizeof(float), 128);
+    const int64_t output_bytes = (!kernel_args.y && !final_cfg.tc01 && !is_large_tsm) ?
+        align<int64_t>(int64_t(kernel_args.tokens) * final_cfg.hidden * sizeof(__ppu_bfloat16), 128) : 0;
     const int64_t fn_bf16_offset = align<int64_t>(partial_bytes + output_bytes, 128);
-    const int64_t fn_bf16_bytes = plan.config.fn_bf16 ?
-        2 * int64_t(24) * 4 * plan.config.hidden * sizeof(__ppu_bfloat16) : 0;
+    const int64_t fn_bf16_bytes = final_cfg.fn_bf16 ?
+        2 * int64_t(24) * 4 * final_cfg.hidden * sizeof(__ppu_bfloat16) : 0;
     const int64_t weight_scaled_offset = align<int64_t>(fn_bf16_offset + fn_bf16_bytes, 128);
-    const int64_t weight_scaled_bytes = is_prefill_split ?
-        int64_t(plan.config.hidden) * sizeof(float) : 0;
+    const int64_t weight_scaled_bytes = (is_prefill_split || is_large_tsm) ?
+        int64_t(final_cfg.hidden) * sizeof(float) : 0;
     const int64_t total_scratch_bytes = weight_scaled_bytes
         ? (weight_scaled_offset + weight_scaled_bytes)
         : (fn_bf16_bytes ? fn_bf16_offset + fn_bf16_bytes : partial_bytes + output_bytes);
     const auto scratch = torch::empty({total_scratch_bytes}, options.dtype(torch::kByte));
     kernel_args.partials = static_cast<float*>(scratch.data_ptr());
-    kernel_args.counters = nullptr;
     if (output_bytes)
         kernel_args.y = reinterpret_cast<__ppu_bfloat16*>(static_cast<uint8_t*>(scratch.data_ptr()) + partial_bytes);
     kernel_args.weight_scaled = weight_scaled_bytes
         ? reinterpret_cast<float*>(static_cast<uint8_t*>(scratch.data_ptr()) + weight_scaled_offset)
         : nullptr;
-    kernel_args.fn_bf16 = plan.config.fn_bf16
+    kernel_args.fn_bf16 = final_cfg.fn_bf16
         ? reinterpret_cast<__ppu_bfloat16*>(static_cast<uint8_t*>(scratch.data_ptr()) + fn_bf16_offset)
         : nullptr;
-    PPU0010_MegaMhcRuntime::Args args{plan.config, plan.launch_args, kernel_args};
-    const int num_sms = plan.num_sms;
-    const auto* prop = at::cuda::getCurrentDeviceProperties();
-    std::array<PreparedMegaMhc, 3> kernels;
-    int num_kernels = 0;
-    if (!args.config.tc01) {
-        auto main_k = prepare_mega_mhc(args, num_sms, prop->multiProcessorCount,
-                                       prop->cooperativeLaunch);
-        const int64_t phase_splits = use_phase_barrier(main_k.args.config)
-            ? int64_t(main_k.args.config.splits) : 0LL;
+    if (!final_cfg.tc01) {
         const int64_t base_reserve = ceil_div<int64_t>(kernel_args.tokens, 32) + 4;
-        main_k.args.kernel_args.counters = mega_mhc_counters(plan.num_counters, base_reserve, phase_splits, options);
-        if (main_k.args.config.fn_bf16) {
-            auto fn_args = args;
-            fn_args.config.phase = MegaMhcPhase::FnBf16;
-            fn_args.launch_args = {dim3(num_sms * 4), dim3(256), 0};
-            kernels[num_kernels++] = prepare_mega_mhc(fn_args, num_sms, prop->multiProcessorCount, false);
-        }
-        kernels[num_kernels++] = std::move(main_k);
-        if (args.config.fn_bf16 && args.config.single && args.config.shifted && !args.config.local && args.config.stream_chunk == 0) {
-            auto fin_args = args;
-            fin_args.config.phase = MegaMhcPhase::Finish;
-            fin_args.launch_args = plan.finish_launch;
-            kernels[num_kernels++] = prepare_mega_mhc(fin_args, num_sms, prop->multiProcessorCount, false);
+        const int64_t phase_splits = use_phase_barrier(final_cfg)
+            ? int64_t(final_cfg.splits) : 0LL;
+        kernel_args.counters = mega_mhc_counters(
+            active_plan.num_counters, base_reserve, phase_splits, options);
+        if (is_large_tsm && final_cfg.large_tsm_fuse_fn) {
+            const int64_t fuse_ng = (final_cfg.large_tsm_sched == 1)
+                ? int64_t(final_cfg.large_tsm_sms)
+                : ceil_div<int64_t>(kernel_args.tokens, final_cfg.tile_m);
+            kernel_args.split_counters = mega_mhc_counters(
+                80 + final_cfg.splits, 0, fuse_ng, options);
         }
     } else {
-        args.kernel_args.counters = mega_mhc_counters(plan.num_counters, plan.num_counters, 0LL, options);
-        args.config.phase = MegaMhcPhase::Pre;
-        args.launch_args = plan.pre_launch;
-        kernels[num_kernels++] = prepare_mega_mhc(args, num_sms, prop->multiProcessorCount, false);
-        args.config.phase = MegaMhcPhase::Main;
-        args.launch_args = plan.launch_args;
-        kernels[num_kernels++] = prepare_mega_mhc(args, num_sms, prop->multiProcessorCount, false);
-        args.config.phase = MegaMhcPhase::Finish;
-        args.launch_args = plan.finish_launch;
-        kernels[num_kernels++] = prepare_mega_mhc(args, num_sms, prop->multiProcessorCount, false);
+        kernel_args.counters = mega_mhc_counters(
+            active_plan.num_counters, active_plan.num_counters, 0LL, options);
     }
+    for (int i = 0; i < num_kernels; ++i)
+        kernels[i].args.kernel_args = kernel_args;
+
     DgProfParam dg_prof_params;
     if (deep_gemm::profiling_enabled()) {
-        const auto& c = args.config;
-        dg_prof_params.set_mega_mhc_params(args.kernel_args.tokens, c.hidden, c.iterations, current_stream());
+        const auto& c = final_cfg;
+        dg_prof_params.set_mega_mhc_params(kernel_args.tokens, c.hidden, c.iterations, current_stream());
         dg_prof_params.add_params("mode", c.shifted ? "shifted" : "normal");
         if (c.store_int8 || c.store_fp8) {
             dg_prof_params.add_params("data_type", c.store_int8 ? "int8" : "fp8");
@@ -411,7 +493,7 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
             if (c.store_fp8 && c.shared_sf_block_m > 0)
                 dg_prof_params.add_params("shared_sf_block_m", c.shared_sf_block_m);
         }
-        dg_prof_params.add_params("num_splits", args.config.splits);
+        dg_prof_params.add_params("num_splits", final_cfg.splits);
         dg_prof_params.add_params("num_sms", num_sms);
     }
     auto profiling_guard = show_gemm_ut(dg_prof_params);
