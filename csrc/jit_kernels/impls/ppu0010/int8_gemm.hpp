@@ -112,6 +112,7 @@ public:
         bool prefetch_next = false;
         bool vector_store = false;
         bool grouped_promotion = false;
+        bool group_m_tiles = false;
     };
 
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace) {
@@ -148,7 +149,7 @@ public:
         return std::make_tuple(args.type_info, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, info.kernel_name, needs_fp8_promotion(args),
-                               args.prefetch_next, args.vector_store, args.grouped_promotion);
+                               args.prefetch_next, args.vector_store, args.grouped_promotion, args.group_m_tiles);
     }
 
     struct Components {
@@ -261,7 +262,7 @@ using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     IsAlignedN>;
 static_assert(sizeof(typename CollectiveEpilogue::Params) == {25}, "Dense A8W8 epilogue ABI differs from host");
 
-using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
+using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N{27}>;
 using GemmKernel = {17}<{18}
     Shape<int,int,int,int>,
     {23},
@@ -295,7 +296,8 @@ __global__ void {10}(
                            hw.total_vreg_per_cu, source.header, source.declarations, source.kernel,
                            source.kernel_arguments, source.dispatch, source.dispatch_arguments, source.min_blocks,
                            Kernel::extra_header, Kernel::mainloop, Kernel::epilogue, sizeof(EpilogueArgs),
-                           args.vector_store ? ", true, true" : args.prefetch_next ? ", true" : "");
+                           args.vector_store ? ", true, true" : args.prefetch_next ? ", true" : "",
+                           args.group_m_tiles ? ", 16" : "");
     }
 
     template <class Kernel = Components>
@@ -789,9 +791,9 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
                                        const WorkConfigTuple& selected_config, Launch launch = nullptr,
                                        bool allow_dense_opt = false) {
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
-    const bool tall_tile = allow_dense_opt && !dense_s2_opt && block_m == 128 && block_n == 256 &&
-        block_k == 128 && warp_m == 32 && warp_n == 64 && warp_k == block_k && num_stages == 4 &&
-        prefer_tall_fp8_tile(m, n, k, num_sms_new);
+    const bool wide_tile = allow_dense_opt && !dense_s2_opt && block_m == 128 && block_n == 256 &&
+        block_k == 128 && warp_m == 32 && warp_n == 64 && warp_k == block_k && num_stages == 4;
+    const bool tall_tile = wide_tile && prefer_tall_fp8_tile(m, n, k, num_sms_new);
     if (tall_tile) {
         std::swap(block_m, block_n);
         std::swap(warp_m, warp_n);
@@ -879,6 +881,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
 
         // Unroll four BK128 tiles per FP32 promotion without changing the reduction order.
         args.grouped_promotion = tall_tile;
+        args.group_m_tiles = wide_tile && !tall_tile && prefer_fp8_b_reuse(m, n, k);
         // Require more than two waves to amortize next-tile scheduling.
         const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
         args.prefetch_next = allow_dense_opt && !fp8_dense_needs_promotion(k) &&

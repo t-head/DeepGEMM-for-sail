@@ -1069,6 +1069,13 @@ namespace deep_gemm {
 // Dense and collective Channelwise GEMMs share this accumulator budget.
 inline constexpr bool fp8_dense_needs_promotion(int k) { return k > 4096; }
 
+// For streamed B, group more adjacent M tiles around each 256-column panel.
+// A full group needs 16 rows of CTAs. Keep the default for small grids.
+inline bool prefer_fp8_b_reuse(int m, int n, int k) {
+    return m >= 16 * 128 && n % 16 == 0 && fp8_dense_needs_promotion(k) &&
+           k % 512 == 0 && int64_t(n) * k > (64LL << 20);
+}
+
 // The 128x256 and 256x128 orientations both use 16 warps and 192 KiB.
 // With multiple M tiles the taller layout loses on large streamed B matrices.
 inline bool prefer_tall_fp8_tile(int m, int n, int k, int sms) {
