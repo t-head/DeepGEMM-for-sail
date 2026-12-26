@@ -600,6 +600,14 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
         best_block_m = best_block_m * 2;
     }
 
+    // Skewed MoE routing concentrates hot experts well above expected_m; promote
+    // 64x256 MegaMoE tiles to 128x256 earlier to avoid 2x M-tile dispatch and
+    // unlock BM>=128 Stage1 register-quant prefetch.
+    if (gemm_type == GemmType::MegaMoE && best_block_m == 64 && best_block_n == 256 &&
+        m >= 24 && m <= 64 && k >= 1024) {
+        best_block_m = 128;
+    }
+
     DG_HOST_ASSERT(best_block_m != 0 && best_block_n != 0);
 
     // Always pick the longest one

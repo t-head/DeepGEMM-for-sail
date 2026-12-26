@@ -653,11 +653,19 @@ struct Mgt512Tile { int bm, bn, wm, wn; };
 
 // Returns nullopt when the legacy 256x256x64/w64x64/S4 pin should hold
 // (small N, swapped small-N shapes, or no clearly-better geometry).
-inline std::optional<Mgt512Tile> select_tile_m_gt_512(int m, int n, int /*k*/,
+inline std::optional<Mgt512Tile> select_tile_m_gt_512(int m, int n, int k,
                                                       int num_sms) {
-    // Small-N (incl. swapped) shapes: legacy pin is validated; ladder/model
-    // picks there regress 5-18% vs the old .so (run-151). N>=2048 only.
-    if (n < 2048) return std::nullopt;
+    // Small-N (incl. swapped) shapes: when 256x256 severely underfills the CUs
+    // (<= half the grid) while 128x128 still fits in a single wave, use 128x128
+    // to raise CU utilization instead of leaving most CUs idle.
+    if (n < 2048) {
+        const int blocks_256 = ceil_div(m, 256) * ceil_div(n, 256);
+        const int blocks_128 = ceil_div(m, 128) * ceil_div(n, 128);
+        if (k >= 1024 && blocks_256 * 2 <= num_sms && blocks_128 <= num_sms) {
+            return Mgt512Tile{128, 128, 32, 64};
+        }
+        return std::nullopt;
+    }
 
     struct Cand {
         int bm, bn, wm, wn, blocks, waves;
