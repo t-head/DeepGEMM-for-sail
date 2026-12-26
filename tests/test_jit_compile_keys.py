@@ -572,6 +572,9 @@ int int8_checks() {
     grouped.launch_info.block_k = grouped.launch_info.warp_k = 128;
     grouped.kernel_params.problem_shape = cute::make_tuple(6144, 12288, 7168, 1);
     count += check_change<Runtime>(grouped, [](auto& a) { a.prefetch_next = true; }, "grouped FP8 next tile");
+    auto prefetched_g16 = grouped;
+    prefetched_g16.prefetch_next = true;
+    count += check_change<Runtime>(prefetched_g16, [](auto& a) { a.grouped_promotion = true; }, "prefetched FP8 promotion unroll");
     grouped.grouped_promotion = true;
     count += check_change<Runtime>(grouped, [](auto& a) { a.group_m_tiles = 13; }, "dense FP8 scheduler group width");
     grouped.group_m_tiles = 13;

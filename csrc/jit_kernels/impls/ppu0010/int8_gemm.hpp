@@ -930,6 +930,8 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
             tiles > 2 * num_sms_new;
         if (args.group_m_tiles && tiles > 2LL * num_sms_new)
             args.prefetch_next = three_panels || prefer_fp8_panel_prefetch(m, n, k, num_sms_new);
+        if (args.group_m_tiles == 16 && args.prefetch_next)
+            args.grouped_promotion = true;
         // The 16-warp tile supports four BF16 elements per aligned store.
         // Keep the lighter epilogue for short grids.
         args.vector_store = args.prefetch_next && block_m == 256 && block_n == 256 &&
