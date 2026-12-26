@@ -836,7 +836,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                 // A tall single column already fills most of a wave.
                 // Partition the output into five warp columns instead of
                 // splitting the reduction, and overlap six smaller loads.
-                if (!limited && bm == 64 && bn == 160 && bk == 256 && warp_k == 128 &&
+                if (!limited && (bm == 64 || bm == 96) && bn == 160 && bk == 256 && warp_k == 128 &&
                     wm == 32 && wn == 80 && nst == 2 && n <= bn && n % 8 == 0 &&
                     m > (num_sms / 2) * bm && m <= num_sms * bm && k >= 2048 && k % 256 == 0) {
                     // When both half-width columns fit in one wave,
