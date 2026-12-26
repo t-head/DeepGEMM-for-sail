@@ -1055,6 +1055,20 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         lhs.scalar_type() == torch::kFloat8_e4m3fn &&
         !deep_gemm_lut::get_runtime_config(
             m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value();
+    if (plain_fp8 && m <= 16 && num_sms == device_runtime->get_prop()->multiProcessorCount) {
+        int warp_k = 0;
+        const auto split = deep_gemm_int8::fp8_dense_narrow_k(m, n, k, num_sms, warp_k);
+        // CUTLASS3 uses packed scales and a pairwise BF16 store.
+        if (split && lhs_scales.stride(0) == 1 && rhs_scales.stride(0) == 1 &&
+            lhs.stride(0) == k && rhs.stride(0) == k && out.stride(0) == n &&
+            ((reinterpret_cast<uintptr_t>(lhs.data_ptr()) | reinterpret_cast<uintptr_t>(rhs.data_ptr())) & 15u) == 0 &&
+            (reinterpret_cast<uintptr_t>(out.data_ptr()) & 3u) == 0 &&
+            constrain_fp8_promotion_config(*split, k, m, n, num_sms) == *split) {
+            const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = *split;
+            return launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k,
+                WorkConfigTuple{sms, bm, bn, bk, wm, wn, warp_k, stages, true, smem});
+        }
+    }
     if (plain_fp8 && try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
         return;
     }

@@ -364,6 +364,20 @@ int int8_checks() {
         cute::get<1>(a.kernel_params.problem_shape) = 768;
         cute::get<2>(a.kernel_params.problem_shape) = 1024;
     }, "aligned N and runtime K", false);
+    auto narrow_k = [](int m, int n, int k) {
+        int wk = 0;
+        const auto tile = deep_gemm_int8::fp8_dense_narrow_k(m, n, k, 39, wk);
+        if (tile && (wk != 256 || *tile != deep_gemm_int8::DenseTile{
+                n / 32, 16, 32, 1024, 16, 16, 5, {245760, 128, 0}}))
+            throw std::runtime_error("FP8 narrow K split mismatch");
+        return bool(tile);
+    };
+    if (narrow_k(1, 640, 6144) != !std::getenv("DG_INT8_ADAPTIVE") ||
+        narrow_k(16, 1248, 7168) != !std::getenv("DG_INT8_ADAPTIVE") ||
+        narrow_k(17, 768, 7168) || narrow_k(16, 608, 6144) || narrow_k(16, 1280, 7168) ||
+        narrow_k(16, 656, 7168) || narrow_k(16, 768, 5120) || narrow_k(16, 768, 6656))
+        throw std::runtime_error("FP8 narrow K split boundary mismatch");
+    ++count;
     // For equal wave counts, narrowing BN saves 1/16 or more, but less
     // than the 10% needed for a shorter K loop. Keep the two-resident
     // 128-square baseline when its occupancy outweighs the padded work.

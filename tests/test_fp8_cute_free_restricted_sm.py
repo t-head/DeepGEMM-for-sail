@@ -118,6 +118,7 @@ def test_restricted_sm_dense_accuracy():
         (32, 2112, 7168), (32, 8192, 512), (48, 1792, 5120), (64, 4608, 5120),
         (96, 5120, 2304), (128, 5120, 2304), (24, 4624, 5120), (32, 128, 256), (32, 1024, 128),
         # Full-SM WarpOnK=4/2 and the restricted-SM fallback.
+        (1, 640, 6144), (16, 1248, 7168),
         (73, 1024, 8192), (86, 2624, 6144), (141, 3072, 7168),
     ]
     _check_sms_sweep([("dense", *s) for s in shapes], 100)
@@ -133,7 +134,7 @@ def test_odd_n_and_unaligned_output_views():
         dense_cases = [
             (1, 65, 128), (17, 65, 256), (32, 127, 256), (33, 69, 512),
             (49, 131, 256), (65, 4609, 512), (97, 4097, 1280), (97, 4097, 2048),
-            (128, 65, 256), (32, 256, 128),
+            (128, 65, 256), (32, 256, 128), (9, 768, 7168),
         ]
         for idx, (m, n, k) in enumerate(dense_cases):
             ap, bp, ref, _ = _make_case(("dense", m, n, k), 600 + idx)
@@ -147,6 +148,13 @@ def test_odd_n_and_unaligned_output_views():
             deep_gemm.fp8_gemm_nt(ap, bp, view); torch.cuda.synchronize()
             assert torch.isfinite(view).all() and calc_diff(view, ref) <= 1e-4
             assert flat[0].item() == sentinel.item() and flat[1 + m * n].item() == sentinel.item()
+
+        (a, sa), b, ref, shape = _make_case(("dense", 9, 768, 7168), 670)
+        strided = torch.full((9, 2), float("nan"), device="cuda", dtype=torch.float32)[:, :1]
+        strided.copy_(sa)
+        out = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+        deep_gemm.fp8_gemm_nt((a, strided), b, out)
+        assert torch.isfinite(out).all() and calc_diff(out, ref) <= 1e-4
 
         for idx, expr in enumerate(("bhr,hdr->bhd", "bhr,hdr->hbd")):
             for h, b, d, r in ((3, 17, 65, 128), (5, 33, 129, 256), (4, 150, 129, 256), (8, 32, 64, 128)):
@@ -183,7 +191,8 @@ def test_full_sm_and_batched_graph_replay_updated_inputs():
     phys_sms = torch.cuda.get_device_properties(0).multi_processor_count
     _check_graph_replay(
         phys_sms,
-        [("dense", 48, 1792, 5120), ("einsum", 8, 32, 1024, 4096, "bhr,hdr->bhd"), ("einsum", 8, 32, 128, 512, "bhr,hdr->hbd")],
+        [("dense", 9, 768, 7168), ("dense", 48, 1792, 5120),
+         ("einsum", 8, 32, 1024, 4096, "bhr,hdr->bhd"), ("einsum", 8, 32, 128, 512, "bhr,hdr->hbd")],
         (810, 811, 812),
     )
 
