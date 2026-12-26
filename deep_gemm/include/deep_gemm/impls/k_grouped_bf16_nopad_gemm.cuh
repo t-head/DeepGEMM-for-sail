@@ -469,8 +469,13 @@ __device__ __forceinline__ void bf16_k_grouped_gemm_nopad_impl(const KGroupedNop
             __syncthreads();
 
         if constexpr (custom_store) {
-            Wgrad::store(args, reinterpret_cast<char*>(smem_buffer), curr_group_idx, c_row_base, blk_n_offset,
-                         warp_idx, accum);
+            if constexpr (Wgrad::kDirectStore) {
+                nopad_epilogue_no_tsm<AccT, float, SHAPE_N, BLOCK_N, STRIDE_CM>(
+                    accum, tCcC, Wgrad::template destination<float>(args, curr_group_idx), c_row_base, num_valid_rows, blk_n_offset);
+            } else {
+                Wgrad::store(args, reinterpret_cast<char*>(smem_buffer), curr_group_idx, c_row_base, blk_n_offset,
+                             warp_idx, accum);
+            }
         } else if constexpr (cute::is_same_v<AccT, float> && cute::is_same_v<DstT, float> &&
                       SHAPE_N % 4 == 0 && size<0,2>(decltype(tCcC){}) == 2) {
             // A partial output shape can still contain complete vectorizable CTAs.
