@@ -20,7 +20,8 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 - **810E Mega-mHC**: supports per-token INT8 output in shifted and normal modes.
 
 - **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
-  BF16 or FP32 output and optional accumulation. 810E remains NT-only.
+  BF16 or FP32 output and optional accumulation. All four layouts accept a
+  contiguous `[1, N]` row bias through `c` and add it in FP32. 810E remains NT-only.
 - [MegaHC](docs/api/mega_hc.md) adds `mega_hc` and `pack_mega_hc_weights`
   for Qwen four-branch BF16 decode and prefill on M890.
 
@@ -527,7 +528,3 @@ This is the first formal public release of DeepGEMM for PPU. The version identif
 - Provides `develop.sh` for in-tree development builds and `install.sh` for wheel-based installation.
 - Packages the JIT headers, ACTLIZE dependencies, and shipped tuning configurations with the Python package.
 - Provides format- and caselist-driven correctness and profiling tools for dense, grouped, fused MoE, and attention workloads.
-
-## BF16 GEMM row bias on Zhenwu M890P
-
-- `bf16_gemm_nt` accepts a contiguous row bias of shape `[1, N]` and adds it in FP32 before output conversion.

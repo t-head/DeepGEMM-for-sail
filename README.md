@@ -90,6 +90,10 @@ Then, import `deep_gemm` in your Python project, and enjoy!
 
 ## Interfaces
 
+BF16 and FP8 activation AllGather + column-parallel QKV GEMM are described in
+[the AllGather guide](docs/ALL_GATHER_GEMM.md), including workspace lifetimes,
+Graph capture, supported dispatch and complete-operator benchmarks.
+
 #### Notices
 
 This library focuses on high-performance tensor cell kernels and related LLM computation primitives. The default GEMM layout is NT (non-transposed LHS and transposed RHS). Dense BF16 on M890 also supports NN, TN and TT. Quantized GEMMs expect contiguous inputs with scaling factors in the layout required by the corresponding quantization recipe (for example, the blockwise FP8 recipe expects a transposed LHS scaling factor). If the layout does not match, the interfaces will fix it up internally with a set of slow PyTorch operations. For transposition or other quantization casting operations, please implement or fuse them into prior kernels independently. While the library provides some simple PyTorch utility functions, these may result in slower performance, but our primary focus is on optimizing the core kernels themselves.
@@ -145,8 +149,8 @@ A or B. Lazy negative views of A, B and C are resolved before use. D cannot
 be a lazy negative view. Empty outputs are no-ops. K=0 writes C or zero.
 Compile-only mode preserves C and D, including their PyTorch version counters.
 
-On Zhenwu M890P, `deep_gemm.bf16_gemm_nt(a, b, d, c=bias)` also accepts a
-contiguous `[1, N]` row with contiguous inputs, including when M is 1. The bias
+On Zhenwu M890P, all four layouts also accept a contiguous `[1, N]` row
+through `c=bias` with the packed inputs described above, including when M is 1. The bias
 must match D's dtype and device and use disjoint storage. Each output row
 receives the bias in FP32 before conversion. See the [upstream row bias API](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/README.md#normal-dense-gemms-non-grouped)
 and [dense GEMM API contracts](docs/api/dense_fused.md).

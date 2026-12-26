@@ -435,6 +435,15 @@ int int8_checks() {
         segmented.find("Fp8RowBiasEpilogue") != std::string::npos)
         throw std::runtime_error("FP8 segmented kernel selected the wrong mainloop or epilogue");
     ++count;
+
+    count += check_change<Runtime>(args, [](auto& a) {
+        cute::get<2>(a.kernel_params.problem_shape) = 7168;
+    }, "FP8 long-K promotion");
+    cute::get<2>(args.kernel_params.problem_shape) = 7168;
+    const auto promoted = Runtime::generate_impl(args);
+    if (promoted.find("Fp8ChannelwiseMainloop") == std::string::npos ||
+        promoted.find("gemm_comm") != std::string::npos)
+        throw std::runtime_error("Dense FP8 promotion must be independent of communication");
     return count;
 }
 
@@ -462,14 +471,16 @@ int fp8_cute_free_checks() {
     count += check_change<Runtime>(args, [](auto& a) {
         a.launch_info.grid_x = 30; a.launch_info.smem_bytes = 65536;
         a.launch_args = {dim3(30), dim3(256), 65536};
-        a.kernel_params.M = 24; a.kernel_params.N = 4609; a.kernel_params.K = 2304; a.kernel_params.G = 16;
+        a.kernel_params.M = 24; a.kernel_params.N = 4609; a.kernel_params.K = 6144; a.kernel_params.G = 16;
         a.kernel_params.stride_d_m = 4609; a.kernel_params.stride_d_g = 4609;
         a.kernel_params.ptr_A = reinterpret_cast<const void*>(uintptr_t(0x1000));
         a.kernel_params.ptr_B = reinterpret_cast<const void*>(uintptr_t(0x2000));
         a.kernel_params.ptr_D = reinterpret_cast<void*>(uintptr_t(0x3002));
     }, "runtime dims, strides, addresses and launch args", false);
     const auto src = Runtime::generate_impl(args);
-    if (src.find(kIsBatched ? "true, true>;" : "true, false>;") == std::string::npos)
+    count += check_change<Runtime>(args, [](auto& a) { a.kernel_params.K = 4096; },
+                                   "FP8 CuteFree promotion threshold", !kIsBatched);
+    if (src.find(kIsBatched ? "true, true, false>;" : "true, false, true>;") == std::string::npos)
         throw std::runtime_error("unexpected kIsBatched template instantiation in FP8 CuteFree codegen");
     if (src.find(kIsBatched ? "void ppu0015_batch_fp8_dense_gemm_cute_free(" : "void ppu0015_fp8_dense_gemm_cute_free(") == std::string::npos)
         throw std::runtime_error("FP8 CuteFree kernel name must preserve gemm naming convention");
@@ -556,6 +567,12 @@ int fp8_checks() {
     count += check_change<Segmented>(segmented, [](auto& a) { a.layout = InputLayout::kLinear; }, "linear input");
     count += check_change<Segmented>(segmented, [](auto& a) { a.layout = InputLayout::kColumnPipeline; }, "N pipeline");
     count += check_change<Segmented>(segmented, [](auto& a) { a.group_columns = true; }, "column grouping");
+
+    auto slab = args;
+    slab.launch_info.block_k = 512;
+    const auto scaled = Runtime::generate_impl(slab);
+    if (scaled.find("RebindFp8SlabMma") == std::string::npos || scaled.find("gemm_comm") != std::string::npos)
+        throw std::runtime_error("Dense FP8 BK512 scale layout must be independent of communication");
     count += check_change<Runtime>(args, [](auto& a) {
         cute::get<1>(a.kernel_params.problem_shape) = 768;
     }, "literal N");

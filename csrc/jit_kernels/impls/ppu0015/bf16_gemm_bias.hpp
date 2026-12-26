@@ -30,6 +30,7 @@ enum class Bf16GemmVariant {
 namespace bf16_bias {
 
 using deep_gemm_bf16_common::ConfigResult;
+using deep_gemm_bf16_common::DenseBf16Layout;
 using deep_gemm_bf16_common::get_num_tensor_sms_810e;
 
 constexpr char kPartialOffsets[] = R"(
@@ -89,12 +90,12 @@ static bool is_row_bias(const torch::Tensor& c, const torch::Tensor& d) {
            c.data_ptr() != d.data_ptr();
 }
 
-static HgtxRangeGuard profile(const torch::Tensor& d, const torch::Tensor& bias,
-                              int m, int n, int k, bool explicit_tile) {
+static HgtxRangeGuard profile(const torch::Tensor& d, int m, int n, int k, bool explicit_tile, DenseBf16Layout layout) {
     DgProfParam params;
     params.set_dense_fused_params("dense_bf16_bias", m, n, k, current_stream());
     params.add_params("fp32_out", int(d.scalar_type() == torch::kFloat));
-    if (explicit_tile || bias.size(0) != 1)
+    if (!layout.nt()) params.add_params("layout", layout.name());
+    if (explicit_tile)
         params.add_params("replayable", 0);
     return show_gemm_ut(params);
 }
@@ -614,18 +615,20 @@ static void launch_split_k(const torch::Tensor& a, const torch::Tensor& b, const
 
 template <typename Epilogue, auto LaunchPartial, auto LaunchFp32, auto LaunchBf16, auto LaunchBuffered>
 static void launch(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
-                   const torch::Tensor& bias, int m, int n, int k, const std::optional<ConfigResult>& configs) {
-    const auto plan = select(a, b, d, m, n, k, configs);
+                   const torch::Tensor& bias, int m, int n, int k, const std::optional<ConfigResult>& configs,
+                   DenseBf16Layout layout) {
+    // Only packed NT supports the split-K and buffered plans. Other layouts use the dense tile selector.
+    const auto plan = layout.nt() ? select(a, b, d, m, n, k, configs) : Plan{configs};
     if (plan.splits > 1)
         return launch_split_k<Epilogue>(a, b, d, bias.data_ptr(), m, n, k, plan, LaunchPartial);
     if (d.scalar_type() == torch::kFloat)
-        return LaunchFp32(a, b, d, m, n, k, plan.tile, bias.data_ptr<float>(), {});
+        return LaunchFp32(a, b, d, m, n, k, plan.tile, bias.data_ptr<float>(), layout);
 
     const auto* row = static_cast<const cutlass::bfloat16_t*>(bias.data_ptr());
     const bool pair_aligned = reinterpret_cast<uintptr_t>(row) % sizeof(uint32_t) == 0;
     if (plan.try_buffered && pair_aligned && LaunchBuffered(a, b, d, m, n, k, plan.tile, row))
         return;
-    LaunchBf16(a, b, d, m, n, k, plan.tile, row, {});
+    LaunchBf16(a, b, d, m, n, k, plan.tile, row, layout);
 }
 
 } // namespace bf16_bias
