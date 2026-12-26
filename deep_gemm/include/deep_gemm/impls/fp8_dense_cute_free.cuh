@@ -292,12 +292,14 @@ struct Fp8DenseCuteFreeKernel {
     }
   }
 
-  // Hide scale loads behind the prologue AIU wait. The promoted 2x4 warp
-  // tile also fits all eight scales without spilling.
-  // Keep the smaller budget for other layouts, notably 3x2.
-  static constexpr bool kPreloadScales = NonPersistent &&
-      (2 * kMmasM + kMmasN <= 6 ||
-       (Promote && !kIsBatched && BLOCK_K == 128 && kMmasM == 2 && kMmasN == 4));
+  // Hide scale loads behind the prologue AIU wait. A promoted 32x80 warp tile
+  // with an N tail uses 248 registers per thread on M890P. Limit its nine-scale
+  // preload to CTAs with at most 16 warps.
+  static constexpr bool kPreloadPromotedScales =
+      Promote && !kIsBatched && BLOCK_K == 128 && kMmasM == 2 &&
+      (kMmasN == 4 || (kMmasN == 5 && kWarpsMN <= 16));
+  static constexpr bool kPreloadScales =
+      NonPersistent && (2 * kMmasM + kMmasN <= 6 || kPreloadPromotedScales);
   struct ScaleCache { float sa_lo[kMmasM], sa_hi[kMmasM], sb[kMmasN]; };
 
   __device__ __forceinline__ void load_scales(
