@@ -531,6 +531,16 @@ int fp8_cute_free_checks() {
         single_wave(16, 2 * wave, 7168, true).value().block_n != 64 ||
         single_wave(17, 2 * 39 * 4 * 64, 7168).value().block_n != 64)
         throw std::runtime_error("FP8 CuteFree multi-wave BM16 dispatch mismatch");
+    // A promoted 64x32 warp tile spills at the fourth group of eight warps.
+    const int wide_limit = 39 * 24 * 32;
+    auto bounded = single_wave(64, wide_limit + 16, 7168);
+    if (!bounded || bounded->block_n != 128 || bounded->warp_m != 32 ||
+        bounded->num_stages != 5 || bounded->smem_bytes != 122880 ||
+        single_wave(64, 39 * 20 * 32, 7168).value().block_n != 640 ||
+        single_wave(48, wide_limit + 16, 7168).value().block_n != 800 ||
+        single_wave(64, wide_limit + 16, 4096).value().num_stages != 3 ||
+        single_wave(64, wide_limit + 16, 7168, true).value().num_stages != 3)
+        throw std::runtime_error("FP8 CuteFree promoted wide warp budget mismatch");
     // A 32x64 CTA has four residents per CU. Keep full waves and
     // rebalance the first partial wave without changing K accumulation.
     const int capacity_n = 39 * 4 * 64;

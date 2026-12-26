@@ -133,8 +133,14 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
             const int stages = std::min(5, kSmemPerCu / ((bm + tile.block_n) * 128));
             if (stages < 2) return base;
             auto wide = pick(bm, tile.block_n, 128, tile.warp_m, tile.warp_n, stages);
-            if (wide && cf_ceil_div(wide->grid_x, physical_sms) < cf_ceil_div(base->grid_x, capacity))
+            if (wide && cf_ceil_div(wide->grid_x, physical_sms) < cf_ceil_div(base->grid_x, capacity)) {
+                // Beyond 24 warps, a 64x32 warp has only 128 registers per thread
+                // and spills the extra FP32 accumulator. Keep eight warps and use
+                // the spare shared memory for two more pipeline stages.
+                if (tile.warp_m == 64 && tile.warp_n == 32 && tile.block_n > 24 * tile.warp_n)
+                    return pick(bm, 128, 128, 32, 32, 5);
                 return wide;
+            }
             return base;
         };
 
