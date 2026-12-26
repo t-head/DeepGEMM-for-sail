@@ -518,14 +518,15 @@ int int8_checks() {
         trim_tall(512, 3072).first || trim_tall_fp8_tile(192, 7168, 0).first)
         throw std::runtime_error("Dense FP8 tall tile wave guard mismatch");
     for (int bn : {128, 160}) {
-        if (prefer_two_wave_fp8_square(384, 39 * bn, 39, 192, bn) ||
-            !prefer_two_wave_fp8_square(384, 39 * bn + 16, 39, 192, bn) ||
-            !prefer_two_wave_fp8_square(384, 39 * 192, 39, 192, bn) ||
-            prefer_two_wave_fp8_square(384, 39 * 192 + 16, 39, 192, bn) ||
-            prefer_two_wave_fp8_square(192, 7168, 39, 192, bn) ||
-            prefer_two_wave_fp8_square(385, 7168, 39, 192, bn) ||
-            prefer_two_wave_fp8_square(384, 7168, 39, 256, bn) ||
-            prefer_two_wave_fp8_square(384, 7168, 0, 192, bn))
+        if (prefer_two_row_fp8_square(384, 39 * bn, 39, 192, bn) ||
+            !prefer_two_row_fp8_square(384, 39 * bn + 16, 39, 192, bn) ||
+            !prefer_two_row_fp8_square(384, 39 * 192, 39, 192, bn) ||
+            prefer_two_row_fp8_square(384, 39 * 192 + 16, 39, 192, bn) != (bn == 128) ||
+            !prefer_two_row_fp8_square(384, 78 * bn + 16, 39, 192, bn) ||
+            prefer_two_row_fp8_square(192, 7168, 39, 192, bn) ||
+            prefer_two_row_fp8_square(385, 7168, 39, 192, bn) ||
+            prefer_two_row_fp8_square(384, 7168, 39, 256, bn) ||
+            prefer_two_row_fp8_square(384, 7168, 0, 192, bn))
             throw std::runtime_error("Dense FP8 square wave guard mismatch");
     }
     count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");

@@ -1153,11 +1153,12 @@ inline std::pair<int, int> trim_tall_fp8_tile(int m, int n, int sms) {
     return ceil_div(m, 192) == rows ? std::pair{192, 128} : std::pair{0, 0};
 }
 
-// For two M tiles, each N column takes two CTAs. Widen only when the
-// previous grid needs a third wave and the square grid fits in two.
-inline bool prefer_two_wave_fp8_square(int m, int n, int sms, int bm, int bn) {
-    return bm == 192 && (bn == 128 || bn == 160) && ceil_div(m, bm) == 2 && sms > 0 &&
-           n > int64_t(sms) * bn && n <= int64_t(sms) * bm;
+// Two M tiles require two CTAs per N block. Widen only to remove a wave.
+inline bool prefer_two_row_fp8_square(int m, int n, int sms, int bm, int bn) {
+    if (bm != 192 || (bn != 128 && bn != 160) || ceil_div(m, bm) != 2 || sms <= 0)
+        return false;
+    const auto waves = [=](int tile_n) { return (2LL * ceil_div(n, tile_n) + sms - 1) / sms; };
+    return waves(bm) < waves(bn);
 }
 
 // The additional FP32 accumulator makes wide warp tiles spill on PPU0015.

@@ -816,7 +816,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
     }
     if (compact_m || trim_m) {
         // Keep 16 warps for grouped promotion on the wider grid.
-        if (prefer_two_wave_fp8_square(m, n, num_sms_new, block_m, block_n)) {
+        if (prefer_two_row_fp8_square(m, n, num_sms_new, block_m, block_n)) {
             block_n = block_m;
             warp_m = warp_n = 48;
         }
