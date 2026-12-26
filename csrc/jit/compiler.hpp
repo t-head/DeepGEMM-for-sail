@@ -341,7 +341,8 @@ public:
                     per_kernel_flags += " -Xllvm -ppu-pref-mma-reuse=true";
             }
             if (name == "ppu0015_attention_mqa_logits_fp4" || name == "ppu0015_attention_sparse_mqa_logits_fp4" ||
-                name == "ppu0015_attention_paged_mqa_logits_fp4_grouped") {
+                name == "ppu0015_attention_paged_mqa_logits_fp4_grouped" ||
+                name == "ppu0015_attention_paged_mqa_logits_fp4_physical_union") {
                 per_kernel_flags += " -Xllvm -ppu-force-vregrr=true";
             }
             if (name.find("w4a16") != std::string::npos || name.find("w4a8_nvfp4") != std::string::npos) {
