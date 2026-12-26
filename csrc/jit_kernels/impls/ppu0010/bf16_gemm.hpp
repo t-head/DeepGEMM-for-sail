@@ -1052,8 +1052,20 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         2 * ceil_div<int64_t>(after * other, num_sms) <= ceil_div<int64_t>(before * other, num_sms)) {
                         (grow_m ? bm : bn) = 320;
                         (grow_m ? wm : wn) = 80;
-                        nst = 3;
-                        ns = std::min<int64_t>(num_sms, after * other);
+                        const auto blocks = after * other;
+                        const auto narrow = after * ceil_div<int64_t>(n, 192);
+                        // Keep the wave count after growing M. Narrowing N
+                        // then saves a quarter of the output work per CTA
+                        // and leaves room for a fourth input stage.
+                        if (grow_m && ceil_div<int64_t>(narrow, num_sms) <= ceil_div<int64_t>(blocks, num_sms)) {
+                            bn = 192;
+                            wn = 48;
+                            nst = 4;
+                            ns = std::min<int64_t>(num_sms, narrow);
+                        } else {
+                            nst = 3;
+                            ns = std::min<int64_t>(num_sms, blocks);
+                        }
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                     } else if (k >= 2048) {
                         // Let longer reductions amortize the work of a wider
