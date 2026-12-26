@@ -1145,6 +1145,25 @@ inline bool prefer_tall_fp8_tile(int m, int n, int k, int sms) {
     return current > 1 && waves(256, 128) <= current;
 }
 
+// For a grid eligible for rotation, keep the wide tile if three B panels
+// can share a full wave without adding more than 1/8 extra waves.
+inline bool prefer_fp8_three_panels(int m, int n, int k, int sms) {
+    if (m < 3 * 16 * 128 || k % 512 || sms <= 0 || sms % 3)
+        return false;
+    const auto waves = [&](int bm, int bn) {
+        const int64_t tiles = int64_t(ceil_div(m, bm)) * ceil_div(n, bn);
+        return (tiles + sms - 1) / sms;
+    };
+    // Keep full BN128 waves. An odd tail smaller than one panel group
+    // leaves too few columns to amortize padding to BN256.
+    const int columns = ceil_div(n, 128);
+    const int tail = columns % sms;
+    if (tail == 0 || (columns % 2 && tail < sms / 3))
+        return false;
+    const auto tall = waves(256, 128);
+    return tall > 2 && 8 * waves(128, 256) <= 9 * tall;
+}
+
 // Refine a rotated 256x128 tile after compact selection. Prefer one wave,
 // then fill two waves with narrower N tiles. Otherwise trim M without
 // adding another pass over B.

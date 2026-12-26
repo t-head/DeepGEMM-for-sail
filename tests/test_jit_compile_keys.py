@@ -541,8 +541,20 @@ int int8_checks() {
         prefer_fp8_two_row_fit(448, 5120, 8192, 39, 192, 128) ||
         prefer_fp8_two_row_fit(448, 5120, 8192, 0, 256, 128))
         throw std::runtime_error("Dense FP8 two-row fit guard mismatch");
+    if (prefer_fp8_three_panels(6143, 7168, 6144, 39) ||
+        !prefer_fp8_three_panels(6144, 7168, 6144, 39) ||
+        prefer_fp8_three_panels(6144, 7168, 6272, 39) ||
+        prefer_fp8_three_panels(6144, 256, 6144, 39) ||
+        !prefer_fp8_three_panels(6144, 2112, 7168, 39) ||
+        prefer_fp8_three_panels(8192, 4992, 6144, 39) ||
+        prefer_fp8_three_panels(8192, 9984, 6144, 39) ||
+        prefer_fp8_three_panels(12288, 1152, 5120, 39) ||
+        !prefer_fp8_three_panels(12288, 1280, 5120, 39) ||
+        prefer_fp8_three_panels(6144, 7168, 6144, 38) ||
+        prefer_fp8_three_panels(6144, 7168, 6144, 0))
+        throw std::runtime_error("Dense FP8 three-panel wave guard mismatch");
     count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");
-    count += check_change<Runtime>(args, [](auto& a) { a.group_m_tiles = true; }, "dense FP8 M grouping");
+    count += check_change<Runtime>(args, [](auto& a) { a.group_m_tiles = 16; }, "dense FP8 M grouping");
     if (!prefer_fp8_b_reuse(2048, 8208, 8192) || prefer_fp8_b_reuse(2047, 8208, 8192) ||
         !prefer_fp8_b_reuse(2048, 8192, 8192) || prefer_fp8_b_reuse(2048, 32768, 4096) ||
         prefer_fp8_b_reuse(2048, 32768, 4224) || prefer_fp8_b_reuse(2048, 8209, 8192))
@@ -555,11 +567,13 @@ int int8_checks() {
         prefer_fp8_panel_prefetch(6144, 12288, 7168, 0))
         throw std::runtime_error("Dense FP8 panel prefetch guard mismatch");
     auto grouped = args;
-    grouped.group_m_tiles = true;
+    grouped.group_m_tiles = 16;
     grouped.launch_info.block_n = 256;
     grouped.launch_info.block_k = grouped.launch_info.warp_k = 128;
     grouped.kernel_params.problem_shape = cute::make_tuple(6144, 12288, 7168, 1);
     count += check_change<Runtime>(grouped, [](auto& a) { a.prefetch_next = true; }, "grouped FP8 next tile");
+    grouped.grouped_promotion = true;
+    count += check_change<Runtime>(grouped, [](auto& a) { a.group_m_tiles = 13; }, "dense FP8 scheduler group width");
     const auto promoted = Runtime::generate_impl(args);
     if (promoted.find("Fp8ChannelwiseMainloop") == std::string::npos ||
         promoted.find("gemm_comm") != std::string::npos)

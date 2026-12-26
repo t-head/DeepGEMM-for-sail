@@ -112,7 +112,7 @@ public:
         bool prefetch_next = false;
         bool vector_store = false;
         bool grouped_promotion = false;
-        bool group_m_tiles = false;
+        int group_m_tiles = 0;
     };
 
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace) {
@@ -297,7 +297,7 @@ __global__ void {10}(
                            source.kernel_arguments, source.dispatch, source.dispatch_arguments, source.min_blocks,
                            Kernel::extra_header, Kernel::mainloop, Kernel::epilogue, sizeof(EpilogueArgs),
                            args.vector_store ? ", true, true" : args.prefetch_next ? ", true" : "",
-                           args.group_m_tiles ? ", 16" : "");
+                           args.group_m_tiles ? fmt::format(", {}", args.group_m_tiles) : "");
     }
 
     template <class Kernel = Components>
@@ -795,7 +795,9 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         warp_m == 32 && warp_n == 64 && warp_k == block_k && num_stages == 4;
     const bool wide_tile = dense_128 && block_n == 256;
     const bool square_tile = dense_128 && block_n == 128;
-    const bool tall_tile = wide_tile && prefer_tall_fp8_tile(m, n, k, num_sms_new);
+    const bool rotate = wide_tile && prefer_tall_fp8_tile(m, n, k, num_sms_new);
+    const bool three_panels = rotate && prefer_fp8_three_panels(m, n, k, num_sms_new);
+    const bool tall_tile = rotate && !three_panels;
     if (tall_tile) {
         std::swap(block_m, block_n);
         std::swap(warp_m, warp_n);
@@ -912,12 +914,14 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
 
         args.group_m_tiles = wide_tile && !tall_tile &&
             (prefer_fp8_b_reuse(m, n, k) || compact_m == 96 ||
-             (!compact_m && prefer_fp8_three_rows(m, n, k, num_sms_new, block_m, block_n)));
+             (!compact_m && prefer_fp8_three_rows(m, n, k, num_sms_new, block_m, block_n))) ? 16 : 0;
+        if (three_panels)
+            args.group_m_tiles = num_sms_new / 3;
         // Require more than two waves to amortize next-tile scheduling.
         const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
         // Unroll four BK128 tiles per FP32 promotion without changing the reduction order.
         // Keep the rolled loop on the 24-warp 192x192 tile to limit register pressure.
-        args.grouped_promotion = two_row_fit || (tall_tile && trim_n != 192) || compact_m != 0 ||
+        args.grouped_promotion = two_row_fit || (rotate && trim_n != 192) || compact_m != 0 ||
             ((wide_tile || square_tile) && prefer_fp8_unroll(m, n, k, num_sms_new, tiles, block_n));
         args.prefetch_next = allow_dense_opt && !fp8_dense_needs_promotion(k) &&
             block_k == 128 && warp_k == block_k &&
