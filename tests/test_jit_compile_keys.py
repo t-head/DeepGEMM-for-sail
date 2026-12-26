@@ -553,6 +553,12 @@ int int8_checks() {
         prefer_fp8_three_panels(6144, 7168, 6144, 38) ||
         prefer_fp8_three_panels(6144, 7168, 6144, 0))
         throw std::runtime_error("Dense FP8 three-panel wave guard mismatch");
+    if (prefer_fp8_streamed_groups(6656, 39) ||
+        !prefer_fp8_streamed_groups(7168, 39) ||
+        prefer_fp8_streamed_groups(8192, 38) ||
+        prefer_fp8_streamed_groups(8192, 48) ||
+        prefer_fp8_streamed_groups(8192, 0))
+        throw std::runtime_error("Dense FP8 streamed group guard mismatch");
     count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");
     count += check_change<Runtime>(args, [](auto& a) { a.group_m_tiles = 16; }, "dense FP8 M grouping");
     if (!prefer_fp8_b_reuse(2048, 8208, 8192) || prefer_fp8_b_reuse(2047, 8208, 8192) ||
@@ -575,6 +581,8 @@ int int8_checks() {
     auto prefetched_g16 = grouped;
     prefetched_g16.prefetch_next = true;
     count += check_change<Runtime>(prefetched_g16, [](auto& a) { a.grouped_promotion = true; }, "prefetched FP8 promotion unroll");
+    prefetched_g16.grouped_promotion = true;
+    count += check_change<Runtime>(prefetched_g16, [](auto& a) { a.group_m_tiles = 13; }, "prefetched FP8 group width");
     grouped.grouped_promotion = true;
     count += check_change<Runtime>(grouped, [](auto& a) { a.group_m_tiles = 13; }, "dense FP8 scheduler group width");
     grouped.group_m_tiles = 13;
