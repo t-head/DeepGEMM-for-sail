@@ -1075,6 +1075,24 @@ inline bool prefer_fp8_b_reuse(int m, int n, int k) {
     return m >= 16 * 128 && n % 16 == 0 && fp8_dense_needs_promotion(k) && k % 512 == 0;
 }
 
+// Both orientations use 15 warps, BK128, four stages and 176 KiB.
+// With at most two M tiles, prefer fewer waves
+// or fewer passes over B at the same wave count.
+inline int compact_fp8_block_m(int m, int n, int k, int sms, int bm, int bn) {
+    if (m <= 128 || m > 2 * 192 || sms <= 0 || !fp8_dense_needs_promotion(k) || k % 512 || n % 16)
+        return 0;
+    const int rows = ceil_div(m, 192);
+    const int tm = m <= rows * 160 ? 160 : 192;
+    const int tn = tm == 160 ? 192 : 160;
+    const int old_rows = ceil_div(m, bm);
+    const auto waves = [=](int tiles_m, int tile_n) {
+        return (int64_t(tiles_m) * ceil_div(n, tile_n) + sms - 1) / sms;
+    };
+    const auto before = waves(old_rows, bn);
+    const auto after = waves(rows, tn);
+    return after < before || (after == before && rows < old_rows) ? tm : 0;
+}
+
 // The 128x256 and 256x128 orientations both use 16 warps and 192 KiB.
 // With multiple M tiles the taller layout loses on large streamed B matrices.
 inline bool prefer_tall_fp8_tile(int m, int n, int k, int sms) {

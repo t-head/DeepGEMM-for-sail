@@ -469,6 +469,15 @@ int int8_checks() {
         prefer_tall_fp8_tile(1024, 7168, 6272, 39) ||
         prefer_tall_fp8_tile(1024, 7168, 4096, 39))
         throw std::runtime_error("Dense FP8 tall tile guard mismatch");
+    // Equal waves require fewer M tiles. A rotated grid must shed a wave.
+    if (compact_fp8_block_m(320, 12288, 7168, 39, 128, 256) != 160 ||
+        compact_fp8_block_m(321, 12288, 7168, 39, 128, 256) != 192 ||
+        compact_fp8_block_m(176, 6240, 7168, 39, 256, 128) != 192 ||
+        compact_fp8_block_m(176, 6256, 7168, 39, 256, 128) ||
+        compact_fp8_block_m(376, 49408, 7168, 39, 128, 256) ||
+        compact_fp8_block_m(385, 6144, 7168, 39, 128, 256) ||
+        compact_fp8_block_m(160, 6144, 4224, 39, 128, 256))
+        throw std::runtime_error("Dense FP8 compact tile wave guard mismatch");
     count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");
     count += check_change<Runtime>(args, [](auto& a) { a.group_m_tiles = true; }, "dense FP8 M grouping");
     if (!prefer_fp8_b_reuse(2048, 8208, 8192) || prefer_fp8_b_reuse(2047, 8208, 8192) ||
