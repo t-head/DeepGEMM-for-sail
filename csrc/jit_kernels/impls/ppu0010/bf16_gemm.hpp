@@ -1105,7 +1105,17 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         wn = 48;
                         bk = warp_k = 64;
                         nst = 5;
-                        ns = std::min<int64_t>(num_sms, after);
+                        // Reuse B across more rows when both B loads and waves
+                        // fall by a third. The taller tile needs one fewer stage.
+                        const auto tall_rows = ceil_div<int64_t>(m, 320);
+                        const auto tall = tall_rows * ceil_div<int64_t>(n, bn);
+                        if (k >= 2048 && 3 * tall_rows <= 2 * rows &&
+                            3 * ceil_div<int64_t>(tall, num_sms) <= 2 * ceil_div<int64_t>(after, num_sms)) {
+                            bm = 320;
+                            wm = 80;
+                            nst = 4;
+                        }
+                        ns = std::min<int64_t>(num_sms, bm == 320 ? tall : after);
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                     }
                 }
