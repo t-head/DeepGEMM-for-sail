@@ -946,6 +946,9 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         args.vector_store = args.prefetch_next && block_m == 256 && block_n == 256 &&
             warp_m == 64 && warp_n == 64 && num_stages == 4 && tiles > 8 * num_sms_new &&
             out.is_contiguous() && reinterpret_cast<uintptr_t>(converted_output) % 8 == 0;
+        // Traverse N first when all B panels are full and fit the LLC reuse budget.
+        if (args.vector_store && n % block_n == 0 && int64_t(n) * k <= (32LL << 20))
+            args.group_m_tiles = 1;
         const auto& runtime = compiler->build_cached<PPU0015_DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
         const auto& kernel = runtime->kernel;
         int blocks_per_cu = 0;

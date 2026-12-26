@@ -405,6 +405,9 @@ int int8_checks() {
     auto prefetched = args;
     prefetched.prefetch_next = true;
     count += check_change<Runtime>(prefetched, [](auto& a) { a.vector_store = true; }, "dense FP8 BF16x4 store");
+    auto vectorized = prefetched;
+    vectorized.vector_store = true;
+    count += check_change<Runtime>(vectorized, [](auto& a) { a.group_m_tiles = 1; }, "dense FP8 N traversal");
     const auto plain = Runtime::generate_impl(args);
     auto biased = args;
     biased.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x1000));
