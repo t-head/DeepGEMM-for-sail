@@ -881,12 +881,12 @@ def test_sparse_workspace():
 
     PAGE_KV = 128
     BLOCK_KV = 8
-    TOPK_BLOCKS = 32
     NUM_PAGES = 32
 
     class PagedCase:
-        def __init__(self, rows, phase=0):
+        def __init__(self, rows, phase=0, topk_blocks=32, unaligned=False):
             self.rows = rows
+            self.topk_blocks = topk_blocks
             self.q = (
                 torch.full((rows, 1, 32, 64), 0x22, dtype=torch.int8, device="cuda"),
                 torch.full((rows, 1, 32), 0x7F7F7F7F, dtype=torch.int32, device="cuda"),
@@ -901,7 +901,8 @@ def test_sparse_workspace():
             self.kv = storage.view(NUM_PAGES, PAGE_KV, 1, 68)
             self.lens = torch.empty(rows, dtype=torch.int32, device="cuda")
             self.table = torch.empty((rows, 9), dtype=torch.int32, device="cuda")
-            self.blocks = torch.empty((rows, TOPK_BLOCKS), dtype=torch.int32, device="cuda")
+            storage = torch.empty(rows * topk_blocks + int(unaligned), dtype=torch.int32, device="cuda")
+            self.blocks = storage[int(unaligned):].view(rows, topk_blocks)
             self.requests = torch.tensor([i // 3 for i in range(rows)], dtype=torch.int32, device="cuda")
             self.update(phase)
 
@@ -914,21 +915,22 @@ def test_sparse_workspace():
             blocks, counts, expected, valid = [], [], [], []
             for length, table in zip(lens, tables):
                 available = (length + BLOCK_KV - 1) // BLOCK_KV
-                count = min(available, TOPK_BLOCKS)
+                count = min(available, self.topk_blocks)
                 selected = list(range(count))
                 if available > count:
                     selected[-1] = available - 1
-                blocks.append(selected + [0] * (TOPK_BLOCKS - count))
+                blocks.append(selected + [0] * (self.topk_blocks - count))
                 counts.append(count)
                 row_expected, row_valid = [], []
-                for slot in range(TOPK_BLOCKS):
+                for slot in range(count):
                     block = blocks[-1][slot]
                     physical_page = table[block // (PAGE_KV // BLOCK_KV)]
                     for token in range(BLOCK_KV):
                         row_expected.append(128 * (1 + physical_page % 2))
-                        row_valid.append(slot < count and block * BLOCK_KV + token < length)
-                expected.append(row_expected)
-                valid.append(row_valid)
+                        row_valid.append(block * BLOCK_KV + token < length)
+                padding = (self.topk_blocks - count) * BLOCK_KV
+                expected.append(row_expected + [0] * padding)
+                valid.append(row_valid + [False] * padding)
             self.lens.copy_(torch.tensor(lens, dtype=torch.int32))
             self.table.copy_(torch.tensor(tables, dtype=torch.int32))
             self.blocks.copy_(torch.tensor(blocks, dtype=torch.int32))
@@ -942,7 +944,7 @@ def test_sparse_workspace():
                 self.blocks, torch.int8, BLOCK_KV,
             )
             logits = deep_gemm.fp8_fp4_paged_sparse_mqa_logits(
-                self.q, self.kv, self.weights, metadata, TOPK_BLOCKS, BLOCK_KV,
+                self.q, self.kv, self.weights, metadata, self.topk_blocks, BLOCK_KV,
             )
             return metadata, logits
 
@@ -950,12 +952,12 @@ def test_sparse_workspace():
             metadata, logits = outputs
             ref = ref_paged_sparse_metadata(
                 self.blocks, self.counts, self.lens, self.table, self.requests,
-                PAGE_KV, BLOCK_KV, TOPK_BLOCKS,
+                PAGE_KV, BLOCK_KV, self.topk_blocks,
             )
             verify_paged_sparse_metadata(
                 decode_sparse_metadata(metadata, BLOCK_KV), ref, self.rows, self.requests,
             )
-            actual = logits[:, : TOPK_BLOCKS * BLOCK_KV].cpu()
+            actual = logits[:, : self.topk_blocks * BLOCK_KV].cpu()
             torch.testing.assert_close(actual[self.valid], self.expected[self.valid], rtol=0, atol=0)
 
 
@@ -1013,6 +1015,28 @@ def test_sparse_workspace():
         small_b.check(output_b)
     assert len(churn) == 4
     print("PASS: 40 replays, changing lengths/page mappings, exact metadata + logits", flush=True)
+
+    # Exercise staged P128 metadata with an odd row count, three-row request
+    # runs, and contiguous candidate views with/without vector alignment.
+    if deep_gemm.get_num_sms() == 39:
+        # With 32 rows the same top-k capacity takes the generic path. It must
+        # keep working when it reuses the stream workspace after staged Q2.
+        with torch.cuda.stream(first):
+            generic = PagedCase(32, topk_blocks=2048)
+        generic_graph, generic_outputs = capture(generic, first)
+        for unaligned in (False, True):
+            with torch.cuda.stream(first):
+                staged = PagedCase(65, topk_blocks=2048, unaligned=unaligned)
+            g, outputs = capture(staged, first)
+            with torch.cuda.stream(first):
+                staged.update(3)
+                g.replay()
+                generic.update(5)
+                generic_graph.replay()
+            first.synchronize()
+            staged.check(outputs)
+            generic.check(generic_outputs)
+        print("PASS: staged P128 metadata and exact logits after replay", flush=True)
 
     cold_stream = torch.cuda.Stream()
     with torch.cuda.stream(cold_stream):
