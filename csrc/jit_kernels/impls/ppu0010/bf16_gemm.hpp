@@ -874,6 +874,20 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     nst = 4;
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
+                // Trade wide two-stage loads for four stages and two
+                // warp rows only when the narrower grid has no extra tail wave.
+                if (!limited && bm == 112 && bn == 672 && wm == bm && wn == 48 &&
+                    bk == 64 && warp_k == bk && nst == 2 && m > 96 && m <= bm &&
+                    k >= 2048 && k % 64 == 0 && n % 8 == 0 &&
+                    ceil_div<int64_t>(n, 320LL * num_sms) == 2 * ceil_div<int64_t>(n, bn * num_sms)) {
+                    bm = 128;
+                    bn = 320;
+                    wm = 64;
+                    wn = 32;
+                    nst = 4;
+                    ns = num_sms;
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                }
                 // In wide single-row grids, expose four shorter K stages
                 // at the same shared-memory footprint. Give each warp 32
                 // columns to keep the number of consumer warps bounded.
