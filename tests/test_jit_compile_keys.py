@@ -807,6 +807,21 @@ int fp8_cute_free_checks() {
         single_wave(16, 39 * 96 + 16, 7168).value().block_n != 32 ||
         single_wave(16, 39 * 80, 6144, true).value().block_n != 32)
         throw std::runtime_error("FP8 CuteFree BM16 single-CTA column mismatch");
+    const auto panel80 = single_wave(17, 38 * 80 + 16, 6144), tall = single_wave(64, 39 * 80, 7168);
+    const auto three_rows = single_wave(48, 39 * 80 + 16, 5120);
+    if (!panel80 || !tall || !three_rows ||
+        (std::getenv("DG_INT8_ADAPTIVE") ?
+            (panel80->block_n == 80 || tall->block_n == 80 || three_rows->block_n == 96) :
+            (panel80->block_n != 80 || panel80->grid_x != 39 || panel80->num_stages != 6 || panel80->warp_m != 16 ||
+             tall->block_n != 80 || tall->warp_m != 32 || tall->smem_bytes != 221184 ||
+             three_rows->block_n != 96 || three_rows->warp_m != 16 || three_rows->num_stages != 6)))
+        throw std::runtime_error("FP8 CuteFree long-K N panel mismatch");
+    if (single_wave(32, 38 * 80, 6144).value().block_n == 80 ||
+        single_wave(32, 39 * 80, 5632).value().block_n == 80 ||
+        single_wave(48, 39 * 80, 7168, true).value().block_n == 80 ||
+        single_wave(48, 39 * 96, 4096).value().block_n == 96 ||
+        single_wave(49, 39 * 96, 6144).value().block_n == 96)
+        throw std::runtime_error("FP8 CuteFree long-K N panel fallback mismatch");
     // BM16 keeps the same column coverage with twice as many resident CTAs.
     const int wave = 39 * 5 * 64;
     auto narrow_warp = single_wave(16, 2 * wave, 7168);
