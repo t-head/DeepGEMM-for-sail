@@ -970,6 +970,9 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         int blocks_per_cu = 0;
         HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
         args.launch_args.grid_dim.x *= blocks_per_cu;
+        // Skip CTAs that would exhaust the dense scheduler on their first fetch.
+        if (allow_dense_opt && m <= 16 && num_stages == 2)
+            args.launch_args.grid_dim.x = static_cast<unsigned>(std::min<int64_t>(args.launch_args.grid_dim.x, tiles));
 
         DgProfParam dg_prof_params;
         if (deep_gemm::profiling_enabled()) {
