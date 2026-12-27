@@ -558,7 +558,12 @@ struct CollectiveMmaScaleFp4
         constexpr int bn = size<1>(TileShape{}), bk = size<2>(TileShape{});
         static_assert(bk == 64);
         auto* dst = raw_pointer_cast(tBsB(_,_,_,k_pipe_write).data());
+        // Multiple M panels issued together consume the same weight columns.
+#if DG_MEGAMOE_DECODE_GROUP_M > 1
+        asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b8 "
+#else
         asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b8 "
+#endif
                      "[%0], [%1], {%2,%3,%4}, {%5,%3,%4}, {%6,%7}, {%8,%9,%9}, %4;"
                      :: "r"(dst), "l"(weight_tile), "r"(K), "r"(bn), "r"(1), "r"(bk),
                         "l"(uint64_t(K)), "l"(uint64_t(K) * bn), "r"(k_idx * bk), "r"(0));
@@ -611,12 +616,28 @@ struct CollectiveMmaScaleFp4
     int ks_loaded_k = 0;
     int ks_next_bnd = 0;
     uint32_t ks_cur_stripe = 0;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    if constexpr (SfaScaleBlocks > 0 && CopyWorkers > 1) {
+      // K0 has already acquired the first stripe from all producers.
+      if (pipeline.preloaded_stages) {
+        ks_next_bnd = params_.copy_k_tiles_per_flag;
+        ks_cur_stripe = 1;
+      }
+    }
+#endif
     auto wait_stripe = [&]() {
-      static_assert(StripeK == 0 || CopyWorkers == 1);
+      static_assert(StripeK == 0 || CopyWorkers == 1 || StripeK >= SfaTotalKTiles);
       if constexpr (StripeK > 0 && StripeK >= SfaTotalKTiles) {
         // K0 acquires the entire M block when the producer publishes just once.
-        if (warp_idx == 0 && !pipeline.preloaded_stages && ks_loaded_k == 0)
-          deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1);
+        if (warp_idx == 0 && !pipeline.preloaded_stages && ks_loaded_k == 0) {
+          if constexpr (CopyWorkers == 1) {
+            deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1);
+          } else {
+            if (lane_idx < CopyWorkers)
+              deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags + lane_idx, params_.generation, 1);
+            __syncwarp();
+          }
+        }
       } else if constexpr (StripeK > 0) {
         if (warp_idx == 0 && ks_loaded_k >= pipeline.preloaded_stages && ks_loaded_k % StripeK == 0)
           deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation,
@@ -773,7 +794,12 @@ struct CollectiveMmaScaleFp4
 
     // Only MegaMoE L1 supplies a static K extent through its SFA partitions.
     // Leave the first tile in the existing prologue and peel the last one.
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    // Both projections contain at least two K tiles, including short M panels.
+    constexpr bool peel_last = true;
+#else
     constexpr bool peel_last = SfaTotalKTiles > 1 && (BlockM == 128 || BlockM == 256);
+#endif
     auto process_kblock_iterations = [&](auto k_block, auto last) {
       if constexpr (k_block == K_BLOCK_MAX - 1)
       {

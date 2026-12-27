@@ -24,6 +24,7 @@ void ppu0015_fp4_mega_moe_decode(
         layout::SymBuffer<Ranks> peers, MegaMoEReduceParams reduce) {
     // Both K dimensions count packed FP4 bytes. Gated activation halves UpN.
     static_assert(UpK * 2 == DownN && UpN == 4 * DownK);
+    static_assert(UpK > BK && DownK > BK);
     static_assert(BM >= 32 && BN == 256 && BK == 64);
     static_assert(Up::Kernel::SharedStorageSize <= Smem && Down::Kernel::SharedStorageSize <= Smem);
     extern __shared__ char scratch[];
@@ -37,13 +38,16 @@ void ppu0015_fp4_mega_moe_decode(
     Scheduler state{params};
     sched::IndexedMegaMoEBlocks metadata{scheduler.copy_grouped_layout,
                                          static_cast<uint32_t>(scheduler.copy_grouped_layout[MegaMoEBlockTable::kBlockCount])};
-    const sched::MegaMoEWorkQueue queue{scheduler.decode_queue(), reinterpret_cast<uint32_t*>(scratch)};
+    // The previous epilogue has already joined the CTA. Keep the next
+    // ticket separate so it cannot alias the scatter or operand storage.
+    __shared__ uint32_t down_ticket;
+    const sched::MegaMoEWorkQueue queue{scheduler.decode_queue(), &down_ticket};
+    if constexpr (Up::kDecodeGroupM > 1) queue.prime(tid);
     #pragma clang loop licm(disable)
     while (true) {
-        __syncthreads();
-        queue.prime(tid);
+        if constexpr (Up::kDecodeGroupM == 1) queue.prime(tid);
         uint32_t m_block, n_block;
-        if (!state.template select_work<BM, Scheduler::kNumNBlocks>(queue.current(), m_block, n_block, metadata))
+        if (!state.template select_work<BM, Scheduler::kNumNBlocks, Up::kDecodeGroupM>(queue.current(), m_block, n_block, metadata))
             break;
         const int rows = state.curr_problem_m();
         typename Down::Mainloop::Params tile = down;
@@ -56,13 +60,15 @@ void ppu0015_fp4_mega_moe_decode(
         get<0>(tile.dB) = DownK;
         get<1>(tile.dSFB) = DownN;
 
-        // Every producer ticket for this block has already been issued. The
-        // CTA barrier also protects scratch reuse after all warps read the ticket.
+        // A returning copy CTA may reach this panel while its producers
+        // are still running. Acquire all columns before any warp reads A.
         if (tid == 0) {
             auto* done = scheduler.decode_completion(state.curr_global_block_m_idx);
             while (tix::ld_acq(done) != Up::Scheduler::kNumNBlocks) {}
         }
         __syncthreads();
+        // The CTA retired its ticket. MMA barriers publish the next claim.
+        if constexpr (Up::kDecodeGroupM > 1) queue.claim(tid);
         // Fetch the route after publication but before the down projection.
         layout::TokenSrcMetadata route{};
         if constexpr (Down::kEarlyRoute)
@@ -88,9 +94,19 @@ void ppu0015_fp4_mega_moe_decode(
         Up::decode_panel(rows - m_block * BM, compute);
     }
     comm::scatter_release<Ranks>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, DownBN == 256);
+    if constexpr (Up::kDecodeGroupM > 1) {
+        static_assert(Down::Kernel::kWaitByRank);
+        moe_reduce_dispatch<true, TopK, DownN, Ranks, Down::Kernel::MaxThreadsPerBlock,
+                            Parts, Reducers, epilogue::kTokenPanelMask<DownN>, true>(
+            peers.template get_base_ptr<const __ppu_bfloat16*>(), reduce.ids, reduce.weights,
+            static_cast<__ppu_bfloat16*>(reduce.output), scatter.token_capacity, Groups, reduce.tokens,
+            0, signals->scatter_arrivals, generation);
+    }
+    // Drain unused ranks before the next dispatch reuses the same workspace.
     comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation, reinterpret_cast<uint32_t*>(scratch));
-    mega_moe_reduce<typename Down::Kernel, Ranks, TopK, DownN, Groups, Parts, Reducers, true>(
-        peers, scheduler.shape_m / Ranks, reduce, *reinterpret_cast<const uint64_t*>(scratch));
+    if constexpr (Up::kDecodeGroupM == 1)
+        mega_moe_reduce<typename Down::Kernel, Ranks, TopK, DownN, Groups, Parts, Reducers, true>(
+            peers, scheduler.shape_m / Ranks, reduce, *reinterpret_cast<const uint64_t*>(scratch));
 }
 
 }  // namespace deep_gemm

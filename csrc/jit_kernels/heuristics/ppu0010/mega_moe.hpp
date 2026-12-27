@@ -456,6 +456,23 @@ static MegaMoEL1Config get_l1_config(
     return {wider.tile, plan.num_blocks, copy.k_tiles_per_flag, plan.workers};
 }
 
+// Group neighboring M panels only when dense fan-out and enough full rows
+// justify caching B. Keep each group within two rounds of cooperative copies.
+static int fp4_decode_group_m(int expected_m, int hidden, int intermediate, int groups,
+                              int topk, int ranks, int sms) {
+    constexpr int bm = 128, bn = 256;
+    const int rows = expected_m - 1;
+    if (rows > 2 * bm || topk < ranks || groups < sms ||
+        std::max(hidden, 2 * intermediate) / bn > sms / 2 || intermediate < 512)
+        return 1;
+    // Look across two copy rounds. A CTA returns to the down queue only
+    // after its last publication, leaving the up queue independent.
+    const int window = 2 * ((sms - 1) / 4);
+    int span = 1;
+    while (2 * span <= window) span *= 2;
+    return span;
+}
+
 // Choose the shared M geometry from the two work queues. This is a
 // profitability decision only. Shape and workspace checks live at launch.
 static int fp4_decode_block_m(int expected_m, int hidden, int intermediate, int groups, int sms) {

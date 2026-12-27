@@ -346,6 +346,21 @@ private:
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
         auto* local_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>();
+#if DG_MEGAMOE_DECODE_GROUP_M > 1
+        // BN256 panels start on 256-element boundaries. The low bits
+        // carry the destination rank through one shuffle per source row.
+        constexpr bool tagged = kEarlyRoute && !kWideScatterOffset &&
+            kSmemN == kTokenPanelCols && kWorldSize <= kTokenPanelCols;
+#else
+        constexpr bool tagged = false;
+#endif
+        constexpr uint32_t mask = kTokenPanelCols - 1;
+        uint32_t tag = 0;
+        if constexpr (tagged) {
+            const uint32_t slot = route.topk_idx * params_.token_capacity + route.token_idx;
+            tag = scatter_offset<kScatterTopK, kPanelMask>(
+                route.token_idx, slot, n_base, params_.token_capacity, N) | route.rank_idx;
+        }
         layout::TokenSrcMetadata metadata[kRowsPerSubtile];
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < kRowsPerSubtile; ++i) {
@@ -353,7 +368,11 @@ private:
             // Compact metadata has no padding after the last expert.
             // Mask the load itself, not only the later scatter store.
             metadata[i] = {};
-            if constexpr (kEarlyRoute) {
+            if constexpr (tagged) {
+                const uint32_t packed = __shfl_sync(0xffffffffu, tag, first_lane + i);
+                metadata[i].rank_idx = packed & mask;
+                metadata[i].token_idx = packed & ~mask;
+            } else if constexpr (kEarlyRoute) {
                 const int lane = first_lane + i;
                 metadata[i].rank_idx = __shfl_sync(0xffffffffu, route.rank_idx, lane);
                 metadata[i].token_idx = __shfl_sync(0xffffffffu, route.token_idx, lane);
@@ -379,11 +398,15 @@ private:
                 if (row < kSmemM && expert_row < valid_rows) {
                     __ppu_bfloat16* destination = scatter_buffer.map(
                         local_base, destination_rank);
-                    using Offset = std::conditional_t<kWideScatterOffset, uint64_t, uint32_t>;
-                    const Offset slot_token =
-                        Offset(token_info.topk_idx) * params_.token_capacity + token_info.token_idx;
-                    destination += scatter_offset<kScatterTopK, kPanelMask>(
-                        token_info.token_idx, slot_token, n_base, params_.token_capacity, N);
+                    if constexpr (tagged) {
+                        destination += token_info.token_idx;
+                    } else {
+                        using Offset = std::conditional_t<kWideScatterOffset, uint64_t, uint32_t>;
+                        const Offset slot_token =
+                            Offset(token_info.topk_idx) * params_.token_capacity + token_info.token_idx;
+                        destination += scatter_offset<kScatterTopK, kPanelMask>(
+                            token_info.token_idx, slot_token, n_base, params_.token_capacity, N);
+                    }
 
                     const auto* source = &shared_accumulator_stage(row, column);
                     if constexpr (kVector == 8) {

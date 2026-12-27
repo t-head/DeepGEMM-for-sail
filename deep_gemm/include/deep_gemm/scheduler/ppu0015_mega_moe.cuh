@@ -271,14 +271,21 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
         // The metadata producer reserved the first ticket of each compute CTA.
         if (current_iter++ == 0 && blockIdx.x >= kNumCopyBlocks)
             return blockIdx.x - kNumCopyBlocks;
-#endif
+        // Decode joins every warp before publishing each completed up tile.
+        // Keep its ticket outside the MMA scratch so only queue publication needs a barrier.
+        __shared__ uint32_t decode_ticket;
+        ticket_storage = &decode_ticket;
+#else
         // Finish the previous tile before reusing GEMM shared storage for a ticket.
         __syncthreads();
+#endif
         const MegaMoEWorkQueue queue{
             reinterpret_cast<uint32_t*>(params.copy_grouped_layout + MegaMoEBlockTable::kUpQueue), ticket_storage};
         queue.prime(threadIdx.x);
         const auto index = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
+#if !defined(DG_MEGAMOE_FP4_DECODE)
         __syncthreads();
+#endif
         return index;
     }
 
