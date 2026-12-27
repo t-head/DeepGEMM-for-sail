@@ -1125,6 +1125,15 @@ inline bool prefer_fp8_s2_prefetch(int n, int k, int bn, int wm, int wn) {
     return k >= 1024 && k <= 2048 && (n % bn != 0 || wm * wn < 192 * 32);
 }
 
+// For a predicated N tail, two rows of 12 warps fill all eight warp engines.
+// Keep the aligned epilogue and shorter grids on the unpadded M tile.
+inline bool prefer_fp8_s2_two_rows(int n, int k, int sms, int bn, int wm, int wn) {
+    return wm == 112 && wn == 48 && bn == 12 * wn && sms > 0 &&
+           n > 2LL * sms * bn && n <= 3LL * sms * bn &&
+           n % bn != 0 && n % 16 == 0 && k % 128 == 0 &&
+           prefer_fp8_s2_prefetch(n, k, bn, wm, wn);
+}
+
 // Overlap the next streamed B panel only after three full M groups.
 inline bool prefer_fp8_panel_prefetch(int m, int n, int k, int sms) {
     if (sms <= 0 || m < 3 * 16 * 128 || int64_t(n) * k <= (64 << 20))

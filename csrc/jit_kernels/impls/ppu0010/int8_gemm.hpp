@@ -791,6 +791,13 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
                                        const WorkConfigTuple& selected_config, Launch launch = nullptr,
                                        bool allow_dense_opt = false) {
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
+    if (allow_dense_opt && dense_s2_opt && num_stages == 2 && m <= block_m &&
+        block_m == warp_m && block_k == 128 && warp_k == block_k &&
+        prefer_fp8_s2_two_rows(n, k, num_sms_new, block_n, warp_m, warp_n)) {
+        block_m = 128;
+        warp_m = 64;
+        smem_config = deep_gemm_int8::get_smem_config(num_stages, k, block_m, block_n, block_k, 1);
+    }
     const bool dense_128 = allow_dense_opt && !dense_s2_opt && block_m == 128 && block_k == 128 &&
         warp_m == 32 && warp_n == 64 && warp_k == block_k && num_stages == 4;
     const bool wide_tile = dense_128 && block_n == 256;
