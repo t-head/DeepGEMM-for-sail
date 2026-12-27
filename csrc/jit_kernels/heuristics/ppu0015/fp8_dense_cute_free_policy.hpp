@@ -75,13 +75,19 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         return make_fp8_cute_free_config(bm, bn, bk, wm, wn, s, m, n, k, 1, num_sms, physical_sms, np && m <= bm);
     };
 
-    // A short odd number of BK64 tiles leaves a partial BK128 load. Use two
-    // warps per CTA and keep the grid resident with at least three stages.
+    // A short odd number of BK64 tiles leaves a partial BK128 load.
     if (k % 128 != 0) {
-        if (m > 16 || k % 64 || k > 5 * 64 || num_sms != physical_sms || tail_safe || n % 16 ||
+        if (k % 64 || k > 9 * 64 || num_sms != physical_sms || tail_safe || n % 16 ||
             n < 32LL * physical_sms || std::getenv("DG_INT8_ADAPTIVE") ||
             deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
             return std::nullopt;
+        // With three or four BN64 CTAs per CU, use BN32 for short
+        // rows and BN64 for tall rows. Both grids fit five stages.
+        if (n > 2LL * 64 * physical_sms && n <= 4LL * 64 * physical_sms) {
+            if (m > 64) return pick(cf_ceil_div(m, 32) * 32, 64, 64, 32, 32, 5);
+            return pick(cf_ceil_div(m, 16) * 16, 32, 64, m > 48 ? 32 : 16, 16, 5);
+        }
+        if (m > 16 || k > 5 * 64) return std::nullopt;
         constexpr int stage_bytes = (16 + 32) * 64;
         const int ctas_per_cu = cf_ceil_div(cf_ceil_div(n, 32), physical_sms);
         if (ctas_per_cu > cf_smem_occ(3 * stage_bytes)) return std::nullopt;
