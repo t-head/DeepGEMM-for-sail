@@ -626,27 +626,28 @@ int int8_checks() {
         prefer_fp8_s2_two_rows(114 * 576 - 16, 2176, 39, 576, 112, 48) ||
         prefer_fp8_s2_two_rows(114 * 576 - 16, 1536, 39, 576, 96, 48))
         throw std::runtime_error("Dense FP8 two-stage warp rows guard mismatch");
-    if (prefer_fp8_compact_prefetch(468, 4, 39) ||
-        !prefer_fp8_compact_prefetch(471, 4, 39) ||
-        !prefer_fp8_compact_prefetch(468, 4, 36))
-        throw std::runtime_error("Dense FP8 compact prefetch wave guard mismatch");
+    if (fp8_has_prefetch_waves(468, 4, 39) ||
+        !fp8_has_prefetch_waves(471, 4, 39) ||
+        !fp8_has_prefetch_waves(468, 4, 36))
+        throw std::runtime_error("Dense FP8 prefetch wave guard mismatch");
     count += check_change<Runtime>(args, [](auto& a) { a.grouped_promotion = true; }, "grouped FP8 promotion");
     count += check_change<Runtime>(args, [](auto& a) { a.group_m_tiles = 16; }, "dense FP8 M grouping");
     if (!prefer_fp8_b_reuse(2048, 8208, 8192) || prefer_fp8_b_reuse(2047, 8208, 8192) ||
         !prefer_fp8_b_reuse(2048, 8192, 8192) || prefer_fp8_b_reuse(2048, 32768, 4096) ||
         prefer_fp8_b_reuse(2048, 32768, 4224) || prefer_fp8_b_reuse(2048, 8209, 8192))
         throw std::runtime_error("Dense FP8 M grouping guard mismatch");
-    if (prefer_fp8_panel_prefetch(6143, 7168, 39) ||
-        !prefer_fp8_panel_prefetch(6144, 6144, 39) ||
-        !prefer_fp8_panel_prefetch(6144, 7168, 39) ||
-        !prefer_fp8_panel_prefetch(6144, 8192, 39) ||
-        !prefer_fp8_panel_prefetch(6144, 13312, 39) ||
-        !prefer_fp8_panel_prefetch(6144, 13824, 39) ||
-        !prefer_fp8_panel_prefetch(6144, 32768, 39) ||
-        prefer_fp8_panel_prefetch(6144, 13824, 38) ||
-        prefer_fp8_panel_prefetch(6144, 13824, 48) ||
-        prefer_fp8_panel_prefetch(6143, 13824, 39) ||
-        prefer_fp8_panel_prefetch(6144, 7168, 0))
+    if (prefer_fp8_panel_prefetch(2047, 7168, 39, 768, 4) ||
+        !prefer_fp8_panel_prefetch(2048, 6144, 39, 192, 4) ||
+        !prefer_fp8_panel_prefetch(2048, 7168, 39, 192, 4) ||
+        !prefer_fp8_panel_prefetch(2048, 13312, 39, 192, 4) ||
+        prefer_fp8_panel_prefetch(3328, 13824, 39, 468, 4) ||
+        !prefer_fp8_panel_prefetch(3328, 13824, 39, 494, 4) ||
+        prefer_fp8_panel_prefetch(6143, 13824, 39, 384, 4) ||
+        !prefer_fp8_panel_prefetch(6144, 13824, 39, 384, 4) ||
+        !prefer_fp8_panel_prefetch(6144, 32768, 39, 960, 4) ||
+        prefer_fp8_panel_prefetch(6144, 13824, 38, 960, 4) ||
+        prefer_fp8_panel_prefetch(6144, 13824, 48, 960, 4) ||
+        prefer_fp8_panel_prefetch(6144, 7168, 0, 960, 4))
         throw std::runtime_error("Dense FP8 panel prefetch guard mismatch");
     auto grouped = args;
     grouped.group_m_tiles = 16;

@@ -1140,11 +1140,19 @@ inline bool prefer_fp8_streamed_groups(int k, int sms) {
     return sms > 0 && sms % 3 == 0 && sms / 3 < 16 && fp8_panel_wave_bytes(k, sms) > (16 << 20);
 }
 
-// Three full M groups amortize the prologue even for cache-resident B.
-// Beyond the wave budget, prefetch only with three equal groups per wave.
-inline bool prefer_fp8_panel_prefetch(int m, int k, int sms) {
-    return sms > 0 && m >= 3 * 16 * 128 &&
-           (fp8_panel_wave_bytes(k, sms) <= (32 << 20) || prefer_fp8_streamed_groups(k, sms));
+// Short grids may not amortize the extra scheduling and staging of the next tile.
+inline bool fp8_has_prefetch_waves(int64_t tiles, int stages, int sms) {
+    return tiles > 3LL * stages * sms;
+}
+
+// One full M group suffices when the wave fits the LLC budget. Larger
+// working sets need balanced groups and either a tall or a long grid.
+inline bool prefer_fp8_panel_prefetch(int m, int k, int sms, int64_t tiles, int stages) {
+    if (sms <= 0 || m < 16 * 128)
+        return false;
+    if (fp8_panel_wave_bytes(k, sms) <= (32 << 20))
+        return true;
+    return prefer_fp8_streamed_groups(k, sms) && (m >= 3 * 16 * 128 || fp8_has_prefetch_waves(tiles, stages, sms));
 }
 
 // The scheduler clamps its 16-row group to the three actual rows. Keep a
@@ -1159,12 +1167,6 @@ inline bool prefer_fp8_three_rows(int m, int n, int k, int sms, int bm, int bn) 
 // per full wave as 4 rows of BN256 without rounding up another wave.
 inline bool prefer_fp8_compact_three_rows(int m, int n, int k, int sms) {
     return m > 3 * 128 && prefer_fp8_three_rows(m, n, k, sms, 160, 192);
-}
-
-// Prefetch on long three-row grids. Short grids do not reliably
-// amortize the extra scheduling and staging of the next tile.
-inline bool prefer_fp8_compact_prefetch(int64_t tiles, int stages, int sms) {
-    return tiles > 3LL * stages * sms;
 }
 
 // Compact tiles keep 15 warps and four BK128 stages. Prefer fewer waves,
