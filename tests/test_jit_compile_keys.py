@@ -800,6 +800,12 @@ int fp8_cute_free_checks() {
          single_wave(16, dense_tail - 16, 7168).value().num_stages != 2 ||
          single_wave(16, dense_tail, 8192).value().num_stages != 2))
         throw std::runtime_error("FP8 CuteFree multi-wave tail mismatch");
+    const auto seven = single_wave(49, 39 * 7 * 32, 1280);
+    if (!std::getenv("DG_INT8_ADAPTIVE") &&
+        (!seven || seven->block_n != 32 || seven->num_stages != 3 || seven->smem_bytes != 36 * 1024 ||
+         single_wave(49, 39 * 6 * 32, 1280).value().block_n != 64 ||
+         single_wave(49, 39 * 7 * 32 + 16, 1280).value().block_n != 64))
+        throw std::runtime_error("FP8 CuteFree seven-CTA decode mismatch");
     const auto short_rows = single_wave(32, 39 * 7 * 64, 1536);
     if (std::getenv("DG_INT8_ADAPTIVE") ? bool(short_rows) :
         (!short_rows || short_rows->block_n != 64 || short_rows->warp_n != 32 ||

@@ -304,6 +304,13 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
             if (auto c = try_1wave(32, 128, 16, 16, 5)) return c;
             return balance_waves(pick(48, 64, 128, 16, 32, 4));
         }
+        // Seven 36 KiB CTAs cover more than three BN64 panels without
+        // leaving a sparsely populated fourth panel on each CU.
+        if (num_sms == physical_sms && !tail_safe && n % 16 == 0 &&
+            k >= 1024 && k < 2048 && n > 3LL * 64 * physical_sms && n <= 7LL * 32 * physical_sms &&
+            !std::getenv("DG_INT8_ADAPTIVE") &&
+            !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
+            return pick(64, 32, 128, 32, 16, 3);
         for (int bn : {32, 64})
             for (int s : {5, 4})
                 if (auto c = try_1wave(bn, 128, 32, 16, s)) return c;
