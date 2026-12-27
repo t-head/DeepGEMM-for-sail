@@ -195,8 +195,13 @@ struct Fp8Mainloop {
       cutlass::arch::cp_async_fence();
       ++kt_load;
     }
+    // With two stages, one empty commit keeps wait_group 1 valid for a single K tile.
+    constexpr bool kPad = !OverlapPrologue && SplitAiu && !Promote && STAGES == 2 && kTotalWarps == 2;
+    if constexpr (kPad) {
+      if (kt_load < STAGES) cutlass::arch::cp_async_fence();
+    }
     after_prologue();
-    if (kt_load >= STAGES) cutlass::arch::cp_async_wait<STAGES - 1>();
+    if (kPad || kt_load >= STAGES) cutlass::arch::cp_async_wait<STAGES - 1>();
     else cutlass::arch::cp_async_wait<0>();
     __syncthreads();
 
