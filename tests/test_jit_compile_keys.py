@@ -418,6 +418,14 @@ int int8_checks() {
          short_decode(128, 7168, 1280) || !short_decode(112, 7168, 1024) || warp_k != 0))
         throw std::runtime_error("Short FP8 decode wave guard mismatch");
     ++count;
+    int split_k = 0;
+    const auto split = deep_gemm_int8::fp8_dense_wave_fit(102, 5120, 8192, decode_base, split_k);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? (split || split_k) :
+        (!split || *split != deep_gemm_int8::DenseTile{36, 112, 144, 256, 112, 16, 4, {262144, 128, 0}} ||
+         split_k != 128 || short_decode(102, 5120, 5632) || short_decode(102, 5120, 6272) ||
+         warp_k != 0))
+        throw std::runtime_error("FP8 single-wave K partition mismatch");
+    ++count;
     auto trim = [&](int m, int bm, int k = 4096) {
         deep_gemm_int8::DenseTile base{39, bm, 256, 128, bm / 4, 64, 4, {0, 128, 0}};
         return deep_gemm_int8::fp8_dense_wave_fit(m, 9216, k, base, warp_k);

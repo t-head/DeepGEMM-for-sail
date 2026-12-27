@@ -771,6 +771,15 @@ inline std::optional<DenseTile> fp8_dense_wave_fit(int m, int n, int k, DenseTil
     }
     auto tile = get_adaptive_configs_int8(m, n, k, num_sms);
     const auto& [sms, tm, tn, tk, wm, wn, stages, smem] = tile;
+    // Trade one MMA row for a column to fit the last N tiles in one wave.
+    // Halve BK and split it across two warps, keeping four stages in 256 KiB.
+    if (bm == 128 && bn == 128 && base_bk == 128 && depth == 4 &&
+        tm == bm - 16 && tn == bn + 16 && wm == tm && wn == 16 &&
+        tk == 512 && stages == 2 && k >= 12 * tk && k % tk == 0 &&
+        m <= tm && ceil_div(n, tn) <= num_sms) {
+        warp_k = 128;
+        return DenseTile{sms, tm, tn, 256, wm, wn, 4, smem};
+    }
     // A two-stage pipeline needs enough K iterations and a measurable
     // reduction in padded work (at least 1/16) to offset lower residency.
     if (k < 12 * tk || (stages == 2 && 16 * tm * tn > 15 * bm * bn))
