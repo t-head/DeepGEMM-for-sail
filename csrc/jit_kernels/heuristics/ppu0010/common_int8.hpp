@@ -1126,6 +1126,14 @@ inline bool prefer_fp8_s2_prefetch(int n, int k, int bn, int wm, int wn) {
     return k >= 1024 && k <= 2048 && (n % bn != 0 || wm * wn < 192 * 32);
 }
 
+// Three stages carry two A/B pairs into the next N tile. Amortize
+// the handoff over a mostly full second wave of single-resident CTAs.
+inline bool prefer_fp8_s3_prefetch(int n, int k, int sms, int bm, int bn, int wn) {
+    return k >= 1024 && k <= 2048 && wn == 32 && bm > 96 && bm <= 128 &&
+           3LL * (bm + bn) * 128 > (128 << 10) &&
+           2LL * n > 3LL * sms * bn && n <= 2LL * sms * bn;
+}
+
 // For a predicated N tail, two rows of 12 warps fill all eight warp engines.
 // Keep the aligned epilogue and shorter grids on the unpadded M tile.
 inline bool prefer_fp8_s2_two_rows(int n, int k, int sms, int bn, int wm, int wn) {
