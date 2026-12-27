@@ -786,7 +786,7 @@ int fp8_cute_free_checks() {
          panel_s4->num_stages != 4 || panel_s4->grid_x != 39 || panel_s4->smem_bytes != 256 * 1024))
         throw std::runtime_error("FP8 CuteFree four-stage panel mismatch");
     if (single_wave(32, 39 * 480 + 16, 1536) || single_wave(32, 39 * 480, 1152) ||
-        single_wave(33, 39 * 480, 1536))
+        single_wave(33, 39 * 480 + 16, 1536))
         throw std::runtime_error("FP8 CuteFree four-stage fallback mismatch");
     const auto all_k = single_wave(64, 39 * 64, 2048);
     if (!std::getenv("DG_INT8_ADAPTIVE") &&
@@ -797,6 +797,12 @@ int fp8_cute_free_checks() {
         single_wave(64, 39 * 64 + 16, 2048).value().block_k == 512 ||
         single_wave(64, 39 * 64, 2560).value().block_k == 512)
         throw std::runtime_error("FP8 CuteFree full K preload fallback mismatch");
+    const auto tall_panel = single_wave(64, 39 * 480, 1536);
+    if (!std::getenv("DG_INT8_ADAPTIVE") &&
+        (!tall_panel || tall_panel->warp_m != 64 || tall_panel->block_n != 480 || tall_panel->block_k != 128 ||
+         tall_panel->num_stages != 3 || tall_panel->grid_x != 39 ||
+         single_wave(48, 16384, 1280).value().num_stages != 4))
+        throw std::runtime_error("FP8 CuteFree tall warp panel mismatch");
     const auto short96 = single_wave(96, 3 * 39 * 64, 768), short128 = single_wave(97, 4096, 1280);
     if (std::getenv("DG_INT8_ADAPTIVE") ? (short96 || short128) :
         (!short96 || short96->block_m != 96 || short96->block_n != 64 || short96->num_stages != 4 ||

@@ -130,16 +130,19 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         // For short reductions, reuse the adaptive M/N partition.
         if (!restricted_sm && n >= 16384 && k <= 2048) {
             if (tail_safe) return pick(bm, 64, 128, (bm == 64) ? 32 : 16, 32, 3, false);
-            if (bm <= 32 && k >= 512 && n % 16 == 0 && num_sms == physical_sms &&
+            if (k >= 512 && n % 16 == 0 && num_sms == physical_sms &&
                 !std::getenv("DG_INT8_ADAPTIVE") &&
                 !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal)) {
                 const auto tile = deep_gemm_adaptive::select_tile_memory_bound(n, m, k, physical_sms, false, false);
                 const int64_t max_waves = k < 1024 ? 1 : 2;
-                // For one CTA per CU, halve the two-stage FP8 K tile and
-                // refill every 128 elements at the same shared-memory cost.
-                if (k >= 5 * 256 && k % 256 == 0 && tile.block_k == 128 && tile.num_stages == 2 &&
-                    tile.warp_k == tile.block_k && tile.warp_n == 16 && n <= tile.block_n * physical_sms)
-                    return pick(bm, tile.block_n, 128, tile.warp_m, tile.warp_n, 4);
+                // Keep one CTA per CU and refill every 128 elements.
+                // Taller warp tiles preload scales up to 30 warp columns.
+                if (k >= 5 * 256 && k % 256 == 0 && tile.warp_k == tile.block_k && tile.warp_n == 16 &&
+                    n <= tile.block_n * physical_sms &&
+                    (bm <= 32 ? tile.block_k == 128 && tile.num_stages == 2 : tile.block_n <= 30 * tile.warp_n)) {
+                    const int stages = std::min(4, kSmemPerCu / ((bm + tile.block_n) * 128));
+                    return pick(bm, tile.block_n, 128, tile.warp_m, tile.warp_n, stages);
+                }
                 if (bm == 16 && tile.warp_k == tile.block_k && tile.warp_n <= 32 &&
                     n <= max_waves * tile.block_n * physical_sms)
                     return pick(bm, tile.block_n, 2 * tile.block_k, tile.warp_m, tile.warp_n, tile.num_stages);
