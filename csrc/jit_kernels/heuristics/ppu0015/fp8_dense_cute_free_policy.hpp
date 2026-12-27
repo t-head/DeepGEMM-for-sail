@@ -72,22 +72,25 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
     const bool tail_safe = ((n & 1) != 0) || require_tail_safe;
     auto pick = [&](int bm, int bn, int bk, int wm, int wn, int s, bool np = true) {
         // Nonpersistent dense CTAs index only N. Keep any multi-row grid on the scheduler.
-        return make_fp8_cute_free_config(bm, bn, bk, wm, wn, s, m, n, k, 1, num_sms, physical_sms, np && m <= bm);
+        // AIU zero-pads the final BK64 load. Size the pipeline for all
+        // issued tiles and keep the logical K and row strides at launch.
+        const int load_k = bk == 64 ? cf_ceil_div(k, bk) * bk : k;
+        return make_fp8_cute_free_config(bm, bn, bk, wm, wn, s, m, n, load_k, 1, num_sms, physical_sms, np && m <= bm);
     };
 
-    // A short odd number of BK64 tiles leaves a partial BK128 load.
+    // Limit partial BK64 loads to one refill of a five-stage pipeline.
     if (k % 128 != 0) {
-        if (k % 64 || k > 9 * 64 || num_sms != physical_sms || tail_safe || n % 16 ||
+        if (k % 16 || k > (k % 64 ? 6 : 9) * 64 || num_sms != physical_sms || tail_safe || n % 16 ||
             n < 32LL * physical_sms || std::getenv("DG_INT8_ADAPTIVE") ||
             deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
             return std::nullopt;
-        // With three or four BN64 CTAs per CU, use BN32 for short
-        // rows and BN64 for tall rows. Both grids fit five stages.
-        if (n > 2LL * 64 * physical_sms && n <= 4LL * 64 * physical_sms) {
+        // Up to four BN64 CTAs per CU fit five stages. Include lighter
+        // grids for partial BK64 loads, where the fallback wastes more work.
+        if ((k % 64 || n > 2LL * 64 * physical_sms) && n <= 4LL * 64 * physical_sms) {
             if (m > 64) return pick(cf_ceil_div(m, 32) * 32, 64, 64, 32, 32, 5);
             return pick(cf_ceil_div(m, 16) * 16, 32, 64, m > 48 ? 32 : 16, 16, 5);
         }
-        if (m > 16 || k > 5 * 64) return std::nullopt;
+        if (k % 64 || m > 16 || k > 5 * 64) return std::nullopt;
         constexpr int stage_bytes = (16 + 32) * 64;
         const int ctas_per_cu = cf_ceil_div(cf_ceil_div(n, 32), physical_sms);
         if (ctas_per_cu > cf_smem_occ(3 * stage_bytes)) return std::nullopt;

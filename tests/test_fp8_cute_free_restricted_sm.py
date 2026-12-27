@@ -192,6 +192,7 @@ def test_full_sm_and_batched_graph_replay_updated_inputs():
     _check_graph_replay(
         phys_sms,
         [("dense", 9, 768, 7168), ("dense", 48, 1792, 5120),
+         ("dense", 33, 4096, 336), ("dense", 97, 5120, 288),  # Partial BK64 loads with and without refill.
          ("dense", 16, 7168, 128), ("dense", 16, 7168, 256),  # Same kernel with one or two K tiles.
          ("dense", 38, 4096, 640), ("dense", 45, 4080, 768),  # Five-stage drain with zero or one refill.
          ("dense", 48, 4096, 1536),  # Wrap the same six-warp pipeline.
