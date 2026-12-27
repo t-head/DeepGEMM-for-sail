@@ -249,7 +249,12 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
 
     // Medium-M (64 < M <= 128): short-K shapes where nonpersistent BN=64 beats Cutlass3,
     // plus a tail-safe fallback whenever odd N or 2B-aligned output prevents 32-bit stores.
-    if (n >= 4096 && n <= 7168 && k >= 2048 && k <= 3072)
+    // For shorter K, BM96/S4 and BM128/S3 both fit three BN64 CTAs per CU.
+    const bool one_wave = k >= 384 && k < 2048 && n >= 4096 && n <= 3LL * physical_sms * 64 &&
+                          num_sms == physical_sms && !tail_safe && n % 16 == 0 &&
+                          !std::getenv("DG_INT8_ADAPTIVE") &&
+                          !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal);
+    if (one_wave || (n >= 4096 && n <= 7168 && k >= 2048 && k <= 3072))
         return pick((m <= 96) ? 96 : 128, 64, 128, 32, 32, (m <= 96) ? 4 : 3);
     if (tail_safe) return pick((m <= 96) ? 96 : 128, 64, 128, 32, 32, 3);
     return std::nullopt;

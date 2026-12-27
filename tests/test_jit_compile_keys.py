@@ -737,7 +737,7 @@ int fp8_cute_free_checks() {
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(256, 4608, 5120, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 32768, 1280, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 8192, 4096, 39, 39) ||
-        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 4096, 1280, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 4080, 1280, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(256, 1024, 4096, 8, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(32, 1 << 24, 128, 1 << 16, 39, 39))
         throw std::runtime_error("FP8 CuteFree policy accepted out-of-scope shape");
@@ -754,6 +754,15 @@ int fp8_cute_free_checks() {
     auto single_wave = [](int m, int n, int k, bool safe = false) {
         return deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(m, n, k, 39, 39, safe);
     };
+    const auto short96 = single_wave(96, 3 * 39 * 64, 768), short128 = single_wave(97, 4096, 1280);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? (short96 || short128) :
+        (!short96 || short96->block_m != 96 || short96->block_n != 64 || short96->num_stages != 4 ||
+         short96->grid_x != 117 || !short96->nonpersistent || !short128 || short128->block_m != 128 ||
+         short128->block_n != 64 || short128->num_stages != 3))
+        throw std::runtime_error("FP8 CuteFree short-K tile mismatch");
+    if (single_wave(96, 3 * 39 * 64 + 16, 768) || single_wave(97, 4096, 256) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 4096, 768, 6, 39))
+        throw std::runtime_error("FP8 CuteFree short-K fallback mismatch");
     auto wide_s2 = single_wave(1, 16384, 1024), wide_s3 = single_wave(16, 39 * 640, 1536);
     auto wide_end = single_wave(16, 32768, 2048), wide_two = single_wave(16, 65536, 1280);
     if (std::getenv("DG_INT8_ADAPTIVE") ? (wide_s2 || wide_s3 || wide_end || wide_two) :
