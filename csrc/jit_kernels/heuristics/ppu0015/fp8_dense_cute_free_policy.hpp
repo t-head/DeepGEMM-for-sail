@@ -100,14 +100,15 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
             if (bm <= 32 && cf_ceil_div(n, 64) >= num_sms * 4) return pick(bm, 64, 128, 16, 32, 4, false);
         }
 
-        // Reuse the adaptive FP8 tile for up to two BM16 waves.
+        // For short reductions, widen BM16 only when a single wave covers N.
         if (!restricted_sm && n >= 16384 && k <= 2048) {
             if (tail_safe) return pick(bm, 64, 128, (bm == 64) ? 32 : 16, 32, 3, false);
-            if (bm == 16 && k >= 1024 && n % 16 == 0 && num_sms == physical_sms &&
+            if (bm == 16 && k >= 512 && n % 16 == 0 && num_sms == physical_sms &&
                 !std::getenv("DG_INT8_ADAPTIVE") &&
                 !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal)) {
                 const auto tile = deep_gemm_adaptive::select_tile_memory_bound(n, m, k, physical_sms, false, false);
-                if (tile.warp_k == tile.block_k && tile.warp_n <= 32 && n <= 2LL * tile.block_n * physical_sms)
+                const int64_t max_waves = k < 1024 ? 1 : 2;
+                if (tile.warp_k == tile.block_k && tile.warp_n <= 32 && n <= max_waves * tile.block_n * physical_sms)
                     return pick(bm, tile.block_n, 2 * tile.block_k, tile.warp_m, tile.warp_n, tile.num_stages);
             }
             return std::nullopt;
