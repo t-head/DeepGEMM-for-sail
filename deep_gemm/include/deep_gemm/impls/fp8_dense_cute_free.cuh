@@ -395,13 +395,16 @@ struct Fp8DenseCuteFreeKernel {
     if constexpr (NonPersistent) {
       int g_idx = 0, m_off = 0, n_off = 0;
       bool valid = false;
-      if (p.M <= BLOCK_M) {
+      if constexpr (!kIsBatched) {
+        // The dense selector guarantees one M tile per nonpersistent grid.
+        n_off = static_cast<int>(blockIdx.x) * BLOCK_N;
+        valid = n_off < p.N;
+      } else if (p.M <= BLOCK_M) {
         const int n_blocks = math::ceil_div(p.N, BLOCK_N);
-        const int total_tiles = kIsBatched ? (p.G * n_blocks) : n_blocks;
         const int bid = static_cast<int>(blockIdx.x);
-        if ((valid = (bid < total_tiles))) {
-          if constexpr (kIsBatched) { g_idx = bid / n_blocks; n_off = (bid - g_idx * n_blocks) * BLOCK_N; }
-          else { n_off = bid * BLOCK_N; }
+        if ((valid = (bid < p.G * n_blocks))) {
+          g_idx = bid / n_blocks;
+          n_off = (bid - g_idx * n_blocks) * BLOCK_N;
         }
       } else {
         Scheduler scheduler(p);

@@ -846,6 +846,11 @@ int fp8_cute_free_checks() {
         single_wave(128, panel - 2, 7168) || single_wave(128, panel, 7168, true).value().block_n != 64 ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(128, panel, 7168, 12, 39))
         throw std::runtime_error("FP8 CuteFree promoted panel fallback mismatch");
+    for (int m : {1, 17, 33, 49, 65, 81, 97, 128}) {
+        const auto c = single_wave(m, 4097, 128).value();
+        if (!c.nonpersistent || c.block_m < m || c.grid_x != 1 + 4096 / c.block_n)
+            throw std::runtime_error("FP8 CuteFree dense N grid mismatch");
+    }
     auto clamped = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 8192, 512, 39, 39);
     if (!clamped || clamped->block_n != 32 || clamped->num_stages != 4 || !clamped->nonpersistent)
         throw std::runtime_error("FP8 CuteFree try_1wave failed to budget clamped stages");

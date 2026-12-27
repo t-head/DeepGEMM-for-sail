@@ -71,7 +71,8 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
     const bool restricted_sm = (num_sms > 0 && num_sms < physical_sms);
     const bool tail_safe = ((n & 1) != 0) || require_tail_safe;
     auto pick = [&](int bm, int bn, int bk, int wm, int wn, int s, bool np = true) {
-        return make_fp8_cute_free_config(bm, bn, bk, wm, wn, s, m, n, k, 1, num_sms, physical_sms, np);
+        // Nonpersistent dense CTAs index only N. Keep any multi-row grid on the scheduler.
+        return make_fp8_cute_free_config(bm, bn, bk, wm, wn, s, m, n, k, 1, num_sms, physical_sms, np && m <= bm);
     };
 
     if (m <= 64) {
