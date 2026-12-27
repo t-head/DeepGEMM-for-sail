@@ -587,10 +587,17 @@ CUTLASS_PRAGMA_UNROLL
       }); // for_each
     }
 
-    // Wait for scales, leaving only the next tile's A/B groups in flight.
-    if (PrefetchNext && has_next) cp_async_wait<DispatchPolicy::Stages - 1>();
-    else cp_async_wait<0>();
-    __syncthreads();
+    // In the four-stage vector path, wait<2> and the CTA barrier before
+    // issuing next[2] already retire the scale group ahead of next[0:2].
+    if (PrefetchNext && has_next) {
+      if constexpr (DispatchPolicy::Stages != 4 || cute::is_same_v<Store, decltype(nullptr)>) {
+        cp_async_wait<DispatchPolicy::Stages - 1>();
+        __syncthreads();
+      }
+    } else {
+      cp_async_wait<0>();
+      __syncthreads();
+    }
 
     // if (thread0()) {
     //   print("    gSFA="); print(gSFA); print('\n');
