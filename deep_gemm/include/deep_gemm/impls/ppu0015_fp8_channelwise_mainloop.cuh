@@ -106,9 +106,9 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
     constexpr static uint32_t CTA_N = shape<1>(TileShape{});
     constexpr static uint32_t CTA_K = shape<2>(TileShape{});
 
-    // AIU N-consolidation: merge K-direction AIU loads into one instruction
-    static constexpr int AIU_CUBE_W = 128;                // 128 int8 elements = 128 bytes per AIU slab
-    static constexpr int AIU_CUBE_N = CTA_K / AIU_CUBE_W; // Number of K-slabs to consolidate
+    static constexpr int WarpOnK = CUTE_STATIC_V(size<3>(typename TiledMma::ThrLayoutVMNK{}));
+    static constexpr bool SplitKLoads = cute::is_same_v<Policy, Fp8ChannelwisePolicy> && DenseS2Opt &&
+                                        WarpOnK == 4 && WARP_NUM == 8 && CTA_K == 1024 && Stages == 5;
 
     // b32x4 is not avaliable for nopad interface, as the scale is not 16 byte alinged
     // maybe b32x4 has better perf for the other interface
@@ -310,6 +310,23 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
         // B can prefetch while A waits. The first CTA barrier orders subsequent scale reads.
         Policy::wait(ready, row0, warp_idx);
         constexpr bool SplitInitialAIU = SplitAIU || (Policy::SplitPrologue && WARP_NUM >= 2);
+        const auto issue_operands = [&](auto tile, int dest, auto split) {
+            if constexpr (SplitKLoads) {
+                // Warps 0/2 load A and 1/3 load B. An lvalue destination selects
+                // the copy_aiu overload that halves the eight 128-byte K slabs.
+                int half_idx = warp_idx / 2;
+                if ((warp_idx & 1) == 0) {
+                    auto dst = tAsA(_, _, _, dest);
+                    copy_aiu(gmem_tiled_copy_A, tAgA(_, _, _, tile), dst, half_idx);
+                } else {
+                    auto dst = tBsB(_, _, _, dest);
+                    copy_aiu(gmem_tiled_copy_B, tBgB(_, _, _, tile), dst, half_idx);
+                }
+            } else {
+                copy_aiu<decltype(split)::value>(gmem_tiled_copy_A, tAgA(_, _, _, tile), tAsA(_, _, _, dest),
+                                                 gmem_tiled_copy_B, tBgB(_, _, _, tile), tBsB(_, _, _, dest), warp_idx);
+            }
+        };
         CUTLASS_PRAGMA_UNROLL
         for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
             // S-1 blocks arrived from the previous tile. The last slot still
@@ -317,9 +334,7 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
             if (!PrefetchNext || first || k_pipe == DispatchPolicy::Stages - 1) {
                 if (PrefetchNext || k_tile_count > 0) {
                     const int dest = (phase + k_pipe) % DispatchPolicy::Stages;
-                    copy_aiu<SplitInitialAIU>(gmem_tiled_copy_A, tAgA(_, _, _, *k_tile_iter), tAsA(_, _, _, dest),
-                                              gmem_tiled_copy_B, tBgB(_, _, _, *k_tile_iter), tBsB(_, _, _, dest),
-                                              warp_idx);
+                    issue_operands(*k_tile_iter, dest, std::bool_constant<SplitInitialAIU>{});
                 }
                 cp_async_fence();
             }
@@ -401,8 +416,7 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
         // because scale factors only have MN dimensions (no K dimension).
         // The tiled_copy_C thread layout includes WarpOnK, causing K>0 threads to map to
         // out-of-range SMEM positions. Remap thread_idx to strip the K-warp contribution.
-        constexpr int kThreadsPerMN_scale =
-            CUTE_STATIC_V(size(TiledMma{})) / CUTE_STATIC_V(size<3>(typename TiledMma::ThrLayoutVMNK{}));
+        constexpr int kThreadsPerMN_scale = CUTE_STATIC_V(size(TiledMma{})) / WarpOnK;
         int thread_idx_for_scale = thread_idx % kThreadsPerMN_scale;
         auto smem_thr_copy_ScaleA = smem_tiled_copy_ScaleA.get_thread_slice(thread_idx_for_scale);
         Tensor tCsSA = smem_thr_copy_ScaleA.partition_S(sSA);
@@ -501,9 +515,7 @@ struct CollectiveMma<Arch_, Fp8ChannelwiseMainloop<Stages, KernelSchedule, Dense
                 const bool load_scales =
                     Copy == PipelineCopy::Native ? !scaleCopySendDone : Copy == PipelineCopy::Scales;
                 if (load_operands) {
-                    copy_aiu<SplitAIU>(gmem_tiled_copy_A, tAgA(_, _, _, *k_tile_iter), tAsA(_, _, _, smem_pipe_write),
-                                       gmem_tiled_copy_B, tBgB(_, _, _, *k_tile_iter), tBsB(_, _, _, smem_pipe_write),
-                                       warp_idx);
+                    issue_operands(*k_tile_iter, smem_pipe_write, std::bool_constant<SplitAIU>{});
                 } else if (load_scales) {
                     copy_if(gmem_tiled_copy_scaleA, tSpSA, tSgSA(_, _, _, 0), tSsSA(_, _, _, 0));
                     copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_, _, _, 0), tSsSB(_, _, _, 0));
