@@ -214,6 +214,15 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
                 !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
                 return n <= panel ? pick(bm, 320, 128, 32, 32, 5) : pick(bm, 336, 128, 32, 48, 5);
 
+            // Just beyond two BN320 panels, widen each by one MMA column.
+            // BM32 can fuse both panels into one CTA. Keep three stages
+            // and narrower warp accumulators for taller rows.
+            if (bm >= 32 && n > 2 * panel && n <= 2LL * 336 * physical_sms &&
+                k >= 6144 && k % 512 == 0 && num_sms == physical_sms &&
+                !std::getenv("DG_INT8_ADAPTIVE") &&
+                !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
+                return bm == 32 ? pick(bm, 672, 128, bm, 32, 2) : pick(bm, 336, 128, bm, 16, 3);
+
             const int tail = (base->grid_x - 1) % capacity + 1;
             // The BN128 baseline (BM64) benefits through a 3/4-full tail.
             // With BN64, keep the higher residency above half a wave.

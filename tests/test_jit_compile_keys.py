@@ -786,6 +786,12 @@ int fp8_cute_free_checks() {
          short_rows->num_stages != 3 || short_rows->grid_x != 39 * 7 ||
          short_rows->smem_bytes != 36 * 1024))
         throw std::runtime_error("FP8 CuteFree resident BN64 dispatch mismatch");
+    const auto wide32 = single_wave(32, 39 * 672, 6144);
+    const auto split48 = single_wave(48, 39 * 640 + 16, 6144);
+    if (!std::getenv("DG_INT8_ADAPTIVE") &&
+        (!wide32 || wide32->block_n != 672 || wide32->num_stages != 2 || wide32->grid_x != 39 ||
+         !split48 || split48->block_n != 336 || split48->num_stages != 3 || split48->grid_x != 75))
+        throw std::runtime_error("FP8 CuteFree two-panel widening mismatch");
     const auto panel_s4 = single_wave(32, 39 * 480, 1536);
     if (std::getenv("DG_INT8_ADAPTIVE") ? bool(panel_s4) :
         (!panel_s4 || panel_s4->block_n != 480 || panel_s4->block_k != 128 ||
