@@ -1145,6 +1145,16 @@ inline bool fp8_has_prefetch_waves(int64_t tiles, int stages, int sms) {
     return tiles > 3LL * stages * sms;
 }
 
+// G16 clamps to the actual M rows. Estimate one wave of A rows and
+// streamed B panels before prefetching across a wide, single-group grid.
+inline bool prefer_fp8_single_m_group(int m, int n, int k, int sms, int64_t tiles, int stages) {
+    if (m <= 4 * 128 || m >= 16 * 128 || sms <= 0 || n % 16 || !fp8_dense_needs_promotion(k) ||
+        k % 512 || !fp8_has_prefetch_waves(tiles, stages, sms))
+        return false;
+    const int rows = ceil_div(m, 128);
+    return (128LL * rows + 256LL * ceil_div(sms, rows)) * k <= (32 << 20);
+}
+
 // One full M group suffices when the wave fits the LLC budget. Larger
 // working sets need balanced groups and either a tall or a long grid.
 inline bool prefer_fp8_panel_prefetch(int m, int k, int sms, int64_t tiles, int stages) {

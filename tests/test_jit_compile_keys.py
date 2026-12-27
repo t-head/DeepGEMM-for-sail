@@ -649,6 +649,15 @@ int int8_checks() {
         prefer_fp8_panel_prefetch(6144, 13824, 48, 960, 4) ||
         prefer_fp8_panel_prefetch(6144, 7168, 0, 960, 4))
         throw std::runtime_error("Dense FP8 panel prefetch guard mismatch");
+    if (!prefer_fp8_single_m_group(513, 24576, 7168, 39, 480, 4) ||
+        !prefer_fp8_single_m_group(2047, 8192, 11264, 39, 512, 4) ||
+        prefer_fp8_single_m_group(2047, 8192, 12288, 39, 512, 4) ||
+        prefer_fp8_single_m_group(512, 32768, 7168, 39, 512, 4) ||
+        prefer_fp8_single_m_group(2048, 8192, 7168, 39, 512, 4) ||
+        prefer_fp8_single_m_group(1024, 12288, 7168, 39, 384, 4) ||
+        prefer_fp8_single_m_group(1024, 16384, 7296, 39, 512, 4) ||
+        prefer_fp8_single_m_group(1024, 16383, 7168, 39, 512, 4))
+        throw std::runtime_error("Dense FP8 single M group guard mismatch");
     auto grouped = args;
     grouped.group_m_tiles = 16;
     grouped.launch_info.block_n = 256;
