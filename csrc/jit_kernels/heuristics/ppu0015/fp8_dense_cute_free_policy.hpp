@@ -299,6 +299,21 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         return balance_waves(pick(64, 128, 128, 32, 32, 3));
     }
 
+    // Give each CU one panel with 3 to 5 warp columns and a 256-element
+    // K step. Leave narrow panels with spare M warps on the K-split path.
+    // Preserve the adaptive path above a 256-element M+N panel.
+    const int max_columns = k < 6144 ? std::min(160, 256 - cf_ceil_div(m, 16) * 16) : 128;
+    if (num_sms == physical_sms && !tail_safe && n % 16 == 0 &&
+        k >= 4096 && k <= 8192 && k % 512 == 0 &&
+        n > (m <= 96 ? 96LL : 64LL) * physical_sms &&
+        n <= int64_t(max_columns) * physical_sms &&
+        !std::getenv("DG_INT8_ADAPTIVE") &&
+        !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal)) {
+        const int bm = cf_ceil_div(m, 32) * 32;
+        const int bn = cf_ceil_div(cf_ceil_div(n, physical_sms), 32) * 32;
+        return pick(bm, bn, 256, 32, 32, kSmemPerCu / ((bm + bn) * 256));
+    }
+
     // Avoid paying for a sparse last wave with a wide N tile.
     if (!restricted_sm && !tail_safe && n % 16 == 0 && k >= 6144 && k % 512 == 0) {
         const int64_t wave_n = int64_t(physical_sms) * (m <= 96 ? 320 : 256);

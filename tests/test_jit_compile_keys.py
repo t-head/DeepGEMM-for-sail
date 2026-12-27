@@ -844,6 +844,12 @@ int fp8_cute_free_checks() {
          single_wave(96, 118 * 64, 1024).value().block_n != 128 ||
          single_wave(97, 156 * 64, 2048) || single_wave(97, 157 * 64, 1280)))
         throw std::runtime_error("FP8 CuteFree four-CTA dispatch mismatch");
+    const auto deep_panel = single_wave(97, 80 * 39, 7168);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? bool(deep_panel) :
+        (!deep_panel || deep_panel->block_n != 96 || deep_panel->block_k != 256 ||
+         deep_panel->num_stages != 4 || deep_panel->grid_x != 33 ||
+         single_wave(96, 96 * 39, 7168) || single_wave(97, 128 * 39 + 16, 7168)))
+        throw std::runtime_error("FP8 CuteFree deep panel mismatch");
     const auto short96 = single_wave(96, 3 * 39 * 64, 768), short128 = single_wave(97, 4096, 1280);
     if (std::getenv("DG_INT8_ADAPTIVE") ? (short96 || short128) :
         (!short96 || short96->block_m != 96 || short96->block_n != 64 || short96->num_stages != 4 ||
