@@ -760,7 +760,16 @@ int fp8_cute_free_checks() {
          short96->grid_x != 117 || !short96->nonpersistent || !short128 || short128->block_m != 128 ||
          short128->block_n != 64 || short128->num_stages != 3))
         throw std::runtime_error("FP8 CuteFree short-K tile mismatch");
-    if (single_wave(96, 3 * 39 * 64 + 16, 768) || single_wave(97, 4096, 256) ||
+    const auto next96 = single_wave(65, 3 * 39 * 64 + 16, 512), end96 = single_wave(96, 2 * 39 * 128, 3072);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? (next96 || end96) :
+        (!next96 || next96->block_m != 96 || next96->block_n != 128 || next96->num_stages != 4 ||
+         next96->warp_m != 32 || next96->warp_n != 32 || !end96 || end96->grid_x != 78 ||
+         end96->smem_bytes != 114688 || !end96->nonpersistent))
+        throw std::runtime_error("FP8 CuteFree two-CTA tile mismatch");
+    if (single_wave(97, 3 * 39 * 64 + 16, 768) || single_wave(97, 4096, 256) ||
+        single_wave(96, 2 * 39 * 128 + 16, 1536) || single_wave(96, 2 * 39 * 128, 384) ||
+        single_wave(96, 2 * 39 * 128, 3200) || single_wave(96, 2 * 39 * 128, 768, true).value().block_n != 64 ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 2 * 39 * 128, 768, 6, 39) ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 4096, 768, 6, 39))
         throw std::runtime_error("FP8 CuteFree short-K fallback mismatch");
     auto wide_s2 = single_wave(1, 16384, 1024), wide_s3 = single_wave(16, 39 * 640, 1536);
