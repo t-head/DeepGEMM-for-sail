@@ -1384,6 +1384,19 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                             3 * waves(384) <= 2 * waves(bm))
                             bm = 384;
                     }
+                    // For long grids reuse each B panel over 25% more rows.
+                    // Keep the four-stage pipeline and bound both total and
+                    // wave-padded MMA work at the cost of the narrow tile.
+                    if (bm == 256 && bn == 192 && k > 2048 && k <= m &&
+                        std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0) {
+                        const auto cols = ceil_div<int64_t>(n, bn);
+                        const auto rows = ceil_div<int64_t>(m, bm);
+                        const auto tall = ceil_div<int64_t>(m, 320);
+                        if (5 * tall <= 4 * rows &&
+                            5 * ceil_div<int64_t>(tall * cols, num_sms) <=
+                            4 * ceil_div<int64_t>(rows * cols, num_sms))
+                            bm = 320;
+                    }
                     // Three narrow waves and two 2:1 waves cost the same
                     // scheduled MMA work. Prefer the smaller padded grid.
                     if (bm == 256 && bn == 192 && k > m) {
