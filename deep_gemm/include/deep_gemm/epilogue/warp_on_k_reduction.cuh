@@ -53,7 +53,7 @@ struct WarpOnKReductionPolicy {
   static constexpr bool IsPow2WarpOnK = (WarpOnK >= 4) && ((WarpOnK & (WarpOnK - 1)) == 0);
 
   // --- Strategy Selection (priority: A > D > B > C) ---
-  // Strategy A: All (WarpOnK-1) copies fit at once -> single write+read pass (2 syncs)
+  // Strategy A: All (WarpOnK-1) copies fit at once -> single write+read pass (2 syncs unless terminal)
   // Strategy D: Binary tree reduction -> 2*log2(WarpOnK) syncs (needs WarpOnK/2 copies)
   // Strategy B: One full copy fits -> sequential k-warp reduction (2*(WarpOnK-1) syncs)
   // Strategy C: Not even one full copy fits -> chunked reduction (tiled accumulator)
@@ -76,7 +76,8 @@ CUTLASS_DEVICE void warp_on_k_reduce(
     AccumTensor& accumulators,
     float* smem_buf,
     int warp_idx,
-    int lane_idx)
+    int lane_idx,
+    bool terminal = false)
 {
   constexpr int WarpOnK        = Policy::WarpOnK;
   constexpr int WarpOnMN       = Policy::WarpOnMN;
@@ -130,7 +131,9 @@ CUTLASS_DEVICE void warp_on_k_reduce(
         }
       }
     }
-    __syncthreads();
+    // The publication barrier above is unconditional. Only a CTA-uniform
+    // guarantee of no subsequent scratch reuse lets us skip the release.
+    if (!terminal) __syncthreads();
 
   } else if constexpr (Policy::UseStrategyD) {
     // --- Strategy D: Binary tree reduction ---

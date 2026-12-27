@@ -950,9 +950,24 @@ public:
             CUTE_STATIC_V(get<2>(TileShape{})) / WarpOnK,
             DispatchPolicy::Stages,
             int(sizeof(ElementA))>;
+        using Native = cutlass::gemm::MainloopPPUAiuA8W8<5, cutlass::gemm::KernelAiuMultistage, true>;
+        using Narrow = WarpOnKReductionPolicy<16, 32, 1024, 16, 16, 256, 5, 1>;
+        bool terminal = false;
+        if constexpr (std::is_same_v<DispatchPolicy, Native> && std::is_same_v<ReductionPolicy_, Narrow> &&
+                      std::is_same_v<ElementA, cutlass::float_e4m3_t> && std::is_same_v<ElementB, ElementA> &&
+                      std::is_same_v<TileScheduler, ::deep_gemm::DenseGemmScheduler<16, 32>> &&
+                      !PrefetchNext && !VectorStore && ReductionPolicy_::UseStrategyA) {
+          using NoTsm = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
+              StrideC, StrideD, typename CollectiveEpilogue::ThreadEpilogueOp, cutlass::gemm::EpilogueDefault, true>;
+          if constexpr (std::is_same_v<CollectiveEpilogue, NoTsm>) {
+            // Dense advances by gridDim.x. In a single wave no CTA reuses the
+            // scratch after K=0 reads it, and the epilogue writes from registers.
+            terminal = deep_scheduler.num_blocks <= gridDim.x;
+          }
+        }
         int lane_idx = threadIdx.x % 32;
         cutlass::gemm::kernel::warp_on_k_reduce<ReductionPolicy_>(
-            accumulators, reinterpret_cast<float*>(smem_buf), warp_idx, lane_idx);
+            accumulators, reinterpret_cast<float*>(smem_buf), warp_idx, lane_idx, terminal);
       }
 
       if (!VectorStore && warp_k_idx == 0) {
