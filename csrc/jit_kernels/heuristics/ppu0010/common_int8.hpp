@@ -1134,17 +1134,18 @@ inline bool prefer_fp8_s2_two_rows(int n, int k, int sms, int bn, int wm, int wn
            prefer_fp8_s2_prefetch(n, k, bn, wm, wn);
 }
 
-// Overlap the next streamed B panel only after three full M groups.
-inline bool prefer_fp8_panel_prefetch(int m, int n, int k, int sms) {
-    if (sms <= 0 || m < 3 * 16 * 128 || int64_t(n) * k <= (64 << 20))
-        return false;
-    return fp8_panel_wave_bytes(k, sms) <= (32 << 20);
-}
-
 // Within the prefetch path, align three groups to a wave when two waves
 // would exceed the 32 MiB reuse budget. Otherwise retain G16.
 inline bool prefer_fp8_streamed_groups(int k, int sms) {
     return sms > 0 && sms % 3 == 0 && sms / 3 < 16 && fp8_panel_wave_bytes(k, sms) > (16 << 20);
+}
+
+// After three full M groups, prefetch streamed B even beyond the LLC
+// budget when three equal groups fit a wave. Keep the G16 limit otherwise.
+inline bool prefer_fp8_panel_prefetch(int m, int n, int k, int sms) {
+    if (sms <= 0 || m < 3 * 16 * 128 || int64_t(n) * k <= (64 << 20))
+        return false;
+    return fp8_panel_wave_bytes(k, sms) <= (32 << 20) || prefer_fp8_streamed_groups(k, sms);
 }
 
 // The scheduler clamps its 16-row group to the three actual rows. Keep a

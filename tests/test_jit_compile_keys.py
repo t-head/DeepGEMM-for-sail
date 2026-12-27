@@ -640,7 +640,11 @@ int int8_checks() {
         !prefer_fp8_panel_prefetch(6144, 12288, 7168, 39) ||
         prefer_fp8_panel_prefetch(6144, 8192, 8192, 39) ||
         !prefer_fp8_panel_prefetch(6144, 7168, 13312, 39) ||
-        prefer_fp8_panel_prefetch(6144, 7168, 13824, 39) ||
+        !prefer_fp8_panel_prefetch(6144, 7168, 13824, 39) ||
+        !prefer_fp8_panel_prefetch(6144, 5120, 32768, 39) ||
+        prefer_fp8_panel_prefetch(6144, 7168, 13824, 38) ||
+        prefer_fp8_panel_prefetch(6144, 7168, 13824, 48) ||
+        prefer_fp8_panel_prefetch(6143, 7168, 13824, 39) ||
         prefer_fp8_panel_prefetch(6144, 12288, 7168, 0))
         throw std::runtime_error("Dense FP8 panel prefetch guard mismatch");
     auto grouped = args;
