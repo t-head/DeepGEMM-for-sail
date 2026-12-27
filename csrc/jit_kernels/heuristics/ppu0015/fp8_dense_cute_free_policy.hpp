@@ -338,9 +338,13 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
     const auto narrow_limit = 3LL * physical_sms * 64;
     const bool three_ctas = k >= 384 && k < 2048 && n >= 4096 && n <= narrow_limit;
     const bool two_ctas = m <= 96 && k >= 512 && k <= 3072 && n > narrow_limit && n <= 2LL * physical_sms * 128;
-    const bool one_wave = (three_ctas || two_ctas) && num_sms == physical_sms && !tail_safe && n % 16 == 0 &&
+    // Four 48 KiB BN64 CTAs keep 32 warps resident on tall, short-K panels.
+    const bool four_ctas = m > 96 && k >= 1024 && k < 2048 && n % 64 == 0 &&
+                           n > narrow_limit && n <= 4LL * physical_sms * 64;
+    const bool one_wave = (three_ctas || two_ctas || four_ctas) && num_sms == physical_sms && !tail_safe && n % 16 == 0 &&
         !std::getenv("DG_INT8_ADAPTIVE") &&
         !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal);
+    if (one_wave && four_ctas) return pick(128, 64, 128, 32, 32, 2);
     if (one_wave && two_ctas) return pick(96, 128, 128, 32, 32, 4);
     if (one_wave || (n >= 4096 && n <= 7168 && k >= 2048 && k <= 3072))
         return pick((m <= 96) ? 96 : 128, 64, 128, 32, 32, (m <= 96) ? 4 : 3);

@@ -837,6 +837,13 @@ int fp8_cute_free_checks() {
     if (single_wave(65, 39 * 48, 5120) || single_wave(97, 39 * 64, 5120) || single_wave(96, 39 * 64, 4608) ||
         single_wave(96, 38 * 64 + 16, 6144))
         throw std::runtime_error("FP8 CuteFree long BM96 fallback mismatch");
+    const auto four128 = single_wave(97, 156 * 64, 1920);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? bool(four128) :
+        (!four128 || four128->block_m != 128 || four128->block_n != 64 || four128->num_stages != 2 ||
+         four128->grid_x != 156 || four128->smem_bytes != 48 * 1024 ||
+         single_wave(96, 118 * 64, 1024).value().block_n != 128 ||
+         single_wave(97, 156 * 64, 2048) || single_wave(97, 157 * 64, 1280)))
+        throw std::runtime_error("FP8 CuteFree four-CTA dispatch mismatch");
     const auto short96 = single_wave(96, 3 * 39 * 64, 768), short128 = single_wave(97, 4096, 1280);
     if (std::getenv("DG_INT8_ADAPTIVE") ? (short96 || short128) :
         (!short96 || short96->block_m != 96 || short96->block_n != 64 || short96->num_stages != 4 ||
