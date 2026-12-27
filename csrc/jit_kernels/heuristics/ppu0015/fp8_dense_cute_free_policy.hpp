@@ -66,7 +66,7 @@ inline std::optional<Fp8CuteFreeConfig> make_fp8_cute_free_config(
 // Cute-Free's scalar-safe epilogue instead of falling back to Cutlass3's 32-bit vector store.
 inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
     int m, int n, int k, int num_sms, int physical_sms, bool require_tail_safe = false) {
-    if (m <= 0 || m > 128 || n < 64 || k < 128 || (k % 128) != 0 || physical_sms <= 0) return std::nullopt;
+    if (m <= 0 || m > 128 || n < 64 || k < 128 || physical_sms <= 0) return std::nullopt;
 
     const bool restricted_sm = (num_sms > 0 && num_sms < physical_sms);
     const bool tail_safe = ((n & 1) != 0) || require_tail_safe;
@@ -74,6 +74,22 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         // Nonpersistent dense CTAs index only N. Keep any multi-row grid on the scheduler.
         return make_fp8_cute_free_config(bm, bn, bk, wm, wn, s, m, n, k, 1, num_sms, physical_sms, np && m <= bm);
     };
+
+    // A short odd number of BK64 tiles leaves a partial BK128 load. Use two
+    // warps per CTA and keep the grid resident with at least three stages.
+    if (k % 128 != 0) {
+        if (m > 16 || k % 64 || k > 5 * 64 || num_sms != physical_sms || tail_safe || n % 16 ||
+            n < 32LL * physical_sms || std::getenv("DG_INT8_ADAPTIVE") ||
+            deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
+            return std::nullopt;
+        constexpr int stage_bytes = (16 + 32) * 64;
+        const int ctas_per_cu = cf_ceil_div(cf_ceil_div(n, 32), physical_sms);
+        if (ctas_per_cu > cf_smem_occ(3 * stage_bytes)) return std::nullopt;
+        // Preload the entire reduction on light grids. Beyond half the
+        // five-stage capacity, three stages give better residency.
+        const int stages = ctas_per_cu <= cf_smem_occ(5 * stage_bytes) / 2 ? k / 64 : 3;
+        return pick(16, 32, 64, 16, 16, stages);
+    }
 
     if (m <= 64) {
         const int bm = (m <= 16) ? 16 : (m <= 32 ? 32 : (m <= 48 ? 48 : 64));

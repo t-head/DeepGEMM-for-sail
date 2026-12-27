@@ -754,6 +754,24 @@ int fp8_cute_free_checks() {
     auto single_wave = [](int m, int n, int k, bool safe = false) {
         return deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(m, n, k, 39, 39, safe);
     };
+    for (int k : {192, 320}) {
+        auto odd = single_wave(16, 39 * 32, k);
+        if (std::getenv("DG_INT8_ADAPTIVE") ? bool(odd) :
+            (!odd || odd->block_n != 32 || odd->block_k != 64 || odd->num_stages != k / 64 ||
+             odd->warp_n != 16 || !odd->nonpersistent || odd->grid_x != 39))
+            throw std::runtime_error("FP8 CuteFree short odd BK64 mismatch");
+        if (single_wave(17, 6144, k) || single_wave(16, 6144, k, true) || single_wave(16, 6146, k) ||
+            single_wave(16, 39 * 32 - 16, k) || single_wave(16, 39 * 32 * 28 + 16, k) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(16, 6144, k, 38, 39))
+            throw std::runtime_error("FP8 CuteFree short odd BK64 fallback mismatch");
+    }
+    if (!std::getenv("DG_INT8_ADAPTIVE") &&
+        (single_wave(16, 39 * 32 * 8, 320).value().num_stages != 5 ||
+         single_wave(16, 39 * 32 * 8 + 16, 320).value().num_stages != 3 ||
+         single_wave(16, 39 * 32 * 28, 320).value().num_stages != 3))
+        throw std::runtime_error("FP8 CuteFree BK64 residency mismatch");
+    if (single_wave(16, 6144, 288) || single_wave(16, 6144, 448))
+        throw std::runtime_error("FP8 CuteFree accepted unsupported BK64 tail");
     const auto short96 = single_wave(96, 3 * 39 * 64, 768), short128 = single_wave(97, 4096, 1280);
     if (std::getenv("DG_INT8_ADAPTIVE") ? (short96 || short128) :
         (!short96 || short96->block_m != 96 || short96->block_n != 64 || short96->num_stages != 4 ||
