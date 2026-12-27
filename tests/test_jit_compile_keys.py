@@ -772,6 +772,14 @@ int fp8_cute_free_checks() {
         throw std::runtime_error("FP8 CuteFree BK64 residency mismatch");
     if (single_wave(16, 6144, 288) || single_wave(16, 6144, 448))
         throw std::runtime_error("FP8 CuteFree accepted unsupported BK64 tail");
+    constexpr int dense_tail = 39 * 32 * (6 * 8 + 6);
+    const auto narrow_tail = single_wave(16, dense_tail, 7168);
+    if (!std::getenv("DG_INT8_ADAPTIVE") &&
+        (!narrow_tail || narrow_tail->block_n != 32 || narrow_tail->warp_n != 16 ||
+         narrow_tail->num_stages != 5 || narrow_tail->grid_x != dense_tail / 32 ||
+         single_wave(16, dense_tail - 16, 7168).value().num_stages != 2 ||
+         single_wave(16, dense_tail, 8192).value().num_stages != 2))
+        throw std::runtime_error("FP8 CuteFree multi-wave tail mismatch");
     const auto short96 = single_wave(96, 3 * 39 * 64, 768), short128 = single_wave(97, 4096, 1280);
     if (std::getenv("DG_INT8_ADAPTIVE") ? (short96 || short128) :
         (!short96 || short96->block_m != 96 || short96->block_n != 64 || short96->num_stages != 4 ||

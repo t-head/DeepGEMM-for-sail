@@ -217,6 +217,16 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
             if (stages < 2) return base;
             auto wide = pick(bm, tile.block_n, 128, tile.warp_m, tile.warp_n, stages);
             if (wide && cf_ceil_div(wide->grid_x, physical_sms) < cf_ceil_div(base->grid_x, capacity)) {
+                // If the wide grid still needs multiple waves at two stages,
+                // use eight two-warp CTAs per CU when their tail is at least
+                // 3/4 full. Very long reductions favor the wider load.
+                if (bm == 16 && stages == 2 && wide->grid_x > physical_sms &&
+                    k >= 5120 && k < 8192 && k % 512 == 0 && num_sms == physical_sms) {
+                    const int64_t wave_n = 32LL * physical_sms * cf_smem_occ(5 * (16 + 32) * 128);
+                    if (4 * ((n - 1) % wave_n + 1) >= 3 * wave_n && !std::getenv("DG_INT8_ADAPTIVE") &&
+                        !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
+                        return pick(bm, 32, 128, 16, 16, 5);
+                }
                 // Beyond 24 warps, a 64x32 warp has only 128 registers per thread
                 // and spills the extra FP32 accumulator. Keep eight warps and use
                 // the spare shared memory for two more pipeline stages.
