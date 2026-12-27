@@ -1204,6 +1204,19 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                         }
                         ns = std::min<int64_t>(num_sms, bm == 320 ? tall : after);
                         sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                    } else if (rows == 3 && k >= 2048) {
+                        // When 192 columns cannot save a third of the waves,
+                        // reuse B across two taller rows and double the N tile.
+                        // The CTA has three times as many warps, so require
+                        // at least 60% fewer waves to cap scheduled work at 1.2x.
+                        const auto wide = 2LL * ceil_div<int64_t>(n, 256);
+                        if (5 * ceil_div<int64_t>(wide, num_sms) <= 2 * ceil_div<int64_t>(before, num_sms)) {
+                            bm = 288;
+                            bn = 256;
+                            bk = warp_k = 64;
+                            ns = std::min<int64_t>(num_sms, wide);
+                            sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                        }
                     }
                 }
                 // For one warp row and at most two waves, halve the column
