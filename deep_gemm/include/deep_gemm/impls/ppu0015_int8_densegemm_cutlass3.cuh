@@ -388,6 +388,10 @@ struct CollectiveMma<
     }
     bool scaleCopySendDone = false;
 
+    // The prior tile retires next[0] at the CTA barrier protecting scale reuse.
+    constexpr bool Bridge = PrefetchNext && DispatchPolicy::Stages == 4 &&
+        !cute::is_same_v<Store, decltype(nullptr)> && cute::is_same_v<ElementA, cutlass::float_e4m3_t>;
+
     // After the first tile, S-1 groups are already in flight. Commit
     // only the final group to preserve the wait_group<S-1> invariant.
     CUTLASS_PRAGMA_UNROLL
@@ -489,9 +493,10 @@ struct CollectiveMma<
 
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
-      // Wait until our first prefetched tile is loaded in
-      cp_async_wait<DispatchPolicy::Stages-1>();
-      __syncthreads();
+      if (!Bridge || first) {
+        cp_async_wait<DispatchPolicy::Stages-1>();
+        __syncthreads();
+      }
 
       // Prefetch the first rmem from the first k-tile
       copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
@@ -590,7 +595,7 @@ CUTLASS_PRAGMA_UNROLL
     // In the four-stage vector path, wait<2> and the CTA barrier before
     // issuing next[2] already retire the scale group ahead of next[0:2].
     if (PrefetchNext && has_next) {
-      if constexpr (DispatchPolicy::Stages != 4 || cute::is_same_v<Store, decltype(nullptr)>) {
+      if constexpr (!Bridge) {
         cp_async_wait<DispatchPolicy::Stages - 1>();
         __syncthreads();
       }
@@ -613,9 +618,14 @@ CUTLASS_PRAGMA_UNROLL
       return mma_acc(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
     };
     if constexpr (!cute::is_same_v<Store, decltype(nullptr)>) {
-      // All warps must finish reading scales before the next AIU prologue reuses SMEM.
+      if constexpr (Bridge) store(dequant);
+      // At most next[0:3] are pending. Also finish every warp's scale reads
+      // before next[3] reuses the old scale slot.
+      if constexpr (Bridge) {
+        if (has_next) cp_async_wait<2>();
+      }
       __syncthreads();
-      store(dequant);
+      if constexpr (!Bridge) store(dequant);
       return;
     }
 
