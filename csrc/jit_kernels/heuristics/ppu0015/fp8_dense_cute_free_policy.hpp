@@ -283,6 +283,14 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
 
         // Deep-K specialization + single-wave SMEM-occupancy BN ladder.
         if (bm <= 32) {
+            // Just past four BN32 CTAs per CU, avoid a lightly loaded fifth
+            // CTA. Three 80 KiB CTAs cover the panel with half the K steps.
+            if (bm == 16 && num_sms == physical_sms && !tail_safe && n % 16 == 0 &&
+                k >= 4096 && k < 8192 && k % 512 == 0 &&
+                n > 4LL * 32 * physical_sms && n <= 3LL * 48 * physical_sms &&
+                !std::getenv("DG_INT8_ADAPTIVE") &&
+                !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
+                return pick(16, 48, 256, 16, 16, 5);
             if (k >= 8192 && k < 12288 && n >= 4096 && cf_ceil_div(n, 16) <= physical_sms * 9)
                 return pick(bm, 16, 128, 16, 16, 4);
             if (k >= 12288 && n >= 4096 && n < 16384) return pick(bm, 32, 128, 16, 16, 4);
