@@ -744,7 +744,7 @@ int fp8_cute_free_checks() {
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(256, 4608, 5120, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 32768, 1280, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 8192, 4096, 39, 39) ||
-        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 4080, 1280, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 4080, 1152, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(256, 1024, 4096, 8, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(32, 1 << 24, 128, 1 << 16, 39, 39))
         throw std::runtime_error("FP8 CuteFree policy accepted out-of-scope shape");
@@ -843,6 +843,14 @@ int fp8_cute_free_checks() {
     if (single_wave(65, 39 * 48, 5120) || single_wave(97, 39 * 64, 5120) || single_wave(96, 39 * 64, 4608) ||
         single_wave(96, 38 * 64 + 16, 6144))
         throw std::runtime_error("FP8 CuteFree long BM96 fallback mismatch");
+    const auto two96 = single_wave(65, 39 * 64 + 16, 1024);
+    const auto two128 = single_wave(97, 4096, 1536), tail128 = single_wave(97, 4080, 1280);
+    if (!std::getenv("DG_INT8_ADAPTIVE") &&
+        (!two96 || two96->block_k != 256 || two96->num_stages != 3 || two96->smem_bytes != 120 * 1024 ||
+         !two128 || two128->block_k != 256 || two128->num_stages != 2 || two128->smem_bytes != 96 * 1024 ||
+         !tail128 || tail128->block_k != 256 || tail128->grid_x != 64 ||
+         single_wave(97, 39 * 64, 1024) || single_wave(97, 39 * 64 + 16, 896)))
+        throw std::runtime_error("FP8 CuteFree two-CTA fallback mismatch");
     const auto four128 = single_wave(97, 156 * 64, 1920);
     if (std::getenv("DG_INT8_ADAPTIVE") ? bool(four128) :
         (!four128 || four128->block_m != 128 || four128->block_n != 64 || four128->num_stages != 2 ||

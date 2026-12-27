@@ -374,6 +374,15 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
     if (one_wave && two_ctas) return pick(96, 128, 128, 32, 32, 4);
     if (one_wave || (n >= 4096 && n <= 7168 && k >= 2048 && k <= 3072))
         return pick((m <= 96) ? 96 : 128, 64, 128, 32, 32, (m <= 96) ? 4 : 3);
+    // On the fallback path two resident BN64 CTAs can cover each CU.
+    // Keep the FP8 K loop short even when the built-in INT8 table uses BK64.
+    if (num_sms == physical_sms && !tail_safe && n % 16 == 0 &&
+        n > 64LL * physical_sms && n <= 2LL * 64 * physical_sms &&
+        k >= 4 * 256 && k < 8 * 256 && k % 256 == 0 && !std::getenv("DG_INT8_ADAPTIVE")) {
+        const auto lut = deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal);
+        if (!lut || std::get<2>(*lut) == 64)
+            return m <= 96 ? pick(96, 64, 256, 32, 32, 3) : pick(128, 64, 256, 32, 32, 2);
+    }
     if (tail_safe) return pick((m <= 96) ? 96 : 128, 64, 128, 32, 32, 3);
     return std::nullopt;
 }
