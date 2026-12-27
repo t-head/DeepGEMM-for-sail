@@ -91,6 +91,17 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         return pick(16, 32, 64, 16, 16, stages);
     }
 
+    // A single BN64 CTA covers each CU's share. Stage all of K up
+    // front so there is no refill on these short reductions.
+    if (m <= 96 && n > 48LL * physical_sms && n <= 64LL * physical_sms &&
+        k >= 3 * 512 && k <= 4 * 512 && k % 512 == 0 && (m <= 64 || k <= 6 * 256) &&
+        num_sms == physical_sms && !tail_safe && n % 16 == 0 && !std::getenv("DG_INT8_ADAPTIVE") &&
+        !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal)) {
+        const int bm = cf_ceil_div(m, 16) * 16;
+        const int bk = bm <= 64 ? 512 : 256;
+        return pick(bm, 64, bk, bm == 96 ? 32 : 16, 16, k / bk);
+    }
+
     if (m <= 64) {
         const int bm = (m <= 16) ? 16 : (m <= 32 ? 32 : (m <= 48 ? 48 : 64));
         auto try_1wave = [&](int bn, int bk, int wm, int wn, int s) -> std::optional<Fp8CuteFreeConfig> {
