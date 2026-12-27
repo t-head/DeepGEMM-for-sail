@@ -303,8 +303,13 @@ struct Fp8DenseCuteFreeKernel {
   static constexpr bool kPreloadPromotedScales =
       Promote && !kIsBatched && BLOCK_K == 128 && kMmasM == 2 &&
       (kMmasN == 4 || (kMmasN == 5 && kWarpsMN <= 16));
+  // Up to nine scale registers fit on 48x16 and 64x16 warps at
+  // 30 warps per CTA. Issue the loads before the initial AIU wait.
+  static constexpr bool kPreloadTallScales =
+      !kIsBatched && !Promote && BLOCK_K == 128 && WARP_N == 16 &&
+      (WARP_M == 48 || WARP_M == 64) && kWarpsMN <= 30;
   static constexpr bool kPreloadScales =
-      NonPersistent && (2 * kMmasM + kMmasN <= 6 || kPreloadPromotedScales);
+      NonPersistent && (2 * kMmasM + kMmasN <= 6 || kPreloadPromotedScales || kPreloadTallScales);
   struct ScaleCache { float sa_lo[kMmasM], sa_hi[kMmasM], sb[kMmasN]; };
 
   __device__ __forceinline__ void load_scales(
