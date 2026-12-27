@@ -971,7 +971,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
         args.launch_args.grid_dim.x *= blocks_per_cu;
         // Skip CTAs that would exhaust the dense scheduler on their first fetch.
-        if (allow_dense_opt && m <= 16 && num_stages == 2)
+        if (allow_dense_opt && m <= 16 && (num_stages == 2 || block_k == 4 * warp_k))
             args.launch_args.grid_dim.x = static_cast<unsigned>(std::min<int64_t>(args.launch_args.grid_dim.x, tiles));
 
         DgProfParam dg_prof_params;
@@ -1085,7 +1085,7 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
             constrain_fp8_promotion_config(*split, k, m, n, num_sms) == *split) {
             const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = *split;
             return launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k,
-                WorkConfigTuple{sms, bm, bn, bk, wm, wn, warp_k, stages, true, smem});
+                WorkConfigTuple{sms, bm, bn, bk, wm, wn, warp_k, stages, true, smem}, nullptr, bn == 16);
         }
     }
     if (plain_fp8 && try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {

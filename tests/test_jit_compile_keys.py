@@ -367,14 +367,19 @@ int int8_checks() {
     auto narrow_k = [](int m, int n, int k) {
         int wk = 0;
         const auto tile = deep_gemm_int8::fp8_dense_narrow_k(m, n, k, 39, wk);
-        if (tile && (wk != 256 || *tile != deep_gemm_int8::DenseTile{
-                n / 32, 16, 32, 1024, 16, 16, 5, {245760, 128, 0}}))
+        const auto expected = n <= 16 * 39
+            ? deep_gemm_int8::DenseTile{n / 16, 16, 16, 1024, 16, 16, 3, {98304, 128, 0}}
+            : deep_gemm_int8::DenseTile{n / 32, 16, 32, 1024, 16, 16, 5, {245760, 128, 0}};
+        if (tile && (wk != 256 || *tile != expected))
             throw std::runtime_error("FP8 narrow K split mismatch");
         return bool(tile);
     };
-    if (narrow_k(1, 640, 6144) != !std::getenv("DG_INT8_ADAPTIVE") ||
-        narrow_k(16, 1248, 7168) != !std::getenv("DG_INT8_ADAPTIVE") ||
-        narrow_k(17, 768, 7168) || narrow_k(16, 608, 6144) || narrow_k(16, 1280, 7168) ||
+    const bool auto_split = !std::getenv("DG_INT8_ADAPTIVE");
+    if (narrow_k(1, 160, 5120) != auto_split || narrow_k(16, 608, 6144) != auto_split ||
+        narrow_k(1, 640, 6144) != auto_split || narrow_k(16, 1248, 7168) != auto_split ||
+        narrow_k(16, 128, 6144) || narrow_k(16, 624, 6144) || narrow_k(17, 512, 7168) ||
+        narrow_k(16, 512, 4096) || narrow_k(16, 512, 5632) ||
+        narrow_k(17, 768, 7168) || narrow_k(16, 1280, 7168) ||
         narrow_k(16, 656, 7168) || narrow_k(16, 768, 5120) || narrow_k(16, 768, 6656))
         throw std::runtime_error("FP8 narrow K split boundary mismatch");
     ++count;

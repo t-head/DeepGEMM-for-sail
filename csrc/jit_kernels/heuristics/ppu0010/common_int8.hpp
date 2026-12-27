@@ -638,16 +638,17 @@ DenseTile get_adaptive_configs_int8(int m, int n, int k, int num_sms, int* warp_
     return std::make_tuple(sms, bm, bn, bk, wm, wn, stages, smem);
 }
 
-// One row of two-warp tiles leaves little parallelism. Get four K
-// partitions from the BF16 selector and spend the spare TSM on depth.
+// Split K four ways on narrow grids. BN16 doubles the CTA count versus
+// BN32, so use a shallower pipeline from a quarter wave up to one wave.
 inline std::optional<DenseTile> fp8_dense_narrow_k(int m, int n, int k, int num_sms, int& warp_k) {
-    if (m <= 0 || m > 16 || n <= 16LL * num_sms || n > 32LL * num_sms || n % 32 ||
-        k < 6 * 1024 || k % 1024 || std::getenv("DG_INT8_ADAPTIVE") ||
+    const bool single = n <= 16LL * num_sms;
+    if (m <= 0 || m > 16 || num_sms <= 0 || n < 4LL * num_sms || n > 32LL * num_sms || n % 32 ||
+        k < (single ? 5 : 6) * 1024 || k % 1024 || std::getenv("DG_INT8_ADAPTIVE") ||
         deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal))
         return std::nullopt;
     auto tile = get_adaptive_configs_int8(m, n, k, num_sms, &warp_k);
     auto& [sms, bm, bn, bk, wm, wn, stages, smem] = tile;
-    stages = 5;
+    stages = single ? 3 : 5;
     smem = get_smem_config(stages, k, bm, bn, bk, 1);
     if (std::get<0>(smem) > deep_gemm_adaptive::SMEM_SIZE || bk != 4 * warp_k)
         return std::nullopt;
