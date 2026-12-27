@@ -955,14 +955,13 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         if (compact_three_rows)
             args.prefetch_next = fp8_has_prefetch_waves(tiles, num_stages, num_sms_new);
         // The 16-warp tile supports four BF16 elements per aligned store.
-        // Keep the lighter epilogue for short grids.
         args.vector_store = args.prefetch_next && block_m == 256 && block_n == 256 &&
-            warp_m == 64 && warp_n == 64 && num_stages == 4 && tiles > 8 * num_sms_new &&
+            warp_m == 64 && warp_n == 64 && num_stages == 4 &&
             out.is_contiguous() && reinterpret_cast<uintptr_t>(converted_output) % 8 == 0;
         // Traverse N first if B fits, or if two waves of full B tiles and
         // the two A tiles they can span fit the same LLC reuse budget.
         constexpr int64_t reuse_budget = 32LL << 20;
-        if (args.vector_store && n % block_n == 0 &&
+        if (args.vector_store && tiles > 8 * num_sms_new && n % block_n == 0 &&
             (int64_t(n) * k <= reuse_budget || 2LL * (num_sms_new * block_n + block_m) * k <= reuse_budget))
             args.group_m_tiles = 1;
         const auto& runtime = compiler->build_cached<PPU0015_DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
