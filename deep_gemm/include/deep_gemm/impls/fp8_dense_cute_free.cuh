@@ -186,6 +186,10 @@ struct Fp8Mainloop {
       int warp_id, int warp_row, int warp_col,
       Element const* A_g, Element const* B_g, int m_off, int n_off,
       float (&acc)[kMmasM][kMmasN][8], AfterPrologueFn const& after_prologue = NoHook{}) {
+    // Peel four no-refill steps in pairs on six-warp decode CTAs.
+    // cf_clamped_stages guarantees n_kt >= STAGES for this five-stage pipeline.
+    constexpr bool kPeelDrain = !OverlapPrologue && SplitAiu && !Promote && STAGES == 5 &&
+        BLOCK_M == 48 && BLOCK_N == 32 && BLOCK_K == 128 && WARP_M == 16 && WARP_N == 16;
     const int n_kt = math::ceil_div(p.K, BLOCK_K);
     int kt_load = OverlapPrologue ? 1 : 0;
     #pragma unroll
@@ -231,19 +235,28 @@ struct Fp8Mainloop {
       }
     };
 
-    for (int ki = 0; ki < n_kt - 1; ++ki) {
-      const bool do_g2s = (kt_load < n_kt);
+    auto step = [&](bool do_g2s) {
       const int next_stage = (read_stage + 1 >= STAGES) ? 0 : (read_stage + 1);
       Element* cur_a = smem_a + read_stage * BLOCK_M * BLOCK_K;
       Element* cur_b = smem_b + read_stage * BLOCK_N * BLOCK_K;
       compute_bases(cur_a, cur_b, ctx.warp_coord_a, ctx.warp_coord_b, base_a, base_b);
       run_k_pairs<0, false>(ctx, do_g2s, cur_a, cur_b, kt_load * BLOCK_K, next_stage,
                             base_a, base_b, acc, a_reg[0], b_reg[0], a_reg[1], b_reg[1]);
+      read_stage = next_stage;
+    };
+    const int steady = kPeelDrain ? n_kt - STAGES : n_kt - 1;
+    for (int ki = 0; ki < steady; ++ki) {
+      const bool do_g2s = kPeelDrain || kt_load < n_kt;
+      step(do_g2s);
       if constexpr (Promote) {
         if ((ki + 1) % (512 / BLOCK_K) == 0) accumulate(false);
       }
       if (do_g2s) ++kt_load;
-      read_stage = next_stage;
+    }
+
+    if constexpr (kPeelDrain) {
+      #pragma unroll 2
+      for (int i = 1; i < STAGES; ++i) step(false);
     }
 
     // Final K iteration: skip further G2S, waits, and next-stage fragment preloads.

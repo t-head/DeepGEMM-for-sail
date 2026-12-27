@@ -193,6 +193,8 @@ def test_full_sm_and_batched_graph_replay_updated_inputs():
         phys_sms,
         [("dense", 9, 768, 7168), ("dense", 48, 1792, 5120),
          ("dense", 16, 7168, 128), ("dense", 16, 7168, 256),  # Same kernel with one or two K tiles.
+         ("dense", 38, 4096, 640), ("dense", 45, 4080, 768),  # Five-stage drain with zero or one refill.
+         ("dense", 48, 4096, 1536),  # Wrap the same six-warp pipeline.
          ("dense", 1, 1024, 16384),  # Reuse the WarpOnK kernel across three full pipeline wraps.
          ("dense", 86, 12288, 6144),  # Preloaded row/column scales and a partial N tile.
          ("einsum", 8, 32, 1024, 4096, "bhr,hdr->bhd"), ("einsum", 8, 32, 128, 512, "bhr,hdr->hbd")],
