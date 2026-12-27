@@ -755,16 +755,19 @@ int fp8_cute_free_checks() {
         return deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(m, n, k, 39, 39, safe);
     };
     auto wide_s2 = single_wave(1, 16384, 1024), wide_s3 = single_wave(16, 39 * 640, 1536);
-    auto wide_end = single_wave(16, 32768, 2048);
-    if (std::getenv("DG_INT8_ADAPTIVE") ? (wide_s2 || wide_s3 || wide_end) :
+    auto wide_end = single_wave(16, 32768, 2048), wide_two = single_wave(16, 65536, 1280);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? (wide_s2 || wide_s3 || wide_end || wide_two) :
         (!wide_s2 || wide_s2->block_n != 432 || wide_s2->block_k != 256 || wide_s2->warp_n != 16 ||
          wide_s2->grid_x != 38 || wide_s2->num_stages != 2 || !wide_s2->nonpersistent ||
          !wide_s3 || wide_s3->block_n != 640 || wide_s3->block_k != 128 || wide_s3->num_stages != 3 ||
-         !wide_end || wide_end->block_n != 864 || wide_end->warp_n != 32 || wide_end->grid_x != 38))
+         !wide_end || wide_end->block_n != 864 || wide_end->warp_n != 32 || wide_end->grid_x != 38 ||
+         !wide_two || wide_two->block_n != 864 || wide_two->warp_n != 32 || wide_two->block_k != 128 ||
+         wide_two->num_stages != 2 || wide_two->grid_x != 76 || !wide_two->nonpersistent))
         throw std::runtime_error("FP8 CuteFree wide BM16 tile mismatch");
     if (single_wave(17, 16384, 1024) || single_wave(16, 16384, 896) || single_wave(16, 16384, 1152) ||
         single_wave(16, 16384 + 2, 1280) || single_wave(16, 39 * 992 + 16, 1280) ||
-        single_wave(16, 65536, 1280) || single_wave(16, 16384, 1280, true).value().nonpersistent ||
+        single_wave(17, 65536, 1280) || single_wave(16, 81920, 1280) ||
+        single_wave(16, 16384, 1280, true).value().nonpersistent ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(16, 16384, 1280, 6, 39).value().nonpersistent)
         throw std::runtime_error("FP8 CuteFree wide BM16 fallback mismatch");
     auto one = single_wave(32, 39 * 32, 4096), wide_m = single_wave(64, 39 * 32, 4096);
