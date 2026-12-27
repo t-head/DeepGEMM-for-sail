@@ -942,7 +942,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
             n % 16 == 0 && (prefetch_s2 || ((num_stages == 3 || num_stages == 4) &&
                 block_m >= 192 && block_n >= 192 && tiles > 2 * num_sms_new));
         if (args.group_m_tiles && tiles > 2LL * num_sms_new)
-            args.prefetch_next = three_panels || prefer_fp8_panel_prefetch(m, n, k, num_sms_new);
+            args.prefetch_next = three_panels || prefer_fp8_panel_prefetch(m, k, num_sms_new);
         if (args.group_m_tiles == 16 && args.prefetch_next) {
             args.grouped_promotion = true;
             if (prefer_fp8_streamed_groups(k, num_sms_new))
