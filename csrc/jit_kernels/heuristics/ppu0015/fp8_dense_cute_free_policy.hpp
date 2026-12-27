@@ -152,7 +152,19 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         // Reuse BF16's warp grid to spread N evenly across fewer waves. Keep
         // BK=128 for FP8 and spend the saved SMEM on a deeper pipeline.
         auto balance_waves = [&](std::optional<Fp8CuteFreeConfig> base) {
-            if (!base || restricted_sm || tail_safe || n % 16 || k < 4096) return base;
+            if (!base || restricted_sm || tail_safe || n % 16) return base;
+            const int capacity = physical_sms * cf_smem_occ(base->smem_bytes);
+
+            // For 17 to 24 K tiles, replace two BN64 waves with one CTA per CU.
+            if (k < 4096) {
+                if (bm != 16 || k <= 2048 || k > 3072 || num_sms != physical_sms ||
+                    base->grid_x <= capacity || base->grid_x > 2 * capacity || std::getenv("DG_INT8_ADAPTIVE") ||
+                    deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
+                    return base;
+                const auto tile = deep_gemm_adaptive::select_tile_memory_bound(n, m, k, physical_sms, false, false);
+                const int stages = std::min(4, kSmemPerCu / ((bm + tile.block_n) * 128));
+                return pick(bm, tile.block_n, 128, tile.warp_m, tile.warp_n, stages);
+            }
             // On BM64, replace up to three resident BN128 CTAs with one
             // five-stage CTA. Widen by one MMA column to avoid a second wave.
             const int64_t panel = 320LL * physical_sms;
@@ -161,7 +173,6 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
                 !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal))
                 return n <= panel ? pick(bm, 320, 128, 32, 32, 5) : pick(bm, 336, 128, 32, 48, 5);
 
-            const int capacity = physical_sms * cf_smem_occ(base->smem_bytes);
             const int tail = (base->grid_x - 1) % capacity + 1;
             // The BN128 baseline (BM64) benefits through a 3/4-full tail.
             // With BN64, keep the higher residency above half a wave.

@@ -839,6 +839,21 @@ int fp8_cute_free_checks() {
         throw std::runtime_error("FP8 CuteFree long-K N panel fallback mismatch");
     // BM16 keeps the same column coverage with twice as many resident CTAs.
     const int wave = 39 * 5 * 64;
+    const auto first_wide = single_wave(1, wave + 16, 2176), last_wide = single_wave(16, 2 * wave, 3072);
+    if (!first_wide || !last_wide || (std::getenv("DG_INT8_ADAPTIVE") ?
+        (first_wide->block_n != 64 || last_wide->block_n != 64) :
+        (first_wide->block_n != 336 || first_wide->warp_n != 16 || first_wide->num_stages != 4 ||
+         last_wide->block_n != 640 || last_wide->warp_n != 32 || last_wide->num_stages != 3 ||
+         first_wide->grid_x != 38 || last_wide->grid_x != 39)))
+        throw std::runtime_error("FP8 CuteFree BM16 two-wave replacement mismatch");
+    if (single_wave(16, wave, 2176).value().block_n != 64 ||
+        single_wave(16, 2 * wave + 16, 3072).value().block_n != 64 ||
+        single_wave(17, 2 * wave, 3072).value().block_n != 64 ||
+        single_wave(16, wave + 16, 2048).value().block_n != 64 ||
+        single_wave(16, 2 * wave, 3200).value().block_n != 64 ||
+        single_wave(16, 2 * wave, 3072, true).value().block_n != 64 ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(16, 2 * wave, 3072, 6, 39).value().nonpersistent)
+        throw std::runtime_error("FP8 CuteFree BM16 two-wave fallback mismatch");
     auto narrow_warp = single_wave(16, 2 * wave, 7168);
     if (!narrow_warp || narrow_warp->block_n != 32 || narrow_warp->warp_n != 16 ||
         narrow_warp->num_stages != 4 || narrow_warp->smem_bytes != 24576 ||
