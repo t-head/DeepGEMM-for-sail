@@ -592,10 +592,14 @@ CUTLASS_PRAGMA_UNROLL
       }); // for_each
     }
 
-    // In the four-stage vector path, wait<2> and the CTA barrier before
-    // issuing next[2] already retire the scale group ahead of next[0:2].
+    // On three-stage decode with one row of warps, wait<1> and the CTA barrier before next[1]
+    // already retire scales ahead of next[0]. Bridge does the same for
+    // four stages before next[2]. Keep the final drain when no tile follows.
+    constexpr bool DecodeScalesReady = PrefetchNext && DenseS2Opt && DispatchPolicy::Stages == 3 &&
+        cute::is_same_v<ElementA, cutlass::float_e4m3_t> && CTA_M <= 128 && CTA_N >= 320 && CTA_K == 128 &&
+        size<1>(typename TiledMma::ThrLayoutVMNK{}) == 1;
     if (PrefetchNext && has_next) {
-      if constexpr (!Bridge) {
+      if constexpr (!Bridge && !DecodeScalesReady) {
         cp_async_wait<DispatchPolicy::Stages - 1>();
         __syncthreads();
       }

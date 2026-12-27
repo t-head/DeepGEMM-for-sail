@@ -197,6 +197,7 @@ def test_full_sm_and_batched_graph_replay_updated_inputs():
          ("dense", 48, 4096, 1536),  # Wrap the same six-warp pipeline.
          ("dense", 1, 1024, 16384),  # Reuse the WarpOnK kernel across three full pipeline wraps.
          ("dense", 86, 12288, 6144),  # Preloaded row/column scales and a partial N tile.
+         ("dense", 102, 32768, 1280), ("dense", 120, 32768, 1280),  # Three-stage prefetch with one or two warp rows.
          ("einsum", 8, 32, 1024, 4096, "bhr,hdr->bhd"), ("einsum", 8, 32, 128, 512, "bhr,hdr->hbd")],
         (810, 811, 812),
     )
