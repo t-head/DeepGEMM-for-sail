@@ -97,12 +97,16 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         return pick(16, 32, 64, 16, 16, stages);
     }
 
-    // A single BN64 CTA covers each CU's share. Stage all of K up
-    // front so there is no refill on these short reductions.
-    if (m <= 96 && n > 48LL * physical_sms && n <= 64LL * physical_sms &&
-        k >= 3 * 512 && k <= 4 * 512 && k % 512 == 0 && (m <= 64 || k <= 6 * 256) &&
+    // One BN64 CTA covers each CU's share. Preload short reductions
+    // entirely or stream long ones through three 80 KiB stages on BM96.
+    const bool preload = k == 3 * 512 || (m <= 64 && k == 4 * 512);
+    // Keep the existing warp-on-K reduction when BN64 fills the grid.
+    const bool stream_bm96 = m > 64 && k >= 10 * 512 && k % 512 == 0 &&
+                             (k < 6 * 1024 || n <= 64LL * (physical_sms - 1));
+    if (m <= 96 && n > 48LL * physical_sms && n <= 64LL * physical_sms && (preload || stream_bm96) &&
         num_sms == physical_sms && !tail_safe && n % 16 == 0 && !std::getenv("DG_INT8_ADAPTIVE") &&
         !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, deep_gemm::GemmType::Normal)) {
+        if (stream_bm96) return pick(96, 64, 512, 32, 16, 3);
         const int bm = cf_ceil_div(m, 16) * 16;
         const int bk = bm <= 64 ? 512 : 256;
         return pick(bm, 64, bk, bm == 96 ? 32 : 16, 16, k / bk);

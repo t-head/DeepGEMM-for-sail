@@ -822,6 +822,14 @@ int fp8_cute_free_checks() {
          tall_panel->num_stages != 3 || tall_panel->grid_x != 39 ||
          single_wave(48, 16384, 1280).value().num_stages != 4))
         throw std::runtime_error("FP8 CuteFree tall warp panel mismatch");
+    const auto deep96 = single_wave(65, 39 * 64, 5120);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? bool(deep96) :
+        (!deep96 || deep96->block_m != 96 || deep96->block_n != 64 || deep96->block_k != 512 ||
+         deep96->num_stages != 3 || deep96->grid_x != 39 || deep96->smem_bytes != 240 * 1024))
+        throw std::runtime_error("FP8 CuteFree long BM96 mismatch");
+    if (single_wave(65, 39 * 48, 5120) || single_wave(97, 39 * 64, 5120) || single_wave(96, 39 * 64, 4608) ||
+        single_wave(96, 38 * 64 + 16, 6144))
+        throw std::runtime_error("FP8 CuteFree long BM96 fallback mismatch");
     const auto short96 = single_wave(96, 3 * 39 * 64, 768), short128 = single_wave(97, 4096, 1280);
     if (std::getenv("DG_INT8_ADAPTIVE") ? (short96 || short128) :
         (!short96 || short96->block_m != 96 || short96->block_n != 64 || short96->num_stages != 4 ||
