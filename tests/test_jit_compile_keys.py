@@ -780,6 +780,12 @@ int fp8_cute_free_checks() {
          single_wave(16, dense_tail - 16, 7168).value().num_stages != 2 ||
          single_wave(16, dense_tail, 8192).value().num_stages != 2))
         throw std::runtime_error("FP8 CuteFree multi-wave tail mismatch");
+    const auto short_rows = single_wave(32, 39 * 7 * 64, 1536);
+    if (std::getenv("DG_INT8_ADAPTIVE") ? bool(short_rows) :
+        (!short_rows || short_rows->block_n != 64 || short_rows->warp_n != 32 ||
+         short_rows->num_stages != 3 || short_rows->grid_x != 39 * 7 ||
+         short_rows->smem_bytes != 36 * 1024))
+        throw std::runtime_error("FP8 CuteFree resident BN64 dispatch mismatch");
     const auto panel_s4 = single_wave(32, 39 * 480, 1536);
     if (std::getenv("DG_INT8_ADAPTIVE") ? bool(panel_s4) :
         (!panel_s4 || panel_s4->block_n != 480 || panel_s4->block_k != 128 ||

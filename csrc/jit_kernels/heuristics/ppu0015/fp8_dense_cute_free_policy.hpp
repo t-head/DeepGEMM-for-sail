@@ -140,6 +140,11 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
                 if (k >= 5 * 256 && k % 256 == 0 && tile.warp_k == tile.block_k && tile.warp_n == 16 &&
                     n <= tile.block_n * physical_sms &&
                     (bm <= 32 ? tile.block_k == 128 && tile.num_stages == 2 : tile.block_n <= 30 * tile.warp_n)) {
+                    // Split short panels across BN64 CTAs only when even BM32
+                    // fits one wave. Each three-stage CTA needs at most 36 KiB.
+                    if (bm <= 32 && k < 2048 && n % 64 == 0 &&
+                        cf_ceil_div(n / 64, physical_sms) <= cf_smem_occ((32 + 64) * 128 * 3))
+                        return pick(bm, 64, 128, 16, 32, 3);
                     const int stages = std::min(4, kSmemPerCu / ((bm + tile.block_n) * 128));
                     return pick(bm, tile.block_n, 128, tile.warp_m, tile.warp_n, stages);
                 }
