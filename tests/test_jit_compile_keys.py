@@ -801,6 +801,12 @@ int fp8_cute_free_checks() {
         single_wave(97, four_waves + 16, 7168) ||
         single_wave(97, four_waves, 7168, true).value().block_n != 64)
         throw std::runtime_error("FP8 CuteFree wide column fill mismatch");
+    constexpr int five_waves = 5 * 39 * 256;
+    auto split = single_wave(97, five_waves - 128, 7680).value();
+    if (split.block_n != 128 || split.num_stages != 4 || split.grid_x != 5 * 39 * 2 - 1 ||
+        single_wave(128, five_waves - 112, 7168).value().block_n != 256 ||
+        single_wave(128, five_waves - 128, 8192).value().block_n != 256)
+        throw std::runtime_error("FP8 CuteFree wide-N half-panel mismatch");
     auto bm64_full = single_wave(49, panel - 240, 6144).value();
     auto bm64_wide = single_wave(64, panel + 16, 7168).value();
     if (std::getenv("DG_INT8_ADAPTIVE") ? (bm64_full.block_n != 128 || bm64_wide.block_n != 128) :
