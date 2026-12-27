@@ -370,9 +370,9 @@ struct Fp8DenseCuteFreeKernel {
     const int r_start = m_off + warp_row * WARP_M + (lane >> 2);
     const int n_warp  = n_off + warp_col * WARP_N;
     const bool d_aligned_4b = ((reinterpret_cast<uintptr_t>(D_g) & 3u) == 0u) && ((p.stride_d_m & 1) == 0);
-    // In a partial N tile, complete 64-column warps can skip per-column checks.
+    // In a partial N tile, complete 32- or 64-column warps can skip per-column checks.
     // Keep the original stores for 80-column warps, which regressed on single-wave grids.
-    constexpr bool kCheckFullWarp = NonPersistent && !kIsBatched && Promote && BLOCK_K == 128 && WARP_N == 64;
+    constexpr bool kCheckFullWarp = NonPersistent && !kIsBatched && Promote && BLOCK_K == 128 && (WARP_N == 32 || WARP_N == 64);
     if (IsAlignedN || (kCheckFullWarp && p.N - n_warp >= WARP_N)) {
       if (d_aligned_4b) { store_epilogue_impl<true>(p, D_g, r_start, n_warp, lane, true, sc, acc); return; }
     }
