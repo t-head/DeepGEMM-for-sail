@@ -411,7 +411,7 @@ static void __instantiate_kernel() {{
         {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}),
         static_cast<deep_gemm::GatedActivation>({}), {}, {}, {}>;
 }}
-)", a.group_m, static_cast<int>(t.copy_workers > 1), t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
+)", a.group_m, static_cast<int>(t.copy_workers > 1 || t.block_m == 64), t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
             t.block_m, t.block_n, t.block_k, t.warp_m, t.warp_n, t.num_stages,
             t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads,
             d.block_n, d.warp_n, d.num_stages, static_cast<int>(t.routes),
@@ -467,7 +467,8 @@ static void ppu0015_fp4_fp4_mega_moe(
         } else if (eligible) {
             const bool balanced = route == "balanced";
             int bm = balanced ? (int64_t(num_tokens) * num_topk <= 64LL * num_experts_per_rank ? 64 : 128)
-                : fp4_decode_block_m(expected_m, hidden, intermediate_hidden, num_experts_per_rank, sms);
+                : fp4_decode_block_m(expected_m, hidden, intermediate_hidden, num_experts_per_rank, sms,
+                                     num_topk >= num_ranks);
             int group_m = 1;
             if (!bm) {
                 group_m = fp4_decode_group_m(expected_m, hidden, intermediate_hidden,
@@ -476,7 +477,7 @@ static void ppu0015_fp4_fp4_mega_moe(
             }
             if (bm && mega_buffer.fits_decode_metadata(bm)) {
                 auto candidate = get_fp4_decode_config(sms, hidden / 2, intermediate_hidden, bm,
-                                                       num_experts_per_rank, balanced);
+                                                       num_experts_per_rank, balanced, group_m);
                 const auto& up = candidate.l1;
                 const int64_t panels = num_experts_per_rank * ceil_div<int64_t>(
                     int64_t(num_ranks) * num_max_tokens_per_rank, bm);

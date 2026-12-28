@@ -456,8 +456,7 @@ static MegaMoEL1Config get_l1_config(
     return {wider.tile, plan.num_blocks, copy.k_tiles_per_flag, plan.workers};
 }
 
-// Group neighboring M panels only when dense fan-out and enough full rows
-// justify caching B. Keep each group within two rounds of cooperative copies.
+// Group adjacent M panels of the same expert to reuse B and its scales.
 static int fp4_decode_group_m(int expected_m, int hidden, int intermediate, int groups,
                               int topk, int ranks, int sms) {
     constexpr int bm = 128, bn = 256;
@@ -465,41 +464,57 @@ static int fp4_decode_group_m(int expected_m, int hidden, int intermediate, int 
     if (rows > 2 * bm || topk < ranks || groups < sms ||
         std::max(hidden, 2 * intermediate) / bn > sms / 2 || intermediate < 512)
         return 1;
-    // Look across two copy rounds. A CTA returns to the down queue only
-    // after its last publication, leaving the up queue independent.
-    const int window = 2 * ((sms - 1) / 4);
+    // Bound the weight reuse window by the CU count, independently of
+    // how many CTAs are copying rows. Keep the span a power of two.
     int span = 1;
-    while (2 * span <= window) span *= 2;
+    while (2 * span < sms) span *= 2;
     return span;
 }
 
 // Choose the shared M geometry from the two work queues. This is a
 // profitability decision only. Shape and workspace checks live at launch.
-static int fp4_decode_block_m(int expected_m, int hidden, int intermediate, int groups, int sms) {
+static int fp4_decode_block_m(int expected_m, int hidden, int intermediate, int groups, int sms,
+                              bool dense_fanout) {
     constexpr int narrow = 64, wide = 128;
     const int rows = expected_m - 1;
-    // Once even uniform routing is likely to overflow a 64-row panel, let
-    // each projection tune its own K depth and reuse the wide L1 pipeline.
-    const int slack = narrow - rows;
-    if (slack < 0 || slack * slack < rows)
-        return 0;
-    const int64_t panels = int64_t(groups) * (std::max(hidden, 2 * intermediate) / 256);
-    if (!rows && panels <= 2LL * sms)
-        return 32;
-    // For wide projections two M panels already cover the CUs along N.
-    // Once the expected rows cover a narrow grid, favor reuse of B.
-    const int cols = std::min(hidden, 2 * intermediate) / 256;
-    if (2 * cols >= sms && int64_t(rows) * cols >= 4LL * sms)
+    const int up = 2 * intermediate / 256, down = hidden / 256;
+    const bool wide_projections = 2 * std::min(up, down) >= sms;
+    // Use sqrt(rows) as a margin for routing variance. A second M panel
+    // reloads both weights, which costs most when both projections are wide.
+    const auto fits = [rows](int bm) {
+        return rows <= bm && (bm - rows) * (bm - rows) >= rows;
+    };
+    if (!fits(narrow)) {
+        if (rows > wide || (wide_projections && !fits(wide)))
+            return 0;
+        // With dense fan-out the fused grid joins after GEMM1. A wide N
+        // projection can cover the CUs with two panels, so allow up to
+        // two resident CTAs per CU. Leave narrower projections to grouping.
+        const bool dense_grid = dense_fanout && 2 * std::max(up, down) > sms && groups <= 2 * sms;
+        return groups < sms || dense_grid ? wide : 0;
+    }
+
+    // Sparse dispatch benefits from a 16-row MMA tail. If a single
+    // gate/up panel covers the CUs, favor its cross-tile prefetch instead.
+    if (rows < 2)
+        return !rows && up >= sms ? wide : narrow / 2;
+
+    // Prefer register quantization once both projections cover the CUs
+    // in two panels and rows times up tiles reaches six per CU.
+    if (wide_projections && int64_t(rows) * up >= 6LL * sms)
         return wide;
-    // Otherwise promote earlier only for a single wave at OCC 2 or a
-    // dominant gate/up. Both projections can trim a short final panel.
-    const bool promote = panels <= 2LL * sms || intermediate >= hidden;
+    if (up >= down && rows >= narrow / 4)
+        return wide;
+
+    // Bring the crossover forward for one-wave queues or wide gate/up.
+    const bool promote = int64_t(groups) * std::max(up, down) <= 2LL * sms || up >= sms / 2;
     return rows >= narrow / 2 || (promote && 3 * rows >= narrow) ? wide : narrow;
 }
 
 // The projections reuse the same CTA and shared memory. SFB streams
 // without padding, but SFA keeps its usual bank-conflict padding.
-static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int intermediate, int bm, int groups, bool balanced) {
+static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int intermediate, int bm, int groups,
+                                          bool balanced, int group_m) {
     constexpr int bn = 256, bk = 64, wn = 64;
     // The wide accumulator already limits occupancy to two CTAs per CU.
     // Use that SMEM headroom for a fourth stage without shrinking the grid.
@@ -511,8 +526,11 @@ static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int intermedia
     const int scatter = 2 * (bm / wm) * 16 * bn * int(sizeof(cutlass::bfloat16_t));
     const MegaMoEPhaseConfig tile{sms, bm, bn, bk, wm, wn, stages, std::max(mainloop, scatter)};
     const int workers = balanced ? 4 : std::max(1, bm / 64);
-    // Keep half the CUs available for MMA with two producers per panel.
-    const int teams = balanced ? (sms - 1) / workers : std::min(groups, workers == 1 ? 4 : (sms - 1) / (2 * workers));
+    // Budget one grouped-decode copy CTA per four CUs, rounded to whole teams.
+    // These CTAs rejoin the up queue after publishing their input stripes.
+    const int teams = balanced ? (sms - 1) / workers :
+                      group_m > 1 ? ceil_div(sms, 4 * workers) :
+                      std::min(groups, workers == 1 ? 4 : (sms - 1) / (2 * workers));
     const int stripe = balanced ? 16 : aligned_copy_ktpf(packed_k, bk, 16);
     return {{tile, teams * workers, stripe, workers}, {tile, false}};
 }

@@ -4,8 +4,8 @@
 
 namespace deep_gemm {
 
-// Both projections use the same compact expert layout. GEMM1 publishes a tile
-// after quantization. GEMM2 can consume earlier experts while later tiles drain.
+// The projections share an expert layout. Grouped queues can start down tiles
+// from the published prefix while the remaining up CTAs drain.
 template <int UpN, int UpK, int DownN, int DownK, int Groups, int Ranks, int TopK,
           int BM, int BN, int BK, int WM, int WN, int Stages, int Copies, int Stripe,
           int Smem, int Parts, int Reducers, int DownBN, int DownWN, int DownStages, Stage1RoutePolicy Routes,
@@ -32,6 +32,14 @@ void ppu0015_fp4_mega_moe_decode(
     typename Up::Kernel{}(up, quant, scheduler, signals, scratch, {}, generation);
 
     const int tid = threadIdx.x;
+    uint32_t phase = 0;
+    uint32_t pending = (tid == 0);
+    if constexpr (Up::kJoinAfterUp) {
+        static_assert(BN == DownBN);
+        __syncthreads();
+        if (tid == 0)
+            phase = comm::grid_arrive(*signals, gridDim.x, blockIdx.x);
+    }
     static_assert(Up::Kernel::MaxThreadsPerBlock == Down::Kernel::MaxThreadsPerBlock);
     using Scheduler = typename Down::Scheduler;
     const TileSchedulerArguments params{scheduler.shape_m, scheduler.grouped_layout};
@@ -42,10 +50,12 @@ void ppu0015_fp4_mega_moe_decode(
     // ticket separate so it cannot alias the scatter or operand storage.
     __shared__ uint32_t down_ticket;
     const sched::MegaMoEWorkQueue queue{scheduler.decode_queue(), &down_ticket};
-    if constexpr (Up::kDecodeGroupM > 1) queue.prime(tid);
+    // Avoid holding a down ticket across MMA on short, single-worker queues.
+    constexpr bool claim_ahead = (Workers > 1 && Up::kPrefetchL1) || Up::kDecodeGroupM > 1;
+    if constexpr (claim_ahead) queue.prime(tid);
     #pragma clang loop licm(disable)
     while (true) {
-        if constexpr (Up::kDecodeGroupM == 1) queue.prime(tid);
+        if constexpr (!claim_ahead) queue.prime(tid);
         uint32_t m_block, n_block;
         if (!state.template select_work<BM, Scheduler::kNumNBlocks, Up::kDecodeGroupM>(queue.current(), m_block, n_block, metadata))
             break;
@@ -60,15 +70,24 @@ void ppu0015_fp4_mega_moe_decode(
         get<0>(tile.dB) = DownK;
         get<1>(tile.dSFB) = DownN;
 
-        // A returning copy CTA may reach this panel while its producers
-        // are still running. Acquire all columns before any warp reads A.
-        if (tid == 0) {
-            auto* done = scheduler.decode_completion(state.curr_global_block_m_idx);
-            while (tix::ld_acq(done) != Up::Scheduler::kNumNBlocks) {}
+        // Grouped tickets need not follow M order. Use the actual panel index.
+        if (pending) {
+            if (Up::publish_panel(state.curr_global_block_m_idx)) {
+                auto* done = scheduler.decode_completion(state.curr_global_block_m_idx);
+                while (tix::ld_acq(done) != Up::Scheduler::kNumNBlocks) {}
+            } else {
+                comm::grid_wait(*signals, phase);
+                pending = 0;
+            }
         }
         __syncthreads();
         // The CTA retired its ticket. MMA barriers publish the next claim.
-        if constexpr (Up::kDecodeGroupM > 1) queue.claim(tid);
+        // Leave the operand producers free to issue the first loads.
+        if constexpr (claim_ahead) {
+            constexpr int threads = Down::Kernel::MaxThreadsPerBlock;
+            constexpr int claimant = threads > 4 * 32 ? threads - 32 : 0;
+            if (tid == claimant) queue.claim(0);
+        }
         // Fetch the route after publication but before the down projection.
         layout::TokenSrcMetadata route{};
         if constexpr (Down::kEarlyRoute)
@@ -93,8 +112,13 @@ void ppu0015_fp4_mega_moe_decode(
         };
         Up::decode_panel(rows - m_block * BM, compute);
     }
+    // Even a CTA with no down work must drain the phase before scatter_release.
+    if constexpr (Up::kJoinAfterUp) {
+        if (pending) comm::grid_wait(*signals, phase);
+    }
     comm::scatter_release<Ranks>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, DownBN == 256);
-    if constexpr (Up::kDecodeGroupM > 1) {
+    constexpr bool wait_by_rank = Up::kDecodeGroupM > 1 || Up::kJoinAfterUp;
+    if constexpr (wait_by_rank) {
         static_assert(Down::Kernel::kWaitByRank);
         moe_reduce_dispatch<true, TopK, DownN, Ranks, Down::Kernel::MaxThreadsPerBlock,
                             Parts, Reducers, epilogue::kTokenPanelMask<DownN>, true>(
@@ -104,7 +128,7 @@ void ppu0015_fp4_mega_moe_decode(
     }
     // Drain unused ranks before the next dispatch reuses the same workspace.
     comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation, reinterpret_cast<uint32_t*>(scratch));
-    if constexpr (Up::kDecodeGroupM == 1)
+    if constexpr (!wait_by_rank)
         mega_moe_reduce<typename Down::Kernel, Ranks, TopK, DownN, Groups, Parts, Reducers, true>(
             peers, scheduler.shape_m / Ranks, reduce, *reinterpret_cast<const uint64_t*>(scratch));
 }

@@ -553,12 +553,11 @@ struct CollectiveMmaScaleFp4
 
     auto copy_to_tsm = [&](int k_pipe_write, int k_idx, int warp_idx) {
 #if defined(DG_MEGAMOE_FP4_DECODE)
-      // Stream weights and their scales. Activation data and scales are shared across N tiles.
+      // Grouped M panels reuse both weight columns and their scales.
       if (warp_idx == 1) {
         constexpr int bn = size<1>(TileShape{}), bk = size<2>(TileShape{});
         static_assert(bk == 64);
         auto* dst = raw_pointer_cast(tBsB(_,_,_,k_pipe_write).data());
-        // Multiple M panels issued together consume the same weight columns.
 #if DG_MEGAMOE_DECODE_GROUP_M > 1
         asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b8 "
 #else
@@ -584,7 +583,11 @@ struct CollectiveMmaScaleFp4
 #if defined(DG_MEGAMOE_FP4_DECODE)
         // Fetch all 64-column panels for one K tile in one AIU operation.
         auto* dst = storage.smem_sfb.data() + k_pipe_write * SfbColumns * BlockKSF;
+#if DG_MEGAMOE_DECODE_GROUP_M > 1
+        asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b16 "
+#else
         asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.padz.linear.b16 "
+#endif
                      "[%0], [%1], {%2,%3,%4}, {%2,%5,%6}, {%7,%8}, {%9,%10,%11}, %9;"
                      :: "r"(dst), "l"(params_.ptr_scale_B), "r"(SfbPanelColumns), "r"(N / SfbPanelColumns),
                         "r"(K / deep_gemm::kFp4PackedBytesPerScale), "r"(SfbPanels), "r"(BlockKSF),
