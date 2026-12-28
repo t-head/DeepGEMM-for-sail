@@ -2477,7 +2477,7 @@ def test_k_grouped_gemm_contiguous(args) -> None:
     _test_k_grouped_bf16(args, nopad=False)
 
 
-def _check_unstacked_bf16_projections():
+def _check_unstacked_bf16_projections(projection):
     # Device assertions poison the context. Check the zero-row fast path in a child.
     import json
     import sys
@@ -2511,40 +2511,40 @@ torch.cuda.synchronize()
         dy = torch.randn((sum(counts), k), device="cuda", dtype=torch.bfloat16)
         weights = [torch.randn((k, n), device=dy.device, dtype=dy.dtype) for _ in counts]
         ptrs = torch.tensor([w.data_ptr() for w in weights], device=dy.device, dtype=torch.int64)
-        dx = dy.new_full((sum(counts), n), float("nan"))
-        deep_gemm.m_grouped_bf16_gemm_nn_nopad(dy, ptrs, dx, ends)
-        ref = torch.cat([grad.float() @ w.float() for grad, w in zip(dy.split(counts), weights, strict=True)])
-        assert (dx.float() - ref).norm() < 0.004 * ref.norm()
+        if projection == "nn":
+            x = dy
+            y = dy.new_empty((sum(counts), n))
 
-        # Use the same [out, in] pointers in forward without stacking or transposing.
-        x = torch.randn_like(dx)
-        y = torch.full_like(dy, float("nan"))
-        deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs, out=y, ends=ends)
-        ref = torch.cat([part.float() @ w.float().T for part, w in zip(x.split(counts), weights, strict=True)])
-        assert (y.float() - ref).norm() < 0.004 * ref.norm()
-        # Reuse the captured graph with a different expert assignment and pointer table.
+            def project():
+                deep_gemm.m_grouped_bf16_gemm_nn_nopad(x, ptrs, y, ends)
+        else:
+            x = dy.new_empty((sum(counts), n)).normal_()
+            y = torch.empty_like(dy)
+
+            def project():
+                deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs, out=y, ends=ends)
+
+        def check(rows, experts):
+            ref = torch.cat([part.float() @ (w.float() if projection == "nn" else w.float().T)
+                             for part, w in zip(x.split(rows), experts, strict=True)])
+            assert (y.float() - ref).norm() < 0.004 * ref.norm()
+
+        y.fill_(float("nan"))
+        project()
+        check(counts, weights)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs, out=y, ends=ends)
-        dx_graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(dx_graph):
-            deep_gemm.m_grouped_bf16_gemm_nn_nopad(dy, ptrs, dx, ends)
+            project()
         ptrs.copy_(ptrs.flip(0))
         ends.copy_(_wgrad_expert_ends(counts[::-1]))
-        dx.fill_(float("nan"))
-        dx_graph.replay()
-        ref = torch.cat([part.float() @ w.float()
-                         for part, w in zip(dy.split(counts[::-1]), reversed(weights), strict=True)])
-        assert (dx.float() - ref).norm() < 0.004 * ref.norm()
         y.fill_(float("nan"))
         graph.replay()
-        ref = torch.cat([part.float() @ w.float().T
-                         for part, w in zip(x.split(counts[::-1]), reversed(weights), strict=True)])
-        assert (y.float() - ref).norm() < 0.004 * ref.norm()
-        _expect_wgrad_error(
-            lambda: deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs[:-1], out=y, ends=ends),
-            "one device int64 weight address",
-        )
+        check(counts[::-1], reversed(weights))
+        if projection == "nt":
+            _expect_wgrad_error(
+                lambda: deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs[:-1], out=y, ends=ends),
+                "one device int64 weight address",
+            )
 
 
 def test_k_grouped_gemm_nopad(args) -> None:
@@ -3341,8 +3341,14 @@ def test_m_grouped_gemm_fused(args) -> None:
 def test_m_grouped_gemm_nopad(args) -> None:
     if args['data_type'] == 'w4a8_nvfp4':
         return run_nvfp4_case(args)
-    if args['data_type'] == 'bf16' and is_ppu1v5_device() and get_acc_check():
-        _check_unstacked_bf16_projections()
+    if "projection" in args:
+        projection = args["projection"]
+        if args["data_type"] != torch.bfloat16 or projection not in ("nt", "nn") or not is_ppu1v5_device():
+            raise ValueError("expert projection requires PPU1.5 BF16 and projection:nt or nn")
+        if get_acc_check():
+            _check_unstacked_bf16_projections(projection)
+            print(f"BF16 expert projection {projection} passed")
+        return
     print('Testing grouped nopad GEMM:')
     num_groups, m, n, k, d, distribution = args['groups'], args['m'], args['n'], args['k'], args['data_type'], args['distribution']
     UT = f"test_m_grouped_gemm_nopad->test_func: GroupedNoPad,data_type:{d},groups:{num_groups},m:{m},n:{n},k:{k}"
