@@ -134,6 +134,22 @@ inline bool should_use_a8w8_grouped_fused_ppu15(
         return false;
     }
 
+    // Require complete A-copy M-tiling so cached-offset prefetch_A_token_offsets never
+    // reads past the logical BLOCK_M routing slice or sorted_token_ids allocation.
+    const int block_size = (bm / wm) * (bn / wn) * 32;
+    const int elem_in_line = std::min(bk, 128);
+    if (elem_in_line < 16 || (elem_in_line % 16 != 0) || (bk % elem_in_line != 0)) {
+        return false;
+    }
+    const int thread_k = std::min(block_size, elem_in_line / 16);
+    if (thread_k <= 0 || (block_size % thread_k != 0)) {
+        return false;
+    }
+    const int tiler_m = block_size / thread_k;
+    if (tiler_m <= 0 || ((bm > tiler_m) && (bm % tiler_m != 0))) {
+        return false;
+    }
+
     const deep_gemm::PpuHwParams& hw = deep_gemm::PpuHwParams::instance();
     if (hw.tsm_per_cu <= 0 || hw.max_threads_per_cta <= 0 ||
         hw.max_warps_per_cu <= 0 || hw.total_vreg_per_cu <= 0) {

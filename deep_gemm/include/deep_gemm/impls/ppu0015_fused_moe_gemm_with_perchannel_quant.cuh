@@ -2,6 +2,7 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-attributes"
 
+#include <cstdint>
 #include <deep_gemm/common/exception.cuh>
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/math.cuh>
@@ -31,7 +32,7 @@ template <class _SrcT, GemmType kGemmType,
           uint32_t SHAPE_N, uint32_t SHAPE_K, uint32_t kNumGroups,
           uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t WARP_M, uint32_t WARP_N,
-          uint32_t BLOCK_SIZE, int kNumStages>
+          uint32_t BLOCK_SIZE, int kNumStages, bool kAlignedC = true>
 __device__ __forceinline__ void
 a8w8_perchannel_fused_moe_ppu15_fast_impl(const QuantGemmArgs args) {
     static_assert(kNumStages >= 3 && (SHAPE_K % BLOCK_K == 0) && (SHAPE_K / BLOCK_K) >= kNumStages,
@@ -39,9 +40,9 @@ a8w8_perchannel_fused_moe_ppu15_fast_impl(const QuantGemmArgs args) {
                   "SHAPE_K % BLOCK_K == 0, and SHAPE_K / BLOCK_K >= kNumStages.");
 
     constexpr uint32_t STRIDE_AM = SHAPE_K;
-    constexpr uint32_t STRIDE_BE = SHAPE_N * SHAPE_K;
-    constexpr uint32_t STRIDE_CM = SHAPE_N;
-    constexpr uint32_t STRIDE_BSE = SHAPE_N;
+    constexpr int64_t STRIDE_BE = static_cast<int64_t>(SHAPE_N) * static_cast<int64_t>(SHAPE_K);
+    constexpr int64_t STRIDE_CM = static_cast<int64_t>(SHAPE_N);
+    constexpr int64_t STRIDE_BSE = static_cast<int64_t>(SHAPE_N);
 
     using SrcT = typename ToCutlassType<_SrcT>::type;
     using DstT = cutlass::bfloat16_t;
@@ -74,6 +75,8 @@ a8w8_perchannel_fused_moe_ppu15_fast_impl(const QuantGemmArgs args) {
             ACopyInst, cute::Int<BLOCK_M>>;
     using TilerA = typename GemmOperandA::GmemTiledCopy::Tiler_MN;
     using ACopyConfig = CopyAToTsmConfig<SrcT, TilerA, BLOCK_M, BLOCK_K, BLOCK_SIZE>;
+    static_assert(BLOCK_M <= ACopyConfig::TILER_M || (BLOCK_M % ACopyConfig::TILER_M == 0),
+                  "prefetch_A_token_offsets requires complete M-copy tiling (BLOCK_M <= TILER_M or BLOCK_M % TILER_M == 0).");
     using SmemLayoutA = decltype(tile_to_shape(typename GemmOperandA::SmemLayoutAtom{},
             Shape<cute::Int<BLOCK_M>, cute::Int<BLOCK_K>, cute::Int<kNumStages>>{}));
 
@@ -164,11 +167,12 @@ a8w8_perchannel_fused_moe_ppu15_fast_impl(const QuantGemmArgs args) {
       cur_valid_m = deep_scheduler.valid_m_in_block;
       cur_c_row_base = deep_scheduler.curr_block_m_offset;
 
-      const int* blk_token_base = args.sorted_token_ids + cur_cumsum_m_block * BLOCK_M;
+      const int* blk_token_base =
+          args.sorted_token_ids + static_cast<int64_t>(cur_cumsum_m_block) * static_cast<int64_t>(BLOCK_M);
       prefetch_A_token_offsets<SrcT, TilerA, BLOCK_M, BLOCK_K, BLOCK_SIZE>(
           token_offsets, blk_token_base, shape_m, thread_idx);
 
-      SrcT* gmem_b = (SrcT*)args.b_ptr + cur_group_idx * STRIDE_BE;
+      const SrcT* gmem_b = static_cast<const SrcT*>(args.b_ptr) + static_cast<int64_t>(cur_group_idx) * STRIDE_BE;
       auto blk_coord_mnkl = make_coord(uint32_t(0), cur_n_block_idx, _, _1{});
       Tensor mB_nk = cute::make_tensor(cute::make_gmem_ptr(gmem_b), shape_B, stride_B);
       Tensor gB = cute::local_tile(cute::make_mix_tensor_like(mB_nk), TileShape{}, take<0,3>(blk_coord_mnkl), Step< X,_1,_1>{});
@@ -200,14 +204,15 @@ a8w8_perchannel_fused_moe_ppu15_fast_impl(const QuantGemmArgs args) {
     #pragma clang loop licm(disable)
     while (has_work) {
       const uint32_t blk_n_offset = cur_n_block_idx * BLOCK_N;
-      const int* blk_token_base = args.sorted_token_ids + cur_cumsum_m_block * BLOCK_M;
-      SrcT* gmem_b = (SrcT*)args.b_ptr + cur_group_idx * STRIDE_BE;
+      const int* blk_token_base =
+          args.sorted_token_ids + static_cast<int64_t>(cur_cumsum_m_block) * static_cast<int64_t>(BLOCK_M);
+      const SrcT* gmem_b = static_cast<const SrcT*>(args.b_ptr) + static_cast<int64_t>(cur_group_idx) * STRIDE_BE;
       auto blk_coord_mnkl = make_coord(uint32_t(0), cur_n_block_idx, _, _1{});
       Tensor mB_nk = cute::make_tensor(cute::make_gmem_ptr(gmem_b), shape_B, stride_B);
       Tensor gB = cute::local_tile(cute::make_mix_tensor_like(mB_nk), TileShape{}, take<0,3>(blk_coord_mnkl), Step< X,_1,_1>{});
       Tensor tBgB = gmem_thr_copy_B.partition_S(gB);
       const ElementScale* gmem_scale_b = reinterpret_cast<const ElementScale*>(args.scale_b_ptr)
-          + cur_group_idx * STRIDE_BSE + blk_n_offset;
+          + static_cast<int64_t>(cur_group_idx) * STRIDE_BSE + static_cast<int64_t>(blk_n_offset);
 
       clear(accum);
 
@@ -347,7 +352,7 @@ a8w8_perchannel_fused_moe_ppu15_fast_impl(const QuantGemmArgs args) {
             if (kFullM || local_row < valid_m) {
               const float sa = sa_reg[wm][mm];
               DstT* cur_c_ptr = reinterpret_cast<DstT*>(args.c_ptr)
-                  + static_cast<size_t>(c_row_base + local_row) * STRIDE_CM + epi_blk_n_offset;
+                  + static_cast<int64_t>(c_row_base + local_row) * STRIDE_CM + static_cast<int64_t>(epi_blk_n_offset);
               CUTLASS_PRAGMA_UNROLL
               for (int wn = 0; wn < kWarpN; ++wn) {
                 CUTLASS_PRAGMA_UNROLL
@@ -356,14 +361,26 @@ a8w8_perchannel_fused_moe_ppu15_fast_impl(const QuantGemmArgs args) {
                   if constexpr (SHAPE_N % BLOCK_N == 0 && SHAPE_N % 2 == 0) {
                     const float a0 = static_cast<float>(accum(make_coord(_0{}, mm, mn), wm, wn));
                     const float a1 = static_cast<float>(accum(make_coord(_1{}, mm, mn), wm, wn));
-                    *reinterpret_cast<uint32_t*>(cur_c_ptr + n_idx) =
+                    const uint32_t pk =
                         tix::cvt_rte_bf16x2_f32((a1 * sa) * sb_reg[wn][mn].y, (a0 * sa) * sb_reg[wn][mn].x);
+                    if constexpr (kAlignedC) {
+                      *reinterpret_cast<uint32_t*>(cur_c_ptr + n_idx) = pk;
+                    } else {
+                      *reinterpret_cast<uint16_t*>(cur_c_ptr + n_idx) = static_cast<uint16_t>(pk & 0xffffu);
+                      *reinterpret_cast<uint16_t*>(cur_c_ptr + n_idx + 1u) = static_cast<uint16_t>(pk >> 16);
+                    }
                   } else if constexpr (SHAPE_N % 2 == 0) {
                     if (epi_blk_n_offset + n_idx < SHAPE_N) {
                       const float a0 = static_cast<float>(accum(make_coord(_0{}, mm, mn), wm, wn));
                       const float a1 = static_cast<float>(accum(make_coord(_1{}, mm, mn), wm, wn));
-                      *reinterpret_cast<uint32_t*>(cur_c_ptr + n_idx) =
+                      const uint32_t pk =
                           tix::cvt_rte_bf16x2_f32((a1 * sa) * sb_reg[wn][mn].y, (a0 * sa) * sb_reg[wn][mn].x);
+                      if constexpr (kAlignedC) {
+                        *reinterpret_cast<uint32_t*>(cur_c_ptr + n_idx) = pk;
+                      } else {
+                        *reinterpret_cast<uint16_t*>(cur_c_ptr + n_idx) = static_cast<uint16_t>(pk & 0xffffu);
+                        *reinterpret_cast<uint16_t*>(cur_c_ptr + n_idx + 1u) = static_cast<uint16_t>(pk >> 16);
+                      }
                     }
                   } else {
                     const float a0 = static_cast<float>(accum(make_coord(_0{}, mm, mn), wm, wn));

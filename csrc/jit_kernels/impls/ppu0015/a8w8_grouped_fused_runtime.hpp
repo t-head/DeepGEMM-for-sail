@@ -2,6 +2,7 @@
 
 #include <torch/python.h>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <tuple>
 
@@ -27,6 +28,7 @@ public:
         int warp_m, warp_n;
         int block_size;
         int num_stages;
+        bool aligned_c;
         std::string src_t;      // "int8_t" or "__hg_fp8_e4m3"
         std::string kernel_name;
     };
@@ -43,7 +45,7 @@ public:
             i.shape_n, i.shape_k, i.num_groups,
             i.block_m, i.block_n, i.block_k,
             i.warp_m, i.warp_n, i.block_size, i.num_stages,
-            i.src_t, i.kernel_name);
+            i.aligned_c, i.src_t, i.kernel_name);
     }
 
     static std::string generate_impl(const Args& args) {
@@ -64,6 +66,7 @@ constexpr uint32_t WARP_M     = {};
 constexpr uint32_t WARP_N     = {};
 constexpr uint32_t BLOCK_SIZE = {};
 constexpr int      STAGES     = {};
+constexpr bool     ALIGNED_C  = {};
 
 using SrcT = {};
 static constexpr GemmType kGemmType = GemmType::MGroupedFused;
@@ -75,7 +78,7 @@ __global__ void {}(const QuantGemmArgs args) {{
         SrcT, kGemmType,
         SHAPE_N, SHAPE_K, NUM_GROUPS,
         BLOCK_M, BLOCK_N, BLOCK_K,
-        WARP_M, WARP_N, BLOCK_SIZE, STAGES
+        WARP_M, WARP_N, BLOCK_SIZE, STAGES, ALIGNED_C
     >(args);
 }}
 
@@ -91,6 +94,7 @@ __global__ void {}(const QuantGemmArgs args) {{
             i.warp_n,
             i.block_size,
             i.num_stages,
+            i.aligned_c ? "true" : "false",
             i.src_t,
             i.kernel_name);
     }
@@ -117,6 +121,11 @@ inline bool try_launch_a8w8_grouped_fused_ppu15(
     int num_sms, int block_m, int block_n, int block_k,
     int warp_m, int warp_n, int num_stages) {
     if (num_token <= 0 || m_sum <= 0 || n <= 0 || k <= 0 || num_groups <= 0) {
+        return false;
+    }
+    // Shared copy_A_to_tsm indexes A with 32-bit token_offset * STRIDE_AM.
+    if (static_cast<int64_t>(num_token) * static_cast<int64_t>(k) >
+        static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
         return false;
     }
     const torch::Dtype dtype = lhs.dtype().toScalarType();
@@ -173,11 +182,12 @@ inline bool try_launch_a8w8_grouped_fused_ppu15(
     kernel_params.scale_a_ptr = lhs_scales.data_ptr();
     kernel_params.scale_b_ptr = rhs_scales.data_ptr();
 
+    const bool aligned_c = (reinterpret_cast<uintptr_t>(out.data_ptr()) % 4u) == 0u;
     A8W8PerchannelFusedMoePpu15Runtime::Args args{
         .launch_info = {n, k, num_groups,
                         block_m, block_n, block_k,
                         warp_m, warp_n, block_size, num_stages,
-                        src_t, kernel_name},
+                        aligned_c, src_t, kernel_name},
         .launch_args = {get_grid_shape(num_sms), dim3(static_cast<unsigned int>(block_size)), smem_size},
         .kernel_params = kernel_params,
     };
