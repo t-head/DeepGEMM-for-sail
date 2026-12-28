@@ -955,7 +955,14 @@ get_best_configs(int m, int n, int k, int num_groups, int num_sms,
 
 namespace deep_gemm {
 
-// Dense and collective Channelwise GEMMs share this accumulator budget.
+// Standalone Dense (including TP1 RS) avoids the BM256 -> BM128 promotion
+// penalty on M890P. Cancellation-heavy dots can lose accuracy.
+inline bool dense_fp8_promotion_enabled() {
+    static const bool enabled = get_env<std::string>("DG_FP8_CHANNELWISE_PROMOTION") == "1";
+    return enabled;
+}
+
+// Multi-rank collectives still require the original long-K policy.
 inline constexpr bool fp8_dense_needs_promotion(int k) { return k > 4096; }
 
 // The additional FP32 accumulator makes wide warp tiles spill on PPU0015.
