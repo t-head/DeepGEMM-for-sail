@@ -1,8 +1,0 @@
-[submodule "third-party/actlize_v1.0.0"]
-	path = third-party/actlize_v1.0.0
-	url = https://github.com/t-head/actlize.git
-
-[submodule "third-party/fmt"]
-	path = third-party/fmt
-	url = https://github.com/fmtlib/fmt.git
-	branch = master
