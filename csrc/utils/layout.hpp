@@ -11,6 +11,14 @@
 
 namespace deep_gemm {
 
+// Callers validate contiguity and device equality before comparing byte ranges.
+inline bool contiguous_ranges_overlap(const torch::Tensor& a, const torch::Tensor& b) {
+    if (!a.numel() || !b.numel()) return false;
+    const auto x = reinterpret_cast<uintptr_t>(a.data_ptr());
+    const auto y = reinterpret_cast<uintptr_t>(b.data_ptr());
+    return x < y ? y - x < a.nbytes() : x - y < b.nbytes();
+}
+
 // Rows and reduce column chunks start on 16-byte boundaries relative to the tensor base.
 static bool is_bf16x8_aligned(const void* ptr) {
     return reinterpret_cast<uintptr_t>(ptr) % 16 == 0;

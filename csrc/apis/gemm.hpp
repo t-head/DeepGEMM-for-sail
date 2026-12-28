@@ -1112,15 +1112,13 @@ static void k_grouped_bf16_gemm_tn_nopad(
     TORCH_CHECK(!d.is_neg(), "no-pad K output must not be a lazy negative view");
 
     const auto dst = reinterpret_cast<uintptr_t>(d.data_ptr());
-    const auto overlaps_output = [&](const torch::Tensor& input) {
-        if (input.numel() == 0) return false;
-        const auto src = reinterpret_cast<uintptr_t>(input.data_ptr());
-        return dst < src ? src - dst < d.nbytes() : dst - src < input.nbytes();
-    };
-    TORCH_CHECK(d_ptrs || (!overlaps_output(a) && !overlaps_output(b) && !overlaps_output(grouped_layout)),
-                "no-pad K output must be disjoint from A, B and the prefix sums");
-    TORCH_CHECK(!c || d.data_ptr() == c->data_ptr() || !overlaps_output(*c),
-                "no-pad K C and D must be disjoint or exactly aliased");
+    if (!d_ptrs) {
+        TORCH_CHECK(!contiguous_ranges_overlap(d, a) && !contiguous_ranges_overlap(d, b) &&
+                    !contiguous_ranges_overlap(d, grouped_layout),
+                    "no-pad K output must be disjoint from A, B and the prefix sums");
+        TORCH_CHECK(!c || d.data_ptr() == c->data_ptr() || !contiguous_ranges_overlap(d, *c),
+                    "no-pad K C and D must be disjoint or exactly aliased");
+    }
 
     const c10::DeviceGuard guard(a.device());
     if (get_ppu_arch() != AC_PPU0015)

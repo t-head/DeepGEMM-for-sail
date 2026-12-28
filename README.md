@@ -317,7 +317,7 @@ The host checks an upper bound on the tile count against the signed 32-bit
 scheduler limit without reading expert counts back from the device. Keep weights, metadata and
 output on one device and alive through graph replay. Use 128-byte-aligned
 weights and activations, K divisible by 64 and at least 192, N divisible by 128.
-The output must be disjoint from the inputs. The kernel selects each weight
+The output must be disjoint from the inputs. Adjacent contiguous slices of a shared workspace are valid. The kernel selects each weight
 directly from its address table and computes `dx_g = dy_g @ weight_g`.
 Forward and dgrad reuse the CUTLASS grouped BF16 mainloop and compact
 prefix-sum scheduler. Each tile reads its expert's weight address on the

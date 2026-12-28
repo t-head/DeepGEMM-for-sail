@@ -10,6 +10,7 @@
 #include "../../../utils/format.hpp"
 #include "../../../utils/math.hpp"
 #include "../../../utils/utils.hpp"
+#include "../../../utils/layout.hpp"
 #include "../../../utils/layout_type_name.hpp"
 #include "cute/arch/mma.hpp"
 #include "../../heuristics/ppu0010/common_bf16.hpp"
@@ -270,8 +271,9 @@ static void grouped_bf16_expert_projection(const torch::Tensor& input, const tor
                 "BF16 expert projection requires N divisible by 128 and K divisible by 64 with at least three stages");
     TORCH_CHECK((reinterpret_cast<uintptr_t>(input.data_ptr()) | reinterpret_cast<uintptr_t>(output.data_ptr())) % 128 == 0,
                 "BF16 expert projection requires aligned input and output");
-    TORCH_CHECK(!output.is_alias_of(input) && !output.is_alias_of(ends) && !output.is_alias_of(weight_ptrs),
-                "expert projection output requires separate storage");
+    TORCH_CHECK(!contiguous_ranges_overlap(output, input) && !contiguous_ranges_overlap(output, ends) &&
+                !contiguous_ranges_overlap(output, weight_ptrs),
+                "expert projection output overlaps an input");
     const c10::DeviceGuard guard(input.device());
     TORCH_CHECK(get_ppu_arch() == AC_PPU0015, "expert projection requires PPU1.5");
     validate_compact_group_ends(ends, m);

@@ -2539,6 +2539,23 @@ torch.cuda.synchronize()
     assert proc.returncode != 0 and "valid empty projection passed" in log, log
     assert "cu_seqlens must" in log or "device-side assert" in log, log
 
+    # Adjacent, aligned workspace slices are independent even with shared storage.
+    workspace = torch.randn((512, 256), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn_like(workspace[:256])
+    table = torch.tensor([weight.data_ptr()], device="cuda", dtype=torch.int64)
+    boundary = _wgrad_expert_ends([256])
+
+    def run_slice(dst):
+        if projection == "nn":
+            deep_gemm.m_grouped_bf16_gemm_nn_nopad(workspace[:256], table, dst, boundary)
+        else:
+            deep_gemm.m_grouped_bf16_gemm_nt_nopad(workspace[:256], weight_ptrs=table, out=dst, ends=boundary)
+
+    run_slice(workspace[256:])
+    ref = workspace[:256].float() @ (weight.float() if projection == "nn" else weight.float().T)
+    assert (workspace[256:].float() - ref).norm() < 0.004 * ref.norm()
+    _expect_wgrad_error(lambda: run_slice(workspace[128:384]), "expert projection output overlaps")
+
     # FC1 and FC2. Empty experts and tails straddling a 256-row boundary.
     for k, n, counts in ((1280, 2560, [0, 3, 1025, 0]), (2560, 640, [0, 3, 265, 0]),
                          (640, 1280, [0, 1, 2, 0] * 64)):
