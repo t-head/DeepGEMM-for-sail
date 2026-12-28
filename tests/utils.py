@@ -1850,6 +1850,35 @@ def test_dense_gemm_api(args):
                     gemm_assert_exact(c_storage, c_unchanged)
                 if args.get('check_contract'):
                     check_dense_contract(gemm, a, b, out, initial_c, product)
+            elif is_ppu1v5_device() and (
+                    'repeats' in args or 'graph_replays' in args):
+                repeats = args.get('repeats', 2)
+                replays = args.get('graph_replays', 0)
+                if repeats < 1 or replays < 0:
+                    raise ValueError('Invalid repeat or graph replay count')
+                expected = product.to(output_dtype)
+                for _ in range(1, repeats):
+                    before = out._version
+                    gemm_call_with_sms(args, invoke)
+                    gemm_assert_exact(out, expected)
+                    assert out._version == before + version_increment
+                gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
+                gemm_assert_exact(storage[-64:], torch.full_like(storage[-64:], 8.))
+                if replays:
+                    graph = torch.cuda.CUDAGraph()
+                    captured_ptrs = tuple(t.data_ptr() for t in (a, b, out))
+                    with torch.cuda.graph(graph):
+                        for _ in range(repeats):
+                            gemm_call_with_sms(args, invoke)
+                    for replay in range(replays):
+                        (a if replay % 2 == 0 else b).neg_()
+                        product = gemm_reference(a, b)
+                        out.fill_(float('nan'))
+                        assert tuple(t.data_ptr() for t in (a, b, out)) == captured_ptrs
+                        graph.replay()
+                        gemm_assert_exact(out, product)
+                        gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
+                        gemm_assert_exact(storage[-64:], torch.full_like(storage[-64:], 8.))
             if layout != 'nt':
                 # The logical NT views must give the same product without a layout conversion.
                 out.fill_(float('nan'))
@@ -1917,7 +1946,8 @@ def test_gemm(args) -> None:
     # checks for explicit configurations, budgets, boundaries or accumulation.
     api_check = d in (torch.bfloat16, 'bf16_bf16_fp32') and (
         args.get('layout', 'nt') != 'nt' or args.get('check_api') or min(m, n, k) == 0 or any(key in args for key in
-        ('configs', 'num_sms', 'expect_error', 'offset_a', 'offset_b', 'offset_d', 'output_alias', 'c_stride')))
+        ('configs', 'num_sms', 'expect_error', 'offset_a', 'offset_b', 'offset_d', 'output_alias', 'c_stride',
+         'graph_replays', 'repeats')))
     if api_check or d == torch.float32 or args.get('accumulate', 'none') != 'none':
         return test_dense_gemm_api(args)
     bias = None
