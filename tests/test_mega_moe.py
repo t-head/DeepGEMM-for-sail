@@ -1149,6 +1149,68 @@ def test_mega_moe_physical_experts(case, mega_moe_group):
                   replicas=True, edge_cases=True, verbose=False)
 
 
+@pytest.mark.parametrize("target, distributions", [
+    # A single expert above 64 rows ends the mixed 192/256-column schedule.
+    pytest.param(0, ([64, 24, 8] + [32] * 9, [0, 64, 32] + [32] * 9,
+                     [72, 16, 8] + [32] * 9), id="mixed_width"),
+    # A large expert spans multiple M blocks and then receives no rows.
+    pytest.param(1, ([64, 320] + [192] * 10, [384, 0] + [192] * 10,
+                     [120, 264] + [192] * 10), id="large_expert"),
+])
+def test_mega_moe_fp4_tail_replay(mega_moe_group, target, distributions):
+    """Change only the expert counts between replays of the same graph."""
+    world, groups = dist.get_world_size(), len(distributions[0])
+    case = MegaMoECase("tail_replay", 5120, 2304, groups * world, 6, sum(distributions[0]) // 6,
+                       worlds=(8,), clamp=10.)
+    case.require_world()
+    rng = torch.Generator(device="cuda").manual_seed(20261016 + dist.get_rank())
+    x = torch.randn(case.capacity, case.hidden, dtype=torch.bfloat16, device="cuda", generator=rng) * .25
+    x[:, 0] = 1
+    weights = torch.full((case.capacity, case.topk), 1 / case.topk, device="cuda")
+    l1 = _make_weights(groups, 2 * case.intermediate, case.hidden, .5, rng)
+    l2 = _make_weights(groups, case.hidden, case.intermediate, .125, rng)
+    # BN192 jobs 0 and 1 share scale word 1. Gate=2 and up=1 or 4 give
+    # SiLU(2)*{1,4}, with distinct MXFP4 scale exponents 126 and 128.
+    up = case.intermediate
+    for rows, code in ((slice(64, 128), 4), (slice(up + 64, up + 96), 2), (slice(up + 96, up + 128), 6)):
+        l1[0][target, rows].zero_()
+        l1[0][target, rows, 0] = code
+        l1[1][target, rows].fill_(127)
+    w1, w2, _ = _transform_weights(l1, l2, case.activation)
+    buffer = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, case.topk,
+                                 case.hidden, case.intermediate, mma_type=case.mma_type)
+    try:
+        def routes(rows):
+            # Each source contributes equally. The top-k slots are a full token batch apart.
+            counts = torch.tensor(rows * world, device="cuda") // world
+            flat = torch.arange(case.experts, device="cuda").repeat_interleave(counts)
+            return flat.view(case.topk, case.capacity).t().contiguous()
+
+        ids, y = routes(distributions[0]), torch.empty_like(x)
+
+        def pipeline():
+            _pre_dispatch(x, ids, weights, buffer)
+            _mega_moe_entry(case)(y, w1, w2, buffer, activation_clamp=case.clamp)
+            return y
+
+        _compile_kernels(pipeline)
+        graph, _ = _capture_pipeline(pipeline)
+        for rows in distributions:
+            ids.copy_(routes(rows))
+            buffer.l2_acts_sf.view(torch.int16).fill_(-1)
+            y.fill_(float("nan"))
+            graph.replay()
+            ref = _reference_mega_moe(case, x, ids, weights, l1, l2, case.capacity, case.capacity)
+            assert calc_diff(y, ref) < MAX_DIFF
+            if rows[target]:
+                start = sum(rows[:target])
+                word = buffer.l2_acts_sf[start:start + rows[target], 1]
+                pair = word.contiguous().view(torch.uint8).view(-1, 2)
+                assert (pair[:, 0] == 126).all() and (pair[:, 1] == 128).all()
+    finally:
+        buffer.destroy()
+
+
 def test_mega_moe_smoke_grouped_workspace(mega_moe_group):
     """Exercise the grouped scheduler's buffer-owned scratch at 128+ experts."""
     if dist.get_world_size() > 2:

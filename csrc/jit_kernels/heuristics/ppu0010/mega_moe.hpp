@@ -57,6 +57,8 @@ struct MegaMoEPhaseConfig {
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
+    int copy_workers = 1;
+    int weight_group_m = 1;
 };
 
 static constexpr int fp4_pre_dispatch_threads(int hidden) {
@@ -239,10 +241,15 @@ struct MegaMoEL1GemmConfig {
 
 struct MegaMoEL1CopyConfig {
     int num_blocks, k_tiles_per_flag;
+    int workers = 1;
+    bool can_retile = true;
 };
 
+static constexpr int kMaxLoadsPerWarp = 32;
+static constexpr int kCopyWorkers = 4;
+
 static MegaMoEL1CopyConfig select_l1_copy_config(
-    const MegaMoEL1GemmConfig& gemm, int n, int k, int groups, int expected_m) {
+    const MegaMoEL1GemmConfig& gemm, int n, int k, int groups, int expected_m, int pool_rows) {
     // Use the selected GEMM tile for both the copy budget and the stripe load estimate.
     const auto& tile = gemm.tile;
     constexpr int min_k_tiles = 16;  // Leave enough work in the first stripe to overlap the next copy.
@@ -262,15 +269,25 @@ static MegaMoEL1CopyConfig select_l1_copy_config(
     // One flag saves a fence, but GEMM has to wait for the whole row.
     // A busy expert can fill several tiles, so count a full tile for each
     // queued copy when estimating the extra work before the first flag.
-    constexpr int max_loads_per_warp = 32;
     const int warps = tile.num_warps();
     const int64_t loads_per_warp = int64_t(ceil_div(expected_m, warps)) * ceil_div(k, 512);
     const int tail_bytes = std::max(0, k - ktpf * tile.block_k);
     const int64_t tail_loads = ceil_div<int64_t>(gemm.m_blocks, blocks) * ceil_div(tile.block_m, warps)
         * ceil_div(tail_bytes, 512);
-    if (loads_per_warp > max_loads_per_warp || tail_loads > max_loads_per_warp)
-        return {blocks, aligned_copy_ktpf(k, tile.block_k, min_k_tiles, /*balance=*/true)};
-    return {blocks, stripe_ktpf(k, tile.block_k, min_k_tiles)};
+    const int stripe = std::max(loads_per_warp, tail_loads) > kMaxLoadsPerWarp
+        ? aligned_copy_ktpf(k, tile.block_k, min_k_tiles, /*balance=*/true)
+        : stripe_ktpf(k, tile.block_k, min_k_tiles);
+
+    // With one resident CTA per CU, keep producers independent to cover more M blocks.
+    if (gemm.slots <= tile.num_sms) return {blocks, stripe};
+
+    const int teams = std::min(groups, (tile.num_sms - 1) / kCopyWorkers);
+    // The pool reserves one flag per 16 rows. Even a partial block needs one per worker.
+    const int flags_needed = kCopyWorkers * ceil_div(pool_rows, tile.block_m);
+    // The team cap already bounds producers below the CU count. Keep the standalone estimate for comparing tiles.
+    if (teams > 0 && flags_needed <= pool_rows / 16)
+        return {teams * kCopyWorkers, stripe, kCopyWorkers, kCopyWorkers * blocks < gemm.slots};
+    return {blocks, stripe};
 }
 
 // Estimate how many CTAs can run at once. After JIT we can query the actual occupancy.
@@ -314,7 +331,8 @@ static MegaMoEL1GemmConfig tune_l1_pipeline(
 }
 
 static MegaMoEL1GemmConfig select_l1_gemm_config(
-    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    const int shape_m = expected_m * num_experts_per_rank;
     auto base = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 32));
@@ -338,10 +356,43 @@ static MegaMoEL1GemmConfig select_l1_gemm_config(
 }
 
 static MegaMoEL1Config get_l1_config(
-    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
-    const auto gemm = select_l1_gemm_config(shape_m, n, k, num_experts_per_rank, num_sms, num_ranks, expected_m);
-    const auto copy = select_l1_copy_config(gemm, n, k, num_experts_per_rank, expected_m);
-    return {gemm.tile, copy.num_blocks, copy.k_tiles_per_flag};
+    int pool_rows, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    const auto gemm = select_l1_gemm_config(n, k, num_experts_per_rank, num_sms, num_ranks, expected_m);
+    const auto copy = select_l1_copy_config(gemm, n, k, num_experts_per_rank, expected_m, pool_rows);
+    const auto& t = gemm.tile;
+    const MegaMoEL1Config base{t, copy.num_blocks, copy.k_tiles_per_flag, copy.workers};
+    if (t.block_n != 256 || n % t.block_n || !copy.can_retile)
+        return base;
+
+    // Match BM96 residency. Require four workers where the original tile can hold their flags.
+    if (gemm.slots != 3 * num_sms || gemm.m_blocks != num_experts_per_rank ||
+        (t.block_m >= kCopyWorkers * 16 && copy.workers != kCopyWorkers) ||
+        copy.k_tiles_per_flag * t.block_k < k)
+        return base;
+
+    // The wider tile fits three CTAs per CU at 168 registers per thread on PPU0015.
+    auto wider = gemm;
+    // The four-stage 32-row tail needs more storage than the three-stage 96-row tile.
+    const int tail_smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        4, 32, 256, 16, 64, 64, n, false, false));
+    wider.tile = {num_sms, 96, 256, 64, 48, 64, 3, tail_smem};
+    const auto plan = select_l1_copy_config(wider, n, k, num_experts_per_rank, expected_m, pool_rows);
+    if (plan.workers != kCopyWorkers || !plan.can_retile)
+        return base;
+
+    // Keep a single notification only if the full copy queue fits the load budget.
+    const int teams = plan.num_blocks / plan.workers;
+    const auto rounds = ceil_div<int64_t>(gemm.m_blocks, teams);
+    const int rows = ceil_div(wider.tile.block_m, wider.tile.num_warps() * plan.workers);
+    if (rounds * rows * ceil_div(k, 512) > kMaxLoadsPerWarp)
+        return base;
+
+    if (n % 192 == 0 && teams < num_experts_per_rank && num_experts_per_rank <= 32) {
+        // Four 64x256 stages with two unpadded uint16 scales per K tile.
+        constexpr int compact = 4 * (64 + 256) * (64 + 2 * sizeof(uint16_t));
+        wider.tile.smem_size = std::max(wider.tile.smem_size, compact);
+    }
+    return {wider.tile, plan.num_blocks, copy.k_tiles_per_flag, plan.workers};
 }
 
 static int bf16_scatter_smem_size(const MegaMoEPhaseConfig& config) {
@@ -389,6 +440,17 @@ static const char* gated_activation_name(GatedActivation activation) {
     DG_HOST_UNREACHABLE("Unsupported MegaMoE activation");
 }
 
+// Use the final copy teams to estimate reuse. The scheduler checks the actual expert rows.
+static void select_l1_weight_groups(MegaMoEL1Config& tile, int64_t tokens) {
+    constexpr int span = 4;
+    const int teams = tile.copy_blocks / tile.copy_workers;
+    const int preceding = tile.block_n < 2 * tile.block_m ? span : span - 1;
+    if (tile.copy_workers == 1 || teams < span || tokens <= preceding * tile.block_m)
+        return;
+
+    tile.weight_group_m = span;
+}
+
 static const MegaMoEConfig& get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
     int hidden, int intermediate_hidden, int expected_m, int num_sms,
@@ -403,16 +465,17 @@ static const MegaMoEConfig& get_mega_moe_config(
     const auto tuning = tuning_config(
         {Precision::W4A4, num_ranks, num_ranks * num_experts_per_rank, num_topk,
          hidden, intermediate_hidden, num_tokens, gated_activation_name(activation)});
+    const int pool_rows = num_ranks * num_max_tokens_per_rank;
     MegaMoEConfig config{
-        get_l1_config(expected_m * num_experts_per_rank,
-            intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
+        get_l1_config(pool_rows, intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
             num_sms, num_ranks, expected_m),
-        get_l2_config(num_ranks * num_max_tokens_per_rank, expected_m,
+        get_l2_config(pool_rows, expected_m,
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms, tuning.gemm2.tile)
     };
     if (const int pull = tuning.gemm1.pull_ctas.value_or(0); pull > 0 && pull < num_sms)
         config.l1.copy_blocks = pull;
+    select_l1_weight_groups(config.l1, int64_t{num_ranks} * num_tokens);
     return cache.emplace(std::move(key), config).first->second;
 }
 

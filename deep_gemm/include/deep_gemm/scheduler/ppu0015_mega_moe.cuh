@@ -260,32 +260,26 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
             num_m_blocks, block_idx, m_block_idx, n_block_idx);
     }
 
-    CUTLASS_DEVICE bool fetch_next_work(uint32_t& m_block_idx, uint32_t& n_block_idx,
-                                        uint32_t* ticket_storage = nullptr) {
-        uint32_t next_block_idx;
-        if constexpr (kIsFusedDispatch && kNumCopyBlocks > 0) {
-            // Finish the previous tile before reusing GEMM shared storage for a ticket.
-            __syncthreads();
-            const MegaMoEWorkQueue queue{
-                reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
-            queue.claim(threadIdx.x);
-            __syncthreads();
-            next_block_idx = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
-            __syncthreads();
-        } else {
-            next_block_idx = current_iter++ * gridDim.x + blockIdx.x;
-        }
-        if constexpr (kIsFusedDispatch) {
-            IndexedMegaMoEBlocks metadata{params.copy_grouped_layout, num_aligned_m_blocks};
-            if (!select_work<BLOCK_M, kNumNBlocks>(next_block_idx, m_block_idx, n_block_idx, metadata)) {
-                m_block_idx = num_aligned_m_blocks;
-                n_block_idx = kNumNBlocks;
-                return false;
-            }
-        } else {
-            return fetch_scatter_work<kGroupSpan>(*this, next_block_idx, m_block_idx, n_block_idx);
-        }
-        return true;
+    template <uint32_t Columns = kNumNBlocks>
+    CUTLASS_DEVICE bool select_fused_work(uint32_t work, uint32_t& m, uint32_t& n) {
+        IndexedMegaMoEBlocks metadata{params.copy_grouped_layout, num_aligned_m_blocks};
+        return select_work<BLOCK_M, Columns>(work, m, n, metadata);
+    }
+
+    CUTLASS_DEVICE uint32_t claim_work(uint32_t* ticket_storage) const {
+        // Finish the previous tile before reusing GEMM shared storage for a ticket.
+        __syncthreads();
+        const MegaMoEWorkQueue queue{
+            reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
+        queue.prime(threadIdx.x);
+        const auto index = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
+        __syncthreads();
+        return index;
+    }
+
+    CUTLASS_DEVICE bool fetch_next_work(uint32_t& m_block_idx, uint32_t& n_block_idx) {
+        const uint32_t index = current_iter++ * gridDim.x + blockIdx.x;
+        return fetch_scatter_work<kGroupSpan>(*this, index, m_block_idx, n_block_idx);
     }
 
     __device__ __forceinline__ int32_t curr_problem_m() const { return curr_group_m; }
@@ -309,6 +303,140 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
         return int64_t(curr_cumsum_m) * SHAPE_N_OUT;
     }
     __device__ __forceinline__ int64_t curr_offset_c_scales() const { return int64_t(curr_cumsum_m); }
+#endif
+};
+
+// Stage1 owns ticket order and coordinates. The kernel selects the matching MMA and epilogue.
+template <class Tile, bool SplitSync>
+struct FP4Stage1Schedule {
+    using Scheduler = typename Tile::Scheduler;
+    enum class Kind { End, Full, Tail, Split, Short, Short192 };
+    static constexpr uint32_t BM = Scheduler::BLOCK_M;
+    static constexpr uint32_t BN = Scheduler::BLOCK_N;
+    static constexpr uint32_t n_tiles = Scheduler::kNumNBlocks;
+    static constexpr uint32_t n_tiles_192 = Scheduler::SHAPE_N / 192;
+    Scheduler& scheduler;
+    bool direct = false;
+    uint32_t ticket = 0, split_begin = UINT32_MAX;
+    uint32_t short_prefix = 0, extra_jobs = 0;
+    bool all_short = false;
+
+#if defined(__HGGC__)
+    // Visit all M blocks sharing the same weight panel before advancing N.
+    CUTLASS_DEVICE void group_tiles(uint32_t& m_block, uint32_t& n_block,
+                                    uint32_t first, uint32_t width) {
+        const uint32_t local = (m_block - first) * n_tiles + n_block;
+        m_block = first + local % width;
+        n_block = local / width;
+        scheduler.curr_global_block_m_idx = scheduler.curr_cumsum + m_block;
+    }
+
+    // Both halves must fit in the last wave. A shorter tile preserves the row
+    // origin only for experts that fit in one M block.
+    CUTLASS_DEVICE uint32_t split_wave_begin() const {
+        const uint32_t tail = scheduler.num_blocks % gridDim.x;
+        if (scheduler.num_blocks <= gridDim.x || tail <= n_tiles || 2 * tail > gridDim.x)
+            return UINT32_MAX;
+        const uint32_t end = scheduler.num_aligned_m_blocks;
+        const auto* entries = reinterpret_cast<const int4*>(scheduler.params.copy_grouped_layout + 4);
+        const uint32_t blocks = math::ceil_div(tail, n_tiles);
+        if (end <= Scheduler::kNumGroups || blocks > 32) return UINT32_MAX;
+        const uint32_t lane = threadIdx.x % 32;
+        const bool tall = lane < blocks && __ldbl(entries + end - 1 - lane).y > Tile::kTailRows;
+        if (__ballot_sync(0xffffffffu, tall)) return UINT32_MAX;
+        return scheduler.num_blocks - tail;
+    }
+
+    CUTLASS_DEVICE void group_weights(uint32_t& m_block, uint32_t& n_block) {
+        const uint32_t m = scheduler.curr_problem_m();
+        // Reuse one weight panel across complete groups of M blocks.
+        // For larger A tiles, keep the first block in copy order and
+        // avoid mixing long and short tickets at the end of the queue.
+        if constexpr (Tile::kWeightGroupM > 1) {
+            constexpr uint32_t span = Tile::kWeightGroupM;
+            if constexpr (BN < 2 * BM) {
+                const uint32_t last = m_block + ((m - 1) / BM - m_block) % span;
+                if (last >= span && scheduler.curr_cumsum + last + 1 < scheduler.num_aligned_m_blocks)
+                    group_tiles(m_block, n_block, last + 1 - span, span);
+            } else {
+                // Extend the first group only when two full groups share a pipeline depth.
+                constexpr bool expand = !Tile::kDeepTail && Tile::kCopyTeams >= 2 * span;
+                const uint32_t first = expand ? 0 : m_block / span * span;
+                const uint32_t last = first + span - 1;
+                if (last * BM < m && scheduler.curr_cumsum + last < Tile::kCopyTeams) {
+                    const uint32_t width = expand
+                        ? min((m - 1) / BM + 1, Tile::kCopyTeams - scheduler.curr_cumsum) : span;
+                    if (!expand || m_block < width)
+                        group_tiles(m_block, n_block, first, width);
+                }
+            }
+        }
+    }
+
+
+    CUTLASS_DEVICE void init() {
+        const uint32_t jobs = scheduler.num_blocks;
+        if constexpr (Tile::kFillTwoWaves) {
+            if (jobs <= 2 * gridDim.x) {
+                if constexpr (SplitSync) {
+                    const uint32_t lane = threadIdx.x % 32;
+                    const bool large = lane < Scheduler::kNumGroups && __ldbl(scheduler.params.grouped_layout + lane) > 64;
+                    all_short = !__ballot_sync(0xffffffffu, large);
+                } else {
+                    all_short = scheduler.params.copy_grouped_layout[3];
+                }
+                if (all_short) {
+                    // Keep narrow jobs in the first wave without adding a wave.
+                    constexpr uint32_t extra = n_tiles_192 - n_tiles;
+                    const uint32_t slots = jobs <= gridDim.x ? gridDim.x : 2 * gridDim.x;
+                    const uint32_t split = min(min((slots - jobs) / extra, gridDim.x / n_tiles_192),
+                                               scheduler.num_aligned_m_blocks);
+                    short_prefix = split * n_tiles_192;
+                    extra_jobs = split * extra;
+                    ticket = blockIdx.x;
+                    return;
+                }
+            }
+        }
+        constexpr uint32_t copies = Scheduler::kNumCopyBlocks;
+        direct = Tile::kDeepTail && jobs <= gridDim.x;
+        // Give returning copy CTAs the last tickets in the wave.
+        ticket = blockIdx.x + (blockIdx.x < copies ? gridDim.x : 0) - copies;
+        if constexpr (Tile::kCanSplit)
+            split_begin = split_wave_begin();
+    }
+
+    CUTLASS_DEVICE Kind next(uint32_t* storage, uint32_t& m, uint32_t& n) {
+        if constexpr (Tile::kFillTwoWaves) {
+            if (all_short) {
+                const uint32_t job = ticket;
+                if (job >= scheduler.num_blocks + extra_jobs) return Kind::End;
+                ticket += gridDim.x;
+                if (job >= gridDim.x) __syncthreads();
+                if (job < short_prefix)
+                    return scheduler.template select_fused_work<n_tiles_192>(job, m, n) ? Kind::Short192 : Kind::End;
+                return scheduler.select_fused_work(job - extra_jobs, m, n) ? Kind::Short : Kind::End;
+            }
+        }
+        const uint32_t index = direct ? ticket : scheduler.claim_work(storage);
+        if (direct) ticket += gridDim.x;
+        if constexpr (Tile::kCanSplit) {
+            if (index >= split_begin) {
+                if (!scheduler.select_fused_work(split_begin + (index - split_begin) / 2, m, n)) return Kind::End;
+                n = 2 * n + ((index - split_begin) & 1u);
+                return Kind::Split;
+            }
+        }
+        if (!scheduler.select_fused_work(index, m, n)) return Kind::End;
+        group_weights(m, n);
+        const uint32_t rows = scheduler.curr_problem_m();
+        if constexpr (Tile::kCanShorten) {
+            if (rows - m * BM <= Tile::kTailRows &&
+                (!Tile::kDeepTail || scheduler.num_aligned_m_blocks > Scheduler::kNumGroups))
+                return Kind::Tail;
+        }
+        return Kind::Full;
+    }
 #endif
 };
 
