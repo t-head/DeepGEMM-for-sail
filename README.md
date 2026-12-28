@@ -1075,7 +1075,7 @@ The library provides some utility functions besides the above kernels:
 The library also provides some environment variables, which may be useful:
 
 - **General**
-  - `DG_FP8_CHANNELWISE_PROMOTION`: set to `1` before process startup to enable segmented FP32 accumulation for M890P channelwise FP8 Dense GEMM with K > 4096, including TP1 ReduceScatter and the V4.1 Flash first QKV projection. The default (`0`) favors throughput but may lose accuracy under cancellation. Multi-rank AllGather and ReduceScatter retain their existing promotion policy.
+  - `DG_FP8_CHANNELWISE_PROMOTION`: set to `1` before process startup on every rank to enable segmented FP32 accumulation for M890P channelwise FP8 Dense GEMM, AllGather + GEMM, GEMM + ReduceScatter and the V4.1 Flash first QKV projection when the local K exceeds 4096. The default (`0`) favors throughput but may lose accuracy under cancellation.
   - `DG_JIT_DEBUG`: `0` or `1`, print more JIT debugging information, `0` by default
 - **JIT cache related**
   - `DG_JIT_CACHE_DIR`: string, the cache directory to store compiled kernels, `$HOME/.deep_gemm` by default

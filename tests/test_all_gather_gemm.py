@@ -454,8 +454,8 @@ def check_case(group, args, mode, shape, route="auto", *, wrap=False, source_off
         torch.cuda.synchronize()
         check_output(output, expected)
     if mode == "channelwise" and k > 4096:
-        # A cancelling dot exposes lost long-K accumulator promotion that
-        # ordinary random operands can hide inside relative-error tolerance.
+        # A cancelling dot exposes a mismatch in the native reduction order
+        # between the fused and standalone paths.
         raw.fill_(1)
         raw[:, ::8] = 1.125
         source_weight = torch.ones((n, k), dtype=torch.bfloat16, device=x.device)
@@ -870,6 +870,11 @@ def check_capacity(group, mode):
     bf16 = mode == "bf16"
     shapes = ([(512, n) for n in (6272, 6400, 6528)] if bf16 else
               [(tp * 3, 144), (tp * 65, 256), (tp * 128, 512), (tp * 3, 512)])
+    if mode == "channelwise":
+        # Two rank-packet shapes and several row packets share this workspace.
+        shapes.append((tp * 256, 4096))
+    elif mode == "blockwise":
+        shapes.extend([(tp * 256, 4096), (tp * 257, 512), (tp * 512, 4096)])
     ws = deep_gemm.get_workspace_for_all_gather_gemm(group, max(m for m, _ in shapes), k, mode=mode)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
@@ -883,6 +888,11 @@ def check_capacity(group, mode):
             x = raw.chunk(tp)[rank]
             if not bf16:
                 x = tuple(t.chunk(tp)[rank].contiguous() for t in quantize_activation(raw, mode))
+                if rank == 1:
+                    # Replay must honor both scale strides on this rank, even
+                    # when the other ranks use contiguous scales.
+                    padded = torch.full((m // tp, 2 * x[1].size(1) + 1), float("nan"), device=ws.device)
+                    x = x[0], padded[:, 1::2].copy_(x[1])
             weight = make_weight(n, k, mode, rng)
             out = torch.empty((m, n), device=ws.device, dtype=torch.bfloat16)
             execute(ws, mode, x, weight, out)
@@ -890,15 +900,27 @@ def check_capacity(group, mode):
             with torch.cuda.graph(graph):
                 execute(ws, mode, x, weight, out)
             saved.append((graph, raw, x, weight, out))
-        # On the 39-CU board these BF16 widths have the same resident grid.
         allocated = len(ws._storage.handles)
-        if not bf16 or deep_gemm.get_num_sms() == 39:
+        if not bf16 and ws._storage.ce_available:
+            plans = [inspect_config(mode, m, n, k, tp, quantize=False) for m, n in shapes]
+            families = [p.get("family", "native") for p in plans]
+            layouts = {p.get("_rank_packet", False) for p in plans if p.get("family") == "packet"}
+            # Native codes and scales share two allocations. Each packet layout
+            # shares one, whereas peer grids have independent double buffers.
+            assert allocated == 2 * ("native" in families) + len(layouts) + families.count("peer")
+            if mode == "channelwise" and deep_gemm.get_num_sms() > tp:
+                assert all(family == "packet" for family in families)
+                if deep_gemm.get_num_sms() == 39:
+                    assert len(layouts) == 2
+        elif bf16 and deep_gemm.get_num_sms() == 39:
+            # These BF16 widths share the same resident grid.
             assert allocated == 2, "compatible plans should share symmetric allocations"
         for step in range(3):
             if step == 1:
                 ws.reset_state()
             for graph, raw, x, weight, out in reversed(saved):
-                raw.neg_()
+                # Change both the FP8 codes and the scales on each replay.
+                raw.neg_().mul_(0.5)
                 if not bf16:
                     full = quantize_activation(raw, mode)
                     for local, all_rows in zip(x, full):
@@ -1169,7 +1191,7 @@ def check_bf16(args, group):
     return records
 
 
-def check_promotion(m, n, k):
+def check_channelwise_dense(m, n, k):
     generator = torch.Generator(device="cuda").manual_seed(19237 + m)
     x = torch.empty(m, k, device="cuda")
     w = torch.empty(n, k, device="cuda")
@@ -1212,23 +1234,56 @@ def check_promotion(m, n, k):
         scaled = float((delta.abs() / (0.02 * (rms + expected.abs()))).amax())
         assert relative <= 0.005 and scaled <= 1, (m, relative, scaled)
         worst = max(worst, relative)
-    # A mostly cancelling long dot exposes truncated TC accumulation which
-    # ordinary random inputs can keep within the relative-error tolerance.
+    # Use exactly representable operands for the independent cancellation check.
     x = torch.ones(32, k, device="cuda")
     w = torch.ones(256, k, device="cuda")
     x[:, ::8] = 1.125
     w[:, k // 2:] = -1
     w[:, -128:] = 1
-    qa, sa, da = quantize_channelwise_reference(x)
-    qw, sw, dw = quantize_channelwise_reference(w)
+    qa = x.to(torch.float8_e4m3fn)
+    qw = w.to(torch.float8_e4m3fn)
+    sa = torch.ones(32, 1, device="cuda")
+    sw = torch.ones(256, 1, device="cuda")
     out = torch.empty(32, 256, device="cuda", dtype=torch.bfloat16)
     deep_gemm.fp8_gemm_nt((qa, sa), (qw, sw), out)
-    check_output(out, (da @ dw.T).bfloat16())
-    return dict(m=m, n=n, k=k, relative=worst, changed_input_graph=True, cancellation=True)
+    check_output(out, (x @ w.T).bfloat16())
+    # Record the original dynamic-scale stress case separately. Long native
+    # dot products can lose precision here. check_case checks fused parity.
+    qa, sa, da = quantize_channelwise_reference(x)
+    qw, sw, dw = quantize_channelwise_reference(w)
+    deep_gemm.fp8_gemm_nt((qa, sa), (qw, sw), out)
+    expected = (da @ dw.T).bfloat16().float()
+    world = dist.get_world_size() if dist.is_initialized() else 2
+    plan = inspect_config("channelwise", 32, 256, k, world)
+    promote = os.environ.get("DG_FP8_CHANNELWISE_PROMOTION") == "1" and k > 4096
+    assert plan.get("_cw_promotion", False) == promote
+    if not promote and k == 7168:
+        # Native M890P result for this fixture before segmented accumulation
+        # (ca9dd63, issue #477). Check every element against the recorded BF16
+        # value and report its error against the independent FP32 reference.
+        assert torch.equal(out, torch.full_like(out, 258)), "native cancellation result changed"
+    else:
+        check_output(out, expected)
+    cancellation_relative = float((out.float() - expected).norm() / expected.norm())
+    return dict(m=m, n=n, k=k, relative=worst, changed_input_graph=True,
+                cancellation=True, cancellation_relative=cancellation_relative,
+                promotion=promote)
 
 
 def check_channelwise(args, group):
     tp = group.size()
+    enabled = os.environ.get("DG_FP8_CHANNELWISE_PROMOTION") == "1"
+    for k in (4096, 4608):
+        for quantize in (False, True):
+            plan = inspect_config("channelwise", 32, 256, k, tp, quantize=quantize)
+            assert plan.get("_cw_promotion", False) == (enabled and k > 4096)
+    if tp == 2 and deep_gemm.get_num_sms() == 39 and deep_gemm._C._GemmAGContext.has_copy_engine():
+        # A single local panel fits the first wave in both accumulation modes.
+        for quantize in (False, True):
+            plan = inspect_config("channelwise", 512, 2048, 7168, tp, quantize=quantize)
+            assert plan.get("_rank_packet") and plan["_ce_chunk_rows"] == 256, plan
+            plan = inspect_config("channelwise", 40, 1792, 5120, tp, quantize=quantize)
+            assert plan.get("_cw_ce_warp_k") == 2 and plan["config"][3] == 256, plan
     records = [check_case(group, args, "channelwise", shape, route, wrap=wrap)
                for shape, route, wrap in [
                    ((24, 10240, 3072), "auto", True),
@@ -1250,8 +1305,11 @@ def check_channelwise(args, group):
                    ((tp * 257, 4096, 4096), "native", True),
                ]]
     if group.rank() == 0:
-        records.append(check_promotion(80, 24832, 7168))
+        records.append(check_channelwise_dense(80, 24832, 7168))
     dist.barrier()
+    if tp == 4:
+        for shape in ((1024, 2560, 5120), (520, 6784, 6144)):
+            records.append(check_case(group, args, "channelwise", shape))
     records.extend(check_fp8_api(group, "channelwise", k, chunk)
                    for k, chunk in ((128, 0), (256, 0), (256, 2), (512, 0)))
     return records

@@ -879,7 +879,7 @@ class Fp8BlockwiseAGGemm<AG, ProblemShape_, CollectiveMainloop_, CollectiveEpilo
                                     smem_buf);
             }
             if constexpr (AG::SplitK) {
-                deep_gemm::fp8_ag::finish_packet_split<Splits, AG::Quantize>(
+                deep_gemm::fp8_ag::finish_packet_split<Splits, AG::InlineProducer>(
                     static_cast<const int64_t *>(params.workspace), partition, m_block_idx, n_block_idx, M, N,
                     tiled_mma, accumulators, take<0, 2>(blk_shape), params.epilogue.ptr_D);
             } else {
@@ -1020,7 +1020,7 @@ class Fp8BlockwiseAGGemm<AG, ProblemShape_, CollectiveMainloop_, CollectiveEpilo
 
         auto params = params_in;
         deep_gemm::fp8_ag::ContextFor<AG, MaxThreadsPerBlock> ag(params.workspace, smem_buf);
-        if constexpr (AG::Quantize) {
+        if constexpr (AG::InlineProducer) {
             ag.stage(params.mainloop.ptr_A, params.mainloop.ptr_scale_A);
             params.mainloop.ptr_A = reinterpret_cast<const ElementA *>(ag.data());
             params.mainloop.ptr_scale_A = ag.scales();
@@ -1127,7 +1127,7 @@ class Fp8BlockwiseAGGemm<AG, ProblemShape_, CollectiveMainloop_, CollectiveEpilo
                 ptr_A = reinterpret_cast<const ElementA *>(ag.data());
                 ptr_scale_A = reinterpret_cast<const ElementScale *>(ag.scales());
                 constexpr int RankRows = AG::M / AG::World;
-                if constexpr (!AG::Quantize && RankRows % BlockM == 0) {
+                if constexpr (!AG::InlineProducer && RankRows % BlockM == 0) {
                     constexpr int LocalBegin = AG::Rank * RankRows;
                     const int first_row = int(m_block_idx) * BlockM;
                     if (first_row >= LocalBegin && first_row < LocalBegin + RankRows) {
