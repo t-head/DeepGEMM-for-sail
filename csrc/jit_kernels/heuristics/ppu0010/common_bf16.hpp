@@ -10,6 +10,7 @@
 #include "../../../utils/system.hpp"
 #include "../../../utils/utils.hpp"
 #include "../runtime.hpp"
+#include "../ppu0015/bf16_buffered_output.hpp"
 #include "gemm_search_space.hpp"
 #include "adaptive_tile_selector.hpp"
 #include "runtime_lut.hpp"
@@ -299,53 +300,210 @@ inline bool is_full_m890p(int num_sms) {
            std::strcmp(prop->name, "ZW-M890P") == 0;
 }
 
-// Fit small projections in one wave. For larger M, reduce row padding
-// only when the narrower tile does not add another wave.
+// Price panel refetches less on short grids, where warp occupancy dominates.
+inline int64_t bf16_wave_tile_cost(int m, int n, int bm, int bn, int num_sms,
+                                    int wm = 0, int wn = 0) {
+    if (m <= 0 || n <= 0 || bm <= 0 || bn <= 0 || num_sms <= 0)
+        return std::numeric_limits<int64_t>::max();
+    const int64_t blocks = output_tiles(m, n, bm, bn);
+    const int64_t waves = (blocks + num_sms - 1) / num_sms;
+    const int64_t area = int64_t(bm) * bn;
+    if (!wm || !wn) return waves * (area + 256LL * (bm + bn));
+    int64_t tile = area + 64LL * (bm + bn);
+    const int warps = (bm / wm) * (bn / wn);
+    const bool packed_fifteen = warps == 15 &&
+        ((waves == 1 && area >= 98LL * (bm + bn)) ||
+         (waves <= 2 && 10 * blocks >= 9 * waves * num_sms && area >= 90LL * (bm + bn)));
+    if (!packed_fifteen && (waves != 1 || warps < 16) && (warps < 16 || area < 98LL * (bm + bn)))
+        tile = tile * 115 / 100;
+    return waves * tile;
+}
+
+inline bool compare_bf16_wave_cost(int bm, int bn) {
+    return bn >= 320 || bm == 320 || (bm == 224 && bn == 256);
+}
+
+inline bool bf16_wave_selector_region(int m, int n, int k) {
+    return m > 512 && m <= 8192 && k >= 2048 && k % 256 == 0 && n % 256 == 0;
+}
+
+inline int64_t bf16_buffered_wave_x100(int m, int n, int k, int num_sms, bool nn, Bf16TailTile tile) {
+    if (m <= 0 || n <= 0 || num_sms <= 0)
+        return std::numeric_limits<int64_t>::max();
+    const int64_t blocks = output_tiles(m, n, 256, 256);
+    const int64_t full = (blocks / num_sms) * 100;
+    if (blocks % num_sms == 0) return full;
+    if (!tile.enabled()) return full + 100;
+    // Small subtiles lose their latency advantage when they share a CU.
+    const int64_t tasks = blocks % num_sms * tile.split_m() * tile.split_n();
+    if (tile.bm == 64 && (!nn || k <= 2LL * n || tasks <= num_sms)) return full + 41;
+    return full + (tile.bn == 128 ? 49 : 55);
+}
+
+enum class Bf16WaveChoice { Buffered, SplitTail, CuteFree };
+
+// Buffered overlaps its epilogue. A CuteFree tile must save 8% of the modeled
+// work. Only change that decision when splitting the tail also saves area.
+inline Bf16WaveChoice bf16_wave_choice(int m, int n, int k, int bm, int bn, int sms,
+                                       bool nn, bool require_aligned, int min_save_permille) {
+    const auto cost = bf16_wave_tile_cost(m, n, bm, bn, sms);
+    const auto full = bf16_wave_tile_cost(m, n, 256, 256, sms);
+    if (cost * 100 >= full * 92)
+        return Bf16WaveChoice::Buffered;
+    if (require_aligned && m % 256 != 0)
+        return Bf16WaveChoice::CuteFree;
+    const auto waves = bf16_buffered_wave_x100(m, n, k, sms, nn, bf16_tail_tile(m, n, k, sms, nn));
+    constexpr int64_t tile_cost = 256 * 256 + 256 * (256 + 256);
+    if (waves > std::numeric_limits<int64_t>::max() / tile_cost ||
+        cost * 100 < (waves * tile_cost / 100) * 92)
+        return Bf16WaveChoice::CuteFree;
+    const auto area = output_waves(m, n, bm, bn, sms) * bm * bn * 100 / (256 * 256);
+    return waves * 1000 <= area * (1000 - min_save_permille)
+        ? Bf16WaveChoice::SplitTail : Bf16WaveChoice::CuteFree;
+}
+
+struct Bf16WaveTileCandidate {
+    int bm, bn, wm, wn, stages;
+    bool limit_n_tail = false, nt_only = false, nn_only = false, padded_nn = false;
+};
+
+// Fit small projections in one wave. For larger M, account for operand refetches.
 inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_wave_tile(
-        int m, int n, int k, int sms, bool nt) {
+        int m, int n, int k, int sms, bool nt, bool row_bias = false,
+        bool allow_256x288 = false) {
     using Tile = deep_gemm_adaptive::AdaptiveResult;
     if (sms != 39 || k % 256 || n % 256 || k < 2048 || m > 8192) return std::nullopt;
-    if (m <= 512) {
-        if (k < 4096) return std::nullopt;
-        if (m > 96 && m <= 128 && n > sms * (nt ? 160 : 128) && n <= sms * 192)
-            return Tile{sms, 128, 192, 64, 32, 48, 64, 4};
-        if (nt && m > 192 && m <= 256 && n > sms * 128 && n <= sms * 160)
-            return Tile{sms, 256, 160, 64, 32, 80, 64, 4};
-    } else {
-        // Leave one- and two-column grids to the small-dimension selector.
-        if (n <= 512) return std::nullopt;
-        auto waves = [&](int rows) { return ceil_div<int64_t>(ceil_div<int64_t>(m, rows) * (n / 256), sms); };
-        if (!nt) {
-            // NN wave filling: prefer the smallest tile that keeps the minimum
-            // number of waves. A 128-row tile is three-stage optimized.
-            const auto min_waves = std::min({waves(128), waves(160), waves(256)});
-            if (waves(128) == min_waves)
-                return Tile{sms, 128, 256, 64, 64, 32, 64, 3};
-            // Keep the existing NN selector when its 320-row tile saves a wave.
-            if (min_waves > 1 && waves(320) == 1) return std::nullopt;
-            if (waves(160) == min_waves)
-                return Tile{sms, 160, 256, 64, 80, 32, 64, 4};
-            return std::nullopt;
+    if (k >= 4096 && m > 96 && m <= 128 && n > sms * (nt ? 160 : 128) && n <= sms * 192)
+        return Tile{sms, 128, 192, 64, 32, 48, 64, 4};
+    if (m <= 192 || (m > 512 && n <= 512)) return std::nullopt;
+    const bool refined = m <= (nt ? 1024 : 1023);
+    const Bf16WaveTileCandidate refined_candidates[] = {
+        {128, 256, 64, nt ? 64 : 32, nt ? 4 : 3}, {128, 320, 32, 80, 4},
+        {144, 320, 48, 64, 4, true, false, true},
+        {240, 144, 48, 48, 5, false, true},
+        {400, 144, 80, 48, 3, false, false, false, true},
+        {336, 160, 112, 32, 3, false, false, true, true},
+        {240, 288, 48, 96, 3, false, false, true, true},
+        {160, 256, 80, 32, 4}, {192, 192, 48, 48, 4}, {192, 256, 48, 64, 4},
+        {224, 256, 112, 32, 4}, {192, 288, 48, 48, 4}, {192, 320, 48, 80, 4},
+        {192, 384, 48, 96, 3},
+        {144, 400, 48, 80, 3, false, true},
+        {192, 400, 64, 80, 3, false, true},
+        {256, 128, 64, 32, 4}, {256, 160, 32, 80, 4}, {256, 192, 64, 48, 4},
+        {256, 256, 64, 64, 4}, {256, 320, 64, 80, 3}, {320, 192, 80, 48, 4},
+        {320, 256, 80, 64, 3}, {384, 128, 96, 32, 4}, {384, 144, 48, 48, 3},
+        {384, 160, 48, 80, 3}, {384, 192, 96, 48, 3}, {448, 128, 112, 32, 3},
+        {512, 128, 128, 32, 3}, {512, 144, 64, 48, 3},
+        {256, 288, 64, 48, 3, false, false, false, true},
+        {288, 160, 96, 32, 4},
+        {160, 288, 32, 96, 4, false, true},
+        {336, 160, 112, 32, 4, true, true},
+        {320, 144, 64, 48, 4},
+        {288, 320, 48, 80, 3, true, false},
+        {320, 320, 80, 80, 3, true, true},
+    };
+    const Bf16WaveTileCandidate base_candidates[] = {
+        {128, 256, 64, nt ? 64 : 32, nt ? 4 : 3}, {160, 256, 80, 32, 4},
+        {256, 256, 64, 64, 4}, {192, 256, 48, 64, 4}, {192, 320, 48, 80, 4},
+        {192, 384, 48, 96, 3}, {320, 256, 80, 64, 3}, {256, 320, 64, 80, 3},
+        {160, 512, 80, 64, 3}, {224, 256, 112, 32, 4}, {256, 192, 64, 48, 4},
+        {256, 288, 64, 48, 3},
+    };
+    const auto* candidates = refined ? refined_candidates : base_candidates;
+    const size_t count = refined ? std::size(refined_candidates) : std::size(base_candidates);
+    const Bf16WaveTileCandidate* best = nullptr;
+    int64_t best_cost = std::numeric_limits<int64_t>::max();
+    for (size_t i = 0; i < count; ++i) {
+        const auto& t = candidates[i];
+        if (t.bm == 224 && t.bn == 256 && (row_bias || (refined && nt))) continue;
+        if (t.bm == 512 && t.bn == 144 && !nt) continue;
+        if (nt && t.bm == 256 && t.bn == 288 && (!allow_256x288 || n > sms * 144)) continue;
+        const bool padded_nn = !nt && t.bn % 64 != 0;
+        // Folding two rows into one avoids loading B twice at equal wave work.
+        const bool fold_nn = padded_nn && best && t.bm >= 2 * t.bn &&
+                             t.bm == 2 * best->bm && 2 * t.bn == best->bn &&
+                             m > t.bm - t.wm && m <= t.bm && n % t.bn == 0;
+        if (padded_nn && !t.padded_nn && !fold_nn) continue;
+        if (t.limit_n_tail && n % t.bn && t.bn - n % t.bn > (t.nn_only ? t.wn : 0)) continue;
+        if (nt ? t.nn_only : t.nt_only) continue;
+        const int64_t blocks = output_tiles(m, n, t.bm, t.bn);
+        const int warps = (t.bm / t.wm) * (t.bn / t.wn);
+        // Narrow warps help single-wave bias epilogues with shallow reductions.
+        if (t.nt_only && (t.wm > 2 * t.wn || t.wn > 2 * t.wm) &&
+            (!row_bias || blocks > sms || k > n)) continue;
+        // For deep reductions, avoid rereading A across a single row of narrow panels.
+        if (padded_nn && (blocks > sms || (m <= t.bm && k > 4LL * n))) continue;
+        // Wide NT panels need full waves and little padding to amortize B traffic.
+        if (nt && warps == 15 && t.bn > 2 * t.bm &&
+            (blocks % sms || 10LL * m * n < 9LL * blocks * t.bm * t.bn)) continue;
+        if (warps == 15 && blocks > sms &&
+            (!nt || n > sms * t.bn || blocks > 2 * sms ||
+             10 * blocks < 18 * sms || 10LL * m < 18LL * t.bm)) continue;
+        const bool heavy_accumulator = refined && nt && k <= n && blocks < sms &&
+                                       t.wm * t.wn > 32 * 192;
+        const auto cost = bf16_wave_tile_cost(m, n, t.bm, t.bn, sms, refined ? t.wm : 0, t.wn);
+        const bool nn_small_tie = refined && m <= 512 && !nt && cost == best_cost && best &&
+            t.bm == 320 && t.bn == 192 && best->bm == 192 && best->bn == 320;
+        // One B panel per CTA. The last swizzle plane transfers a full 128 bytes.
+        const int64_t padding = padded_nn ? 64LL * (64 - t.bn % 64) : 0;
+        const int64_t score = (heavy_accumulator ? cost + cost / 16 : cost) + padding;
+        if (score < best_cost || nn_small_tie || fold_nn) {
+            best = &t;
+            best_cost = score;
         }
-        // In multi-wave grids keep the smaller tile when widening saves no wave.
-        if (waves(160) <= waves(256) && (waves(160) == 1 || waves(160) < waves(128)))
-            return Tile{sms, 160, 256, 64, 80, 32, 64, 4};
     }
-    return std::nullopt;
+    if (!best) return std::nullopt;
+    // Fill more CTA slots without adding a wave.
+    if (nt && best->bm == 256 && best->bn == 320 && m > 384 && m <= 1024 && n <= sms * 144 &&
+        output_tiles(m, n, 512, 144) > output_tiles(m, n, 256, 320) &&
+        output_waves(m, n, 512, 144, sms) == output_waves(m, n, 256, 320, sms))
+        return Tile{sms, 512, 144, 64, 64, 48, 64, 3};
+    // Reuse one compact row rather than fetch B three times in a single wave.
+    if (nt && !row_bias && n <= sms * 128 && m <= 3 * 128 &&
+        ceil_div(m, best->bm) == 3 && 3 * ceil_div(n, best->bn) <= sms)
+        return std::nullopt;
+    if (!nt && m <= 512 && n <= sms * 128 &&
+        (m <= 256 || (m <= 384 && m > 2 * best->bm) || output_tiles(m, n, 192, 128) <= sms))
+        return std::nullopt;
+    return Tile{sms, best->bm, best->bn, 64, best->wm, best->wn, 64, best->stages};
+}
+
+// Smaller output tiles keep multiple CTAs resident during short reductions.
+inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_tn_short_tile(
+        int m, int n, int k, int num_sms) {
+    using Tile = deep_gemm_adaptive::AdaptiveResult;
+    if (num_sms != 39 || m < 4096 || n < 4096 || (m & 255) || (n & 255) ||
+        k <= 0 || k > 2047) return std::nullopt;
+    const Tile half{num_sms, 128, 128, 32, 64, 64, 32, 4};
+    const Tile full{num_sms, 128, 128, 64, 64, 64, 64, 2};
+    if (k < 192) return k <= 32 || (k > 128 && k <= 160) ? half : full;
+    if (m != n || k == 192) return std::nullopt;
+    if (k <= 224) return half;
+    if (k <= 256) {
+        const auto blocks = output_tiles(m, n, 256, 256);
+        const auto tail = blocks % num_sms;
+        if (!tail || 2 * tail > num_sms || blocks > 16LL * num_sms) return std::nullopt;
+    }
+    // Keep complete three-stage rings once eight rings amortize startup.
+    const int panels = ceil_div(k, 64);
+    if (panels > 24 && panels % 3 == 0) return std::nullopt;
+    return Tile{num_sms, 128, 256, 64, 64, 64, 64, 2};
 }
 
 inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
         int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c, bool limited, bool allow_wave = false) {
     const bool adaptive = allow_wave && layout.b_n_major && deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k);
-    if (adaptive && !layout.a_m_major) {
-        if (auto tile = select_bf16_wave_tile(m, n, k, num_sms, false)) return *tile;
+    if (adaptive) {
+        auto preferred = layout.a_m_major ? select_bf16_tn_short_tile(m, n, k, num_sms)
+                                          : select_bf16_wave_tile(m, n, k, num_sms, false);
+        if (preferred) return *preferred;
     }
-    auto tile = deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms, layout.a_m_major, layout.b_n_major);
+    auto tile = deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms, layout.a_m_major, layout.b_n_major, adaptive);
     // Apply the cap after the final tile selection, including NN equal-wave reselection.
     auto finalize = [&]() {
         const auto [ns, bm, bn, bk, wm, wn, wk, stages] = tile;
         if (adaptive && k <= 2048 && stages > 3 && (bm + bn) * bk * 2 >= deep_gemm_adaptive::SMEM_SIZE / 4 &&
-            ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn) <= num_sms)
+            output_tiles(m, n, bm, bn) <= num_sms)
             std::get<7>(tile) = 3;
         return tile;
     };
@@ -400,7 +558,7 @@ get_gemm_best_configs_v2(const std::vector<int>& shape, int dtype, int num_sms);
 
 // Keep measured dense BF16 tiles in the dtype-specific selector. The shared
 // adaptive selector also serves INT8, so these entries must not live there.
-inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, int k, int num_sms) {
+inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, int k, int num_sms, bool allow_wave) {
     struct TileEntry {
         int m, n, k, bm, bn, bk, wm, wn, stages;
     };
@@ -418,16 +576,17 @@ inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, i
                 return {num_sms, t.bm, t.bn, t.bk, t.wm, t.wn, t.bk, t.stages};
         }
     }
-    return deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms);
+    return deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms, false, false, allow_wave);
 }
 
 // Preserve the 8-tuple contract while returning the adaptive warp_k to dense
 // callers, so they can use the same selection without running it a second time.
 ConfigResult get_adaptive_configs_bf16(int m, int n, int k, int num_sms, int* selected_warp_k = nullptr,
                                        bool allow_wave = false) {
-    auto wave = allow_wave ? select_bf16_wave_tile(m, n, k, num_sms, true) : std::nullopt;
+    auto wave = allow_wave ? select_bf16_wave_tile(m, n, k, num_sms, true, false, m > 3 * 320 && m <= 1024)
+                           : std::nullopt;
     auto [sms, bm, bn, bk, wm, wn, wk, selected_stages] =
-        wave ? *wave : select_dense_bf16_tile(m, n, k, num_sms);
+        wave ? *wave : select_dense_bf16_tile(m, n, k, num_sms, allow_wave);
     // A 128x256 tile has 16 K steps at K=1024. Filling four stages costs more
     // in prologue delay than it hides, so keep the short-K pipeline at three.
     int stages = allow_wave && bm == 128 && bn == 256 && bk == 64 && k <= 1024 && selected_stages > 3

@@ -98,6 +98,62 @@ def existing_output(a, b, d):
         dg.set_num_sms(old)
 
 
+@pytest.mark.parametrize("layout,m,k,n,bias,buffered,expected", [
+    # Wave selection, including the short reduction and row-bias boundaries.
+    ("nt", 256, 5120, 5120, True, False, "ThreadblockShape[256, 160, 64]"),
+    ("nt", 257, 5120, 5120, True, False, "ThreadblockShape[288, 160, 64]"),
+    ("nn", 1025, 5120, 5120, False, False, "ThreadblockShape[160, 512, 64]"),
+    ("tn", 5120, 129, 5120, False, False, "ThreadblockShape[128, 128, 32]"),
+    ("tn", 5120, 257, 5120, False, False, "ThreadblockShape[128, 256, 64]"),
+    ("tn", 13824, 577, 5120, False, True, "tn_short_carry:1"),
+    ("tn", 13824, 1024, 5120, False, True, "tn_short_carry:0"),
+    ("nt", 4098, 7168, 5376, False, False, "ThreadblockShape[320, 256, 64]"),
+    ("nn", 4353, 7168, 5376, False, False, "ThreadblockShape[320, 256, 64]"),
+    ("nt", 4097, 5120, 5120, True, False, "ThreadblockShape[320, 256, 64]"),
+    ("nn", 4096, 5376, 7168, False, True, "stages:4,"),
+    ("nn", 4161, 5376, 7168, False, True, "stages:3,"),
+    # Full tiles, split final waves and partial output rows.
+    ("tn", 5376, 4095, 7168, False, True, "tail_tile:64x128, split:4x2"),
+    ("tn", 5376, 4096, 7168, False, True, "tail_tile:64x64, split:4x4"),
+    ("tn", 5376, 73710, 7168, False, True, "tail_tile:64x64, split:4x4"),
+    ("nt", 4096, 5376, 7168, False, True, "tail_tile:128x128, split:2x2"),
+    ("nt", 2561, 5120, 5120, True, True, "tail_tile:128x256, split:2x1"),
+    ("nn", 4225, 5376, 14336, False, True, "tail_tile:192x128, split:1x2"),
+    ("nn", 4288, 5376, 14336, False, True, "tail_tile:192x128, split:1x2"),
+    ("nn", 4424, 5376, 7168, False, True, "tail_split:0"),
+    ("nn", 5184, 5376, 14336, False, True, "tail_tile:64x128, split:1x2"),
+    ("nn", 5185, 5376, 14336, False, True, "tail_tile:128x128, split:1x2"),
+    ("nn", 23297, 5120, 5120, False, True, "idle_row:1"),
+    ("nt", 23424, 5120, 5120, True, True, "idle_row:1"),
+])
+def test_bf16_wave_dispatch(layout, m, k, n, bias, buffered, expected, monkeypatch, capfd):
+    torch.manual_seed(401)
+    kwargs = dict(device="cuda", dtype=torch.bfloat16)
+    a = torch.randn((k, m) if layout == "tn" else (m, k), **kwargs)
+    b = torch.randn((n, k) if layout == "nt" else (k, n), **kwargs)
+    d = torch.empty(m, n, **kwargs)
+    op = getattr(dg, 'bf16_gemm_' + layout)
+    c = torch.randn(1, n, **kwargs) if bias else None
+    reference = torch.empty_like(d)
+    dg.set_num_sms(38)
+    op(a, b, reference, c=c)
+    dg.set_num_sms(39)
+    op(a, b, d, c=c)
+    d.fill_(float('nan'))
+    libc = ctypes.CDLL(None)
+    libc.fflush(None)
+    capfd.readouterr()
+    monkeypatch.setenv('show_log', '1')
+    op(a, b, d, c=c)
+    torch.cuda.synchronize()
+    libc.fflush(None)
+    launched = capfd.readouterr().out
+    assert '[DenseGemm_BF16_' in launched, launched
+    assert expected in launched, launched
+    assert ('[DenseGemm_BF16_Buffered:]' in launched) == buffered, launched
+    assert torch.equal(d, reference)
+
+
 # Exercise both scheduler parities, M-tail boundaries, partial N tiles and
 # incomplete K rings at sizes eligible for automatic buffered dispatch.
 GENERAL_SHAPES = (
@@ -133,7 +189,7 @@ def test_buffered_alignment_boundaries(m, n, k):
 @pytest.mark.parametrize('m,n,k,buffered', [
     (129, 128, 256, False),
     (64, 7168, 8192, False),
-    (4096, 7168, 16384, False),
+    (4096, 7168, 16384, True),
     (1025, 256, 1024, False),
     (4096, 256, 1024, False),
     (1025, 512, 1024, False),
@@ -224,6 +280,12 @@ def test_buffered_cache_order_independent(tmp_path):
 
 
 POLICY_ASSERTIONS = '''
+using deep_gemm_bf16_common::buffered_output_plan;
+static_assert(!buffered_output_plan<false, false, true>(23425, 5120, 5120, 4).idle_row);
+constexpr auto packed = buffered_output_plan<true, false, false>(2049, 5120, 5120, 4);
+static_assert(packed.pack_row && packed.split_tail() && packed.main_m == 2048);
+constexpr auto strips = buffered_output_plan<false, true, false>(5120, 5120, 16385, 3);
+static_assert(strips.group == 3 && strips.tail.bm == 192 && strips.split_tail());
 using deep_gemm_bf16_common::wide_nt_pipeline;
 static_assert(wide_nt_pipeline(4096, 16384, 4096));
 static_assert(!wide_nt_pipeline(4097, 16384, 4096));

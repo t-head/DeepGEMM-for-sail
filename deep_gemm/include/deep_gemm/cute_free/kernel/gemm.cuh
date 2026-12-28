@@ -57,7 +57,7 @@ template <typename Element_,
           int WARP_M, int WARP_N, int WARP_K, int STAGES,
           bool DenseS2Opt, bool OverlapPrologue,
           typename GemmTypeTag, bool NonPersistent = false, bool WithC = false,
-          bool PrefetchCInPrologue = false>
+          bool PrefetchCInPrologue = false, int SchedulerGroup = 2>
 struct GemmKernel {
   // ---- Injected atoms / types ----
   using Element  = Element_;
@@ -70,6 +70,7 @@ struct GemmKernel {
   using ElementOutput = typename Epilogue::ElementOutput;
   using CTile = epilogue::SharedCTile<ElementOutput, BLOCK_M, BLOCK_N>;
 
+  static constexpr bool kFullOverlapPrologue = OverlapPrologue && STAGES == 3 && !S2RAtomA::kTrans;
   static constexpr int kAbSlotBytes = (BLOCK_M + BLOCK_N) * BLOCK_K * sizeof(Element);
   static constexpr bool kCanStageC = WithC && !OverlapPrologue && BLOCK_K == WARP_K &&
       CTile::kStorageBytes <= STAGES * kAbSlotBytes;
@@ -121,11 +122,11 @@ struct GemmKernel {
 
   using Params = DenseGemmParams<Element, ElementOutput, WithC>;
 
-  // Shared memory: no padding (swizzled layout handled by AIU hardware)
+  // Shared memory in swizzle planes
   // A: STAGES * BLOCK_M * BLOCK_K elements
-  // B: STAGES * BLOCK_N * BLOCK_K elements
+  // B: STAGES * kBStageN * BLOCK_K elements
   struct SharedStorage {
-    alignas(128) Element smem[STAGES * (BLOCK_M + BLOCK_N) * BLOCK_K];
+    alignas(128) Element smem[STAGES * (BLOCK_M + Mainloop::kBStageN) * BLOCK_K];
   };
 
   static constexpr int SharedStorageSize = sizeof(SharedStorage);
@@ -201,10 +202,14 @@ struct GemmKernel {
 
   // The with-C entry appends a source pointer to the original launch ABI.
   // The no-C specialization retains the original scheduler, mainloop and K reduction.
-  __device__ __forceinline__ void run(DenseGemmParams<Element, ElementOutput> const& params,
-                                       char* smem, ElementOutput const* ptr_C) {
-    using Scheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
-    Scheduler scheduler(params.scheduler);
+  template <typename Tail = void>
+  __device__ __forceinline__ void run(CommonParams const& params, char* smem,
+                                      ElementOutput const* ptr_C, Tail* tail = nullptr) {
+    constexpr bool Offsets = !std::is_void_v<Tail>;
+    auto scheduler = [&]() {
+      if constexpr (Offsets) return *tail;
+      else return DenseGemmScheduler<BLOCK_M, BLOCK_N, SchedulerGroup>(params.scheduler);
+    }();
 
     int warp_id = __shfl_sync(0xFFFFFFFFU, threadIdx.x / 32, 0);
     int lane = threadIdx.x % 32;
@@ -235,31 +240,31 @@ struct GemmKernel {
       WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
       finish_tile(params, ptr_C, smem, m_offset, n_offset, warp_row, warp_col, warp_k, lane, accum);
     } else if constexpr (OverlapPrologue) {
-      // --- Overlap path: hoist first tile's stage-0 G2S, then interleave
-      //     next-tile prologue with current-tile epilogue. ---
+      // Prefetch the next tile while the current tile writes its output.
+      auto prefetch = [&](int m, int n) {
+        if constexpr (kFullOverlapPrologue)
+          Mainloop::issue_prologue(ml_params, smem, warp_id, m, n,
+                                   math::ceil_div(ml_params.K, BLOCK_K), 0);
+        else
+          Mainloop::issue_prologue_stage0(smem, warp_id, ml_params, m, n);
+      };
       uint32_t m_block = 0, n_block = 0;
       bool tile_valid = scheduler.fetch_next_work(m_block, n_block);
       int m_offset = static_cast<int>(m_block) * BLOCK_M;
       int n_offset = static_cast<int>(n_block) * BLOCK_N;
 
-      // Hoist first tile's stage-0 G2S
-      if (tile_valid) {
-        Mainloop::issue_prologue_stage0(smem, warp_id, ml_params, m_offset, n_offset);
-      }
+      if (tile_valid) prefetch(m_offset, n_offset);
 
       while (tile_valid) {
         float accum[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread] = {};
-        Mainloop::run(ml_params, smem, warp_id, warp_row, warp_col, warp_k,
-                      m_offset, n_offset, accum);
+        Mainloop::template run<kFullOverlapPrologue>(
+            ml_params, smem, warp_id, warp_row, warp_col, warp_k, m_offset, n_offset, accum);
         WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
 
-        // Fetch next tile + issue its stage-0 (overlaps epilogue below)
         tile_valid = scheduler.fetch_next_work(m_block, n_block);
         int m_next = static_cast<int>(m_block) * BLOCK_M;
         int n_next = static_cast<int>(n_block) * BLOCK_N;
-        if (tile_valid) {
-          Mainloop::issue_prologue_stage0(smem, warp_id, ml_params, m_next, n_next);
-        }
+        if (tile_valid) prefetch(m_next, n_next);
 
         // Epilogue (NoTsm: no SMEM usage, safe to run with G2S in flight)
         finish_tile(params, ptr_C, smem, m_offset, n_offset, warp_row, warp_col, warp_k, lane, accum);
@@ -275,8 +280,8 @@ struct GemmKernel {
           // release shared C before the A/B prologue overwrites its storage.
           if (scheduler.current_iter > 1 && aligned_c(params, ptr_C)) __syncthreads();
         }
-        int m_offset = static_cast<int>(m_block) * BLOCK_M;
-        int n_offset = static_cast<int>(n_block) * BLOCK_N;
+        int m_offset = int(m_block) * (Offsets ? 1 : BLOCK_M);
+        int n_offset = int(n_block) * (Offsets ? 1 : BLOCK_N);
         float accum[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread] = {};
         Mainloop::run(ml_params, smem, warp_id, warp_row, warp_col, warp_k,
                       m_offset, n_offset, accum);

@@ -293,7 +293,10 @@ static Pipeline configure_pipeline(int waves, int n, int k, const Config& cfg, c
     // Reserve registers for operand fragments and the prefetched bias pairs.
     constexpr int kWarpSize = 32;
     constexpr int kMaxPreloadAccumulators = 128;
-    const bool preload = waves == 1 && wm * wn <= kWarpSize * kMaxPreloadAccumulators &&
+    constexpr int kMaxPreloadWarps = 16;
+    const int total_warps = (bm / wm) * (bn / wn);
+    const bool preload = waves == 1 && total_warps <= kMaxPreloadWarps &&
+                         wm * wn <= kWarpSize * kMaxPreloadAccumulators &&
                          n % 2 == 0 && std::is_same_v<Output, cutlass::bfloat16_t> &&
                          reinterpret_cast<uintptr_t>(bias) % sizeof(uint32_t) == 0;
     if (!preload && waves <= 1) return Pipeline::kDefault;
@@ -524,20 +527,69 @@ static std::optional<ConfigResult> select_wave_tile(const torch::Tensor& a, cons
         if (std::get<0>(smem) <= props->sharedMemPerMultiprocessor)
             configs = ConfigResult{int(count(bm, bn)), bm, bn, bk, kAtom, bn / 2, stages, smem};
     }
+    if (!full_device || compact || m <= 192) return configs;
+    using namespace deep_gemm_bf16_common;
+    const auto tile = select_bf16_wave_tile(m, n, k, sms, true, true, true);
+    if (!tile) return configs;
+    const auto [ns, bm, bn, bk, wm, wn, wk, stages] = *tile;
+    const bool refined = m < 1024, packed = bm == 512 && bn == 144;
+    if (!refined && bn < 320 && bm != 320 && !packed && !(bm == 256 && bn == 288))
+        return configs;
+    const bool buffered = buffered_output_shape_stages(m, n, k) &&
+                          buffered_output_automatic(m, n, k, false, false, true);
+    const auto choice = buffered ? bf16_wave_choice(m, n, k, bm, bn, sms, false, true, 20)
+                                 : Bf16WaveChoice::CuteFree;
+    if (!refined && choice == Bf16WaveChoice::SplitTail) return std::nullopt;
+    if (choice != Bf16WaveChoice::CuteFree) return configs;
+    // Masked column tiles must save accumulator work over square tiles.
+    if (!refined && !buffered && bm == kWide && bn > bm && n % bn && n % kWide == 0 &&
+        output_waves(m, n, bm, bn, sms) * bn >= output_waves(m, n, kWide, kWide, sms) * kWide)
+        return configs;
+    const auto cost = [&](const auto& t) {
+        return bf16_wave_tile_cost(m, n, std::get<1>(t), std::get<2>(t), sms,
+                                   refined ? std::get<4>(t) : 0, std::get<5>(t));
+    };
+    if (!configs || (packed && !buffered) || cost(*tile) < cost(*configs))
+        use_tile({bm, bn, wm, wn, stages});
     return configs;
 }
 
 static Plan select(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d, int m, int n, int k,
                    const std::optional<ConfigResult>& explicit_tile) {
     if (explicit_tile) return Plan{explicit_tile};
-    if (auto tile = select_wave_tile(a, b, d, m, n, k)) return Plan{tile};
+    if (auto tile = select_wave_tile(a, b, d, m, n, k)) {
+        const int bm = std::get<1>(*tile), bn = std::get<2>(*tile);
+        const bool wide = bm == 256 && bn > bm && n % bn != 0;
+        const bool tall = bn == 256 && bm > bn;
+        if ((tall || wide) && k > 2LL * m && n % 256 == 0 && d.scalar_type() == torch::kBFloat16) {
+            using namespace deep_gemm_bf16_common;
+            const int sms = get_num_tensor_sms_810e();
+            const auto waves = output_waves(m, n, bm, bn, sms);
+            if (tall && waves * bm > output_waves(m, n, bn, bn, sms) * bn)
+                return Plan{tile, 1, true};
+            if (wide) {
+                const auto tail = bf16_tail_tile(m, n, k, sms, false);
+                if (tail.enabled() && bf16_buffered_wave_x100(m, n, k, sms, false, tail) * bm <= waves * bn * 98)
+                    return Plan{tile, 1, true};
+            }
+        }
+        return Plan{tile};
+    }
     if (auto wave = one_wave(a, b, d, m, n, k)) return *wave;
     if (d.scalar_type() == torch::kFloat) return {};
 
     const int sms = get_num_tensor_sms_810e();
     if (deep_gemm_bf16_common::buffered_output_shape_stages(m, n, k) &&
-        deep_gemm_bf16_common::buffered_output_automatic(m, n, k) && !find_wave_tile(m, n, k, sms))
-        return Plan{std::nullopt, 1, true};
+        !find_wave_tile(m, n, k, sms)) {
+        bool buffered = deep_gemm_bf16_common::buffered_output_automatic(m, n, k, false, false, true);
+        if (!buffered && sms == device_runtime->get_prop()->multiProcessorCount &&
+            deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k)) {
+            const auto adaptive = deep_gemm_adaptive::get_adaptive_configs(m, n, k, sms, false, false, true);
+            buffered = deep_gemm_bf16_common::buffered_nt_prefer(
+                m, n, k, sms, std::get<1>(adaptive), std::get<2>(adaptive), std::get<3>(adaptive), true);
+        }
+        if (buffered) return Plan{std::nullopt, 1, true};
+    }
     if (sms != device_runtime->get_prop()->multiProcessorCount) return {};
     constexpr int kTileRows = 96;
     constexpr int kWarpRows = kTileRows / 2;
@@ -605,7 +657,7 @@ static void launch_split_k(const torch::Tensor& a, const torch::Tensor& b, const
                            int m, int n, int k, const Plan& plan, LaunchPartial launch_partial) {
     constexpr int kThreads = 256;
     auto partial = torch::empty({plan.splits, m, n}, d.options().dtype(torch::kFloat));
-    launch_partial(a, b, partial, m, n, k / plan.splits, plan.tile, nullptr, {});
+    launch_partial(a, b, partial, m, n, k / plan.splits, plan.tile, nullptr, {}, false);
     using Merge = MergeRuntime<Epilogue>;
     typename Merge::Args args{{dim3(ceil_div(d.numel(), int64_t(kThreads))), dim3(kThreads), 0},
                               {partial.data_ptr<float>(), bias, d.data_ptr(), d.numel(), n, 0}, plan.splits};
@@ -622,13 +674,13 @@ static void launch(const torch::Tensor& a, const torch::Tensor& b, const torch::
     if (plan.splits > 1)
         return launch_split_k<Epilogue>(a, b, d, bias.data_ptr(), m, n, k, plan, LaunchPartial);
     if (d.scalar_type() == torch::kFloat)
-        return LaunchFp32(a, b, d, m, n, k, plan.tile, bias.data_ptr<float>(), layout);
+        return LaunchFp32(a, b, d, m, n, k, plan.tile, bias.data_ptr<float>(), layout, false);
 
     const auto* row = static_cast<const cutlass::bfloat16_t*>(bias.data_ptr());
     const bool pair_aligned = reinterpret_cast<uintptr_t>(row) % sizeof(uint32_t) == 0;
-    if (plan.try_buffered && pair_aligned && LaunchBuffered(a, b, d, m, n, k, plan.tile, row))
+    if (plan.try_buffered && pair_aligned && LaunchBuffered(a, b, d, m, n, k, std::nullopt, row))
         return;
-    LaunchBf16(a, b, d, m, n, k, plan.tile, row, layout);
+    LaunchBf16(a, b, d, m, n, k, plan.tile, row, layout, plan.tile.has_value() && !configs);
 }
 
 } // namespace bf16_bias

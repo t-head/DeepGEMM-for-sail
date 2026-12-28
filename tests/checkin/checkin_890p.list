@@ -56,6 +56,8 @@ DenseGemm,data_type:bf16,layout:nn,m:600,n:4096,k:12288
 DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:675,n:4096,k:1024
 # TT transposes the A fragments, including a partial M tile and odd N.
 DenseGemm,data_type:bf16,layout:tt,m:280,n:113,k:136,pattern:pipeline
+DenseGemm,data_type:bf16,layout:tt,m:264,n:4096,k:128
+DenseGemm,data_type:bf16,layout:tt,m:288,n:4096,k:512
 # TN supports unpadded K and FP32 weight-gradient accumulation.
 DenseGemm,data_type:bf16_bf16_fp32,layout:tn,m:264,n:520,k:257,accumulate:alias,check_contract:1,graph_replays:3
 # TN with a wide N tile and a square tile.
@@ -120,6 +122,20 @@ DenseGemm,data_type:bf16,m:4096,n:2048,k:256
 DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:256
 DenseGemm,data_type:bf16,layout:tn,m:4096,n:2048,k:257
 DenseGemm,data_type:bf16,m:256,n:5120,k:5120,accumulate:separate,c_broadcast:1
+# Square TN reductions on both sides of a half-panel tail.
+DenseGemm,data_type:bf16,layout:tn,m:4608,n:4608,k:288
+DenseGemm,data_type:bf16,layout:tn,m:4608,n:4608,k:289
+DenseGemm,data_type:bf16,layout:tn,m:6144,n:6144,k:1025
+DenseGemm,data_type:bf16,layout:tn,m:4608,n:6144,k:384
+DenseGemm,data_type:bf16,layout:tn,m:4608,n:6144,k:1024
+# NN buffered output: 3/4-stage pipelines and a partial M tile.
+DenseGemm,data_type:bf16,layout:nn,m:2048,n:3072,k:4608
+DenseGemm,data_type:bf16,layout:nn,m:4097,n:4096,k:4352
+# Long-K NT buffered and NN CuteFree scheduler-group boundaries.
+DenseGemm,data_type:bf16,m:8193,n:5376,k:14336
+DenseGemm,data_type:bf16,m:2048,n:4608,k:3072
+DenseGemm,data_type:bf16,layout:nn,m:8192,n:5120,k:8192
+DenseGemm,data_type:bf16,layout:nn,m:8192,n:5120,k:5376
 # NN wave-selection coverage for HGRTC/PCH accuracy.
 DenseGemm,data_type:bf16,layout:nn,m:128,n:5376,k:7168
 DenseGemm,data_type:bf16,layout:nn,m:1025,n:4096,k:4096

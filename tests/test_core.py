@@ -130,8 +130,14 @@ def test_bf16_buffered_launches(tmp_path):
         ('nt', 128, 7168, 5376): 'ThreadblockShape[128, 192, 64], WarpShape[32, 48, 64]',
         ('nn', 128, 5376, 7168): 'ThreadblockShape[128, 192, 64], WarpShape[32, 48, 64]',
         ('nt', 256, 5120, 5120): 'ThreadblockShape[256, 160, 64], WarpShape[32, 80, 64]',
-        ('nn', 1025, 4096, 4096): 'ThreadblockShape[160, 256, 64]',
+        ('nn', 1025, 4096, 4096): 'ThreadblockShape[192, 320, 64], WarpShape[48, 80, 64]',
         ('tn', 4096, 2048, 257): 'Buffered:',
+        ('tn', 4096, 2048, 4097): 'scheduler_group:7',
+        ('nt', 3072, 5376, 7168): 'tail_tile:128x128',
+        ('nt', 16384, 5376, 7168): 'tail_split:0',
+        ('nt', 3072, 5376, 14336): 'tail_tile:128x128',
+        ('nt', 8193, 5376, 14336): 'Buffered:',
+        ('nt', 2048, 4608, 3072): 'Buffered:',
     }
     excluded = {
         ('nt', 193, 4096, 4096): 'ThreadblockShape[256, 160, 64]',
@@ -156,7 +162,8 @@ def test_bf16_buffered_offsets(monkeypatch):
     cases = (
         ('nt', 128, 7168, 5376), ('nt', 256, 5120, 5120), ('nn', 1025, 4096, 4096),
         ('nn', 4097, 4096, 4096), ('tn', 4097, 2048, 4096),
-        ('tn', 4096, 2048, 257), ('tn', 5376, 7168, 193), ('nt', 4097, 16384, 4096),
+        ('tn', 4096, 2048, 257), ('tn', 4096, 2048, 4097),
+        ('tn', 5376, 7168, 193), ('nt', 4097, 16384, 4096),
         ('nt', 5377, 21504, 5376),
     )
     for layout, m, n, k in cases:

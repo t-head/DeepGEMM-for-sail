@@ -417,7 +417,7 @@ struct HardcodedTile {
     int bm, bn, bk, wm, wn, warp_k, stages;
 };
 
-static constexpr std::array<HardcodedTile, 37> HARDCODED_COMPUTE_TILES = {{
+static constexpr std::array<HardcodedTile, 39> HARDCODED_COMPUTE_TILES = {{
     {192,  64, 128, 48, 32, 128, 4},
     {192,  96, 128, 48, 48, 128, 3},
     {192, 128, 128, 48, 32, 128, 3},
@@ -443,6 +443,8 @@ static constexpr std::array<HardcodedTile, 37> HARDCODED_COMPUTE_TILES = {{
     {256, 240,  64, 32, 80,  64, 4},
     {256, 256,  64, 64, 64,  64, 4},
     {256, 320,  64, 64, 80,  64, 3},
+    {288, 160,  64, 96, 32,  64, 4},
+    {320, 144,  64, 64, 48,  64, 4},
     {320, 128,  64, 80, 32,  64, 4},
     {320, 160,  64, 80, 32,  64, 4},
     {320, 192,  64, 80, 48,  64, 4},
@@ -479,7 +481,7 @@ inline std::vector<ComputeCandidate> hardcoded_candidates(int block_m) {
 }
 
 inline std::optional<ComputeBoundTile> compute_bound_tile(int block_m, int m, int n, int /*k*/, int num_sms,
-                                                          bool swizzle_n) {
+                                                          bool swizzle_n, bool bf16_wave = false) {
     // Flops/bytes ratio R of the makespan cost model (env DG_TILE_COST_RATIO)
     static const double cost_ratio = []() {
         const char* e = std::getenv("DG_TILE_COST_RATIO");
@@ -503,6 +505,7 @@ inline std::optional<ComputeBoundTile> compute_bound_tile(int block_m, int m, in
     int m_tiles = ceil_div(m, block_m);
     for (const auto& c : base_cands) {
         if (swizzle_n && !supports_bf16_swizzle(c.bn)) continue;
+        if (!bf16_wave && hardcoded && block_m == 320 && c.bn == 144) continue;
         int blocks = m_tiles * ceil_div(n, c.bn);
         int waves = ceil_div(blocks, num_sms);
         double last_util = static_cast<double>(blocks - (waves - 1) * num_sms) / num_sms;
@@ -721,18 +724,18 @@ inline std::optional<Mgt512Tile> select_tile_m_gt_512(int m, int n, int /*k*/,
 using AdaptiveResult = std::tuple<int, int, int, int, int, int, int, int>;
 // (num_sms, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages)
 
-inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms, bool swizzle_m, bool swizzle_n);
+inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms, bool swizzle_m, bool swizzle_n, bool bf16_wave = false);
 
 inline AdaptiveResult get_adaptive_configs(int m, int n, int k, int num_sms,
-                                           bool swizzle_m = false, bool swizzle_n = false) {
+                                           bool swizzle_m = false, bool swizzle_n = false, bool bf16_wave = false) {
     if (n < m) {
-        auto [ns, bm, bn, bk, wm, wn, wk, stages] = get_adaptive_configs_impl(n, m, k, num_sms, swizzle_n, swizzle_m);
+        auto [ns, bm, bn, bk, wm, wn, wk, stages] = get_adaptive_configs_impl(n, m, k, num_sms, swizzle_n, swizzle_m, bf16_wave);
         return {ns, bn, bm, bk, wn, wm, wk, stages};
     }
-    return get_adaptive_configs_impl(m, n, k, num_sms, swizzle_m, swizzle_n);
+    return get_adaptive_configs_impl(m, n, k, num_sms, swizzle_m, swizzle_n, bf16_wave);
 }
 
-inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms, bool swizzle_m, bool swizzle_n) {
+inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms, bool swizzle_m, bool swizzle_n, bool bf16_wave) {
     // NOTE: the old m > 512 && n > 512 hard-code (256x256x64, w64x64, S4) is
     // removed. That region now flows through the same compute-bound cross-BM
     // machinery below, with two region-scoped extensions (see the loop):
@@ -797,13 +800,15 @@ inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms
         // makespan are re-ranked by total refetch traffic (see above).
         // Compute-bound BM ladder (m > 160): the BMs proven in the compute path.
         // BM=128 only enters as bm_floor when m > 512.
-        static constexpr std::array<int,7> BLOCKM_COMPUTE_CANDIDATES = {128, 192, 256, 320, 384, 448, 512};
+        static constexpr std::array<int,8> BLOCKM_COMPUTE_CANDIDATES = {128, 192, 256, 288, 320, 384, 448, 512};
         const int bm_floor = (m > 512) ? 128 : 192;
         // Upper BM bound: smallest compute-ladder BM covering m (stays 512 for
         // m > 512: full ladder scan, M-padding is priced by the makespan model).
+        // Exclude partial swizzle planes before choosing the upper bound too.
+        const bool allow_288 = bf16_wave && (!swizzle_m || supports_bf16_swizzle(288));
         int bm_ceil = BLOCKM_COMPUTE_CANDIDATES.back();
         for (int c : BLOCKM_COMPUTE_CANDIDATES) {
-            if (c >= m) { bm_ceil = c; break; }
+            if (c >= m && (c != 288 || allow_288)) { bm_ceil = c; break; }
         }
         block_m = bm_ceil;  // fallback BM if no candidate wins below
         bool found = false;
@@ -812,10 +817,9 @@ inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms
 
         for (int i = (int)BLOCKM_COMPUTE_CANDIDATES.size() - 1; i >= 0; i--) {
             int trial_bm = BLOCKM_COMPUTE_CANDIDATES[i];
-            if (trial_bm > bm_ceil) continue;
+            if (trial_bm > bm_ceil || (trial_bm == 288 && !allow_288)) continue;
             if (trial_bm < bm_floor) break;  // ladder is scanned descending
-            // All compute ladder BMs already span complete swizzle planes.
-            auto ct = compute_bound_tile(trial_bm, m, n, k, num_sms, swizzle_n);
+            auto ct = compute_bound_tile(trial_bm, m, n, k, num_sms, swizzle_n, bf16_wave);
             if (!ct.has_value()) continue;
             bool better;
             if (m > 512) {
