@@ -113,10 +113,10 @@ all token counts are per rank. CLI options can select other counts within capaci
 | Case | Precision | EP | Default tokens/rank |
 |---|---|---|---|
 | `glm52` | FP8 channelwise | 8 | 32, 1024, 2048, 4096 |
-| `glm53_flash` | FP8 channelwise | 4 | 1024, 2048, 4096 |
+| `glm53_flash` | FP8 channelwise | 4 | 32, 64, 128, 1024, 2048, 4096 |
 | `qwen38_flash` | FP8 channelwise | 4 | 1024, 2048, 4096 |
 | `minimax_m3` (open-source model) | FP8 channelwise | 8 | 1024, 2048, 4096 |
-| `minimax_m3_blockwise` (next-generation model) | FP8 blockwise | 8, 16, 32, 64 | 64, 1024, 2048, 4096 |
+| `minimax_m3_blockwise` (next-generation model) | FP8 blockwise | 8, 16, 32, 64 | 64, 65, 66, 131, 132, 1024, 2048, 4096 |
 | `kimi_k3` | W4A16 | 8, 16 | 1024, 2048, 4096 |
 | `kimi_k3_decode` | W4A16 | 32 | 4, 8, 16, 32, 64, 128 |
 | `deepseek_v4_pro_w4a8` | W4A8 | 8 | 32, 1024, 2048, 4096 |
