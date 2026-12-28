@@ -72,9 +72,9 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
     const bool tail_safe = ((n & 1) != 0) || require_tail_safe;
     auto pick = [&](int bm, int bn, int bk, int wm, int wn, int s, bool np = true) {
         // Nonpersistent dense CTAs index only N. Keep any multi-row grid on the scheduler.
-        // AIU zero-pads the final BK64 load. Size the pipeline for all
+        // AIU zero-pads the final short-K load. Size the pipeline for all
         // issued tiles and keep the logical K and row strides at launch.
-        const int load_k = bk == 64 ? cf_ceil_div(k, bk) * bk : k;
+        const int load_k = k % 128 != 0 ? cf_ceil_div(k, bk) * bk : k;
         return make_fp8_cute_free_config(bm, bn, bk, wm, wn, s, m, n, load_k, 1, num_sms, physical_sms, np && m <= bm);
     };
 
@@ -87,8 +87,11 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         // Up to four BN64 CTAs per CU fit five stages. Include lighter
         // grids for partial BK64 loads, where the fallback wastes more work.
         if ((k % 64 || n > 2LL * 64 * physical_sms) && n <= 4LL * 64 * physical_sms) {
-            if (m > 64) return pick(cf_ceil_div(m, 32) * 32, 64, 64, 32, 32, 5);
-            return pick(cf_ceil_div(m, 16) * 16, 32, 64, m > 48 ? 32 : 16, 16, 5);
+            // Use three BK128 loads instead of five or six BK64 loads.
+            // The largest CTA needs 72 KiB, so three BN64 panels still fit.
+            const int bk = k % 64 && k > 4 * 64 && n <= 3LL * 64 * physical_sms ? 128 : 64;
+            if (m > 64) return pick(cf_ceil_div(m, 32) * 32, 64, bk, 32, 32, 5);
+            return pick(cf_ceil_div(m, 16) * 16, 32, bk, m > 48 ? 32 : 16, 16, 5);
         }
         if (k % 64 || m > 16 || k > 5 * 64) return std::nullopt;
         constexpr int stage_bytes = (16 + 32) * 64;

@@ -779,10 +779,13 @@ int fp8_cute_free_checks() {
         throw std::runtime_error("FP8 CuteFree BK64 residency mismatch");
     const auto partial = single_wave(33, 39 * 64, 4 * 64 + 16);
     if (!std::getenv("DG_INT8_ADAPTIVE") &&
-        (!partial || partial->block_k != 64 || partial->num_stages != 5 ||
+        (!partial || partial->block_k != 128 || partial->num_stages != 3 ||
+         single_wave(97, 3 * 39 * 64, 336).value().smem_bytes != 72 * 1024 ||
+         single_wave(97, 3 * 39 * 64 + 16, 336).value().block_k != 64 ||
+         single_wave(33, 39 * 64, 240).value().block_k != 64 ||
          single_wave(97, 4 * 39 * 64 + 16, 288) || single_wave(16, 4096, 288, true) ||
          single_wave(33, 39 * 64, 6 * 64 + 16)))
-        throw std::runtime_error("FP8 CuteFree partial BK64 mismatch");
+        throw std::runtime_error("FP8 CuteFree partial K tile mismatch");
     if (single_wave(16, 6144, 280) || single_wave(16, 4096, 448))
         throw std::runtime_error("FP8 CuteFree accepted unsupported BK64 tail");
     const auto odd_tall = single_wave(97, 4 * 39 * 64, 576);
