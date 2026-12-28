@@ -380,9 +380,14 @@ GroupedNoPad,data_type:bf16,groups:16,m:8,n:512,k:1024
 # --- GroupedNoPad / fp8 ---
 GroupedNoPad,data_type:fp8,groups:16,m:4096,n:4096,k:7168,distribution:gaussian
 GroupedNoPad,data_type:fp8,groups:16,m:4096,n:4096,k:7168,distribution:gaussian,quant_type:channel
+GroupedNoPad,data_type:fp8,groups:128,m:32768,n:768,k:384,distribution:uniform,quant_type:channel
+GroupedNoPad,data_type:fp8,groups:128,m:16512,n:512,k:512,distribution:gaussian,quant_type:channel
+GroupedNoPad,data_type:fp8,device:m890p,case:ppu15_resident_a
 
 # --- GroupedNoPad / int8 ---
 GroupedNoPad,data_type:int8,groups:32,m:4096,n:4096,k:7168,em:128,distribution:uniform
+GroupedNoPad,data_type:int8,groups:128,m:32768,n:768,k:384,distribution:uniform
+GroupedNoPad,data_type:int8,groups:128,m:16512,n:512,k:512,distribution:gaussian
 
 # --- GroupedNoPad / fp4 ---
 GroupedNoPad,data_type:fp4,groups:256,m:4096,n:512,k:4096,em:16,distribution:uniform

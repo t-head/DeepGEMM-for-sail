@@ -29,6 +29,7 @@ public:
         int shape_n, shape_k, num_groups;
         int block_m, block_n, block_k;
         int warp_m, warp_n, num_stages;
+        bool aligned_d;
         std::string type_info;
         std::string kernel_name;
     };
@@ -44,7 +45,7 @@ public:
         return std::make_tuple(
             i.type_info, i.shape_n, i.shape_k, i.num_groups,
             i.block_m, i.block_n, i.block_k, i.warp_m, i.warp_n, i.num_stages,
-            i.kernel_name);
+            i.aligned_d, i.kernel_name);
     }
 
     static std::string generate_impl(const Args& args) {
@@ -63,7 +64,7 @@ constexpr int kHwTotalVregPerCu   = {14};
 
 using ElementAB = {0};
 using KernelT = ppu15_resident_a::A8W8GroupedResidentAKernel<
-    ElementAB, {1}u, {2}u, {3}u, {4}u, {5}u, {6}u, {7}u, {8}u, {9}>;
+    ElementAB, {1}u, {2}u, {3}u, {4}u, {5}u, {6}u, {7}u, {8}u, {9}, {16}>;
 
 constexpr int kVregOverhead = 6;
 using GemmOcc = GemmOccModel<{4}, {5}, {6}, {7}, {8}, {6}, KernelT::SharedStorageSize,
@@ -90,7 +91,8 @@ __global__ void {10}(A8W8GroupedResidentAParams params) {{
                            i.warp_m, i.warp_n, i.num_stages,
                            i.kernel_name,
                            hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-                           sizeof(A8W8GroupedResidentAParams));
+                           sizeof(A8W8GroupedResidentAParams),
+                           i.aligned_d ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
@@ -216,11 +218,12 @@ inline bool try_launch_a8w8_grouped_resident_a(
         block_m_info.data_ptr<int32_t>(),
     };
 
+    const bool aligned_d = (reinterpret_cast<uintptr_t>(out.data_ptr()) % 4u) == 0u;
     A8W8GroupedResidentARuntime::Args args{
         .launch_info = {n, k, num_groups,
                         cfg.block_m, cfg.block_n, cfg.block_k,
                         cfg.warp_m, cfg.warp_n, cfg.num_stages,
-                        type_info, kernel_name},
+                        aligned_d, type_info, kernel_name},
         .launch_args = {get_grid_shape(num_sms), dim3(static_cast<unsigned int>(threads)), cfg.smem_bytes},
         .kernel_params = params,
     };
@@ -237,6 +240,9 @@ inline bool try_launch_a8w8_grouped_resident_a(
     if (deep_gemm::profiling_enabled()) {
         dg_prof_params.set_params(GemmType::MGroupedNoPad, false, profile_type, num_groups, m, n, k,
                                   expected_m, m_rows_tensor.data_ptr<int32_t>(), current_stream());
+        if (!is_int8) {
+            dg_prof_params.add_params("quant_type", "channel");
+        }
     }
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);

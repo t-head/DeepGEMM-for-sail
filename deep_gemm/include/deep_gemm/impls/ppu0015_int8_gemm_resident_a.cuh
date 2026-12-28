@@ -41,7 +41,8 @@ template <
     uint32_t BLOCK_K_,
     uint32_t WARP_M_,
     uint32_t WARP_N_,
-    int STAGES_>
+    int STAGES_,
+    bool ALIGNED_D_ = true>
 struct A8W8GroupedResidentAKernel {
     using ArchTag = cutlass::arch::PPU0015;
     using ElementA = ElementAB_;
@@ -360,7 +361,7 @@ public:
             auto output_packed = thr_mma.partition_C(out_tiles_packed(_, _, m_coord, n_start, 0));
 
             ElementD* dst_tile_dyn = dst_m_base + int64_t(n_start) * CTA_N;
-            const bool is_full_m_chunk = (m_max_coord >= CTA_M) && (ldd == int64_t(N));
+            const bool is_full_m_chunk = ALIGNED_D_ && (m_max_coord >= CTA_M) && (ldd == int64_t(N));
 
             auto store_one_row = [&](auto is_full_m, auto mm_idx, auto half_idx) {
                 constexpr bool kFullM = decltype(is_full_m)::value;
@@ -395,8 +396,14 @@ public:
                             const float a0 = static_cast<float>(mma_acc(make_coord(_0{}, Int<half>{}, v2), Int<mm>{}, Int<mn>{}));
                             const float a1 = static_cast<float>(mma_acc(make_coord(_1{}, Int<half>{}, v2), Int<mm>{}, Int<mn>{}));
                             const uint32_t col = get<1>(tCcD_epi(make_coord(_0{}, _0{}, v2), _0{}, Int<mn>{}));
-                            *reinterpret_cast<uint32_t*>(dst_row + col) =
-                                deep_gemm::tix::cvt_rte_bf16x2_f32((a1 * sa) * sb_reg[mn][v2].y, (a0 * sa) * sb_reg[mn][v2].x);
+                            const uint32_t pk = deep_gemm::tix::cvt_rte_bf16x2_f32((a1 * sa) * sb_reg[mn][v2].y, (a0 * sa) * sb_reg[mn][v2].x);
+                            ElementD* dst_p = dst_row + col;
+                            if constexpr (ALIGNED_D_) {
+                                *reinterpret_cast<uint32_t*>(dst_p) = pk;
+                            } else {
+                                *reinterpret_cast<uint16_t*>(dst_p) = static_cast<uint16_t>(pk & 0xffffu);
+                                *reinterpret_cast<uint16_t*>(dst_p + 1) = static_cast<uint16_t>(pk >> 16);
+                            }
                         }
                     });
                 }
