@@ -735,6 +735,11 @@ deep_gemm.mega_moe_pre_dispatch(
 deep_gemm.fp4_fp4_mega_moe(output, l1_weights, l2_weights, buffer)
 ```
 
+On M890P, W4A4 MegaMoE automatically selects a fused decode kernel or the
+two-stage path based on the workload and available resources. Leave
+`DG_MEGAMOE_FP4_DECODE` unset or set it to `1` for automatic selection.
+Set it to `0` before graph capture to force the two-stage path.
+
 For UltraEP, pass `l1_weights_replicas` and `l2_weights_replicas` together.
 
 See [test_mega_moe.py](tests/test_mega_moe.py) for a complete example.

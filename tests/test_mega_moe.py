@@ -1201,7 +1201,8 @@ def test_fp4_mega_moe_decode_graph(model, mega_moe_group, monkeypatch):
                 expected[label] = forward().clone()
             inputs["restored"], expected["restored"] = original, expected["original"]
 
-            monkeypatch.setenv("DG_MEGAMOE_FP4_DECODE", "1")
+            # Exercise automatic selection with no user override.
+            monkeypatch.delenv("DG_MEGAMOE_FP4_DECODE")
             _compile_kernels(forward)
             prepare(original)
             graph, result = _capture_pipeline(forward)

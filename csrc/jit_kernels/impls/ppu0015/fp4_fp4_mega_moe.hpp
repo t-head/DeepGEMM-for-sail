@@ -441,7 +441,7 @@ static void ppu0015_fp4_fp4_mega_moe(
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const int sms = device_runtime->get_num_sms();
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
-    const bool allow_decode = get_env<int>("DG_MEGAMOE_FP4_DECODE", 0) && !split_sync && fast_math &&
+    const bool allow_decode = get_env<int>("DG_MEGAMOE_FP4_DECODE", 1) && !split_sync && fast_math &&
         !l1_replicas.weights && !l2_replicas.weights && is_bf16x8_aligned(y.data_ptr()) &&
         num_max_tokens_per_rank >= layout::kTokenAlignment &&
         int64_t(num_topk) * num_max_tokens_per_rank * hidden <= UINT32_MAX;
