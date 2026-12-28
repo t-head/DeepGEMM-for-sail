@@ -331,33 +331,33 @@ accumulate the dot product in FP32. Place every tensor and expert buffer on
 the same device. Use a positive expert count `G` and positive feature widths
 `M` and `N`.
 
-| Output mode | Arguments | Result for expert `g` | Empty expert |
-| --- | --- | --- | --- |
-| Packed FP32 | FP32 `d` and required FP32 `c` | `d[g] = c[g] + update` | Copies `c[g]` into `d[g]` or preserves it in place |
-| BF16 overwrite | BF16 `d`, omit `c` or pass `c=None` | `d[g] = update.to(torch.bfloat16)` | Writes zeros |
-| BF16 accumulation | BF16 `d`, BF16 `c` | `d[g] = c[g] + update.bfloat16()` | Copies or preserves `c[g]` |
-| Separate FP32 overwrite | FP32 descriptor `d`, `d_ptrs`, `overwrite=True`, omit `c` | Writes the FP32 update directly | Writes zeros |
-| Separate FP32 buffers | FP32 descriptor `d`, keyword-only `d_ptrs`, `c=None` | `grad[g] += update` at the address in `d_ptrs[g]` | Preserves the existing gradient |
+The existing `k_grouped_bf16_gemm_tn_nopad(a, b, d, grouped_layout, c)`
+requires FP32 C and D. It computes `d[g] = c[g] + update`. Use the following
+weight-gradient APIs to choose a destination layout and write mode explicitly.
 
-The destination or descriptor `d` has shape `[G, M, N]` and must not be a
-lazy negative view. For packed FP32 and BF16 output, keep `d` contiguous
-and disjoint from both inputs and the expert ends.
+| Function | Destination | Required keyword |
+| --- | --- | --- |
+| `k_grouped_bf16_wgrad_nopad` | Contiguous `d [G, M, N]` | `accumulate` |
+| `k_grouped_bf16_wgrad_indirect_nopad` | Each address in `d_ptrs` with a shape and dtype descriptor | `accumulate` |
 
-- **Packed FP32** requires `M` and `N` divisible by 8. The contiguous FP32
-  addend `c` must have the same shape as `d`. The two tensors may alias
-  exactly or be disjoint. Pass the same tensor twice to accumulate in place.
-- **BF16 output** and **separate FP32 buffers** require `M` and `N`
-  divisible by 64 and `G * M * N <= 2**31 - 1`. BF16 output also requires
-  a 16-byte-aligned destination. Pass a contiguous BF16 `c` matching `d` in
-  shape and device with an 8-byte-aligned base to add the rounded update. Use `c=d` for in-place addition
-  or disjoint storage for a separate result.
+For both BF16 and FP32, `accumulate=False` overwrites the gradient and zeros
+empty experts. `accumulate=True` adds to the previous gradient and preserves
+empty experts. Only the packed API accepts an optional separate `c` when
+accumulating. Empty experts copy that source. BF16 rounds the update to BF16
+before adding. Packed output must be contiguous and disjoint from operands and
+expert ends. C may alias D exactly or be disjoint and must match its shape,
+device and dtype. Avoid lazy negative destinations.
+
+Packed FP32 accumulation supports feature widths divisible by 8. Other modes
+require multiples of 64 and `G * M * N <= 2**31 - 1`. Align packed overwrite
+and BF16 destinations to 16 bytes and separate BF16 addends to 8 bytes.
 
 ```python
-wgrad = deep_gemm.k_grouped_bf16_gemm_tn_nopad
+wgrad = deep_gemm.k_grouped_bf16_wgrad_nopad
 ends = counts.cumsum(0, dtype=torch.int32)
-wgrad(dy, x, main_grad, ends, main_grad)  # Add to packed FP32 gradients.
-wgrad(dy, x, bf16_out, ends)              # Overwrite a BF16 output.
-wgrad(dy, x, bf16_out, ends, c=bf16_out)  # Add the next BF16 update in place.
+wgrad(dy, x, main_grad, ends, accumulate=False)  # First microbatch
+wgrad(next_dy, next_x, main_grad, next_ends, accumulate=True)
+wgrad(dy, x, out, ends, accumulate=True, c=source)  # Read a separate addend
 ```
 
 Profiling records use `output_mode:overwrite`, `output_mode:alias` or
@@ -365,33 +365,21 @@ Profiling records use `output_mode:overwrite`, `output_mode:alias` or
 Indirect records retain the operator name and set `replayable:0` because
 the dump cannot recreate device addresses.
 
-**Separate BF16 buffers.** Pass a BF16 shape descriptor `d` and a device
-`int64` vector `d_ptrs` of addresses for disjoint, 16-byte-aligned, contiguous
-BF16 expert gradients. Pass `c=d` to add in place or omit `c` to overwrite.
-The descriptor supplies only the shape, device and dtype. Empty experts
-preserve their gradients on addition and receive zeros on overwrite.
-Keep buffers and the address table alive through all launches and graph replays.
-
-**Separate FP32 buffers.** Supply one contiguous row-major
-FP32 tensor `[M, N]` per expert. Each buffer must be 128-byte aligned and
-disjoint from all other buffers, the operands, the expert ends, and the
-pointer table. Here `d` supplies the shape `[G, M, N]` and FP32 dtype.
-An expanded view of the first gradient suffices. The kernel reads and
-updates the destinations listed in `d_ptrs` directly by default. Pass
-`overwrite=True` for a fresh FP32 gradient without reading previous values.
-On PPU1.5, this mode passes the expert's address to the existing K-grouped
-epilogue. The same epilogue header houses the staged stores for accumulation.
-FP32 accumulation still stages the previous gradient in shared
-memory, and BF16 uses packed vector stores.
-
-This flag is specific to separate FP32 outputs. For BF16 use the existing
-`c` argument as described above.
+**Separate expert buffers.** The descriptor supplies only shape, device and
+dtype. Each expert buffer must be contiguous, row-major and disjoint from the
+others, the inputs, the expert ends and the address table. Align BF16 buffers
+to 16 bytes and FP32 buffers to 128 bytes. Direct FP32 overwrite uses the
+existing K-grouped epilogue. FP32 accumulation stages the old gradient in
+shared memory. BF16 uses packed vector stores.
 
 On PPU1.5, tall FC2 gradients with separate FP32 buffers can use the same
 wide output tile as packed accumulation. For a 640-column projection the
 device checks the last expert end against the live-row threshold. Two
 launches are recorded, but only one runs the reduction. Changing expert ends
 during graph replay requires no host read or synchronization.
+For ACU, run the single-launch 256 × 256 BF16 and dual-launch 2560 × 640
+FP32 check-in cases with accuracy disabled. The reported time and cycle
+count include both launches in the second case, even when one exits early.
 
 ```python
 # main_grads holds one FP32 gradient tensor per expert in routing order.
@@ -399,9 +387,10 @@ descriptor = main_grads[0].expand(len(main_grads), dy.shape[1], x.shape[1])
 d_ptrs = torch.tensor([grad.data_ptr() for grad in main_grads],
                       dtype=torch.int64, device=dy.device)
 # Replace stale values, including gradients for experts with no tokens.
-wgrad(dy, x, descriptor, ends, d_ptrs=d_ptrs, overwrite=True)
+indirect = deep_gemm.k_grouped_bf16_wgrad_indirect_nopad
+indirect(dy, x, descriptor, ends, d_ptrs=d_ptrs, accumulate=False)
 # Add the following microbatch to the same FP32 expert gradients.
-wgrad(next_dy, next_x, descriptor, next_ends, d_ptrs=d_ptrs)
+indirect(next_dy, next_x, descriptor, next_ends, d_ptrs=d_ptrs, accumulate=True)
 ```
 
 The binding checks that `d_ptrs` is a contiguous device int64 vector of

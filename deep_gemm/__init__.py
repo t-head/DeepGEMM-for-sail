@@ -60,6 +60,8 @@ from ._C import (
     gemm_fp32_fp32_fp32_nt,
     k_grouped_bf16_gemm_tn_contiguous,
     k_grouped_bf16_gemm_tn_nopad,
+    k_grouped_bf16_wgrad_nopad,
+    k_grouped_bf16_wgrad_indirect_nopad,
     m_grouped_bf16_gemm_nt_contiguous,
     m_grouped_bf16_gemm_nt_masked,
     m_grouped_bf16_gemm_nt_nopad,

@@ -22,7 +22,7 @@
 
 namespace deep_gemm {
 
-enum class KGroupedNopadMode { DefaultFP32, BF16Overwrite, BF16Accumulate, PackedFP32, IndirectFP32, IndirectFP32Overwrite,
+enum class KGroupedNopadMode { DefaultFP32, PackedFP32Overwrite, BF16Overwrite, BF16Accumulate, PackedFP32, IndirectFP32, IndirectFP32Overwrite,
                                IndirectBF16Overwrite, IndirectBF16Accumulate };
 
 static bool is_indirect_wgrad(KGroupedNopadMode mode) {
@@ -31,7 +31,7 @@ static bool is_indirect_wgrad(KGroupedNopadMode mode) {
 }
 
 static bool is_fp32_wgrad(KGroupedNopadMode mode) {
-    return mode == KGroupedNopadMode::PackedFP32 || mode == KGroupedNopadMode::IndirectFP32 || mode == KGroupedNopadMode::IndirectFP32Overwrite ||
+    return mode == KGroupedNopadMode::PackedFP32Overwrite || mode == KGroupedNopadMode::PackedFP32 || mode == KGroupedNopadMode::IndirectFP32 || mode == KGroupedNopadMode::IndirectFP32Overwrite ||
            mode == KGroupedNopadMode::DefaultFP32;
 }
 
@@ -92,7 +92,7 @@ __global__ void {}(const deep_gemm::KGroupedNopadGemmArgs args) {{
                 is_indirect_wgrad(l.mode) ? "true" : "false",
                 static_cast<int>(l.rows), l.mode == KGroupedNopadMode::BF16Accumulate ||
                     l.mode == KGroupedNopadMode::IndirectBF16Accumulate ? "true" : "false",
-                l.mode == KGroupedNopadMode::IndirectFP32Overwrite ? "true" : "false",
+                l.mode == KGroupedNopadMode::PackedFP32Overwrite || l.mode == KGroupedNopadMode::IndirectFP32Overwrite ? "true" : "false",
                 l.ctas_per_cu, kWgradKernelName, l.shape_m, l.shape_n, l.num_groups,
                 l.block_m, l.block_n, l.block_k, l.num_stages);
         }
@@ -160,7 +160,8 @@ static void launch_profiled_k_grouped_nopad(const std::shared_ptr<KernelRuntime>
     const auto& info = args.launch_info;
     if (profiling_enabled()) {
         const bool indirect = is_indirect_wgrad(info.mode);
-        const bool overwrite = info.mode == KGroupedNopadMode::IndirectFP32Overwrite ||
+        const bool overwrite = info.mode == KGroupedNopadMode::PackedFP32Overwrite ||
+                               info.mode == KGroupedNopadMode::IndirectFP32Overwrite ||
                                info.mode == KGroupedNopadMode::IndirectBF16Overwrite ||
                                info.mode == KGroupedNopadMode::BF16Overwrite;
         const auto& params = args.kernel_params;

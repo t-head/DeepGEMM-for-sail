@@ -58,7 +58,7 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
-- **M890 compact wgrad** adds BF16 overwrite and direct FP32 accumulation into separate expert gradients via `d_ptrs` to `k_grouped_bf16_gemm_tn_nopad`. Both modes require feature widths divisible by 64. The shared no-pad K-grouped scheduler handles runtime expert counts and visits empty experts so overwrite clears stale gradients.
+- **M890 compact wgrad** adds `k_grouped_bf16_wgrad_nopad` for packed gradients and `k_grouped_bf16_wgrad_indirect_nopad` for expert addresses. Both require explicit `accumulate=True` or `False` for BF16 and FP32. The original FP32 GEMM still requires C.
 
 - **DeepSeek V4.1-Flash projections on M890**
 
