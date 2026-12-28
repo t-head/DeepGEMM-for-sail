@@ -558,14 +558,15 @@ struct CollectiveMmaScaleFp4
         constexpr int bn = size<1>(TileShape{}), bk = size<2>(TileShape{});
         static_assert(bk == 64);
         auto* dst = raw_pointer_cast(tBsB(_,_,_,k_pipe_write).data());
+        asm volatile(
 #if DG_MEGAMOE_DECODE_GROUP_M > 1
-        asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b8 "
+            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b8 "
 #else
-        asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b8 "
+            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b8 "
 #endif
-                     "[%0], [%1], {%2,%3,%4}, {%5,%3,%4}, {%6,%7}, {%8,%9,%9}, %4;"
-                     :: "r"(dst), "l"(weight_tile), "r"(K), "r"(bn), "r"(1), "r"(bk),
-                        "l"(uint64_t(K)), "l"(uint64_t(K) * bn), "r"(k_idx * bk), "r"(0));
+            "[%0], [%1], {%2,%3,%4}, {%5,%3,%4}, {%6,%7}, {%8,%9,%9}, %4;"
+            :: "r"(dst), "l"(weight_tile), "r"(K), "r"(bn), "r"(1), "r"(bk),
+               "l"(uint64_t(K)), "l"(uint64_t(K) * bn), "r"(k_idx * bk), "r"(0));
       }
       if (warp_idx == 0)
         copy(gmem_tiled_copy_A, tAgA(_,_,_,k_idx), tAsA(_,_,_,k_pipe_write));
@@ -583,16 +584,17 @@ struct CollectiveMmaScaleFp4
 #if defined(DG_MEGAMOE_FP4_DECODE)
         // Fetch all 64-column panels for one K tile in one AIU operation.
         auto* dst = storage.smem_sfb.data() + k_pipe_write * SfbColumns * BlockKSF;
+        asm volatile(
 #if DG_MEGAMOE_DECODE_GROUP_M > 1
-        asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b16 "
+            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b16 "
 #else
-        asm volatile("ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.padz.linear.b16 "
+            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.padz.linear.b16 "
 #endif
-                     "[%0], [%1], {%2,%3,%4}, {%2,%5,%6}, {%7,%8}, {%9,%10,%11}, %9;"
-                     :: "r"(dst), "l"(params_.ptr_scale_B), "r"(SfbPanelColumns), "r"(N / SfbPanelColumns),
-                        "r"(K / deep_gemm::kFp4PackedBytesPerScale), "r"(SfbPanels), "r"(BlockKSF),
-                        "l"(uint64_t(SfbPanelColumns) * sizeof(ElementSFB)), "l"(uint64_t(N) * sizeof(ElementSFB)),
-                        "r"(0), "r"(weight_sf_panel), "r"(k_idx * BlockKSF) : "memory");
+            "[%0], [%1], {%2,%3,%4}, {%2,%5,%6}, {%7,%8}, {%9,%10,%11}, %9;"
+            :: "r"(dst), "l"(params_.ptr_scale_B), "r"(SfbPanelColumns), "r"(N / SfbPanelColumns),
+               "r"(K / deep_gemm::kFp4PackedBytesPerScale), "r"(SfbPanels), "r"(BlockKSF),
+               "l"(uint64_t(SfbPanelColumns) * sizeof(ElementSFB)), "l"(uint64_t(N) * sizeof(ElementSFB)),
+               "r"(0), "r"(weight_sf_panel), "r"(k_idx * BlockKSF) : "memory");
 #else
         copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_idx), tSFBsSFB(_,_,_,k_pipe_write));
 #endif
