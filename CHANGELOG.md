@@ -58,7 +58,7 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
-- **M890 compact wgrad** adds `k_grouped_bf16_wgrad_nopad` for packed gradients and `k_grouped_bf16_wgrad_indirect_nopad` for expert addresses. Both require explicit `accumulate=True` or `False` for BF16 and FP32. The original FP32 GEMM still requires C.
+- **M890 compact wgrad** adds `k_grouped_bf16_wgrad_nopad` for packed gradients and `k_grouped_bf16_wgrad_indirect_nopad` for expert addresses. For BF16 and FP32, omit the source to overwrite or pass `c=d` or `c_ptrs=d_ptrs` to add in place. The original FP32 GEMM still requires C.
 
 - **DeepSeek V4.1-Flash projections on M890**
 

@@ -1164,18 +1164,17 @@ static void k_grouped_bf16_gemm_tn_nopad(
 
 static void k_grouped_bf16_wgrad_nopad(
     const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
-    const torch::Tensor& grouped_layout, bool accumulate, const std::optional<torch::Tensor>& c) {
-    TORCH_CHECK(accumulate || !c, "overwrite does not accept a source tensor");
-    if (accumulate && !c)
-        grouped_bf16_wgrad_impl(a, b, d, grouped_layout, d, std::nullopt, false);
-    else
-        grouped_bf16_wgrad_impl(a, b, d, grouped_layout, c, std::nullopt, !accumulate);
+    const torch::Tensor& grouped_layout, const std::optional<torch::Tensor>& c) {
+    grouped_bf16_wgrad_impl(a, b, d, grouped_layout, c, std::nullopt, !c);
 }
 
 static void k_grouped_bf16_wgrad_indirect_nopad(
     const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& descriptor,
-    const torch::Tensor& grouped_layout, const torch::Tensor& d_ptrs, bool accumulate) {
-    grouped_bf16_wgrad_impl(a, b, descriptor, grouped_layout, std::nullopt, d_ptrs, !accumulate);
+    const torch::Tensor& grouped_layout, const torch::Tensor& d_ptrs,
+    const std::optional<torch::Tensor>& c_ptrs) {
+    TORCH_CHECK(!c_ptrs || c_ptrs->is_same(d_ptrs),
+                "indirect wgrad only supports c_ptrs=None or c_ptrs=d_ptrs");
+    grouped_bf16_wgrad_impl(a, b, descriptor, grouped_layout, std::nullopt, d_ptrs, !c_ptrs);
 }
 
 void m_grouped_bf16_gemm_nt_contiguous(const torch::Tensor& lhs, const torch::Tensor& rhs,
@@ -2278,12 +2277,12 @@ static void register_apis(pybind11::module_& m) {
           "C may alias D exactly; empty groups preserve or copy C.");
     m.def("k_grouped_bf16_wgrad_nopad", &k_grouped_bf16_wgrad_nopad,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("grouped_layout"),
-          py::kw_only(), py::arg("accumulate"), py::arg("c") = std::nullopt,
-          "Write packed BF16 or FP32 gradients. accumulate=True adds C (defaults to D).");
+          py::arg("c") = std::nullopt,
+          "Overwrite packed BF16 or FP32 gradients when C is omitted. Pass C=D to add in place or a separate C to add out of place.");
     m.def("k_grouped_bf16_wgrad_indirect_nopad", &k_grouped_bf16_wgrad_indirect_nopad,
           py::arg("a"), py::arg("b"), py::arg("descriptor"), py::arg("grouped_layout"),
-          py::kw_only(), py::arg("d_ptrs"), py::arg("accumulate"),
-          "Write per-expert BF16 or FP32 gradients through device addresses. Only descriptor metadata is used.");
+          py::kw_only(), py::arg("d_ptrs"), py::arg("c_ptrs") = std::nullopt,
+          "Overwrite expert gradients by default. Pass c_ptrs=d_ptrs to add in place. Only descriptor metadata is used.");
     m.def("m_grouped_bf16_gemm_nt_contiguous", &m_grouped_bf16_gemm_nt_contiguous, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("m_indices"), py::arg("compiled_dims") = "nk",
           py::arg("use_psum_layout") = false, py::arg("ensure_zero_padding") = true,

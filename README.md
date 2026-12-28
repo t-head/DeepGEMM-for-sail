@@ -333,17 +333,19 @@ the same device. Use a positive expert count `G` and positive feature widths
 
 The existing `k_grouped_bf16_gemm_tn_nopad(a, b, d, grouped_layout, c)`
 requires FP32 C and D. It computes `d[g] = c[g] + update`. Use the following
-weight-gradient APIs to choose a destination layout and write mode explicitly.
+weight-gradient APIs for BF16 or FP32 gradients:
 
-| Function | Destination | Required keyword |
-| --- | --- | --- |
-| `k_grouped_bf16_wgrad_nopad` | Contiguous `d [G, M, N]` | `accumulate` |
-| `k_grouped_bf16_wgrad_indirect_nopad` | Each address in `d_ptrs` with a shape and dtype descriptor | `accumulate` |
+| Function | Overwrite | Add in place | Add from a separate source |
+| --- | --- | --- | --- |
+| `k_grouped_bf16_wgrad_nopad` | Omit `c` | `c=d` | `c=source` |
+| `k_grouped_bf16_wgrad_indirect_nopad` | Omit `c_ptrs` | `c_ptrs=d_ptrs` | Unsupported |
 
-For both BF16 and FP32, `accumulate=False` overwrites the gradient and zeros
-empty experts. `accumulate=True` adds to the previous gradient and preserves
-empty experts. Only the packed API accepts an optional separate `c` when
-accumulating. Empty experts copy that source. BF16 rounds the update to BF16
+Omitting the source or passing `None` overwrites the gradient, including
+zeroing empty experts. To preserve previous microbatches, pass the destination
+as the source. For indirect addition, reuse the same pointer-table tensor.
+A different table is rejected without reading addresses back to the host.
+Packed output can also read a separate source, which is copied for empty
+experts. BF16 rounds the update to BF16
 before adding. Packed output must be contiguous and disjoint from operands and
 expert ends. C may alias D exactly or be disjoint and must match its shape,
 device and dtype. Avoid lazy negative destinations.
@@ -355,9 +357,9 @@ and BF16 destinations to 16 bytes and separate BF16 addends to 8 bytes.
 ```python
 wgrad = deep_gemm.k_grouped_bf16_wgrad_nopad
 ends = counts.cumsum(0, dtype=torch.int32)
-wgrad(dy, x, main_grad, ends, accumulate=False)  # First microbatch
-wgrad(next_dy, next_x, main_grad, next_ends, accumulate=True)
-wgrad(dy, x, out, ends, accumulate=True, c=source)  # Read a separate addend
+wgrad(dy, x, main_grad, ends)  # First microbatch
+wgrad(next_dy, next_x, main_grad, next_ends, c=main_grad)
+wgrad(dy, x, out, ends, c=source)  # Read a separate addend
 ```
 
 Profiling records use `output_mode:overwrite`, `output_mode:alias` or
@@ -388,9 +390,9 @@ d_ptrs = torch.tensor([grad.data_ptr() for grad in main_grads],
                       dtype=torch.int64, device=dy.device)
 # Replace stale values, including gradients for experts with no tokens.
 indirect = deep_gemm.k_grouped_bf16_wgrad_indirect_nopad
-indirect(dy, x, descriptor, ends, d_ptrs=d_ptrs, accumulate=False)
+indirect(dy, x, descriptor, ends, d_ptrs=d_ptrs)
 # Add the following microbatch to the same FP32 expert gradients.
-indirect(next_dy, next_x, descriptor, next_ends, d_ptrs=d_ptrs, accumulate=True)
+indirect(next_dy, next_x, descriptor, next_ends, d_ptrs=d_ptrs, c_ptrs=d_ptrs)
 ```
 
 The binding checks that `d_ptrs` is a contiguous device int64 vector of

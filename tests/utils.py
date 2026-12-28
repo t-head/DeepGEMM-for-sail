@@ -2199,7 +2199,7 @@ def _check_k_grouped_nopad_graph(groups, m, n, capacity, seed, *, bf16_output=Fa
 
     def nopad():
         if bf16_output:
-            deep_gemm.k_grouped_bf16_wgrad_nopad(a, b, d, ends, accumulate=False)
+            deep_gemm.k_grouped_bf16_wgrad_nopad(a, b, d, ends)
         else:
             deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, d, ends, d)
 
@@ -2290,26 +2290,26 @@ def _check_wgrad_bf16_accumulation():
     update = torch.empty((len(counts), 128, 64), device="cuda", dtype=torch.bfloat16)
     wgrad = deep_gemm.k_grouped_bf16_wgrad_nopad
     indirect = deep_gemm.k_grouped_bf16_wgrad_indirect_nopad
-    wgrad(a, b, update, ends, accumulate=False)
+    wgrad(a, b, update, ends)
     source = torch.randn_like(update)
     out = torch.empty_like(update)
-    wgrad(a, b, out, ends, accumulate=True, c=source)
+    wgrad(a, b, out, ends, c=source)
     expected = source + update
     assert torch.equal(out, expected)
-    wgrad(a, b, out, ends, accumulate=True, c=out)
+    wgrad(a, b, out, ends, c=out)
     assert torch.equal(out, expected + update)
     experts = [value.clone() for value in source.unbind()]
     addresses = torch.tensor([value.data_ptr() for value in experts], dtype=torch.int64, device=a.device)
     descriptor = experts[0].expand_as(out)
-    indirect(a, b, descriptor, ends, d_ptrs=addresses, accumulate=True)
+    indirect(a, b, descriptor, ends, d_ptrs=addresses, c_ptrs=addresses)
     assert torch.equal(torch.stack(experts), expected)
-    indirect(a, b, descriptor, ends, d_ptrs=addresses, accumulate=False)
+    indirect(a, b, descriptor, ends, d_ptrs=addresses)
     assert torch.equal(torch.stack(experts), update)
     _expect_wgrad_error(
-        lambda: wgrad(a, b, out, ends, accumulate=False, c=source),
-        "overwrite does not accept a source",
+        lambda: indirect(a, b, descriptor, ends, d_ptrs=addresses, c_ptrs=addresses.clone()),
+        "only supports c_ptrs=None or c_ptrs=d_ptrs",
     )
-    wgrad(a[:0], b[:0], out, ends.zero_(), accumulate=True, c=source)
+    wgrad(a[:0], b[:0], out, ends.zero_(), c=source)
     assert torch.equal(out, source)
 
 
@@ -2319,24 +2319,27 @@ def _check_wgrad_invalid_output_modes():
     c = torch.full((3, 64, 64), 2.0, device="cuda", dtype=torch.float32)
     out = torch.empty_like(c)
     _expect_wgrad_error(
-        lambda: deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out.bfloat16(), ends, accumulate=True, c=c),
+        lambda: deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out.bfloat16(), ends, c=c),
         "requires matching contiguous BF16 c",
     )
-    for call in (lambda: deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, a, out, ends),
-                 lambda: deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out, ends),
-                 lambda: deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(a, a, out, ends, d_ptrs=ends.long())):
-        try:
-            call()
-        except TypeError:
-            continue
-        raise AssertionError("missing required c or accumulate argument")
+    try:
+        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, a, out, ends)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("original GEMM requires C")
     _expect_wgrad_error(lambda: deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, a, out.bfloat16(), ends, c),
                         "requires FP32 c and d")
     out.fill_(float("nan"))
-    deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out, ends, accumulate=False)
+    deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out, ends)
     assert torch.equal(out, torch.tensor([3, 0, 2], device=a.device).view(3, 1, 1).expand_as(out))
-    deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out, ends, accumulate=True)
+    deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out, ends, c=out)
     assert torch.equal(out, torch.tensor([6, 0, 4], device=a.device).view(3, 1, 1).expand_as(out))
+    deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out, ends, c=None)
+    assert torch.equal(out, torch.tensor([3, 0, 2], device=a.device).view(3, 1, 1).expand_as(out))
+    deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out, ends, c)
+    assert torch.equal(out, torch.tensor([5, 2, 4], device=a.device).view(3, 1, 1).expand_as(out))
+    assert (c == 2).all()
 
 
 def _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n):
@@ -2359,7 +2362,7 @@ def _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n):
 
     packed = torch.stack(outputs)
     for _ in range(2):
-        deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(a, b, descriptor, ends, d_ptrs=ptrs, accumulate=True)
+        deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(a, b, descriptor, ends, d_ptrs=ptrs, c_ptrs=ptrs)
         deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, packed, ends, packed)
     torch.testing.assert_close(torch.stack(outputs), packed, rtol=0, atol=0)
     for expert, (output, ref, item) in enumerate(zip(outputs, references, storage, strict=True)):
@@ -2368,11 +2371,11 @@ def _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n):
         assert bool((item[-32:] == 10.25 + expert).all())
     for output in outputs:
         output.fill_(float("nan"))
-    deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(a, b, descriptor, ends, d_ptrs=ptrs, accumulate=False)
+    deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(a, b, descriptor, ends, d_ptrs=ptrs)
     updates = torch.stack([left.float().T @ right.float()
                            for left, right in zip(a.split(counts), b.split(counts), strict=True)])
     torch.testing.assert_close(torch.stack(outputs), updates, rtol=0, atol=0)
-    deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(a, b, descriptor, ends, d_ptrs=ptrs, accumulate=True)
+    deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(a, b, descriptor, ends, d_ptrs=ptrs, c_ptrs=ptrs)
     torch.testing.assert_close(torch.stack(outputs), updates * 2, rtol=0, atol=0)
 
 
@@ -2382,11 +2385,11 @@ def _check_wgrad_fp32_pointer_table_graph_with_changing_expert_ends():
     outputs = [torch.full((64, 64), 0.25, device="cuda", dtype=torch.float32) for _ in range(3)]
     descriptor = outputs[0].expand(3, 64, 64)
     ptrs = torch.tensor([item.data_ptr() for item in outputs], device="cuda", dtype=torch.int64)
-    deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs, accumulate=True)
+    deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs, c_ptrs=ptrs)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs, accumulate=True)
+        deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs, c_ptrs=ptrs)
     for output in outputs:
         output.fill_(0.25)
     for counts in ([0, 129, 0], [65, 0, 64]):
@@ -2403,11 +2406,11 @@ def _check_wgrad_invalid_fp32_pointer_table():
     ends = _wgrad_expert_ends([32, 32])
     ptrs = torch.empty((2,), device="cuda", dtype=torch.int32)
     _expect_wgrad_error(
-        lambda: deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs, accumulate=True),
+        lambda: deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs, c_ptrs=ptrs),
         "device int64 vector",
     )
     _expect_wgrad_error(
-        lambda: deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs.long()[:1], accumulate=True),
+        lambda: deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs.long()[:1]),
         "one pointer per group",
     )
 
@@ -2431,14 +2434,15 @@ def _check_wgrad_fp32_tall_projection_accumulation(indirect):
         # Reversing the pointer order catches kernels that assume a packed destination.
         addresses = [item.data_ptr() for item in reversed(out.unbind(0))]
         kwargs = dict(d_ptrs=torch.tensor(addresses, device=a.device, dtype=torch.int64))
+        kwargs["c_ptrs"] = kwargs["d_ptrs"]
         initial = initial.flip(0)
     else:
-        kwargs = {}
+        kwargs = dict(c=out)
 
     wgrad = deep_gemm.k_grouped_bf16_wgrad_indirect_nopad if indirect else deep_gemm.k_grouped_bf16_wgrad_nopad
 
     def update(left, right):
-        wgrad(left, right, out, ends, accumulate=True, **kwargs)
+        wgrad(left, right, out, ends, **kwargs)
 
     # Both views share the same addresses and device ends. Spare rows cross the
     # dispatch threshold while valid work and initial gradients stay fixed.
@@ -2457,7 +2461,11 @@ def _check_wgrad_fp32_tall_projection_accumulation(indirect):
     tokens = torch.tensor(counts, device=a.device, dtype=torch.float32).view(-1, 1, 1)
     for add in (False, True):
         bf16.fill_(1)
-        wgrad(a, b, bf16, ends, accumulate=add, **destinations)
+        if indirect:
+            destinations["c_ptrs"] = destinations["d_ptrs"] if add else None
+        else:
+            destinations["c"] = bf16 if add else None
+        wgrad(a, b, bf16, ends, **destinations)
         result = bf16.flip(0) if indirect else bf16
         torch.testing.assert_close(result, (tokens + int(add)).expand_as(result).bfloat16(), rtol=0, atol=0)
 
@@ -2497,8 +2505,8 @@ ends = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
 out = x.new_ones((2, 64, 64))
 ptrs = torch.tensor([t.data_ptr() for t in out], device=x.device, dtype=torch.int64)
 for source in (None, out, out.clone()):
-    deep_gemm.k_grouped_bf16_wgrad_nopad(x, x, out, ends, accumulate=source is not None, c=source)
-deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, out, ends, d_ptrs=ptrs, accumulate=True)
+    deep_gemm.k_grouped_bf16_wgrad_nopad(x, x, out, ends, c=source)
+deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, out, ends, d_ptrs=ptrs, c_ptrs=ptrs)
 torch.cuda.synchronize()
 """
     env = dict(os.environ, PPU_LIB_SHOW_PARAMS="1", PPU_LIB_DUMP_DEVICE="-1")
@@ -2732,7 +2740,7 @@ def _test_k_grouped_bf16(args, *, nopad):
         source = out if mode == "alias" else initial
 
         def launch_wgrad():
-            deep_gemm.k_grouped_bf16_wgrad_nopad(a, b, out, ends, accumulate=mode != "overwrite", c=source)
+            deep_gemm.k_grouped_bf16_wgrad_nopad(a, b, out, ends, c=source)
 
         launch_wgrad()
         if _acc_check:
