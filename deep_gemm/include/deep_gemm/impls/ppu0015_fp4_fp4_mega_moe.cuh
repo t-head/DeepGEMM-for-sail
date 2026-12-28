@@ -435,8 +435,6 @@ struct MegaMoEMxfp4Kernel {
             } else if constexpr (kPrefetchStages > 0) {
                 epilogue_smem = smem_buf + kSlabA;
                 more = scheduler.fetch_next_work(m_block, n_block);
-            } else if constexpr (lookahead > 0) {
-                more = scheduler.fetch_next_work(m_block, n_block);
             }
 
             // Hoist L1 staging pointers out of the LICM-disabled tile loop.
@@ -485,6 +483,10 @@ struct MegaMoEMxfp4Kernel {
                     }
                 }
             } else {
+                // Scatter warps fetch their first tile in the consumer loop above.
+                if constexpr (lookahead > 0)
+                    more = scheduler.fetch_next_work(m_block, n_block);
+
                 auto init_tile = [&](auto& tile, uint32_t m) {
                     tile.problem_shape = {m, n, k};
                     tile.dA = mainloop.dA;

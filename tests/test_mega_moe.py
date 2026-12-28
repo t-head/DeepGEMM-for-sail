@@ -18,6 +18,7 @@ The legacy --benchmark CLI forwards there.
 
 import argparse
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import json
@@ -1130,6 +1131,32 @@ def test_mega_moe_fp4_scale_layout(case, mega_moe_group):
     case.require_world()
     _run_mega_moe(replace(case, routing="random", clamp=10.0), mega_moe_group,
                   reference_tokens=0, verbose=False)
+
+
+@pytest.mark.parametrize("route", ["balanced", "skewed"])
+def test_fp4_mega_moe_ep32_decode_route(route, mega_moe_group, monkeypatch, capfd):
+    """Check the fused and pipelined scatter overrides with changing expert loads."""
+    model = next(c for c in CASES if c.name == "deepseek_v41_flash")
+    case = replace(model, worlds=(32,), capacity=128, tokens=(112,),
+                   routing="round_robin" if route == "balanced" else "skewed")
+    case.require_world()
+    if deep_gemm.get_num_sms() <= 32:
+        pytest.skip("EP32 decode overrides require more than 32 SMs")
+    monkeypatch.setenv("DG_MEGAMOE_SPLIT_SYNC", "0")
+    monkeypatch.setenv("DG_MEGAMOE_FP4_DECODE", "1")
+    monkeypatch.setenv("DG_MEGAMOE_DECODE_ROUTE", route)
+    monkeypatch.setenv("show_log", "1")
+    _run_mega_moe(case, mega_moe_group, edge_cases=True, verbose=False)
+
+    ctypes.CDLL(None).fflush(None)
+    log = capfd.readouterr().out
+    if route == "skewed":
+        # BK128/S3 exercises the two-stage lookahead on the compute warps.
+        assert "[ppu0015_fp4_fp4_mega_moe_l2]" in log
+        assert "tile:[128,256,128] warp:[64,64] stages:3" in log
+    else:
+        assert "[ppu0015_fp4_mega_moe_decode]" in log
+        assert "tile:[64,256,64] warp:[32,64] stages:3" in log
 
 
 @pytest.mark.parametrize("model", [
