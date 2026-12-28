@@ -178,24 +178,20 @@ public:
         // aligned with DenseBF16GemmCutlass3Runtime::generate_impl. The int8 dense epilogue
         // (DefaultEpilogueNoTsm, ElementD = bfloat16_t) predicates the N boundary on block_n,
         // so the same expression applies with correct int8 semantics.
-        const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
-        const bool is_aligned_n = (shape_n % args.launch_info.block_n == 0);
-        const bool is_native_kernel = source.kernel == "cutlass::gemm::kernel::DenseGemmKernel";
+        const auto& info = args.launch_info;
+        const bool is_aligned_n = (cute::get<1>(args.kernel_params.problem_shape) % info.block_n == 0);
+        const bool is_native_kernel = (source.kernel == "cutlass::gemm::kernel::DenseGemmKernel");
         const bool allow_native_opts = is_native_kernel && std::is_same_v<Kernel, Components>;
-        DG_HOST_ASSERT(allow_native_opts ||
-                       (!args.launch_info.overlap_prologue && !args.launch_info.stream_k &&
-                        !args.launch_info.scalar_epilogue));
-        DG_HOST_ASSERT(!args.launch_info.stream_k || args.launch_info.overlap_prologue);
+        DG_HOST_ASSERT(allow_native_opts || (!info.overlap_prologue && !info.stream_k && !info.scalar_epilogue));
+        DG_HOST_ASSERT(!info.stream_k || info.overlap_prologue);
         const std::string kernel_flags_arg = is_native_kernel
-            ? fmt::format(",\n    {},\n    {}",
-                          args.launch_info.overlap_prologue ? "true" : "false",
-                          args.launch_info.stream_k ? "true" : "false")
+            ? fmt::format(",\n    {},\n    {}", info.overlap_prologue ? "true" : "false", info.stream_k ? "true" : "false")
             : std::string();
         const std::string params_size_assert = allow_native_opts
             ? fmt::format("\nstatic_assert(sizeof(GemmKernel::Params) == {}, \"host/device DenseGemmKernel Params size mismatch\");",
                           sizeof(GemmKernelParams))
             : std::string();
-        const char* epilogue_alias = args.launch_info.scalar_epilogue
+        const char* epilogue_alias = info.scalar_epilogue
             ? "using CollectiveEpilogue = Bf16ScalarEpilogueNoTsm<CollectiveEpilogueBase>;"
             : "using CollectiveEpilogue = CollectiveEpilogueBase;";
         return fmt::format(R"(
@@ -357,17 +353,12 @@ class PPU0015_StreamKFixupRuntime final : public LaunchRuntime<PPU0015_StreamKFi
 public:
     struct Args {
         int block_m, block_n;
-        bool is_batched;
-        bool grid_stride;
+        bool is_batched, grid_stride;
         LaunchArgs launch_args;
-        const float* partials;
-        const float* scale_a;
-        const float* scale_b;
+        const float *partials, *scale_a, *scale_b;
         cutlass::bfloat16_t* out_d;
         uint32_t m, n, num_groups, num_ctas, split_k;
-        int64_t stride_d_m, stride_d_b;
-        int64_t stride_sa_m, stride_sa_b;
-        int64_t stride_sb_n, stride_sb_b;
+        int64_t stride_d_m, stride_d_b, stride_sa_m, stride_sa_b, stride_sb_n, stride_sb_b;
     };
 
     static auto compile_key(const Args& args) {
@@ -379,31 +370,22 @@ public:
 #include <deep_gemm/impls/ppu0015_int8_densegemm_cutlass3.cuh>
 extern "C" __global__ __launch_bounds__(128)
 void ppu0015_fp8_dense_streamk_fixup(
-    const float* partials,
-    const float* scale_a,
-    const float* scale_b,
-    cutlass::bfloat16_t* out_d,
-    uint32_t M, uint32_t N,
-    uint32_t num_groups, uint32_t num_ctas, uint32_t split_k,
-    int64_t stride_d_m, int64_t stride_d_b,
-    int64_t stride_sa_m, int64_t stride_sa_b,
+    const float* partials, const float* scale_a, const float* scale_b, cutlass::bfloat16_t* out_d,
+    uint32_t M, uint32_t N, uint32_t num_groups, uint32_t num_ctas, uint32_t split_k,
+    int64_t stride_d_m, int64_t stride_d_b, int64_t stride_sa_m, int64_t stride_sa_b,
     int64_t stride_sb_n, int64_t stride_sb_b) {{
     deep_gemm::streamk_fixup_device<{}, {}, {}, {}, 2u>(
-        partials, scale_a, scale_b, out_d,
-        M, N, num_groups, num_ctas, split_k,
+        partials, scale_a, scale_b, out_d, M, N, num_groups, num_ctas, split_k,
         stride_d_m, stride_d_b, stride_sa_m, stride_sa_b, stride_sb_n, stride_sb_b);
 }}
-)", args.block_m, args.block_n, args.is_batched ? "true" : "false",
-                           args.grid_stride ? "true" : "false");
+)", args.block_m, args.block_n, args.is_batched ? "true" : "false", args.grid_stride ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(
-            kernel, configs,
-            args.partials, args.scale_a, args.scale_b, args.out_d,
+            kernel, configs, args.partials, args.scale_a, args.scale_b, args.out_d,
             args.m, args.n, args.num_groups, args.num_ctas, args.split_k,
-            args.stride_d_m, args.stride_d_b,
-            args.stride_sa_m, args.stride_sa_b,
+            args.stride_d_m, args.stride_d_b, args.stride_sa_m, args.stride_sa_b,
             args.stride_sb_n, args.stride_sb_b));
     }
 };
@@ -822,30 +804,23 @@ inline const HGCCCompiler& dense_fp8_wi_hgcc() {
     return configured;
 }
 
-// Shared PPU 1.5 Cutlass3 dense/batched launcher: consumes a pre-resolved
-// DenseA8W8Cutlass3Schedule from heuristics and handles only pointer/stride setup,
-// runtime scalar-epilogue alignment checks, workspace allocation, compilation, and launch.
+// Shared PPU 1.5 Cutlass3 dense/batched launcher consuming DenseA8W8Cutlass3Schedule.
 template <bool kIsBatched>
 static void launch_dense_cutlass3_ppu1v5(
     const torch::Tensor& a, const torch::Tensor& sfa,
     const torch::Tensor& b, const torch::Tensor& sfb,
-    const torch::Tensor& d,
-    int groups, int m, int n, int k,
+    const torch::Tensor& d, int groups, int m, int n, int k,
     const deep_gemm_fp8_cutlass3::DenseA8W8Cutlass3Schedule& sched,
     const std::string& expr = "") {
     using Runtime = PPU0015_DenseINT8GemmCutlass3RuntimeT<kIsBatched>;
     using StrideA = cute::Stride<int64_t, cute::Int<1>, int64_t>;
     using StrideB = cute::Stride<int64_t, cute::Int<1>, int64_t>;
 
-    const torch::Dtype dtype = a.dtype().toScalarType();
-    const bool is_fp8 = (dtype == torch::kFloat8_e4m3fn);
-    const void* ptr_a = is_fp8 ? reinterpret_cast<const void*>(a.data_ptr<at::Float8_e4m3fn>())
-                               : reinterpret_cast<const void*>(a.data_ptr<int8_t>());
-    const void* ptr_b = is_fp8 ? reinterpret_cast<const void*>(b.data_ptr<at::Float8_e4m3fn>())
-                               : reinterpret_cast<const void*>(b.data_ptr<int8_t>());
+    const bool is_fp8 = (a.dtype().toScalarType() == torch::kFloat8_e4m3fn);
+    const void* ptr_a = is_fp8 ? static_cast<const void*>(a.data_ptr<at::Float8_e4m3fn>()) : a.data_ptr<int8_t>();
+    const void* ptr_b = is_fp8 ? static_cast<const void*>(b.data_ptr<at::Float8_e4m3fn>()) : b.data_ptr<int8_t>();
     auto* ptr_d = reinterpret_cast<cutlass::bfloat16_t*>(d.data_ptr<at::BFloat16>());
-    float* ptr_sa = sfa.data_ptr<float>();
-    float* ptr_sb = sfb.data_ptr<float>();
+    float *ptr_sa = sfa.data_ptr<float>(), *ptr_sb = sfb.data_ptr<float>();
 
     StrideA stride_A, stride_D;
     StrideB stride_B;
@@ -860,37 +835,22 @@ static void launch_dense_cutlass3_ppu1v5(
     }
 
     const int smem_size = sched.smem_size();
-    cutlass::KernelHardwareInfo hw_info{0, sched.num_sms};
-    dim3 const block = static_cast<unsigned int>(sched.block_threads());
-    dim3 grid = get_grid_shape(hw_info.cu_count);
-
-    // DefaultEpilogueNoTsm writes bf16x2 with first-element predication; fall back to per-element
-    // scalar epilogue on odd N or non-4B-aligned output pointers/strides to prevent OOB writes.
+    const dim3 block(static_cast<unsigned int>(sched.block_threads()));
     const int64_t stride_d_m = kIsBatched ? d.stride(1) : int64_t(n);
     const int64_t stride_d_g = kIsBatched ? d.stride(0) : int64_t(0);
-    const bool use_scalar_epilogue =
-        ((n & 1) != 0) ||
-        ((reinterpret_cast<uintptr_t>(ptr_d) & 3u) != 0u) ||
-        ((stride_d_m & 1) != 0) ||
-        (kIsBatched && ((stride_d_g & 1) != 0));
-    std::string kernel_name;
-    if constexpr (kIsBatched) {
-        DG_HOST_ASSERT(sched.use_stream_k);
-        kernel_name = "ppu0015_batch_fp8_dense_gemm_streamk";
-    } else {
-        kernel_name = !is_fp8 ? "ppu0015_int8_dense_gemm"
-                              : (sched.use_stream_k ? "ppu0015_fp8_dense_gemm_streamk" : "ppu0015_fp8_dense_gemm");
-    }
+    // Fall back to scalar epilogue on odd N or non-4B-aligned output pointers/strides.
+    const bool use_scalar_epilogue = ((n & 1) != 0) || ((reinterpret_cast<uintptr_t>(ptr_d) & 3u) != 0u) ||
+                                     ((stride_d_m & 1) != 0) || (kIsBatched && ((stride_d_g & 1) != 0));
+    if constexpr (kIsBatched) DG_HOST_ASSERT(sched.use_stream_k);
+    const std::string kernel_name = kIsBatched ? "ppu0015_batch_fp8_dense_gemm_streamk"
+        : (!is_fp8 ? "ppu0015_int8_dense_gemm"
+                   : (sched.use_stream_k ? "ppu0015_fp8_dense_gemm_streamk" : "ppu0015_fp8_dense_gemm"));
 
     torch::Tensor streamk_partials;
-    void* workspace_ptr = nullptr;
     if (sched.use_stream_k) {
-        const int64_t partial_elems =
-            int64_t(sched.tail_tiles * sched.split_k) * int64_t(sched.block_m) * int64_t(sched.block_n);
-        streamk_partials = torch::empty({partial_elems}, d.options().dtype(torch::kFloat32));
-        workspace_ptr = streamk_partials.data_ptr();
+        const int64_t elems = int64_t(sched.tail_tiles * sched.split_k) * sched.block_m * sched.block_n;
+        streamk_partials = torch::empty({elems}, d.options().dtype(torch::kFloat32));
     }
-
     typename Runtime::SelectedMainLoopArguments mainloop_args;
     if constexpr (kIsBatched) {
         mainloop_args = {{ptr_a, stride_A, ptr_b, stride_B, ptr_sa, ptr_sb},
@@ -898,23 +858,21 @@ static void launch_dense_cutlass3_ppu1v5(
     } else {
         mainloop_args = {ptr_a, stride_A, ptr_b, stride_B, ptr_sa, ptr_sb};
     }
-
     const typename Runtime::GemmArguments gemm_args{
         .mode = cutlass::gemm::GemmUniversalMode::kGemm,
         .problem_shape = {m, n, k, groups},
         .mainloopargs = mainloop_args,
         .epilogueargs = {{1, 0}, nullptr, stride_D, ptr_d, stride_D},
-        .hw_info = hw_info,
+        .hw_info = {0, sched.num_sms},
         .scheduler = {uint32_t(m), uint32_t(n), uint32_t(k), nullptr, uint32_t(groups)},
     };
     typename Runtime::Args args{
-        .launch_info = {sched.block_m, sched.block_n, sched.block_k,
-                        sched.warp_m, sched.warp_n, sched.warp_k,
-                        sched.dense_s2_opt, sched.num_stages,
-                        kIsBatched ? "Batched" : "Normal", "Default", kernel_name, false,
-                        sched.use_overlap, sched.use_stream_k, use_scalar_epilogue},
-        .launch_args = {grid, block, smem_size},
-        .kernel_params = Runtime::to_underlying_arguments_rtc(gemm_args, workspace_ptr),
+        .launch_info = {sched.block_m, sched.block_n, sched.block_k, sched.warp_m, sched.warp_n, sched.warp_k,
+                        sched.dense_s2_opt, sched.num_stages, kIsBatched ? "Batched" : "Normal", "Default",
+                        kernel_name, false, sched.use_overlap, sched.use_stream_k, use_scalar_epilogue},
+        .launch_args = {get_grid_shape(sched.num_sms), block, smem_size},
+        .kernel_params = Runtime::to_underlying_arguments_rtc(
+            gemm_args, sched.use_stream_k ? streamk_partials.data_ptr() : nullptr),
         .type_info = is_fp8 ? "cutlass::float_e4m3_t" : "int8_t",
     };
 
@@ -922,24 +880,18 @@ static void launch_dense_cutlass3_ppu1v5(
         ? dense_fp8_wi_hgcc().build_cached<Runtime>(kernel_name, args)
         : compiler->build_cached<Runtime>(kernel_name, args);
     const auto& kernel = runtime->kernel;
-    if (smem_size > 0) {
-#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
-        DG_HGGC_RUNTIME_CHECK(hggcFuncSetAttribute(
-            kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-#else
-        DG_HGGC_DRIVER_CHECK(lazy_hgFuncSetAttribute(
-            kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_size));
-#endif
-    }
     int blocks_per_cu = 0;
 #if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
-    DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_cu, kernel, block.x, smem_size));
+    if (smem_size > 0)
+        DG_HGGC_RUNTIME_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+    DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, smem_size));
 #else
-    DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_cu, kernel, block.x, smem_size));
+    if (smem_size > 0)
+        DG_HGGC_DRIVER_CHECK(lazy_hgFuncSetAttribute(kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_size));
+    DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, smem_size));
 #endif
     DG_HOST_ASSERT(blocks_per_cu >= 1);
+
     std::optional<PPU0015_StreamKFixupRuntime::Args> fix_args;
     std::shared_ptr<KernelRuntime> fix_rt;
     if (sched.use_stream_k) {
@@ -969,19 +921,18 @@ static void launch_dense_cutlass3_ppu1v5(
         if (sched.use_stream_k) PPU0015_StreamKFixupRuntime::launch(fix_rt, *fix_args);
     }
 
-    char* pEnv_params = std::getenv("show_log");
-    if (pEnv_params && isdigit(*pEnv_params)) {
+    if (char* pEnv = std::getenv("show_log"); pEnv && isdigit(*pEnv)) {
         int numRegs = 0, localSize = 0;
         hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
         hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
-        printf(kIsBatched ? "[BatchDenseGemm_INT8:]\n" : "[DenseGemm_INT8:]\n");
-        printf("group:%d, problem:[%d, %d, %d]\n", groups, m, n, k);
-        printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n",
-               sched.num_sms, blocks_per_cu, args.launch_args.grid_dim.x);
-        printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d, s2:%d, ov:%d, streamk:%d\n",
+        printf("%s\ngroup:%d, problem:[%d, %d, %d]\n"
+               "num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n"
+               "ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d, s2:%d, ov:%d, streamk:%d\n"
+               "SMSIZE:%d, vreg:%d, stack:%d, fixup_grid:%u\n",
+               kIsBatched ? "[BatchDenseGemm_INT8:]" : "[DenseGemm_INT8:]", groups, m, n, k,
+               sched.num_sms, blocks_per_cu, args.launch_args.grid_dim.x,
                sched.block_m, sched.block_n, sched.block_k, sched.warp_m, sched.warp_n, sched.warp_k,
-               sched.num_stages, int(sched.dense_s2_opt), int(sched.use_overlap), int(sched.use_stream_k));
-        printf("SMSIZE:%d, vreg:%d, stack:%d, fixup_grid:%u\n",
+               sched.num_stages, int(sched.dense_s2_opt), int(sched.use_overlap), int(sched.use_stream_k),
                smem_size, numRegs, localSize, sched.fixup_grid);
     }
 }
@@ -1051,67 +1002,30 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
     }
 
     if (is_ppu1v5_device()) {
-        // Dense-specific JIT cache key (distinct from MoE grouped kernels) to avoid cache collision.
-        std::string dense_kernel_name = (dtype == torch::kInt8) ? "ppu0015_int8_dense_gemm" : "ppu0015_fp8_dense_gemm";
-        const auto gemm_args = PPU0015_DenseINT8GemmCutlass3Runtime::GemmArguments{
-            .mode = cutlass::gemm::GemmUniversalMode::kGemm,
-            .problem_shape = {m, n, k, 1},
-            .mainloopargs = {converted_input_a, stride_A, converted_input_b, stride_B, scales_a_ptr, scales_b_ptr},
-            .epilogueargs =
-                {
-                    {1, 0},
-                    nullptr,
-                    stride_D,
-                    converted_output,
-                    stride_D,
-                },
-            .hw_info = hw_info,
-            .scheduler = {(uint32_t)m, (uint32_t)n, (uint32_t)k, nullptr},
-        };
-
-        PPU0015_DenseINT8GemmCutlass3Runtime::GemmKernelParams params =
-            PPU0015_DenseINT8GemmCutlass3Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
-
-        auto args = PPU0015_DenseINT8GemmCutlass3Runtime::Args{
-            .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, dense_s2_opt, num_stages, "Normal", "Default",
-                            dense_kernel_name, false},
-            .launch_args = {grid, block, SMSIZE},
-            .kernel_params = params,
-            .type_info = type_info,
-        };
-        if constexpr (!std::is_same_v<Launch, std::nullptr_t>)
+        if constexpr (std::is_same_v<Launch, std::nullptr_t>) {
+            deep_gemm_fp8_cutlass3::DenseA8W8Cutlass3Schedule sched{
+                num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config};
+            launch_dense_cutlass3_ppu1v5<false>(lhs, lhs_scales, rhs, rhs_scales, out, 1, m, n, k, sched);
+            return;
+        } else {
+            std::string dense_kernel_name = (dtype == torch::kInt8) ? "ppu0015_int8_dense_gemm" : "ppu0015_fp8_dense_gemm";
+            const auto gemm_args = PPU0015_DenseINT8GemmCutlass3Runtime::GemmArguments{
+                .mode = cutlass::gemm::GemmUniversalMode::kGemm,
+                .problem_shape = {m, n, k, 1},
+                .mainloopargs = {converted_input_a, stride_A, converted_input_b, stride_B, scales_a_ptr, scales_b_ptr},
+                .epilogueargs = {{1, 0}, nullptr, stride_D, converted_output, stride_D},
+                .hw_info = hw_info,
+                .scheduler = {(uint32_t)m, (uint32_t)n, (uint32_t)k, nullptr},
+            };
+            auto args = PPU0015_DenseINT8GemmCutlass3Runtime::Args{
+                .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, dense_s2_opt, num_stages, "Normal",
+                                "Default", dense_kernel_name, false},
+                .launch_args = {grid, block, SMSIZE},
+                .kernel_params = PPU0015_DenseINT8GemmCutlass3Runtime::to_underlying_arguments_rtc(gemm_args, nullptr),
+                .type_info = type_info,
+            };
             return launch(args);
-
-        const auto& runtime = compiler->build_cached<PPU0015_DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
-        const auto& kernel = runtime->kernel;
-        int blocks_per_cu = 0;
-        HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
-        args.launch_args.grid_dim.x *= blocks_per_cu;
-
-        DgProfParam dg_prof_params;
-        if (deep_gemm::profiling_enabled()) {
-            dg_prof_params.set_params(kGemmType, false, profile_type, kNumGroups, m, n, k, 0, grouped_layout, current_stream());
         }
-        {
-            auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
-            PPU0015_DenseINT8GemmCutlass3Runtime::launch(runtime, args);
-        }
-
-        char* pEnv_params = std::getenv("show_log");
-        if (pEnv_params && isdigit(*pEnv_params)) {
-            int numRegs = 0, localSize = 0;
-            hgFuncGetAttribute(&numRegs, HG_FUNC_ATTRIBUTE_NUM_REGS, kernel);
-            hgFuncGetAttribute(&localSize, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel);
-
-            printf("[DenseGemm_INT8:]\n");
-            printf("group:%d, problem:[%d, %d, %d]\n", kNumGroups, m, n, k);
-            printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
-                   args.launch_args.grid_dim.x);
-            printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n, block_k,
-                   warp_m, warp_n, block_k, num_stages);
-            printf("SMSIZE:%d, vreg:%d, stack:%d\n",int(SMSIZE), int(numRegs), int(localSize));
-        }
-
     } else {
         const auto gemm_args = INT8GemmCutlass3Runtime::GemmArguments{
             .mode = cutlass::gemm::GemmUniversalMode::kGemm,
