@@ -500,21 +500,21 @@ int int8_checks() {
         ++count;
     }
 
-    // 4. FP8-only M>=192 LUT isolation & tail_splitk_factor invariants
-    for (const auto& [key, tile] : deep_gemm_int8_lut::get_fp8_dense_ext_lut_1v5()) {
+    // 4. Converged PPU 1.5 Cutlass3 FP8 policy (LUT isolation, precedence, promotion, Split-K, fixup)
+    using namespace deep_gemm_fp8_cutlass3;
+    for (const auto& [key, tile] : get_fp8_dense_ext_lut_1v5()) {
         (void)tile;
         if (std::get<0>(key) < 192)
             throw std::runtime_error("FP8 extended LUT must not include M <= 128");
         ++count;
     }
-    if (deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(128, 4608, 5120).has_value() ||
-        deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(64, 5120, 8192).has_value() ||
-        deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(177, 5120, 8192).has_value() ||
-        deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(191, 5120, 8192).has_value())
-        throw std::runtime_error("FP8 extended LUT must reject M < 192");
-    if (deep_gemm::is_ppu1v5_device() &&
-        !deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(192, 5120, 8192).has_value())
-        throw std::runtime_error("FP8 extended LUT must match M == 192 entry");
+    if (get_best_fp8_dense_ext_from_lut(128, 4608, 5120, true).has_value() ||
+        get_best_fp8_dense_ext_from_lut(64, 5120, 8192, true).has_value() ||
+        get_best_fp8_dense_ext_from_lut(177, 5120, 8192, true).has_value() ||
+        get_best_fp8_dense_ext_from_lut(191, 5120, 8192, true).has_value() ||
+        !get_best_fp8_dense_ext_from_lut(192, 5120, 8192, true).has_value() ||
+        get_best_fp8_dense_ext_from_lut(192, 5120, 8192, false).has_value())
+        throw std::runtime_error("FP8 extended LUT M/device gating failed");
     if (tail_splitk_factor(0u, 39u, 64u, 4u) != 1u ||
         tail_splitk_factor(39u, 39u, 64u, 4u) != 1u ||
         tail_splitk_factor(1u, 39u, 64u, 4u) != 8u ||
@@ -523,7 +523,70 @@ int int8_checks() {
         tail_splitk_factor(20u, 39u, 64u, 4u) != 1u ||
         tail_splitk_factor(1u, 39u, 6u, 4u) != 1u)
         throw std::runtime_error("tail_splitk_factor invariant failed");
-    count += 7;
+    count += 13;
+
+    if (deep_gemm::is_ppu1v5_device()) {
+        const Cutlass3HwLimits hw39{39, 262144, 48, true};
+        // Small-M isolation (M < 192)
+        for (int m_small : {64, 96, 128, 191}) {
+            const auto s = select_dense_a8w8_cutlass3_schedule(
+                at::ScalarType::Float8_e4m3fn, m_small, 32768, 8192, 39, std::nullopt, true, hw39, false);
+            if (s.use_overlap || s.use_stream_k || s.use_wi || s.split_k != 1u)
+                throw std::runtime_error("Small-M FP8 must not enable large-M Cutlass3 optimizations");
+            ++count;
+        }
+        // INT8 isolation
+        const auto int8_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Char, 512, 5120, 8192, 39, std::nullopt, true, hw39, false);
+        if (int8_s.use_overlap || int8_s.use_stream_k || int8_s.use_wi || int8_s.split_k != 1u)
+            throw std::runtime_error("INT8 dense must not enable FP8 large-M optimizations");
+        // allow_large_m_opt=false isolation (bias/segmented consumers)
+        const auto fused_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 512, 5120, 8192, 39, std::nullopt, false, hw39, false);
+        if (fused_s.block_m == 256 || fused_s.use_overlap || fused_s.use_stream_k || fused_s.use_wi)
+            throw std::runtime_error("allow_large_m_opt=false must skip FP8 Ext LUT, promotion, overlap and Split-K");
+        // Explicit configs override
+        const ConfigTuple explicit_cfg{39, 128, 256, 128, 64, 64, 4, {0, 0, 0}};
+        const auto exp_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 512, 5120, 8192, 39, explicit_cfg, true, hw39, false);
+        if (exp_s.block_m != 128 || exp_s.block_n != 256 || exp_s.dense_s2_opt ||
+            exp_s.use_overlap || exp_s.use_stream_k || exp_s.use_wi)
+            throw std::runtime_error("Explicit configs must disable adaptive/large-M overrides");
+        // Analytical 256x256 Tail-Split-K promotion (512x5120x8192 -> 256x256x128 S=4, tail=1, split_k=8)
+        const auto promo_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 512, 5120, 8192, 39, std::nullopt, true, hw39, false);
+        if (promo_s.block_m != 256 || promo_s.block_n != 256 || promo_s.block_k != 128 || promo_s.num_stages != 4 ||
+            !promo_s.use_overlap || !promo_s.use_stream_k || !promo_s.use_wi ||
+            promo_s.tail_tiles != 1u || promo_s.split_k != 8u ||
+            promo_s.fixup_grid_stride || promo_s.fixup_grid != 32u)
+            throw std::runtime_error("Unexpected analytical 256x256 Tail-Split-K schedule for 512x5120x8192");
+        // FP8 Ext LUT hit (256x5120x8192 -> 256x160x128 S=4, single-wave ov=0)
+        const auto ext_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 256, 5120, 8192, 39, std::nullopt, true, hw39, false);
+        if (ext_s.block_m != 256 || ext_s.block_n != 160 || ext_s.num_stages != 4 ||
+            ext_s.dense_s2_opt || ext_s.use_overlap || ext_s.use_stream_k || ext_s.use_wi)
+            throw std::runtime_error("Unexpected FP8 Ext LUT schedule for 256x5120x8192");
+        // DG_FP8_CHANNELWISE_PROMOTION=1 bypasses large-M opt at K > 4096
+        const auto fp32_promo_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 512, 5120, 8192, 39, std::nullopt, true, hw39, true);
+        if (fp32_promo_s.use_overlap || fp32_promo_s.use_stream_k || fp32_promo_s.use_wi ||
+            fp32_promo_s.warp_m * fp32_promo_s.warp_n > 2048)
+            throw std::runtime_error("DG_FP8_CHANNELWISE_PROMOTION=1 must bypass large-M opt and constrain warp tile");
+        // Batched Tail-Only Split-K (8x1024x1024x4096) & restricted-SM fixup grid cap (num_sms=6)
+        const auto bmm_s = select_batched_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 8, 1024, 1024, 4096, 39, std::nullopt, true, hw39);
+        const auto bmm_r6 = select_batched_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 8, 1024, 1024, 4096, 6, std::nullopt, true, hw39);
+        const auto bmm_small = select_batched_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 8, 256, 1024, 4096, 39, std::nullopt, true, hw39);
+        const auto bmm_disallowed = select_batched_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 8, 1024, 1024, 4096, 39, std::nullopt, false, hw39);
+        if (!bmm_s.use_stream_k || !bmm_s.use_overlap || bmm_s.use_wi || bmm_s.fixup_grid_stride ||
+            !bmm_r6.use_stream_k || !bmm_r6.fixup_grid_stride || bmm_r6.fixup_grid != 6u ||
+            bmm_small.use_stream_k || bmm_disallowed.use_stream_k)
+            throw std::runtime_error("Unexpected batched Tail-Only Split-K policy schedule");
+        count += 10;
+    }
     return count;
 }
 

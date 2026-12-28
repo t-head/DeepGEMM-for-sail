@@ -16,6 +16,7 @@
 #include "../../../utils/layout_type_name.hpp"
 #include "cute/arch/mma.hpp"
 #include "../../heuristics/ppu0010/common_int8.hpp"
+#include "../../heuristics/ppu0015/fp8_dense_cutlass3_policy.hpp"
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
 #include <deep_gemm/scheduler/densegemm_scheduler_cutlass3.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
@@ -180,7 +181,8 @@ public:
         const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
         const bool is_aligned_n = (shape_n % args.launch_info.block_n == 0);
         const bool is_native_kernel = source.kernel == "cutlass::gemm::kernel::DenseGemmKernel";
-        DG_HOST_ASSERT(is_native_kernel ||
+        const bool allow_native_opts = is_native_kernel && std::is_same_v<Kernel, Components>;
+        DG_HOST_ASSERT(allow_native_opts ||
                        (!args.launch_info.overlap_prologue && !args.launch_info.stream_k &&
                         !args.launch_info.scalar_epilogue));
         DG_HOST_ASSERT(!args.launch_info.stream_k || args.launch_info.overlap_prologue);
@@ -189,7 +191,7 @@ public:
                           args.launch_info.overlap_prologue ? "true" : "false",
                           args.launch_info.stream_k ? "true" : "false")
             : std::string();
-        const std::string params_size_assert = (is_native_kernel && std::is_same_v<Kernel, Components>)
+        const std::string params_size_assert = allow_native_opts
             ? fmt::format("\nstatic_assert(sizeof(GemmKernel::Params) == {}, \"host/device DenseGemmKernel Params size mismatch\");",
                           sizeof(GemmKernelParams))
             : std::string();
@@ -405,46 +407,6 @@ void ppu0015_fp8_dense_streamk_fixup(
             args.stride_sb_n, args.stride_sb_b));
     }
 };
-
-// Enable cross-tile prologue/epilogue overlap only when at least one CTA executes multiple
-// waves (bounded by hardware threads/SMEM capacity before JIT). Single-wave shapes stay on
-// the zero-overhead baseline schedule so they pay no prologue-split or __ldg-scale latency.
-inline bool should_enable_dense_overlap_prologue(
-    int m, int n, int groups, int bm, int bn, int bk, int wk,
-    int block_threads, int smem_size, int num_sms) {
-    if (wk != bk || num_sms <= 0 || block_threads <= 0) return false;
-    const auto& hw = PpuHwParams::instance();
-    int max_ctas_per_cu = (hw.max_warps_per_cu * 32) / block_threads;
-    if (smem_size > 0) {
-        max_ctas_per_cu = std::min(max_ctas_per_cu, hw.tsm_per_cu / smem_size);
-    }
-    if (max_ctas_per_cu <= 0) return false;
-    const int64_t total_tiles = int64_t(groups) * ceil_div(m, bm) * ceil_div(n, bn);
-    return total_tiles > int64_t(num_sms) * max_ctas_per_cu;
-}
-
-// Returns (tail_tiles, split_k) if Tail-Only Split-K should run, else (0, 1).
-inline std::pair<uint32_t, uint32_t> get_dense_tail_splitk(
-    torch::Dtype dtype, int m, int n, int k, int groups,
-    int bm, int bn, int bk, int wk, int num_stages, int smem_size, int num_sms) {
-    if (!is_ppu1v5_device() || dtype != torch::kFloat8_e4m3fn || m < 192) return {0u, 1u};
-    const int half_tsm = PpuHwParams::instance().tsm_per_cu / 2;
-    if (wk != bk || smem_size <= half_tsm) return {0u, 1u};  // guarantees 1 CTA/CU and WarpOnK == 1
-    if ((bm % 8) != 0 || (bn % 8) != 0 || k <= 0 || (k % bk) != 0 || num_sms <= 1) return {0u, 1u};
-    const int k_tiles = k / bk;
-    const int64_t total_tiles = int64_t(groups) * ceil_div(m, bm) * ceil_div(n, bn);
-    if (total_tiles > INT32_MAX) return {0u, 1u};
-    const int64_t full_waves = total_tiles / num_sms;
-    const int64_t tail_tiles = total_tiles % num_sms;
-    if (full_waves < 1 || tail_tiles < 1) return {0u, 1u};
-    const uint32_t split_k = deep_gemm::tail_splitk_factor(
-        uint32_t(tail_tiles), uint32_t(num_sms), uint32_t(k_tiles), uint32_t(num_stages));
-    if (split_k < 2u) return {0u, 1u};
-    const int saved_k_tiles = k_tiles - ceil_div(k_tiles, int(split_k));
-    const int min_saved_k_tiles = (split_k == 2u) ? 32 : 20;
-    if (saved_k_tiles < min_saved_k_tiles) return {0u, 1u};
-    return {uint32_t(tail_tiles), split_k};
-}
 
 // MoE grouped-path runtime restored to baseline 753f28f form (no warp_k / dense_s2_opt).
 // Used by m_grouped_int8_gemm.hpp; generates DeepGemmUniversal + DeepGemmScheduler kernels.
@@ -860,18 +822,17 @@ inline const HGCCCompiler& dense_fp8_wi_hgcc() {
     return configured;
 }
 
-// Shared PPU 1.5 Cutlass3 dense/batched launcher (overlap prologue, Tail-Only Split-K, and fixup).
+// Shared PPU 1.5 Cutlass3 dense/batched launcher: consumes a pre-resolved
+// DenseA8W8Cutlass3Schedule from heuristics and handles only pointer/stride setup,
+// runtime scalar-epilogue alignment checks, workspace allocation, compilation, and launch.
 template <bool kIsBatched>
 static void launch_dense_cutlass3_ppu1v5(
     const torch::Tensor& a, const torch::Tensor& sfa,
     const torch::Tensor& b, const torch::Tensor& sfb,
     const torch::Tensor& d,
     int groups, int m, int n, int k,
-    int num_sms_new, int block_m, int block_n, int block_k,
-    int warp_m, int warp_n, int warp_k, int num_stages,
-    bool dense_s2_opt, int smem_size,
-    bool has_explicit_configs, const std::string& expr = "",
-    std::optional<std::pair<uint32_t, uint32_t>> precomputed_splitk = std::nullopt) {
+    const deep_gemm_fp8_cutlass3::DenseA8W8Cutlass3Schedule& sched,
+    const std::string& expr = "") {
     using Runtime = PPU0015_DenseINT8GemmCutlass3RuntimeT<kIsBatched>;
     using StrideA = cute::Stride<int64_t, cute::Int<1>, int64_t>;
     using StrideB = cute::Stride<int64_t, cute::Int<1>, int64_t>;
@@ -898,29 +859,11 @@ static void launch_dense_cutlass3_ppu1v5(
         stride_D = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, n, 1));
     }
 
-    cutlass::KernelHardwareInfo hw_info{0, num_sms_new};
-    dim3 const block = (block_m / warp_m) * (block_n / warp_n) * (block_k / warp_k) * 32;
+    const int smem_size = sched.smem_size();
+    cutlass::KernelHardwareInfo hw_info{0, sched.num_sms};
+    dim3 const block = static_cast<unsigned int>(sched.block_threads());
     dim3 grid = get_grid_shape(hw_info.cu_count);
 
-    // Unified large-M gate: strictly isolate small/medium-M (M < 192), INT8, explicit configs,
-    // and explicit DG_FP8_CHANNELWISE_PROMOTION=1 long-K promotion (Fp8ChannelwiseMainloop).
-    const bool use_fp8_promotion =
-        !kIsBatched && is_fp8 && dense_fp8_promotion_enabled() && fp8_dense_needs_promotion(k);
-    const bool enable_large_m_opt = is_fp8 && !has_explicit_configs && (m >= 192) && !use_fp8_promotion;
-    const auto [tail_tiles, split_k] = precomputed_splitk.has_value()
-        ? *precomputed_splitk
-        : (enable_large_m_opt
-            ? get_dense_tail_splitk(dtype, m, n, k, groups, block_m, block_n, block_k, warp_k, num_stages, smem_size, num_sms_new)
-            : std::pair<uint32_t, uint32_t>{0u, 1u});
-    const bool use_stream_k = enable_large_m_opt && (split_k >= 2u);
-    const bool use_overlap = enable_large_m_opt && (use_stream_k ||
-        should_enable_dense_overlap_prologue(
-            m, n, groups, block_m, block_n, block_k, warp_k, int(block.x), smem_size, num_sms_new));
-    // Enable PPU 1.5 warp-interleaving flags only on multi-wave overlap / Tail-Only Split-K FP8
-    // kernels (all single-wave ov:0 shapes stay on default compiler flags for 0-diff ISA).
-    const bool use_wi = !kIsBatched && use_overlap &&
-                        (block_m >= 128) && (block_n >= 128) && (block_k == 128) &&
-                        (m >= 256) && (n >= 2048);
     // DefaultEpilogueNoTsm writes bf16x2 with first-element predication; fall back to per-element
     // scalar epilogue on odd N or non-4B-aligned output pointers/strides to prevent OOB writes.
     const int64_t stride_d_m = kIsBatched ? d.stride(1) : int64_t(n);
@@ -932,17 +875,18 @@ static void launch_dense_cutlass3_ppu1v5(
         (kIsBatched && ((stride_d_g & 1) != 0));
     std::string kernel_name;
     if constexpr (kIsBatched) {
-        DG_HOST_ASSERT(use_stream_k);
+        DG_HOST_ASSERT(sched.use_stream_k);
         kernel_name = "ppu0015_batch_fp8_dense_gemm_streamk";
     } else {
         kernel_name = !is_fp8 ? "ppu0015_int8_dense_gemm"
-                              : (use_stream_k ? "ppu0015_fp8_dense_gemm_streamk" : "ppu0015_fp8_dense_gemm");
+                              : (sched.use_stream_k ? "ppu0015_fp8_dense_gemm_streamk" : "ppu0015_fp8_dense_gemm");
     }
 
     torch::Tensor streamk_partials;
     void* workspace_ptr = nullptr;
-    if (use_stream_k) {
-        const int64_t partial_elems = int64_t(tail_tiles * split_k) * int64_t(block_m) * int64_t(block_n);
+    if (sched.use_stream_k) {
+        const int64_t partial_elems =
+            int64_t(sched.tail_tiles * sched.split_k) * int64_t(sched.block_m) * int64_t(sched.block_n);
         streamk_partials = torch::empty({partial_elems}, d.options().dtype(torch::kFloat32));
         workspace_ptr = streamk_partials.data_ptr();
     }
@@ -964,15 +908,17 @@ static void launch_dense_cutlass3_ppu1v5(
         .scheduler = {uint32_t(m), uint32_t(n), uint32_t(k), nullptr, uint32_t(groups)},
     };
     typename Runtime::Args args{
-        .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, dense_s2_opt, num_stages,
+        .launch_info = {sched.block_m, sched.block_n, sched.block_k,
+                        sched.warp_m, sched.warp_n, sched.warp_k,
+                        sched.dense_s2_opt, sched.num_stages,
                         kIsBatched ? "Batched" : "Normal", "Default", kernel_name, false,
-                        use_overlap, use_stream_k, use_scalar_epilogue},
+                        sched.use_overlap, sched.use_stream_k, use_scalar_epilogue},
         .launch_args = {grid, block, smem_size},
         .kernel_params = Runtime::to_underlying_arguments_rtc(gemm_args, workspace_ptr),
         .type_info = is_fp8 ? "cutlass::float_e4m3_t" : "int8_t",
     };
 
-    const auto& runtime = ((use_wi || use_stream_k) && !get_env<int>("DG_JIT_USE_HGRTC", 0))
+    const auto& runtime = ((sched.use_wi || sched.use_stream_k) && !get_env<int>("DG_JIT_USE_HGRTC", 0))
         ? dense_fp8_wi_hgcc().build_cached<Runtime>(kernel_name, args)
         : compiler->build_cached<Runtime>(kernel_name, args);
     const auto& kernel = runtime->kernel;
@@ -996,18 +942,12 @@ static void launch_dense_cutlass3_ppu1v5(
     DG_HOST_ASSERT(blocks_per_cu >= 1);
     std::optional<PPU0015_StreamKFixupRuntime::Args> fix_args;
     std::shared_ptr<KernelRuntime> fix_rt;
-    uint32_t fixup_grid = 0u;
-    if (use_stream_k) {
-        const uint32_t total_fixup_chunks = tail_tiles * uint32_t(block_m / 8);
-        const int phys_sms = device_runtime->get_prop()->multiProcessorCount;
-        const bool fixup_grid_stride =
-            (num_sms_new < phys_sms) && (total_fixup_chunks > static_cast<uint32_t>(num_sms_new));
-        fixup_grid = fixup_grid_stride ? static_cast<uint32_t>(num_sms_new) : total_fixup_chunks;
+    if (sched.use_stream_k) {
         fix_args.emplace(PPU0015_StreamKFixupRuntime::Args{
-            block_m, block_n, kIsBatched, fixup_grid_stride,
-            {dim3(fixup_grid), dim3(128), 0},
+            sched.block_m, sched.block_n, kIsBatched, sched.fixup_grid_stride,
+            {dim3(sched.fixup_grid), dim3(128), 0},
             streamk_partials.data_ptr<float>(), ptr_sa, ptr_sb, ptr_d,
-            uint32_t(m), uint32_t(n), uint32_t(groups), uint32_t(num_sms_new), split_k,
+            uint32_t(m), uint32_t(n), uint32_t(groups), uint32_t(sched.num_sms), sched.split_k,
             stride_d_m, stride_d_g,
             kIsBatched ? sfa.stride(1) : int64_t(1), kIsBatched ? sfa.stride(0) : int64_t(0),
             kIsBatched ? sfb.stride(1) : int64_t(1), kIsBatched ? sfb.stride(0) : int64_t(0)});
@@ -1026,7 +966,7 @@ static void launch_dense_cutlass3_ppu1v5(
     {
         auto profiling_guard = deep_gemm::show_gemm_ut(dg_prof_params);
         Runtime::launch(runtime, args);
-        if (use_stream_k) PPU0015_StreamKFixupRuntime::launch(fix_rt, *fix_args);
+        if (sched.use_stream_k) PPU0015_StreamKFixupRuntime::launch(fix_rt, *fix_args);
     }
 
     char* pEnv_params = std::getenv("show_log");
@@ -1037,54 +977,24 @@ static void launch_dense_cutlass3_ppu1v5(
         printf(kIsBatched ? "[BatchDenseGemm_INT8:]\n" : "[DenseGemm_INT8:]\n");
         printf("group:%d, problem:[%d, %d, %d]\n", groups, m, n, k);
         printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n",
-               num_sms_new, blocks_per_cu, args.launch_args.grid_dim.x);
+               sched.num_sms, blocks_per_cu, args.launch_args.grid_dim.x);
         printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d, s2:%d, ov:%d, streamk:%d\n",
-               block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages,
-               int(dense_s2_opt), int(use_overlap), int(use_stream_k));
-        printf("SMSIZE:%d, vreg:%d, stack:%d, fixup_grid:%u\n", smem_size, numRegs, localSize, fixup_grid);
+               sched.block_m, sched.block_n, sched.block_k, sched.warp_m, sched.warp_n, sched.warp_k,
+               sched.num_stages, int(sched.dense_s2_opt), int(sched.use_overlap), int(sched.use_stream_k));
+        printf("SMSIZE:%d, vreg:%d, stack:%d, fixup_grid:%u\n",
+               smem_size, numRegs, localSize, sched.fixup_grid);
     }
 }
 
-// 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
-using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
-// 10-element internal working config: adds warp_k and dense_s2_opt (never exposed via pybind).
-using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool, std::tuple<int, int, int>>;
+using ConfigTuple = deep_gemm_fp8_cutlass3::ConfigTuple;
+using WorkConfigTuple = deep_gemm_fp8_cutlass3::WorkConfigTuple;
 
+// Baseline dense A8W8 tile selector preserved for fused consumers (fp8_gemm_bias, fp8_gemm_segmented)
+// that do not run Tail-Only Split-K or overlap prologue.
 static WorkConfigTuple a8w8_config(const torch::Tensor& lhs, int m, int n, int k, int num_sms,
-                                    const std::optional<ConfigTuple>& configs) {
-    WorkConfigTuple selected_config;
-    if (configs.has_value()) {
-        // Explicit config path: unpack the 8-element public tuple; force warp_k = block_k and
-        // dense_s2_opt = false without re-evaluating adaptive selection.
-        auto [ns, bm, bn, bk, wm, wn, nst, _sc] = *configs;
-        selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, /*warp_k=*/bk, nst, /*dense_s2_opt=*/false,
-            deep_gemm_int8::get_smem_config(nst, k, bm, bn, bk, 1));
-    } else {
-        // Heuristic path: get_best_configs returns the baseline 8-tuple; dense-only adaptive
-        // warp_k/dense_s2_opt selection is applied here.
-        const auto lut_kind = deep_gemm_int8::get_a8w8_lut_kind(lhs.scalar_type());
-        bool from_runtime_lut = false;
-        auto base_config = deep_gemm_int8::get_best_configs(
-            m, n, k, 1, num_sms, GemmType::Normal, 256, lut_kind, &from_runtime_lut);
-        bool promotion_tile_adjusted = false;
-        if (dense_fp8_promotion_enabled() && lhs.scalar_type() == at::ScalarType::Float8_e4m3fn &&
-            is_ppu1v5_device() && !from_runtime_lut) {
-            const auto adjusted = constrain_fp8_promotion_config(base_config, k, m, n);
-            promotion_tile_adjusted = adjusted != base_config;
-            base_config = adjusted;
-        }
-        auto [ns, bm, bn, bk, wm, wn, nst, sc] = base_config;
-        int warp_k = bk;  // default: WarpOnK=1
-        bool dense_s2_opt = false;
-        if (!from_runtime_lut && !promotion_tile_adjusted && is_ppu1v5_device() &&
-            deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {
-            dense_s2_opt = true;
-            // warp_k remains = block_k (WarpOnK=1 for INT8; adaptive warp_k TODO)
-        }
-        selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, dense_s2_opt, sc);
-    }
-
-    return selected_config;
+                                   const std::optional<ConfigTuple>& configs) {
+    return deep_gemm_fp8_cutlass3::select_dense_a8w8_cutlass3_schedule(
+        lhs.scalar_type(), m, n, k, num_sms, configs, /*allow_large_m_opt=*/false).to_work_config();
 }
 
 // Custom PPU 1.5 launches reuse the dense arguments and own their profiling range.
@@ -1284,84 +1194,14 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
     // Cutlass3 dense kernels index lhs_scales contiguously along M (stride 1).
     TORCH_CHECK(lhs_scales.is_contiguous(), "lhs_scales must be contiguous");
 
+    const auto sched = deep_gemm_fp8_cutlass3::select_dense_a8w8_cutlass3_schedule(
+        lhs.scalar_type(), m, n, k, num_sms, configs, /*allow_large_m_opt=*/true);
     if (is_ppu1v5_device()) {
-        WorkConfigTuple selected_config;
-        std::optional<std::pair<uint32_t, uint32_t>> promoted_splitk;
-        if (configs.has_value()) {
-            selected_config = a8w8_config(lhs, m, n, k, num_sms, configs);
-        } else {
-            const auto lut_kind = deep_gemm_int8::get_a8w8_lut_kind(lhs.scalar_type());
-            bool from_runtime_lut = false;
-            auto base_config = deep_gemm_int8::get_best_configs(
-                m, n, k, 1, num_sms, GemmType::Normal, 256, lut_kind, &from_runtime_lut);
-            const bool use_fp8_promotion =
-                dense_fp8_promotion_enabled() && lhs.scalar_type() == at::ScalarType::Float8_e4m3fn &&
-                fp8_dense_needs_promotion(k);
-            bool promotion_tile_adjusted = false;
-            if (use_fp8_promotion && !from_runtime_lut) {
-                const auto adjusted = constrain_fp8_promotion_config(base_config, k, m, n);
-                promotion_tile_adjusted = adjusted != base_config;
-                base_config = adjusted;
-            }
-            auto [ns, bm, bn, bk, wm, wn, nst, sc] = base_config;
-            int warp_k = bk;
-            bool dense_s2_opt = false;
-            bool from_fp8_ext_lut = false;
-            if (!from_runtime_lut && !use_fp8_promotion) {
-                if (lhs.scalar_type() == torch::kFloat8_e4m3fn && num_sms == 39) {
-                    if (auto ext = deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(m, n, k)) {
-                        std::tie(bm, bn, bk, wm, wn, nst, dense_s2_opt) = *ext;
-                        warp_k = bk;
-                        ns = num_sms;
-                        sc = deep_gemm_int8::get_smem_config(nst, k, bm, bn, bk, 1);
-                        from_fp8_ext_lut = true;
-                    }
-                }
-                if (!from_fp8_ext_lut && deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {
-                    dense_s2_opt = true;
-                }
-                // Analytical Tail-Split-K promotion for compute-bound FP8 shapes: promote BM < 256
-                // to 256x256x128 S=4 + Tail-Split-K when its effective M-row makespan stays within
-                // 256x256's ~15% Tensor Core efficiency advantage over smaller-BM tiles (avoiding
-                // heavily padded low-split promotions).
-                if (!from_fp8_ext_lut && lhs.scalar_type() == torch::kFloat8_e4m3fn &&
-                    m >= 512 && n >= 2048 && k >= 4096 && (k % 128) == 0 &&
-                    bn == 256 && bm < 256 && ns > 1) {
-                    const auto sc_256 = deep_gemm_int8::get_smem_config(4, k, 256, 256, 128, 1);
-                    const int smem_256 = std::get<0>(sc_256);
-                    if (smem_256 <= PpuHwParams::instance().tsm_per_cu) {
-                        const auto splitk_256 = get_dense_tail_splitk(
-                            torch::kFloat8_e4m3fn, m, n, k, 1, 256, 256, 128, 128, 4, smem_256, ns);
-                        const uint32_t split_256 = splitk_256.second;
-                        if (split_256 >= 3u) {
-                            const int waves_cur = ceil_div(ceil_div(m, bm) * ceil_div(n, bn), ns);
-                            const int full_256 = (ceil_div(m, 256) * ceil_div(n, 256)) / ns;
-                            const int eff_m_cur = waves_cur * bm;
-                            const int eff_m_256 = full_256 * 256 + ceil_div(256, int(split_256));
-                            if (eff_m_256 * 20 <= eff_m_cur * 23) {
-                                bm = 256; bn = 256; bk = 128; wm = 64; wn = 64; warp_k = 128;
-                                nst = 4; dense_s2_opt = false; sc = sc_256;
-                                promoted_splitk = splitk_256;
-                            }
-                        }
-                    }
-                }
-            } else if (!from_runtime_lut && !promotion_tile_adjusted &&
-                       deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {
-                dense_s2_opt = true;
-            }
-            selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, dense_s2_opt, sc);
-        }
-        auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
-        launch_dense_cutlass3_ppu1v5<false>(
-            lhs, lhs_scales, rhs, rhs_scales, out, 1, m, n, k,
-            num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k,
-            num_stages, dense_s2_opt, int(std::get<0>(smem_config)), configs.has_value(), "", promoted_splitk);
+        launch_dense_cutlass3_ppu1v5<false>(lhs, lhs_scales, rhs, rhs_scales, out, 1, m, n, k, sched);
         return;
     }
 
-    const auto config = a8w8_config(lhs, m, n, k, num_sms, configs);
-    launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config);
+    launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, sched.to_work_config());
 }
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
