@@ -292,9 +292,63 @@ struct DenseBf16Layout {
     }
 };
 
+inline bool is_full_m890p(int num_sms) {
+    if (num_sms != 39) return false;
+    const auto prop = device_runtime->get_prop();
+    return prop->major == 8 && prop->minor == 9 && prop->multiProcessorCount == 39 &&
+           std::strcmp(prop->name, "ZW-M890P") == 0;
+}
+
+// Fit small projections in one wave. For larger M, reduce row padding
+// only when the narrower tile does not add another wave.
+inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_wave_tile(
+        int m, int n, int k, int sms, bool nt) {
+    using Tile = deep_gemm_adaptive::AdaptiveResult;
+    if (sms != 39 || k % 256 || n % 256 || k < 2048 || m > 8192) return std::nullopt;
+    if (m <= 512) {
+        if (k < 4096) return std::nullopt;
+        if (m > 96 && m <= 128 && n > sms * (nt ? 160 : 128) && n <= sms * 192)
+            return Tile{sms, 128, 192, 64, 32, 48, 64, 4};
+        if (nt && m > 192 && m <= 256 && n > sms * 128 && n <= sms * 160)
+            return Tile{sms, 256, 160, 64, 32, 80, 64, 4};
+    } else {
+        // Leave one- and two-column grids to the small-dimension selector.
+        if (n <= 512) return std::nullopt;
+        auto waves = [&](int rows) { return ceil_div<int64_t>(ceil_div<int64_t>(m, rows) * (n / 256), sms); };
+        if (!nt) {
+            // NN wave filling: prefer the smallest tile that keeps the minimum
+            // number of waves. A 128-row tile is three-stage optimized.
+            const auto min_waves = std::min({waves(128), waves(160), waves(256)});
+            if (waves(128) == min_waves)
+                return Tile{sms, 128, 256, 64, 64, 32, 64, 3};
+            // Keep the existing NN selector when its 320-row tile saves a wave.
+            if (min_waves > 1 && waves(320) == 1) return std::nullopt;
+            if (waves(160) == min_waves)
+                return Tile{sms, 160, 256, 64, 80, 32, 64, 4};
+            return std::nullopt;
+        }
+        // In multi-wave grids keep the smaller tile when widening saves no wave.
+        if (waves(160) <= waves(256) && (waves(160) == 1 || waves(160) < waves(128)))
+            return Tile{sms, 160, 256, 64, 80, 32, 64, 4};
+    }
+    return std::nullopt;
+}
+
 inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
-        int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c, bool limited) {
+        int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c, bool limited, bool allow_wave = false) {
+    const bool adaptive = allow_wave && layout.b_n_major && deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k);
+    if (adaptive && !layout.a_m_major) {
+        if (auto tile = select_bf16_wave_tile(m, n, k, num_sms, false)) return *tile;
+    }
     auto tile = deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms, layout.a_m_major, layout.b_n_major);
+    // Apply the cap after the final tile selection, including NN equal-wave reselection.
+    auto finalize = [&]() {
+        const auto [ns, bm, bn, bk, wm, wn, wk, stages] = tile;
+        if (adaptive && k <= 2048 && stages > 3 && (bm + bn) * bk * 2 >= deep_gemm_adaptive::SMEM_SIZE / 4 &&
+            ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn) <= num_sms)
+            std::get<7>(tile) = 3;
+        return tile;
+    };
     const int small_dim = std::min(m, n);
     if (small_dim <= 512) {
         const int bm = std::get<1>(tile), bn = std::get<2>(tile);
@@ -313,7 +367,7 @@ inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
             tile = {std::min<int64_t>(blocks, num_sms), 128, 128, 64, 32, 64, 64, 4};
     }
     if (with_c || layout.a_m_major || !layout.b_n_major || small_dim <= 160)
-        return tile;
+        return finalize();
 
     // Keep the large-shape NN policy. On the compute ladder, also compare
     // equal-wave tiles by estimated math and operand traffic.
@@ -338,7 +392,7 @@ inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
             best_cost = cost;
         }
     }
-    return tile;
+    return finalize();
 }
 
 std::tuple<int, int, int, int, int, int, int, int, std::tuple<int, int, int>>
@@ -358,14 +412,10 @@ inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, i
     }};
     // The measurements use this SKU with its full CU budget. Reduced budgets
     // and other devices retain the general selector's resource-aware choices.
-    if (num_sms == 39) {
-        const auto prop = device_runtime->get_prop();
-        if (prop->major == 8 && prop->minor == 9 && prop->multiProcessorCount == 39 &&
-            std::strcmp(prop->name, "ZW-M890P") == 0) {
-            for (const auto& t : measured_tiles) {
-                if (m == t.m && n == t.n && k == t.k)
-                    return {num_sms, t.bm, t.bn, t.bk, t.wm, t.wn, t.bk, t.stages};
-            }
+    if (is_full_m890p(num_sms)) {
+        for (const auto& t : measured_tiles) {
+            if (m == t.m && n == t.n && k == t.k)
+                return {num_sms, t.bm, t.bn, t.bk, t.wm, t.wn, t.bk, t.stages};
         }
     }
     return deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms);
@@ -373,9 +423,15 @@ inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, i
 
 // Preserve the 8-tuple contract while returning the adaptive warp_k to dense
 // callers, so they can use the same selection without running it a second time.
-ConfigResult get_adaptive_configs_bf16(int m, int n, int k, int num_sms, int* selected_warp_k = nullptr) {
-    auto [sms, bm, bn, bk, wm, wn, wk, stages] =
-        select_dense_bf16_tile(m, n, k, num_sms);
+ConfigResult get_adaptive_configs_bf16(int m, int n, int k, int num_sms, int* selected_warp_k = nullptr,
+                                       bool allow_wave = false) {
+    auto wave = allow_wave ? select_bf16_wave_tile(m, n, k, num_sms, true) : std::nullopt;
+    auto [sms, bm, bn, bk, wm, wn, wk, selected_stages] =
+        wave ? *wave : select_dense_bf16_tile(m, n, k, num_sms);
+    // A 128x256 tile has 16 K steps at K=1024. Filling four stages costs more
+    // in prologue delay than it hides, so keep the short-K pipeline at three.
+    int stages = allow_wave && bm == 128 && bn == 256 && bk == 64 && k <= 1024 && selected_stages > 3
+        ? 3 : selected_stages;
     if (selected_warp_k) *selected_warp_k = wk;
     auto smem = get_smem_config(stages, k, bm, bn, bk);
     return std::make_tuple(sms, bm, bn, bk, wm, wn, stages, smem);
@@ -383,7 +439,8 @@ ConfigResult get_adaptive_configs_bf16(int m, int n, int k, int num_sms, int* se
 
 ConfigResult get_best_configs(int m, int n, int k, int num_groups, int num_sms,
                               GemmType gemm_type = GemmType::Normal, int max_block_n = 256,
-                              bool* from_runtime_lut = nullptr, int* selected_warp_k = nullptr) {
+                              bool* from_runtime_lut = nullptr, int* selected_warp_k = nullptr,
+                              bool allow_wave = false) {
     const bool is_k_grouped = deep_gemm::is_k_grouped_contiguous(gemm_type);
     if (from_runtime_lut) *from_runtime_lut = false;
     if (selected_warp_k) *selected_warp_k = 0; // Non-adaptive callers use block_k.
@@ -408,7 +465,7 @@ ConfigResult get_best_configs(int m, int n, int k, int num_groups, int num_sms,
     // The dense implementation still derives dense_s2_opt when preparing the launch.
     if (gemm_type == GemmType::Normal && is_ppu1v5_device() &&
         deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k)) {
-        return get_adaptive_configs_bf16(m, n, k, num_sms, selected_warp_k);
+        return get_adaptive_configs_bf16(m, n, k, num_sms, selected_warp_k, allow_wave);
     }
     // Generate block_ms
     std::vector<int> block_ms;
