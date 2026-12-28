@@ -955,8 +955,10 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
             args.prefetch_next = fp8_has_prefetch_waves(tiles, num_stages, num_sms_new);
         // Keep the two-stage vector epilogue to one warp row and at most
         // 64 accumulators per thread. Taller fragments spill on wide grids.
-        const bool vector_decode = prefetch_decode && num_stages == 2 && tiles <= 2LL * num_sms_new &&
-            block_m == warp_m && warp_m <= 64 && warp_n == 32;
+        // Three-stage prefetch benefits from wider stores on predicated N tails.
+        const bool vector_decode = prefetch_decode && tiles <= 2LL * num_sms_new && warp_n == 32 &&
+            ((num_stages == 2 && block_m == warp_m && warp_m <= 64) ||
+             (num_stages == 3 && warp_m <= 112 && n % block_n != 0));
         const bool vector_square = block_m == 256 && block_n == 256 &&
             warp_m == 64 && warp_n == 64 && num_stages == 4;
         args.vector_store = args.prefetch_next && (vector_decode || vector_square) &&

@@ -201,6 +201,7 @@ def test_full_sm_and_batched_graph_replay_updated_inputs():
          ("dense", 1, 1024, 16384),  # Reuse the WarpOnK kernel across three full pipeline wraps.
          ("dense", 65, 2512, 1024), ("dense", 97, 4096, 1536),  # Two resident BN64 CTAs.
          ("dense", 45, 65440, 1408),  # Two-stage BF16x4 stores with M and N tails.
+         ("dense", 111, 33280, 1536), ("dense", 117, 33280, 1536),  # Three-stage BF16x4, partial output tiles.
          ("dense", 86, 12288, 6144),  # Preloaded row/column scales and a partial N tile.
          ("dense", 102, 32768, 1280), ("dense", 120, 32768, 1280),  # Three-stage prefetch with one or two warp rows.
          ("einsum", 8, 32, 1024, 4096, "bhr,hdr->bhd"), ("einsum", 8, 32, 128, 512, "bhr,hdr->hbd")],
