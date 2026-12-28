@@ -984,6 +984,13 @@ def read_detail_from_nculog(filename):
 #     "ppu":  ["ppu__time_duration.sum","ce__cycles_elapsed.max", "cu__we_pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed", "launch__waves_per_cu"],
 # }
 
+_GROUPED_KERNELS = (
+    "ppu0015_k_grouped_bf16_nopad_wgrad",
+    "ppu0015_m_grouped_bf16_nt_indirect",
+    "ppu0015_m_grouped_bf16_nn_nopad",
+)
+
+
 def read_cycle_from_nculog(filename, include_nvfp4_decode=False):
     # kernel_pattern = r"(.*)deep_gemm(.*)"
     # kernel_pattern = r"(.*)kernel(.*)Device(.*)"
@@ -1016,7 +1023,7 @@ def read_cycle_from_nculog(filename, include_nvfp4_decode=False):
                     fwd_time = fwd_time/1000
                 time_list.append(round(fwd_time,4))
 
-    if (len(kernel_list) != len(cycles_list)) or (len(kernel_list) != len(tc_list)) or (len(kernel_list) != len(hbm_list)):
+    if (len(kernel_list) != len(cycles_list)) or (len(kernel_list) != len(tc_list)) or (len(kernel_list) != len(hbm_list)) or len(kernel_list) != len(time_list):
         print(f"assert len(kernel_list){len(kernel_list)} == len(cycles_list){len(cycles_list)} == len(tc_list){len(tc_list)} == len(hbm_list){len(hbm_list)} failed!!")
         return 0, 0, [], 0, 0
     # assert(len(kernel_list) == len(cycles_list))
@@ -1032,20 +1039,21 @@ def read_cycle_from_nculog(filename, include_nvfp4_decode=False):
     for i in range(len(kernel_list)):
         op = kernel_list[i]
         cycle = cycles_list[i]
-        op_cycles[op] = cycle
+        grouped = any(name in op.lower() for name in _GROUPED_KERNELS)
+        op_cycles[op] = op_cycles.get(op, 0) + cycle if grouped else cycle
         # The C++ JIT names its kernels by dtype tag (e.g. `ppu0010_attention_mqa_logits_int8`), so
         # include attention and MHC kernels in the totals. Metadata scheduling kernels are
         # reported in `op_cycles` but excluded from the totals.
         is_nvfp4_kernel = include_nvfp4_decode and any(
             name in op.lower() for name in ('w4a8_nvfp4', 'dequantize_nvfp4_fp8'))
-        if ("gemm" in op.lower() or "attention" in op.lower() or "mhc" in op.lower() or is_nvfp4_kernel) and "metadata" not in op.lower():
+        if (grouped or "gemm" in op.lower() or "attention" in op.lower() or "mhc" in op.lower() or is_nvfp4_kernel) and "metadata" not in op.lower():
             fwd_cycle_sum += cycle
             # Decoder contributes time/cycles; efficiency metrics describe the GEMM.
             if not (include_nvfp4_decode and "dequantize_nvfp4_fp8" in op.lower()):
                 fwd_tc_sum = tc_list[i]
                 fwd_hbm_sum = hbm_list[i]
-            # NVFP4 prefill is a decoder followed by GEMM; report their combined time.
-            fwd_time = fwd_time + time_list[i] if include_nvfp4_decode else time_list[i]
+            # One tall wgrad call launches both row routes; count both, even with identical names.
+            fwd_time = fwd_time + time_list[i] if grouped or include_nvfp4_decode else time_list[i]
     # calculate statistics data
     if fwd_cycle_sum != 0:
         # fwd unit case
@@ -1068,7 +1076,8 @@ def run_cycle_on_device(cases, output_file, dev="gpu", mode="metrics", gpu_id="0
     # Kernel filter for the PPU profiler. `attention_` is needed because the C++ JIT emits
     # `ppu00*_attention_mqa_logits_*` / `ppu00*_attention_paged_mqa_logits_*`, which match none of the other terms.
     # Without it the profiler silently reports 0 for these attention kernels.
-    ppu_kernel_name = "--kernel-name 'regex:Kernel|device_kernel|batched_gemvt*|gemm*|attention_|mhc|w4a8_nvfp4|dequantize_nvfp4_fp8'"
+    grouped_filter = "|".join(_GROUPED_KERNELS)
+    ppu_kernel_name = f"--kernel-name 'regex:{grouped_filter}|Kernel|device_kernel|batched_gemvt*|gemm*|attention_|mhc|w4a8_nvfp4|dequantize_nvfp4_fp8'"
     output_lines = list()
     headers = ["casename","time(us)","cycle","tc efficiency", "hbm efficiency", "dtype", "result", "cmd", "detail"]
     # new_row=["casename"]  metrics.get("name", [])  ["detail"]
@@ -2489,9 +2498,9 @@ torch.cuda.synchronize()
 
 
 def _check_k_grouped_nopad_wgrad_contract():
-    _check_wgrad_dump_replay()
     if not get_acc_check():
         return
+    _check_wgrad_dump_replay()
     previous_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
@@ -3412,7 +3421,19 @@ def test_m_grouped_gemm_nopad(args) -> None:
         projection = args["projection"]
         if args["data_type"] != torch.bfloat16 or projection not in ("nt", "nn") or not is_ppu1v5_device():
             raise ValueError("expert projection requires PPU1.5 BF16 and projection:nt or nn")
-        if get_acc_check():
+        if not get_acc_check():
+            # ACU profiles exactly one projection, without references or graph replays.
+            m, n, k, groups = (args[key] for key in ("m", "n", "k", "groups"))
+            x = torch.empty((m, k), device="cuda", dtype=torch.bfloat16)
+            out = x.new_empty((m, n))
+            weights = x.new_empty((groups, n, k) if projection == "nt" else (groups, k, n))
+            ptrs = torch.tensor([w.data_ptr() for w in weights], device=x.device, dtype=torch.int64)
+            ends = torch.arange(1, groups + 1, device=x.device, dtype=torch.int32) * m // groups
+            if projection == "nt":
+                deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs, out=out, ends=ends)
+            else:
+                deep_gemm.m_grouped_bf16_gemm_nn_nopad(x, ptrs, out, ends)
+        else:
             _check_unstacked_bf16_projections(projection)
             print(f"BF16 expert projection {projection} passed")
         return
