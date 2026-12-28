@@ -77,7 +77,8 @@ template <
   bool WarpSpecialized_ = false,
   bool AdaptiveRows = false,
   bool SplitOperandLoads = default_fp4_split_loads(size<0>(TileShape_{}), size<1>(TileShape_{})),
-  bool DeferScatterStores = false>
+  bool DeferScatterStores = false,
+  uint32_t CopyWorkers = 1>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -401,6 +402,18 @@ struct CollectiveMmaScaleFp4
     int preloaded_stages = 0;
   };
 
+  // Both K0 prefetch and the remaining stripes consume all cooperating producers.
+  static CUTLASS_DEVICE void wait_copy(Params const& params, int lane_idx, uint32_t stripe) {
+    if constexpr (CopyWorkers == 1) {
+      deep_gemm::comm::wait_copy_stripe(params.copy_ready_flags, params.generation, stripe);
+    } else {
+      static_assert(CopyWorkers <= 32);
+      if (lane_idx < CopyWorkers)
+        deep_gemm::comm::wait_copy_stripe(params.copy_ready_flags + lane_idx, params.generation, stripe);
+      __syncwarp();
+    }
+  }
+
   static CUTLASS_DEVICE void wait_sfa(Params const& params, int warp_idx, int lane_idx) {
     // One lane acquires each nonempty partition before the first SFA load.
     using Layout = deep_gemm::FusedSfaPartitionLayout;
@@ -566,15 +579,13 @@ struct CollectiveMmaScaleFp4
       if constexpr (StripeK > 0 && StripeK >= SfaTotalKTiles) {
         // K0 acquires the entire M block when the producer publishes just once.
         if (warp_idx == 0 && !pipeline.preloaded_stages && ks_loaded_k == 0)
-          deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1);
+          wait_copy(params_, lane_idx, 1);
       } else if constexpr (StripeK > 0) {
         if (warp_idx == 0 && ks_loaded_k >= pipeline.preloaded_stages && ks_loaded_k % StripeK == 0)
-          deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation,
-                                            ks_loaded_k / StripeK + 1);
+          wait_copy(params_, lane_idx, ks_loaded_k / StripeK + 1);
       } else if constexpr (SfaScaleBlocks > 0) {
         volatile uint32_t* ks_flags = params_.copy_ready_flags;
         const int ks_ktpf = static_cast<int>(params_.copy_k_tiles_per_flag);
-        const uint32_t ks_generation = params_.generation;
         // Only the A producer warp consumes the block-copy buffer. Let the
         // independent B/SFA/SFB producer warps enqueue their first async group
         // while warp 0 is polling the A-stripe ready flag; the later CTA-wide
@@ -582,9 +593,7 @@ struct CollectiveMmaScaleFp4
         // the first MMA reads shared memory.
         if (warp_idx == 0 && ks_flags != nullptr &&
             ks_loaded_k >= ks_next_bnd) {
-          const uint32_t stripe_ready = ks_cur_stripe + 1;
-          deep_gemm::comm::wait_copy_stripe(ks_flags, ks_generation, stripe_ready);
-          ++ks_cur_stripe;
+          wait_copy(params_, lane_idx, ++ks_cur_stripe);
           ks_next_bnd += ks_ktpf;
         }
       }

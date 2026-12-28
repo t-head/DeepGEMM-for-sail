@@ -30,7 +30,7 @@ __device__ __forceinline__ void reshape_sfa(
     uint16_t* __restrict__ local_sfa_buf,
     uint32_t* smem_rank_prefix,
     layout::TokenSrcMetadata* __restrict__ src_info,
-    uint32_t capacity,
+    uint32_t capacity, const volatile uint32_t* ready, uint32_t generation,
     uint32_t row_begin = 0,
     uint32_t row_count = 0xffffffffu)
 {
@@ -43,6 +43,8 @@ __device__ __forceinline__ void reshape_sfa(
     if (threadIdx.x < NumRanks)
         smem_rank_prefix[threadIdx.x] = __ldbl(
             expert_rank_prefix + expert_local * NumRanks + threadIdx.x);
+    // Wait alongside the prefix loads, before any warp reads a token slot.
+    if (ready && threadIdx.x == NumThreads - 1) comm::wait_expert_metadata(ready, generation);
     __syncthreads();
 
     uint32_t compact_base_m = smem_rank_prefix[NumRanks];
@@ -115,7 +117,7 @@ __device__ __forceinline__ void reshape_sfa(
     });
 }
 
-template <class TileScheduler, uint32_t BlockM, uint32_t NumThreads>
+template <class TileScheduler, uint32_t BlockM, uint32_t NumThreads, bool PublishLayout, uint32_t ShortRows>
 __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
     const sched::MegaMoESchedulerArguments& sched, layout::MegaMoESignals* signals,
     char* smem_buf, uint32_t generation, uint32_t capacity) {
@@ -133,16 +135,24 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
         kHidden, TileScheduler::SHAPE_N / 2, sched.staging);
 
     volatile uint32_t* ready = signals->preprocess_ready;
+    // Only a separately published layout needs another wait before reading token slots.
+    const auto* pending_routes = PublishLayout && !DG_MEGAMOE_SPLIT_SYNC ? ready : nullptr;
     auto* smem = reinterpret_cast<uint32_t*>(smem_buf);
     const auto* token_topk = sched.dispatch_token_topk + (generation & 1u) * (sched.staging.tokens / sizeof(uint32_t));
 
     if (!DG_MEGAMOE_SPLIT_SYNC && blockIdx.x == 0) {
-        prepare_stage1_metadata<TileScheduler, NumThreads>(
+        prepare_stage1_metadata<TileScheduler, NumThreads, PublishLayout, ShortRows>(
             sched, signals, buffers, smem_buf, generation, capacity,
             gridDim.x - TileScheduler::kNumCopyBlocks);
     } else {
         if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
-            if (threadIdx.x == 0) comm::wait_expert_metadata(ready, generation);
+            if (threadIdx.x == 0) {
+                if constexpr (PublishLayout) {
+                    while ((tix::ld_ready_flag_uncached(ready) & ~kPreprocessMetadataReadyBit) != generation) { }
+                } else {
+                    comm::wait_expert_metadata(ready, generation);
+                }
+            }
         }
         if (blockIdx.x >= TileScheduler::kNumCopyBlocks) {
             __syncthreads();
@@ -158,7 +168,8 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads, true>(
                         buffers.staging_scales[1].data<uint16_t>(signals),
                         token_topk, sched.expert_rank_prefix,
-                        entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, capacity, row_begin, BlockM);
+                        entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, capacity,
+                        pending_routes, generation, row_begin, BlockM);
                     __ppu_threadfence_uncache();
                     __syncthreads();
                     if (threadIdx.x == 0) {
@@ -183,7 +194,8 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads>(
                         buffers.staging_scales[1].data<uint16_t>(signals),
                         token_topk, sched.expert_rank_prefix,
-                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info, capacity);
+                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info, capacity,
+                        pending_routes, generation);
 
                     __ppu_threadfence_uncache();
                     __syncthreads();
