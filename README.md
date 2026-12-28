@@ -629,6 +629,15 @@ See the [indexer API guide](docs/api/indexer.md) for all signatures, dtype
 and layout contracts, metadata generation, top-k coordinate mapping and
 recommended 810E/M890 integration settings.
 
+#### Paged MoBA MQA logits (Zhenwu M890)
+
+Use `fp8_fp4_paged_mqa_moba_logits` for signed D256 block scores or
+`fp8_fp4_paged_mqa_moba_logits_topk` for up to 511 historical block IDs
+per query and their query positions. Both operations support up to
+10,485,760 tokens per request. Use the `_ragged` variants for batches
+with different query counts and history lengths. See the [paged MoBA
+input and output layouts](docs/api/indexer.md#paged-moba-indexer-on-m890).
+
 #### Sparse MQA logits (Zhenwu M890 / 810E)
 
 Sparse MQA computes indexer logits only for selected KV blocks, for both

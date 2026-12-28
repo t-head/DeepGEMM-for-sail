@@ -142,6 +142,14 @@ from ._C import (
     int8_paged_mqa_logits,
     fp8_paged_mqa_logits,
     fp8_fp4_paged_mqa_logits,
+    # Attention kernels (MoBA paged MQA logits)
+    fp8_split_paged_mqa_moba_topk_verify4,
+    fp8_fp4_paged_mqa_moba_topk_verify4,
+    get_moba_verify4_workspace_size,
+    fp8_fp4_paged_mqa_moba_logits,
+    fp8_fp4_paged_mqa_moba_logits_topk,
+    fp8_fp4_paged_mqa_moba_logits_ragged,
+    fp8_fp4_paged_mqa_moba_logits_topk_ragged,
     # Attention kernels (avg MQA logits)
     int8_mqa_avg_logits,
     int8_paged_mqa_avg_logits,

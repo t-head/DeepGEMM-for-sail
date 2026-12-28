@@ -25,6 +25,8 @@ def device_version_supported(one_case):
     if (gemm_type in ('DenseGemm', 'Normal') and one_case.get('layout') in ('nn', 'tn', 'tt')
             and get_arch_version() != 89):
         return False, 'Transposed BF16 dense layouts require M890'
+    if gemm_type == 'PagedMqaMobaLogits' and get_arch_version() != 89:
+        return False, 'PagedMqaMobaLogits requires M890'
     if gemm_type in ('V41fQkvLora', 'V41fWvOProj', 'MegaHC', 'DenseFused', 'AllGatherGemm') and get_arch_version() != 89:
         return False, f'{gemm_type} requires M890'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):
@@ -79,6 +81,11 @@ def device_sync_at_exit():
         torch.cuda.synchronize()
         print("Device synchronized on exit.")
 atexit.register(device_sync_at_exit)
+
+
+def run_paged_mqa_moba_logits(args):
+    from test_attention import replay_paged_mqa_moba_logits
+    return replay_paged_mqa_moba_logits(args, check_accuracy=get_acc_check(), benchmark=get_benchmark())
 
 
 def run_attention_regression(args):
@@ -144,6 +151,7 @@ def call_test_func(gemm_type, func_args):
         "Normal": test_gemm,
         "MqaLogits": test_mqa_logits,
         "PagedMqaLogits": test_paged_mqa_logits,
+        "PagedMqaMobaLogits": run_paged_mqa_moba_logits,
         # Avg variants reuse the same test functions, which branch on gemm_type
         "MqaAvgLogits": test_mqa_logits,
         "PagedMqaAvgLogits": test_paged_mqa_logits,

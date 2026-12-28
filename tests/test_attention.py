@@ -496,6 +496,7 @@ def test_paged_mqa_logits_loop():
         case = 'PagedMqaLogits,data_type:int8,batch_size:8,next_n:1,num_heads:32,head_dim:128,pre_distribution:[4090,0,1,0,1],distribution:[4090,0,1,0,1,100,200,300]'
         set_acc_check(False)
         test_paged_mqa_logits(parse_deepgemm_string_re(case))
+    test_fp8_fp4_paged_mqa_moba_logits()
     test_fp8_paged_mqa_logits_grouped_graph_replay(8, 65)
     test_fp8_paged_mqa_logits_grouped_graph_replay(32, 32769)
     # H32 needs two waves of three grouped workers per CU to enable both schedules.
@@ -509,6 +510,99 @@ def test_paged_mqa_logits_loop():
         test_fp8_paged_mqa_logits_grouped_graph_replay(64, capacity, head_dim=64)
     test_fp8_paged_mqa_logits_grouped_graph_replay(64, 513, head_dim=64, num_queries=1025)
     print("Passed\n")
+
+
+def replay_paged_mqa_moba_logits(args, *, check_accuracy=True, benchmark=False):
+    """Replay one logged shape on signed unit keys, including cutoff ties."""
+    rows, start = args['seq_len_q'], args['start_pos']
+    pitch, select = args['page_stride'], args['topk']
+    if args['data_type'] != torch.uint8 or select not in (0, 1):
+        raise ValueError('expected MXFP4 keys and topk:0 or 1')
+    offsets = args.get('cu_seqlens_q', [0, rows])
+    starts = args.get('start_positions', [start])
+    ragged = 'cu_seqlens_q' in args
+    if (not starts or len(offsets) != len(starts) + 1 or offsets[0] != 0 or offsets[-1] != rows
+            or (ragged and not select)):
+        raise ValueError('invalid ragged TopK metadata')
+    spans = [(lo, hi, pos) for lo, hi, pos in zip(offsets, offsets[1:], starts)]
+    if (rows <= 0 or pitch < 2176 or pitch % 8
+            or any(hi < lo or not 0 <= pos <= 10 * 2**20 - (hi - lo) for lo, hi, pos in spans)):
+        raise ValueError('invalid query span or MXFP4 page stride')
+    pages = max((pos + hi - lo + 63) // 64 for lo, hi, pos in spans if hi > lo)
+    device = 'cuda'
+    q = torch.ones((rows, 32, 256), device=device, dtype=torch.bfloat16)
+    # The first two heads average to one, as do the remaining heads.
+    q[:, 0].fill_(-1)
+    q[:, 1].fill_(3)
+    table = torch.arange(pages - 1, -1, -1, dtype=torch.int32, device=device)
+    storage = torch.empty((pages, pitch), device=device, dtype=torch.uint8)
+    cache = storage[:, :2176].view(pages, 16, 136)
+    cache[..., 128:] = 127
+    # Alternate the sign pattern by physical page to expose translation errors.
+    cache[:, :8, :128] = 0xaa
+    cache[:, 8:, :128] = 0x22
+    cache[1::2, :, :128].bitwise_xor_(0x88)
+    kwargs = dict(q=q, fused_kv_cache=cache, block_table=table, start_pos=start)
+    op = deep_gemm.fp8_fp4_paged_mqa_moba_logits
+    if select:
+        op = deep_gemm.fp8_fp4_paged_mqa_moba_logits_topk
+        kwargs.update(tile_size=args['tile_size'], sorted=bool(args.get('sorted', 0)))
+        if ragged:
+            op = deep_gemm.fp8_fp4_paged_mqa_moba_logits_topk_ragged
+            table = torch.stack([table.roll(i) for i in range(len(starts))])
+            kwargs.pop('start_pos')
+            kwargs.update(block_table=table, cu_seqlens_q=offsets, start_positions=starts)
+
+    def run():
+        return op(**kwargs)
+
+    if benchmark:
+        from deep_gemm.testing import bench
+        elapsed = bench(run)
+        print(f" > Perf (rows={rows}, start={start}, topk={select}): {elapsed * 1e6:.2f} us")
+    if not check_accuracy:
+        return None if benchmark else run()
+    pos = torch.cat([torch.arange(p, p + hi - lo, device=device, dtype=torch.int32) for lo, hi, p in spans])
+    if select:
+        ids, positions = run()
+        assert ids.shape == (rows, 511) and ids.dtype == positions.dtype == torch.int32
+        assert torch.equal(positions, pos)
+    else:
+        scores = run()
+        width = (start + rows - 1) // 4
+        assert scores.shape == (rows, width) and scores.dtype == torch.float32
+        col = torch.arange(width, device=device)
+        positive_key = (col % 16 >= 8) ^ (table[col // 16] % 2 != 0)
+        values = torch.where(positive_key, 256., -256.)
+    # Bound reference memory even for a very long recorded request.
+    for b, (lo, hi, _) in enumerate(spans):
+        if lo == hi:
+            continue
+        mapping = table[b] if ragged else table
+        count = pos[lo:hi] // 4
+        if select:
+            block = ids[lo:hi].sort(1).values
+            assert (block[:, 0] >= -1).all() and (block[:, -1] < count).all()
+            assert ((block[:, 1:] > block[:, :-1]) | (block[:, 1:] == -1)).all()
+            assert ((block >= 0).sum(1) == count.clamp_max(511)).all()
+            tail = count % 16
+            inverted = mapping[count // 16] % 2 != 0
+            positive = (count // 16) * 8 + torch.where(inverted, tail.clamp_max(8), (tail - 8).clamp_min(0))
+            chosen = (block % 16 >= 8) ^ (mapping[block.clamp_min(0) // 16] % 2 != 0)
+            assert (((block >= 0) & chosen).sum(1) == positive.clamp_max(511)).all()
+        else:
+            for r in range(lo, hi, 64):
+                end = min(r + 64, hi)
+                expected = torch.where(col < pos[r:end, None] // 4, values, -torch.inf)
+                assert torch.equal(scores[r:end], expected)
+
+
+def test_fp8_fp4_paged_mqa_moba_logits():
+    if is_ppu1v5_device():
+        for rows in (1, 4, 5, 64):
+            for topk in (0, 1):
+                replay_paged_mqa_moba_logits(dict(data_type=torch.uint8, seq_len_q=rows, start_pos=64,
+                                                   page_stride=2176, topk=topk, tile_size=0))
 
 
 def test_fp8_paged_mqa_logits_grouped_graph_replay(

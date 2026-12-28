@@ -270,6 +270,8 @@ class HGCCCompiler final: public Compiler {
     }
 
 public:
+    const std::filesystem::path& get_compiler_path() const { return hgcc_path; }
+
     HGCCCompiler() {
         // Locate the offline compiler binary
         hgcc_path = sdk_home / "bin" / "hgcc";
@@ -391,6 +393,9 @@ public:
                 }
             }
         }
+        // The MoBA register schedule is validated against the SDK defaults.
+        if (name == "ppu0015_mqa_moba_row" || name == "ppu0015_fp8_fp4_paged_mqa_moba_logits")
+            per_kernel_flags.clear();
         // Include paths for actlize and DeepGEMM headers
         std::string include_flags;
         for (const auto& path: actlize_include_paths())

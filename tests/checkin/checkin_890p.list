@@ -695,6 +695,14 @@ MqaLogits,data_type:fp4,seq_len_q:1024,seq_len_kv:8192,num_heads:64,head_dim:128
 MqaLogits,data_type:fp4,seq_len_q:257,seq_len_kv:8712,num_heads:32,head_dim:128
 MqaLogits,data_type:fp4,seq_len_q:257,seq_len_kv:8712,num_heads:64,head_dim:128
 
+# ============ PagedMqaMobaLogits ============
+PagedMqaMobaLogits,data_type:fp4,seq_len_q:1,start_pos:4096,page_stride:2176,topk:0,tile_size:4096
+PagedMqaMobaLogits,data_type:fp4,seq_len_q:4,start_pos:4094,page_stride:11776,topk:1,tile_size:0
+PagedMqaMobaLogits,data_type:fp4,seq_len_q:5,start_pos:63,page_stride:2176,topk:0,tile_size:4096
+PagedMqaMobaLogits,data_type:fp4,seq_len_q:129,start_pos:4095,page_stride:11776,topk:1,tile_size:64
+PagedMqaMobaLogits,data_type:fp4,seq_len_q:5,start_pos:1048574,page_stride:2176,topk:1,tile_size:64
+PagedMqaMobaLogits,data_type:fp4,seq_len_q:9,start_pos:0,page_stride:2176,topk:1,tile_size:64,cu_seqlens_q:[0,1,1,5,9],start_positions:[63,0,4093,8191]
+
 # ============ PagedMqaLogits ============
 
 # --- PagedMqaLogits / fp8 ---
