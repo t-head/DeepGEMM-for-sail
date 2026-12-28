@@ -821,6 +821,11 @@ static bool bf16_compact_square(int m, int n, int sms) {
     return waves > 1 && blocks(240) <= waves * sms;
 }
 
+static bool bf16_overlap_rectangle(int m, int n, int k, int block_n, int64_t waves, int blocks_per_wave) {
+    return k > m && k > 2048 && k <= 8192 && k % 64 == 0 && waves > 3 &&
+           n % block_n == 0 && n / block_n <= 2 * blocks_per_wave;
+}
+
 // 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 
@@ -1483,6 +1488,39 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                 }
             }
         }
+        if constexpr (Variant == Bf16GemmVariant::kDefault && std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
+            // With multiple CTA rows, trade some panel reuse for a fourth
+            // pipeline stage and fewer accumulators per warp.
+            if (ppu1v5 && !limited && !from_runtime_lut && bm == 256 && bn == 320 &&
+                wm == 64 && wn == 80 && bk == 64 && warp_k == bk && nst == 3 &&
+                m > bm && k > 2048 && k % bk == 0 && n % 8 == 0 &&
+                std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0) {
+                const auto blocks = [&](int h, int w) {
+                    return ceil_div<int64_t>(m, h) * ceil_div<int64_t>(n, w);
+                };
+                const auto waves = [&](int h, int w) {
+                    return ceil_div<int64_t>(blocks(h, w), num_sms);
+                };
+                const auto panels = [&](int h, int w) {
+                    return m * ceil_div<int64_t>(n, w) + n * ceil_div<int64_t>(m, h);
+                };
+                // These three-stage tiles have one resident CTA per CU.
+                const bool keep_overlap = use_memory_policies &&
+                    bf16_overlap_rectangle(m, n, k, bn, waves(bm, bn), num_sms);
+                // CTA area falls to 7/10. Require at least 5% less wave-padded
+                // MMA work and at most 25% more input elements across CTAs.
+                if (!keep_overlap && 14 * waves(224, 256) <= 19 * waves(bm, bn) &&
+                    4 * panels(224, 256) <= 5 * panels(bm, bn)) {
+                    bm = 224;
+                    bn = 256;
+                    wm = 112;
+                    wn = 32;
+                    nst = 4;
+                    ns = std::min<int64_t>(num_sms, blocks(bm, bn));
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                }
+            }
+        }
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, sc);
         if constexpr (CuteRuntime::kRowBias && std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
             if (!from_runtime_lut && ppu1v5)
@@ -1557,12 +1595,11 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         // the next tile's first load under the output stores.
         if constexpr (Variant == Bf16GemmVariant::kDefault &&
                       std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
-            if (use_memory_policies && !limited && k > m && k > 2048 && k <= 8192 &&
-                k % 64 == 0 && waves > 3 && tiles_n <= 2 * blocks_per_wave &&
+            if (use_memory_policies && !limited &&
                 num_stages == 3 && block_k == 64 && warp_k == block_k &&
                 block_m == 4 * warp_m && block_n == 4 * warp_n &&
                 std::min(block_m, block_n) == 256 && std::max(block_m, block_n) == 320 &&
-                n % block_n == 0)
+                bf16_overlap_rectangle(m, n, k, block_n, waves, blocks_per_wave))
                 overlap_on = true;
         }
         MemoryExecutionPolicy memory_policy;
