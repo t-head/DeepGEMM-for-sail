@@ -18,7 +18,7 @@ using namespace cute;
 // transitions and converts FP32 accumulators to the caller's BF16 output.
 template <int FixedN, int FixedK, int BM, int BN, int BK, int WM, int WN,
           int Stages, int MGroup, bool DenseS2Opt, bool PrefetchNextTile,
-          bool StoreScaled, bool PackFp32Scale>
+          bool StoreScaled, bool PackFp32Scale, bool Promote>
 class V41fProjection {
   using X = Underscore;
   using ElementA = cutlass::float_e4m3_t;
@@ -405,8 +405,8 @@ CUTLASS_PRAGMA_UNROLL
       });
     };
 
-    if constexpr (FixedK == kV41Hidden) {
-      // Match dense FP8's FP32 reduction before normalization and requantization.
+    // Match Dense FP8 accumulation before normalization and requantization.
+    if constexpr (Promote) {
       constexpr int segment_k = 512;
       static_assert(FixedK % segment_k == 0 && segment_k % CTA_K == 0);
       CUTLASS_PRAGMA_NO_UNROLL
