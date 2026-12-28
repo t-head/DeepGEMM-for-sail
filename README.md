@@ -360,6 +360,11 @@ wgrad(dy, x, bf16_out, ends)              # Overwrite a BF16 output.
 wgrad(dy, x, bf16_out, ends, c=bf16_out)  # Add the next BF16 update in place.
 ```
 
+Profiling records use `output_mode:overwrite`, `output_mode:alias` or
+`output_mode:separate` to restore the relationship between C and D.
+Indirect records retain the operator name and set `replayable:0` because
+the dump cannot recreate device addresses.
+
 **Separate BF16 buffers.** Pass a BF16 shape descriptor `d` and a device
 `int64` vector `d_ptrs` of addresses for disjoint, 16-byte-aligned, contiguous
 BF16 expert gradients. Pass `c=d` to add in place or omit `c` to overwrite.

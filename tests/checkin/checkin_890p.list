@@ -500,6 +500,9 @@ KGroupedContiguous,data_type:bf16,groups:3,m:136,n:72,k:0,distribution:[0,0,0],a
 
 # The unequal-capacity BF16 case also runs the wgrad API contract checks.
 KGroupedNopad,data_type:bf16,groups:6,m:256,n:256,k:338,distribution:[0,1,65,0,257,15],a_capacity:383,b_capacity:447,bf16_output:1
+KGroupedNopad,data_type:bf16,groups:3,m:128,n:64,k:68,distribution:[0,3,65],bf16_output:1,output_mode:overwrite
+KGroupedNopad,data_type:bf16,groups:3,m:128,n:64,k:68,distribution:[0,3,65],bf16_output:1,output_mode:alias
+KGroupedNopad,data_type:bf16,groups:3,m:128,n:64,k:68,distribution:[0,3,65],bf16_output:1,output_mode:separate
 # Run nonempty workloads for the fallback and the other BF16 tile shapes.
 KGroupedNopad,data_type:bf16,groups:3,m:64,n:64,k:132,distribution:[3,129,0],bf16_output:1
 KGroupedNopad,data_type:bf16,groups:3,m:1152,n:256,k:132,distribution:[3,129,0],bf16_output:1

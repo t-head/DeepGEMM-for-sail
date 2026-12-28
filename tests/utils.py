@@ -2125,7 +2125,7 @@ def _check_k_grouped_bf16_bad_ends(ks, capacities, m, n, *, warm_up):
         print(f"{name} trapped at synchronize and the worker exited normally", flush=True)
 
 
-def _check_k_grouped_bf16_overwrite_output(out, a, b, counts):
+def _check_k_grouped_bf16_overwrite_output(out, a, b, counts, initial=None):
     ref_device = "cpu" if get_ref_backend() == "host" else "cuda"
     expected = torch.empty(out.shape, device=ref_device, dtype=torch.bfloat16)
     saved_tf32 = torch.backends.cuda.matmul.allow_tf32
@@ -2140,7 +2140,10 @@ def _check_k_grouped_bf16_overwrite_output(out, a, b, counts):
                 expected[group].copy_(left.T @ right)
             else:
                 expected[group].zero_()
-                assert torch.count_nonzero(out[group]).item() == 0, "empty BF16 expert was not zeroed"
+                if initial is None:
+                    assert torch.count_nonzero(out[group]).item() == 0, "empty BF16 expert was not zeroed"
+            if initial is not None:
+                expected[group].add_(initial[group].to(ref_device))
             start = end
         assert torch.isfinite(out).all()
         assert calc_diff(out.to(ref_device), expected) < 0.001
@@ -2148,7 +2151,7 @@ def _check_k_grouped_bf16_overwrite_output(out, a, b, counts):
         torch.backends.cuda.matmul.allow_tf32 = saved_tf32
 
 
-def _benchmark_k_grouped_bf16_overwrite(launch, m, n, rows):
+def _benchmark_k_grouped_bf16_output(launch, m, n, rows, mode):
     if rows == 0:
         print("Benchmark skipped: empty operation has no GEMM FLOPs")
         return
@@ -2172,7 +2175,7 @@ def _benchmark_k_grouped_bf16_overwrite(launch, m, n, rows):
             raise RuntimeError("Nonpositive GPU event timing")
         rounds.append(statistics.median(samples))
     us = statistics.median(rounds)
-    print(f" > Performance (deepgemm BF16 overwrite, m={m}, n={n}, sum_k={rows}, 60 samples): "
+    print(f" > Performance (deepgemm BF16 {mode}, m={m}, n={n}, sum_k={rows}, 60 samples): "
           f"{us:.3f} us | throughput: {2 * m * n * rows / us / 1e6:.3f} TFLOPS")
 
 
@@ -2454,7 +2457,39 @@ def _check_wgrad_fp32_tall_projection_accumulation(indirect):
         assert bool((storage[-32:] == -99.0).all())
 
 
+def _check_wgrad_dump_replay():
+    import json
+    import sys
+
+    child = """
+import json, sys, torch
+sys.path[:] = json.loads(sys.argv[1])
+import deep_gemm
+torch.cuda.set_device(int(sys.argv[2]))
+x = torch.ones((3, 64), device="cuda", dtype=torch.bfloat16)
+ends = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
+out = x.new_ones((2, 64, 64))
+ptrs = torch.tensor([t.data_ptr() for t in out], device=x.device, dtype=torch.int64)
+for source in (None, out, out.clone()):
+    deep_gemm.k_grouped_bf16_gemm_tn_nopad(x, x, out, ends, source)
+deep_gemm.k_grouped_bf16_gemm_tn_nopad(x, x, out, ends, d_ptrs=ptrs)
+torch.cuda.synchronize()
+"""
+    env = dict(os.environ, PPU_LIB_SHOW_PARAMS="1", PPU_LIB_DUMP_DEVICE="-1")
+    proc = subprocess.run([sys.executable, "-c", child, json.dumps(sys.path), str(torch.cuda.current_device())],
+                          env=env, capture_output=True, text=True, timeout=180, check=True)
+    records = [line for line in proc.stdout.splitlines() if "--format=" in line]
+    assert len(records) == 4 and all("--format=KGroupedNopad," in line for line in records), records
+    for record, mode in zip(records[:3], ("overwrite", "alias", "separate"), strict=True):
+        args = parse_deepgemm_string_re(record)
+        assert args["output_mode"] == mode and args["bf16_output"] == 1, record
+        assert args["distribution"] == [0, 3], record
+        _test_k_grouped_bf16(args, nopad=True)
+    assert "indirect:1" in records[-1] and "replayable:0" in records[-1], records
+
+
 def _check_k_grouped_nopad_wgrad_contract():
+    _check_wgrad_dump_replay()
     if not get_acc_check():
         return
     previous_tf32 = torch.backends.cuda.matmul.allow_tf32
@@ -2564,8 +2599,18 @@ def _test_k_grouped_bf16(args, *, nopad):
     if groups <= 0 or min(m, n, sum_k) < 0 or max(groups, m, n, sum_k) > 2**31 - 1:
         raise ValueError("Invalid K-grouped dimensions")
     bf16_output = bool(args.get("bf16_output"))
-    if bf16_output and (not nopad or args.get("separate_c") or min(m, n) <= 0 or m % 64 or n % 64):
-        raise ValueError("BF16 overwrite requires KGroupedNopad, M/N divisible by 64 and c=None")
+    default_mode = "overwrite" if bf16_output else "separate" if args.get("separate_c") else "alias"
+    mode = args.get("output_mode", default_mode)
+    if not bf16_output and mode == "overwrite":
+        raise ValueError("packed FP32 GEMM requires C")
+    if mode not in ("overwrite", "alias", "separate") or args.get("indirect"):
+        raise ValueError("unsupported K-grouped replay mode")
+    if "separate_c" in args and bool(args["separate_c"]) != (mode == "separate"):
+        raise ValueError("inconsistent output_mode and separate_c")
+    if args.get("graph_replay") and bf16_output and mode != "overwrite":
+        raise ValueError("unsupported output_mode for graph replay")
+    if bf16_output and (not nopad or min(m, n) <= 0 or m % 64 or n % 64):
+        raise ValueError("BF16 output requires KGroupedNopad and M/N divisible by 64")
     if args.get("graph_replay"):
         if (not nopad or args.get("separate_c")
                 or sum_k == 0 or min(m, n) == 0 or m % 8 or n % 8):
@@ -2597,7 +2642,7 @@ def _test_k_grouped_bf16(args, *, nopad):
                    for k, physical in zip(logical_ks, ks))):
         raise ValueError("logical_ks must fit each physical K segment")
     repeats = args.get("repeats", 2)
-    separate_c = args.get("separate_c", 0)
+    separate_c = args.get("separate_c", int(mode == "separate"))
     if type(repeats) is not int or repeats < 1 or separate_c not in (0, 1):
         raise ValueError("repeats must be positive; separate_c must be 0 or 1")
     a_capacity = args.get("a_capacity", sum_k)
@@ -2632,19 +2677,24 @@ def _test_k_grouped_bf16(args, *, nopad):
         else:
             out = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
 
-        def overwrite():
-            deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, out, ends, c=None)
+        initial = None if mode == "overwrite" else torch.randn_like(out)
+        if mode == "alias":
+            out.copy_(initial)
+        source = out if mode == "alias" else initial
 
-        overwrite()
+        def launch_wgrad():
+            deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, out, ends, c=source)
+
+        launch_wgrad()
         if _acc_check:
-            _check_k_grouped_bf16_overwrite_output(out, a, b, ks)
+            _check_k_grouped_bf16_overwrite_output(out, a, b, ks, initial)
             if storage is not None:
                 assert storage[:8].isnan().all() and storage[-8:].isnan().all(), "BF16 output guard modified"
             # The representative unequal-capacity check-in also covers the API contract.
             if (m, n, ks, a_capacity, b_capacity) == (256, 256, [0, 1, 65, 0, 257, 15], 383, 447):
                 _check_k_grouped_nopad_wgrad_contract()
         if get_benchmark():
-            _benchmark_k_grouped_bf16_overwrite(overwrite, m, n, sum(logical_ks))
+            _benchmark_k_grouped_bf16_output(launch_wgrad, m, n, sum(logical_ks), mode)
         return
 
     initial = torch.randn((groups, m, n), device="cuda", dtype=torch.float32)

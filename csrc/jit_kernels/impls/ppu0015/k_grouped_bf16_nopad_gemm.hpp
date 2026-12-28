@@ -158,13 +158,29 @@ static void launch_profiled_k_grouped_nopad(const std::shared_ptr<KernelRuntime>
                                           const torch::Tensor& ends) {
     DgProfParam profile;
     const auto& info = args.launch_info;
-    // The replay format represents contiguous destinations only.
-    if (!is_indirect_wgrad(info.mode) && profiling_enabled()) {
+    if (profiling_enabled()) {
+        const bool indirect = is_indirect_wgrad(info.mode);
+        const bool overwrite = info.mode == KGroupedNopadMode::IndirectFP32Overwrite ||
+                               info.mode == KGroupedNopadMode::IndirectBF16Overwrite ||
+                               info.mode == KGroupedNopadMode::BF16Overwrite;
         const auto& params = args.kernel_params;
-        profile.set_k_grouped_nopad_params(params.num_groups, params.shape_m, params.shape_n,
-                                          a_capacity, b_capacity, info.separate_c,
-                                          is_compile_only() ? nullptr : ends.data_ptr<int32_t>(),
-                                          current_stream());
+        if (indirect) {
+            // A pointer table cannot be reconstructed from a shape record.
+            profile = DgProfParam("KGroupedNopad", "bf16");
+            profile.add_params("groups", params.num_groups);
+            profile.add_params("m", params.shape_m);
+            profile.add_params("n", params.shape_n);
+            profile.add_params("indirect", 1);
+            profile.add_params("replayable", 0);
+        } else {
+            const bool separate = !overwrite && params.source_c_ptr != params.c_ptr;
+            profile.set_k_grouped_nopad_params(params.num_groups, params.shape_m, params.shape_n,
+                                              a_capacity, b_capacity, separate,
+                                              is_compile_only() ? nullptr : ends.data_ptr<int32_t>(),
+                                              current_stream());
+        }
+        profile.add_params("output_mode", overwrite ? "overwrite" :
+                           indirect || params.source_c_ptr == params.c_ptr ? "alias" : "separate");
         if (!is_fp32_wgrad(info.mode))
             profile.add_params("bf16_output", 1);
     }
