@@ -203,6 +203,9 @@ static void launch_gemm(typename Runtime::Args& args, int expected_m) {
     const auto& info = args.launch_info;
     const auto name = args.kernel_name;
     const auto runtime = compiler->build(name, Runtime::generate(args));
+    if (!Runtime::kIsLinear1 && std::string_view(name) == kReduceKernelName) {
+        args.launch_args.smem_size = 0;
+    }
     const int blocks = get_kernel_occupancy(runtime, args.launch_args.block_dim.x, args.launch_args.smem_size);
     args.launch_args.grid_dim.x = info.num_sms * blocks;
     if constexpr (Runtime::kIsLinear1) {
@@ -314,8 +317,10 @@ static auto make_linear2_args(
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
-                        .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX},
-        .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
+                        .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX,
+                        .warp_pipeline = config.warp_pipeline},
+        .launch_args = {dim3(1), dim3(config.warp_pipeline ? scatter_pipeline::kCtaThreads :
+            config.num_warps() * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, m, l2_acts, l2_acts_sf, l2_weights, l2_weights_sf),
         .epilogue = {.src_info = src_info, .masked_m = masked_m,
                      .token_capacity = static_cast<uint32_t>(num_max_tokens_per_rank)},
@@ -336,12 +341,24 @@ static void ppu0015_fp4_fp4_mega_moe(
     float activation_clamp, int expected_m, GatedActivation activation,
     float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
+    const auto& phase_cfg = mega_moe_phase_state();
+    const int phase = phase_cfg.phase;
+    const int full_sms = (phase == 4 || phase == 7 || phase == 8)
+        ? device_runtime->get_prop()->multiProcessorCount
+        : device_runtime->get_num_sms();
     const auto& config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
-                                             hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
-                                             num_tokens, num_topk, activation);
+                                            hidden, intermediate_hidden, expected_m, full_sms,
+                                            num_tokens, num_topk, activation);
     const auto& l1_config = config.l1;
-    const auto& l2_config = config.l2;
+    MegaMoEL2Config l2_config = config.l2;
+    if (phase == 8) {
+        // Phase state follows the host thread, not the current device.
+        TORCH_CHECK(phase_cfg.l2_sms > 0 && phase_cfg.l2_sms <= full_sms,
+                    "Invalid L2 SM budget ", phase_cfg.l2_sms, " for launch device with ", full_sms, " SMs");
+        l2_config.num_sms = phase_cfg.l2_sms;
+    }
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
+    const bool l2_split_sync = (phase == 4 || phase == 8) || split_sync;
 
     auto scheduler = make_mega_moe_scheduler<uint16_t>(mega_buffer, base, num_ranks * num_max_tokens_per_rank);
     auto* masked_m = scheduler.grouped_layout;
@@ -367,14 +384,30 @@ static void ppu0015_fp4_fp4_mega_moe(
         l2_args.reduce_output = y.data_ptr();
         l2_args.tokens = num_tokens;
         l2_args.topk = num_topk;
-        l2_args.split_sync = split_sync;
+        l2_args.split_sync = l2_split_sync;
+
+        if (phase == 4) {
+            l2_args.launch_info.num_sms = full_sms;
+            l2_args.kernel_name = kReduceKernelName;
+            launch_gemm<Linear2Runtime>(l2_args, expected_m);
+            return;
+        }
+        if (phase == 8) {
+            launch_gemm<Linear2Runtime>(l2_args, expected_m);
+            launch_scatter_sync(num_ranks, signals);
+            return;
+        }
 
         launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
                               l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
                               l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync);
-        if (split_sync) {
+        if (phase == 7) {
+            return;
+        }
+        if (l2_split_sync) {
             launch_gemm<Linear2Runtime>(l2_args, expected_m);
             launch_scatter_sync(num_ranks, signals);
+            l2_args.launch_info.num_sms = full_sms;
             l2_args.kernel_name = kReduceKernelName;
         }
         launch_gemm<Linear2Runtime>(l2_args, expected_m);

@@ -74,7 +74,8 @@ template <
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
     int kScatterWaitKiB = 0, unsigned kPanelMask = 0, int kSlabStrideBytes = 0,
-    bool kEarlyRoute = false, int kScatterTopK = 0, bool kDeferScatterStores = false>
+    bool kEarlyRoute = false, int kScatterTopK = 0, bool kDeferScatterStores = false,
+    int kPipelineSlots_ = 3>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -88,7 +89,7 @@ public:
     using ElementCompute = typename ThreadEpilogueOp::ElementCompute;
     static constexpr int kWorldSize_ = kWorldSize;
     static constexpr bool kWarpPipeline = kWarpPipeline_;
-    static constexpr int kPipelineSlots = 3;
+    static constexpr int kPipelineSlots = kPipelineSlots_;
     static constexpr int kReadyBarrier = 4;
     static constexpr int kFreeBarrier = kReadyBarrier + kPipelineSlots;
     static_assert(!kWarpPipeline ||

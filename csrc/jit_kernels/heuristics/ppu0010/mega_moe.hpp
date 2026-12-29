@@ -90,7 +90,9 @@ static Stage1RoutePolicy select_stage1_routes(
     return token_waves_fit && !spread_peer_work ? Stage1RoutePolicy::PerToken : Stage1RoutePolicy::PerPeer;
 }
 
-struct MegaMoEL2Config : MegaMoEPhaseConfig {};
+struct MegaMoEL2Config : MegaMoEPhaseConfig {
+    bool warp_pipeline = false;
+};
 
 struct MegaMoEConfig {
     MegaMoEL1Config l1;
@@ -361,6 +363,22 @@ static MegaMoEL2Config get_l2_config(
         config = {num_sms, bm, bn, bk, wm, wn, stages,
             std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
                 stages, bm, bn, wm, wn, bk, n, false, false))};
+    } else if (n == 5120 && k == 1152 && config.block_n == 256 &&
+               ((num_experts_per_rank >= 24 && expected_m > 0 && expected_m <= 32) ||
+                (num_experts_per_rank >= 7 && expected_m >= 96 && expected_m <= 128))) {
+        // With short rows, a dedicated scatter warp needs a longer queue to
+        // amortize its cost. Near a full BM128 tile, seven experts suffice.
+        // Leave the middle and spill ranges on the regular kernel.
+        const auto t = expected_m <= 32 ? CopyTile{64, 256, 64, 32, 64, 4}
+                                        : CopyTile{128, 256, 128, 64, 64, 3};
+        const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            t.stages, t.bm, t.bn, t.wm, t.wn, t.bk, n, false, false));
+        // Producer and scatter warps use disjoint storage. Explicit tuning
+        // records above retain their original direct-scatter policy.
+        const int slots = t.bm == 64 ? 2 : 4;
+        const int total_smem = smem + slots * 32 * t.bn * static_cast<int>(sizeof(cutlass::bfloat16_t));
+        if (total_smem <= 256 * 1024)
+            return {{config.num_sms, t.bm, t.bn, t.bk, t.wm, t.wn, t.stages, total_smem}, true};
     }
     // Scatter uses b32x2 bulk stores for BN128 and b32x4 for BN256.
     // The owner protocol lets each reader match its writer's layout.

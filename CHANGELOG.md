@@ -8,6 +8,10 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
+- **M890 MXFP4 MegaMoE** adds optional
+  [split execution](docs/api/mega_moe_split.md) via `set_mega_moe_phase_config`.
+  The default remains a complete forward.
+
 - **M890 BF16 sequence parallelism** adds
   [`bf16_all_gather_gemm_nn`](docs/ALL_GATHER_GEMM.md#bf16-input) for row-parallel
   input gradients and [`bf16_gemm_nn_reduce_scatter`](README.md#bf16-and-fp8-gemm--reducescatter)
