@@ -1494,7 +1494,9 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                                     (bm == 320 && bn == 256 && n > bn && k > m));
             const bool partial_column = nst == 4 && k > m && std::min(bm, bn) == 192 &&
                                         std::max(bm, bn) == 320 && wm == bm / 4 && wn == bn / 4 && n % bn != 0;
-            if ((multi_row || partial_column) && ppu1v5 && !limited && !from_runtime_lut &&
+            const bool align_columns = nst == 4 && bm == 320 && bn == 192 && wm == 80 && wn == 48 &&
+                                       n % bn != 0 && n % 256 == 0;
+            if ((multi_row || partial_column || align_columns) && ppu1v5 && !limited && !from_runtime_lut &&
                 bk == 64 && warp_k == bk && k > 2048 && k % bk == 0 && n % 8 == 0 &&
                 std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0) {
                 const auto blocks = [&](int h, int w) {
@@ -1534,6 +1536,16 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     bm = bn = 240;
                     wm = 80;
                     wn = 48;
+                    ns = std::min<int64_t>(num_sms, blocks(bm, bn));
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                } else if (align_columns && waves(224, 256) <= waves(bm, bn) &&
+                           14 * blocks(224, 256) <= 15 * blocks(bm, bn) &&
+                           4 * panels(224, 256) <= 5 * panels(bm, bn)) {
+                    // Cover full columns at 14/15 of the original per-wave work.
+                    bm = 224;
+                    bn = 256;
+                    wm = 112;
+                    wn = 32;
                     ns = std::min<int64_t>(num_sms, blocks(bm, bn));
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
