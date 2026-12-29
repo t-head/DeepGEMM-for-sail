@@ -242,7 +242,7 @@ class _AGStorage:
 
     def check_plan(self, *config):
         # Only construction and plan-cache misses enter this collective. A single
-        # peer without the private extension disables CE for the whole group.
+        # rank without asynchronous copy support disables CE for the group.
         configs = [None] * self.world
         local = (repr(config), cpp._GemmAGContext.has_copy_engine())
         dist.all_gather_object(configs, local, group=self.group)

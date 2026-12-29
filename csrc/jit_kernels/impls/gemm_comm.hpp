@@ -12,8 +12,8 @@
 #include "../../utils/layout.hpp"
 #include "../heuristics/gemm_comm.hpp"
 
-#include "../../utils/hggc_copy_engine.hpp"
 #include <ATen/cuda/CUDAEvent.h>
+#include <hggc.h>
 #include <hggc_runtime_api.h>
 #include "ppu0010/bf16_gemm.hpp"
 #include "ppu0015/fp8_gemm.hpp"
@@ -405,13 +405,13 @@ void ppu0015_wait_ag_dma_peer(deep_gemm::gemm_comm::AgPeerWaitParams p) {
 };
 
 inline void all_gather_wait_peer(const torch::Tensor& state, int rank, int rows, bool launch,
-                                 int chunk_rows, int world, bool tail_flags, bool binary_ready = false) {
+                                 int chunk_rows, int world, bool binary_ready = false) {
     TORCH_CHECK(state.is_cuda() && state.is_contiguous() && state.scalar_type() == torch::kLong && state.numel() == 5 &&
                     (world == 2 || world == 4 || world == 8) && rank >= 0 && rank < world &&
                     rows > 0 && rows <= 32768 && chunk_rows > 0 && chunk_rows <= rows,
                 "invalid AllGather peer wait arguments");
     const GemmAGPeerWaitRuntime::Args a{{dim3(1), dim3(32), 0},
-                                     {state.data_ptr<int64_t>(), rank, world, ceil_div(rows, chunk_rows), tail_flags, binary_ready}};
+                                     {state.data_ptr<int64_t>(), rank, world, ceil_div(rows, chunk_rows), binary_ready}};
     const auto& kernel = compiler->build_cached<GemmAGPeerWaitRuntime>("ppu0015_wait_ag_dma_peer", a);
     if (launch)
         GemmAGPeerWaitRuntime::launch(kernel, a);
@@ -465,10 +465,18 @@ inline void all_gather_epoch(const torch::Tensor &state, int rank, int world, in
         GemmAGEpochRuntime::launch(kernel, a);
 }
 
+// Keep the TP8 stream budget and divide it evenly among rank slots.
+// Smaller groups can pipeline more chunks without extra peer traffic.
+constexpr int kGemmAGCopyStreams = 16;
+
+inline int gemm_ag_copy_stream(int rank, int peer, int chunk, int queues) {
+    return peer * queues + (unsigned(chunk) + rank) % queues;
+}
+
 inline void enqueue_all_gather_copies(const torch::Tensor& input, const torch::Tensor& epoch,
                                       const std::vector<uint64_t> &payloads, const std::vector<uint64_t> &flags,
                                       const std::vector<uint64_t> &streams, int rank, int world, int capacity,
-                                      int chunk_rows, bool binary_ready = false) {
+                                      int chunk_rows, int queues, bool binary_ready) {
     const bool destination_major = input.dim() == 3;
     TORCH_CHECK(input.is_cuda() && input.is_contiguous() && input.scalar_type() == torch::kBFloat16 &&
                     (input.dim() == 2 || (destination_major && input.size(0) == world)) &&
@@ -478,36 +486,39 @@ inline void enqueue_all_gather_copies(const torch::Tensor& input, const torch::T
                     epoch.scalar_type() == torch::kInt && epoch.numel() == 1 &&
                     (world == 2 || world == 4 || world == 8) && rank >= 0 && rank < world &&
                     capacity >= input.size(-2) && chunk_rows > 0 && payloads.size() == size_t(world) &&
-                    flags.size() == size_t(world) && streams.size() == size_t(2 * world),
+                    flags.size() == size_t(world) && streams.size() == kGemmAGCopyStreams &&
+                    queues > 0 && queues <= kGemmAGCopyStreams / world,
                 "invalid AllGather copy plan");
     for (int peer = 0; peer < world; ++peer)
-        TORCH_CHECK(payloads[peer] && flags[peer] && streams[2 * peer] && streams[2 * peer + 1],
-                    "null AllGather copy address");
+        TORCH_CHECK(payloads[peer] && flags[peer], "null AllGather copy address");
+    for (auto stream : streams)
+        TORCH_CHECK(stream, "null AllGather copy stream");
     const int rows = int(input.size(-2)), k = int(input.size(-1));
     const int chunks = int((int64_t(rows) + chunk_rows - 1) / chunk_rows);
     const size_t packet_row_bytes = size_t(k) * 2;
     const auto src = reinterpret_cast<HGdeviceptr>(input.data_ptr());
     const auto stamp = reinterpret_cast<HGdeviceptr>(epoch.data_ptr<int>());
-    const auto enqueue = [&](int step, int chunk) {
-        const int peer = (rank - step + world) % world;
-        const int die = (chunk + rank) % 2;
-        const auto stream = reinterpret_cast<HGstream>(streams[2 * peer + die]);
+    // Submit each chunk to all peers before starting the next one. This
+    // lets every rank consume the first tiles while later copies are queued.
+    for (int chunk = 0; chunk < chunks; ++chunk) {
         const int begin = chunk * chunk_rows;
         const int count = std::min(chunk_rows, rows - begin);
-        const auto dst = HGdeviceptr(payloads[peer]) + (size_t(rank) * rows + begin) * packet_row_bytes;
-        const size_t source_row = (destination_major ? size_t(peer) * rows : 0) + begin;
-        DG_HGGC_DRIVER_CHECK(hgMemcpyAsync(dst, src + source_row * packet_row_bytes, count * packet_row_bytes, stream));
-        const auto flag = HGdeviceptr(flags[peer]) + (int64_t(rank) * capacity + chunk) * 128;
-        // The same CE stream orders readiness after its payload.
-        if (binary_ready)
-            DG_HGGC_DRIVER_CHECK(hgStreamWriteValue32(stream, flag, 1, 0));
-        else
-            DG_HGGC_DRIVER_CHECK(hgMemcpyAsync(flag, stamp, sizeof(int), stream));
-    };
-    for (int step = 1; step < world; ++step) {
-        for (int die = 0; die < 2; ++die)
-            for (int chunk = int(rank % 2 != die); chunk < chunks; chunk += 2)
-                enqueue(step, chunk);
+        const size_t offset = (size_t(rank) * rows + begin) * packet_row_bytes;
+        const int64_t flag_offset = (int64_t(rank) * capacity + chunk) * 128;
+        for (int step = 1; step < world; ++step) {
+            const int peer = (rank - step + world) % world;
+            const int index = gemm_ag_copy_stream(rank, peer, chunk, queues);
+            const auto stream = reinterpret_cast<HGstream>(streams[index]);
+            const auto dst = HGdeviceptr(payloads[peer]) + offset;
+            const size_t source_row = (destination_major ? size_t(peer) * rows : 0) + begin;
+            DG_HGGC_DRIVER_CHECK(hgMemcpyAsync(dst, src + source_row * packet_row_bytes, count * packet_row_bytes, stream));
+            const auto flag = HGdeviceptr(flags[peer]) + flag_offset;
+            // Publish readiness on the same stream as the payload.
+            if (binary_ready)
+                DG_HGGC_DRIVER_CHECK(hgStreamWriteValue32(stream, flag, 1, 0));
+            else
+                DG_HGGC_DRIVER_CHECK(hgMemcpyAsync(flag, stamp, sizeof(int), stream));
+        }
     }
 }
 
@@ -543,22 +554,20 @@ class GemmAGTransport {
         std::vector<std::unique_ptr<CopyStream>> owners;
         std::vector<uint64_t> handles;
         std::vector<c10::cuda::CUDAStream> wrapped;
-        for (int peer = 0; peer < world; ++peer) {
-            for (int die = 0; die < 2; ++die) {
-                const int channel = die * 8 + (rank - peer + world) % world;
-                auto owner = std::make_unique<CopyStream>(device);
-                HggcCopyEngine::create(&owner->value, channel);
-                handles.push_back(reinterpret_cast<uint64_t>(owner->value));
-                wrapped.push_back(c10::cuda::getStreamFromExternal(owner->value, device));
-                owners.push_back(std::move(owner));
-            }
+        // HGGC schedules copies without explicit channel hints.
+        for (int i = 0; i < kGemmAGCopyStreams; ++i) {
+            auto owner = std::make_unique<CopyStream>(device);
+            DG_HGGC_RUNTIME_CHECK(hggcStreamCreateWithFlags(&owner->value, hggcStreamNonBlocking));
+            handles.push_back(reinterpret_cast<uint64_t>(owner->value));
+            wrapped.push_back(c10::cuda::getStreamFromExternal(owner->value, device));
+            owners.push_back(std::move(owner));
         }
         copy_streams = std::move(owners);
         streams = std::move(handles);
         torch_streams = std::move(wrapped);
     }
 
-    // CE streams join the caller stream through framework events, preserving
+    // Copy streams join the caller stream through framework events, preserving
     // its Graph capture and device ownership rules.
     struct Events {
         std::vector<std::unique_ptr<at::cuda::CUDAEvent>> values;
@@ -628,26 +637,30 @@ class GemmAGTransport {
     Pending enqueue(const torch::Tensor &input, int block_m, int chunk_rows, bool prepared = false,
                     const std::function<void()> &run_consumer = {}) {
         const int rows = input.size(-2), k = input.size(-1);
+        const int chunks = ceil_div(rows, chunk_rows);
         if (!prepared)
-            prepare(true, ceil_div(rows, chunk_rows));
-        // One stream-ordered event per CE stream suffices across calls and
+            prepare(true, chunks);
+        // One stream-ordered event per copy stream suffices across calls and
         // retained Graphs. Each workspace owns its transport and event set.
         if (!transfer_events) {
             require_gemm_ag_warmup();
             auto events = std::make_shared<Events>();
-            for (int index = 0; index <= 2 * world; ++index)
+            for (int index = 0; index <= kGemmAGCopyStreams; ++index)
                 events->create();
             transfer_events = std::move(events);
         }
         const auto& events = transfer_events;
         const auto ready = events->values[0].get();
         ready->record(at::cuda::getCurrentCUDAStream());
-        const bool two_dies = ceil_div(rows, chunk_rows) > 1;
+        // Short shards cannot amortize extra stream joins. Beyond double
+        // buffering, assign at least four chunks to each additional stream.
+        const int queues = std::clamp(chunks / 4, 2, kGemmAGCopyStreams / world);
+        const int active_queues = std::min(queues, chunks);
         std::vector<int> active;
         for (int step = 1; step < world; ++step) {
             const int peer = (rank - step + world) % world;
-            for (int die = 0; die < 2; ++die)
-                if (two_dies || die == rank % 2) active.push_back(2 * peer + die);
+            for (int chunk = 0; chunk < active_queues; ++chunk)
+                active.push_back(gemm_ag_copy_stream(rank, peer, chunk, queues));
         }
         for (int index : active)
             ready->block(torch_streams[index]);
@@ -667,7 +680,7 @@ class GemmAGTransport {
             run_consumer();
         auto epoch = epochs.view(torch::kInt).narrow(0, 0, 1);
         enqueue_all_gather_copies(input, epoch, addresses, flag_addresses, streams, rank, world, capacity, chunk_rows,
-                                 binary_ready);
+                                 queues, binary_ready);
         Pending pending{events, {}, rows, chunk_rows};
         for (int index : active) {
             auto done = events->values[index + 1].get();
@@ -685,7 +698,7 @@ class GemmAGTransport {
         // A priming transfer has no GEMM to consume incoming packets. Import
         // them before the next call may clear the binary readiness words.
         if (binary_ready && force_kernel)
-            all_gather_wait_peer(state, rank, pending.rows, true, pending.chunk_rows, world, false, true);
+            all_gather_wait_peer(state, rank, pending.rows, true, pending.chunk_rows, world, true);
         if (retired) return;
         if (finish_kernel || force_kernel) {
             all_gather_epoch(state, rank, world, num_sms, true);
@@ -977,10 +990,9 @@ class Fp8GemmAGRuntime final : public LaunchRuntime<Fp8GemmAGRuntime<Native_, Ch
     static std::string problem_declaration(const Args &a) {
         const auto& p = a.protocol;
         const bool rank_tail = !Channelwise && p.tile_packet && a.m / a.world % a.launch_info.block_m;
-        const bool late_stripes = p.scale_stripes && a.operation.late_wait;
-        const bool late_rank = !Channelwise && p.tile_packet && a.operation.late_wait;
+        const bool producer_wait = !Channelwise && a.operation.late_wait;
         const bool ordered =
-            !Channelwise && (a.m <= a.launch_info.block_m || a.operation.native_mma) &&
+            ((!Channelwise && a.m <= a.launch_info.block_m) || a.operation.native_mma) &&
             ((p.packed_producer && !a.operation.chunk_rows) || p.split_k || (p.blockwise_prefetch && !p.row_chunks));
         const bool per_row =
             Channelwise && p.per_peer && a.m == a.world && a.k >= 2048 && a.launch_args.block_dim.x == 128;
@@ -1009,11 +1021,11 @@ using AllGather = gemm_comm::Fp8GemmAGProblem<{21},{22},{23},{24},{25},{26},{27}
                           : int(p.warp_rows),
             a.packet_padding, p.tile_packet ? (rank_tail ? a.m / a.world : a.launch_info.block_m) : 0,
             p.scale_stripes ? std::gcd(a.m / a.world, default_packet_scale_rows(a.packet_padding)) : 0,
-            late_stripes ? 2 : 0, int(a.operation.local_first), int(a.operation.local_wave),
-            int(a.operation.native_mma), int(a.operation.late_wait), int(late_stripes || late_rank),
+            p.scale_stripes && producer_wait ? 2 : 0, int(a.operation.local_first), int(a.operation.local_wave),
+            int(a.operation.native_mma), int(a.operation.late_wait), int(producer_wait),
             int(ordered || (Channelwise && p.per_peer)), int(use_static_native_shape(a)),
-            int(p.blockwise_prefetch || ((late_stripes || late_rank) && geometry(a).prefetch_all_weights())),
-            int(!Channelwise && ((p.scale_stripes && !late_stripes) || (p.tile_packet && !late_rank))),
+            int(p.blockwise_prefetch || (producer_wait && geometry(a).prefetch_all_weights())),
+            int(!producer_wait && (p.scale_stripes || (!Channelwise && p.tile_packet))),
             int(use_ce_column_reuse(a)), a.m, a.n, a.k, a.world, compiled_rank(a),
             a.launch_info.block_m, a.launch_info.block_n, a.launch_info.block_k, ce_column_expand(a),
             a.kernel_params.hw_info.cu_count, int(a.operation.prequantized));
@@ -1024,12 +1036,12 @@ using AllGather = gemm_comm::Fp8GemmAGProblem<{21},{22},{23},{24},{25},{26},{27}
         typename Native::SourceConfig source;
         source.declarations = problem_declaration(a);
         source.kernel_arguments = "AllGather, ";
-        const bool late_rank = !Channelwise && p.tile_packet && a.operation.late_wait;
+        const bool late_panel = !Channelwise && a.operation.late_wait && !p.scale_stripes;
         const bool async_stripes = p.scale_stripes && !a.operation.late_wait;
         const bool native_bounds =
             a.operation.native_mma ||
             (!Channelwise && ((a.operation.transport == Fp8GemmAGTransport::CopyEngine && !a.operation.late_wait) ||
-                              async_stripes || (p.tile_packet && !late_rank)));
+                              async_stripes || (p.tile_packet && !late_panel)));
         if (!native_bounds)
             source.min_blocks = "1";
         if constexpr (Channelwise) {
@@ -1055,7 +1067,7 @@ using AllGather = gemm_comm::Fp8GemmAGProblem<{21},{22},{23},{24},{25},{26},{27}
             if (ce_column_expand(a) == 2)
                 source.n_expand = "2";
             const bool bind_packet =
-                late_rank || (!p.tile_packet && !a.operation.native_mma && !p.split_k && (p.packet || p.inline_producer));
+                late_panel || (!p.tile_packet && !a.operation.native_mma && !p.split_k && (p.packet || p.inline_producer));
             if (bind_packet && async_stripes)
                 source.mainloop = fmt::format("deep_gemm::fp8_ag::PacketScaleMainloop<NativeCollectiveMainloop, {}, "
                                               "{}, AllGather::ScalePanelRows>",
@@ -1064,7 +1076,13 @@ using AllGather = gemm_comm::Fp8GemmAGProblem<{21},{22},{23},{24},{25},{26},{27}
                 source.mainloop =
                     "typename cutlass::gemm::collective::RebindFp8SlabMma<NativeCollectiveMainloop, "
                     "deep_gemm::fp8_ag::Fp8BlockwiseAGPolicy<AllGather>>::type";
-            return Native::generate_impl(a, source);
+            Fp8KernelComponents components;
+            const auto g = geometry(a);
+            if (a.operation.transport == Fp8GemmAGTransport::CopyEngine && a.operation.chunk_rows >= g.rank_rows() &&
+                    Fp8GemmAGGeometry::wide_prefill(g.rank_rows(), g.n, g.block_m, g.block_n, g.sms))
+                components.scheduler = "DeepGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N * N_EXPAND, "
+                                       "NUM_GROUPS, ceil_div((uint32_t)SHAPE_N, (uint32_t)(BLOCK_N * N_EXPAND)), 3>";
+            return Native::generate_impl(a, source, components);
         }
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& a) {
@@ -1146,12 +1164,12 @@ inline Fp8GemmAGLaunchGeometry resolve_fp8_gemm_ag_launch(
     validate_fp8_ag_tile({bm, bn, bk, wm, wn, stages}, channelwise);
     TORCH_CHECK(sms > 0 && sms <= get_num_sms() && std::get<0>(smem) > 0 &&
                     std::get<0>(smem) <= gemm_comm_smem_capacity(), "invalid FP8 AllGather native budget");
-    TORCH_CHECK(!operation.native_mma || (!channelwise && protocol.packed_producer &&
+    TORCH_CHECK(!operation.native_mma || ((!channelwise || operation.prequantized) && protocol.packed_producer &&
                     m <= fp8_ag_native_mma_m_limit(world, k) && k >= 512),
-                "native Blockwise math requires packed producers within the fanout byte budget and K >= 512");
+                "native FP8 math requires a compatible packed producer within the fanout budget and K >= 512");
     const bool peer_channelwise_push = channelwise && protocol.per_peer;
     const bool valid_producer = protocol.per_peer ? operation.producer_ctas == world && k <= 8192
-                                                  : !channelwise && protocol.packed;
+                                                  : (!channelwise || operation.prequantized) && protocol.packed;
     const int producer_m_limit = protocol.per_peer ? fp8_ag_peer_m_limit(world, k, channelwise) :
                                  operation.native_mma ? fp8_ag_native_mma_m_limit(world, k) :
                                  protocol.split_k ? 512 : 256;
@@ -1208,6 +1226,7 @@ inline Fp8GemmAGLaunchGeometry resolve_fp8_gemm_ag_launch(
     const bool native_cw_wait = channelwise && operation.late_wait && operation.transport == Fp8GemmAGTransport::CopyEngine &&
                                 m <= bm && m <= 128 && operation.chunk_rows == rows && operation.local_first;
     TORCH_CHECK(!operation.late_wait || native_cw_wait || protocol.scale_stripes || protocol.tile_packet ||
+                    (!channelwise && operation.transport == Fp8GemmAGTransport::CopyEngine) ||
                     (channelwise && protocol.row_packet),
                 "late packet wait requires a supported copy-engine GEMM layout");
     TORCH_CHECK(!operation.local_wave || (operation.local_first && rows % bm == 0 &&
@@ -1551,7 +1570,7 @@ inline Fp8GemmAGWorkspace prepare_fp8_gemm_ag(const Fp8GemmAGConfig& plan, GemmC
                                      op.late_wait, op.local_wave, op.native_mma, plan.padding, plan.bulk_scales,
                                      channelwise && use_dense_fp8_promotion(k));
     TORCH_CHECK(storage.ce_available || !protocol.copy_engine,
-                "FP8 AllGather plan requires the HGGC copy-engine extension, but a rank lacks a supported CE ABI");
+                "FP8 AllGather plan requires asynchronous copies on every rank");
     const auto geometry = resolve_fp8_gemm_ag_launch(shape, world, channelwise, config, op, protocol, plan.padding);
     Fp8GemmAGWorkspace p{.m = m, .n = n, .k = k, .channelwise = channelwise, .rank = rank, .world = world,
                         .num_sms = get_num_sms(), .config = config, .operation = op, .protocol = protocol,
@@ -1609,6 +1628,10 @@ using GemmAGOptions = std::tuple<std::optional<GemmCommTileConfig>, int, bool>;
 using GemmAGConfigCache = GemmCommConfigCache<GemmAGWorkspace, GemmAGOptions>;
 
 struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
+    static bool has_copy_engine() {
+        return at::cuda::getCurrentDeviceProperties()->asyncEngineCount > 0;
+    }
+
     GemmAGContext(int device, int rank, int world, int max_rows, int k, const std::string& precision,
                   int n, int compute_sms, const std::string& backend, pybind11::object storage,
                   const std::optional<GemmCommTileConfig>& tile, int chunk_rows)
@@ -1617,10 +1640,7 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
           recorded_tile(tile), recorded_chunk(chunk_rows),
           storage{std::move(storage), rank, world, max_rows, k, num_sms} {
         TORCH_CHECK((world == 2 || world == 4 || world == 8) && k > 0, "invalid AllGather context");
-        if (kind == GemmCommKind::BF16 && this->storage.ce_available) {
-            transport = this->storage.carrier(max_rows, k).transport(rank, backend == "auto");
-            transport->binary_ready = transport->retire_during_prepare;
-        } else if (n) {
+        if (n) {
             const int groups = channelwise() ? 1 : k / 128;
             TORCH_CHECK(int64_t(max_rows / world) * (k + 4LL * groups) <= INT_MAX,
                         "BF16-input FP8 requires int32 payload offsets");
@@ -1669,7 +1689,7 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
                                          int(plan.route), plan.block_k, plan.weight_stages, plan.chunk_rows,
                                          plan.warp_k, plan.vector_store, plan.persistent, plan.direct_local, plan.local_first);
         TORCH_CHECK(storage.ce_available || plan.route == Bf16GemmAGRoute::Resident,
-                    "BF16 AllGather plan requires the HGGC copy-engine extension, but a rank lacks a supported CE ABI");
+                    "BF16 AllGather plan requires asynchronous copies on every rank");
         Bf16GemmAGWorkspace p;
         p.rank = rank;
         p.world = world;
@@ -1696,6 +1716,11 @@ struct GemmAGContext : GemmCommContext<GemmAGConfigCache> {
             }
             p.exchange = exchange;
         } else {
+            // Resident and weight-exchange plans need no capacity-sized activation buffer.
+            if (!transport) {
+                transport = storage.carrier(max_rows, k).transport(rank, backend == "auto");
+                transport->binary_ready = transport->retire_during_prepare;
+            }
             p.transport = transport;
         }
         return p;
@@ -1742,7 +1767,7 @@ inline GemmAGResources fp8_gemm_ag(const torch::Tensor& a, const torch::Tensor& 
     });
 }
 
-inline pybind11::dict fp8_gemm_ag_config_dict(const Fp8GemmAGConfig& plan) {
+inline pybind11::dict fp8_gemm_ag_config_dict(const Fp8GemmAGConfig& plan, bool channelwise) {
     pybind11::dict options;
     options["config"] = plan.config ? pybind11::cast(*plan.config) : pybind11::none();
     options["family"] = plan.family == Fp8GemmAGFamily::Peer ? "peer" :
@@ -1752,11 +1777,12 @@ inline pybind11::dict fp8_gemm_ag_config_dict(const Fp8GemmAGConfig& plan) {
         if (plan.actors) options["actors"] = plan.actors;
         if (plan.chunk_rows) options["chunk_rows"] = plan.chunk_rows;
         if (plan.warp_k != 1) options["_cw_warp_k"] = plan.warp_k;
-        if (plan.native_mma) options["_bw_native_mma"] = true;
+        if (plan.native_mma) options[channelwise ? "_cw_native_mma" : "_bw_native_mma"] = true;
         if (plan.split_k_parts > 1) options["_split_k_parts"] = plan.split_k_parts;
     } else if (plan.family == Fp8GemmAGFamily::Native) {
         options["chunk_rows"] = plan.chunk_rows;
         if (plan.bulk_scales) options["_bulk_scale_push"] = true;
+        if (plan.late_wait) options["_ce_late_wait"] = true;
     } else {
         options["_ce_chunk_rows"] = plan.chunk_rows;
         if (plan.late_wait) options["_ce_late_wait"] = true;
@@ -1774,11 +1800,13 @@ inline pybind11::dict inspect_gemm_ag_config(const std::string& kind, int m, int
     const bool nn = kind == "bf16_nn";
     const auto type = nn ? GemmCommKind::BF16 : gemm_comm_kind(kind);
     const GemmCommShape shape{m, n, k};
-    auto selected = select_gemm_ag_config(type, shape, world, configs, quantize, HggcCopyEngine::available(), "auto", 0, 0, nn);
+    auto selected = select_gemm_ag_config(type, shape, world, configs, quantize,
+                                          GemmAGContext::has_copy_engine(), "auto", 0, 0, nn);
     pybind11::dict result;
     if (auto* fp8 = std::get_if<Fp8GemmAGConfig>(&selected)) {
-        if (quantize || type == GemmCommKind::FP8Blockwise || fp8->family == Fp8GemmAGFamily::Packet) {
-            result = fp8_gemm_ag_config_dict(*fp8);
+        if (quantize || type == GemmCommKind::FP8Blockwise || fp8->producer == Fp8GemmAGProducer::Packed ||
+                fp8->family == Fp8GemmAGFamily::Packet) {
+            result = fp8_gemm_ag_config_dict(*fp8, type == GemmCommKind::FP8Channelwise);
             if (!quantize && !fp8->config)
                 result["config"] = resolve_fp8_ag_tile(*fp8, shape, world, type == GemmCommKind::FP8Channelwise);
         } else {

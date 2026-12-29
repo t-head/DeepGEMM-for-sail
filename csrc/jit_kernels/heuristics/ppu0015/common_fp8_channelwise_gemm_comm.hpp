@@ -1275,9 +1275,8 @@ inline Fp8GemmAGConfig refine_channelwise_gemm_ag_warps(Fp8GemmAGConfig plan,
 // schedules with dedicated local waves or split-K warps intact.
 template <class Select>
 inline Fp8GemmAGConfig refine_channelwise_packet(Fp8GemmAGConfig plan, const ChannelwiseAGResources& r,
-                                                const Select& select) {
-    if (!channelwise_ag_pair_rows(r.k) || plan.warp_k != 1 || plan.local_wave ||
-            !r.can_pipeline_inputs(*plan.config))
+                                                const Select& select, bool prequantized) {
+    if (!channelwise_ag_pair_rows(r.k) || plan.warp_k != 1 || plan.local_wave)
         return plan;
     const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = *plan.config;
     const auto waves = [&](int h, int w) {
@@ -1289,15 +1288,21 @@ inline Fp8GemmAGConfig refine_channelwise_packet(Fp8GemmAGConfig plan, const Cha
     // Narrow projections have few independent columns. Batch pairs of
     // panels only when each rank can sustain a full four-stage pipeline.
     constexpr int panel = 128, packet_rows = 2 * panel, depth = 4;
-    if (r.n <= 2 * panel && bk == panel && rows >= depth * packet_rows &&
+    const bool can_pipeline = r.can_pipeline_inputs(*plan.config);
+    if ((prequantized || can_pipeline) && r.n <= 2 * panel && bk == panel && rows >= depth * packet_rows &&
             r.tiles(*plan.config) >= ceil_div(r.cus, 2)) {
         if (auto tile = r.tile(select, panel, panel, bk, 32, 32, depth)) {
-            const int chunk = packet_rows * ceil_div(rows, packet_rows * r.cus);
+            // Without a row reduction the producer can send a full
+            // pipeline of ready panels per publication.
+            const int batch = prequantized ? depth * panel : packet_rows;
+            const int chunk = batch * ceil_div(rows, batch * r.cus);
             auto narrow = make_channelwise_gemm_ag_packet(*tile, r, chunk);
-            narrow.rank_packet = false;
+            // Existing FP8 codes can move in whole panels without a row reduction.
+            if (!prequantized) narrow.rank_packet = false;
             return narrow;
         }
     }
+    if (!can_pipeline) return plan;
     // A 2:1 tile reuses more weights without padding the M tail. Fit
     // both operands at the current depth and keep a single wave busy.
     if (current == 1 && r.m < r.n) {
@@ -1333,7 +1338,8 @@ inline Fp8GemmAGConfig refine_channelwise_packet(Fp8GemmAGConfig plan, const Cha
     return plan;
 }
 
-inline Fp8GemmAGConfig select_channelwise_gemm_ag_config(int m, int n, int k, int world) {
+inline Fp8GemmAGConfig select_channelwise_gemm_ag_config(int m, int n, int k, int world,
+                                                        bool prequantized = false) {
     const int cus = get_num_sms();
     const ChannelwiseAGResources resources{{m, n, k, world, cus}};
     if (auto required = fp8_ag_required_native_layout(resources)) return *required;
@@ -1348,6 +1354,12 @@ inline Fp8GemmAGConfig select_channelwise_gemm_ag_config(int m, int n, int k, in
     const auto decode = [&] { return get_channelwise_gemm_ag_adaptive_config(resources, config); };
     const auto refined = refine_channelwise_ag_tile(resources, config, select, decode);
     auto plan = select_channelwise_ag_transport(resources, config, refined, select);
+    // Compare column reuse before tuning split-K. A deeper pipeline for
+    // the same warp grid does not reduce the number of useful columns.
+    const auto& [ns, native_m, native_n, native_k, nwm, nwn, native_depth, nbytes] = config;
+    const bool partial_owner = resources.rows() % 32 && std::get<3>(*plan.config) > native_k &&
+                               std::get<2>(*plan.config) < native_n;
+
     if (paired && plan.warp_k > 1 && resources.can_deepen_split_k(*plan.config, plan.warp_k)) {
         const auto& [cu, bm, bn, bk, wm, wn, stages, smem] = *plan.config;
         if (auto tile = resources.tile(select, bm, bn, 2 * bk, wm, wn, stages))
@@ -1391,7 +1403,6 @@ inline Fp8GemmAGConfig select_channelwise_gemm_ag_config(int m, int n, int k, in
     }
     // A tail shorter than one MMA row atom does not justify shrinking every
     // full owner panel. Retain the native row reuse and predicate the tail.
-    const auto& [ns, native_m, native_n, native_k, nwm, nwn, native_depth, nbytes] = config;
     const auto& [cs, tile_m, tile_n, tile_k, cwm, cwn, tile_depth, cbytes] = *plan.config;
     const int owner_tail = resources.rows() % native_m;
     const bool compact_tail = plan.warp_k == 1 && resources.rows() >= native_m &&
@@ -1402,7 +1413,7 @@ inline Fp8GemmAGConfig select_channelwise_gemm_ag_config(int m, int n, int k, in
         (native_k == tile_k || (native_n <= tile_n && native_depth > tile_depth)) &&
         ceil_div(resources.tiles(config), cus) <= ceil_div(resources.tiles(*plan.config), cus) &&
         resources.cost(config) < 0.97 * resources.cost(*plan.config);
-    if (compact_tail || short_dot || whole_panel)
+    if (compact_tail || short_dot || whole_panel || partial_owner)
         plan = make_channelwise_gemm_ag_packet(config, resources, resources.rows());
     if (plan.warp_k == 1) {
         const auto [cu, bm, bn, bk, wm, wn, depth, bytes] = *plan.config;
@@ -1428,9 +1439,25 @@ inline Fp8GemmAGConfig select_channelwise_gemm_ag_config(int m, int n, int k, in
             }
         }
     }
-    plan = refine_channelwise_packet(plan, resources, select);
-    // A whole-M packet can prefetch B while its A producer waits.
-    if (m <= std::get<1>(*plan.config))
+    plan = refine_channelwise_packet(plan, resources, select, prequantized);
+    const auto& [sms, block_rows, width, dot, warp_m, warp_n, stages, storage] = *plan.config;
+    // Round an odd column count up to warp pairs. Reserve a CU per peer
+    // only when all producer rows and all columns fit in the first wave.
+    if (!prequantized && paired && cus > world && resources.fits_peer_window() &&
+            m <= block_rows && block_rows == warp_m && (width / warp_n) % 2 &&
+            ceil_div(n, width) > cus - world) {
+        constexpr int atom = 16;
+        const int pairs = ceil_div(n, 2 * atom * (cus - world));
+        if (resources.rows() <= pairs && pairs <= deep_gemm_adaptive::WE_PER_CU) {
+            const int columns = pairs * 2 * atom;
+            const int depth = std::min(stages, int(gemm_comm_smem_capacity() / ((block_rows + columns) * dot)));
+            if (auto tile = resources.tile(select, block_rows, columns, dot, atom, block_rows, depth))
+                return Fp8GemmAGConfig::peer(*tile, Fp8GemmAGProducer::Peer);
+        }
+    }
+    // Prefetch weights when a packet covers all rows or serves several tiles.
+    const bool full_owner = prequantized && resources.rows() > block_rows && plan.chunk_rows == resources.rows();
+    if (m <= block_rows || (!plan.rank_packet && (partial_owner || full_owner)))
         plan.late_wait = true;
     return plan;
 }

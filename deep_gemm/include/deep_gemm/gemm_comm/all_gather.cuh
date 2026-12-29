@@ -81,7 +81,6 @@ struct AgEpochParams {
 struct AgPeerWaitParams {
     const int64_t *state;
     int rank, world, chunks;
-    bool tail_flags;
     bool binary_ready = false;
 };
 
@@ -158,10 +157,8 @@ __device__ __forceinline__ void wait_ag_peer(AgPeerWaitParams p) {
     for (int peer_step = 1; peer_step < p.world; ++peer_step) {
         const int peer = (p.rank + peer_step) % p.world;
         const int *base = flags + peer * capacity * 32;
-        // Each die stream publishes only its last chunk when GEMM
-        // consumes the complete gather. The two tails cover both streams.
-        const int first_flag = p.tail_flags ? max(0, chunks - 2) : 0;
-        for (int first = first_flag; first < chunks; first += 32) {
+        // The number of active streams varies with the shard size.
+        for (int first = 0; first < chunks; first += 32) {
             unsigned pending;
             do {
                 uint32_t value = epoch;
@@ -1077,7 +1074,7 @@ template <class AG, int M, int K, int World, int Rank, int Groups> struct CeCont
         // A whole-source grant remains valid until this consumer retires.
         // Every thread tracks the same mask so cached imports skip the CTA barrier.
         unsigned sources = 0;
-        if constexpr (!AG::Channelwise && AG::ChunkRows >= LM) {
+        if constexpr (AG::ChunkRows >= LM) {
             if (acquired_sources == (1u << World) - 1)
                 return;
             const int first = row0 / LM, last = (min(row0 + rows, M) - 1) / LM;
@@ -1089,7 +1086,7 @@ template <class AG, int M, int K, int World, int Rank, int Groups> struct CeCont
             wait_payload(row0, rows);
         __syncthreads();
         asm volatile("fence.acquire.sys;" ::: "memory");
-        if constexpr (!AG::Channelwise && AG::ChunkRows >= LM)
+        if constexpr (AG::ChunkRows >= LM)
             acquired_sources |= sources;
     }
 
@@ -1302,13 +1299,12 @@ struct InlineProducerContext : Context<AG, M, K, World, Rank, AG::Channelwise ? 
             const int row = tile / RowPacks, col = (tile % RowPacks) * PackedWidth;
             const int dst_row = this->source_rank * LM + row;
             uint4 bits;
-            float scale_value;
+            float scale_value = 0.f;
             if constexpr (AG::Prequantized) {
                 // Codes are already in plane order. Read one word per lane
                 // without the subgroup reduction and its register transpose.
                 const auto *src = reinterpret_cast<const uint32_t *>(input) + (row * K + col) / 4 + lane;
                 bits = make_uint4(src[0], src[32], src[64], src[96]);
-                scale_value = lane < PackedPlanes ? scales[row * Groups + col / 128 + lane] : 0.f;
             } else {
                 const auto [words, scale] = quantize_group_128(input + row * K + col + (lane / 8) * 128, lane % 8);
                 bits = transpose_group_words(words, lane);
@@ -1322,8 +1318,33 @@ struct InlineProducerContext : Context<AG, M, K, World, Rank, AG::Channelwise ? 
                     __ppu_global_stwt_bulk_b32x4(destination, bits);
                 else
                     store_remote_packet(destination, bits);
-                if (lane < PackedPlanes)
-                    scale(peer)[(col / 128 + lane) * AG::ScaleRows + dst_row] = scale_value;
+                if constexpr (!AG::Prequantized) {
+                    if (lane < PackedPlanes)
+                        scale(peer)[(col / 128 + lane) * AG::ScaleRows + dst_row] = scale_value;
+                }
+            }
+        }
+        if constexpr (AG::Prequantized) {
+            // The input scales are already available in row order. Assign a warp
+            // to one 128-byte line in the destination's M-major scale plane.
+            // Only the owning rank may write its part of a shared boundary line.
+            const int offset = (this->source_rank * LM) % 32;
+            const int lines = (offset + LM + 31) / 32;
+            for (int id = actor * Warps + warp; id < lines * Groups; id += count * Warps) {
+                const int group = id % Groups;
+                const int first = id / Groups * 32 - offset;
+                const int row = first + lane;
+                const bool valid = row >= 0 && row < LM;
+                const float value = valid ? scales[row * Groups + group] : 0.f;
+#pragma unroll
+                for (int step = 0; step < World; ++step) {
+                    const int peer = (this->source_rank + step) % World;
+                    auto *line = scale(peer) + group * AG::ScaleRows + this->source_rank * LM + first;
+                    if (step && AG::ScaleRows % 32 == 0 && first >= 0 && first + 32 <= LM)
+                        __ppu_remote_store_bulk_b32(line, __float_as_uint(value));
+                    else if (valid)
+                        line[lane] = value;
+                }
             }
         }
     }
@@ -1365,7 +1386,7 @@ struct InlineProducerContext : Context<AG, M, K, World, Rank, AG::Channelwise ? 
             return PeerRowChunks ? World * Base::Chunks : World;
         } else {
             constexpr int Tasks = LM * (Packed ? K / PackedWidth : Groups);
-            constexpr int Useful = Channelwise ? (LM + RowsPerCta - 1) / RowsPerCta : (Tasks + Warps - 1) / Warps;
+            constexpr int Useful = Channelwise && !Packed ? (LM + RowsPerCta - 1) / RowsPerCta : (Tasks + Warps - 1) / Warps;
             int limit = gridDim.x;
             if constexpr (AG::Dedicated) {
                 // The persistent grid does not replace a communication CTA when it
@@ -1530,7 +1551,7 @@ struct InlineProducerContext : Context<AG, M, K, World, Rank, AG::Channelwise ? 
             if constexpr (RowWarps) {
                 for (int row = actor * RowsPerCta + threadIdx.x / (RowWarps * 32); row < LM; row += count * RowsPerCta)
                     quantize_row(source, row);
-            } else if constexpr (Channelwise) {
+            } else if constexpr (Channelwise && !Packed) {
                 for (int row = actor; row < LM; row += count) {
                     quantize_row(source, row);
                 }
@@ -1854,10 +1875,12 @@ __device__ __forceinline__ void stage_packet(const void *input, void *packet, in
         if constexpr (Prequantized) {
             // The caller already provided E4M3 codes. Pack each vector once
             // and keep the caller's FP32 scale, including strided views.
-            const auto *src = static_cast<const uint4 *>(input) + int64_t(row) * (K / 16);
-            auto *dst = reinterpret_cast<uint4 *>(destination);
-            for (int i = (work % Warps) * 32 + lane; i < K / 16; i += Warps * 32)
-                dst[i] = src[i];
+            const auto *src = static_cast<const uint32_t *>(input) + int64_t(row) * (K / 4);
+            for (int i = (work % Warps) * 128; i < K / 4; i += Warps * 128) {
+                const auto *words = src + i + lane;
+                const auto bits = make_uint4(words[0], words[32], words[64], words[96]);
+                __ppu_global_stwt_bulk_b32x4(destination + i * 4, bits);
+            }
             scale = scales[int64_t(row) * scale_stride];
         } else {
             const auto *source = static_cast<const uint16_t *>(input) + int64_t(row) * K;

@@ -81,6 +81,10 @@ def workspace(group, mode, m, n, k, route="auto", *, chunk_rows=0, compute_sms=0
     if route == "rank_tail":
         tile = (deep_gemm.get_num_sms(), 192, 256, 128, 48, 64, 4, (0, 0, 0))
         route = "packet"
+    elif route == "wide_prefill":
+        # A four-CU budget exercises whole-shard scheduling with a small test matrix.
+        tile = (4, 64, 64, 128, 32, 32, 2, (0, 0, 0))
+        route, chunk_rows = "native", m // group.size()
     if not chunk_rows and route in ("native", "packet"):
         rows = m // group.size()
         chunk_rows = min(rows, 128) if route == "native" else rows
@@ -156,7 +160,7 @@ def check_workspace_mismatch(group):
                 assert "must match on all ranks" in str(error)
             else:
                 raise AssertionError("accepted mismatched workspace options")
-    # A missing CE extension on just one rank must disable CE for both.
+    # A device without asynchronous copy support on one rank must disable CE for both.
     with patch.object(deep_gemm._C._GemmAGContext, "has_copy_engine", return_value=rank == 0):
         ws = workspace(group, "blockwise", 8, 12288, 512)
         try:
@@ -306,7 +310,7 @@ def seed_epoch(ws, mode, x, weight, output, previous, options):
             else:
                 carrier._flags.view(torch.int64)[counter] = previous * tile[-1]
             return lambda calls: bool(torch.all(carrier._epochs[:attrs[2]] == previous + calls))
-        carriers = [storage.carriers[0]] if plan["route"] == "ce" else storage.carriers[1:]
+        carriers = storage.carriers
         for carrier in carriers:
             carrier._epochs[:1].fill_(previous)
             carrier._flags.fill_(signed)
@@ -785,11 +789,15 @@ def check_bf16_nn(group, *, compile_only=False):
     if (sms == 39 and torch.cuda.get_device_name() == "ZW-M890P" and os.getenv("DG_BF16_ADAPTIVE") != "0"
             and deep_gemm._C._GemmAGContext.has_copy_engine()):
         if tp == 8:
-            # A complete owner tile should occupy the spare CUs in one wave.
-            plan = inspect_config("bf16_nn", 1024, 1024, 4096, tp)
+            # A native grid can already fill one wave with tiles spanning two ranks.
+            # The copy still covers one shard, and a replacement tile must fit that shard.
+            m, n = 1024, 1024
+            plan = inspect_config("bf16_nn", m, n, 4096, tp)
             cus, bm, bn, *_ = plan["selected"][0]
-            assert plan["route"] == "ce" and bm == 1024 // tp, plan
-            assert 16 < tp * math.ceil(1024 / bn) <= cus, plan
+            assert plan["route"] == "ce" and plan["chunk_rows"] == m // tp, plan
+            if plan["selected"] != plan["native_selected"]:
+                assert (m // tp) % bm == 0, plan
+            assert 16 < math.ceil(m / bm) * math.ceil(n / bn) <= cus, plan
         if tp == 4:
             # Fill a third row of blocks without adding a second wave.
             plan = inspect_config("bf16_nn", 256, 1280, 5120, tp)
@@ -805,7 +813,7 @@ def check_bf16_nn(group, *, compile_only=False):
         m, n = 4096, 768
         plan = inspect_config("bf16_nn", m, n, 5120, tp)
         if plan["route"] == "ce":
-            # Both copy engines can feed the first panel. Reduce work on the busiest CU too.
+            # Multiple streams can feed the first panel. Reduce work on the busiest CU too.
             def max_cu_work(tile):
                 _, bm, bn, *_ = tile
                 tiles = math.ceil(m / bm) * math.ceil(n / bn)
@@ -863,18 +871,21 @@ def check_bf16_nn(group, *, compile_only=False):
         ws.close()
 
 
-def check_capacity(group, mode):
+def check_capacity(group, mode, k=512):
     """Warm different grids, replay older Graphs and count actual symmetric allocations."""
     tp, rank = group.size(), group.rank()
-    k = 512
     bf16 = mode == "bf16"
-    shapes = ([(512, n) for n in (6272, 6400, 6528)] if bf16 else
-              [(tp * 3, 144), (tp * 65, 256), (tp * 128, 512), (tp * 3, 512)])
-    if mode == "channelwise":
-        # Two rank-packet shapes and several row packets share this workspace.
-        shapes.append((tp * 256, 4096))
-    elif mode == "blockwise":
-        shapes.extend([(tp * 256, 4096), (tp * 257, 512), (tp * 512, 4096)])
+    if bf16:
+        shapes = [(512, n) for n in (6272, 6400, 6528)]
+    elif k == 4096:
+        # Exercise both sides of a scale line with noncontiguous scales,
+        # including CTAs that span several owners and a second rank layout.
+        shapes = [(tp * rows, 2048) for rows in (64, 65, 125, 129)]
+    else:
+        # Rank packets and row packets share this workspace.
+        shapes = [(tp * 3, 144), (tp * 65, 256), (tp * 128, 512), (tp * 3, 512), (tp * 256, 4096)]
+        if mode == "blockwise":
+            shapes.extend([(tp * 257, 512), (tp * 512, 4096)])
     ws = deep_gemm.get_workspace_for_all_gather_gemm(group, max(m for m, _ in shapes), k, mode=mode)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
@@ -895,7 +906,15 @@ def check_capacity(group, mode):
                     x = x[0], padded[:, 1::2].copy_(x[1])
             weight = make_weight(n, k, mode, rng)
             out = torch.empty((m, n), device=ws.device, dtype=torch.bfloat16)
+            if bf16 and not saved:
+                assert not ws._storage.handles
             execute(ws, mode, x, weight, out)
+            if bf16 and not saved and deep_gemm.get_num_sms() == 39 and ws._storage.ce_available:
+                # A resident plan needs only its own state. Add a copy plan
+                # before capturing the original plan in the same workspace.
+                assert len(ws._storage.handles) == 1
+                tile = inspect_config(mode, m, n, k, tp)["native_selected"][0]
+                execute(ws, mode, x, weight, out, configs=tile)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 execute(ws, mode, x, weight, out)
@@ -908,13 +927,14 @@ def check_capacity(group, mode):
             # Native codes and scales share two allocations. Each packet layout
             # shares one, whereas peer grids have independent double buffers.
             assert allocated == 2 * ("native" in families) + len(layouts) + families.count("peer")
-            if mode == "channelwise" and deep_gemm.get_num_sms() > tp:
+            if k == 512 and mode == "channelwise" and deep_gemm.get_num_sms() > tp:
                 assert all(family == "packet" for family in families)
                 if deep_gemm.get_num_sms() == 39:
                     assert len(layouts) == 2
         elif bf16 and deep_gemm.get_num_sms() == 39:
-            # These BF16 widths share the same resident grid.
-            assert allocated == 2, "compatible plans should share symmetric allocations"
+            # The resident grid shares one allocation. Only the explicit CE plan adds a second.
+            expected_allocations = 2 if ws._storage.ce_available else 1
+            assert allocated == expected_allocations, "compatible plans should share symmetric allocations"
         for step in range(3):
             if step == 1:
                 ws.reset_state()
@@ -1089,12 +1109,15 @@ def check_ce_rejection_reuse(group):
     world, k, n = group.size(), 512, 128
     rows, m = 4, world * 4
     ws = workspace(group, "bf16", m, None, k, "ce")
-    impl = ws._storage.carriers[0]
     x = torch.randn(rows, k, device='cuda', dtype=torch.bfloat16)
     weight = torch.randn(n, k, device='cuda', dtype=torch.bfloat16)
     output = torch.full((m, n), 7, device='cuda', dtype=torch.bfloat16)
     graph = None
     try:
+        assert not ws._storage.carriers
+        valid = (deep_gemm.get_num_sms(), 32, 64, 64, 16, 32, 2, (0, 0, 0))
+        execute(ws, "bf16", x, weight, output, configs=valid, launch=False)
+        impl = ws._storage.carriers[0]
         before = impl._epochs.clone()
         invalid = (deep_gemm.get_num_sms(), 256, 256, 64, 16, 16, 2, (0, 0, 0))
         try:
@@ -1106,7 +1129,6 @@ def check_ce_rejection_reuse(group):
         torch.cuda.synchronize()
         assert torch.equal(before, impl._epochs), 'rejected BF16 consumer advanced the CE epoch'
         assert bool((output == 7).all()), 'rejected BF16 consumer changed output'
-        valid = (deep_gemm.get_num_sms(), 32, 64, 64, 16, 32, 2, (0, 0, 0))
         call = lambda: execute(ws, "bf16", x, weight, output, configs=valid)
         call()
         torch.cuda.synchronize()
@@ -1359,6 +1381,8 @@ def check_blockwise(args, group):
                    ((tp * 257, 256, 7168), "auto", True),
                    ((tp * 384, 4608, 4096), "auto", True),
                    ((tp * 1024, 512, 7168), "rank_tail", True),
+                   ((tp * 256, 512, 512), "wide_prefill", False),  # Four N tiles per task.
+                   ((tp * 256, 640, 512), "wide_prefill", False),  # One N tile per task.
                    (inline, "auto", True),
                    ((tp * 256, 4096, 4096), "packet", True),
                    ((tp * 257, 4096, 4096), "native", True),
@@ -1604,6 +1628,8 @@ def main():
                     results.append(check_bf16_short_k(group))
                     results.append(check_bf16_nn(group))
                 results.append(check_capacity(group, precision))
+                if precision != "bf16" and not args.smoke:
+                    results.append(check_capacity(group, precision, k=4096))
                 records.append(dict(precision=precision, checks=results))
             finish(args, records)
     except Exception:

@@ -386,6 +386,12 @@ struct Fp8GemmAGGeometry {
     int k_tiles() const { return (k + block_k - 1) / block_k; }
     int64_t tiles() const { return int64_t(row_tiles()) * column_tiles(); }
 
+    // A full CU grid of local rows can hide one whole-shard transfer.
+    // With multiple column waves, share weights across three row tiles.
+    static bool wide_prefill(int rows, int n, int bm, int bn, int cus) {
+        return rows / bm >= cus && n / bn >= 2 * cus;
+    }
+
     bool static_native_shape() const {
         // AG already keys M/N/K. Constant strides remove repeated descriptor
         // arithmetic for partial owners without adding shape specializations.

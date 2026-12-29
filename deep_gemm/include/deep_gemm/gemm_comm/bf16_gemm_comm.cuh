@@ -1303,8 +1303,8 @@ struct Bf16AGGemm {
         const int warp_row = warp_mn / Native::kWarpsN, warp_col = warp_mn % Native::kWarpsN;
         // A small column grid with many long-K remote owners benefits from
         // completing each ready owner before moving to the next one.
-        constexpr bool RankColumns = LocalFirst && Rows == AgGemmRows::All && LM == BM && ChunkRows < BM &&
-            World - 1 >= Stages && NT <= 2 * World && K / BK > Native::kWarpsMN * Stages;
+        constexpr bool RankColumns = LocalFirst && Rows == AgGemmRows::All && LM == BM &&
+            World - 1 >= Stages && NT <= Stages * World && K / BK > Native::kWarpsMN * Stages;
         DenseGemmScheduler<BM, BN, RankColumns ? 1 : 2> scheduler{
             DenseGemmTileSchedulerArguments{ScheduleM, ScheduleN, K}};
         auto prepare_tile = [&](int index, int &row, int &col, typename Mainloop::Params &ml) {

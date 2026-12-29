@@ -130,7 +130,7 @@ inline void register_apis(pybind11::module_& m) {
                       &launch_recorded_gemm_rs<GemmCommKind::FP8Channelwise, GemmCommFp8Operand, Fp8GemmRSConfig>);
 
     py::class_<GemmAGContext>(m, "_GemmAGContext")
-        .def_static("has_copy_engine", &HggcCopyEngine::available)
+        .def_static("has_copy_engine", &GemmAGContext::has_copy_engine)
         .def(py::init<int, int, int, int, int, const std::string&, int, int, const std::string&, py::object,
                       const std::optional<GemmCommTileConfig>&, int>(),
              py::arg("device"), py::arg("rank"), py::arg("world"), py::arg("max_rows"), py::arg("k"),

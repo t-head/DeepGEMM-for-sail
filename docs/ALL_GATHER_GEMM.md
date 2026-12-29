@@ -30,7 +30,8 @@ geometry and collective call order. Every rank checks the same configuration
 before any symmetric-memory rendezvous, including mode, geometry, CU budget
 and internal replay options. Scale strides may vary locally. Complete the
 collective warm-up of each shape before capture. The optimized path uses peer
-stores or Copy Engine (CE) transfers. It never calls PCCL for payload movement.
+stores or asynchronous copies (the CE path) for payload movement. The process
+group still coordinates workspace setup and plan checks.
 
 ```python
 import deep_gemm
@@ -62,21 +63,29 @@ preparation uses that executor as well.
 The automatic BF16 path does not call PCCL AllGather for activation payloads.
 Backend, tile, chunk and CU overrides are private replay and test controls.
 
-### Copy engine compatibility
+### Asynchronous copy streams
 
-`csrc/utils/hggc_copy_engine.hpp` isolates the private HGGC copy-stream
-extension. SDK 2.2.0-663c22 on ZW-M890P is the validated release. Its native
-runtime reports 13030 and its compatibility runtime reports 13000. The
-adapter checks the header/runtime pair and uses the driver calling
-convention and [append-only export table for this UUID](https://github.com/t-head/pccl/blob/be71099952508947c3f2617fde4f5638f7517256/src/include/drv_eit/drv_eit_pccl.h#L48-L91).
-The version and table length alone cannot certify a new SDK. Revalidate the
-slot order and signatures before enabling another ABI. No PCCL linkage is
-required. At workspace construction the ranks agree on CE availability.
-If any rank lacks a compatible table, automatic dispatch can use an existing
-peer kernel within its supported shape and resource limits. This covers
-bounded BF16 resident tiles, small inline FP8 producers and eligible
-prequantized FP8 inputs. Explicit CE plans and shapes without a safe peer
-implementation fail before transfer. There is no serial fallback.
+BF16 allocates its activation copy buffer after ranks agree on the first
+plan that needs it. Resident and weight-exchange plans keep their own
+storage without allocating this buffer.
+
+Each transport uses a fixed pool of 16 nonblocking streams created with
+`hggcStreamCreateWithFlags`. Each rank slot gets an equal share, giving
+each peer up to 8, 4 or 2 streams at TP2, TP4 or TP8. Short shards use
+at most two streams per peer. More streams join only when there are at
+least four chunks per stream. HGGC schedules `hgMemcpyAsync` transfers
+without explicit channel hints. The CE label describes the copy path and
+does not imply a particular physical engine or die.
+
+All ranks check the public device property `asyncEngineCount` when they
+agree on the workspace configuration. If any rank reports zero, automatic
+dispatch uses an existing peer implementation within its shape and resource
+limits. Plans that require asynchronous copies fail before transfer.
+
+Each chunk is submitted to all peers before the next chunk. Each stream
+publishes readiness after its payload. Events synchronize the
+copy streams with the caller during eager execution and Graph replay. All
+ranks must agree on the tile and transfer protocol.
 
 #### TP8 CE priming
 
@@ -262,7 +271,7 @@ epoch layout. Cached plans borrow stable addresses from the workspace.
   protocols, so each layout allocates once on first use. Native-layout CE
   shares its activation and scale allocations and retirement epoch across
   M/N. Each native plan keeps its own staging tickets for its CTA grid.
-  Blockwise peer plans use one double buffer per warmed shape so different
+  FP8 peer plans use one double buffer per warmed shape so different
   grids can replay independently.
 - Fixed-shape FP8 selects a single wire format. A different fixed shape
   requires a separate workspace. RS reuses its capacity-based buffer.
@@ -334,17 +343,23 @@ deep_gemm.fp8_all_gather_gemm_nt(
 # Channelwise: mode="channelwise", sa:[M / TP, 1], sb:[N, 1].
 ```
 
-Pass `(qa, sa)` for prequantized activations. Automatic Blockwise plans
-use the same tile and transport selection as BF16-input FP8 for K divisible
-by 512 up to 8192 when CE is available. Peer and packet producers read
-the existing codes and K128 scales directly. For native CE, the staging
-kernel publishes the scales in M-major order. When a shard ends in a
-partial tile, the local copy overlaps remote reads of the FP8 codes.
+Pass `(qa, sa)` for prequantized activations. For K divisible by 512 up
+to 8192, automatic selection starts with the BF16-input FP8 plan. Both
+formats can use a packed peer producer when the shard and its total
+outbound traffic fit the pipeline budget. Producer warps forward existing
+codes and send aligned 32-row scale lines. Masked stores at the edges
+preserve scales owned by adjacent ranks. Strided input scales are compacted
+on the caller stream before a peer launch.
 
-Channelwise can pack existing codes and FP32 row scales without requantizing.
-It reuses the BF16-input packet geometry and substitutes a row packet with
-the native GEMM tile for BF16 peer plans. Packet layouts support up to
-32768 rows per rank. Other K sizes and explicit tiles keep native-layout CE.
+Copy plans can pack codes and scales into one payload. Short dots can
+reuse one readiness check per owner across a long shard. Native-layout
+Blockwise plans overlap weight loads with the wait for incoming panels.
+When a wide projection has enough local work to hide a whole transfer,
+the scheduler groups three row tiles to reuse weights. Channelwise
+plans use aligned rank packets on narrow grids and compare a taller
+tile against the active register and shared-memory budgets for short
+tails. Explicit tiles and other K sizes retain native-layout copies.
+
 For fused quantization use a fixed-shape workspace and pass the BF16 shard.
 
 Collectively reset reusable workspaces before 2**31 calls.

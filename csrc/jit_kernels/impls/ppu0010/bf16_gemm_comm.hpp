@@ -459,7 +459,7 @@ inline GemmAGResources Bf16GemmAGWorkspace::run(const torch::Tensor& a, const to
     if (plan.route == Bf16GemmAGRoute::WeightExchange) {
         auto& [weights, outputs, gathered_weights, matrix, send] = *exchange;
         const int rows = a.size(0), n = b.size(0), weight_chunk = n / 2;
-        // Publish small returns once. Larger shards use both CE dies.
+        // Publish small returns once. Split larger shards across two copy streams.
         const int64_t return_bytes = int64_t(rows) * n * out.element_size();
         const int output_chunk = return_bytes <= 512 * 1024 ? rows : rows / 2;
         const int output_chunks = ceil_div(rows, output_chunk);
@@ -473,10 +473,10 @@ inline GemmAGResources Bf16GemmAGWorkspace::run(const torch::Tensor& a, const to
                    consumer->args.block_columns, consumer->args.stages);
         if (!launch) {
             weights->prepare(false);
-            all_gather_wait_peer(weights->state, rank, n, false, weight_chunk, world, false);
+            all_gather_wait_peer(weights->state, rank, n, false, weight_chunk, world);
             all_gather_epoch(weights->state, rank, world, sms, true, false);
             outputs->prepare(false);
-            all_gather_wait_peer(outputs->state, rank, output_chunks, false, 1, world, false);
+            all_gather_wait_peer(outputs->state, rank, output_chunks, false, 1, world);
             if (consumer) inspect_or_launch_gemm_ag(*consumer, false);
             return {0, 0, 0, 0};
         }
@@ -485,7 +485,7 @@ inline GemmAGResources Bf16GemmAGWorkspace::run(const torch::Tensor& a, const to
         auto weight_pending = weights->enqueue(b, 0, weight_chunk);
         gathered_weights.narrow(0, rank * n, n).copy_(b, true);
         outputs->prepare(true);
-        all_gather_wait_peer(weights->state, rank, n, true, weight_chunk, world, false);
+        all_gather_wait_peer(weights->state, rank, n, true, weight_chunk, world);
         if (consumer) {
             inspect_or_launch_gemm_ag(*consumer, true);
         } else {
@@ -497,7 +497,7 @@ inline GemmAGResources Bf16GemmAGWorkspace::run(const torch::Tensor& a, const to
         auto output_pending = outputs->enqueue(packed, 0, output_chunk, true);
         auto result = outputs->payloads[rank].narrow(0, 0, out.numel()).view_as(out);
         result.narrow(0, rank * rows, rows).copy_(packed.select(0, rank));
-        all_gather_wait_peer(outputs->state, rank, output_chunks, true, 1, world, false);
+        all_gather_wait_peer(outputs->state, rank, output_chunks, true, 1, world);
         out.copy_(result);
         outputs->finish(output_pending, true);
         return {0, 0, 0, 0};
