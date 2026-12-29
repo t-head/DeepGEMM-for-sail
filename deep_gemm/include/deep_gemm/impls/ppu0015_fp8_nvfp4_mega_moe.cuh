@@ -139,34 +139,33 @@ struct Scatter {
                     tix::cvt_rte_bf16x2_f32(accum(i + 1), accum(i));
         }
         __syncthreads();
-        const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+        const int warp = threadIdx.x / 32;
         for (int row = warp; row < valid; row += blockDim.x / 32) {
             const int64_t pool_row = scheduler.curr_offset_a() / K + mb * M + row;
             const uint64_t route = routes[pool_row];
             const uint32_t rank = route >> 32, slot = (route >> 24) & 255, token = route & 0xffffff;
             auto* dst = reinterpret_cast<__ppu_bfloat16*>(reinterpret_cast<char*>(output) + peer_offsets[rank])
                 + (int64_t(slot) * capacity + token) * N + nb * BlockN;
-            // Use all 32 lanes for contiguous 64/128/256-column writes.
+            // Bulk operations distribute words across lanes from a warp-uniform base.
+            const auto* src = tile + row * Stride;
             if constexpr (BlockN == 256) {
-                const uint4 payload = __ppu_shared_load_bulk_b32x4(
-                    reinterpret_cast<const uint4*>(tile + row * Stride) + lane);
+                const uint4 payload = __ppu_shared_load_bulk_b32x4(src);
                 if (rank == self_rank)
-                    __ppu_global_store_bulk_b32x4(reinterpret_cast<uint4*>(dst) + lane, payload);
+                    __ppu_global_store_bulk_b32x4(dst, payload);
                 else
-                    __ppu_remote_store_bulk_ncp_b32x4(reinterpret_cast<uint4*>(dst) + lane, payload);
+                    __ppu_remote_store_bulk_ncp_b32x4(dst, payload);
             } else if constexpr (BlockN == 128) {
-                const uint2 payload = __ppu_shared_load_bulk_b32x2(
-                    reinterpret_cast<const uint2*>(tile + row * Stride) + lane);
+                const uint2 payload = __ppu_shared_load_bulk_b32x2(src);
                 if (rank == self_rank)
-                    __ppu_global_store_bulk_b32x2(reinterpret_cast<uint2*>(dst) + lane, payload);
+                    __ppu_global_store_bulk_b32x2(dst, payload);
                 else
-                    __ppu_remote_store_bulk_ncp_b32x2(reinterpret_cast<uint2*>(dst) + lane, payload);
+                    __ppu_remote_store_bulk_ncp_b32x2(dst, payload);
             } else {
-                const uint32_t payload = __ppu_shared_load_bulk_b32(tile + row * Stride + lane);
+                const uint32_t payload = __ppu_shared_load_bulk_b32(src);
                 if (rank == self_rank)
-                    __ppu_global_store_bulk_b32(reinterpret_cast<uint32_t*>(dst) + lane, payload);
+                    __ppu_global_store_bulk_b32(dst, payload);
                 else
-                    __ppu_remote_store_bulk_ncp_b32(reinterpret_cast<uint32_t*>(dst) + lane, payload);
+                    __ppu_remote_store_bulk_ncp_b32(dst, payload);
             }
         }
         __syncthreads();
