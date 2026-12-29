@@ -53,7 +53,7 @@ def test_bf16_dense_launches(tmp_path):
     # The profiler reads its environment once per process. Run one launch per valid case.
     runner = os.path.join(os.path.dirname(__file__), 'run_deep_gemm.py')
     env = dict(os.environ, PPU_LIB_SHOW_PARAMS='1', show_log='1', PYTHONPATH=os.pathsep.join(sys.path))
-    cmd = [sys.executable, runner, '--caselist', cases, '--disable_acc', '--require_supported']
+    cmd = [sys.executable, '-u', runner, '--caselist', cases, '--disable_acc', '--require_supported']
     result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, text=True)
     log = result.stdout
     assert result.returncode == 0, log
@@ -95,7 +95,8 @@ def _bf16_launches(tmp_path, cases, adaptive):
         for layout, m, n, k in cases))
     runner = os.path.join(os.path.dirname(__file__), 'run_deep_gemm.py')
     env = dict(os.environ, DG_BF16_ADAPTIVE=str(adaptive), PYTHONPATH=os.pathsep.join(sys.path))
-    cmd = [sys.executable, runner, '--caselist', path, '--require_supported']
+    # Buffered Python output can split a native launch record in the middle of a field.
+    cmd = [sys.executable, '-u', runner, '--caselist', path, '--require_supported']
     for flags in ([], ['--disable_acc']):
         if flags:
             env['show_log'] = '1'
