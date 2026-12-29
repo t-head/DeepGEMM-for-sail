@@ -28,11 +28,21 @@
 using namespace deep_gemm_fp8_common;
 namespace deep_gemm {
 
-class PPU0015_FP8GemmRuntime final : public LaunchRuntime<PPU0015_FP8GemmRuntime> {
+struct Fp8KernelComponents {
+    const char* extra_header = "";
+    const char* scheduler = "DenseScheduler";
+    const char* op = "GemmKernel";
+    bool allow_n_stage = true;
+    const char* mainloop = "CollectiveMainloop";
+    const char* epilogue = "DefaultEpilogueNoTsm";
+};
+
+template <bool ScaleAKMajor>
+class PPU0015_FP8GemmRuntimeT final : public LaunchRuntime<PPU0015_FP8GemmRuntimeT<ScaleAKMajor>> {
 public:
     using ScaleGranularityShape = cute::Shape<cute::_1, cute::_128, cute::_128>;
     using ScaleConfig =
-        decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, false, true>(
+        decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, ScaleAKMajor, true>(
             ScaleGranularityShape{}));
     using LayoutSFA = decltype(ScaleConfig::deduce_layoutSFA()); // Layout type for SFA matrix operand
     using LayoutSFB = decltype(ScaleConfig::deduce_layoutSFB());
@@ -147,20 +157,32 @@ public:
                                info.block_m, info.block_n, info.block_k, info.num_groups,
                                info.warp_m, info.warp_n, info.num_stages, info.gemm_type,
                                info.kernel_strategy, info.enable_sbo_overlap,
-                               info.kernel_name, args.launch_args.smem_size);
+                               info.kernel_name, args.launch_args.smem_size, ScaleAKMajor);
     }
 
-    static std::string generate_impl(const Args& args, const char* header = "deep_gemm/impls/ppu0015_fp8_gemm.cuh",
-                                     const char* kernel = "DeepGemmUniversal", const char* scale_n = "cute::_128") {
+    // Native defaults; derived runtimes supply their own kernel and mainloop.
+    struct SourceConfig {
+        std::string header = "deep_gemm/impls/ppu0015_fp8_gemm.cuh";
+        std::string kernel = "DeepGemmUniversal", kernel_arguments, declarations;
+        std::string mainloop = "NativeCollectiveMainloop";
+        std::string min_blocks = "GemmOcc::kMinBlocksPerMultiprocessor";
+        std::string n_expand = "KernelAiuMultistageOnN::N_EXPAND";
+        std::string scale_n = "cute::Int<128>";
+        bool enable_n_stage = true;
+    };
+
+    static std::string generate_impl(const Args& args, const SourceConfig& source,
+                                     const Fp8KernelComponents& components = {}) {
         // Query device hardware constants from the driver and inject into generated kernel (see gemm_occ_model.cuh).
         const PpuHwParams& hw = PpuHwParams::instance();
         return fmt::format(
             R"(
 #include <{18}>
-#include <deep_gemm/common/gemm_occ_model.cuh>
+{27}#include <deep_gemm/common/gemm_occ_model.cuh>
 namespace deep_gemm {{
 using namespace cute;
 using cutlass::KernelHardwareInfo;
+{19}
 
 // Injected device hardware constants (host-side hggcDeviceGetAttribute query).
 constexpr int kHwTsmPerCu         = {13};
@@ -182,15 +204,15 @@ static constexpr GemmType kGemmType = GemmType::{9};
 static constexpr KernelStrategy kKernelStrategy = KernelStrategy::{10}; //Default;
 static constexpr bool kEnableSboOverlap = {11};
 
-using ScaleGranularityShape = cute::Shape<cute::_1,{20},cute::_128>;
-using ScaleConfig         = decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, false, true>(ScaleGranularityShape{{}}));
+using ScaleGranularityShape = cute::Shape<cute::_1,{24},cute::_128>;
+using ScaleConfig         = decltype(cutlass::detail::ppu_trivial_blockwise_scale_config<ScaleGranularityShape, {28}, true>(ScaleGranularityShape{{}}));
 using LayoutSFA           = decltype(ScaleConfig::deduce_layoutSFA());                     // Layout type for SFA matrix operand
 using LayoutSFB           = decltype(ScaleConfig::deduce_layoutSFB());
-static constexpr bool kUseNStageKernel = SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * KernelAiuMultistageOnN::N_EXPAND) == 0)
+static constexpr bool kUseNStageKernel = {25} && SHAPE_K <= 512 && (SHAPE_N % (BLOCK_N * {26}) == 0)
                                           && (BLOCK_K == 128) && (SHAPE_K % BLOCK_K == 0) && STAGES == 2;
-constexpr int N_EXPAND = kUseNStageKernel ? KernelAiuMultistageOnN::N_EXPAND : 1;
+constexpr int N_EXPAND = kUseNStageKernel ? {26} : 1;
 
-using TileScheduler = DeepGemmScheduler<
+using DenseScheduler = DeepGemmScheduler<
   kGemmType,
   SHAPE_N,
   SHAPE_K,
@@ -201,6 +223,7 @@ using TileScheduler = DeepGemmScheduler<
   2,
   EpilogueType::Default
 >;
+using TileScheduler = {32};
 
 static constexpr bool UseAIU = true;
 // A matrix configuration
@@ -229,7 +252,7 @@ using ArchTag = cutlass::arch::PPU0015;
 using ElementAccumulator  = float;                                          // Element type for internal accumulation
 using ElementCompute      = float;                                          // Element type for epilogue computation
 using ElementScalar    = ElementCompute;
-using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
+using NativeCollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
   ArchTag, cutlass::arch::OpClassTensorOp,
   ElementA, cute::tuple<LayoutA, LayoutSFA>, AlignmentA,
   ElementB, cute::tuple<LayoutB, LayoutSFB>, AlignmentB,
@@ -239,6 +262,7 @@ using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder
   Int<STAGES>,
   cutlass::gemm::KernelAiuMultistageWithBlockWiseScale
 >::CollectiveOp;
+using CollectiveMainloop = {22};
 
 using EpilogueDispatchPolicy = cutlass::epilogue::EpilogueSimtVectorized;
 using EpilogueTileType = cutlass::epilogue::collective::EpilogueTileAuto;
@@ -256,12 +280,13 @@ using CollectiveEpilogueWithTsm = typename cutlass::epilogue::collective::Collec
 // Epilogue
 static constexpr bool IsAligedN = SHAPE_N % BLOCK_N == 0 ? true : false;
 // reduce vreg to use ScaleType::Nothing for alpha=1 & beta=0
-using CollectiveEpilogueNoTsm = typename cutlass::epilogue::collective::DefaultEpilogueNoTsm<
+using DefaultEpilogueNoTsm = typename cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     cutlass::detail::TagToStrideA_t<LayoutC>,
     cutlass::detail::TagToStrideA_t<LayoutC>,
     cutlass::epilogue::thread::LinearCombination<ElementC, 2, float, float, cutlass::epilogue::thread::ScaleType::Nothing>,
     cutlass::gemm::EpilogueDefault,
     IsAligedN>;
+using CollectiveEpilogueNoTsm = {30};
 static constexpr bool EpilogueWithTsm = false;
 using CollectiveEpilogue = typename cutlass::platform::conditional<
     EpilogueWithTsm,
@@ -269,15 +294,16 @@ using CollectiveEpilogue = typename cutlass::platform::conditional<
     CollectiveEpilogueNoTsm
 >::type;
 
-using GemmKernel = {19}<
+using GemmKernel = {20}<{21}
   Shape<int,int,int,int>,
-  CollectiveMainloop,
+  {29},
   CollectiveEpilogue,
   TileScheduler,
   kEnableSboOverlap,
   kUseNStageKernel
 >;
 static_assert(GemmKernel::SharedStorageSize == {17}, "FP8 shared storage size differs from host");
+static_assert(sizeof(typename CollectiveEpilogue::Params) == {31}, "FP8 epilogue ABI differs from host");
 
 // scale-A cp.async address keeps a 64-bit global address and a 32-bit shared
 // address, for 3 VREGs; A/B use the AIU load path.
@@ -289,12 +315,12 @@ using GemmOcc = GemmOccModel<BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, BLOCK_K,
                             true, kVregOverhead>;
 
 extern "C"
-__launch_bounds__(GemmKernel::MaxThreadsPerBlock, GemmOcc::kMinBlocksPerMultiprocessor)
+__launch_bounds__(GemmKernel::MaxThreadsPerBlock, {23})
 __global__ void {12}(
   typename GemmKernel::Params params
 ) {{
   extern __shared__ char smem[];
-  GemmKernel op;
+  {33} op;
   op(params, smem);
 }}
 }}
@@ -304,7 +330,41 @@ __global__ void {12}(
             args.launch_info.warp_m, args.launch_info.warp_n, args.launch_info.num_stages, args.launch_info.gemm_type,
             args.launch_info.kernel_strategy, args.launch_info.enable_sbo_overlap, args.launch_info.kernel_name,
             hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu, hw.total_vreg_per_cu,
-            args.launch_args.smem_size, header, kernel, scale_n);
+            args.launch_args.smem_size, source.header, source.declarations, source.kernel, source.kernel_arguments,
+            source.mainloop, source.min_blocks, source.scale_n, source.enable_n_stage && components.allow_n_stage, source.n_expand,
+            components.extra_header, ScaleAKMajor, components.mainloop, components.epilogue, sizeof(EpilogueArgs),
+            components.scheduler, components.op);
+    }
+
+    static std::string generate_impl(const Args& args, const char* header,
+                                     const char* kernel, const char* scale_n = "cute::_128",
+                                     const Fp8KernelComponents& components = {}) {
+        SourceConfig source;
+        source.header = header;
+        source.kernel = kernel;
+        source.scale_n = scale_n;
+        return generate_impl(args, source, components);
+    }
+
+    static std::string generate_impl(const Args& args) {
+        SourceConfig source;
+        // Standalone scale-layout correction, independent of communication.
+        if (args.launch_info.gemm_type == "Normal" && args.launch_info.block_k == 512) {
+            source.header = "deep_gemm/impls/ppu0015_fp8_blockwise_mainloop.cuh";
+            source.mainloop = "typename cutlass::gemm::collective::RebindFp8SlabMma<NativeCollectiveMainloop>::type";
+        }
+        return generate_impl(args, source);
+    }
+
+    // BK512 binds a different header; its dependencies must enter this source's
+    // cache key even when a native BK128/BK256 kernel was generated first.
+    static std::string generate(const Args& args) {
+        auto code = generate_impl(args);
+        IncludeParser parser;
+        auto source = fmt::format("// Includes' hash value: {}\n{}", parser.get_hash_value(code), code);
+        if (get_env<int>("DG_JIT_DEBUG"))
+            printf("Generated kernel code:\n%s\n", source.c_str());
+        return source;
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -314,12 +374,15 @@ __global__ void {12}(
 
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
 
-inline PPU0015_FP8GemmRuntime::GemmArguments make_fp8_dense_gemm_args(
+using PPU0015_FP8GemmRuntime = PPU0015_FP8GemmRuntimeT<false>;
+
+template <typename Runtime = PPU0015_FP8GemmRuntime>
+inline typename Runtime::GemmArguments make_fp8_dense_gemm_args(
         const torch::Tensor& lhs, const torch::Tensor& lhs_scales,
         const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
         const torch::Tensor& out, int m, int n, int k, int num_sms) {
     using Stride = cute::Stride<int64_t, cute::Int<1>, int64_t>;
-    using ScaleConfig = PPU0015_FP8GemmRuntime::ScaleConfig;
+    using ScaleConfig = typename Runtime::ScaleConfig;
     const auto shape = cute::make_shape(m, n, k, 1);
     const auto sd = cutlass::make_cute_packed_stride(Stride{}, cute::make_shape(m, n, 1));
     return {
@@ -337,21 +400,76 @@ inline PPU0015_FP8GemmRuntime::GemmArguments make_fp8_dense_gemm_args(
     };
 }
 
+static ConfigTuple fp8_config(int m, int n, int k, int num_sms, const std::optional<ConfigTuple>& configs) {
+    if (!configs) return deep_gemm_fp8_common::get_best_configs(m, n, k, 1, num_sms);
+    auto [ns, bm, bn, bk, wm, wn, nst, _sc] = *configs;
+    return std::make_tuple(ns, bm, bn, bk, wm, wn, nst, deep_gemm_fp8_common::get_smem_config(nst, k, bm, bn, bk));
+}
+
+template <bool ScaleAKMajor>
+static torch::Tensor fp8_scale_a(const torch::Tensor& scales) {
+    if constexpr (ScaleAKMajor) return scales;
+    return get_mn_major_tma_aligned_tensor(scales);
+}
+
+// Distinct component sets need separate JIT include hashes but share the dense launch ABI.
+template <class Components>
+struct Fp8ChannelwiseRuntime final : LaunchRuntime<Fp8ChannelwiseRuntime<Components>> {
+    using Native = PPU0015_DenseINT8GemmCutlass3Runtime;
+    using Args = Native::Args;
+
+    static auto compile_key(const Args& args) {
+        return Native::compile_key(args);
+    }
+
+    static std::string generate_impl(const Args& args) {
+        return Native::generate_impl<Components>(args);
+    }
+
+    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
+        Native::launch_impl(kernel, config, args);
+    }
+};
+
+// Set dynamic shared-memory capacity before querying occupancy so >48 KiB
+// kernels report valid residency on their first query.
+static int query_max_active_blocks(const KernelHandle& kernel, unsigned block_threads, int smem_size) {
+    int active = 0;
+#if HGGCRT_VERSION >= 12080 and defined(DG_JIT_USE_RUNTIME_API)
+    if (smem_size > 0)
+        DG_HGGC_RUNTIME_CHECK(
+            hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+    const auto status = hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, block_threads, smem_size);
+#else
+    if (smem_size > 0)
+        DG_HGGC_DRIVER_CHECK(
+            lazy_hgFuncSetAttribute(kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_size));
+    const auto status = hgOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, block_threads, smem_size);
+#endif
+    return status == 0 ? active : 0;
+}
+
+template <typename Runtime>
+static void launch_fp8(const typename Runtime::Args& args) {
+    const auto& name = args.launch_info.kernel_name;
+    const auto& runtime = compiler->build_cached<Runtime>(name, args);
+    if (is_compile_only())
+        return;
+    const auto& launch = args.launch_args;
+    const int active = query_max_active_blocks(runtime->kernel, launch.block_dim.x, launch.smem_size);
+    TORCH_CHECK(active > 0, "Cannot size the FP8 GEMM grid");
+    auto grid_args = args;
+    grid_args.launch_args.grid_dim.x *= active;
+    Runtime::launch(runtime, grid_args);
+}
+
 static void fp8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,
                      const torch::Tensor& rhs_scales, const torch::Tensor& out, const int& m, const int& n,
                      const int& k, std::optional<ConfigTuple> configs = std::nullopt) {
     auto lhs_scales_aligned = get_mn_major_tma_aligned_tensor(lhs_scales);
     int num_sms = get_num_sms();
 
-    ConfigTuple selected_config;
-    if (configs.has_value()) {
-        auto [ns, bm, bn, bk, wm, wn, nst, _sc] = *configs;
-        selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, nst,
-            deep_gemm_fp8_common::get_smem_config(nst, k, bm, bn, bk));
-    } else {
-        selected_config = deep_gemm_fp8_common::get_best_configs(m, n, k, 1, num_sms);
-    }
-
+    const auto selected_config = fp8_config(m, n, k, num_sms, configs);
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = selected_config;
     auto SMSIZE = std::get<0>(smem_config);
     uint32_t kNumGroups = 1;

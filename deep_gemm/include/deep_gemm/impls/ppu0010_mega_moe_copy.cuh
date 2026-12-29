@@ -75,11 +75,10 @@ __device__ __forceinline__ void st_bulk_global(int4* ptr, const int4& v) {
     __ppu_global_stbl_bulk_b32x4(ptr, *reinterpret_cast<const uint4*>(&v));
 }
 
-// Pick the largest row window that fits 16 loads per warp.
-__device__ __host__ inline constexpr uint32_t pbulk_row_depth(uint32_t cpr) {
-    constexpr uint32_t kMaxBulkLoadsPerWarp = 16;
+// Pick the largest power-of-two row window within the warp's load budget.
+__device__ __host__ inline constexpr uint32_t pbulk_row_depth(uint32_t cpr, uint32_t budget = 16) {
     uint32_t rows = 1;
-    while (cpr != 0 && rows * 2u * cpr <= kMaxBulkLoadsPerWarp) rows *= 2u;
+    while (cpr != 0 && rows * 2u * cpr <= budget) rows *= 2u;
     return rows;
 }
 
@@ -179,7 +178,7 @@ __device__ __forceinline__ void copy_bulk_rows(
     }
 }
 
-template <uint32_t FullStripeChunks, uint32_t LastStripeChunks, bool HalfLastStripe,
+template <uint32_t FullStripeChunks, uint32_t LastStripeChunks, bool HalfLastStripe, uint32_t LoadBudget,
           uint32_t BlockM, uint32_t NumRanks>
 __device__ __forceinline__ void copy_rank_rows(
     const CopyRankMetadataShared<BlockM, NumRanks>& metadata,
@@ -206,6 +205,7 @@ __device__ __forceinline__ void copy_rank_rows(
     auto copy_stripe = [&](auto cpr_tag, auto half_tag) {
         constexpr uint32_t kChunksPerRow = decltype(cpr_tag)::value;
         constexpr bool kHalfLastWave = decltype(half_tag)::value;
+        constexpr uint32_t kRowDepth = pbulk_row_depth(kChunksPerRow, LoadBudget);
 
         // Let small copies overlap; split larger copies by rows and stripe width.
         constexpr uint32_t kLocalLoadsPerWarp = 16;
@@ -241,7 +241,7 @@ __device__ __forceinline__ void copy_rank_rows(
         if (warp < warps_remote) {
             uint32_t row = warp;
             copy_bulk_rows<
-                true, kChunksPerRow, kHalfLastWave>(
+                true, kChunksPerRow, kHalfLastWave, kRowDepth>(
                     metadata.row_addr, block_dst,
                     local_row_offset, rows_local, rows_remote, pitch,
                     col_base, lane, warps_remote, row);
@@ -253,7 +253,7 @@ __device__ __forceinline__ void copy_rank_rows(
             warp < local_warp_begin + warps_local) {
             uint32_t row = warp - local_warp_begin;
             copy_bulk_rows<
-                false, kChunksPerRow, kHalfLastWave>(
+                false, kChunksPerRow, kHalfLastWave, kRowDepth>(
                     metadata.row_addr, block_dst,
                     local_row_offset, rows_local, rows_local, pitch,
                     col_base, lane, warps_local, row);
@@ -270,10 +270,11 @@ __device__ __forceinline__ void copy_rank_rows(
 template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t BlockK,
           uint32_t KTilesPerFlag, uint32_t ShapeK, uint32_t NumThreads,
-          uint32_t TopK, class SchedulerArguments, class BeforePublish>
+          uint32_t TopK, uint32_t LoadBudget = 16, class SchedulerArguments, class BeforePublish>
 __device__ void run_copy_block(
     const SchedulerArguments& sched, uint32_t total_m_blocks,
-    char* smem_buf, uint32_t generation, uint32_t capacity, BeforePublish before_publish)
+    char* smem_buf, uint32_t generation, uint32_t capacity, BeforePublish before_publish,
+    uint32_t extra_producers = 0)
 {
     constexpr uint32_t kStripeVectors = KTilesPerFlag * BlockK / 16;
     constexpr uint32_t kRowVectors = ShapeK / 16;
@@ -287,7 +288,7 @@ __device__ void run_copy_block(
                   "each K stripe must contain a whole 32-int4 bulk wave");
 
     // Keep this runtime load; constexpr added scalar waits in the EP16 check.
-    uint32_t num_copy = sched.num_copy_blocks;
+    uint32_t num_copy = sched.num_copy_blocks + extra_producers;
     // Include the partial tail stripe when publishing readiness.
     constexpr uint32_t kNumStripes =
         math::ceil_div(kRowVectors, kStripeVectors);
@@ -324,7 +325,7 @@ __device__ void run_copy_block(
                 kStripeVectors,
                 kRowVectors - stripe_col_start);
             copy_rank_rows<
-                kFullStripeChunks, kFinalStripeChunks, kHalfLastStripe>(
+                kFullStripeChunks, kFinalStripeChunks, kHalfLastStripe, LoadBudget>(
                     shared_rank_metadata,
                     local_block_dst, sched.sym_buffer.rank_idx,
                     stripe_int4s,

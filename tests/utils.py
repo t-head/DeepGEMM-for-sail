@@ -1196,7 +1196,7 @@ def parse_deepgemm_string_re(s):
     supported_indexer_epilogue_type = ["fp32", "bf16"]
     supported_quant_type = ["non_quantized", "block", "channel", "group"]
     import re
-    supported_gemm_type.extend(("KGroupedContiguous", "KGroupedNopad", "GemmReduceScatter"))
+    supported_gemm_type.extend(("KGroupedContiguous", "KGroupedNopad", "GemmReduceScatter", "AllGatherGemm"))
     dg_params = r"(" + "|".join(supported_gemm_type) + r"),(.+)"
     pattern = re.compile(dg_params)
     m = pattern.search(s.strip("."))
@@ -1259,6 +1259,8 @@ def parse_deepgemm_string_re(s):
             raise ValueError('BF16xFP32 replay requires a finite positive scale')
         result['scale'] = float(result['scale'])
     if result.get("replayable") == 0:
+        if result["gemm_type"] == "DenseFused":
+            raise ValueError("This dense profiling record requires an input layout, addend, or configuration unavailable in replay")
         raise ValueError("This profiling record cannot be replayed without the group distribution")
     if result["gemm_type"] == "V41fQkvLora":
         if result.get("quant_type", "channel") != "channel":
@@ -1479,15 +1481,16 @@ def check_dense_contract(gemm, a, b, out, initial_c, product):
     for lhs, rhs in ((torch._neg_view(a), b), (a, torch._neg_view(b))):
         deep_gemm.bf16_gemm_nt(lhs, rhs, out)
         exact(out, -product)
-    d = initial_c.clone()
+    matrix_c = initial_c.expand_as(out)
+    d = matrix_c.clone()
     deep_gemm.bf16_gemm_nt(a[:, :0], b[:, :0], d, c=torch._neg_view(d))
-    exact(d, -initial_c)
+    exact(d, -matrix_c)
     padded = a.new_empty((a.size(1), a.size(0) + 1))[:, :-1].T
     with np.testing.assert_raises_regex(RuntimeError, 'packed transpose'):
         deep_gemm.bf16_gemm_nt(padded, b, d)
     with np.testing.assert_raises_regex(RuntimeError, 'lazy negative'):
         gemm(torch._neg_view(d))
-    exact(d, -initial_c)
+    exact(d, -matrix_c)
     c = torch._neg_view(initial_c.clone())
     assert c.is_neg()
     gemm(out, c=c)
@@ -1501,7 +1504,7 @@ def check_dense_contract(gemm, a, b, out, initial_c, product):
             gemm_call_with_sms({'num_sms': budget}, lambda: gemm(d, c=source))
             exact(d, product + initial_c.float())
             d.sum().backward()
-            exact(source.grad, torch.ones_like(source))
+            exact(source.grad, torch.full_like(source, out.size(0) if source.size(0) == 1 else 1))
     for source in (None, initial_c):
         d = torch.full_like(out, -3.)
         x = torch.ones_like(d, requires_grad=True)
@@ -1599,15 +1602,17 @@ def test_dense_gemm_api(args):
     if layout not in ('nt', 'nn', 'tn', 'tt') or (dtype == torch.float32 and layout != 'nt'):
         raise ValueError('Unsupported dense GEMM layout')
     accumulation = args.get('accumulate', 'none')
+    row_bias = accumulation == 'bias'
+    independent_c = accumulation in ('separate', 'bias')
     pattern = args.get('pattern', 'random')
     expected_error = args.get('expect_error')
     fp32 = dtype == torch.float32
     if min(m, n, k) < 0:
         raise ValueError('Dense API regression cases require nonnegative M/N/K')
-    if accumulation not in ('none', 'separate', 'alias'):
+    if accumulation not in ('none', 'separate', 'alias', 'bias'):
         raise ValueError(f'Unsupported accumulate mode: {accumulation}')
     if args.get('with_bias'):
-        raise ValueError('Dense API regression cases do not support bias')
+        raise ValueError('Use accumulate:bias for BF16 dense row bias')
     if get_benchmark() and (fp32 or expected_error or args.get('configs') or
                             (accumulation == 'none' and (layout == 'nt' or min(m, n, k) == 0))):
         raise ValueError('Dense API timing requires supported BF16 inputs and default configs')
@@ -1685,9 +1690,10 @@ def test_dense_gemm_api(args):
         out = storage[:m * n].view(m, n)
     c = initial_c = c_storage = c_unchanged = None
     if not fp32 and accumulation != 'none':
-        initial_c = torch.full((m, n), -1., device='cuda', dtype=output_dtype)
-        if not compiling and pattern != 'cancellation':
-            initial_c.copy_(bias if bias is not None else gemm_exact_values((m, n), generator))
+        c_shape = (1 if row_bias else m, n)
+        initial_c = torch.full(c_shape, -1., device='cuda', dtype=output_dtype)
+        if m and not compiling and pattern != 'cancellation':
+            initial_c.copy_(bias[:c_shape[0]] if bias is not None else gemm_exact_values(c_shape, generator))
         if args.get('c_broadcast'):
             if accumulation != 'separate' or not m:
                 raise ValueError('Broadcast C requires separate C and nonempty M')
@@ -1704,7 +1710,7 @@ def test_dense_gemm_api(args):
                 raise ValueError('c_stride requires separate C with a row stride >= N')
             c = torch.empty_strided((m, n), (args['c_stride'], 1), device='cuda', dtype=output_dtype)
         else:
-            c = out if accumulation == 'alias' else torch.empty_like(out)
+            c = out if accumulation == 'alias' else torch.empty_like(initial_c)
         if not args.get('c_broadcast'):
             c.copy_(initial_c)
         if c_storage is not None:
@@ -1741,7 +1747,7 @@ def test_dense_gemm_api(args):
             raise
         gemm_assert_exact(storage, unchanged)
         assert out._version == out_version
-        if accumulation == 'separate':
+        if independent_c:
             gemm_assert_exact(c, initial_c)
         print('Passed expected dense API rejection')
         return
@@ -1773,8 +1779,9 @@ def test_dense_gemm_api(args):
     if compiling:
         if c is not None and is_ppu1v5_device():
             gemm_call_with_sms(args, lambda: invoke(None))
+            assert out._version == out_version
         gemm_assert_exact(storage, unchanged)
-        if accumulation == 'separate':
+        if independent_c:
             gemm_assert_exact(c, initial_c)
     if check:
         gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
@@ -1787,10 +1794,16 @@ def test_dense_gemm_api(args):
                     gemm_assert_exact(out[row, col], reference[row, col])
         else:
             gemm_assert_exact(out, reference)
-            if accumulation == 'separate':
+            if independent_c:
                 gemm_assert_exact(c, initial_c)
+            if row_bias and m > 1 and n > 0:
+                for overlapping in (out[:1], out[-1:]):
+                    with np.testing.assert_raises_regex(RuntimeError, 'sharing the same address|must be disjoint'):
+                        invoke(overlapping)
+                assert out._version == out_version + version_increment
+                gemm_assert_exact(out, reference)
             if c is not None and is_ppu1v5_device():
-                if accumulation == 'separate':
+                if independent_c:
                     assert c._version == c_version
                 # Repeated independent C must ignore old D; alias rounds after
                 # every call, including inside a captured graph.
@@ -1819,7 +1832,7 @@ def test_dense_gemm_api(args):
                             product = gemm_reference(a, b)
                         else:
                             initial_c.neg_()
-                            if accumulation == 'separate':
+                            if independent_c:
                                 if args.get('c_broadcast'):
                                     c[:1].copy_(initial_c[:1])
                                 else:
@@ -1837,12 +1850,12 @@ def test_dense_gemm_api(args):
                         assert tuple(t.data_ptr() for t in (a, b, c, out)) == captured_ptrs
                         graph.replay()
                         gemm_assert_exact(out, expected)
-                        if accumulation == 'separate':
+                        if independent_c:
                             gemm_assert_exact(c, initial_c)
                             assert c._version == c_version
                         if c_storage is not None:
                             gemm_assert_exact(c_storage, c_unchanged)
-                if accumulation == 'separate':
+                if independent_c:
                     gemm_assert_exact(c, initial_c)
                     assert c._version == c_version
                 # Also check noC with exactly the same output layout.
@@ -1854,6 +1867,35 @@ def test_dense_gemm_api(args):
                     gemm_assert_exact(c_storage, c_unchanged)
                 if args.get('check_contract'):
                     check_dense_contract(gemm, a, b, out, initial_c, product)
+            elif is_ppu1v5_device() and (
+                    'repeats' in args or 'graph_replays' in args):
+                repeats = args.get('repeats', 2)
+                replays = args.get('graph_replays', 0)
+                if repeats < 1 or replays < 0:
+                    raise ValueError('Invalid repeat or graph replay count')
+                expected = product.to(output_dtype)
+                for _ in range(1, repeats):
+                    before = out._version
+                    gemm_call_with_sms(args, invoke)
+                    gemm_assert_exact(out, expected)
+                    assert out._version == before + version_increment
+                gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
+                gemm_assert_exact(storage[-64:], torch.full_like(storage[-64:], 8.))
+                if replays:
+                    graph = torch.cuda.CUDAGraph()
+                    captured_ptrs = tuple(t.data_ptr() for t in (a, b, out))
+                    with torch.cuda.graph(graph):
+                        for _ in range(repeats):
+                            gemm_call_with_sms(args, invoke)
+                    for replay in range(replays):
+                        (a if replay % 2 == 0 else b).neg_()
+                        product = gemm_reference(a, b)
+                        out.fill_(float('nan'))
+                        assert tuple(t.data_ptr() for t in (a, b, out)) == captured_ptrs
+                        graph.replay()
+                        gemm_assert_exact(out, product)
+                        gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
+                        gemm_assert_exact(storage[-64:], torch.full_like(storage[-64:], 8.))
             if layout != 'nt':
                 # The logical NT views must give the same product without a layout conversion.
                 out.fill_(float('nan'))
@@ -1877,7 +1919,7 @@ def test_dense_gemm_api(args):
                 assert diff < 0.001, f'Normal BF16 accuracy: {m=}, {n=}, {k=}, {diff=:.10f}'
                 gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
                 gemm_assert_exact(storage[-64:], torch.full_like(storage[-64:], 8.))
-                if accumulation == 'separate':
+                if independent_c:
                     gemm_assert_exact(c, initial_c)
                 print(f'Passed normal BF16 accuracy: {diff=:.10f}')
     if get_benchmark() and not compiling:
@@ -1969,7 +2011,8 @@ def test_gemm(args) -> None:
     # checks for explicit configurations, budgets, boundaries or accumulation.
     api_check = d in (torch.bfloat16, 'bf16_bf16_fp32') and (
         args.get('layout', 'nt') != 'nt' or args.get('check_api') or min(m, n, k) == 0 or any(key in args for key in
-        ('configs', 'num_sms', 'expect_error', 'offset_a', 'offset_b', 'offset_d', 'output_alias', 'c_stride')))
+        ('configs', 'num_sms', 'expect_error', 'offset_a', 'offset_b', 'offset_d', 'output_alias', 'c_stride',
+         'graph_replays', 'repeats')))
     if api_check or d == torch.float32 or args.get('accumulate', 'none') != 'none':
         return test_dense_gemm_api(args)
     bias = None
@@ -3560,6 +3603,16 @@ def test_paged_mqa_logits(args) -> None:
     max_generated_len = context_lens.max().item()
     assert max_generated_len <= max_model_len
     max_block_len = max(1, (max_generated_len + pagesize - 1) // pagesize)
+    pool_pages = args.get('pool_pages')
+    if pool_pages is not None or 'block_table_cols' in args:
+        if not is_varlen or data_type != torch.uint8:
+            raise ValueError("pool_pages and block_table_cols require grouped FP4")
+        if pool_pages is not None and (type(pool_pages) is not int or pool_pages < 1):
+            raise ValueError("pool_pages must be a positive integer")
+        cols = args.get('block_table_cols', max_block_len)
+        if type(cols) is not int or cols < max_block_len:
+            raise ValueError("block_table_cols cannot be smaller than the longest context requires")
+        max_block_len = cols
     request_indices = None
     if is_varlen:
         # Allocate each run's physical KV pages once, then expand its table row.
@@ -3575,7 +3628,8 @@ def test_paged_mqa_logits(args) -> None:
                     "each MXFP4 request's last query must have its maximum context length"
             request_pages.append(ceil_div(longest, pagesize))
             start = end
-        num_blocks = max(1, sum(request_pages))
+        live_pages = max(1, sum(request_pages))
+        num_blocks = min(live_pages, pool_pages) if pool_pages is not None else live_pages
         request_indices = torch.tensor(varlen_indices, device=q.device, dtype=torch.int32)
     else:
         num_blocks = max(1, int(((context_lens + pagesize - 1) // pagesize).sum().item() * 1.3))
@@ -3584,6 +3638,9 @@ def test_paged_mqa_logits(args) -> None:
     block_idx_pool = torch.randperm(num_blocks, device='cuda', dtype=torch.int32)
     counter = 0
     if is_varlen:
+        # A shared pool can be smaller than the sum of the request lengths.
+        if num_blocks < live_pages:
+            block_idx_pool = block_idx_pool.repeat(ceil_div(live_pages, num_blocks))
         start = 0
         for count, nblk in zip(tokens_per_request, request_pages):
             block_tables[start:start + count, :nblk] = block_idx_pool[counter:counter + nblk]
@@ -3652,6 +3709,11 @@ def test_paged_mqa_logits(args) -> None:
         q_in = (q_fp4[0].view(batch_size, next_n, num_heads, head_dim // 2), q_fp4[1].view(batch_size, next_n, num_heads))
         q_dequant = cast_back_from_fp4(q_fp4[0], q_fp4[1], gran_k=32, use_packed_ue8m0=True).view(batch_size, next_n, num_heads, head_dim).to(torch.bfloat16)
         kv_cache_fp4, kv_cache_dequant = kv_cache_cast_to_fp4(kv_cache)
+        if pool_pages is not None and pool_pages > num_blocks:
+            # Only referenced pages need quantization and a BF16 reference.
+            pool = kv_cache_fp4.new_empty((pool_pages, *kv_cache_fp4.shape[1:]))
+            pool[:num_blocks].copy_(kv_cache_fp4)
+            kv_cache_fp4 = pool
         q, kv_cache = q_dequant, kv_cache_dequant
         metadata_extra = (next_n, num_heads, head_dim, torch.int8)
         if not is_avg and request_indices is None:
@@ -3981,6 +4043,26 @@ def verify_sparse_metadata(decoded: dict, ref: dict, total_q_tokens: int) -> Non
         print(f"ERROR: schedule covers [0,{expect_begin}) but total splits = {total}")
         exit(1)
 
+
+def check_paged_sparse_metadata(metadata, indices, counts, lengths, table, requests, page, block):
+    """Verify the complete physical mapping and row lengths in either schedule."""
+    rows, capacity = indices.shape
+    words = metadata.view(torch.int32)
+    if words[0].item() == -1:  # kRowSchedule
+        assert is_ppu1v5_device() and page == 128 and block == 8
+        data = words[4:]
+        expected_counts = indices.new_tensor(counts)
+        assert torch.equal(data[indices.numel():indices.numel() + rows], expected_counts)
+        valid = torch.arange(capacity, device=indices.device) < expected_counts[:, None]
+        logical = indices.masked_fill(~valid, 0)
+        per_page = page // block
+        expected = table.gather(1, (logical // per_page).long()) * per_page + logical % per_page
+        assert torch.equal(data[:indices.numel()].view_as(indices), expected.masked_fill(~valid, 0))
+        return
+    ref = ref_paged_sparse_metadata(indices, counts, lengths, table, requests, page, block, capacity)
+    verify_paged_sparse_metadata(decode_sparse_metadata(metadata, block), ref, rows, requests)
+
+
 def ref_paged_sparse_metadata(sparse_indices: torch.Tensor, num_blocks_per_q: list,
                               context_lens: torch.Tensor, block_table: torch.Tensor,
                               request_ids: torch.Tensor, page_kv: int, sparse_block_kv: int,
@@ -4281,11 +4363,8 @@ def test_sparse_mqa_logits(args) -> None:
             context_lens=context_lens, block_table=block_table, indices=request_ids, page_kv=page_kv,
             sparse_kv_block_indices=sparse_indices, qk_dtype=torch.int8, sparse_block_kv=sparse_block_kv)
         if args.get('check_metadata', 0) and get_acc_check():
-            decoded = decode_sparse_metadata(metadata, sparse_block_kv)
-            ref_meta = ref_paged_sparse_metadata(
-                sparse_indices, num_blocks_per_q, context_lens, block_table, request_ids, page_kv,
-                sparse_block_kv, num_max_sparse_blocks)
-            verify_paged_sparse_metadata(decoded, ref_meta, seq_len_q, request_ids)
+            check_paged_sparse_metadata(metadata, sparse_indices, num_blocks_per_q, context_lens,
+                                        block_table, request_ids, page_kv, sparse_block_kv)
             print("Metadata check passed")
         sparse_kernel = deep_gemm.int8_paged_sparse_mqa_logits if is_int8 else deep_gemm.fp8_fp4_paged_sparse_mqa_logits
         sparse_logits = sparse_kernel(
@@ -4521,8 +4600,8 @@ def test_mega_mhc(args):
                   store_bf16=args.get('store_bf16', 1), mode=mode)
     if kwargs['store_bf16'] not in (0, 1):
         raise ValueError('MegaMhc store_bf16 must be 0 or 1')
-    if dtype == torch.float8_e4m3fn and kwargs['sf_layout'] not in ('col', 'extra', 'token', 'fp4', 'token_fp4'):
-        raise ValueError('MegaMhc FP8 output requires sf_layout:col, extra, token, fp4 or token_fp4')
+    if dtype == torch.float8_e4m3fn and kwargs['sf_layout'] not in ('col', 'extra', 'token', 'fp4', 'token_fp4', 'col_fp4', 'extra_fp4'):
+        raise ValueError('MegaMhc FP8 output requires sf_layout:col, extra, token, fp4, token_fp4, col_fp4 or extra_fp4')
     num_sms = args.get('num_sms')
     original_num_sms = deep_gemm.get_num_sms()
     try:

@@ -171,10 +171,12 @@ static void mega_mhc(
     if (shifted) check_overlap(byte_range(*shifted_prev_mix));
     const int num_sms = get_num_sms();
     const int tensor_cu_count = tc01 && !shifted ? device_runtime->get_tensor_cu_count() : 0;
+    const auto* prop = at::cuda::getCurrentDeviceProperties();
+    const bool allow_large_tsm = mega_mhc_cooperative_supported(prop);
     const auto plan = select_mega_mhc_plan(t, h, num_sinkhorn_iters, num_sms, tensor_cu_count, tc01,
         y_bf16.has_value(), y_fp8.has_value(), shared_sf_block_m, y_token_sf.has_value(),
-        at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted, y_fp4.has_value(),
-        y_int8.has_value());
+        prop->multiProcessorCount, shifted, y_fp4.has_value(),
+        y_int8.has_value(), allow_large_tsm);
     const auto& y_primary_sf = y_token_sf.has_value() ? y_token_sf :
                                y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
     mhc::Args args{

@@ -851,6 +851,29 @@ def test_mega_moe_fp4_mma_aliases(mega_moe_smoke, mega_moe_group, mma_type, fact
 
 
 @_smoke_precisions
+def test_mega_moe_smoke_direct_invalid_routes(mega_moe_smoke):
+    """Direct workspace IDs must behave like masked routes, including before narrowing."""
+    s = mega_moe_smoke
+    experts = s.case.experts
+    stats = torch.zeros(experts // dist.get_world_size(), dtype=torch.int32, device=s.x.device)
+    if len(s.ids):
+        s.ids[:3, 0] = -1
+        s.ids[0, 1] = -1
+    expected = s.pipeline(stats).clone()
+    actual_stats = torch.zeros_like(stats)
+    _pre_dispatch(s.x, s.ids, s.weights, s.buffer)
+    if len(s.ids):
+        # The first row has no valid routes. The next two retain one valid slot.
+        s.buffer.topk_idx[0, 0] = experts
+        s.buffer.topk_idx[1, 0] = 1 << 32
+        s.buffer.topk_idx[2, 0] = -(1 << 32)
+        s.buffer.topk_weights[:3, 0] = 1.0
+    _mega_moe_entry(s.case)(s.y, s.w1, s.w2, s.buffer, actual_stats, **s.options)
+    torch.testing.assert_close(actual_stats, stats, rtol=0, atol=0)
+    torch.testing.assert_close(s.y, expected, rtol=0, atol=0)
+
+
+@_smoke_precisions
 def test_mega_moe_smoke_stateful(mega_moe_smoke):
     sample = mega_moe_smoke
     if dist.get_world_size() < 2:
@@ -1094,6 +1117,19 @@ def test_mega_moe(case, fast_math, mega_moe_group):
     _run_mega_moe(case, mega_moe_group, verbose=False,
                   reference_tokens=0 if case.name.startswith("smoke") else case.reference_tokens,
                   fast_math=fast_math)
+
+
+@pytest.mark.parametrize("case", [
+    # N=256 spans two BN128 tiles. Keep enough rows to avoid narrower tiles on larger CU counts.
+    MegaMoECase("bn128", 2048, 128, 8, 6, 2048, tokens=(1600,), worlds=(1, 8)),
+    MegaMoECase("bn512", 7168, 3072, 384, 6, 1024, tokens=(128,), worlds=(8,)),
+    MegaMoECase("partial_n", 5120, 2368, 384, 6, 256, tokens=(128,), worlds=(8,)),
+], ids=lambda case: case.name)
+def test_mega_moe_fp4_scale_layout(case, mega_moe_group):
+    # Check scale indexing across multiple N tiles and the partial-tile fallback.
+    case.require_world()
+    _run_mega_moe(replace(case, routing="random", clamp=10.0), mega_moe_group,
+                  reference_tokens=0, verbose=False)
 
 
 @pytest.mark.parametrize("linear_beta", [0.25, None], ids=["capped", "uncapped"])

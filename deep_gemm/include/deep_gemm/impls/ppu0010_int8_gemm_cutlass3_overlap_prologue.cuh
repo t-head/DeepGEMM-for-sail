@@ -111,13 +111,13 @@ struct CollectiveMma<
 
   // ScaleA
   using GmemTiledCopyScaleA = decltype(
-    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
+    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEREADONLY<ScaleCopyAtomWidth>, ElementScale>{},
                     Layout<Shape <Int<CTA_M / ScaleMsPerThread>, _1>>{},
                     Layout<Shape <Int<ScaleMsPerThread>,_1>>{}));
 
   // ScaleB
   using GmemTiledCopyScaleB = decltype(
-    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
+    make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEREADONLY<ScaleCopyAtomWidth>, ElementScale>{},
                     Layout<Shape <Int<CTA_N / ScaleNsPerThread>, _1>>{},
                     Layout<Shape <Int<ScaleNsPerThread>,_1>>{}));
 
@@ -178,11 +178,11 @@ struct CollectiveMma<
     gmem_tiled_copy_A.desc_.template init<ElementA, TransA, get<0>(TilerA{}), get<1>(TilerA{})>(nullptr, M, K, params.dA);
     gmem_tiled_copy_B.desc_.template init<ElementB, TransB, get<0>(TilerB{}), get<1>(TilerB{})>(nullptr, N, K, params.dB);
 
-    gmem_tiled_copy_scaleA = make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
+    gmem_tiled_copy_scaleA = make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEREADONLY<ScaleCopyAtomWidth>, ElementScale>{},
                     Layout<Shape <Int<CTA_M / ScaleMsPerThread>, _1>>{},
                     Layout<Shape < Int<ScaleMsPerThread>,_1>>{});
 
-    gmem_tiled_copy_scaleB = make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<ScaleCopyAtomWidth>, ElementScale>{},
+    gmem_tiled_copy_scaleB = make_tiled_copy(Copy_Atom<PPU_CP_ASYNC_CACHEREADONLY<ScaleCopyAtomWidth>, ElementScale>{},
                     Layout<Shape <Int<CTA_N / ScaleNsPerThread>, _1>>{},
                     Layout<Shape < Int<ScaleNsPerThread>,_1>>{});
   };

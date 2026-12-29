@@ -156,18 +156,37 @@ public:
         return runtime;
     }
 
-    static std::string bf16_gemm_rs_mma_reuse_flag(const std::string& name) {
-        return get_ppu_arch() == AC_PPU0015 && name == "ppu0015_bf16_gemm_rs" ? "-ppu-pref-mma-reuse=true" : "";
+    static std::string bf16_gemm_comm_mma_reuse_flag(const std::string& name) {
+        const bool use_reuse = name == "ppu0015_bf16_gemm_rs" || name == "ppu0015_dma_all_gather_gemm_unmasked" ||
+            name == "ppu0015_dma_all_gather_gemm" || name == "ppu0015_resident_serial_all_gather_gemm";
+        return get_ppu_arch() == AC_PPU0015 && use_reuse ? "-ppu-pref-mma-reuse=true" : "";
     }
 
     static bool is_fp4_mqa_wide_dsa(const std::string& name) {
         return name == "ppu0015_attention_mqa_logits_fp4_dsa";
     }
 
+    static bool skip_mma_reuse(const std::string& name) {
+        // Work around the SDK crash in FP4 MQA prefill.
+        if (name == "ppu0015_attention_mqa_logits_fp4")
+            return true;
+
+        if (name == "ppu0015_attention_mqa_logits_fp4_dsa")
+            return true;
+
+        // Avoid extending operand lifetimes in the streaming panel kernel.
+        if (name == "ppu0015_fp8_deep_gemm_segmented_panel_stream")
+            return true;
+
+        return false;
+    }
+
     std::shared_ptr<KernelRuntime> build(const std::string& name, const std::string& code) const {
         auto kernel_signature = fmt::format("{}$${}$${}$${}", name, signature, flags, code);
+        if (skip_mma_reuse(name))
+            kernel_signature += "$$omit-mma-reuse";
         // Include the applied fused BF16 policy so older cubins cannot bypass it.
-        if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty())
+        if (const auto option = bf16_gemm_comm_mma_reuse_flag(name); !option.empty())
             kernel_signature += "$$" + option;
         const auto dir_path = cache_dir_path / "cache" / fmt::format("kernel.{}.{}", name, get_hex_digest(kernel_signature));
 
@@ -289,9 +308,20 @@ public:
 
         // Per-kernel scheduling options.
         std::string per_kernel_flags;
+        const bool is_mega_mhc_decode_or_fn =
+            (name == "ppu0015_mega_mhc_decode" || name == "ppu0015_mega_mhc_fn_bf16");
+        const bool is_mega_mhc_large_tsm = (name == "ppu0015_mega_mhc_large_tsm");
+        const bool is_mega_mhc_single = (name == "ppu0015_mega_mhc_single");
+        const bool is_mega_mhc_tuned =
+            is_mega_mhc_decode_or_fn || is_mega_mhc_large_tsm || is_mega_mhc_single;
         if (get_ppu_arch() == AC_PPU0015) {
-            per_kernel_flags = " -Xllvm -ppu-patch-fence-ppu=false -Xllvm -wno-loop-miss-transform"
-                               " -Xllvm -ppu-cg-to-kp1=true -Xllvm -ppu-fix-uninit=true";
+            // Mega-mHC kernels explicitly initialize all live accumulators and
+            // predicated fragments; disabling -ppu-fix-uninit avoids redundant
+            // zero-init instructions inside tight split-K loops and prevents
+            // extra VGPR pressure / local spills at high occupancy.
+            per_kernel_flags = std::string(" -Xllvm -ppu-patch-fence-ppu=false -Xllvm -wno-loop-miss-transform"
+                                           " -Xllvm -ppu-cg-to-kp1=true -Xllvm -ppu-fix-uninit=") +
+                               (is_mega_mhc_tuned ? "false" : "true");
             const bool is_blockwise_scatter = name.find("fp8_blockwise_mega_moe_scatter") != std::string::npos;
             const bool use_warp_interleaving =
                 (name.find("fp8_grouped_deep_gemm") != std::string::npos) ||
@@ -306,7 +336,7 @@ public:
                 const bool is_bf16_cute_free = name.find("bf16_deep_gemm_cute_free") != std::string::npos;
                 if (is_bf16_cute_free) {
                     per_kernel_flags += " -Xllvm -ppu-pref-mma-reuse=true";
-                } else if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty()) {
+                } else if (const auto option = bf16_gemm_comm_mma_reuse_flag(name); !option.empty()) {
                     per_kernel_flags += " -Xllvm " + option;
                 }
             } else {
@@ -318,8 +348,7 @@ public:
                 if (!is_blockwise_scatter)
                     per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true";
                 per_kernel_flags += " -Xllvm -ppu-pref-fma-reuse=true";
-                // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                if (name != "ppu0015_attention_mqa_logits_fp4" && !is_wide_dsa)
+                if (!skip_mma_reuse(name))
                     per_kernel_flags += " -Xllvm -ppu-pref-mma-reuse=true";
             }
             if (name == "ppu0015_attention_mqa_logits_fp4" || name == "ppu0015_attention_sparse_mqa_logits_fp4" ||
@@ -342,10 +371,23 @@ public:
                                 " -Xllvm -ppu-enable-rewrite-partial-reg-uses=true"
                                 " -Xllvm -enable-threadIdx-x-div32-always-uniform=true -Xllvm -disable-expensive-opts=true";
         }
-        if (name == "ppu0015_mega_mhc_single")
-            per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true"
-                                " -Xllvm -ppu-pref-fma-reuse=true"
-                                " -Xllvm -ppu-pref-mma-reuse=true";
+        if (is_mega_mhc_tuned) {
+            per_kernel_flags += " -Xllvm -enable-threadIdx-x-div32-always-uniform=true";
+            if (is_mega_mhc_large_tsm || is_mega_mhc_single) {
+                // Disable -ppu-blksync-schedule-boundary so HGCC can schedule
+                // independent address/ALU instructions across CTA sync points
+                // to hide AIU/MMA latency while keeping explicit barrier order.
+                per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true"
+                                    " -Xllvm -ppu-enable-rewrite-partial-reg-uses=true"
+                                    " -Xllvm -ppu-blksync-schedule-boundary=false";
+                if (is_mega_mhc_large_tsm) {
+                    per_kernel_flags += " -Xllvm -ppu-force-vregrr=true";
+                } else {
+                    per_kernel_flags += " -Xllvm -ppu-pref-fma-reuse=true"
+                                        " -Xllvm -ppu-pref-mma-reuse=true";
+                }
+            }
+        }
         // Include paths for actlize and DeepGEMM headers
         std::string include_flags;
         for (const auto& path: actlize_include_paths())
@@ -446,7 +488,7 @@ public:
                     opts_insert({
                         "--ppu-tuning-options=-ppu-simt-branch=false",
                     });
-                    if (const auto option = bf16_gemm_rs_mma_reuse_flag(name); !option.empty())
+                    if (const auto option = bf16_gemm_comm_mma_reuse_flag(name); !option.empty())
                         opts_insert({"--ppu-tuning-options=" + option});
                 } else {
                     const bool is_wide_dsa = is_fp4_mqa_wide_dsa(name);
@@ -459,8 +501,7 @@ public:
                     if (!is_blockwise_scatter)
                         opts_insert({"--ppu-tuning-options=-ppu-reassign-subregs=true"});
                     opts_insert({"--ppu-tuning-options=-ppu-pref-fma-reuse=true"});
-                    // Re-enable for FP4 prefill once the SDK fixes the MMA reuse crash.
-                    if (name != "ppu0015_attention_mqa_logits_fp4" && !is_wide_dsa)
+                    if (!skip_mma_reuse(name))
                         opts_insert({"--ppu-tuning-options=-ppu-pref-mma-reuse=true"});
                 }
                 if (name == "ppu0015_attention_mqa_logits_fp4") {

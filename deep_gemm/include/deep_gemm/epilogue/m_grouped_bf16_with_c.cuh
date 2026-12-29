@@ -127,7 +127,7 @@ struct GroupedBf16CStage {
                 const bool valid = row < m && col < n;
                 auto src = valid ? c + int64_t(row) * n + col : c;
                 auto dst = arch::smem_ptr_to_uint(tile + physical(pos));
-                asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
                              :: "r"(dst), "l"(src), "r"(valid ? 16 : 0) : "memory");
             }
         }

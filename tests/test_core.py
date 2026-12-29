@@ -40,6 +40,7 @@ def test_bf16_dense_launches(tmp_path):
         DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:192,n:256,k:128,accumulate:alias
         DenseGemm,data_type:bf16,m:1,n:12,k:7168,num_sms:12
         DenseGemm,data_type:bf16,m:1,n:12,k:7168,num_sms:4
+        DenseGemm,data_type:bf16,m:160,n:2304,k:64,batch_invariant:1,num_sms:4
         DenseGemm,data_type:bf16,layout:tn,m:128,n:16384,k:7168
         DenseGemm,data_type:bf16,layout:tt,m:152,n:3840,k:7168
         DenseGemm,data_type:bf16,layout:nn,m:450,n:4096,k:1024
@@ -57,7 +58,7 @@ def test_bf16_dense_launches(tmp_path):
     log = result.stdout
     assert result.returncode == 0, log
     records = re.findall(r'\[DeepGemm\] --format=(DenseGemm,.*)', log)
-    assert len(records) == 12, log  # Rejected configs must not produce replay records.
+    assert len(records) == 13, log  # Rejected configs must not produce replay records.
     assert 'data_type:bf16_bf16_fp32' in records[2] and 'accumulate:alias' in records[2], log
     blocks = [int(x) for x in re.findall(r'threadblock_count:(\d+)', log)]
     tiles = [tuple(map(int, dims)) for dims in re.findall(
@@ -65,6 +66,10 @@ def test_bf16_dense_launches(tmp_path):
     bm, bn, _ = tiles[0]
     assert len(blocks) == len(records) and blocks[0] == ceil_div(33, bm) * ceil_div(95, bn), log
     assert blocks[1] == 4 and blocks[3] == 12 and 0 < blocks[4] <= 4, log
+    # The deterministic NT case has enough tiles to fill the four-CU budget.
+    # Check the launched grid separately from the budget in the replay record.
+    assert {'batch_invariant:1', 'num_sms:4'} <= set(records[5].split(',')), log
+    assert blocks[5] == 4, log
     assert any(launch.startswith('[128, 16384, 7168]') and 'waves:1,' in launch
                for launch in log.split('problem:')), log
     # Long-K TT and short-K NN both fit a single wave of square tiles.
@@ -75,6 +80,114 @@ def test_bf16_dense_launches(tmp_path):
     # Small M (or N after swapping axes) should not fall back to a full 128x128 tile.
     assert (tiles[-3][0], tiles[-2][0], tiles[-1][1]) == (16, 32, 16), log
     assert log.count('[DenseGemm_BF16_GemV:]') == 1, log
+
+
+def _bf16_launches(tmp_path, cases, adaptive):
+    import subprocess
+    import sys
+
+    if not is_ppu1v5_device():
+        import pytest
+        pytest.skip('requires M890')
+    path = tmp_path / 'launch.list'
+    path.write_text(''.join(
+        f'DenseGemm,data_type:bf16,layout:{layout},m:{m},n:{n},k:{k}\n'
+        for layout, m, n, k in cases))
+    runner = os.path.join(os.path.dirname(__file__), 'run_deep_gemm.py')
+    env = dict(os.environ, DG_BF16_ADAPTIVE=str(adaptive), PYTHONPATH=os.pathsep.join(sys.path))
+    cmd = [sys.executable, runner, '--caselist', path, '--require_supported']
+    for flags in ([], ['--disable_acc']):
+        if flags:
+            env['show_log'] = '1'
+        else:
+            env.pop('show_log', None)
+        result = subprocess.run(cmd + flags, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        assert result.returncode == 0, result.stdout
+
+    # Check numerical results on every supported device. Exact tiles apply to full M890P only.
+    prop = torch.cuda.get_device_properties(0)
+    if prop.name != 'ZW-M890P' or prop.multi_processor_count != 39:
+        return
+    launches = result.stdout.split('[DenseGemm_BF16_')[1:]
+    assert len(launches) == len(cases), result.stdout
+    for (layout, m, n, k), log in zip(cases, launches):
+        assert f'problem:[{m},{n},{k}]' in log.replace(' ', ''), log
+        if layout != 'nt' and not log.startswith('Buffered:'):
+            assert f'layout:{layout}' in log, log
+        yield (layout, m, n, k), log
+
+
+def test_bf16_small_k_launches(tmp_path):
+    cases = {
+        ('nt', 1025, 2048, 1024): (128, 256, 64, 64),
+        ('nn', 1025, 1024, 2048): (128, 256, 64, 32),
+        ('tn', 2048, 1024, 1025): (256, 256, 64, 64),
+    }
+    for case, log in _bf16_launches(tmp_path, cases, 1):
+        bm, bn, wm, wn = cases[case]
+        assert f'ThreadblockShape[{bm}, {bn}, 64], WarpShape[{wm}, {wn}, 64], num_stages:3' in log, log
+
+
+def test_bf16_buffered_launches(tmp_path):
+    # Positive and negative dispatch checks paired with their own input shapes.
+    # At N=7168, K=4096 the one-wave tile applies only for 96 < M <= 128.
+    wave_tile = 'ThreadblockShape[128, 192, 64], WarpShape[32, 48, 64]'
+    selected = {
+        ('nt', 128, 7168, 4096): wave_tile,
+        ('nt', 128, 7168, 5376): wave_tile,
+        ('nn', 128, 5376, 7168): wave_tile,
+        ('nt', 256, 5120, 5120): 'ThreadblockShape[256, 160, 64], WarpShape[32, 80, 64]',
+        ('nn', 1025, 4096, 4096): 'ThreadblockShape[160, 256, 64]',
+        ('tn', 4096, 2048, 257): 'Buffered:',
+    }
+    excluded = {
+        ('nt', 96, 7168, 4096): wave_tile,
+        ('nt', 256, 7168, 4096): wave_tile,
+        ('nt', 193, 4096, 4096): 'ThreadblockShape[256, 160, 64]',
+        ('nn', 640, 4096, 4096): 'ThreadblockShape[160, 256, 64]',
+        ('nt', 1025, 2048, 2048): 'ThreadblockShape[160, 256, 64]',
+        ('nt', 640, 256, 4096): 'ThreadblockShape[160, 256, 64]',
+        ('nn', 1024, 512, 4096): 'ThreadblockShape[128, 256, 64]',
+        ('tn', 4097, 2048, 4096): 'Buffered:',
+        ('tn', 4096, 2056, 4096): 'Buffered:',
+    }
+    cases = {**selected, **excluded}
+    for adaptive in (1, 0):
+        for case, log in _bf16_launches(tmp_path, cases, adaptive):
+            assert (cases[case] in log) == (bool(adaptive) and case in selected), (case, log)
+
+
+def test_bf16_buffered_offsets(monkeypatch):
+    if not is_ppu1v5_device():
+        import pytest
+        pytest.skip('requires M890')
+    monkeypatch.setenv('DG_BF16_ADAPTIVE', '1')
+    cases = (
+        ('nt', 128, 7168, 5376), ('nt', 256, 5120, 5120), ('nn', 1025, 4096, 4096),
+        ('nn', 4097, 4096, 4096), ('tn', 4097, 2048, 4096),
+        ('tn', 4096, 2048, 257), ('tn', 5376, 7168, 193), ('nt', 4097, 16384, 4096),
+        ('nt', 5377, 21504, 5376),
+    )
+    for layout, m, n, k in cases:
+        gemm = getattr(deep_gemm, 'bf16_gemm_' + layout)
+        a = torch.randn((k, m) if layout == 'tn' else (m, k), device='cuda', dtype=torch.bfloat16)
+        b = torch.randn((n, k) if layout == 'nt' else (k, n), device='cuda', dtype=a.dtype)
+        expected = torch.empty(m, n, device='cuda', dtype=a.dtype)
+        gemm(a, b, expected)
+        if layout == 'nt':
+            reference = (a.float() @ b.float().T).to(expected.dtype)
+        elif layout == 'nn':
+            reference = (a.float() @ b.float()).to(expected.dtype)
+        else:
+            reference = (a.float().T @ b.float()).to(expected.dtype)
+        assert calc_diff(expected, reference) < 1e-3
+        for offset in (1, 8):
+            buf = torch.full((m * n + 256 * n + 16,), -123, device='cuda', dtype=a.dtype)
+            out = buf[offset:offset + m * n].view(m, n)
+            gemm(a, b, out)
+            assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+            assert (buf[:offset] == -123).all() and (buf[offset + m * n:] == -123).all()
 
 
 def test_gemm_loop(d: torch.dtype) -> None:

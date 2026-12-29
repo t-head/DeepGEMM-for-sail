@@ -33,6 +33,12 @@ namespace deep_gemm {
 using namespace cute;
 using cutlass::KernelHardwareInfo;
 
+// Keep lookahead separate so the mainloop consumes the current tile directly.
+template <typename Mainloop>
+struct Fp8TilePrefetch {
+  static constexpr bool kEnabled = false;
+};
+
 template <
   class ProblemShape_,
   class CollectiveMainloop_,
@@ -307,6 +313,7 @@ public:
     int thread_idx = int(threadIdx.x);
     auto blk_shape = TileShape{}; // (BLK_M,BLK_N,BLK_K)
     auto strides = make_stride(make_stride(_0{}, _1{}), make_stride(_0{}, M));
+    Fp8TilePrefetch<CollectiveMainloop> prefetch;
     uint32_t m_block_idx, n_block_idx;
     #pragma clang loop licm(disable)
     while (deep_scheduler.fetch_next_work(m_block_idx, n_block_idx)) {
@@ -336,12 +343,19 @@ public:
       const auto expert_idx = scale_offset_b / (int64_t(N) * int64_t(K));
       const auto scale_stride_b = int64_t(cute::ceil_div(N, 128)) * cute::ceil_div(K, 128);
       const ElementScale* ptr_scale_B = scale_base + expert_idx * scale_stride_b;
-      auto mk_layout = make_layout(
-        make_shape(make_shape(Int<1>{}, M),
-                  make_shape(Int<128>{}, cute::ceil_div(K, 128))),
-        strides
-      );
-      LayoutSFA layout_SFA = make_layout(append(shape(mk_layout), L), append(stride(mk_layout), size(filter_zeros(mk_layout))));
+      const LayoutSFA layout_SFA = [&] {
+        if constexpr (cute::is_static<decltype(stride<1>(LayoutSFA{}))>::value) {
+          // Dense K-major A scales already carry the contiguous K-group stride.
+          return params.mainloop.layout_SFA;
+        } else {
+          auto mk_layout = make_layout(
+            make_shape(make_shape(Int<1>{}, M),
+                       make_shape(Int<128>{}, cute::ceil_div(K, 128))),
+            strides);
+          return make_layout(append(shape(mk_layout), L),
+                             append(stride(mk_layout), size(filter_zeros(mk_layout))));
+        }
+      }();
 
       auto blk_coord_mnkl = make_coord(m_coord, n_coord, _, l_coord);
       CollectiveMainloop collective_mainloop;
@@ -371,14 +385,20 @@ public:
       int  k_tile_count = size<2>(gA);
 
       // Perform the collective scoped MMA
-      collective_mainloop(
-        update_params,
-        load_inputs,
-        accumulators,
-        k_tile_iter, k_tile_count,
-        thread_idx,
-        smem_buf
-      );
+      if constexpr (decltype(prefetch)::kEnabled) {
+        const auto next = prefetch(collective_mainloop, deep_scheduler, problem_shape_MNKL, update_params);
+        collective_mainloop.run_prefetched(update_params, load_inputs, accumulators, thread_idx, smem_buf,
+                                          next.inputs, next.valid, prefetch.first_stage);
+      } else {
+        collective_mainloop(
+          update_params,
+          load_inputs,
+          accumulators,
+          k_tile_iter, k_tile_count,
+          thread_idx,
+          smem_buf
+        );
+      }
       // update params.epilogue for ptrC and ptrD
       auto params_epilogue_local = params.epilogue;
       params_epilogue_local.ptr_D += deep_scheduler.curr_offset_c(cute::get<2>(params_epilogue_local.dD));
@@ -677,12 +697,19 @@ public:
       const auto scale_stride_b = int64_t(cute::ceil_div(N, 128)) * cute::ceil_div(K, 128);
       const ElementScale* ptr_scale_B = reinterpret_cast<const ElementScale*>(params.mainloop.ptr_scale_B) +
                                         expert_idx * scale_stride_b;
-      auto mk_layout = make_layout(
-        make_shape(make_shape(Int<1>{}, M),
-                  make_shape(Int<128>{}, cute::ceil_div(K, 128))),
-        strides
-      );
-      LayoutSFA layout_SFA = make_layout(append(shape(mk_layout), L), append(stride(mk_layout), size(filter_zeros(mk_layout))));
+      const LayoutSFA layout_SFA = [&] {
+        if constexpr (cute::is_static<decltype(stride<1>(LayoutSFA{}))>::value) {
+          // Dense K-major A scales already carry the contiguous K-group stride.
+          return params.mainloop.layout_SFA;
+        } else {
+          auto mk_layout = make_layout(
+            make_shape(make_shape(Int<1>{}, M),
+                       make_shape(Int<128>{}, cute::ceil_div(K, 128))),
+            strides);
+          return make_layout(append(shape(mk_layout), L),
+                             append(stride(mk_layout), size(filter_zeros(mk_layout))));
+        }
+      }();
 
       auto blk_coord_mnkl = make_coord(m_coord, n_coord, _, l_coord);
       CollectiveMainloop collective_mainloop;

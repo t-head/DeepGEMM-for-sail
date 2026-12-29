@@ -219,7 +219,7 @@ public:
     }
 
     CUTLASS_DEVICE void load_scales(const Tile& tile, int rows, int stage) const {
-        using CopyScale = cute::PPU_CP_ASYNC_CACHEGLOBAL<float>;
+        using CopyScale = cute::PPU_CP_ASYNC_CACHEREADONLY<float>;
         auto* sa = a_scale_stage(stage);
         auto* sb = b_scale_stage(stage);
         #pragma unroll

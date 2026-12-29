@@ -8,8 +8,8 @@ from utils import test_mqa_logits, test_paged_mqa_logits, test_sparse_mqa_logits
 from utils import is_ppu1v5_device, get_arch_version
 from utils import per_token_cast_to_fp4, cast_back_from_fp4, kv_cache_cast_to_fp4, ref_paged_mqa_logits, calc_diff
 from utils import kv_cache_cast_to_fp8
-from utils import (decode_sparse_metadata, make_sparse_kv_block_indices, ref_paged_sparse_metadata,
-                   ref_sparse_metadata, ref_sparse_mqa_logits, verify_paged_sparse_metadata, verify_sparse_metadata)
+from utils import (check_paged_sparse_metadata, decode_sparse_metadata, make_sparse_kv_block_indices,
+                   ref_sparse_metadata, ref_sparse_mqa_logits, verify_sparse_metadata)
 
 def test_ks_ke(check_accuracy=True):
     if is_ppu1v5_device():
@@ -288,6 +288,44 @@ def test_fp4_mqa_compressed_boundaries():
     print('PASS: FP4 compressed MQA short & wide (512x128) interior, boundaries and Q tail')
 
 
+def test_fp4_mqa_packed_replay():
+    if not is_ppu1v5_device():
+        return
+    # On 39 CUs, 507 Q tiles occupy three 156-CTA waves plus a 39-tile tail.
+    # Keep the graph fixed while changing from a packed tail to uniform KV splits.
+    nq, nk, heads, dim = 8112, 8192, 32, 128
+
+    def fp4(rows):
+        x = torch.randn(rows, dim, dtype=torch.bfloat16, device='cuda')
+        return per_token_cast_to_fp4(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+
+    qp, qs = fp4(nq * heads)
+    q = qp.view(nq, heads, dim // 2), qs.view(nq, heads)
+    kp, sf = fp4(2 * nk)
+    weights = torch.randn(nq, heads, device='cuda', dtype=torch.bfloat16)
+    rows = torch.arange(nq, device='cuda', dtype=torch.int32)
+    starts = rows // 4096 * nk
+    ends = starts + nk - (4095 - rows % 4096) // 16
+
+    def score(sl):
+        return deep_gemm.fp8_fp4_mqa_logits(
+            (q[0][sl], q[1][sl]), (kp, sf.view(-1)), weights[sl], starts[sl], ends[sl], nk)
+
+    score(slice(None))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        logits = score(slice(None))
+    for skew in (False, True):
+        if skew:
+            ends[::3] = starts[::3] + nk // 4
+        logits.fill_(float('nan'))
+        graph.replay()
+        # Both chunks stay below the single-ring threshold on M890P.
+        ref = torch.cat([score(slice(0, 4096)), score(slice(4096, None))])
+        valid = torch.arange(nk, device='cuda')[None, :] < (ends - starts)[:, None]
+        assert torch.equal(logits.view(torch.int16)[valid], ref.view(torch.int16)[valid]), skew
+
+
 def _check_paged_metadata_scan():
     # Exercise the legacy two-column scan, not the request-grouped FP4 path.
     # Fixed splits for DSA (64), FP4 AVG (256) and FP8 AVG (128).
@@ -434,47 +472,106 @@ def test_paged_mqa_logits_loop():
             test_paged_mqa_logits(parse_deepgemm_string_re(case))
             if data_type == 'int8':
                 test_paged_mqa_logits(parse_deepgemm_string_re(case + ',weights_dtype:bf16'))
-    if not is_ppu1v5_device():
+    if is_ppu1v5_device():
+        # Grouped FP8 at 128K: packed KV tails, five-query verification and uniform/mixed decode.
+        set_acc_check(True)
+        mixed_lengths = [0, 1, 31, 32, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513,
+                         1023, 1024, 8191, 8192, 8193, 32767, 32768, 32769, 65535, 65536, 65537,
+                         131071, 131072, 131073, 131927, 131928]
+        for ids, length_key, lengths, max_len in (
+            ([0, 0, 1, 1], 'context_lens', [131072, 131073, 65537, 0], 131073),
+            ([i // 5 for i in range(20)], 'distribution', [131924] * 4, 131928),
+            (list(range(32)), 'distribution', [131928] * 32, 131928),
+            (list(range(32)), 'context_lens', mixed_lengths, 131928),
+        ):
+            case = (f'PagedMqaLogits,data_type:fp8,batch_size:{len(ids)},next_n:1,num_heads:32,head_dim:128,'
+                    f'is_varlen:1,varlen_indices:{ids},{length_key}:{lengths},page_kv:64,'
+                    f'max_context_len:{max_len},logits_dtype:fp32')
+            # Match the standalone runner's seed without changing inputs for later cases.
+            with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+                torch.cuda.manual_seed(0)
+                test_paged_mqa_logits(parse_deepgemm_string_re(case))
+    else:
         # CUDA graph replay with changing context lengths.
         case = 'PagedMqaLogits,data_type:int8,batch_size:8,next_n:1,num_heads:32,head_dim:128,pre_distribution:[4090,0,1,0,1],distribution:[4090,0,1,0,1,100,200,300]'
         set_acc_check(False)
         test_paged_mqa_logits(parse_deepgemm_string_re(case))
-    test_fp8_paged_mqa_logits_h8_graph_replay()
+    test_fp8_paged_mqa_logits_grouped_graph_replay(8, 65)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(32, 32769)
+    # H32 needs two waves of three grouped workers per CU to enable both schedules.
+    switch_queries = max(256, 2 * 3 * deep_gemm.get_num_sms())
+    test_fp8_paged_mqa_logits_grouped_graph_replay(32, 1024, num_queries=switch_queries, switch_schedule=True)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(32, 513, num_queries=4097)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(32, 640, num_queries=321)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(32, 65, num_queries=625, page_size=32)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(64, 32769)
+    for capacity in (64, 768, 769):
+        test_fp8_paged_mqa_logits_grouped_graph_replay(64, capacity, head_dim=64)
+    test_fp8_paged_mqa_logits_grouped_graph_replay(64, 513, head_dim=64, num_queries=1025)
     print("Passed\n")
 
 
-def test_fp8_paged_mqa_logits_h8_graph_replay():
+def test_fp8_paged_mqa_logits_grouped_graph_replay(
+        num_heads, max_context_len, head_dim=128, num_queries=3, page_size=64, switch_schedule=False):
     if not is_ppu1v5_device():
         return
-    page_size, max_context_len = 64, 65
-    q = torch.ones((3, 1, 8, 128), device='cuda').to(torch.float8_e4m3fn)
-    weights = torch.arange(1, 25, device='cuda', dtype=torch.float32).view(3, 8)
-    keys = torch.zeros((4, page_size, 1, 128), device='cuda')
+    q = torch.ones((num_queries, 1, num_heads, head_dim), device='cuda').to(torch.float8_e4m3fn)
+    weights = (torch.arange(1, num_queries * num_heads + 1, device='cuda', dtype=torch.float32) % 193).view(num_queries, num_heads)
+    keys = torch.zeros((4, page_size, 1, head_dim), device='cuda')
     keys[..., 0] = torch.tensor([448, 896, 1792, 3584], device='cuda').view(4, 1, 1)
     cache = kv_cache_cast_to_fp8(keys)
-    indices = torch.tensor([0, 0, 1], device='cuda', dtype=torch.int32)
-    lengths = torch.ones((3, 1), device='cuda', dtype=torch.int32)
-    table = torch.tensor([[0, 1], [0, 1], [2, 3]], device='cuda', dtype=torch.int32)
+    indices = torch.tensor([0, 0, 1], device='cuda', dtype=torch.int32).repeat((num_queries + 2) // 3)[:num_queries]
+    lengths = torch.ones((num_queries, 1), device='cuda', dtype=torch.int32)
+    pages = (max_context_len + page_size - 1) // page_size
+    table = (torch.arange(pages, device='cuda', dtype=torch.int32) % 2).expand(num_queries, -1).clone()
+    table[2::3].add_(2)
+
+    def make_metadata(ids):
+        return deep_gemm.get_paged_mqa_logits_metadata(
+            lengths, page_size, deep_gemm.get_num_sms(), indices=ids, metadata_extra=(1, num_heads, head_dim, q.dtype))
+
+    # Callers own a fixed-size schedule buffer, sized from the matching plan.
+    meta = torch.empty_like(make_metadata(indices))
 
     def run():
-        meta = deep_gemm.get_paged_mqa_logits_metadata(
-            lengths, page_size, deep_gemm.get_num_sms(), indices=indices, metadata_extra=(1, 8, 128, q.dtype))
+        fresh_meta = make_metadata(indices)
+        assert fresh_meta.shape == meta.shape
+        meta.copy_(fresh_meta)
         return deep_gemm.fp8_paged_mqa_logits(q, cache, weights, lengths, table, meta, max_context_len, indices=indices)
 
     run()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         logits = run()
-    # Move the middle query to the other request and extend the last query across a page boundary.
-    indices[1] = 1
-    table[1].copy_(table[2])
-    lengths.copy_(lengths.new_tensor([[0], [33], [65]]))
-    logits.fill_(float('nan'))
-    graph.replay()
-    expected = ref_paged_mqa_logits(q.float(), keys, weights, lengths, table, max_context_len)
-    valid = torch.arange(max_context_len, device='cuda') < lengths
-    torch.testing.assert_close(logits[valid], expected[valid], rtol=0, atol=0)
-    assert torch.isnan(logits[0]).all()
+
+    # Regroup the second query. Singleton replay restores its original page mapping.
+    grouped_ids = indices.clone()
+    grouped_ids[1] = 1
+    if switch_schedule:
+        single_ids = torch.arange(num_queries, device='cuda', dtype=torch.int32)
+        # The two plans share one boundary. The singleton suffix has the ungrouped schedule's size.
+        grouped_workers = meta.size(0) - make_metadata(None).size(0)
+        assert grouped_workers > 0
+
+    for single in ((True, False, True) if switch_schedule else (False,)):
+        if single:
+            indices.copy_(single_ids)
+            lengths.fill_(page_size + 1)
+            table[1].copy_(table[0])
+        else:
+            indices.copy_(grouped_ids)
+            lengths.copy_(lengths.new_tensor([0, 33, max_context_len]).repeat((num_queries + 2) // 3)[:num_queries, None])
+            table[1].copy_(table[2])
+        logits.fill_(float('nan'))
+        graph.replay()
+        expected = ref_paged_mqa_logits(q.float(), keys, weights, lengths, table, max_context_len)
+        valid = torch.arange(max_context_len, device='cuda') < lengths
+        torch.testing.assert_close(logits[valid], expected[valid], rtol=0, atol=0)
+        if not single:
+            assert torch.isnan(logits[::3]).all()
+        if switch_schedule:
+            idle = meta[:grouped_workers + 1] if single else meta[grouped_workers:]
+            assert torch.equal(idle[1:], idle[:-1]), 'idle workers retained tasks from the previous replay'
 
 
 def _run_mqa_avg_cases(prefill_cases, paged_cases):
@@ -877,7 +974,6 @@ def test_sparse_workspace():
     if not is_ppu1v5_device():
         print('Skipping sparse workspace: requires PPU1.5')
         return
-    from utils import decode_sparse_metadata, ref_paged_sparse_metadata, verify_paged_sparse_metadata
 
     PAGE_KV = 128
     BLOCK_KV = 8
@@ -948,13 +1044,8 @@ def test_sparse_workspace():
 
         def check(self, outputs):
             metadata, logits = outputs
-            ref = ref_paged_sparse_metadata(
-                self.blocks, self.counts, self.lens, self.table, self.requests,
-                PAGE_KV, BLOCK_KV, TOPK_BLOCKS,
-            )
-            verify_paged_sparse_metadata(
-                decode_sparse_metadata(metadata, BLOCK_KV), ref, self.rows, self.requests,
-            )
+            check_paged_sparse_metadata(metadata, self.blocks, self.counts, self.lens, self.table,
+                                        self.requests, PAGE_KV, BLOCK_KV)
             actual = logits[:, : TOPK_BLOCKS * BLOCK_KV].cpu()
             torch.testing.assert_close(actual[self.valid], self.expected[self.valid], rtol=0, atol=0)
 
@@ -1030,6 +1121,10 @@ def test_sparse_workspace():
     print("PASS: cold capture rejected; warmup then capture/replay succeeds", flush=True)
 
 
+def _full_cu_budget():
+    return deep_gemm.get_num_sms() == torch.cuda.get_device_properties('cuda').multi_processor_count
+
+
 # Request-grouped FP4 regressions: keep broad shape/performance sweeps offline.
 def test_paged_fp4_varlen_metadata_scan():
     if not is_ppu1v5_device():
@@ -1039,9 +1134,15 @@ def test_paged_fp4_varlen_metadata_scan():
 
     warp_size = torch.cuda.get_device_properties(torch.cuda.current_device()).warp_size
 
-    def reference(ids, lengths, block_q, split_kv, workers, num_cus, tune_windows=False):
-        starts, units, prefix = [], [], [0]
-        startup = 192 if block_q == 4 else 0
+    def reference(ids, lengths, block_q, split_kv, workers, num_cus, tune_windows=False, paired_pages=False):
+        starts, units, prefix, counts = [], [], [0], []
+        pages_per_split = 2 if paired_pages else 1
+
+        def setup(count):
+            if block_q != 4:
+                return 0
+            return 192 if count == 1 and len(ids) > block_q * 6 * num_cus else 192 // pages_per_split
+
         streaming = bandwidth_bound = False
         if tune_windows:
             pages = sum(lengths[i * len(ids) // 32] // split_kv for i in range(32))
@@ -1072,8 +1173,9 @@ def test_paged_fp4_varlen_metadata_scan():
             cost = ((lengths[end - 1] + width - 1) // width) * unit
             if cost:
                 starts.append(start)
+                counts.append(count)
                 units.append(unit)
-                prefix.append(prefix[-1] + cost + startup)
+                prefix.append(prefix[-1] + cost + setup(count))
             start = end
 
         total = prefix[-1]
@@ -1089,9 +1191,10 @@ def test_paged_fp4_varlen_metadata_scan():
             request = bisect_right(prefix, target) - 1
             split = 0
             if request < len(units):
+                startup = setup(counts[request])
                 left = max(0, target - prefix[request] - startup)
                 right = prefix[request + 1] - target
-                if min(left, right) <= min(units[request], total // workers // 2):
+                if min(left, right) <= min(units[request] // pages_per_split, total // workers // 2):
                     request += int(right < left)
                 else:
                     unit = units[request]
@@ -1101,20 +1204,29 @@ def test_paged_fp4_varlen_metadata_scan():
                         if rounded < tile_work:
                             left = rounded
                     split = left // unit
-            boundaries.append((starts[request], split))
-        return torch.tensor(boundaries, dtype=torch.int32)
+            q = starts[request]
+            if paired_pages and request < len(counts):
+                count = counts[request]
+                split |= min(count, 255) << 24
+                if len(ids) <= 65535 and count < 255:
+                    q |= min(65535, lengths[q + count - 1]) << 16
+            boundaries.append((q, split))
+        return torch.tensor(boundaries, dtype=torch.int64).int()
 
     sms = deep_gemm.get_num_sms()
+    full_grid = _full_cu_budget()
     for heads, block_q, split_kv, workers_per_cu, page in (
-        (32, 4, 128, 6 if sms == 39 else 5, 64), (32, 4, 128, 5, 128),
+        (32, 4, 128, 5, 64), (32, 4, 128, 5, 128),
         (64, 2, 256, 3, 64), (64, 2, 256, 3, 128),
     ):
         query_counts = (255, 256, 257, 1023, 1024, 1025)
+        if heads == 32 and page == 64 and full_grid:
+            query_counts += (5, 6 * sms, 6 * sms + 1, 65536)
         if heads == 32 and page == 128:
             query_counts += (31, 32, 33, 64, 127, 128, 129, 2048, 4096)
         for nq in query_counts:
             selected_workers = workers_per_cu
-            if heads == 32 and page == 128 and sms == 39 and 32 <= nq <= 4096 and nq & (nq - 1) == 0:
+            if heads == 32 and page == 128 and full_grid and 32 <= nq <= 4096 and nq & (nq - 1) == 0:
                 selected_workers = 6
             ids = torch.empty(nq, dtype=torch.int32, device='cuda')
             lengths = torch.empty((nq, 1), dtype=torch.int32, device='cuda')
@@ -1127,6 +1239,8 @@ def test_paged_fp4_varlen_metadata_scan():
                 for run, (start, end) in enumerate(zip(cuts, cuts[1:])):
                     count = end - start
                     last = 0 if phase == 2 or run % 4 == 1 else (17 + 5 * run + phase) * split_kv + 1
+                    if heads == 32 and page == 64 and phase == 1 and last:
+                        last += 1 << 16
                     if heads == 32 and page == 128 and phase == 1 and last:
                         # Switch the live-work estimate without recapturing the graph.
                         last += 1 << 20
@@ -1134,9 +1248,16 @@ def test_paged_fp4_varlen_metadata_scan():
                     host_lengths.extend(max(0, last - offset) for offset in range(count - 1, -1, -1))
                 ids.copy_(torch.tensor(host_ids, dtype=torch.int32))
                 lengths.copy_(torch.tensor(host_lengths, dtype=torch.int32)[:, None])
-                tune_windows = heads == 32 and page == 128 and sms == 39 and selected_workers == 5 and nq > 128
-                return reference(host_ids, host_lengths, block_q, split_kv, sms * selected_workers, sms,
-                                 tune_windows)
+                tune_windows = heads == 32 and page == 128 and full_grid and selected_workers == 5 and nq > 128
+                paired = heads == 32 and page == 64 and full_grid
+                expected = reference(host_ids, host_lengths, block_q, split_kv, sms * selected_workers, sms,
+                                     tune_windows, paired)
+                if paired:
+                    starts = reference(host_ids, host_lengths, block_q, split_kv, 6 * sms, sms, paired_pages=True)[:-1]
+                    packed = (starts[:, 0] & 0xffff) | (starts[:, 1] << 16)
+                    packed[starts[:, 0] == nq] = -1
+                    expected = torch.cat((expected, packed.view(-1, 2)))
+                return expected
 
             def schedule():
                 return deep_gemm.get_paged_mqa_logits_metadata(
@@ -1235,10 +1356,11 @@ def _check_paged_fp4_varlen_graph_replay():
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 meta, output = case.run()
-            workers_per_cu = 5 if heads == 32 else 3
-            if heads == 32 and page == 64 and deep_gemm.get_num_sms() == 39:
-                workers_per_cu = 6
-            assert meta.shape == (workers_per_cu * deep_gemm.get_num_sms() + 1, 2)
+            sms = deep_gemm.get_num_sms()
+            rows_per_cu = 5 if heads == 32 else 3
+            if heads == 32 and page == 64 and _full_cu_budget():
+                rows_per_cu = 8
+            assert meta.shape == (rows_per_cu * sms + 1, 2)
             # Changing run boundaries, lengths and page mappings must affect replay.
             for phase in (0, 1):
                 case.update(phase)
@@ -1271,6 +1393,13 @@ def _check_paged_fp4_varlen_graph_replay():
                         case.ids.copy_(torch.arange(case.nq, device='cuda', dtype=torch.int32))
                     graph.replay()
                     case.check(output)
+                if page == 64:
+                    case.lengths.fill_(case.context)
+                    for span in (3, 4, 5):
+                        case.ids.copy_(torch.arange(case.nq, device='cuda', dtype=torch.int32) // span)
+                        output.fill_(float('nan'))
+                        graph.replay()
+                        case.check(output)
                 case.lengths.zero_()
                 output.fill_(float('nan'))
                 graph.replay()
@@ -1299,7 +1428,7 @@ def test_paged_fp4_varlen_replay():
     lengths[-1] = max(lengths[34:])
     spec = (
         'PagedMqaLogits,data_type:fp4,batch_size:65,next_n:1,num_heads:32,'
-        'head_dim:128,page_kv:64,max_context_len:256,is_varlen:1,'
+        'head_dim:128,page_kv:64,max_context_len:16384,is_varlen:1,'
         f'varlen_indices:{ids},context_lens:{lengths}')
     cast = utils.kv_cache_cast_to_fp4
     seen = []
@@ -1314,8 +1443,11 @@ def test_paged_fp4_varlen_replay():
     env = os.environ.copy()
     env.pop('HGGC_WARM_UP', None)
     env['PPU_LIB_SHOW_PARAMS'] = '1'
+    env['show_log'] = '1'
+    # A short table at 65 * 192 entries switches grids when the pool
+    # can back half of the table. Only four pages contain live data.
     command = [sys.executable, str(Path(__file__).with_name('run_deep_gemm.py')),
-               '--format', spec, '--require_supported']
+               '--format', spec + ',pool_pages:6240,block_table_cols:192', '--require_supported']
     dumped = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, timeout=180)
     assert dumped.returncode == 0 and 'Accuracy check passed' in dumped.stdout, dumped.stdout
@@ -1326,12 +1458,24 @@ def test_paged_fp4_varlen_replay():
     assert parsed['batch_size'] == 65 and parsed['next_n'] == 1 and parsed['is_varlen'] == 1
     assert parsed['varlen_indices'] == ids and parsed['context_lens'] == lengths
     assert parsed['distribution'] == [lengths[0], 0, lengths[34]]
-    assert parsed['max_context_len'] == 256
-    env.pop('PPU_LIB_SHOW_PARAMS')
+    assert parsed['max_context_len'] == 16384
+    assert parsed['pool_pages'] == 6240 and parsed['block_table_cols'] == 192
     command[3] = cases[0]
     replayed = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=180)
     assert replayed.returncode == 0 and 'Accuracy check passed' in replayed.stdout, replayed.stdout
+    assert '[DeepGemm] --format=' + cases[0] in replayed.stdout.splitlines(), replayed.stdout
+    # This table must cover two rotations of the five-CTA grid before
+    # changing the pool size can switch between the two schedules.
+    sms = deep_gemm.get_num_sms()
+    if _full_cu_budget() and 65 * 192 >= 2 * (5 * sms) * 4 * 8:
+        command[3] = cases[0].replace('pool_pages:6240', 'pool_pages:6239')
+        smaller = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=180, check=True)
+        for log in (dumped.stdout, replayed.stdout):
+            assert 'kNumQStages:1,' in log and f'threadblock_count:{6 * sms},' in log, log
+        assert 'Accuracy check passed' in smaller.stdout, smaller.stdout
+        assert 'kNumQStages:2,' in smaller.stdout and f'threadblock_count:{5 * sms},' in smaller.stdout, smaller.stdout
     print('PASS grouped FP4 allocation and dump/replay', flush=True)
 
 
@@ -1367,8 +1511,7 @@ def _check_sparse_merge_paths(capacity):
     ref = ref_sparse_metadata(indices, counts, starts, lengths, pool, block, capacity, False)
     verify_sparse_metadata(decode_sparse_metadata(metadata, block), ref, rows)
     metadata = deep_gemm.get_paged_sparse_mqa_logits_metadata(lengths, table, ids, page, indices, torch.int8, block)
-    ref = ref_paged_sparse_metadata(indices, counts, lengths, table, ids, page, block, capacity)
-    verify_paged_sparse_metadata(decode_sparse_metadata(metadata, block), ref, rows, ids)
+    check_paged_sparse_metadata(metadata, indices, counts, lengths, table, ids, page, block)
 
 
 def test_sparse_fp4_paged():
@@ -1378,7 +1521,6 @@ def test_sparse_fp4_paged():
     for capacity in (2048, 4096):
         _check_sparse_merge_paths(capacity)
 
-    block = 8
     cases = [(32, 4, 2049), (256, 32, 32769)]
     cases += [(rows, rows // 8, 1025) for rows in (64, 128, 512, 1024, 2048, 4096)]
     plans = [(p, *case, 2048) for p in (64, 128) for case in cases]
@@ -1389,12 +1531,31 @@ def test_sparse_fp4_paged():
     plans += [(page, 2049, 4, 129, 2048) for page in (64, 128)]
     plans.append((64, 2047, 23, 2049, 512))
     plans.append((128, 132, 4, 129, 2048))
+    # Independent rows across request boundaries, with one unpaired query.
+    plans.append((128, 2 * 7 * deep_gemm.get_num_sms() + 1, 3, 32768, 2048))
+    plans.append((128, 1024, 128, 32768, 2048))
+    _check_sparse_fp4_plans(plans)
+
+    # Exercise an even reduced grid, including one unpaired query.
+    sms = deep_gemm.get_num_sms()
+    try:
+        deep_gemm.set_num_sms(max(1, (sms - 1) // 2 * 2))
+        wave = 2 * 7 * deep_gemm.get_num_sms()
+        _check_sparse_fp4_plans([(128, n, 1, 4096, 256) for n in (wave, wave + 1)])
+        # Replay both paired merges and independent gathers with a padded KV page.
+        _check_sparse_fp4_plans([(128, wave, 4, 8192, 512)], page_padding=128)
+    finally:
+        deep_gemm.set_num_sms(sms)
+
+
+def _check_sparse_fp4_plans(plans, page_padding=0):
+    block = 8
     for page, rows, group, context, capacity in plans:
         runs = [min(group, rows - start) for start in range(0, rows, group)]
         case = _PagedFP4VarlenCase(32, page, context, runs)
         lengths = case.lengths.flatten()
         case.table = torch.nn.functional.pad(case.table, (0, 5))[:, :case.pages]
-        stride = (page * 68 + 511) // 512 * 512
+        stride = (page * 68 + 511) // 512 * 512 + page_padding
         storage = case.cache.new_full((len(case.cache), stride), 0xAC)
         case.cache = storage.as_strided(case.cache.shape, (stride, 68, 68, 1)).copy_(case.cache)
         indices = lengths.new_zeros((rows, capacity))
@@ -1414,12 +1575,21 @@ def test_sparse_fp4_paged():
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             meta, output = run()
-        for phase in (0, 1, 2):
+        scattered = page == 128 and context >= 2 * capacity * block
+        phases = (0, 1, 2)
+        if page_padding:
+            phases = (0, 6, 4, 2)
+        elif scattered:
+            phases = (0, 1, 3, 4, 5, 2) if group >= 4 else (0, 1, 3, 2)
+        for phase in phases:
             case.update_replay(phase)
             new, counts = make_sparse_kv_block_indices(
                 lengths, torch.zeros_like(lengths), block, capacity, seed=42, request_indices=case.ids.tolist())
             indices.copy_(new)
-            if phase == 1 and page == 128 and context >= 2 * capacity * block:
+            if phase == 0 and scattered:
+                # Replay a dense prefix and then scattered IDs with the same page-table width.
+                indices.copy_(torch.arange(capacity, device='cuda', dtype=indices.dtype))
+            if phase == 1 and scattered:
                 # The first split is contiguous. Later splits gather disjoint blocks.
                 n = rows if capacity == 256 else 16
                 lengths[:n] = context
@@ -1431,12 +1601,30 @@ def test_sparse_fp4_paged():
                 elif rows == 135:
                     lengths[10:12] = 0
                     counts[10:12] = [0, 0]
+            if phase == 3:
+                # Nearly identical scattered sets with shared IDs shifted by one slot.
+                lengths.fill_(context)
+                counts[:] = [capacity] * rows
+                indices[:] = 2 * torch.arange(capacity, device='cuda') + 1
+                indices[1::2, 0] = 0
+                indices[1::2, 1:] -= 2
+            if phase in (4, 5, 6):
+                # One list per request, one per pair, or disjoint lists for adjacent rows.
+                lengths.fill_(context)
+                counts[:] = [capacity] * rows
+                owners = case.ids if phase == 4 else torch.arange(rows, device='cuda')
+                if phase == 5:
+                    owners //= 2
+                indices[:] = 2 * torch.arange(capacity, device='cuda') + (owners[:, None] & 1)
             if phase == 2:
                 indices.fill_(2**31 - 1)
             output.fill_(float('nan'))
             graph.replay()
-            ref = ref_paged_sparse_metadata(indices, counts, lengths, case.table, case.ids, page, block, capacity)
-            verify_paged_sparse_metadata(decode_sparse_metadata(meta, block), ref, rows, case.ids)
+            if page_padding and phase in (4, 6):
+                assert case.cache.stride(0) == page * 68 + page_padding
+                independent = meta.view(torch.int32)[0].item() == -1
+                assert independent == (phase == 6)
+            check_paged_sparse_metadata(meta, indices, counts, lengths, case.table, case.ids, page, block)
             written = torch.arange(capacity * block, device='cuda') < lengths.new_tensor(counts)[:, None] * block
             assert torch.isnan(output[~written]).all()
             if phase == 2:
@@ -1457,22 +1645,40 @@ def test_sparse_fp4_paged():
 
 def test_fp4_tuned_decode_rows():
     """Replay grouped decode through a bounded external metadata buffer."""
-    if not is_ppu1v5_device() or deep_gemm.get_num_sms() != 39:
+    if not is_ppu1v5_device() or not _full_cu_budget():
         return
     sms = deep_gemm.get_num_sms()
     # Match the capacity reserved by vLLM-SAIL. Only hand the active slice to compute.
     buffer = torch.empty((8 * sms + 1, 2), device='cuda', dtype=torch.int32)
     mixed = [1, 2, 3, 4, 5, 6, 7, 4]
     cases = [(64, [4] * n) for n in (2, 3, 33, 128)]
-    cases += [(64, [4] * (q // 4) + [q % 4]) for q in (6 * sms, 6 * sms + 1)]
+    cases += [(64, runs) for runs in ([1], [1, 1], [3], [4], [1] * 4, [5])]
+    cases += [(64, [4] * (q // 4) + ([q % 4] if q % 4 else [])) for q in (6 * sms, 6 * sms + 1)]
+    cases += [(64, [1] * (6 * sms + 1)), (64, [5] * 48)]
+    # Eight pages per row fit one rotation only after the grid is full.
+    boundary = 6 * sms * 4
+    cases += [(64, [4] * (6 * sms) + tail) for tail in ([], [1])]
+    cases += [(64, [254, 255, 256]), (64, mixed), (64, [5, 6, 7, 8, 9])]
     cases += [(128, mixed * n) for n in (1, 2, 4, 8, 16, 32, 64, 128)]
     cases += [(128, runs) for runs in ([1] * 256, [5] * 8, [6] * 8, [1, 2, 3, 4, 5] * 6,
                                        [3, 3, 5, 6, 7] * 8, [31, 32, 33, 64, 96],
                                        mixed * 8 + [3], mixed * 32 + [1])]
-    for page, runs in cases:
-        case = _PagedFP4VarlenCase(32, page, context=16384 if page == 64 else 1025, runs=runs)
+    cases = [(page, runs, 16384 if page == 64 else 1025) for page, runs in cases]
+    # Cover both the folded tail and register reuse in one mixed request batch.
+    cases.extend((64, [5, 6, 7, 8, 9] * 8, length) for length in (4096, 16384))
+    for page, runs, context in cases:
+        at_boundary = page == 64 and sum(runs) in (boundary, boundary + 1)
+        case = _PagedFP4VarlenCase(32, page, context=8 * page if at_boundary else context, runs=runs)
         rows = case.nq
         width = 132096 // page if page == 64 else (8196 if rows in (90, 1024) else case.pages)
+        if at_boundary:
+            width = case.pages
+        elif page == 64 and rows > 6 * sms and runs[0] in (1, 5):
+            # Keep the logical table narrow even when the pool has spare pages.
+            width = case.pages
+            pool = case.cache.new_empty((rows * width, *case.cache.shape[1:]))
+            pool[:len(case.cache)].copy_(case.cache)
+            case.cache = pool
         case.table = torch.zeros(rows, width, device='cuda', dtype=torch.int32)
         case.update(0)
         if rows in (40, 192, 259, 1025):
@@ -1484,7 +1690,9 @@ def test_fp4_tuned_decode_rows():
         backing = case.weights.new_empty(case.weights.numel() + 1)
         case.weights = backing[1:].view_as(case.weights).copy_(case.weights)
         assert case.weights.data_ptr() % 4 == 2
-        workers = 6 if page == 64 or rows & (rows - 1) == 0 else 5
+        workers = 6 if page == 128 and rows & (rows - 1) == 0 else 5
+        if page == 64:
+            workers = 6 if rows <= 4 else 8
         active = buffer[:workers * sms + 1]
         capacity = width * page if page == 64 else case.context
 
@@ -1499,20 +1707,20 @@ def test_fp4_tuned_decode_rows():
             return score(active.copy_(metadata))
 
         run()
-        if page == 128 and rows == 32:
+        if (page == 128 and rows == 32) or (page == 64 and rows == 5):
             try:
-                score(buffer[:5 * sms + 1])
+                score(buffer[:(5 if page == 128 else 6) * sms + 1])
             except RuntimeError as exc:
                 assert 'grouped MXFP4 metadata' in str(exc)
             else:
-                raise AssertionError('accepted stale five-worker metadata')
+                raise AssertionError('accepted stale grouped metadata')
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             output = run()
         for phase in (0, 1, 2):
             case.update_replay(phase)
             if page == 64 and phase != 2:
-                case.lengths.fill_(8192 if phase == 0 else case.context)
+                case.lengths.fill_(case.context if phase else min(8192, case.context))
             buffer.fill_(-1)
             output.fill_(float('nan'))
             graph.replay()
@@ -1552,6 +1760,7 @@ if __name__ == '__main__':
     test_mqa_logits_loop()
     test_mqa_compressed_boundaries()
     test_fp4_mqa_compressed_boundaries()
+    test_fp4_mqa_packed_replay()
     test_paged_mqa_metadata_scan()
     test_paged_mqa_logits_loop()
     test_unscaled_fp8_paged_avg()

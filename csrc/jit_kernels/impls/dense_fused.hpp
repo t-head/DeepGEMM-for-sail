@@ -23,8 +23,8 @@ struct DenseRuntime : LaunchRuntime<DenseRuntime<Params>> {
         bool cooperative = false;
     };
     static std::string generate_impl(const Args& args) {
-        static_assert(std::is_same_v<Params, AddNormArgs>);
-        return fmt::format(R"(
+        if constexpr (std::is_same_v<Params, AddNormArgs>) {
+            return fmt::format(R"(
 #include <deep_gemm/experimental/bf16_gemm_nt_with_add_norm.cuh>
 using namespace deep_gemm::dense_fused;
 static_assert(sizeof(AddNormArgs) == {});
@@ -33,6 +33,31 @@ extern "C" __global__ __launch_bounds__({}, 1) void {}(AddNormArgs p) {{
     deep_gemm::dense_fused::{}(p, smem);
 }}
 )", sizeof(Params), args.launch_args.block_dim.x, args.name, args.function);
+        }
+        constexpr const char* type = [] {
+            if constexpr (std::is_same_v<Params, AddNormArgs>) return "AddNormArgs";
+            if constexpr (std::is_same_v<Params, SwiGLUArgs>) return "SwiGLUArgs";
+            if constexpr (std::is_same_v<Params, PrepareArgs>) return "PrepareArgs";
+            if constexpr (std::is_same_v<Params, BlockArgs>) return "BlockArgs";
+            if constexpr (std::is_same_v<Params, SegmentedFp8Args>) return "SegmentedFp8Args";
+            if constexpr (std::is_same_v<Params, RepackArgs>) return "RepackArgs";
+            static_assert(std::is_same_v<Params, AddNormArgs> || std::is_same_v<Params, SwiGLUArgs> ||
+                          std::is_same_v<Params, PrepareArgs> || std::is_same_v<Params, BlockArgs> ||
+                          std::is_same_v<Params, RepackArgs> || std::is_same_v<Params, SegmentedFp8Args>);
+        }();
+        constexpr const char* header = [] {
+            if constexpr (std::is_same_v<Params, SwiGLUArgs>)
+                return "deep_gemm/experimental/bf16_gemm_nt_with_swiglu.cuh";
+            if constexpr (std::is_same_v<Params, SegmentedFp8Args>)
+                return "deep_gemm/experimental/fp8_gemm_nt_segmented_k.cuh";
+            return "deep_gemm/impls/fp8_gemm_bias.cuh";
+        }();
+        return fmt::format(R"(
+#include <{}>
+using namespace deep_gemm::dense_fused;
+static_assert(sizeof({}) == {});
+extern "C" __global__ void {}({} p) {{ deep_gemm::dense_fused::{}(p); }}
+)", header, type, sizeof(Params), args.name, type, args.function);
     }
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, Args args) {
         if (get_env<int>("show_log")) {
@@ -84,7 +109,7 @@ using Tensor = torch::Tensor;
 using Pair = std::pair<Tensor, Tensor>;
 using Addend = std::optional<Tensor>;
 using Recipe = std::tuple<int, int, int>;
-using OperandRecipe = std::pair<int, int>;
+using OperandRecipe = std::tuple<int, int>;
 
 static void check_current_ppu1v5_device(const Tensor& a) {
     int device;

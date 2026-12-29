@@ -24,7 +24,8 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 - **810E Mega-mHC**: supports per-token INT8 output in shifted and normal modes.
 
 - **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
-  BF16 or FP32 output and optional accumulation. 810E remains NT-only.
+  BF16 or FP32 output and optional accumulation. All four layouts accept a
+  contiguous `[1, N]` row bias through `c` and add it in FP32. 810E remains NT-only.
 - [MegaHC](docs/api/mega_hc.md) adds `mega_hc` and `pack_mega_hc_weights`
   for Qwen four-branch BF16 decode and prefill on M890.
 
@@ -37,8 +38,19 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   See [standalone gated activation](README.md#standalone-gated-activation-810e-and-m890).
 
 - On M890P, `experimental.bf16_gemm_nt_with_add_norm` fuses BF16 GEMM, residual addition and RMSNorm.
+- On M890P, `experimental.bf16_gemm_nt_with_bias_add_norm` adds a bias before the residual update and RMSNorm.
+- On M890P, `experimental.bf16_gemm_nt_with_swiglu` fuses the BF16 gate and up projections with SwiGLU.
+- On M890P, `fp8_gemm_nt` supports row bias with FP32 blockwise or channelwise scales.
+- On M890P, `experimental.fp8_gemm_nt_segmented_k` (alias `fp8_gemm_nt_segmented_k256`) reads strided 256-element segments with FP32 blockwise or channelwise scales.
 
 ### Changed
+
+- **M890 paged FP8 DSA**: H8/H32/H64 share request-grouped scheduling when
+  `indices` is supplied. H8/H32 reuse KV loads across query rows; FP32
+  epilogue pipelining accelerates long-context H32/H64 tiles. Q blocks expose
+  independent KV tasks to preserve parallelism within a request. Metadata remains
+  opaque and its capacity depends on the selected tile and CU budget; size
+  caller-owned buffers from metadata generated with matching configuration.
 
 - **INT8 MegaMoE** now rounds GEMM2 input codes to the nearest integer
   with ties to even. The previous release truncated toward zero.
@@ -47,6 +59,11 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   boundaries. BF16 activation scratch and input pre-dispatch are unchanged.
 
 ### Fixed
+
+- M890P H32 MXFP4 grouped decode with 64-token pages reuses KV across
+  consecutive Q blocks. On 39 CUs the schedule now has 235 rows for up to
+  four queries and 313 rows for larger inputs. Regenerate
+  metadata and recapture graphs after upgrading.
 
 - Dense BF16 GEMM respects lazy negative inputs, rejects lazy negative
   outputs and tracks writes to the output for PyTorch autograd.
@@ -527,7 +544,3 @@ This is the first formal public release of DeepGEMM for PPU. The version identif
 - Provides `develop.sh` for in-tree development builds and `install.sh` for wheel-based installation.
 - Packages the JIT headers, ACTLIZE dependencies, and shipped tuning configurations with the Python package.
 - Provides format- and caselist-driven correctness and profiling tools for dense, grouped, fused MoE, and attention workloads.
-
-## BF16 GEMM row bias on Zhenwu M890P
-
-- `bf16_gemm_nt` accepts a contiguous row bias of shape `[1, N]` and adds it in FP32 before output conversion.

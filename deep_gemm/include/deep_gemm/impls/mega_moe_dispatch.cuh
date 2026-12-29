@@ -273,7 +273,7 @@ __device__ __forceinline__ void publish_routes_by_peer(
         clear_route_counts<Threads>(histogram, expert_begin, expert_end);
         for (uint32_t row = 0; row < n; row += Threads / RowLanes) {
             const uint32_t token = row + threadIdx.x / RowLanes, route = token * TopK + lane;
-            const uint32_t id = token < n && lane < TopK ? uint32_t(__ldg(ids + route)) : ~0u;
+            const int id = token < n && lane < TopK ? normalize_expert_id(__ldg(ids + route), Ranks * Groups) : -1;
             const uint32_t expert = id - peer * Groups;
             const uint32_t selected = __ballot_sync(0xffffffffu, expert < Groups) & mask;
             if (token >= scale_row_begin && token < scale_row_end && selected) {
@@ -338,7 +338,7 @@ __device__ __forceinline__ void publish_routes_by_token(
         auto* histogram = reinterpret_cast<uint32_t*>(smem);
         clear_route_counts<Threads>(histogram, 0, Groups);
         for (uint32_t route = threadIdx.x; route < n * TopK; route += Threads) {
-            const uint32_t expert = uint32_t(__ldg(ids + route)) - peer * Groups;
+            const uint32_t expert = normalize_expert_id(__ldg(ids + route), Ranks * Groups) - peer * Groups;
             if (expert < Groups) atomicAdd(histogram + expert, 1u);
         }
         __syncthreads();
@@ -347,8 +347,8 @@ __device__ __forceinline__ void publish_routes_by_token(
     } else {
         for (uint32_t t = worker * Warps + warp; t < n; t += workers * Warps) {
             const uint32_t route = t * TopK + lane;
-            const uint32_t id = lane < TopK ? uint32_t(__ldg(ids + route)) : ~0u;
-            const bool valid = id < Ranks * Groups;
+            const int id = lane < TopK ? normalize_expert_id(__ldg(ids + route), Ranks * Groups) : -1;
+            const bool valid = id >= 0;
             const uint32_t owner = valid ? id / Groups : Ranks;
             const uint32_t same = __match_any_sync(0xffffffffu, owner);
             const uint32_t owners = __ballot_sync(0xffffffffu, valid && !(same & __ppu_read_lanemask_lt()));

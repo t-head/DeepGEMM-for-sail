@@ -90,6 +90,10 @@ Then, import `deep_gemm` in your Python project, and enjoy!
 
 ## Interfaces
 
+BF16 and FP8 activation AllGather + column-parallel QKV GEMM are described in
+[the AllGather guide](docs/ALL_GATHER_GEMM.md), including workspace lifetimes,
+Graph capture, supported dispatch and complete-operator benchmarks.
+
 #### Notices
 
 This library focuses on high-performance tensor cell kernels and related LLM computation primitives. The default GEMM layout is NT (non-transposed LHS and transposed RHS). Dense BF16 on M890 also supports NN, TN and TT. Quantized GEMMs expect contiguous inputs with scaling factors in the layout required by the corresponding quantization recipe (for example, the blockwise FP8 recipe expects a transposed LHS scaling factor). If the layout does not match, the interfaces will fix it up internally with a set of slow PyTorch operations. For transposition or other quantization casting operations, please implement or fuse them into prior kernels independently. While the library provides some simple PyTorch utility functions, these may result in slower performance, but our primary focus is on optimizing the core kernels themselves.
@@ -145,8 +149,8 @@ A or B. Lazy negative views of A, B and C are resolved before use. D cannot
 be a lazy negative view. Empty outputs are no-ops. K=0 writes C or zero.
 Compile-only mode preserves C and D, including their PyTorch version counters.
 
-On Zhenwu M890P, `deep_gemm.bf16_gemm_nt(a, b, d, c=bias)` also accepts a
-contiguous `[1, N]` row with contiguous inputs, including when M is 1. The bias
+On Zhenwu M890P, all four layouts also accept a contiguous `[1, N]` row
+through `c=bias` with the packed inputs described above, including when M is 1. The bias
 must match D's dtype and device and use disjoint storage. Each output row
 receives the bias in FP32 before conversion. See the [upstream row bias API](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/README.md#normal-dense-gemms-non-grouped)
 and [dense GEMM API contracts](docs/api/dense_fused.md).
@@ -205,11 +209,19 @@ The wrapper accepts only these five arguments and returns BF16 by default
 or FP32 when requested. No external workspace is accepted. The native
 `deep_gemm.bf16xfp32_gemm_nt` additionally accepts optional `configs`.
 
+On Zhenwu M890P, `fp8_gemm_nt` accepts a `[1, N]` row bias for E4M3FN inputs
+with FP32 blockwise or channelwise scales. See the [scale shapes](docs/api/dense_fused.md#dense-fp8-gemm-with-row-bias).
+
 #### Experimental dense projections
 
 The following `deep_gemm.experimental` operators are supported on Zhenwu M890P.
 
 - `bf16_gemm_nt_with_add_norm` adds a BF16 projection (`N = 1024`, `K = 2816`) to the residual in place, then applies RMSNorm to the rounded BF16 residual with epsilon `1e-6`.
+- `bf16_gemm_nt_with_bias_add_norm` uses `N = K = 1024` and adds a BF16 bias of length 1024 before rounding the updated residual and applying RMSNorm.
+- `bf16_gemm_nt_with_swiglu` takes BF16 weights of shape `[5632, 1024]`, with gate rows first, and writes `SiLU(gate) * up` to a BF16 output of shape `[M, 2816]`.
+- `fp8_gemm_nt_segmented_k` (also available as `fp8_gemm_nt_segmented_k256`) projects E4M3FN `A[M, S, 256]` and `B[N, S * 256]` into BF16 `D[M, N]`. For any positive segment count S, the strides of A are `(S * 384, 384, 1)`.
+
+M890P accepts FP32 block-wise or channel-wise scales. See the [scale shapes](docs/api/dense_fused.md#segmented-fp8-gemm).
 
 #### BF16 and FP8 GEMM + ReduceScatter
 
@@ -613,11 +625,15 @@ M890 AVG supports the same sizes, plus 16 for FP8 H4 and MXFP4 H4/H8.
 810E rejects page32 due to an actlize TSM addressing issue;
 use a positive multiple of 64.
 
-On M890, FP8 H8 and weighted MXFP4 can reuse KV pages across consecutive
-queries from the same request. Pass matching request `indices` to metadata
-and logits. Rows in a group share a KV page mapping and keep their own context lengths.
-Regenerate metadata with the current indices and contexts, including inside
-CUDA Graph capture when those inputs change on replay.
+For weighted paged FP8 on M890, pass matching request `indices` to metadata
+and logits to enable grouped scheduling for H8/H32/H64. With `indices=None`,
+each query runs independently. H8/H32 can reuse KV loads across consecutive
+queries in a request. H64 keeps single-query tiles. Weighted MXFP4 requires
+`indices` and can also reuse KV loads. Rows in a group share a KV page
+mapping and keep their own context lengths. Regenerate metadata with the current
+indices and contexts, including inside CUDA Graph capture when those inputs
+change on replay. See the [Indexer API guide](docs/api/indexer.md#paged-dsa-indexer)
+for the flattened Q layout and per-request KV/context requirements.
 
 AVG indexers use no weights and retain paged `next_n=1–6`.
 MXFP4 AVG supports 4 or 8 Q heads with fixed BF16 output; its entry points
@@ -1059,6 +1075,7 @@ The library provides some utility functions besides the above kernels:
 The library also provides some environment variables, which may be useful:
 
 - **General**
+  - `DG_FP8_CHANNELWISE_PROMOTION`: set to `1` before process startup to enable segmented FP32 accumulation for M890P channelwise FP8 Dense GEMM with K > 4096, including TP1 ReduceScatter and the V4.1 Flash first QKV projection. The default (`0`) favors throughput but may lose accuracy under cancellation. Multi-rank AllGather and ReduceScatter retain their existing promotion policy.
   - `DG_JIT_DEBUG`: `0` or `1`, print more JIT debugging information, `0` by default
 - **JIT cache related**
   - `DG_JIT_CACHE_DIR`: string, the cache directory to store compiled kernels, `$HOME/.deep_gemm` by default

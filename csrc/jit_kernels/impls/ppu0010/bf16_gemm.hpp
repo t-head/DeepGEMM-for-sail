@@ -2,7 +2,7 @@
 
 #include <torch/python.h>
 #include <ATen/TensorSubclassLikeUtils.h>
-#include <c10/core/InferenceMode.h>
+#include <c10/core/GradMode.h>
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -561,6 +561,7 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
             use_packed_store ? "true" : "false",
             info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
             info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
+                             : kRowBias ? fmt::format(", {}, {}", info.layout.a_m_major, info.layout.b_n_major)
                              : fmt::format(", {}, {}, {}, {}", WithC, WithC && info.prefetch_c_in_prologue,
                                            info.layout.a_m_major, info.layout.b_n_major),
             kRowBias ? ", const deep_gemm::Kernel::ElementOutput* bias" : "",
@@ -572,12 +573,13 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
 
 // LaunchRuntime caches a single include hash per Derived runtime. Keep the
 // specialized include graph separate from the unchanged legacy BF16 runtime.
-// Only N/K/stages are compile-time; M stays runtime so varying prefill sizes
-// share one kernel per (N, K, stages).
+// M stays dynamic within each layout and pipeline.
 template <bool RowBias>
 class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime<RowBias>> {
 public:
-    using Args = PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args;
+    struct Args : PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args {
+        bool wide = false;
+    };
     struct Params {
         const cutlass::bfloat16_t *a, *b;
         cutlass::bfloat16_t* d;
@@ -586,18 +588,19 @@ public:
     };
     static auto compile_key(const Args& args) {
         return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
-            cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages);
+            cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages,
+            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major, args.wide);
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
 #include <deep_gemm/impls/{5}.cuh>
-using Kernel = deep_gemm::{8}<{0}, {1}, {2}>;
+{11}using Kernel = deep_gemm::{8}<{0}, {1}, {2}>;
 static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
 extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 __global__ void {3}(typename Kernel::Params params{6}) {{
   extern __shared__ char smem[];
   params.N={0}; params.K={1};
-  params.lda={1}; params.ldb={1}; params.ldd={0};
+  params.lda={9} ? params.M : {1}; params.ldb={10} ? {0} : {1}; params.ldd={0};
   params.scheduler={{uint32_t(params.M),{0},{1},nullptr}};
   Kernel kernel;
   kernel(params, smem{7});
@@ -606,7 +609,11 @@ __global__ void {3}(typename Kernel::Params params{6}) {{
             args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params),
             RowBias ? "bf16_bias_buffered" : "bf16_buffered_output",
             RowBias ? ", const cutlass::bfloat16_t* bias" : "", RowBias ? ", bias" : "",
-            RowBias ? "BufferedBf16BiasKernel" : "BufferedBf16Kernel");
+            RowBias ? "BufferedBf16BiasKernel" :
+                args.launch_info.layout.a_m_major && args.launch_info.layout.b_n_major ? "BufferedBf16TnKernel" :
+                args.wide ? "Bf16WideNtKernel" : "BufferedBf16Kernel",
+            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major,
+            RowBias ? "" : "#include <deep_gemm/impls/bf16_wide_nt.cuh>\n");
     }
 };
 
@@ -812,6 +819,8 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
 
     Config cfg;
     bool use_memory_policies = false;
+    const bool allow_wave = Variant == Bf16GemmVariant::kDefault && !WithC &&
+        std::is_same_v<ElementOutput, cutlass::bfloat16_t> && ppu1v5 && !limited && is_full_m890p(num_sms);
     if (configs.has_value()) {
         // Explicit config path: unpack the 8-element public tuple and force warp_k = block_k;
         // adaptive selection is not re-evaluated here.
@@ -819,19 +828,22 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         if (!ppu1v5)
             smem = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, /*warp_k=*/bk, nst, smem);
-    } else if (batch_invariant || !layout.nt()) {
-        // The runtime LUT does not specify an invariant reduction order.
-        auto [ns, bm, bn, bk, wm, wn, wk, stages] = batch_invariant
-            ? select_batch_invariant_tile(m, n, k, num_sms)
-            : select_transposed_bf16_tile(m, n, k, num_sms, layout, WithC, limited);
-        use_memory_policies = batch_invariant && memory_policies_enabled();
+    } else if (batch_invariant) {
+        // Keep one K partition independently of wave selection and the runtime LUT.
+        auto [ns, bm, bn, bk, wm, wn, wk, stages] = select_batch_invariant_tile(m, n, k, num_sms);
+        use_memory_policies = memory_policies_enabled();
+        cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, wk, stages,
+            deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk));
+    } else if (!layout.nt()) {
+        // The dense LUT and GEMV specializations describe packed K-major inputs only.
+        auto [ns, bm, bn, bk, wm, wn, wk, stages] = select_transposed_bf16_tile(m, n, k, num_sms, layout, WithC, limited, allow_wave);
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, wk, stages,
             deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk));
     } else {
         int selected_warp_k = 0;
         bool from_runtime_lut = false;
         auto best = deep_gemm_bf16_common::get_best_configs(
-            m, n, k, 1, num_sms, kGemmType, 256, &from_runtime_lut, &selected_warp_k);
+            m, n, k, 1, num_sms, kGemmType, 256, &from_runtime_lut, &selected_warp_k, allow_wave);
         auto [ns, bm, bn, bk, wm, wn, nst, sc] = best;
         int warp_k = selected_warp_k > 0 ? selected_warp_k : bk;
         if (!from_runtime_lut && selected_warp_k > 0) {
@@ -1624,15 +1636,15 @@ static void record_bf16_output_write(const torch::Tensor& d) {
 }
 
 // Raw stores bypass ATen's autograd and tensor subclass dispatch.
-static bool needs_aten_epilogue(const torch::Tensor& d, const std::optional<torch::Tensor>& c) {
-    const auto needs_aten = [](const torch::Tensor& t) {
-        return at::isTensorSubclassLike(t) || t.requires_grad() || t._fw_grad(0).defined();
+static bool needs_aten_epilogue(const torch::Tensor& d, const std::optional<torch::Tensor>& c, bool row_bias) {
+    const auto needs_aten = [](const torch::Tensor& t, bool check_reverse_grad = true) {
+        return at::isTensorSubclassLike(t) || (check_reverse_grad && t.requires_grad()) || t._fw_grad(0).defined();
     };
-    return needs_aten(d) || (c && needs_aten(*c));
+    return needs_aten(d) || (c && needs_aten(*c, !row_bias || c10::GradMode::is_enabled()));
 }
 
 static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional<torch::Tensor>& c,
-                                       const torch::Tensor& d) {
+                                       const torch::Tensor& d, bool row_bias) {
     const int sms = device_runtime->get_num_simt_sms();
     const auto prop = device_runtime->get_prop();
     const bool limited = sms < prop->multiProcessorCount;
@@ -1640,7 +1652,6 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
     // Large unrestricted outputs retain ATen's vectorized memory path.
     const int64_t fusionLimit = d.scalar_type() == torch::kBFloat16 ? 1 << 20 : 1 << 16;
     const bool fuseSmallOutput = product && is_810e_device() && d.numel() <= fusionLimit;
-    const bool row_bias = c && is_ppu1v5_device() && bf16_bias::is_row_bias(*c, d);
     if (!row_bias && !limited && !fuseSmallOutput) return false;
     const int threads = std::min(256, prop->maxThreadsPerBlock);
     const int blocks = int(std::min<int64_t>(limited ? sms : prop->maxGridSize[0],
@@ -1660,14 +1671,14 @@ static bool bf16_gemm_bounded_epilogue(const float* product, const std::optional
 }
 
 static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::Tensor>& c) {
-    if (c && c->data_ptr() == d.data_ptr()) return;
-    if ((needs_aten_epilogue(d, c) || !bf16_gemm_bounded_epilogue(nullptr, c, d)) && !is_compile_only())
+    const bool row_bias = c && is_ppu1v5_device() && bf16_bias::is_row_bias(*c, d);
+    if ((needs_aten_epilogue(d, c, row_bias) || !bf16_gemm_bounded_epilogue(nullptr, c, d, row_bias)) && !is_compile_only())
         c ? d.copy_(*c) : d.zero_();
 }
 
 // Keep the retained strategy out of the legacy dispatcher's stack frame and
 // shortcut cache. The caller checks output dtype and handles C accumulation.
-template <bool RowBias = false>
+template <bool RowBias = false, bool TN = false>
 [[gnu::noinline]] static bool bf16_gemm_buffered(const torch::Tensor& a, const torch::Tensor& b,
         const torch::Tensor& d, int m, int n, int k, const std::optional<ConfigTuple>& configs,
         const cutlass::bfloat16_t* row_bias = nullptr) {
@@ -1677,15 +1688,22 @@ template <bool RowBias = false>
         !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
         return false;
     const auto prop = device_runtime->get_prop();
-    const int stages = buffered_output_stages(m, n, k, get_num_tensor_sms_810e(),
-        prop->multiProcessorCount, std::string(prop->name) == "ZW-M890P", true);
-    if (!stages || deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
-                                                   deep_gemm_lut::RuntimeLutKind::BF16)) return false;
+    const int ring_stages = buffered_output_stages(m, n, k, get_num_tensor_sms_810e(),
+        prop->multiProcessorCount, std::string(prop->name) == "ZW-M890P", true, TN);
+    if (!ring_stages || (!TN && deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
+                                                           deep_gemm_lut::RuntimeLutKind::BF16))) return false;
     using Runtime = BF16BufferedOutputRuntime<RowBias>;
     typename Runtime::Args args{};
+    args.wide = !RowBias && !TN && wide_nt_pipeline(m, n, k);
+    const int stages = args.wide ? 4 : ring_stages;
     args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
         "ppu0015_bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
+    if constexpr (TN) {
+        args.launch_info.layout = {true, true};
+        args.launch_info.kernel_name += "_tn";
+    }
     args.kernel_params.problem_shape = {m,n,k,1};
+    if (args.wide) args.launch_info.kernel_name += "_wide";
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;
@@ -1723,8 +1741,7 @@ static bool can_fuse_c(const torch::Tensor& a, const torch::Tensor& b,
         reinterpret_cast<uintptr_t>(c.data_ptr()) % pair_bytes ||
         reinterpret_cast<uintptr_t>(d.data_ptr()) % pair_bytes)
         return false;
-    return !at::areAnyTensorSubclassLike({a, b}) && !d.is_view() &&
-           (!d.is_inference() || c10::InferenceMode::is_enabled());
+    return !at::areAnyTensorSubclassLike({a, b}) && !d.is_view();
 }
 
 static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
@@ -1762,11 +1779,11 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         TORCH_CHECK(std::max(m, n) <= std::numeric_limits<int>::max() - 1024,
                     "Deterministic BF16 GEMM dimensions exceed int32 tile range");
     }
-    const bool has_row_bias = ppu1v5 && layout.nt() && c && bf16_bias::is_row_bias(*c, d);
+    const bool has_row_bias = ppu1v5 && c && bf16_bias::is_row_bias(*c, d);
     // Record the original output and C even when accumulation needs an FP32 temporary.
     auto guard = [&] {
         if (!ppu1v5 || !profiling_enabled() || is_compile_only()) return HgtxRangeGuard{};
-        if (has_row_bias) return bf16_bias::profile(d, *c, m, n, k, configs.has_value());
+        if (has_row_bias) return bf16_bias::profile(d, m, n, k, configs.has_value(), layout);
         DgProfParam params;
         params.set_params(GemmType::Normal, false, d.scalar_type() == torch::kFloat ? "bf16_bf16_fp32" : "bf16",
                           1, m, n, k, 0, nullptr, current_stream());
@@ -1787,13 +1804,13 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
                         "BF16 dense explicit/LUT configs require vector-aligned output");
     }
     if (c) {
-        const bool use_aten = needs_aten_epilogue(d, c);
+        const bool use_aten = needs_aten_epilogue(d, c, has_row_bias);
         if (has_row_bias && !use_aten) {
             bf16_bias::launch<BF16GemmEpilogueRuntime,
                               bf16_gemm_impl<float, Bf16GemmVariant::kSplitKPartial>,
                               bf16_gemm_impl<float, Bf16GemmVariant::kRowBias>,
                               bf16_gemm_impl<cutlass::bfloat16_t, Bf16GemmVariant::kRowBias>,
-                              bf16_gemm_buffered<true>>(a, b, d, *c, m, n, k, configs);
+                              bf16_gemm_buffered<true>>(a, b, d, *c, m, n, k, configs, layout);
             record_bf16_output_write(d);
             return;
         }
@@ -1813,7 +1830,7 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
             bf16_gemm_impl<float>(a, b, accum, m, n, k, configs, nullptr, layout);
         else
             bf16_gemm(a, b, accum, m, n, k, configs);
-        if ((use_aten || !bf16_gemm_bounded_epilogue(accum.data_ptr<float>(), c, d)) && !is_compile_only()) {
+        if ((use_aten || !bf16_gemm_bounded_epilogue(accum.data_ptr<float>(), c, d, has_row_bias)) && !is_compile_only()) {
             if (!use_aten && is_810e_device()) {
                 // TensorIterator adds in FP32 and casts directly to D, avoiding
                 // a separate copy while retaining vectorized full-budget stores.
@@ -1831,6 +1848,9 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
     else if (d.scalar_type() == torch::kFloat)
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs, nullptr, layout);
     else {
+        if (layout.a_m_major && layout.b_n_major && buffered_output_shape_stages(m, n, k, true) &&
+            buffered_output_automatic(m, n, k, true) &&
+            bf16_gemm_buffered<false, true>(a, b, d, m, n, k, configs)) return;
         if (!batch_invariant && layout.nt() && buffered_output_shape_stages(m, n, k) &&
             buffered_output_automatic(m, n, k) &&
             bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;

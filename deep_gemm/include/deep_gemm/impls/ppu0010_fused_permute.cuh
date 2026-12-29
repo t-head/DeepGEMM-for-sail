@@ -16,8 +16,8 @@ namespace deep_gemm {
 
 using permute_vec_t = __attribute__((__vector_size__(16))) char;
 
-__device__ __forceinline__ void cp_async_cg_16(void* dst, const void* src) {
-    cutlass::arch::cp_async<16, cutlass::arch::CacheOperation::Global>(dst, src);
+__device__ __forceinline__ void cp_async_ro_16(void* dst, const void* src) {
+    cutlass::arch::cp_async<16, cutlass::arch::CacheOperation::ReadOnly>(dst, src);
 }
 
 __device__ __forceinline__ void st_global_cg_16(void* dst, const permute_vec_t& val) {
@@ -123,7 +123,7 @@ fused_permute_kernel_impl(
                 if (d0 < dim0) {
                     int d1 = d1_start + d1_local;
                     long long src_off = a_src_offset(d0, d1, stride0_a_bytes, stride1_a_bytes, d2_vec, VEC_SIZE);
-                    cp_async_cg_16(smem + vec_idx * VEC_SIZE, src_a + src_off);
+                    cp_async_ro_16(smem + vec_idx * VEC_SIZE, src_a + src_off);
                 }
             }
         }

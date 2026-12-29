@@ -107,22 +107,22 @@ public:
                                args.plan.dense_s2, schedule.pipeline != Pipeline::Standard,
                                schedule.pipeline == Pipeline::PrefetchAndFuseScaleStore,
                                schedule.packed_scale_multiply, args.launch_args.block_dim.x, args.launch_args.smem_size,
-                               Cooperative && args.use_fp32_rows);
+                               Cooperative && args.use_fp32_rows, args.k == kV41Hidden && dense_fp8_promotion_enabled());
     }
 
     static std::string generate_impl(const Args& args) {
         const auto [n, k, bm, bn, bk, wm, wn, stages, groups, s2, prefetch, fuse_scale_store,
-                    packed_scale_multiply, threads, smem, use_fp32_rows] = compile_key(args);
+                    packed_scale_multiply, threads, smem, use_fp32_rows, promote] = compile_key(args);
         auto code = fmt::format(R"(
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/impls/ppu_v41f_qkv_projection.cuh>
 using namespace deep_gemm;
 using namespace deep_gemm::experimental;
-using Projection = V41fProjection<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
+using Projection = V41fProjection<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
 static_assert(sizeof(V41fProjectionArgs) == {});
 static_assert(Projection::MaxThreadsPerBlock == {});
 static_assert(Projection::SharedStorageSize <= {});
-)", n, k, bm, bn, bk, wm, wn, stages, groups, s2, prefetch, fuse_scale_store, packed_scale_multiply,
+)", n, k, bm, bn, bk, wm, wn, stages, groups, s2, prefetch, fuse_scale_store, packed_scale_multiply, promote,
     sizeof(V41fProjectionArgs), threads, smem);
         if constexpr (Cooperative) {
             return code + fmt::format(R"(

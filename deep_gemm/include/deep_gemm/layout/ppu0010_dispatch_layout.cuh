@@ -13,6 +13,11 @@ static constexpr uint32_t kFusedRoundGenerationLimit = (1u << 27) - 1u;
 
 enum class Stage1RoutePolicy { PerToken, PerPeer };
 
+// Direct workspace writers can bypass pre-dispatch. Validate before narrowing the ID.
+__host__ __device__ constexpr int normalize_expert_id(int64_t id, int num_experts) {
+    return id >= 0 && id < num_experts ? static_cast<int>(id) : -1;
+}
+
 // Leave one CTA per peer for counts when token writers still fit.
 __host__ __device__ constexpr uint32_t stage1_token_cta_budget(uint32_t route_ctas, uint32_t ranks) {
     return route_ctas > ranks ? route_ctas - ranks : route_ctas;

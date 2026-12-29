@@ -1,30 +1,5 @@
 #pragma once
-#include <type_traits>
-#include <hggc_runtime.h>
-#include <hggc_bf16.h>
-#include <hggc_fp8.h>
-#include <cstdint>
-#include <deep_gemm/common/api_builtin.cuh>
-namespace deep_gemm::mhc {
-struct Args {
-    const __ppu_bfloat16 *x, *residual, *weight;
-    const float *pre, *post, *comb, *fn, *scales, *bases;
-    __ppu_bfloat16 *new_residual, *y;
-    float *new_pre, *new_post, *new_comb, *partials;
-    int *counters;
-    int tokens;
-    float hc_eps, pre_eps, post_scale, sink_eps, norm_eps, norm_scale;
-    uint8_t* y_fp8;
-    int32_t *primary_sf, *shared_sf;
-    int64_t sf_stride_token, sf_stride_word, shared_sf_stride_word;
-    __ppu_bfloat16* fn_bf16 = nullptr;
-    float* weight_scaled = nullptr;
-    uint8_t* y_fp4 = nullptr;
-    uint32_t* y_fp4_sf = nullptr;
-    int8_t* y_int8 = nullptr;
-    float* y_int8_sf = nullptr;
-};
-}
+#include <deep_gemm/impls/ppu0015_mega_mhc_common.cuh>
 
 #ifndef DG_MHC_ARGS_ONLY
 #include <cutlass/cutlass.h>
@@ -42,7 +17,7 @@ CUTLASS_DEVICE void cp_async_16(void* dst, const void* src, const bool pred) {
 #if defined(__HGGC_ARCH__)
     const uint32_t dst_addr = cute::cast_smem_ptr_to_uint(dst);
     const uint32_t src_size = pred ? 16 : 0;
-    asm volatile("ppu.cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::
+    asm volatile("ppu.cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::
                  "r"(dst_addr), "l"(src), "r"(src_size));
 #endif
 }
@@ -66,14 +41,6 @@ CUTLASS_DEVICE void mma_bf16_m16n16k16(
         d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
 }
 
-CUTLASS_DEVICE void mma_bf16_m16n8k16(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1) {
-    cute::PPU0015_16x8x16_F32BF16BF16F32_TN::fma(
-        d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
-}
-
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
 namespace tc02 {
 
@@ -85,6 +52,16 @@ using AiuLoadB = cute::PPU0015_AIU_LOAD<
 // SDK coordinates: (column, row, cube, stage).
 using BTileLoad = cute::PPU0015_TSM_LD_SWZL<float, 32, 32, true, false, 2>;
 static_assert(BTileLoad::lbo == 64 && BTileLoad::sbo == 1 && BTileLoad::swzl_mode == 0);
+
+// Linear 2D BF16 row copy via actlize PPU0015_AIU_LOAD (Swzl=false).
+template<int H>
+CUTLASS_DEVICE void aiu_copy_row_bf16(void* smem_dst, const void* gmem_src) {
+    static_assert(H % 64 == 0, "aiu_copy_row_bf16 requires H % 64 == 0");
+    cute::AiuDesc desc;
+    desc.init(reinterpret_cast<const uint8_t*>(gmem_src), H / 64, 64, 64);
+    cute::PPU0015_AIU_LOAD<cute::C<H * 16>, __ppu_bfloat16, false, H / 64, 64, false>::copy(
+        smem_dst, gmem_src, desc, 0, 0, 0);
+}
 
 } // namespace tc02
 #endif
@@ -132,56 +109,29 @@ __device__ __forceinline__ void phase_barrier_wait_u64(int* counters, int tid, i
     __syncthreads();
 }
 
-__device__ __forceinline__ uint32_t bf16x8_amax_u16(uint4 v) {
-    const auto* words = reinterpret_cast<const uint32_t*>(&v);
-    const uint32_t m = __vmaxu2(__vmaxu2(words[0] & 0x7fff7fffu, words[1] & 0x7fff7fffu),
-                                __vmaxu2(words[2] & 0x7fff7fffu, words[3] & 0x7fff7fffu));
-    return max(m & 0xffffu, m >> 16);
+template<int S>
+__device__ __forceinline__ uint64_t phase_barrier_arrive_cg_u64(int* counters, int tid, int flag_idx) {
+    __ppu_threadfence_uncache();
+    __syncthreads();
+    uint64_t target = 0;
+    if (tid == 0) {
+        auto* ptr = reinterpret_cast<unsigned long long*>(counters) + flag_idx;
+        const unsigned long long prev = atomicAdd(ptr, 1ULL);
+        const unsigned long long tgt = (prev / static_cast<unsigned long long>(S) + 1ULL) * static_cast<unsigned long long>(S);
+        target = (prev + 1ULL == tgt) ? 0ULL : static_cast<uint64_t>(tgt);
+    }
+    return target;
 }
 
-__device__ __forceinline__ __ppu_bfloat16 bf16x8_amax_bf16(uint4 v) {
-    const auto* p = reinterpret_cast<const __ppu_bfloat162*>(&v);
-    const __ppu_bfloat162 m0 = __hmax2(__habs2(p[0]), __habs2(p[1]));
-    const __ppu_bfloat162 m1 = __hmax2(__habs2(p[2]), __habs2(p[3]));
-    const __ppu_bfloat162 m = __hmax2(m0, m1);
-    return __hmax(m.x, m.y);
-}
-
-__device__ __forceinline__ __ppu_bfloat16 bf16_shfl_xor(__ppu_bfloat16 v, int mask) {
-    return DG_USHORT_AS_BF16(static_cast<uint16_t>(
-        __shfl_xor_sync(0xffffffff, static_cast<uint32_t>(DG_BF16_AS_USHORT(v)), mask)));
-}
-
-__device__ __forceinline__ uint32_t mxfp4_biased_exp_from_amax(__ppu_bfloat16 local_amax) {
-    __ppu_bfloat16 g_amax = __hmax(local_amax, bf16_shfl_xor(local_amax, 1));
-    g_amax = __hmax(g_amax, bf16_shfl_xor(g_amax, 2));
-    const __ppu_bfloat16 scale_inv_bf16 = __hmul(g_amax, DG_FLOAT2BF16(0.16666667f));
-    const uint16_t scale_inv_bits = DG_BF16_AS_USHORT(scale_inv_bf16);
-    return (static_cast<uint32_t>(scale_inv_bits) + 0x7fu) >> 7;
-}
-
-__device__ __forceinline__ void quantize_mxfp4_word(uint4 output, uint32_t local_amax,
-                                                      uint32_t& fp4_word, uint32_t& sf_word) {
-    uint32_t g_amax = max(local_amax, __shfl_xor_sync(0xffffffff, local_amax, 1));
-    g_amax = max(g_amax, __shfl_xor_sync(0xffffffff, g_amax, 2));
-    const __ppu_bfloat16 amax_bf16 = DG_USHORT_AS_BF16(static_cast<uint16_t>(g_amax));
-    const __ppu_bfloat16 scale_inv_bf16 = __hmul(amax_bf16, DG_FLOAT2BF16(0.16666667f));
-    const uint16_t scale_inv_bits = DG_BF16_AS_USHORT(scale_inv_bf16);
-    const uint32_t biased_exp = (static_cast<uint32_t>(scale_inv_bits) + 0x7fu) >> 7;
-    const __ppu_bfloat162 scale_bf16x2 =
-        DG_BF162BF162(DG_USHORT_AS_BF16(static_cast<uint16_t>((254u - biased_exp) << 7)));
-    const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&output);
-    const float2 f0 = DG_BF1622FLOAT2(__hmul2(pairs[0], scale_bf16x2));
-    const float2 f1 = DG_BF1622FLOAT2(__hmul2(pairs[1], scale_bf16x2));
-    const float2 f2 = DG_BF1622FLOAT2(__hmul2(pairs[2], scale_bf16x2));
-    const float2 f3 = DG_BF1622FLOAT2(__hmul2(pairs[3], scale_bf16x2));
-    const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y, f0.x);
-    const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y, f1.x);
-    const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y, f2.x);
-    const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y, f3.x);
-    fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
-    const uint32_t pair = __byte_perm(biased_exp, __shfl_xor_sync(0xffffffff, biased_exp, 4), 0x1140);
-    sf_word = __byte_perm(pair, __shfl_xor_sync(0xffffffff, pair, 8), 0x5410);
+__device__ __forceinline__ void phase_barrier_wait_cg_async_u64(int* counters, int tid, int flag_idx, uint64_t target) {
+    if (tid == 0 && target != 0ULL) {
+        const volatile unsigned long long* vptr =
+            reinterpret_cast<const volatile unsigned long long*>(counters) + flag_idx;
+        #pragma unroll 1
+        while (*vptr < target) {}
+    }
+    cute::cp_async_wait<0>();
+    __syncthreads();
 }
 
 template<int H>
@@ -301,12 +251,6 @@ __device__ __forceinline__ uint32_t store_norm(Args a, const uint4* values, int 
         }
     }
     return 0;
-}
-
-__device__ __forceinline__ void compute_token_fp8_scale(float maximum, float& scale, float& inverse) {
-    const float amax = fmaxf(maximum, 1e-10f);
-    scale = amax * (1.0f / 448.0f);
-    inverse = __fdividef(448.0f, amax);
 }
 
 template<int H, int Lanes, bool StreamingOut=false, class Load>
@@ -1994,56 +1938,6 @@ __device__ __forceinline__ void manual_tf32_pair_n24(float* d, const uint32_t* a
 }
 #endif
 
-// Pre-convert fn [24, 4*H] FP32 weights into two BF16 halves (hi + lo residual)
-// for lossless BF16 MMA projection, and pre-scale bank-swizzled FP32 rmsnorm weights once.
-template<int H>
-__device__ __forceinline__ void ppu0015_mega_mhc_fn_bf16_device(Args a) {
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
-    constexpr int TotalElems = 24 * 4 * H;
-    constexpr int TotalVec4 = TotalElems / 4;
-    const int gid = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
-    const int stride = int(gridDim.x) * int(blockDim.x);
-    __ppu_bfloat16* fn_lo = a.fn_bf16 + TotalElems;
-    const float max_finite_bf16 = __uint_as_float(0x7f7f0000u);
-    for (int idx = gid; idx < TotalVec4; idx += stride) {
-        const float4 fv = *reinterpret_cast<const float4*>(a.fn + idx * 4);
-        // Clamp finite FP32 inputs before rounding to BF16 so values near FLT_MAX
-        // do not overflow hi to +/-inf and turn the residual (fv - hi) into -/+inf/NaN.
-        const float cx = fminf(fmaxf(fv.x, -max_finite_bf16), max_finite_bf16);
-        const float cy = fminf(fmaxf(fv.y, -max_finite_bf16), max_finite_bf16);
-        const float cz = fminf(fmaxf(fv.z, -max_finite_bf16), max_finite_bf16);
-        const float cw = fminf(fmaxf(fv.w, -max_finite_bf16), max_finite_bf16);
-        uint2 hi2, lo2;
-        auto* ph = reinterpret_cast<__ppu_bfloat162*>(&hi2);
-        auto* pl = reinterpret_cast<__ppu_bfloat162*>(&lo2);
-        ph[0] = DG_FLOATS2BF162_RN(cx, cy);
-        ph[1] = DG_FLOATS2BF162_RN(cz, cw);
-        const float2 fh0 = DG_BF1622FLOAT2(ph[0]);
-        const float2 fh1 = DG_BF1622FLOAT2(ph[1]);
-        pl[0] = DG_FLOATS2BF162_RN(fv.x - fh0.x, fv.y - fh0.y);
-        pl[1] = DG_FLOATS2BF162_RN(fv.z - fh1.x, fv.w - fh1.y);
-        *reinterpret_cast<uint2*>(a.fn_bf16 + idx * 4) = hi2;
-        *reinterpret_cast<uint2*>(fn_lo + idx * 4) = lo2;
-    }
-    if (a.weight_scaled != nullptr && gid < H / 8) {
-        const int wi = gid * 8;
-        const uint4 raw = *reinterpret_cast<const uint4*>(a.weight + wi);
-        const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&raw);
-        const float ns = a.norm_scale;
-        float sc[8];
-        #pragma unroll
-        for (int z = 0; z < 4; ++z) {
-            const float2 f2 = DG_BF1622FLOAT2(pairs[z]);
-            sc[z * 2]     = f2.x * ns;
-            sc[z * 2 + 1] = f2.y * ns;
-        }
-        const int swz = (wi >> 3) & 4;
-        *reinterpret_cast<float4*>(a.weight_scaled + (wi ^ swz)) = *reinterpret_cast<const float4*>(sc);
-        *reinterpret_cast<float4*>(a.weight_scaled + ((wi + 4) ^ swz)) = *reinterpret_cast<const float4*>(sc + 4);
-    }
-#endif
-}
-
 // Dedicated 4-warp (128-thread, 32 KB SMEM, 0-spill) Main kernel for shifted Mega-mHC prefill
 // (H=5120, Iters=20, TileM=32, K=64). Stage 1 computes fused residual mix + pre-norm reduction
 // via 2-token packed BF16 MMA with (p, p+4) bank-disjoint row pairing, followed by 128B-coalesced
@@ -2083,21 +1977,12 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
         : ((split < KRem) ? (split * (KQuot + 1)) : (KRem * (KQuot + 1) + (split - KRem) * KQuot));
     const int end = begin + KQuot + ((KRem != 0 && split < KRem) ? 1 : 0);
 
-    auto smem_u32 = [](const void* ptr) -> uint32_t {
-        return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
-    };
+    using primitives::ld_smem_v4;
+    using primitives::st_smem_v4;
+    auto smem_u32 = [](const void* ptr) -> uint32_t { return cute::cast_smem_ptr_to_uint(ptr); };
     auto bf2_u32 = [](float a0, float a1) -> uint32_t {
         const __ppu_bfloat162 p = DG_FLOATS2BF162_RN(a0, a1);
         return *reinterpret_cast<const uint32_t*>(&p);
-    };
-    auto ld_smem_v4 = [](uint32_t addr) -> uint4 {
-        uint4 v;
-        cutlass::arch::shared_load<16>(&v, addr);
-        return v;
-    };
-    auto st_smem_v4 = [](uint32_t addr, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
-        const uint4 v = make_uint4(x, y, z, w);
-        cutlass::arch::shared_store<16>(addr, &v);
     };
     auto sel4 = [](int idx, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) -> uint32_t {
         return (idx == 0) ? v0 : (idx == 1) ? v1 : (idx == 2) ? v2 : v3;
@@ -2106,33 +1991,9 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
     const int rem_rows = TailRows ? min(M, tokens - row_base) : M;
     const auto* res_tile_ptr = res_ptr + int64_t(row_base) * (4 * H);
     const auto* x_tile_ptr   = x_ptr + int64_t(row_base) * H;
-    auto load_res_all = [&](int k_col) {
-        asm volatile(
-            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b16"
-            "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
-            :: "r"((void*)storage.inputs[0]), "l"(res_tile_ptr),
-               "r"(H), "r"(rem_rows), "r"(4), "r"(K), "r"(M), "r"(4),
-               "l"((uint64_t)(4 * H * 2)), "l"((uint64_t)(H * 2)),
-               "r"(k_col), "r"(0), "r"(0), "r"(ASwizzle));
-    };
-    auto load_x = [&](int k_col) {
-        asm volatile(
-            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b16"
-            "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
-            :: "r"((void*)storage.x_scratch), "l"(x_tile_ptr),
-               "r"(H), "r"(rem_rows), "r"(1), "r"(K), "r"(M), "r"(1),
-               "l"((uint64_t)(H * 2)), "l"(uint64_t(H) * 2 * uint64_t(rem_rows)),
-               "r"(k_col), "r"(0), "r"(0), "r"(ASwizzle));
-    };
-    auto load_b_pair = [&](__ppu_bfloat16* dest, int k_off) {
-        asm volatile(
-            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b16"
-            "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
-            :: "r"((void*)dest), "l"(fn_ptr),
-               "r"(4 * H), "r"(24), "r"(2), "r"(K), "r"(24), "r"(2),
-               "l"((uint64_t)(4 * H * 2)), "l"((uint64_t)(24 * 4 * H * 2)),
-               "r"(k_off), "r"(0), "r"(0), "r"(ASwizzle));
-    };
+    auto load_res_all = [&](int k_col) { aiu_load_res_all_k64<H, M, K, ASwizzle>(storage.inputs[0], res_tile_ptr, rem_rows, k_col); };
+    auto load_x = [&](int k_col) { aiu_load_x_k64<H, M, K, ASwizzle>(storage.x_scratch, x_tile_ptr, rem_rows, k_col); };
+    auto load_b_pair = [&](__ppu_bfloat16* dest, int k_off) { aiu_load_fn_pair_k64<H, K, ASwizzle, false>(dest, fn_ptr, k_off); };
 
     // Prologue: launch initial bulk AIU loads from tid==32 (warp 1 queue) overlapped with packing TC-Mix coefficients.
     if (int(threadIdx.x) == 32) {
@@ -2172,7 +2033,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
         }
     }
 
-    float acc[12] = {}, sq_mat[8] = {}, usq[2] = {};
+    float acc[8] = {}, acc_tail[8] = {}, sq_mat[8] = {}, usq[2] = {};
 
     #pragma unroll 1
     for (int kb = begin; kb < end; ++kb) {
@@ -2180,7 +2041,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
         const int warp = tid >> 5;
         const int lane = tid & 31;
         if (warp == 1) cute::cp_async_wait<0>();
-        __syncthreads();
+        asm volatile("ppu.bar.sync 1, 128;" ::: "memory");
         if (tid == 0) load_b_pair(storage.weights[1], H + kb * K);
         if (warp == 0) cute::cp_async_fence();
 
@@ -2205,7 +2066,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
             };
             uint4 u0_a, u0_b, u1_a, u1_b;
             load_pair_smem(0, u0_a, u0_b, u1_a, u1_b);
-            #pragma unroll 1
+            #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const uint32_t bh = sel4(p, tc_b_hi[0], tc_b_hi[1], tc_b_hi[2], tc_b_hi[3]);
                 const uint32_t bl = sel4(p, tc_b_lo[0], tc_b_lo[1], tc_b_lo[2], tc_b_lo[3]);
@@ -2274,15 +2135,15 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
                     float uu = usq[0];
                     #pragma unroll
                     for (int z = 0; z < 4; ++z) {
-                        const float2 v0 = DG_BF1622FLOAT2(p0[z]);
-                        const float2 v1 = DG_BF1622FLOAT2(p1[z]);
-                        const float2 v2 = DG_BF1622FLOAT2(p2[z]);
-                        const float2 v3 = DG_BF1622FLOAT2(p3[z]);
+                        const float2 v0 = prefill_bf162_to_float2(p0[z]);
+                        const float2 v1 = prefill_bf162_to_float2(p1[z]);
+                        const float2 v2 = prefill_bf162_to_float2(p2[z]);
+                        const float2 v3 = prefill_bf162_to_float2(p3[z]);
                         const float ux = fmaf(v3.x, pv.w, fmaf(v2.x, pv.z, fmaf(v1.x, pv.y, v0.x * pv.x)));
                         const float uy = fmaf(v3.y, pv.w, fmaf(v2.y, pv.z, fmaf(v1.y, pv.y, v0.y * pv.x)));
                         const __ppu_bfloat162 yb = DG_FLOATS2BF162_RN(ux, uy);
                         yv[z] = yb;
-                        const float2 yf = DG_BF1622FLOAT2(yb);
+                        const float2 yf = prefill_bf162_to_float2(yb);
                         uu = fmaf(yf.x, yf.x, fmaf(yf.y, yf.y, uu));
                     }
                     usq[0] = usq[1];
@@ -2296,7 +2157,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
                 }
             }
         }
-        __syncthreads();
+        asm volatile("ppu.bar.sync 1, 128;" ::: "memory");
 
         // Stage 2: 2 M-warps x 2 K-warps (2 ki steps/warp) with next-tile bulk AIU prefetch overlapped with route 3.
         {
@@ -2307,35 +2168,31 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
             const int a_swz = (a_row & 7) * 8;
             const int b16_n = (tile_id >> 1) * 8 + lr;
             const int b16_swz = (b16_n & 7) * 8;
-            const int b8_n = 16 + lr;
-            const int b8_swz = (b8_n & 7) * 8;
             uint32_t next_a[2][4];
             #pragma unroll
             for (int route = 0; route < 4; ++route) {
                 const __ppu_bfloat16* sA = storage.inputs[route];
                 const __ppu_bfloat16* sB = storage.weights[route & 1];
-                const __ppu_bfloat16* sB_lo = sB + 24 * K;
+                const __ppu_bfloat16* sB_lo = sB + 16 * K;
+                const __ppu_bfloat16* sB_tail = sB + 32 * K;
                 #pragma unroll
                 for (int ki = 0; ki < 2; ++ki) {
                     const int k_base = (kw * 2 + ki) * 16;
                     const int a_col = (k_base + (tile_id >> 1) * 8) ^ a_swz;
                     const int b16_col = (k_base + (tile_id & 1) * 8) ^ b16_swz;
-                    const int b8_col = (k_base + (tile_id & 1) * 8) ^ b8_swz;
-                    uint32_t a0, a1, a2, a3, b0, b1, b2, b3, b4, b5;
+                    uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
                     if (route == 3) {
                         a0 = next_a[ki][0]; a1 = next_a[ki][1]; a2 = next_a[ki][2]; a3 = next_a[ki][3];
                     } else {
                         primitives::ldsm_x4(sA + a_row * K + a_col, a0, a1, a2, a3);
                     }
                     primitives::ldsm_x4(sB + b16_n * K + b16_col, b0, b1, b2, b3);
-                    primitives::ldsm_x2(sB + b8_n * K + b8_col, b4, b5);
-                    primitives::mma_bf16_m16n16k16(acc, a0, a1, a2, a3, b0, b1, b2, b3);
-                    primitives::mma_bf16_m16n8k16(acc[8], acc[9], acc[10], acc[11], a0, a1, a2, a3, b4, b5);
                     primitives::mma_bf16_m16n16k16(sq_mat, a0, a1, a2, a3, a0, a2, a1, a3);
-                    primitives::ldsm_x4(sB_lo + b16_n * K + b16_col, b0, b1, b2, b3);
-                    primitives::ldsm_x2(sB_lo + b8_n * K + b8_col, b4, b5);
                     primitives::mma_bf16_m16n16k16(acc, a0, a1, a2, a3, b0, b1, b2, b3);
-                    primitives::mma_bf16_m16n8k16(acc[8], acc[9], acc[10], acc[11], a0, a1, a2, a3, b4, b5);
+                    primitives::ldsm_x4(sB_lo + b16_n * K + b16_col, b0, b1, b2, b3);
+                    primitives::mma_bf16_m16n16k16(acc, a0, a1, a2, a3, b0, b1, b2, b3);
+                    primitives::ldsm_x4(sB_tail + b16_n * K + b16_col, b0, b1, b2, b3);
+                    primitives::mma_bf16_m16n16k16(acc_tail, a0, a1, a2, a3, b0, b1, b2, b3);
                 }
                 if (route == 2) {
                     const __ppu_bfloat16* sA3 = storage.inputs[3];
@@ -2347,7 +2204,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
                 }
                 if (route < 3) {
                     if (warp == 0) cute::cp_async_wait<0>();
-                    __syncthreads();
+                    asm volatile("ppu.bar.sync 1, 128;" ::: "memory");
                     if (route < 2) {
                         if (tid == 0) load_b_pair(storage.weights[route & 1], (route + 2) * H + kb * K);
                         if (warp == 0) cute::cp_async_fence();
@@ -2376,12 +2233,16 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
         const int g = lane >> 2;
         const int s = lane & 3;
         #pragma unroll
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 4; ++i) {
             const int row = mw * 16 + (i & 1) * 8 + g;
             const int c = (i >> 1) * 8 + s * 2;
             red[kw][row][c]     = acc[i * 2];
             red[kw][row][c + 1] = acc[i * 2 + 1];
         }
+        red[kw][mw * 16 + g][16 + s * 2]         = acc_tail[0] + acc_tail[4];
+        red[kw][mw * 16 + g][16 + s * 2 + 1]     = acc_tail[1] + acc_tail[5];
+        red[kw][mw * 16 + 8 + g][16 + s * 2]     = acc_tail[2] + acc_tail[6];
+        red[kw][mw * 16 + 8 + g][16 + s * 2 + 1] = acc_tail[3] + acc_tail[7];
         if (s == (g >> 1)) {
             red[kw][mw * 16 + g][24]     = (g & 1) ? sq_mat[1] : sq_mat[0];
             red[kw][mw * 16 + 8 + g][24] = (g & 1) ? sq_mat[7] : sq_mat[6];
@@ -2408,13 +2269,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
 #endif
 }
 
-// Dedicated persistent Finish kernel for shifted Mega-mHC prefill (H=5120, Iters=20).
-// - Per-token FP8 + MXFP4: 8-warp (256-thread, 64 KB SMEM, 4 CTAs/SM), 32 lanes/token (8 tokens/CTA),
-//   fusing previous-token FP8 (wt) and MXFP4 (wt data, cs sf) writeback with shared BF16->FP32 unpack.
-// - Per-token FP8: 4-warp (128-thread, 32 KB SMEM), 32 lanes/token (4 tokens/CTA),
-//   ping-pong overlapped FP8 writeback of previous token during current token normalization.
-// - MXFP4 without FP8: 4-warp (128-thread, 32 KB SMEM, 8 CTAs/SM), 32 lanes/token (4 tokens/CTA).
-// - BF16 / block-scaled FP8: 2-warp (64-thread, 32 KB SMEM), 16 lanes/token (4 tokens/CTA).
+
 template<int H, int S, int Iters, bool TailRows,
          bool StoreBF16, bool StoreFP8, int SFBlockM, bool PerTokenFP8, bool StoreFP4=false>
 __device__ __forceinline__ void ppu0015_mega_mhc_prefill_finish_device(Args a) {
@@ -2469,21 +2324,19 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_finish_device(Args a) {
                                      uint4 v, float inv) {
             const uint32_t biased_exp = sf_ptr[iter * 8];
             const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&v);
-            const float2 f0 = DG_BF1622FLOAT2(pairs[0]);
-            const float2 f1 = DG_BF1622FLOAT2(pairs[1]);
-            const float2 f2 = DG_BF1622FLOAT2(pairs[2]);
-            const float2 f3 = DG_BF1622FLOAT2(pairs[3]);
+            const float2 f0 = prefill_bf162_to_float2(pairs[0]);
+            const float2 f1 = prefill_bf162_to_float2(pairs[1]);
+            const float2 f2 = prefill_bf162_to_float2(pairs[2]);
+            const float2 f3 = prefill_bf162_to_float2(pairs[3]);
             uint2 packed;
             packed.x = __hg_fp8x4_e4m3(make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv)).__x;
             packed.y = __hg_fp8x4_e4m3(make_float4(f2.x * inv, f2.y * inv, f3.x * inv, f3.y * inv)).__x;
-            tix::st_global_wt_v2(fp8_dst, packed);
+            tix::st_global_cs_v2(fp8_dst, packed);
             const float scale_f32 = __uint_as_float((254u - biased_exp) << 23);
-            const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y * scale_f32, f0.x * scale_f32);
-            const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y * scale_f32, f1.x * scale_f32);
-            const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y * scale_f32, f2.x * scale_f32);
-            const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y * scale_f32, f3.x * scale_f32);
-            const uint32_t fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
-            tix::st_global_wt_u32(fp4_dst, fp4_word);
+            const uint32_t fp4_word = tix::cvt_rte_fp4x8_f32_packed(
+                f0.x * scale_f32, f0.y * scale_f32, f1.x * scale_f32, f1.y * scale_f32,
+                f2.x * scale_f32, f2.y * scale_f32, f3.x * scale_f32, f3.y * scale_f32);
+            tix::st_global_cs_u32(fp4_dst, fp4_word);
         };
 
         uint4 token_values[RegVectors];
@@ -2538,7 +2391,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_finish_device(Args a) {
             sum += __shfl_xor_sync(0xffffffff, sum, 2, 16);
             c = fmaf(c, __ppu_rcpf(sum), sink_eps);
 
-            __ppu_bfloat16 token_amax = DG_USHORT_AS_BF16(0);
+            uint32_t token_amax_u = 0u;
             auto consume = [&](int iter) {
                 if (iter > 0) {
                     sum = c + __shfl_xor_sync(0xffffffff, c, 1, 16);
@@ -2556,10 +2409,10 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_finish_device(Args a) {
                 const float4 w0 = *reinterpret_cast<const float4*>(fst.weight + (h ^ swz));
                 const float4 w1 = *reinterpret_cast<const float4*>(fst.weight + ((h + 4) ^ swz));
                 const auto* uv = reinterpret_cast<const __ppu_bfloat162*>(&input);
-                const float2 u0 = DG_BF1622FLOAT2(uv[0]);
-                const float2 u1 = DG_BF1622FLOAT2(uv[1]);
-                const float2 u2 = DG_BF1622FLOAT2(uv[2]);
-                const float2 u3 = DG_BF1622FLOAT2(uv[3]);
+                const float2 u0 = prefill_bf162_to_float2(uv[0]);
+                const float2 u1 = prefill_bf162_to_float2(uv[1]);
+                const float2 u2 = prefill_bf162_to_float2(uv[2]);
+                const float2 u3 = prefill_bf162_to_float2(uv[3]);
                 uint4 output;
                 auto* ov = reinterpret_cast<__ppu_bfloat162*>(&output);
                 ov[0] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u0.x, norm_inv), w0.x), __fmul_rn(__fmul_rn(u0.y, norm_inv), w0.y));
@@ -2568,12 +2421,12 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_finish_device(Args a) {
                 ov[3] = DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u3.x, norm_inv), w1.z), __fmul_rn(__fmul_rn(u3.y, norm_inv), w1.w));
                 if constexpr (StoreBF16) {
                     if (valid) {
-                        tix::st_global_wt_v4(y_row + iter * 256, output);
+                        tix::st_global_cs_v4(y_row + iter * 256, output);
                     }
                 }
-                const __ppu_bfloat16 local_amax = bf16x8_amax_bf16(output);
-                token_amax = __hmax(token_amax, local_amax);
-                const uint32_t biased_exp = mxfp4_biased_exp_from_amax(local_amax);
+                const uint32_t local_amax = bf16x8_amax_u16(output);
+                token_amax_u = max(token_amax_u, local_amax);
+                const uint32_t biased_exp = mxfp4_biased_exp_from_amax_u32(local_amax);
                 if ((lane & 3) == 0) {
                     sf_ptr[iter * 8] = static_cast<uint16_t>(biased_exp);
                 }
@@ -2617,10 +2470,10 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_finish_device(Args a) {
                 }
                 #pragma unroll
                 for (int shift = 1; shift < 32; shift <<= 1) {
-                    token_amax = __hmax(token_amax, bf16_shfl_xor(token_amax, shift));
+                    token_amax_u = max(token_amax_u, __shfl_xor_sync(0xffffffff, token_amax_u, shift));
                 }
                 float scale;
-                compute_token_fp8_scale(DG_BF162FLOAT(token_amax), scale, prev_inv);
+                compute_token_fp8_scale(DG_BF162FLOAT(DG_USHORT_AS_BF16(static_cast<uint16_t>(token_amax_u))), scale, prev_inv);
                 if (lane == 0) reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
                 prev_fp8_dst = y_fp8_base + int64_t(t) * H + h_lane;
                 prev_fp4_dst = y_fp4_base + int64_t(t) * (H / 2) + (h_lane >> 1);
@@ -3162,15 +3015,517 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_finish_device(Args a) {
 #endif
 }
 
-// Low-latency decode kernel for shifted Mega-mHC (H=5120, Iters=20, TileM=32 or 64, KWarps=5, S=32).
-// Reduces 5x32 K-slices in SMEM before a 64-bit monotonic phase barrier,
-// then runs fused Norm || Mix per 32-row group using disjoint named bar.sync.
+
+// Low-latency decode kernel for shifted Mega-mHC (H=5120, Iters=20):
+// - KWarps=5, S=32, TileM=16/32/48/64: in-CTA K-reduction, wbinv-free CG barrier,
+//   shared async weight[H], and fused Norm || Mix (SplitNormMix for TileM=16).
+// - KWarps=1, TileM=80/96: single-group 1x fn weight load with fused 1-token/CTA Norm || Mix.
+template<bool Stream, typename T>
+__device__ __forceinline__ void st_dec_out_v4(T* ptr, const uint4& val) {
+    if constexpr (Stream) tix::st_global_cs_v4(ptr, val);
+    else tix::st_global_wt_v4(ptr, val);
+}
+template<bool Stream, typename T>
+__device__ __forceinline__ void st_dec_out_v2(T* ptr, const uint2& val) {
+    if constexpr (Stream) tix::st_global_cs_v2(ptr, val);
+    else tix::st_global_wt_v2(ptr, val);
+}
+template<bool Stream, typename T>
+__device__ __forceinline__ void st_dec_out_u32(T* ptr, uint32_t val) {
+    if constexpr (Stream) tix::st_global_cs_u32(ptr, val);
+    else tix::st_global_wt_u32(ptr, val);
+}
+
 template<int H, int S, int TileM, int KWarps, bool TailRows=false,
          bool StoreBF16=true, bool StoreFP8=false, int SFBlockM=0, bool PerTokenFP8=true, bool StoreFP4=false>
 __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
-    static_assert(H == 5120 && S == 32 && (TileM == 32 || TileM == 64) && KWarps == 5,
-                  "ppu0015_mega_mhc_decode_device expects H=5120, S=32, TileM=32 or 64, KWarps=5");
+    static_assert(H == 5120 && ((S == 32 && KWarps == 5 &&
+                                 (TileM == 16 || TileM == 32 || TileM == 48 || TileM == 64)) ||
+                                (KWarps == 1 && S >= 80 && S <= 160 &&
+                                 (TileM == 80 || TileM == 96))),
+                  "ppu0015_mega_mhc_decode_device expects (S=32,KW=5,TM=16/32/48/64) or (KW=1,TM=80/96)");
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    if constexpr (KWarps == 1) {
+        // Single-group KWarps=1 compact-K path (TileM=80/96): 1 warp per 16 rows, 1x fn load, fused epilogue.
+        constexpr int Iters = 20;
+        constexpr int Warps = TileM / 16;
+        constexpr int Threads = Warps * 32;
+        constexpr int K = 32;
+        constexpr int TotalK = H / K; // 160
+        constexpr int BCubeStride = 24 * 32;
+        constexpr int ASwizzle = 1;
+        constexpr int PStride = 25;
+        constexpr int ResidualRows = 16;
+
+        constexpr bool Kw1Dbuf = (TotalK > S);
+        struct __align__(1024) Kw1Storage {
+            float weights[Kw1Dbuf ? 2 : 1][4][BCubeStride];    // 12 or 24 KB
+            __ppu_bfloat16 inputs[Warps][4][ResidualRows * K]; // Warps * 4,096 B
+        };
+        __shared__ __align__(1024) Kw1Storage storage;
+
+        const int tid = int(threadIdx.x);
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int tokens = a.tokens;
+        const int mb = int(blockIdx.x);
+        const int split = int(blockIdx.y);
+        const int64_t tokens_pad = int64_t((tokens + TileM - 1) / TileM) * TileM;
+        auto* padding = reinterpret_cast<__ppu_bfloat16*>(a.partials + tokens_pad * S * (PStride + 1));
+        const int k_off = (lane & 3) * 8;
+        auto& inputs = storage.inputs[warp];
+
+        constexpr int q = TotalK / S;
+        constexpr int r_rem = TotalK % S;
+        int begin_k, end_k;
+        if constexpr (r_rem == 0) {
+            begin_k = split * q;
+            end_k = begin_k + q;
+        } else {
+            if (split < r_rem) { begin_k = split * (q + 1); end_k = begin_k + q + 1; }
+            else { begin_k = r_rem * (q + 1) + (split - r_rem) * q; end_k = begin_k + q; }
+        }
+        const int kt = end_k - begin_k;
+
+        auto load_b_quad = [&](float* dest, int k_col) { primitives::tc02::aiu_load_fn_quad_f32<H>(dest, a.fn, k_col); };
+        auto load_res_quad = [&](int k_col) { primitives::tc02::aiu_load_res_quad_bf16<H, ResidualRows, K, ASwizzle>(inputs[0], a.residual, tokens, k_col, mb * TileM + warp * ResidualRows); };
+
+        if (lane == 0) load_res_quad(begin_k * K);
+        cute::cp_async_fence();
+        if (tid == 32) load_b_quad(storage.weights[0][0], begin_k * K);
+        if (warp == 1) cute::cp_async_fence();
+
+        float4 res_pre[2], res_post[2], res_comb[2][4];
+        __ppu_bfloat16* res_row_base[2];
+        __ppu_bfloat16* y_row_base[2];
+        const __ppu_bfloat16* x_row_base[2];
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int row = warp * 16 + part * 8 + (lane >> 2);
+            const int t = mb * TileM + row;
+            if (!TailRows || t < tokens) {
+                res_pre[part] = *reinterpret_cast<const float4*>(a.pre + t * 4);
+                res_post[part] = *reinterpret_cast<const float4*>(a.post + t * 4);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    res_comb[part][j] = *reinterpret_cast<const float4*>(a.comb + t * 16 + j * 4);
+                res_row_base[part] = a.new_residual + int64_t(t) * (4 * H);
+                y_row_base[part] = a.y + int64_t(t) * H;
+                x_row_base[part] = a.x + int64_t(t) * H;
+            } else {
+                res_pre[part] = make_float4(0, 0, 0, 0);
+                res_post[part] = make_float4(0, 0, 0, 0);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) res_comb[part][j] = make_float4(0, 0, 0, 0);
+                res_row_base[part] = padding + int64_t(t - tokens) * (5 * H);
+                y_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
+                x_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
+            }
+        }
+
+        float acc[12] = {}, sq[2] = {}, usq[2] = {};
+        uint4 x_preload[2];
+        auto load_x = [&](int k_col) {
+            #pragma unroll
+            for (int xp = 0; xp < 2; ++xp) {
+                const int row = warp * 16 + xp * 8 + (lane >> 2);
+                const int t = mb * TileM + row;
+                x_preload[xp] = (!TailRows || t < tokens)
+                    ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_col + k_off)
+                    : make_uint4(0, 0, 0, 0);
+            }
+        };
+        load_x(begin_k * K);
+
+        #pragma unroll 1
+        for (int ki = 0; ki < kt; ++ki) {
+            const int k_base = (begin_k + ki) * K;
+            if (warp == 1) cute::cp_async_wait<1>();
+            else cute::cp_async_wait<0>();
+            __syncwarp();
+
+            uint4 delayed_u;
+            #pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int row = warp * 16 + part * 8 + (lane >> 2);
+                const int off = (row % ResidualRows) * K + (k_off ^ (((row >> 1) & 3) * 8));
+                const uint4 x_cur = x_preload[part];
+                const float* pre_f = reinterpret_cast<const float*>(&res_pre[part]);
+                const float* post_f = reinterpret_cast<const float*>(&res_post[part]);
+                const float* comb_f = reinterpret_cast<const float*>(res_comb[part]);
+
+                uint4 old_v[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    old_v[j] = *reinterpret_cast<const uint4*>(inputs[j] + off);
+
+                uint4 packed_r[4];
+                #pragma unroll
+                for (int z = 0; z < 8; z += 2) {
+                    float old[5][2];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&old_v[j])[z >> 1]);
+                        old[j][0] = f2.x; old[j][1] = f2.y;
+                    }
+                    {
+                        const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&x_cur)[z >> 1]);
+                        old[4][0] = f2.x; old[4][1] = f2.y;
+                    }
+                    #pragma unroll
+                    for (int route = 0; route < 4; ++route) {
+                        const float post = post_f[route];
+                        float v0 = old[4][0] * post, v1 = old[4][1] * post;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float c = comb_f[j * 4 + route];
+                            v0 = fmaf(old[j][0], c, v0);
+                            v1 = fmaf(old[j][1], c, v1);
+                        }
+                        reinterpret_cast<__ppu_bfloat162*>(&packed_r[route])[z >> 1] = DG_FLOATS2BF162_RN(v0, v1);
+                    }
+                }
+
+                __ppu_bfloat16* res_out = res_row_base[part] + k_base + k_off;
+                float u[8] = {};
+                #pragma unroll
+                for (int route = 0; route < 4; ++route) {
+                    const float pre = pre_f[route];
+                    #pragma unroll
+                    for (int z = 0; z < 8; z += 2) {
+                        const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_r[route])[z >> 1]);
+                        sq[part] = fmaf(v.x, v.x, sq[part]);
+                        sq[part] = fmaf(v.y, v.y, sq[part]);
+                        u[z] = fmaf(v.x, pre, u[z]);
+                        u[z + 1] = fmaf(v.y, pre, u[z + 1]);
+                    }
+                    const uint4 v = packed_r[route];
+                    const uint4 matrix_packed = make_uint4(
+                        __byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632),
+                        __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632));
+                    cutlass::arch::shared_store<16>(
+                        static_cast<uint32_t>(__cvta_generic_to_shared(inputs[route] + off)),
+                        &matrix_packed);
+                    tix::st_global_wt_v4(res_out + route * H, v);
+                }
+
+                uint4 packed_u;
+                #pragma unroll
+                for (int z = 0; z < 8; z += 2)
+                    reinterpret_cast<__ppu_bfloat162*>(&packed_u)[z >> 1] = DG_FLOATS2BF162_RN(u[z], u[z + 1]);
+                if (part == 1) {
+                    delayed_u = packed_u;
+                } else {
+                    #pragma unroll
+                    for (int z = 0; z < 8; z += 2) {
+                        const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_u)[z >> 1]);
+                        usq[0] = fmaf(v.x, v.x, usq[0]);
+                        usq[0] = fmaf(v.y, v.y, usq[0]);
+                    }
+                    *reinterpret_cast<uint4*>(y_row_base[0] + k_base + k_off) = packed_u;
+                }
+            }
+
+            if (warp == 1) cute::cp_async_wait<0>();
+            __syncthreads();
+
+            uint32_t next_route_a[8];
+            const int wbuf = Kw1Dbuf ? (ki & 1) : 0;
+            #pragma unroll
+            for (int route = 0; route < 4; ++route) {
+                uint32_t b_packet[2][12];
+                #pragma unroll
+                for (int packet = 0; packet < 2; ++packet)
+                    manual_lifetime_load_n24<BCubeStride>(b_packet[packet], storage.weights[wbuf][route], packet * 2);
+
+                if (route == 0 && ki + 1 < kt) load_x((begin_k + ki + 1) * K);
+
+                if constexpr (!Kw1Dbuf) {
+                    if (route == 3 && ki + 1 < kt) {
+                        __syncthreads();
+                        if (tid == 32) load_b_quad(storage.weights[0][0], (begin_k + ki + 1) * K);
+                        if (warp == 1) cute::cp_async_fence();
+                    }
+                }
+
+                float r[16];
+                if (route < 3) {
+                    #pragma unroll
+                    for (int packet = 0; packet < 2; ++packet) {
+                        uint32_t packed[4];
+                        cute::PPU0015_TSM_LD_SWZL<float, 64, K / 2, false, false, 1>::copy(
+                            packed, inputs[route], packet * 8, 0);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int i = packet * 8 + (j >> 1) * 4 + (j & 1);
+                            r[i] = __uint_as_float(packed[j] << 16);
+                            r[i + 2] = __uint_as_float(packed[j] & 0xffff0000u);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int packet = 0; packet < 2; ++packet) {
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int i = packet * 8 + (j >> 1) * 4 + (j & 1);
+                            r[i] = __uint_as_float(next_route_a[packet * 4 + j] << 16);
+                            r[i + 2] = __uint_as_float(next_route_a[packet * 4 + j] & 0xffff0000u);
+                        }
+                    }
+                }
+
+                if (route == 2) {
+                    #pragma unroll
+                    for (int packet = 0; packet < 2; ++packet)
+                        cute::PPU0015_TSM_LD_SWZL<float, 64, K / 2, false, false, 1>::copy(
+                            next_route_a + packet * 4, inputs[3], packet * 8, 0);
+                    if (ki + 1 < kt) {
+                        __syncwarp();
+                        if (lane == 0) load_res_quad((begin_k + ki + 1) * K);
+                        cute::cp_async_fence();
+                        if constexpr (Kw1Dbuf) {
+                            if (tid == 32) load_b_quad(storage.weights[(ki + 1) & 1][0], (begin_k + ki + 1) * K);
+                            if (warp == 1) cute::cp_async_fence();
+                        }
+                    }
+                }
+
+                #pragma unroll
+                for (int packet = 0; packet < 2; ++packet)
+                    manual_lifetime_drain_n24(acc, reinterpret_cast<const uint32_t*>(r + packet * 8), b_packet[packet]);
+
+                if (route == 2) {
+                    #pragma unroll
+                    for (int z = 0; z < 8; z += 2) {
+                        const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&delayed_u)[z >> 1]);
+                        usq[1] = fmaf(v.x, v.x, usq[1]);
+                        usq[1] = fmaf(v.y, v.y, usq[1]);
+                    }
+                    *reinterpret_cast<uint4*>(y_row_base[1] + k_base + k_off) = delayed_u;
+                }
+            }
+        }
+
+        // Write coalesced [mb][split][TileM][25] partials and contiguous [t][S] usq partials
+        float* p = a.partials + (int64_t(mb) * S + split) * TileM * PStride;
+        float* p_usq = a.partials + tokens_pad * S * PStride;
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            const int row = warp * 16 + (i & 1) * 8 + (lane >> 2);
+            const int c = (i >> 1) * 8 + (lane & 3) * 2;
+            p[row * PStride + c] = acc[i * 2];
+            p[row * PStride + c + 1] = acc[i * 2 + 1];
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            float ss = sq[i], uu = usq[i];
+            #pragma unroll
+            for (int d = 2; d >= 1; d >>= 1) {
+                ss += __shfl_xor_sync(0xffffffff, ss, d);
+                uu += __shfl_xor_sync(0xffffffff, uu, d);
+            }
+            if ((lane & 3) == 0) {
+                const int row = warp * 16 + i * 8 + (lane >> 2);
+                const int t = mb * TileM + row;
+                p[row * PStride + 24] = ss;
+                if (!TailRows || t < tokens) p_usq[int64_t(t) * S + split] = uu;
+            }
+        }
+
+        const uint64_t phase_target = phase_barrier_arrive_u64<S>(a.counters, tid, mb);
+
+        // Fused 1-token/CTA epilogue: TileM=80 (4 Norm + 1 Mix), TileM=96 (5 Norm + 1 Mix).
+        if constexpr (S >= TileM) {
+            const int t = mb * TileM + split;
+            if (split >= TileM) return;
+            if constexpr (TailRows) { if (t >= tokens) return; }
+
+            constexpr int NormWarps = (Warps >= 6) ? 5 : 4; // 4 for TM80 (5 packs), 5 for TM96 (4 packs)
+            constexpr int NormThreads = NormWarps * 32;
+            constexpr int PackStride = NormThreads * 8;
+            constexpr int Packs = H / PackStride;
+            struct __align__(1024) Fused1TokStorage {
+                __ppu_bfloat16 weight[H];
+                uint4 buf[Packs][NormThreads];
+                float warp_sum[NormWarps];
+                uint32_t warp_amax[NormWarps];
+                uint32_t fp4_sf[H / 128];
+            };
+            static_assert(sizeof(Fused1TokStorage) <= sizeof(Kw1Storage), "Fused1TokStorage overflow");
+            auto& fst = *reinterpret_cast<Fused1TokStorage*>(&storage);
+
+            const bool is_norm = (warp < NormWarps);
+            if (tid == 0) primitives::tc02::aiu_copy_row_bf16<H>(fst.weight, a.weight);
+            if (is_norm) cute::cp_async_fence();
+
+            phase_barrier_wait_u64(a.counters, tid, mb, phase_target);
+
+            if (is_norm) {
+                auto* y_row = a.y + int64_t(t) * H;
+                #pragma unroll
+                for (int pack = 0; pack < 2; ++pack)
+                    primitives::cp_async_16(&fst.buf[pack][tid], y_row + pack * PackStride + tid * 8, true);
+                cute::cp_async_fence();
+                #pragma unroll
+                for (int pack = 2; pack < Packs; ++pack)
+                    primitives::cp_async_16(&fst.buf[pack][tid], y_row + pack * PackStride + tid * 8, true);
+                cute::cp_async_fence();
+
+                const float* usq_ptr = a.partials + tokens_pad * S * PStride + int64_t(t) * S;
+                float usq_local = 0.f;
+                if constexpr (S % 4 == 0 && S <= 128) {
+                    if (tid < S / 4) {
+                        const float4 v4 = *reinterpret_cast<const float4*>(usq_ptr + tid * 4);
+                        usq_local = (v4.x + v4.y) + (v4.z + v4.w);
+                    }
+                    #pragma unroll
+                    for (int shift = 16; shift >= 1; shift >>= 1)
+                        usq_local += __shfl_xor_sync(0xffffffff, usq_local, shift);
+                    if (tid == 0) fst.warp_sum[0] = usq_local;
+                } else {
+                    #pragma unroll
+                    for (int s = tid; s < S; s += NormThreads) usq_local += usq_ptr[s];
+                    #pragma unroll
+                    for (int shift = 16; shift >= 1; shift >>= 1)
+                        usq_local += __shfl_xor_sync(0xffffffff, usq_local, shift);
+                    if (lane == 0) fst.warp_sum[warp] = usq_local;
+                }
+                cute::cp_async_wait<1>();
+                asm volatile("ppu.bar.sync 1, %0;" :: "r"(NormThreads) : "memory");
+
+                float usq_tot = fst.warp_sum[0];
+                if constexpr (!(S % 4 == 0 && S <= 128)) {
+                    #pragma unroll
+                    for (int w = 1; w < NormWarps; ++w) usq_tot += fst.warp_sum[w];
+                }
+                float inverse = rsqrtf(fmaf(usq_tot, 1.f / float(H), a.norm_eps));
+                asm volatile("" : "+f"(inverse));
+                const float norm_scale = a.norm_scale;
+                uint32_t token_amax = 0;
+                uint32_t sf_reg = 0;
+                const int lane_pair = lane >> 1;
+                const int sf_src_lane = (lane & 1) << 4;
+                uint4 norm_out[Packs];
+                #pragma unroll
+                for (int pack = 0; pack < Packs; ++pack) {
+                    if (pack == 2) cute::cp_async_wait<0>();
+                    const int h = pack * PackStride + tid * 8;
+                    const uint4 u_vec = fst.buf[pack][tid];
+                    const uint4 w_vec = *reinterpret_cast<const uint4*>(fst.weight + h);
+                    const auto* uv = reinterpret_cast<const __ppu_bfloat162*>(&u_vec);
+                    const auto* wv = reinterpret_cast<const __ppu_bfloat162*>(&w_vec);
+                    uint4 output;
+                    #pragma unroll
+                    for (int z = 0; z < 4; ++z) {
+                        const float2 u = DG_BF1622FLOAT2(uv[z]);
+                        const float2 w = DG_BF1622FLOAT2(wv[z]);
+                        reinterpret_cast<__ppu_bfloat162*>(&output)[z] =
+                            DG_FLOATS2BF162_RN(__fmul_rn(__fmul_rn(u.x, inverse), __fmul_rn(w.x, norm_scale)),
+                                                  __fmul_rn(__fmul_rn(u.y, inverse), __fmul_rn(w.y, norm_scale)));
+                    }
+                    const uint32_t local_amax = bf16x8_amax_u16(output);
+                    if constexpr (StoreFP4) {
+                        uint32_t fp4_word, sf_word;
+                        quantize_mxfp4_word(output, local_amax, fp4_word, sf_word);
+                        if constexpr (StoreBF16) tix::st_global_wt_v4(y_row + h, output);
+                        tix::st_global_wt_u32(a.y_fp4 + int64_t(t) * (H / 2) + (h >> 1), fp4_word);
+                        const uint32_t sf_src = __shfl_sync(0xffffffff, sf_word, sf_src_lane);
+                        sf_reg = (lane_pair == pack) ? sf_src : sf_reg;
+                    } else {
+                        if constexpr (StoreBF16) tix::st_global_wt_v4(y_row + h, output);
+                    }
+                    token_amax = max(token_amax, local_amax);
+                    norm_out[pack] = output;
+                }
+                if constexpr (StoreFP4) {
+                    if (lane < 2 * Packs) fst.fp4_sf[(lane >> 1) * (NormWarps * 2) + warp * 2 + (lane & 1)] = sf_reg;
+                }
+                #pragma unroll
+                for (int shift = 1; shift < 32; shift <<= 1)
+                    token_amax = max(token_amax, __shfl_xor_sync(0xffffffff, token_amax, shift));
+                if (lane == 0) fst.warp_amax[warp] = token_amax;
+                asm volatile("ppu.bar.sync 2, %0;" :: "r"(NormThreads) : "memory");
+                if constexpr (StoreFP4) {
+                    if (tid < 40) tix::st_global_cs_u32(a.y_fp4_sf + int64_t(t) * (H / 128) + tid, fst.fp4_sf[tid]);
+                }
+                uint32_t amax = max(max(fst.warp_amax[0], fst.warp_amax[1]), max(fst.warp_amax[2], fst.warp_amax[3]));
+                if constexpr (NormWarps == 5) amax = max(amax, fst.warp_amax[4]);
+                float scale, fp8_inv;
+                compute_token_fp8_scale(DG_BF162FLOAT(DG_USHORT_AS_BF16(amax)), scale, fp8_inv);
+                if (tid == 0) reinterpret_cast<float*>(a.primary_sf)[int64_t(t) * a.sf_stride_token] = scale;
+                uint8_t* dst = a.y_fp8 + int64_t(t) * H + tid * 8;
+                #pragma unroll
+                for (int pack = 0; pack < Packs; ++pack) {
+                    const uint4 in = norm_out[pack];
+                    const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&in);
+                    uint2 packed;
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const float2 lo = DG_BF1622FLOAT2(pairs[i * 2]);
+                        const float2 hi = DG_BF1622FLOAT2(pairs[i * 2 + 1]);
+                        reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
+                            make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
+                    }
+                    tix::st_global_wt_v2(dst + pack * PackStride, packed);
+                }
+            } else {
+                const float* pt = a.partials + (int64_t(mb) * S * TileM + split) * PStride;
+                float mix_v = 0.f;
+                constexpr int Chunk = 16;
+                float cur[Chunk];
+                #pragma unroll
+                for (int j = 0; j < Chunk; ++j)
+                    if (lane < 25 && j < S) cur[j] = pt[j * TileM * PStride + lane];
+                #pragma unroll
+                for (int base = 0; base < S; base += Chunk) {
+                    float nxt[Chunk];
+                    if (base + Chunk < S) {
+                        #pragma unroll
+                        for (int j = 0; j < Chunk; ++j)
+                            if (lane < 25 && base + Chunk + j < S) nxt[j] = pt[(base + Chunk + j) * TileM * PStride + lane];
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < Chunk; ++j)
+                        if (lane < 25 && base + j < S) mix_v += cur[j];
+                    if (base + Chunk < S) {
+                        #pragma unroll
+                        for (int j = 0; j < Chunk; ++j) cur[j] = nxt[j];
+                    }
+                }
+                const float sq_tot = __shfl_sync(0xffffffff, mix_v, 24);
+                const float scale = rsqrtf(fmaf(sq_tot, 1.f / float(4 * H), a.hc_eps));
+                float c = fmaf(__shfl_sync(0xffffffff, mix_v, lane < 16 ? lane + 8 : 0) * scale,
+                               a.scales[2], a.bases[lane < 16 ? lane + 8 : 0]);
+                if (lane < 8) {
+                    const float val = fmaf(mix_v * scale, a.scales[lane >= 4], a.bases[lane]);
+                    const float sig = __ppu_sgmdf(val);
+                    if (lane < 4) a.new_pre[int64_t(t) * 4 + lane] = sig + a.pre_eps;
+                    else a.new_post[int64_t(t) * 4 + lane - 4] = sig * a.post_scale;
+                }
+                float mx = fmaxf(c, __shfl_xor_sync(0xffffffff, c, 1));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+                c = expf(c - mx);
+                float sum = c + __shfl_xor_sync(0xffffffff, c, 1);
+                sum += __shfl_xor_sync(0xffffffff, sum, 2);
+                c = fmaf(c, __ppu_rcpf(sum), a.sink_eps);
+                sum = c + __shfl_xor_sync(0xffffffff, c, 4);
+                sum += __shfl_xor_sync(0xffffffff, sum, 8);
+                c = c * __ppu_rcpf(sum + a.sink_eps);
+                #pragma unroll
+                for (int iter = 1; iter < Iters; ++iter) {
+                    sum = c + __shfl_xor_sync(0xffffffff, c, 1);
+                    sum += __shfl_xor_sync(0xffffffff, sum, 2);
+                    c = c * __ppu_rcpf(sum + a.sink_eps);
+                    sum = c + __shfl_xor_sync(0xffffffff, c, 4);
+                    sum += __shfl_xor_sync(0xffffffff, sum, 8);
+                    c = c * __ppu_rcpf(sum + a.sink_eps);
+                }
+                if (lane < 16) a.new_comb[t * 16 + lane] = c;
+            }
+            return;
+        }
+        return;
+    } else {
     constexpr int Iters = 20;
     constexpr int MWarps = TileM / 16;
     constexpr int Warps = MWarps * KWarps;
@@ -3182,17 +3537,20 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
     constexpr int DecPStride = 32;
     constexpr int DecRowStride = S * DecPStride;
 
-    constexpr bool LoadAllRoutes = StoreFP8 && PerTokenFP8;
+    constexpr bool LoadAllRoutes = (StoreFP8 && PerTokenFP8) || (TileM == 16);
     constexpr int WeightStages = LoadAllRoutes ? 4 : 2;
-    constexpr int InputRows = 32;
+    constexpr int InputRows = (TileM == 32 || TileM == 64) ? 32 : 16;
     constexpr int ReadWarps = InputRows / 16;
     struct __align__(1024) DecodeStorage {
         float weights[KWarps][WeightStages][BCubeStride];
         __ppu_bfloat16 inputs[KWarps][TileM / InputRows][4][InputRows * KSub];
     };
-    static_assert(sizeof(float) * KWarps * TileM * 26 <= sizeof(DecodeStorage),
-                  "DecodeStorage must cover KWarps partial reduction");
+    constexpr int KwRedCols = 40;  // padded row stride: conflict-free K-warp reduction stores/loads
     __shared__ __align__(1024) DecodeStorage storage;
+    // Dedicated K-warp reduction buffer (51,200 B; total static SMEM 194,560 <= 262,144 B) so
+    // each warp can write its partials as soon as its route loop finishes, without waiting
+    // for the other warps to finish reading storage.
+    __shared__ __align__(1024) float kw_red[KWarps][TileM][KwRedCols];
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -3202,7 +3560,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
     const int tokens = a.tokens;
     const int mb = int(blockIdx.x);
     const int split = int(blockIdx.y);
-    const int64_t tokens_pad = int64_t((tokens + 63) / 64) * 64;
+    const int64_t tokens_pad = int64_t((tokens + TileM - 1) / TileM) * TileM;
     auto* padding = reinterpret_cast<__ppu_bfloat16*>(a.partials + tokens_pad * S * (DecPStride + 1));
 
     auto load_b = [&](float* dest, int k_col) {
@@ -3222,17 +3580,12 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
     const int row_group = TileM == InputRows ? 0 : mw / ReadWarps;
     auto& inputs = storage.inputs[kw][row_group];
     if ((TileM == InputRows ? mw == 0 : mw % ReadWarps == 0) && lane == 0) {
-        asm volatile(
-            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b16"
-            "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
-            :: "r"((void*)inputs[0]), "l"(a.residual),
-            "r"(H), "r"(tokens), "r"(4), "r"(KSub), "r"(InputRows), "r"(4),
-            "l"((uint64_t)(4 * H * 2)), "l"((uint64_t)(H * 2)),
-            "r"(k_base), "r"(mb * TileM + row_group * InputRows), "r"(0), "r"(ASwizzle));
+        primitives::tc02::aiu_load_res_quad_bf16<H, InputRows, KSub, ASwizzle>(
+            inputs[0], a.residual, tokens, k_base, mb * TileM + row_group * InputRows);
     }
     cute::cp_async_fence();
     if (mw == 0 && lane == 0) load_b(storage.weights[kw][0], k_base);
-    if (!LoadAllRoutes && mw == 1 && lane == 0) load_b(storage.weights[kw][1], H + k_base);
+    if (!LoadAllRoutes && (MWarps == 1 ? mw == 0 : mw == 1) && lane == 0) load_b(storage.weights[kw][1], H + k_base);
     cute::cp_async_fence();
 
     float4 res_pre[2], res_post[2], res_comb[2][4];
@@ -3264,10 +3617,10 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
     }
 
     auto kw_sync = [&]() __attribute__((always_inline)) {
-        if constexpr (TileM == InputRows)
-            asm volatile("ppu.bar.sync %0, 64;" :: "r"(kw + 1) : "memory");
-        else
-            asm volatile("ppu.bar.sync %0, 128;" :: "r"(kw + 1) : "memory");
+        if constexpr (TileM == 32) asm volatile("ppu.bar.sync %0, 64;" :: "r"(kw + 1) : "memory");
+        else if constexpr (TileM == 48) asm volatile("ppu.bar.sync %0, 96;" :: "r"(kw + 1) : "memory");
+        else if constexpr (TileM == 64) asm volatile("ppu.bar.sync %0, 128;" :: "r"(kw + 1) : "memory");
+        else __syncwarp();
     };
 
     // Issue coalesced direct loads of a.x before waiting on residual AIU.
@@ -3285,6 +3638,10 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
         if (mw == 0) cute::cp_async_wait<1>();
         else if (mw % ReadWarps == 0) cute::cp_async_wait<0>();
         asm volatile("ppu.bar.sync %0, 64;" :: "r"(6 + 2 * kw + row_group) : "memory");
+    } else if constexpr (InputRows == 16) {
+        if (mw == 0) cute::cp_async_wait<1>();
+        else cute::cp_async_wait<0>();
+        __syncwarp();
     } else {
         if (mw == 0) cute::cp_async_wait<1>();
         kw_sync();
@@ -3306,7 +3663,6 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
         #pragma unroll
         for (int j = 0; j < 4; ++j)
             old_v[j] = *reinterpret_cast<const uint4*>(inputs[j] + off);
-        asm volatile("" ::: "memory");
 
         uint4 packed_r[4];
         #pragma unroll
@@ -3355,7 +3711,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
             cutlass::arch::shared_store<16>(
                 static_cast<uint32_t>(__cvta_generic_to_shared(inputs[route] + off)),
                 &matrix_packed);
-            tix::st_global_wt_v4(res_out + route * H, v);
+            st_dec_out_v4<!(TileM == 16 && TailRows)>(res_out + route * H, v);
         }
 
         uint4 packed_u;
@@ -3371,7 +3727,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
                 usq[0] = fmaf(v.x, v.x, usq[0]);
                 usq[0] = fmaf(v.y, v.y, usq[0]);
             }
-            *reinterpret_cast<uint4*>(y_row_base[0] + k_base + k_off) = packed_u;
+            tix::st_global_cg_v4(y_row_base[0] + k_base + k_off, packed_u);
         }
     }
     cute::cp_async_wait<0>();
@@ -3444,15 +3800,13 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
                 usq[1] = fmaf(v.x, v.x, usq[1]);
                 usq[1] = fmaf(v.y, v.y, usq[1]);
             }
-            *reinterpret_cast<uint4*>(y_row_base[1] + k_base + k_off) = delayed_u;
+            tix::st_global_cg_v4(y_row_base[1] + k_base + k_off, delayed_u);
         }
     }
 
     // Reduce the 5 K-warps in SMEM, then write 128B-aligned [t][split][32] Mix and [t][split] Norm partials.
     float* p = a.partials + (int64_t(mb) * TileM * S + split) * DecPStride;
     float* p_usq = a.partials + tokens_pad * S * DecPStride;
-    __syncthreads();
-    auto* kw_red = reinterpret_cast<float(*)[TileM][26]>(&storage);
     #pragma unroll
     for (int i = 0; i < 6; ++i) {
         const int row = mw * 16 + (i & 1) * 8 + (lane >> 2);
@@ -3475,88 +3829,100 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
         }
     }
     __syncthreads();
-    constexpr int PairsPerRow = 13;
-    for (int idx = tid; idx < TileM * PairsPerRow; idx += Threads) {
-        const int row = idx / PairsPerRow;
-        const int col = 2 * (idx % PairsPerRow);
-        float2 sum = *reinterpret_cast<const float2*>(&kw_red[0][row][col]);
-        #pragma unroll
-        for (int k_i = 1; k_i < KWarps; ++k_i) {
-            const auto value = *reinterpret_cast<const float2*>(&kw_red[k_i][row][col]);
-            sum.x += value.x;
-            sum.y += value.y;
-        }
-        if (col < 24) {
-            *reinterpret_cast<float2*>(p + row * DecRowStride + col) = sum;
-        } else {
-            p[row * DecRowStride + 24] = sum.x;
-            const int t = mb * TileM + row;
-            if (!TailRows || t < tokens) p_usq[int64_t(t) * S + split] = sum.y;
+    for (int idx = tid; idx < TileM * 8; idx += Threads) {
+        const int row = idx >> 3;
+        const int c_slot = idx & 7;
+        if (c_slot < 7) {
+            const int col = c_slot << 2;
+            uint4 raw[KWarps];
+            #pragma unroll
+            for (int k_i = 0; k_i < KWarps; ++k_i)
+                cutlass::arch::shared_load<16>(&raw[k_i], static_cast<uint32_t>(__cvta_generic_to_shared(&kw_red[k_i][row][col])));
+            float4 sum = *reinterpret_cast<const float4*>(&raw[0]);
+            #pragma unroll
+            for (int k_i = 1; k_i < KWarps; ++k_i) {
+                const float4 val = *reinterpret_cast<const float4*>(&raw[k_i]);
+                sum.x += val.x;
+                sum.y += val.y;
+                sum.z += val.z;
+                sum.w += val.w;
+            }
+            if (c_slot < 6) {
+                tix::st_global_cg_v4(p + row * DecRowStride + col, *reinterpret_cast<const uint4*>(&sum));
+            } else {
+                __stcg(p + row * DecRowStride + 24, sum.x);
+                const int t = mb * TileM + row;
+                if (!TailRows || t < tokens) __stcg(p_usq + int64_t(t) * S + split, sum.y);
+            }
         }
     }
 
-    const uint64_t phase_target = phase_barrier_arrive_u64<S>(a.counters, tid, mb);
+    const uint64_t phase_target = phase_barrier_arrive_cg_u64<S>(a.counters, tid, mb);
 
-    // Each 32-row group finishes one token with disjoint named barriers.
-    constexpr int FinishGroups = TileM / 32;
-    constexpr int FinishWarps = Warps / FinishGroups;
-    const int finish_group = FinishGroups == 1 ? 0 : warp / FinishWarps;
-    const int row_in_tile = finish_group * S + split;
+    // Shared weight[H] across FinishGroups; for TileM==16 (5 warps), splits 0..15 do Norm and 16..31 do Mix!
+    constexpr bool SplitNormMix = (TileM == 16);
+    constexpr int FinishGroups = (TileM + 31) / 32; // 1(TM16/32), 2(TM48/64), 3(TM80/96)
+    constexpr int FinishWarps = (TileM == 48) ? 7 : (Warps / FinishGroups);
+    const int finish_group = FinishGroups == 1 ? 0 : min(FinishGroups - 1, warp / FinishWarps);
+    const int row_in_tile = SplitNormMix ? (split & 15) : (finish_group * S + split);
     constexpr int NormWarps = StoreFP8 && PerTokenFP8 ? 5 : 4;
     constexpr int NormThreads = NormWarps * 32;
-    constexpr int MixWarps = 4;
+    constexpr int MixWarps = (TileM == 48) ? 2 : 4;
     constexpr int PackStride = NormThreads * 8;
     static_assert(H % PackStride == 0, "H must be divisible by PackStride");
     constexpr int Packs = H / PackStride;
-    struct __align__(1024) FusedFinishStorage {
-        __ppu_bfloat16 weight[H];       // 10,240 B
+    struct __align__(1024) GroupFinishBuf {
         uint4 buf[Packs][NormThreads];  // 10,240 B
         float warp_sum;
         uint32_t warp_amax[NormWarps];
-        uint32_t fp4_sf[H / 128];       //    160 B (coalesced MXFP4 scale writeback)
+        uint32_t fp4_sf[H / 128];       //    160 B
         float mix_smem[MixWarps][32];
     };
-    static_assert(FinishGroups * sizeof(FusedFinishStorage) <= sizeof(DecodeStorage),
-                  "FusedFinishStorage exceeds DecodeStorage");
-    auto& fst = reinterpret_cast<FusedFinishStorage*>(&storage)[finish_group];
+    struct __align__(1024) SharedFinishStorage {
+        __ppu_bfloat16 weight[H];       // 10,240 B (loaded ONCE and shared across ALL FinishGroups!)
+        GroupFinishBuf grp[FinishGroups];
+    };
+    static_assert(sizeof(SharedFinishStorage) <= sizeof(DecodeStorage),
+                  "SharedFinishStorage exceeds DecodeStorage");
+    auto& sfs = *reinterpret_cast<SharedFinishStorage*>(&storage);
+    auto& fst = sfs.grp[finish_group];
 
-    const int finish_warp = FinishGroups == 1 ? warp : warp % FinishWarps;
+    const int finish_warp = FinishGroups == 1 ? warp : ((warp < FinishGroups * FinishWarps) ? (warp % FinishWarps) : FinishWarps);
     const int finish_tid = FinishGroups == 1 ? tid : finish_warp * 32 + lane;
-    const bool is_norm = (finish_warp < NormWarps);
-    const bool is_mix = (finish_warp >= NormWarps && finish_warp < NormWarps + MixWarps);
-    if (is_norm) {
-        for (int pos = finish_tid * 8; pos < H; pos += PackStride)
-            primitives::cp_async_16(fst.weight + pos, a.weight + pos, true);
-        cute::cp_async_fence();
+    const bool is_norm = SplitNormMix ? (split < 16 && finish_warp < NormWarps) : (finish_warp < NormWarps);
+    const bool is_mix  = SplitNormMix ? (split >= 16 && finish_warp < MixWarps)
+                                      : (finish_warp >= NormWarps && finish_warp < NormWarps + MixWarps);
+    // Load shared weight[H] collaboratively across ALL threads OVERLAPPED with barrier wait!
+    if (!SplitNormMix || split < 16) {
+        for (int pos = tid * 8; pos < H; pos += Threads * 8)
+            primitives::cp_async_16(sfs.weight + pos, a.weight + pos, true);
     }
-
-    phase_barrier_wait_u64(a.counters, tid, mb, phase_target);
+    cute::cp_async_fence();
+    phase_barrier_wait_cg_async_u64(a.counters, tid, mb, phase_target);
 
     if (is_norm) {
+        if constexpr (TileM % 32 != 0) { if (row_in_tile >= TileM) return; }
         const int norm_t = mb * TileM + row_in_tile;
         const bool norm_valid = !TailRows || norm_t < tokens;
+        if constexpr (TailRows) { if (!norm_valid) return; }
         const int safe_t = norm_valid ? norm_t : (tokens - 1);
         auto* norm_y_row = a.y + int64_t(safe_t) * H;
-        #pragma unroll
-        for (int pack = 0; pack < 2; ++pack)
-            primitives::cp_async_16(&fst.buf[pack][finish_tid], norm_y_row + pack * PackStride + finish_tid * 8, norm_valid);
-        cute::cp_async_fence();
-        #pragma unroll
-        for (int pack = 2; pack < Packs; ++pack)
-            primitives::cp_async_16(&fst.buf[pack][finish_tid], norm_y_row + pack * PackStride + finish_tid * 8, norm_valid);
+        if (finish_warp == 0 && lane == 0) {
+            primitives::tc02::aiu_copy_row_bf16<H>(&fst.buf[0][0], norm_y_row);
+        }
         cute::cp_async_fence();
 
         float usq_local = 0.f;
         if (finish_tid < S / 4) {
-            const float4 v4 = *reinterpret_cast<const float4*>(
-                const_cast<const float*>(p_usq + int64_t(safe_t) * S + finish_tid * 4));
-            usq_local = (v4.x + v4.y) + (v4.z + v4.w);
+            const float* up = p_usq + int64_t(safe_t) * S + finish_tid * 4;
+            usq_local = (__ldcg(up) + __ldcg(up + 1)) + (__ldcg(up + 2) + __ldcg(up + 3));
         }
         #pragma unroll
         for (int shift = (S / 4) / 2; shift >= 1; shift >>= 1)
             usq_local += __shfl_xor_sync(0xffffffff, usq_local, shift);
         if (finish_tid == 0) fst.warp_sum = usq_local;
-        cute::cp_async_wait<1>();
+        cute::cp_async_wait<0>();
+        asm volatile("" ::: "memory");
         if constexpr (FinishGroups == 1) asm volatile("ppu.bar.sync 1, %0;" :: "r"(NormThreads) : "memory");
         else asm volatile("ppu.bar.sync %0, %1;" :: "r"(1 + 2 * finish_group), "r"(NormThreads) : "memory");
 
@@ -3570,10 +3936,9 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
         uint4 norm_out[PerTokenFP8 ? Packs : 1];
         #pragma unroll
         for (int pack = 0; pack < Packs; ++pack) {
-            if (pack == 2) cute::cp_async_wait<0>();
             const int h = pack * PackStride + finish_tid * 8;
             const uint4 u_vec = fst.buf[pack][finish_tid];
-            const uint4 w_vec = *reinterpret_cast<const uint4*>(fst.weight + h);
+            const uint4 w_vec = *reinterpret_cast<const uint4*>(sfs.weight + h);
             const auto* uv = reinterpret_cast<const __ppu_bfloat162*>(&u_vec);
             const auto* wv = reinterpret_cast<const __ppu_bfloat162*>(&w_vec);
             uint4 output;
@@ -3592,18 +3957,18 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
                     quantize_mxfp4_word(output, local_amax, fp4_word, sf_word);
                     if constexpr (StoreBF16) {
                         if (norm_valid) {
-                            tix::st_global_wt_v4(norm_y_row + h, output);
+                            st_dec_out_v4<!(TileM == 16 && TailRows)>(norm_y_row + h, output);
                         }
                     }
                     if (norm_valid) {
-                        *reinterpret_cast<uint32_t*>(a.y_fp4 + int64_t(norm_t) * (H / 2) + (h >> 1)) = fp4_word;
+                        st_dec_out_u32<!(TileM == 16 && TailRows)>(a.y_fp4 + int64_t(norm_t) * (H / 2) + (h >> 1), fp4_word);
                     }
                     const uint32_t sf_src = __shfl_sync(0xffffffff, sf_word, sf_src_lane);
                     sf_reg = (lane_pair == pack) ? sf_src : sf_reg;
                 } else {
                     if constexpr (StoreBF16) {
                         if (norm_valid) {
-                            tix::st_global_wt_v4(norm_y_row + h, output);
+                            st_dec_out_v4<!(TileM == 16 && TailRows)>(norm_y_row + h, output);
                         }
                     }
                 }
@@ -3611,14 +3976,14 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
                 norm_out[pack] = output;
             } else if constexpr (StoreBF16 && !StoreFP8 && !StoreFP4) {
                 if (norm_valid) {
-                    tix::st_global_wt_v4(norm_y_row + h, output);
+                    st_dec_out_v4<!(TileM == 16 && TailRows)>(norm_y_row + h, output);
                 }
             } else if constexpr (!StoreFP8 && StoreFP4) {
                 uint32_t fp4_word, sf_word;
                 quantize_mxfp4_word(output, bf16x8_amax_u16(output), fp4_word, sf_word);
                 if constexpr (StoreBF16) {
                     if (norm_valid) {
-                        tix::st_global_wt_v4(norm_y_row + h, output);
+                        st_dec_out_v4<!(TileM == 16 && TailRows)>(norm_y_row + h, output);
                     }
                 }
                 if (norm_valid) {
@@ -3651,7 +4016,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
             else asm volatile("ppu.bar.sync %0, %1;" :: "r"(2 + 2 * finish_group), "r"(NormThreads) : "memory");
             if (norm_valid) {
                 if constexpr (StoreFP4) {
-                    if (finish_tid < 40) a.y_fp4_sf[int64_t(norm_t) * (H / 128) + finish_tid] = fst.fp4_sf[finish_tid];
+                    if (finish_tid < 40) tix::st_global_cs_u32(a.y_fp4_sf + int64_t(norm_t) * (H / 128) + finish_tid, fst.fp4_sf[finish_tid]);
                 }
                 uint32_t amax = max(max(fst.warp_amax[0], fst.warp_amax[1]),
                                     max(fst.warp_amax[2], fst.warp_amax[3]));
@@ -3673,28 +4038,31 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
                         reinterpret_cast<uint32_t*>(&packed)[i] = __hg_fp8x4_e4m3(
                             make_float4(lo.x * fp8_inv, lo.y * fp8_inv, hi.x * fp8_inv, hi.y * fp8_inv)).__x;
                     }
-                    tix::st_global_wt_v2(dst + pack * PackStride, packed);
+                    st_dec_out_v2<!(TileM == 16 && TailRows)>(dst + pack * PackStride, packed);
                 }
             }
         }
     } else if (is_mix) {
-        const int mix_w = finish_warp - NormWarps;
+        const int mix_w = SplitNormMix ? finish_warp : (finish_warp - NormWarps);
+        if constexpr (TileM % 32 != 0) { if (row_in_tile >= TileM) return; }
         const int mt = mb * TileM + row_in_tile;
         const bool m_valid = !TailRows || mt < tokens;
+        if constexpr (TailRows) { if (!m_valid) return; }
         const int safe_row = m_valid ? row_in_tile : 0;
         constexpr int SplitsPerWarp = S / MixWarps; // 8
         const float* mp_w = a.partials + (int64_t(mb * TileM + safe_row) * S + mix_w * SplitsPerWarp) * DecPStride;
         float cur[SplitsPerWarp];
         #pragma unroll
         for (int j = 0; j < SplitsPerWarp; ++j)
-            if (lane < 25) cur[j] = mp_w[j * DecPStride + lane];
+            if (lane < 25) cur[j] = __ldcg(mp_w + j * DecPStride + lane);
         float mix_v = 0.f;
         #pragma unroll
         for (int j = 0; j < SplitsPerWarp; ++j)
             if (lane < 25) mix_v += cur[j];
         if (mix_w > 0 && lane < 25) fst.mix_smem[mix_w][lane] = mix_v;
-        if constexpr (FinishGroups == 1) asm volatile("ppu.bar.sync 6, 128;" ::: "memory");
-        else asm volatile("ppu.bar.sync %0, 128;" :: "r"(6 + finish_group) : "memory");
+        if constexpr (FinishGroups == 1) asm volatile("ppu.bar.sync 7, 128;" ::: "memory");
+        else if constexpr (MixWarps == 2) asm volatile("ppu.bar.sync %0, 64;" :: "r"(7 + finish_group) : "memory");
+        else asm volatile("ppu.bar.sync %0, 128;" :: "r"(7 + finish_group) : "memory");
         if (mix_w == 0 && m_valid) {
             if (lane < 25) {
                 #pragma unroll
@@ -3731,6 +4099,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
             if (lane < 16) a.new_comb[mt * 16 + lane] = c;
         }
     }
+    }
 #endif
 }
 
@@ -3753,12 +4122,13 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
     constexpr int ASwizzle = 1;
     constexpr int PStride = 25;
     constexpr bool WarpLocalResidual = StoreFP8 && PerTokenFP8;
+    constexpr bool LowSplitOpt = (S <= 84) && WarpLocalResidual;
     constexpr int ResidualRows = WarpLocalResidual ? 16 : TileM;
 
     struct __align__(1024) HighMStorage {
-        float weights[4][BCubeStride];         // 12,288 B
+        float weights[LowSplitOpt ? 2 : 1][4][BCubeStride]; // 12,288 or 24,576 B
         __ppu_bfloat16 inputs[TileM / ResidualRows][4][ResidualRows * K]; // 16,384 B
-    };                                         // 28,672 B
+    };                                         // 28,672 or 40,960 B (<= 42.67 KB -> 6 CTAs/CU)
     __shared__ __align__(1024) HighMStorage storage;
 
     const int tid = int(threadIdx.x);
@@ -3788,24 +4158,8 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
     }
     const int kt = end_k - begin_k;
 
-    auto load_b_quad = [&](float* dest, int k_col) {
-        asm volatile(
-            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b32"
-            "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
-            :: "r"((void*)dest), "l"(a.fn),
-               "r"(H), "r"(24), "r"(4), "r"(32), "r"(24), "r"(4),
-               "l"((uint64_t)(4 * H * 4)), "l"((uint64_t)(H * 4)),
-               "r"(k_col), "r"(0), "r"(0), "r"(0));
-    };
-    auto load_res_quad = [&](int k_col) {
-        asm volatile(
-            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b16"
-            "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;"
-            :: "r"((void*)inputs[0]), "l"(a.residual),
-               "r"(H), "r"(tokens), "r"(4), "r"(K), "r"(ResidualRows), "r"(4),
-               "l"((uint64_t)(4 * H * 2)), "l"((uint64_t)(H * 2)),
-               "r"(k_col), "r"(mb * TileM + residual_group * ResidualRows), "r"(0), "r"(ASwizzle));
-    };
+    auto load_b_quad = [&](float* dest, int k_col) { primitives::tc02::aiu_load_fn_quad_f32<H>(dest, a.fn, k_col); };
+    auto load_res_quad = [&](int k_col) { primitives::tc02::aiu_load_res_quad_bf16<H, ResidualRows, K, ASwizzle>(inputs[0], a.residual, tokens, k_col, mb * TileM + residual_group * ResidualRows); };
 
     auto sync_residual = [] {
         if constexpr (WarpLocalResidual) __syncwarp();
@@ -3813,217 +4167,407 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
     };
     if (issue_residual) load_res_quad(begin_k * K);
     if (residual_warp) cute::cp_async_fence();
-    if (tid == 32) load_b_quad(storage.weights[0], begin_k * K);
+    if (tid == 32) load_b_quad(storage.weights[0][0], begin_k * K);
     if (warp == 1) cute::cp_async_fence();
-
-    float4 res_pre[2], res_post[2], res_comb[2][4];
-    __ppu_bfloat16* res_row_base[2];
-    __ppu_bfloat16* y_row_base[2];
-    const __ppu_bfloat16* x_row_base[2];
-    #pragma unroll
-    for (int part = 0; part < 2; ++part) {
-        const int row = warp * 16 + part * 8 + (lane >> 2);
-        const int t = mb * TileM + row;
-        if (!TailRows || t < tokens) {
-            res_pre[part] = *reinterpret_cast<const float4*>(a.pre + t * 4);
-            res_post[part] = *reinterpret_cast<const float4*>(a.post + t * 4);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                res_comb[part][j] = *reinterpret_cast<const float4*>(a.comb + t * 16 + j * 4);
-            res_row_base[part] = a.new_residual + int64_t(t) * (4 * H);
-            y_row_base[part] = a.y + int64_t(t) * H;
-            x_row_base[part] = a.x + int64_t(t) * H;
-        } else {
-            res_pre[part] = make_float4(0, 0, 0, 0);
-            res_post[part] = make_float4(0, 0, 0, 0);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) res_comb[part][j] = make_float4(0, 0, 0, 0);
-            res_row_base[part] = padding + int64_t(t - tokens) * (5 * H);
-            y_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
-            x_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
-        }
-    }
 
     float acc[12] = {}, sq[2] = {}, usq[2] = {};
 
-    uint4 x_preload[2];
-    auto load_x = [&](int k_col) {
-        #pragma unroll
-        for (int xp = 0; xp < 2; ++xp) {
-            const int row = warp * 16 + xp * 8 + (lane >> 2);
-            const int t = mb * TileM + row;
-            x_preload[xp] = (!TailRows || t < tokens)
-                ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_col + k_off)
-                : make_uint4(0, 0, 0, 0);
-        }
-    };
-    if constexpr (WarpLocalResidual) load_x(begin_k * K);
-
-    #pragma unroll 1
-    for (int ki = 0; ki < kt; ++ki) {
-        const int k_base = (begin_k + ki) * K;
-        if constexpr (!WarpLocalResidual) load_x(k_base);
-        if (residual_warp) {
-            // Warp 1 can leave its later weight transfer in flight.
-            if (WarpLocalResidual && warp == 1) cute::cp_async_wait<1>();
-            else cute::cp_async_wait<0>();
-        }
-        sync_residual();
-
-        uint4 delayed_u;
+    if constexpr (LowSplitOpt) {
+        // Low-register double-buffered fn path for S<=84 (M=97..256): 160 VRegs, 0 stack, 6 CTAs/CU.
+        float4 res_pre[2], res_post[2], res_comb[2][4];
         #pragma unroll
         for (int part = 0; part < 2; ++part) {
-            const int row = warp * 16 + part * 8 + (lane >> 2);
-            const int off = (row % ResidualRows) * K + (k_off ^ (((row >> 1) & 3) * 8));
-            const uint4 x_cur = x_preload[part];
-            const float* pre_f = reinterpret_cast<const float*>(&res_pre[part]);
-            const float* post_f = reinterpret_cast<const float*>(&res_post[part]);
-            const float* comb_f = reinterpret_cast<const float*>(res_comb[part]);
-
-            uint4 old_v[4];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                old_v[j] = *reinterpret_cast<const uint4*>(inputs[j] + off);
-            asm volatile("" ::: "memory");
-
-            uint4 packed_r[4];
-            #pragma unroll
-            for (int z = 0; z < 8; z += 2) {
-                float old[5][2];
+            const int t = mb * TileM + warp * 16 + part * 8 + (lane >> 2);
+            if (!TailRows || t < tokens) {
+                res_pre[part] = *reinterpret_cast<const float4*>(a.pre + t * 4);
+                res_post[part] = *reinterpret_cast<const float4*>(a.post + t * 4);
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&old_v[j])[z >> 1]);
-                    old[j][0] = f2.x; old[j][1] = f2.y;
-                }
-                {
-                    const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&x_cur)[z >> 1]);
-                    old[4][0] = f2.x; old[4][1] = f2.y;
-                }
-                #pragma unroll
-                for (int route = 0; route < 4; ++route) {
-                    const float post = post_f[route];
-                    float v0 = old[4][0] * post, v1 = old[4][1] * post;
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float c = comb_f[j * 4 + route];
-                        v0 = fmaf(old[j][0], c, v0);
-                        v1 = fmaf(old[j][1], c, v1);
-                    }
-                    reinterpret_cast<__ppu_bfloat162*>(&packed_r[route])[z >> 1] = DG_FLOATS2BF162_RN(v0, v1);
-                }
-            }
-
-            __ppu_bfloat16* res_out = res_row_base[part] + k_base + k_off;
-            float u[8] = {};
-            #pragma unroll
-            for (int route = 0; route < 4; ++route) {
-                const float pre = pre_f[route];
-                #pragma unroll
-                for (int z = 0; z < 8; z += 2) {
-                    const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_r[route])[z >> 1]);
-                    sq[part] = fmaf(v.x, v.x, sq[part]);
-                    sq[part] = fmaf(v.y, v.y, sq[part]);
-                    u[z] = fmaf(v.x, pre, u[z]);
-                    u[z + 1] = fmaf(v.y, pre, u[z + 1]);
-                }
-                const uint4 v = packed_r[route];
-                const uint4 matrix_packed = make_uint4(
-                    __byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632),
-                    __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632));
-                cutlass::arch::shared_store<16>(
-                    static_cast<uint32_t>(__cvta_generic_to_shared(inputs[route] + off)),
-                    &matrix_packed);
-                tix::st_global_wt_v4(res_out + route * H, v);
-            }
-
-            uint4 packed_u;
-            #pragma unroll
-            for (int z = 0; z < 8; z += 2)
-                reinterpret_cast<__ppu_bfloat162*>(&packed_u)[z >> 1] = DG_FLOATS2BF162_RN(u[z], u[z + 1]);
-            if (part == 1) {
-                delayed_u = packed_u;
+                for (int j = 0; j < 4; ++j)
+                    res_comb[part][j] = *reinterpret_cast<const float4*>(a.comb + t * 16 + j * 4);
             } else {
+                res_pre[part] = make_float4(0, 0, 0, 0);
+                res_post[part] = make_float4(0, 0, 0, 0);
                 #pragma unroll
-                for (int z = 0; z < 8; z += 2) {
-                    const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_u)[z >> 1]);
-                    usq[0] = fmaf(v.x, v.x, usq[0]);
-                    usq[0] = fmaf(v.y, v.y, usq[0]);
-                }
-                *reinterpret_cast<uint4*>(y_row_base[0] + k_base + k_off) = packed_u;
+                for (int j = 0; j < 4; ++j) res_comb[part][j] = make_float4(0, 0, 0, 0);
             }
         }
 
-        if (warp == 1) cute::cp_async_wait<0>();
-        __syncthreads();
-
-        uint32_t next_route_a[8];
-        #pragma unroll
-        for (int route = 0; route < 4; ++route) {
-            uint32_t b_packet[2][12];
+        uint4 x_preload[2];
+        auto load_x_v4 = [&](int k_col) {
             #pragma unroll
-            for (int packet = 0; packet < 2; ++packet)
-                manual_lifetime_load_n24<BCubeStride>(b_packet[packet], storage.weights[route], packet * 2);
-
-            if constexpr (WarpLocalResidual) {
-                if (route == 0 && ki + 1 < kt) load_x((begin_k + ki + 1) * K);
+            for (int xp = 0; xp < 2; ++xp) {
+                const int t = mb * TileM + warp * 16 + xp * 8 + (lane >> 2);
+                x_preload[xp] = (!TailRows || t < tokens)
+                    ? *reinterpret_cast<const uint4*>(a.x + int64_t(t) * H + k_col + k_off)
+                    : make_uint4(0, 0, 0, 0);
             }
+        };
+        load_x_v4(begin_k * K);
 
-            if (route == 3 && ki + 1 < kt) {
-                __syncthreads();
-                if (tid == 32) load_b_quad(storage.weights[0], (begin_k + ki + 1) * K);
-                if (warp == 1) cute::cp_async_fence();
-            }
+        #pragma unroll 1
+        for (int ki = 0; ki < kt; ++ki) {
+            const int k_base = (begin_k + ki) * K;
+            if (ki == 0 && warp == 1) cute::cp_async_wait<1>();
+            else cute::cp_async_wait<0>();
+            __syncwarp();
 
-            float r[16];
-            if (route < 3) {
+            uint4 delayed_u;
+            #pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int row = part * 8 + (lane >> 2);
+                const int t = mb * TileM + warp * 16 + row;
+                const bool valid = !TailRows || t < tokens;
+                const int off = row * K + (k_off ^ (((row >> 1) & 3) * 8));
+                const uint4 x_cur = x_preload[part];
+                const float* pre_f = reinterpret_cast<const float*>(&res_pre[part]);
+                const float* post_f = reinterpret_cast<const float*>(&res_post[part]);
+                const float* comb_f = reinterpret_cast<const float*>(res_comb[part]);
+
+                uint4 old_v[4];
                 #pragma unroll
-                for (int packet = 0; packet < 2; ++packet) {
-                    uint32_t packed[4];
-                    cute::PPU0015_TSM_LD_SWZL<float, TileM, K / 2, false, false, 1>::copy(
-                        packed, inputs[route], packet * 8, row_in_half);
+                for (int j = 0; j < 4; ++j)
+                    old_v[j] = *reinterpret_cast<const uint4*>(inputs[j] + off);
+
+                uint4 packed_r[4];
+                #pragma unroll
+                for (int z = 0; z < 8; z += 2) {
+                    float old[5][2];
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int i = packet * 8 + (j >> 1) * 4 + (j & 1);
-                        r[i] = __uint_as_float(packed[j] << 16);
-                        r[i + 2] = __uint_as_float(packed[j] & 0xffff0000u);
+                        const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&old_v[j])[z >> 1]);
+                        old[j][0] = f2.x; old[j][1] = f2.y;
+                    }
+                    {
+                        const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&x_cur)[z >> 1]);
+                        old[4][0] = f2.x; old[4][1] = f2.y;
+                    }
+                    #pragma unroll
+                    for (int route = 0; route < 4; ++route) {
+                        const float post = post_f[route];
+                        float v0 = old[4][0] * post, v1 = old[4][1] * post;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float c = comb_f[j * 4 + route];
+                            v0 = fmaf(old[j][0], c, v0);
+                            v1 = fmaf(old[j][1], c, v1);
+                        }
+                        reinterpret_cast<__ppu_bfloat162*>(&packed_r[route])[z >> 1] = DG_FLOATS2BF162_RN(v0, v1);
                     }
                 }
-            } else {
+
+                float u[8] = {};
+                #pragma unroll
+                for (int route = 0; route < 4; ++route) {
+                    const float pre = pre_f[route];
+                    #pragma unroll
+                    for (int z = 0; z < 8; z += 2) {
+                        const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_r[route])[z >> 1]);
+                        sq[part] = fmaf(v.x, v.x, sq[part]);
+                        sq[part] = fmaf(v.y, v.y, sq[part]);
+                        u[z] = fmaf(v.x, pre, u[z]);
+                        u[z + 1] = fmaf(v.y, pre, u[z + 1]);
+                    }
+                    const uint4 v = packed_r[route];
+                    const uint4 matrix_packed = make_uint4(
+                        __byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632),
+                        __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632));
+                    cutlass::arch::shared_store<16>(
+                        static_cast<uint32_t>(__cvta_generic_to_shared(inputs[route] + off)),
+                        &matrix_packed);
+                    if (valid) tix::st_global_wt_v4(a.new_residual + int64_t(t) * (4 * H) + route * H + k_base + k_off, v);
+                }
+
+                uint4 packed_u;
+                #pragma unroll
+                for (int z = 0; z < 8; z += 2)
+                    reinterpret_cast<__ppu_bfloat162*>(&packed_u)[z >> 1] = DG_FLOATS2BF162_RN(u[z], u[z + 1]);
+                if (part == 1) {
+                    delayed_u = packed_u;
+                } else {
+                    #pragma unroll
+                    for (int z = 0; z < 8; z += 2) {
+                        const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_u)[z >> 1]);
+                        usq[0] = fmaf(v.x, v.x, usq[0]);
+                        usq[0] = fmaf(v.y, v.y, usq[0]);
+                    }
+                    if (valid) *reinterpret_cast<uint4*>(a.y + int64_t(t) * H + k_base + k_off) = packed_u;
+                }
+            }
+
+            if (ki == 0 && warp == 1) cute::cp_async_wait<0>();
+            __syncthreads();
+            const int wbuf = ki & 1;
+
+            uint32_t next_route_a[8];
+            #pragma unroll
+            for (int route = 0; route < 4; ++route) {
+                if (route == 0 && ki + 1 < kt) {
+                    if (tid == 32) load_b_quad(storage.weights[wbuf ^ 1][0], (begin_k + ki + 1) * K);
+                    if (warp == 1) cute::cp_async_fence();
+                    load_x_v4((begin_k + ki + 1) * K);
+                }
+                if (route == 2) {
+                    #pragma unroll
+                    for (int packet = 0; packet < 2; ++packet)
+                        cute::PPU0015_TSM_LD_SWZL<float, TileM, K / 2, false, false, 1>::copy(
+                            next_route_a + packet * 4, inputs[3], packet * 8, 0);
+                }
+                uint32_t b_pkt[12];
+                manual_lifetime_load_n24<BCubeStride>(b_pkt, storage.weights[wbuf][route], 0);
                 #pragma unroll
                 for (int packet = 0; packet < 2; ++packet) {
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int i = packet * 8 + (j >> 1) * 4 + (j & 1);
-                        r[i] = __uint_as_float(next_route_a[packet * 4 + j] << 16);
-                        r[i + 2] = __uint_as_float(next_route_a[packet * 4 + j] & 0xffff0000u);
+                    float r[8];
+                    if (route < 3) {
+                        uint32_t packed[4];
+                        cute::PPU0015_TSM_LD_SWZL<float, TileM, K / 2, false, false, 1>::copy(
+                            packed, inputs[route], packet * 8, 0);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int i = (j >> 1) * 4 + (j & 1);
+                            r[i] = __uint_as_float(packed[j] << 16);
+                            r[i + 2] = __uint_as_float(packed[j] & 0xffff0000u);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int i = (j >> 1) * 4 + (j & 1);
+                            r[i] = __uint_as_float(next_route_a[packet * 4 + j] << 16);
+                            r[i + 2] = __uint_as_float(next_route_a[packet * 4 + j] & 0xffff0000u);
+                        }
+                    }
+                    if (packet == 0) {
+                        uint32_t b_nxt[12];
+                        manual_lifetime_advance_n24<BCubeStride>(acc, reinterpret_cast<const uint32_t*>(r), b_pkt, b_nxt, storage.weights[wbuf][route], 2);
+                        #pragma unroll
+                        for (int k = 0; k < 12; ++k) b_pkt[k] = b_nxt[k];
+                    } else {
+                        manual_lifetime_drain_n24(acc, reinterpret_cast<const uint32_t*>(r), b_pkt);
                     }
                 }
-            }
-
-            if (route == 2) {
-                #pragma unroll
-                for (int packet = 0; packet < 2; ++packet)
-                    cute::PPU0015_TSM_LD_SWZL<float, TileM, K / 2, false, false, 1>::copy(
-                        next_route_a + packet * 4, inputs[3], packet * 8, row_in_half);
-                if (ki + 1 < kt) {
-                    sync_residual();
-                    if (issue_residual) load_res_quad((begin_k + ki + 1) * K);
-                    if (residual_warp) cute::cp_async_fence();
+                if (route == 2 && ki + 1 < kt) {
+                    __syncwarp();
+                    if (lane == 0) load_res_quad((begin_k + ki + 1) * K);
+                    cute::cp_async_fence();
                 }
             }
 
-            #pragma unroll
-            for (int packet = 0; packet < 2; ++packet)
-                manual_lifetime_drain_n24(acc, reinterpret_cast<const uint32_t*>(r + packet * 8), b_packet[packet]);
-
-            if (route == 2) {
+            {
+                const int t1 = mb * TileM + warp * 16 + 8 + (lane >> 2);
                 #pragma unroll
                 for (int z = 0; z < 8; z += 2) {
                     const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&delayed_u)[z >> 1]);
                     usq[1] = fmaf(v.x, v.x, usq[1]);
                     usq[1] = fmaf(v.y, v.y, usq[1]);
                 }
-                *reinterpret_cast<uint4*>(y_row_base[1] + k_base + k_off) = delayed_u;
+                if (!TailRows || t1 < tokens) *reinterpret_cast<uint4*>(a.y + int64_t(t1) * H + k_base + k_off) = delayed_u;
+            }
+        }
+    } else {
+        float4 res_pre[2], res_post[2], res_comb[2][4];
+        __ppu_bfloat16* res_row_base[2];
+        __ppu_bfloat16* y_row_base[2];
+        const __ppu_bfloat16* x_row_base[2];
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int row = warp * 16 + part * 8 + (lane >> 2);
+            const int t = mb * TileM + row;
+            if (!TailRows || t < tokens) {
+                res_pre[part] = *reinterpret_cast<const float4*>(a.pre + t * 4);
+                res_post[part] = *reinterpret_cast<const float4*>(a.post + t * 4);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    res_comb[part][j] = *reinterpret_cast<const float4*>(a.comb + t * 16 + j * 4);
+                res_row_base[part] = a.new_residual + int64_t(t) * (4 * H);
+                y_row_base[part] = a.y + int64_t(t) * H;
+                x_row_base[part] = a.x + int64_t(t) * H;
+            } else {
+                res_pre[part] = make_float4(0, 0, 0, 0);
+                res_post[part] = make_float4(0, 0, 0, 0);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) res_comb[part][j] = make_float4(0, 0, 0, 0);
+                res_row_base[part] = padding + int64_t(t - tokens) * (5 * H);
+                y_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
+                x_row_base[part] = padding + int64_t(t - tokens) * (5 * H) + 4 * H;
+            }
+        }
+
+        uint4 x_preload[2];
+        auto load_x = [&](int k_col) {
+            #pragma unroll
+            for (int xp = 0; xp < 2; ++xp) {
+                const int row = warp * 16 + xp * 8 + (lane >> 2);
+                const int t = mb * TileM + row;
+                x_preload[xp] = (!TailRows || t < tokens)
+                    ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_col + k_off)
+                    : make_uint4(0, 0, 0, 0);
+            }
+        };
+        if constexpr (WarpLocalResidual) load_x(begin_k * K);
+
+        #pragma unroll 1
+        for (int ki = 0; ki < kt; ++ki) {
+            const int k_base = (begin_k + ki) * K;
+            if constexpr (!WarpLocalResidual) load_x(k_base);
+            if (residual_warp) {
+                if (WarpLocalResidual && warp == 1) cute::cp_async_wait<1>();
+                else cute::cp_async_wait<0>();
+            }
+            sync_residual();
+
+            uint4 delayed_u;
+            #pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int row = warp * 16 + part * 8 + (lane >> 2);
+                const int off = (row % ResidualRows) * K + (k_off ^ (((row >> 1) & 3) * 8));
+                const uint4 x_cur = x_preload[part];
+                const float* pre_f = reinterpret_cast<const float*>(&res_pre[part]);
+                const float* post_f = reinterpret_cast<const float*>(&res_post[part]);
+                const float* comb_f = reinterpret_cast<const float*>(res_comb[part]);
+
+                uint4 old_v[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    old_v[j] = *reinterpret_cast<const uint4*>(inputs[j] + off);
+
+                uint4 packed_r[4];
+                #pragma unroll
+                for (int z = 0; z < 8; z += 2) {
+                    float old[5][2];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&old_v[j])[z >> 1]);
+                        old[j][0] = f2.x; old[j][1] = f2.y;
+                    }
+                    {
+                        const float2 f2 = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&x_cur)[z >> 1]);
+                        old[4][0] = f2.x; old[4][1] = f2.y;
+                    }
+                    #pragma unroll
+                    for (int route = 0; route < 4; ++route) {
+                        const float post = post_f[route];
+                        float v0 = old[4][0] * post, v1 = old[4][1] * post;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float c = comb_f[j * 4 + route];
+                            v0 = fmaf(old[j][0], c, v0);
+                            v1 = fmaf(old[j][1], c, v1);
+                        }
+                        reinterpret_cast<__ppu_bfloat162*>(&packed_r[route])[z >> 1] = DG_FLOATS2BF162_RN(v0, v1);
+                    }
+                }
+
+                __ppu_bfloat16* res_out = res_row_base[part] + k_base + k_off;
+                float u[8] = {};
+                #pragma unroll
+                for (int route = 0; route < 4; ++route) {
+                    const float pre = pre_f[route];
+                    #pragma unroll
+                    for (int z = 0; z < 8; z += 2) {
+                        const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_r[route])[z >> 1]);
+                        sq[part] = fmaf(v.x, v.x, sq[part]);
+                        sq[part] = fmaf(v.y, v.y, sq[part]);
+                        u[z] = fmaf(v.x, pre, u[z]);
+                        u[z + 1] = fmaf(v.y, pre, u[z + 1]);
+                    }
+                    const uint4 v = packed_r[route];
+                    const uint4 matrix_packed = make_uint4(
+                        __byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632),
+                        __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632));
+                    cutlass::arch::shared_store<16>(
+                        static_cast<uint32_t>(__cvta_generic_to_shared(inputs[route] + off)),
+                        &matrix_packed);
+                    tix::st_global_wt_v4(res_out + route * H, v);
+                }
+
+                uint4 packed_u;
+                #pragma unroll
+                for (int z = 0; z < 8; z += 2)
+                    reinterpret_cast<__ppu_bfloat162*>(&packed_u)[z >> 1] = DG_FLOATS2BF162_RN(u[z], u[z + 1]);
+                if (part == 1) {
+                    delayed_u = packed_u;
+                } else {
+                    #pragma unroll
+                    for (int z = 0; z < 8; z += 2) {
+                        const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&packed_u)[z >> 1]);
+                        usq[0] = fmaf(v.x, v.x, usq[0]);
+                        usq[0] = fmaf(v.y, v.y, usq[0]);
+                    }
+                    *reinterpret_cast<uint4*>(y_row_base[0] + k_base + k_off) = packed_u;
+                }
+            }
+
+            if (warp == 1) cute::cp_async_wait<0>();
+            __syncthreads();
+
+            uint32_t next_route_a[8];
+            #pragma unroll
+            for (int route = 0; route < 4; ++route) {
+                uint32_t b_packet[2][12];
+                #pragma unroll
+                for (int packet = 0; packet < 2; ++packet)
+                    manual_lifetime_load_n24<BCubeStride>(b_packet[packet], storage.weights[0][route], packet * 2);
+
+                if constexpr (WarpLocalResidual) {
+                    if (route == 0 && ki + 1 < kt) load_x((begin_k + ki + 1) * K);
+                }
+
+                if (route == 3 && ki + 1 < kt) {
+                    __syncthreads();
+                    if (tid == 32) load_b_quad(storage.weights[0][0], (begin_k + ki + 1) * K);
+                    if (warp == 1) cute::cp_async_fence();
+                }
+
+                float r[16];
+                if (route < 3) {
+                    #pragma unroll
+                    for (int packet = 0; packet < 2; ++packet) {
+                        uint32_t packed[4];
+                        cute::PPU0015_TSM_LD_SWZL<float, TileM, K / 2, false, false, 1>::copy(
+                            packed, inputs[route], packet * 8, row_in_half);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int i = packet * 8 + (j >> 1) * 4 + (j & 1);
+                            r[i] = __uint_as_float(packed[j] << 16);
+                            r[i + 2] = __uint_as_float(packed[j] & 0xffff0000u);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int packet = 0; packet < 2; ++packet) {
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int i = packet * 8 + (j >> 1) * 4 + (j & 1);
+                            r[i] = __uint_as_float(next_route_a[packet * 4 + j] << 16);
+                            r[i + 2] = __uint_as_float(next_route_a[packet * 4 + j] & 0xffff0000u);
+                        }
+                    }
+                }
+
+                if (route == 2) {
+                    #pragma unroll
+                    for (int packet = 0; packet < 2; ++packet)
+                        cute::PPU0015_TSM_LD_SWZL<float, TileM, K / 2, false, false, 1>::copy(
+                            next_route_a + packet * 4, inputs[3], packet * 8, row_in_half);
+                    if (ki + 1 < kt) {
+                        sync_residual();
+                        if (issue_residual) load_res_quad((begin_k + ki + 1) * K);
+                        if (residual_warp) cute::cp_async_fence();
+                    }
+                }
+
+                #pragma unroll
+                for (int packet = 0; packet < 2; ++packet)
+                    manual_lifetime_drain_n24(acc, reinterpret_cast<const uint32_t*>(r + packet * 8), b_packet[packet]);
+
+                if (route == 2) {
+                    #pragma unroll
+                    for (int z = 0; z < 8; z += 2) {
+                        const float2 v = DG_BF1622FLOAT2(reinterpret_cast<const __ppu_bfloat162*>(&delayed_u)[z >> 1]);
+                        usq[1] = fmaf(v.x, v.x, usq[1]);
+                        usq[1] = fmaf(v.y, v.y, usq[1]);
+                    }
+                    *reinterpret_cast<uint4*>(y_row_base[1] + k_base + k_off) = delayed_u;
+                }
             }
         }
     }
@@ -4215,7 +4759,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
         struct __align__(1024) NormStorage {
             __ppu_bfloat16 weight[H];                 // 10,240 B (shared by 2 tokens)
             uint4 buf[2][RingSlots][SlotThreads];     //  8,192 B (4-stage async ring)
-            uint32_t fp4_sf[2][H / 32];               //  1,280 B (MXFP4 biased_exp staging)
+            uint16_t fp4_sf[2][H / 32];               //    640 B (MXFP4 biased_exp staging)
             float warp_sum[2][2];
             uint32_t warp_amax[2][2];
         };
@@ -4274,8 +4818,9 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
         uint32_t token_amax = 0;
         __ppu_bfloat16 token_amax_bf16 = DG_USHORT_AS_BF16(0);
         uint4 norm_out[PerTokenFP8 ? Packs : 1];
+        uint32_t bexp_reg[(PerTokenFP8 && StoreFP4) ? Packs : 1];
         const float norm_scale = a.norm_scale;
-        uint32_t* sf_ptr = &st.fp4_sf[slot][ltid >> 2];
+        uint16_t* sf_ptr = &st.fp4_sf[slot][ltid >> 2];
 
         #pragma unroll
         for (int pack = 0; pack < Packs; ++pack) {
@@ -4314,8 +4859,9 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
                     const __ppu_bfloat16 local_amax = bf16x8_amax_bf16(output);
                     token_amax_bf16 = __hmax(token_amax_bf16, local_amax);
                     const uint32_t biased_exp = mxfp4_biased_exp_from_amax(local_amax);
+                    bexp_reg[pack] = biased_exp;
                     if ((lane & 3) == 0) {
-                        sf_ptr[pack * 16] = biased_exp;
+                        sf_ptr[pack * 16] = static_cast<uint16_t>(biased_exp);
                     }
                 } else {
                     const uint32_t local_amax = bf16x8_amax_u16(output);
@@ -4334,7 +4880,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
                 }
                 const uint32_t biased_exp = mxfp4_biased_exp_from_amax(bf16x8_amax_bf16(output));
                 if ((lane & 3) == 0) {
-                    sf_ptr[pack * 16] = biased_exp;
+                    sf_ptr[pack * 16] = static_cast<uint16_t>(biased_exp);
                 }
                 const __ppu_bfloat162 scale_bf16x2 =
                     DG_BF162BF162(DG_USHORT_AS_BF16(static_cast<uint16_t>((254u - biased_exp) << 7)));
@@ -4342,11 +4888,8 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
                 const float2 f1 = DG_BF1622FLOAT2(__hmul2(ov[1], scale_bf16x2));
                 const float2 f2 = DG_BF1622FLOAT2(__hmul2(ov[2], scale_bf16x2));
                 const float2 f3 = DG_BF1622FLOAT2(__hmul2(ov[3], scale_bf16x2));
-                const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y, f0.x);
-                const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y, f1.x);
-                const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y, f2.x);
-                const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y, f3.x);
-                const uint32_t fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
+                const uint32_t fp4_word = tix::cvt_rte_fp4x8_f32_packed(
+                    f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y);
                 if (valid) {
                     *reinterpret_cast<uint32_t*>(a.y_fp4 + int64_t(safe_t) * (H / 2) + (h >> 1)) = fp4_word;
                 }
@@ -4359,9 +4902,8 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
         if constexpr (StoreFP4 && !PerTokenFP8 && !StoreFP8) {
             __syncthreads();
             if (valid && ltid < 40) {
-                const uint4 e = *reinterpret_cast<const uint4*>(st.fp4_sf[slot] + ltid * 4);
-                a.y_fp4_sf[int64_t(t) * (H / 128) + ltid] =
-                    __byte_perm(__byte_perm(e.x, e.y, 0x0040), __byte_perm(e.z, e.w, 0x0040), 0x5410);
+                const uint2 e = *reinterpret_cast<const uint2*>(st.fp4_sf[slot] + ltid * 4);
+                tix::st_global_cs_u32(a.y_fp4_sf + int64_t(t) * (H / 128) + ltid, __byte_perm(e.x, e.y, 0x6420));
             }
         }
         if constexpr (PerTokenFP8) {
@@ -4380,9 +4922,8 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
             if (valid) {
                 if constexpr (StoreFP4) {
                     if (ltid < 40) {
-                        const uint4 e = *reinterpret_cast<const uint4*>(st.fp4_sf[slot] + ltid * 4);
-                        a.y_fp4_sf[int64_t(t) * (H / 128) + ltid] =
-                            __byte_perm(__byte_perm(e.x, e.y, 0x0040), __byte_perm(e.z, e.w, 0x0040), 0x5410);
+                        const uint2 e = *reinterpret_cast<const uint2*>(st.fp4_sf[slot] + ltid * 4);
+                        tix::st_global_cs_u32(a.y_fp4_sf + int64_t(t) * (H / 128) + ltid, __byte_perm(e.x, e.y, 0x6420));
                     }
                 }
                 token_amax = max(st.warp_amax[slot][0], st.warp_amax[slot][1]);
@@ -4394,7 +4935,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
                 uint8_t* fp4_dst = StoreFP4 ? (a.y_fp4 + int64_t(t) * (H / 2) + ltid * 4) : nullptr;
                 #pragma unroll
                 for (int pack = 0; pack < Packs; ++pack) {
-                    const uint32_t biased_exp = StoreFP4 ? sf_ptr[pack * 16] : 0u;
+                    const uint32_t biased_exp = StoreFP4 ? bexp_reg[pack] : 0u;
                     const uint4 in = norm_out[pack];
                     const auto* pairs = reinterpret_cast<const __ppu_bfloat162*>(&in);
                     const float2 f0 = DG_BF1622FLOAT2(pairs[0]);
@@ -4407,12 +4948,10 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
                     tix::st_global_wt_v2(dst + pack * (SlotThreads * 8), packed);
                     if constexpr (StoreFP4) {
                         const float scale_f32 = __uint_as_float((254u - biased_exp) << 23);
-                        const uint32_t b0 = tix::cvt_rte_fp4x2_f32(f0.y * scale_f32, f0.x * scale_f32);
-                        const uint32_t b1 = tix::cvt_rte_fp4x2_f32(f1.y * scale_f32, f1.x * scale_f32);
-                        const uint32_t b2 = tix::cvt_rte_fp4x2_f32(f2.y * scale_f32, f2.x * scale_f32);
-                        const uint32_t b3 = tix::cvt_rte_fp4x2_f32(f3.y * scale_f32, f3.x * scale_f32);
-                        const uint32_t fp4_word = __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
-                        *reinterpret_cast<uint32_t*>(fp4_dst + pack * (SlotThreads * 4)) = fp4_word;
+                        const uint32_t fp4_word = tix::cvt_rte_fp4x8_f32_packed(
+                            f0.x * scale_f32, f0.y * scale_f32, f1.x * scale_f32, f1.y * scale_f32,
+                            f2.x * scale_f32, f2.y * scale_f32, f3.x * scale_f32, f3.y * scale_f32);
+                        tix::st_global_wt_u32(fp4_dst + pack * (SlotThreads * 4), fp4_word);
                     }
                 }
             }
@@ -4423,7 +4962,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
             if (mb * TileM + mix_id * MixToksPerCta >= tokens) return;
         }
         phase_barrier_wait_u64(a.counters, tid, mb, phase_target);
-        constexpr int Chunk = 16;
+        constexpr int Chunk = LowSplitOpt ? 8 : 16;
         if constexpr (MixWarpsPerTok == 1) {
             const int row = mix_id * Warps + warp;
             const int t = mb * TileM + row;
@@ -5616,6 +6155,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_device(Args a) {
     }
 #endif
 }
+
 }
 
 #endif // DG_MHC_ARGS_ONLY

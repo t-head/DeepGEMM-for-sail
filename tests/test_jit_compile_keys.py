@@ -20,8 +20,11 @@ CPP_SOURCE = r'''
 // Exercise the actual host code generators, without compiling or launching GEMMs.
 #include "jit_kernels/impls/ppu0010/bf16_gemm.hpp"
 #include "jit_kernels/impls/ppu0010/bf16xfp32_gemm.hpp"
+#include "jit_kernels/impls/ppu0015/bf16_gemm_swiglu.hpp"
 #include "jit_kernels/impls/ppu0015/fp4_gemm.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_gemm.hpp"
+#include "jit_kernels/impls/ppu0015/fp8_gemm_bias.hpp"
+#include "jit_kernels/impls/ppu0015/fp8_gemm_segmented.hpp"
 #include "jit_kernels/impls/ppu0015/fp8_dense_cute_free_runtime.hpp"
 
 #include <stdexcept>
@@ -147,6 +150,19 @@ int bf16_checks() {
             throw std::runtime_error("Unexpected BF16 split-K pointer offsets");
         count += 3;
     }
+    return count;
+}
+
+int swiglu_checks() {
+    using Runtime = dense_fused::SwiGLURuntime;
+    using namespace dense_fused::swiglu_config;
+    Runtime::Args args{};
+    args.tile = {128, 128, 64, 64, 32, 2, kAnyN};
+    args.store = Store::kBuffered;
+    args.prefetch = Prefetch::kNone;
+    int count = check_change<Runtime>(args, [](auto& a) { a.store = Store::kWriteThrough; }, "SwiGLU store");
+    count += check_change<Runtime>(args, [](auto& a) { a.prefetch = Prefetch::kNextTile; }, "SwiGLU prefetch");
+    count += check_change<Runtime>(args, [](auto& a) { a.cache_coordinates = true; }, "SwiGLU coordinates");
     return count;
 }
 
@@ -348,6 +364,51 @@ int int8_checks() {
         cute::get<1>(a.kernel_params.problem_shape) = 768;
         cute::get<2>(a.kernel_params.problem_shape) = 1024;
     }, "aligned N and runtime K", false);
+    using Bias = Fp8ChannelwiseRuntime<Fp8ChannelwiseBias>;
+    args.type_info = "cutlass::float_e4m3_t";
+    const auto plain = Runtime::generate_impl(args);
+    auto biased = args;
+    biased.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x1000));
+    const auto bias = Bias::generate_impl(biased);
+    if (plain.find("ppu0015_fp8_gemm.cuh") != std::string::npos ||
+        plain.find("fp8_bias_epilogue.cuh") != std::string::npos ||
+        plain.find("Fp8RowBiasEpilogue") != std::string::npos ||
+        bias.find("fp8_bias_epilogue.cuh") == std::string::npos ||
+        bias.find("Fp8RowBiasEpilogue<CollectiveEpilogue, true>") == std::string::npos)
+        throw std::runtime_error("FP8 channelwise row bias leaked into the dense generator or lost its epilogue");
+    ++count;
+    count += check_change<Bias>(biased, [](auto& a) {
+        a.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x2000));
+    }, "runtime FP8 row bias address", false);
+    using Segmented = Fp8ChannelwiseRuntime<dense_fused::Fp8ChannelwiseSegmented>;
+    count += check_change<Segmented>(args, [](auto& a) {
+        using namespace dense_fused::segmented_fp8_config;
+        const auto& shape = a.kernel_params.problem_shape;
+        const auto pitch = cute::get<2>(shape) / kSegmentK * kSegmentStrideBytes;
+        auto& stride = a.kernel_params.collective_mainloop_params.stride_A;
+        cute::get<0>(stride) = pitch;
+        cute::get<2>(stride) = cute::get<0>(shape) * pitch;
+    }, "runtime FP8 segmented A stride", false);
+    const auto segmented = Segmented::generate_impl(args);
+    for (const auto* source : {&plain, &bias}) {
+        if (source->find("fp8_gemm_nt_segmented_k.cuh") != std::string::npos ||
+            source->find("SegmentedFp8Mainloop") != std::string::npos)
+            throw std::runtime_error("FP8 segmented mainloop leaked into a contiguous kernel");
+    }
+    if (segmented.find("SegmentedFp8Mainloop<CollectiveMainloop>") == std::string::npos ||
+        segmented.find("Fp8RowBiasEpilogue") != std::string::npos)
+        throw std::runtime_error("FP8 segmented kernel selected the wrong mainloop or epilogue");
+    ++count;
+
+    const bool promote = get_env<std::string>("DG_FP8_CHANNELWISE_PROMOTION") == "1";
+    count += check_change<Runtime>(args, [](auto& a) {
+        cute::get<2>(a.kernel_params.problem_shape) = 7168;
+    }, "FP8 long-K promotion", promote);
+    cute::get<2>(args.kernel_params.problem_shape) = 7168;
+    const auto long_k = Runtime::generate_impl(args);
+    if ((long_k.find("Fp8ChannelwiseMainloop") != std::string::npos) != promote ||
+        long_k.find("gemm_comm") != std::string::npos)
+        throw std::runtime_error("Unexpected long-K FP8 mainloop or communication code");
     return count;
 }
 
@@ -375,15 +436,19 @@ int fp8_cute_free_checks() {
     count += check_change<Runtime>(args, [](auto& a) {
         a.launch_info.grid_x = 30; a.launch_info.smem_bytes = 65536;
         a.launch_args = {dim3(30), dim3(256), 65536};
-        a.kernel_params.M = 24; a.kernel_params.N = 4609; a.kernel_params.K = 2304; a.kernel_params.G = 16;
+        a.kernel_params.M = 24; a.kernel_params.N = 4609; a.kernel_params.G = 16;
         a.kernel_params.stride_d_m = 4609; a.kernel_params.stride_d_g = 4609;
         a.kernel_params.ptr_A = reinterpret_cast<const void*>(uintptr_t(0x1000));
         a.kernel_params.ptr_B = reinterpret_cast<const void*>(uintptr_t(0x2000));
         a.kernel_params.ptr_D = reinterpret_cast<void*>(uintptr_t(0x3002));
     }, "runtime dims, strides, addresses and launch args", false);
+    const bool promote = get_env<std::string>("DG_FP8_CHANNELWISE_PROMOTION") == "1";
+    count += check_change<Runtime>(args, [](auto& a) { a.kernel_params.K = 4096; },
+                                   "FP8 CuteFree promotion threshold", !kIsBatched && promote);
     const auto src = Runtime::generate_impl(args);
-    if (src.find(kIsBatched ? "true, true>;" : "true, false>;") == std::string::npos)
-        throw std::runtime_error("unexpected kIsBatched template instantiation in FP8 CuteFree codegen");
+    const auto flags = kIsBatched ? "true, false>;" : (promote ? "false, true>;" : "false, false>;");
+    if (src.find(flags) == std::string::npos)
+        throw std::runtime_error("unexpected batch or promotion flag in FP8 CuteFree codegen");
     if (src.find(kIsBatched ? "void ppu0015_batch_fp8_dense_gemm_cute_free(" : "void ppu0015_fp8_dense_gemm_cute_free(") == std::string::npos)
         throw std::runtime_error("FP8 CuteFree kernel name must preserve gemm naming convention");
     ++count;
@@ -436,6 +501,26 @@ int fp8_checks() {
     CHECK_FP8(kernel_strategy, "OtherStrategy");
     CHECK_FP8(enable_sbo_overlap, true);
 #undef CHECK_FP8
+    const auto dense = Runtime::generate_impl(args);
+    const auto bias = Fp8BiasRuntime<Runtime, false>::generate_impl(args);
+    if (dense.find("BiasPipeline") != std::string::npos || dense.find("Fp8RowBiasEpilogue") != std::string::npos ||
+        bias.find("BiasPipeline") == std::string::npos || bias.find("Fp8RowBiasEpilogue") == std::string::npos ||
+        bias == Fp8BiasRuntime<Runtime, true>::generate_impl(args))
+        throw std::runtime_error("FP8 dense and row-bias code generation are not isolated");
+    using namespace dense_fused::segmented_blockwise;
+    using Segmented = SegmentedRuntime<Runtime>;
+    Segmented::Args segmented{args, InputLayout::kSegmented, false};
+    if (dense.find("Segmented") != std::string::npos || bias.find("Segmented") != std::string::npos)
+        throw std::runtime_error("Unexpected segmented path in dense FP8 code");
+    count += check_change<Segmented>(segmented, [](auto& a) { a.layout = InputLayout::kLinear; }, "linear input");
+    count += check_change<Segmented>(segmented, [](auto& a) { a.layout = InputLayout::kColumnPipeline; }, "N pipeline");
+    count += check_change<Segmented>(segmented, [](auto& a) { a.group_columns = true; }, "column grouping");
+
+    auto slab = args;
+    slab.launch_info.block_k = 512;
+    const auto scaled = Runtime::generate_impl(slab);
+    if (scaled.find("RebindFp8SlabMma") == std::string::npos || scaled.find("gemm_comm") != std::string::npos)
+        throw std::runtime_error("Dense FP8 BK512 scale layout must be independent of communication");
     count += check_change<Runtime>(args, [](auto& a) {
         cute::get<1>(a.kernel_params.problem_shape) = 768;
     }, "literal N");
@@ -629,6 +714,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         else
             deep_gemm::bf16_gemm_impl<cutlass::bfloat16_t, Bf16GemmVariant::kWithC>(empty, empty, empty, 64, 64, 64);
     });
+    m.def("swiglu", swiglu_checks);
     m.def("dual_b", [] { return dual_b_checks<cutlass::bfloat16_t>() + dual_b_checks<float>() + dual_b_lut_checks(); });
     m.def("dual_b_sources", [] {
         std::vector<std::string> sources;
@@ -710,6 +796,9 @@ class CompileKeyTests(unittest.TestCase):
                             self.assertEqual(d._version, version)
                             self.assertTrue(torch.equal(d, torch.full_like(d, 7.)))
                             self.assertTrue(torch.equal(independent_c, torch.full_like(independent_c, 3.)))
+
+    def test_swiglu_codegen_keys(self):
+        self.assertGreater(self.native.swiglu(), 0)
 
     def test_dual_b_lut_and_codegen_keys(self):
         self.assertGreater(self.native.dual_b(), 0)

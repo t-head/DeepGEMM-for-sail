@@ -53,7 +53,7 @@ struct Fp8TileScheduler {
 template <
     int BLOCK_M, int BLOCK_N, int BLOCK_K,
     int WARP_M, int WARP_N,
-    int STAGES, int BCachePolicy, bool OverlapPrologue, bool SplitAiu>
+    int STAGES, int BCachePolicy, bool OverlapPrologue, bool SplitAiu, bool Promote>
 struct Fp8Mainloop {
   using Element = cutlass::float_e4m3_t;
   using MmaAtom = mma::Fp8MmaAtom;
@@ -209,6 +209,23 @@ struct Fp8Mainloop {
     compute_bases(smem_a, smem_b, ctx.warp_coord_a, ctx.warp_coord_b, base_a, base_b);
     issue_s2r_pair<0>(base_a, base_b, a_reg[0], b_reg[0]);
 
+    // Match the 512-element FP32 reduction intervals of the dense and AG mainloops.
+    static_assert(!Promote || 512 % BLOCK_K == 0);
+    float sums[kMmasM][kMmasN][8] = {};
+    auto accumulate = [&](bool last) {
+      #pragma unroll
+      for (int im = 0; im < kMmasM; ++im) {
+        #pragma unroll
+        for (int in = 0; in < kMmasN; ++in) {
+          #pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            sums[im][in][i] += acc[im][in][i];
+            acc[im][in][i] = last ? sums[im][in][i] : 0.f;
+          }
+        }
+      }
+    };
+
     for (int ki = 0; ki < n_kt - 1; ++ki) {
       const bool do_g2s = (kt_load < n_kt);
       const int next_stage = (read_stage + 1 >= STAGES) ? 0 : (read_stage + 1);
@@ -217,6 +234,9 @@ struct Fp8Mainloop {
       compute_bases(cur_a, cur_b, ctx.warp_coord_a, ctx.warp_coord_b, base_a, base_b);
       run_k_pairs<0, false>(ctx, do_g2s, cur_a, cur_b, kt_load * BLOCK_K, next_stage,
                             base_a, base_b, acc, a_reg[0], b_reg[0], a_reg[1], b_reg[1]);
+      if constexpr (Promote) {
+        if ((ki + 1) % (512 / BLOCK_K) == 0) accumulate(false);
+      }
       if (do_g2s) ++kt_load;
       read_stage = next_stage;
     }
@@ -228,6 +248,7 @@ struct Fp8Mainloop {
     run_k_pairs<0, true>(ctx, false, cur_a, cur_b, 0, 0,
                          base_a, base_b, acc, a_reg[0], b_reg[0], a_reg[1], b_reg[1]);
 
+    if constexpr (Promote) accumulate(true);
     if constexpr (kNeedEndSync) {
       cutlass::arch::cp_async_wait<0>();
       __syncthreads();
@@ -239,13 +260,13 @@ template <
     int BLOCK_M, int BLOCK_N, int BLOCK_K,
     int WARP_M, int WARP_N,
     int STAGES, int BCachePolicy,
-    bool NonPersistent, bool IsAlignedN, bool kIsBatched>
+    bool NonPersistent, bool IsAlignedN, bool kIsBatched, bool Promote = false>
 struct Fp8DenseCuteFreeKernel {
   using Element = cutlass::float_e4m3_t;
   using EpilogueTraits = epilogue::EpilogueElementTraits<cutlass::bfloat16_t>;
   using ML = Fp8Mainloop<
       BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N,
-      STAGES, BCachePolicy, !NonPersistent, !kIsBatched>;
+      STAGES, BCachePolicy, !NonPersistent, !kIsBatched, Promote>;
   using Scheduler = Fp8TileScheduler<BLOCK_M, BLOCK_N, kIsBatched, 2>;
 
   static constexpr int kWarpsN = ML::kWarpsN;

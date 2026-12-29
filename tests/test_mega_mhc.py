@@ -3,10 +3,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import torch
 import deep_gemm
 from deep_gemm import bench_kineto
 from deep_gemm.testing import assert_bitwise_equal, calc_diff
+from deep_gemm.testing.bench import suppress_stdout_stderr
 
 
 def _sinkhorn_reference(value: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
@@ -135,16 +141,16 @@ def mhc_reference(
     }
     if shifted_prev_mix is not None:
         result['new_prev_mix'] = new_prev_mix
-    if sf_layout in ('token', 'col', 'extra', 'token_fp4'):
+    if sf_layout in ('token', 'col', 'extra', 'token_fp4', 'col_fp4', 'extra_fp4'):
         per_token = sf_layout in ('token', 'token_fp4')
         result['y_fp8'], sf = fp8_reference(y_bf16, per_token=per_token)
         if per_token:
             result['y_token_sf'] = sf
-        elif sf_layout == 'col':
+        elif sf_layout in ('col', 'col_fp4'):
             result['y_gemm_sf'] = sf
         else:
             result.update(y_routed_sf=sf, y_shared_sf=sf)
-    if sf_layout in ('fp4', 'token_fp4'):
+    if sf_layout in ('fp4', 'token_fp4', 'col_fp4', 'extra_fp4'):
         result['y_fp4'], result['y_fp4_sf'] = mxfp4_reference(y_bf16)
     return result
 
@@ -203,11 +209,11 @@ def make_case(tokens=64, hidden=5120, seed=2026, num_sinkhorn_iters=20,
     if sf_layout == 'int8':
         outputs['y_int8'] = torch.empty_like(inputs['x'], dtype=torch.int8)
         outputs['y_int8_sf'] = torch.empty((tokens, 1), dtype=torch.float32, device='cuda')
-    if sf_layout in ('token', 'col', 'extra', 'token_fp4'):
+    if sf_layout in ('token', 'col', 'extra', 'token_fp4', 'col_fp4', 'extra_fp4'):
         outputs['y_fp8'] = torch.empty((tokens, hidden), dtype=torch.float8_e4m3fn, device='cuda')
         if sf_layout in ('token', 'token_fp4'):
             outputs['y_token_sf'] = torch.empty((tokens, 1), dtype=torch.float32, device='cuda')
-        elif sf_layout == 'col':
+        elif sf_layout in ('col', 'col_fp4'):
             outputs['y_gemm_sf'] = torch.empty_strided(
                 (tokens, hidden // 128), (1, (tokens + 3) // 4 * 4), dtype=torch.int32, device='cuda')
         else:
@@ -216,7 +222,7 @@ def make_case(tokens=64, hidden=5120, seed=2026, num_sinkhorn_iters=20,
             outputs['y_shared_sf'] = torch.empty_strided(
                 (rows, hidden // 128), (1, rows), dtype=torch.int32, device='cuda')[:tokens]
             inputs['shared_sf_block_m'] = shared_sf_block_m
-    if sf_layout in ('fp4', 'token_fp4'):
+    if sf_layout in ('fp4', 'token_fp4', 'col_fp4', 'extra_fp4'):
         outputs['y_fp4'] = torch.empty((tokens, hidden // 2), dtype=torch.uint8, device='cuda')
         outputs['y_fp4_sf'] = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device='cuda')
     return inputs, outputs, duplicates
@@ -254,17 +260,25 @@ def benchmark_case(inputs, outputs):
     if int(os.environ.get('DG_USE_PPU_TOOLS', 0)):
         print(' > Benchmark skipped (DG_USE_PPU_TOOLS=1)', flush=True)
         return
-    kernel_names = 'ppu0015_mega_mhc'
     if torch.cuda.get_device_capability() == (8, 0):
         # Match the column separator so the main phase excludes pre/finish.
         kernel_names = ('ppu0010_mega_mhc_tc01_pre ', 'ppu0010_mega_mhc_tc01 ',
                         'ppu0010_mega_mhc_tc01_finish ')
+    else:
+        with suppress_stdout_stderr(), torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            deep_gemm.mega_mhc(**inputs, **outputs)
+            torch.cuda.synchronize()
+        kernel_names = tuple(sorted({
+            f'{e.key.split("(")[0]} ' for e in prof.key_averages()
+            if 'ppu0015_mega_mhc' in e.key
+        }))
+        assert kernel_names, 'No Mega-mHC kernel found'
     t = bench_kineto(lambda: deep_gemm.mega_mhc(**inputs, **outputs),
                      kernel_names, suppress_kineto_output=True)
     if isinstance(t, tuple):
         assert all(phase_t > 0 for phase_t in t), f'Missing Mega-mHC phase timing: {t}'
         t = sum(t)
-    assert t > 0, 'No Mega-mHC kernel timing found'
     tokens, hidden = inputs['x'].shape
     output = ('int8' if 'y_int8' in outputs else
               ('fp8+fp4' if 'y_fp4' in outputs else 'fp8') if 'y_fp8' in outputs else
@@ -367,6 +381,10 @@ def check_graph(warmup=False, mode='shifted', *, tokens=None, hidden=None):
         with torch.cuda.stream(stream):
             deep_gemm.mega_mhc(**larger_inputs, **larger_outputs)
         stream.synchronize()
+        larger_ref = mhc_reference(**larger_inputs)
+        for name, value in logical_outputs(larger_outputs).items():
+            assert torch.isfinite(value).all(), (growth_tokens, name)
+            assert calc_diff(value, larger_ref[name]) < 5e-5, (growth_tokens, name)
         cases.append((num_tokens, inputs, outputs, stream, graph))
     for seed in (2027, 2028):
         expected = []
@@ -507,7 +525,7 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
         assert int(fp8_diff.max().item()) <= 1, f'Per-token FP8 max ULP diff {int(fp8_diff.max().item())}'
         assert float(calc_diff(actual['y_fp8'], fp8)) < 1e-6, 'Per-token FP8 rounding'
         assert_bitwise_equal(actual['y_token_sf'], sf, 'Per-token scale')
-    if sf_layout in ('fp4', 'token_fp4'):
+    if sf_layout in ('fp4', 'token_fp4', 'col_fp4', 'extra_fp4'):
         if store_bf16:
             fp4, fp4_sf = mxfp4_reference(actual['y_bf16'])
         else:
@@ -736,12 +754,135 @@ def check_int8_nan_rows(mode, hidden):
     torch.testing.assert_close(outputs['y_int8_sf'].cpu(), scale, rtol=0, atol=0, equal_nan=True)
 
 
+@torch.no_grad()
+def check_fp8_fp4_dump_replay(tokens=4096, hidden=5120):
+    run_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'run_deep_gemm.py')
+    test_dir = os.path.dirname(os.path.abspath(__file__))
+    for layout in ('col_fp4', 'extra_fp4'):
+        dump_code = (
+            'import torch, deep_gemm\n'
+            f'from test_mega_mhc import make_case\n'
+            f'inputs, outputs, _ = make_case(tokens={tokens}, hidden={hidden}, sf_layout={layout!r}, store_bf16=False, mode="shifted")\n'
+            'deep_gemm.mega_mhc(**inputs, **outputs)\n'
+            'torch.cuda.synchronize()\n'
+        )
+        env = dict(os.environ, PPU_LIB_SHOW_PARAMS='1', show_log='1')
+        env['PYTHONPATH'] = f"{test_dir}:{env.get('PYTHONPATH', '')}"
+        res = subprocess.run([sys.executable, '-c', dump_code], env=env, capture_output=True, text=True, check=True)
+        combined = res.stdout + '\n' + res.stderr
+        m = re.search(r'--format=(MegaMhc,[^\s]+)', combined)
+        assert m, f'Missing HGTX dump for {layout}:\n{combined}'
+        fmt = m.group(1)
+        assert f'sf_layout:{layout}' in fmt and 'store_bf16:0' in fmt, fmt
+        if layout == 'extra_fp4':
+            assert 'shared_sf_block_m:224' in fmt, fmt
+        orig_kernels = re.findall(r'\[MegaMhc\] kernel:(\S+)', combined)
+        assert orig_kernels and 'ppu0015_mega_mhc_large_tsm' not in orig_kernels, orig_kernels
+
+        replay = subprocess.run(
+            [sys.executable, run_script, f'--format={fmt}', '--ref_backend=device'],
+            env=dict(os.environ, show_log='1'),
+            capture_output=True, text=True, check=True,
+        )
+        replay_out = replay.stdout + '\n' + replay.stderr
+        replay_kernels = re.findall(r'\[MegaMhc\] kernel:(\S+)', replay_out)
+        assert set(orig_kernels).issubset(set(replay_kernels)), (orig_kernels, replay_kernels)
+        assert 'ppu0015_mega_mhc_large_tsm' not in replay_kernels, replay_kernels
+
+
+@torch.no_grad()
+def check_non_cooperative_fallback():
+    test_dir = os.path.dirname(os.path.abspath(__file__))
+    with tempfile.TemporaryDirectory(prefix='dg_mhc_nocoop_') as cache_dir:
+        code = (
+            'from test_mega_mhc import check\n'
+            'check(288, repeats=1, sf_layout="token_fp4", store_bf16=False)\n'
+            'check(4096, repeats=1, sf_layout="token_fp4", store_bf16=True)\n'
+        )
+        env = dict(
+            os.environ,
+            DG_MEGA_MHC_DISABLE_COOP='1',
+            DG_JIT_CACHE_DIR=cache_dir,
+            DG_JIT_PRINT_COMPILER_COMMAND='1',
+            show_log='1',
+        )
+        env['PYTHONPATH'] = f"{test_dir}:{env.get('PYTHONPATH', '')}"
+        res = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, check=True)
+        combined = res.stdout + '\n' + res.stderr
+        assert 'ppu0015_mega_mhc_large_tsm' not in combined, (
+            f'Unexpected large_tsm JIT/launch when cooperative launch is disabled:\n{combined}'
+        )
+
+
+@torch.no_grad()
+def check_jit_cache_keys():
+    test_dir = os.path.dirname(os.path.abspath(__file__))
+
+    def run_seq(tokens_seq, cache_dir, lib_root=None):
+        init_line = f'deep_gemm._C.init({lib_root!r}, deep_gemm.PPU_HOME)\n' if lib_root else ''
+        code = (
+            'import torch, deep_gemm\n'
+            f'{init_line}'
+            'deep_gemm.set_compile_mode(1)\n'
+            'from test_mega_mhc import make_case\n'
+            f'for m in {tuple(tokens_seq)!r}:\n'
+            '    inp, out, _ = make_case(tokens=m, hidden=5120, sf_layout="token_fp4", store_bf16=True, mode="shifted")\n'
+            '    deep_gemm.mega_mhc(**inp, **out)\n'
+        )
+        env = dict(os.environ, DG_JIT_CACHE_DIR=cache_dir, DG_JIT_PRINT_COMPILER_COMMAND='1')
+        env['PYTHONPATH'] = f"{test_dir}:{env.get('PYTHONPATH', '')}"
+        res = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, check=True)
+        out = res.stdout + '\n' + res.stderr
+        compiled = [l for l in out.splitlines() if 'Running HGCC command:' in l]
+        keys = {}
+        for root, _, files in os.walk(cache_dir):
+            if 'kernel.cu' in files:
+                src = open(os.path.join(root, 'kernel.cu')).read()
+                m_hash = re.search(r"// Includes' hash value: ([0-9a-f]+)", src)
+                m_name = re.search(r'void\s+(ppu0015_mega_mhc\w*)\s*\(', src)
+                if m_hash and m_name:
+                    keys[m_name.group(1)] = (os.path.basename(root), m_hash.group(1))
+        return keys, compiled
+
+    with tempfile.TemporaryDirectory(prefix='dg_mhc_keys_a_') as cache_a, \
+         tempfile.TemporaryDirectory(prefix='dg_mhc_keys_b_') as cache_b, \
+         tempfile.TemporaryDirectory(prefix='dg_mhc_keys_mod_') as cache_mod, \
+         tempfile.TemporaryDirectory(prefix='dg_mhc_root_') as tmp_root:
+        # Order A: Decode (M=48) -> FnBf16 + Large TSM (M=8192)
+        keys_a, _ = run_seq((48, 8192), cache_a)
+        for name in ('ppu0015_mega_mhc_decode', 'ppu0015_mega_mhc_fn_bf16', 'ppu0015_mega_mhc_large_tsm'):
+            assert name in keys_a, keys_a
+        assert len({keys_a[n][1] for n in ('ppu0015_mega_mhc_decode', 'ppu0015_mega_mhc_fn_bf16', 'ppu0015_mega_mhc_large_tsm')}) == 3, keys_a
+
+        # Order B: reversed order must produce identical keys and 0 recompiles on shared cache
+        keys_b, _ = run_seq((8192, 48), cache_b)
+        assert keys_b == keys_a, (keys_a, keys_b)
+        _, compiled_reuse = run_seq((8192, 48), cache_a)
+        assert len(compiled_reuse) == 0, f'Expected full cache reuse across launch orders, got: {compiled_reuse}'
+
+        # Editing only ppu0015_mega_mhc_large_tsm.cuh must invalidate Large TSM key while leaving Decode/FnBf16 intact
+        src_inc = os.path.join(os.path.dirname(os.path.abspath(deep_gemm.__file__)), 'include')
+        dst_inc = os.path.join(tmp_root, 'include')
+        shutil.copytree(src_inc, dst_inc, symlinks=True)
+        lt_hdr = os.path.join(dst_inc, 'deep_gemm', 'impls', 'ppu0015_mega_mhc_large_tsm.cuh')
+        with open(lt_hdr, 'a') as f:
+            f.write('\n// cache invalidation test probe\n')
+        keys_mod, _ = run_seq((48, 8192), cache_mod, lib_root=tmp_root)
+        assert keys_mod['ppu0015_mega_mhc_decode'] == keys_a['ppu0015_mega_mhc_decode'], (keys_a, keys_mod)
+        assert keys_mod['ppu0015_mega_mhc_fn_bf16'] == keys_a['ppu0015_mega_mhc_fn_bf16'], (keys_a, keys_mod)
+        assert keys_mod['ppu0015_mega_mhc_large_tsm'] != keys_a['ppu0015_mega_mhc_large_tsm'], (keys_a, keys_mod)
+
+
 def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
     arch = torch.cuda.get_device_capability()
     if mode in (None, 'shifted') and sf_layout in (None, 'bf16'):
         check_interface()
         check_graph()
         check_layout(65)
+    if mode in (None, 'shifted') and sf_layout is None and arch != (8, 0):
+        check_fp8_fp4_dump_replay()
+        check_non_cooperative_fallback()
+        check_jit_cache_keys()
     if mode in (None, 'shifted') and sf_layout in (None, 'token', 'token_fp4') and arch != (8, 0):
         check_per_token_fp8_boundaries()
     supported_layouts = ('bf16', 'int8') if arch == (8, 0) else ('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4')
@@ -752,7 +893,7 @@ def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
             check_int8_boundaries()
             check_int8_graph('shifted', 5120)
         for layout in layouts:
-            shifted_tokens = (1, 64, 65, 153, 200, 512, 520, 529, 624, 1016, 1024, 1025, 1248,
+            shifted_tokens = (1, 16, 47, 48, 64, 65, 80, 95, 96, 153, 200, 257, 288, 512, 520, 529, 624, 1016, 1024, 1025, 1248,
                               3834, 4095, 4096, 5334, 8192, 8193, 9984, 10321, 32768)
             if arch != (8, 0):
                 shifted_tokens += (65536, 65537) + ((131072,) if layout == 'token_fp4' else ())
@@ -780,7 +921,7 @@ if __name__ == '__main__':
     parser.add_argument('--mode', choices=('shifted', 'normal'))
     parser.add_argument('--hidden', type=int, choices=(4096, 5120, 7168))
     parser.add_argument('--sinkhorn-iters', type=int)
-    parser.add_argument('--sf-layout', choices=('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4', 'int8'))
+    parser.add_argument('--sf-layout', choices=('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4', 'col_fp4', 'extra_fp4', 'int8'))
     parser.add_argument('--store-bf16', type=int, choices=(0, 1), default=1)
     parser.add_argument('--benchmark', action='store_true', help='Run the shared kernel benchmark after correctness checks')
     args = parser.parse_args()

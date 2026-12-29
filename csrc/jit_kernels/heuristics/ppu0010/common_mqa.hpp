@@ -72,7 +72,7 @@ static int get_num_threads(const MqaLogitsConfig& config) {
     return (config.block_qh / config.warp_qh) * (config.block_kv / config.warp_kv) * 32;
 }
 
-static std::pair<unsigned, unsigned> get_mqa_logits_grid(
+static dim3 get_mqa_logits_grid(
         const MqaLogitsConfig& config, uint64_t seq_len_q, uint64_t seq_len_k, uint64_t capacity) {
     DG_HOST_ASSERT(capacity > 0);
     if (config.schedule == MqaLogitsSchedule::PersistentQ)
@@ -89,10 +89,21 @@ static std::pair<unsigned, unsigned> get_mqa_logits_grid(
         const uint64_t max_splits = std::min<uint64_t>(
             32, std::max<uint64_t>(1, std::min(key_tiles, static_cast<uint64_t>(config.kv_partitions) / 8)));
         uint64_t best_splits = 1;
+        // Two single-ring CTAs can share one KV split on irregular Q spans.
+        const uint64_t rings = config.wide_dsa && config.block_kv == config.warp_kv ? 2 : 1;
+        const uint64_t resident = capacity;
+        capacity = ceil_div(capacity, rings);
+        // A CU budget limits the grid, not physical CTA placement. Use
+        // uniform KV splits when logical waves differ from resident waves.
+        const bool balance_tail = config.wide_dsa && config.balance_output_tiles && q_grid >= capacity &&
+                                  key_tiles <= static_cast<uint64_t>(config.kv_partitions) && get_num_sms() == get_sm_count();
+        // Charge the KV pipeline startup once per split.
+        const double cta_cost = 4.0 + (balance_tail ? config.num_kv_stages : 0);
+        uint64_t best_waves = 0;
         double best_cost = 1e30;
         for (uint64_t s = 1; s <= max_splits; ++s) {
             const uint64_t waves = ceil_div(q_grid * s, capacity);
-            const double cost = static_cast<double>(waves) * (static_cast<double>(config.kv_partitions) / s + 4.0);
+            const double cost = static_cast<double>(waves) * (static_cast<double>(config.kv_partitions) / s + cta_cost);
             if (cost < best_cost) {
                 best_cost = cost;
                 best_splits = s;
@@ -104,7 +115,36 @@ static std::pair<unsigned, unsigned> get_mqa_logits_grid(
         if (config.wide_dsa && q_grid <= 2 && config.kv_partitions >= 512 && capacity >= q_grid) {
             best_splits = std::min<uint64_t>(capacity / q_grid, config.kv_partitions / 8);
         }
-        return {static_cast<unsigned>(q_grid), static_cast<unsigned>(best_splits)};
+        if (balance_tail) {
+            const uint64_t full = q_grid / capacity;
+            const uint64_t tail = q_grid % capacity;
+            const uint64_t tiles = config.kv_partitions;
+            if (!tail) return {static_cast<unsigned>(q_grid * rings), 1};
+            // Keep uniform slices for a partial Q tile following one full
+            // wave. Account for the longest slice over every candidate wave.
+            const bool uniform_tail = full == 1 && seq_len_q % config.block_q != 0;
+            for (uint64_t extra = 1; extra <= max_splits && full + extra <= 65535; ++extra) {
+                const uint64_t pieces = extra * capacity / tail;
+                // With complementary slices the second wave fills the gaps in
+                // the first. Additional waves cannot reduce that work.
+                const bool pair = !uniform_tail && extra == 2;
+                const auto span = pair ? ceil_div(tiles * tail, capacity) : extra * ceil_div(tiles, pieces);
+                const double cost = full * (tiles + cta_cost) + span + extra * cta_cost;
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_waves = full + extra;
+                }
+                if (pair || pieces >= max_splits) break;
+            }
+            if (best_waves)
+                return {static_cast<unsigned>(capacity * rings), static_cast<unsigned>(best_waves)};
+        }
+        // Pack the residual Q wave only if its KV slices fill the grid exactly.
+        // Z lets skewed requests keep the same uniform partition at replay.
+        if (rings > 1 && q_blocks > resident && seq_len_q % config.block_q == 0 &&
+            (q_blocks % resident) * rings * best_splits == resident && ceil_div(q_blocks, resident) <= 65535)
+            return dim3(resident, ceil_div(q_blocks, resident), rings * best_splits);
+        return dim3(q_grid * rings, best_splits);
     }
     const uint64_t q_workers = std::min(capacity, std::max(uint64_t{1}, q_blocks));
     const uint64_t key_tiles = ceil_div(seq_len_k, static_cast<uint64_t>(config.block_kv));
@@ -124,26 +164,36 @@ struct PagedTile {
     bool split_mblock;
     int tb_per_cu;
     bool direct_k_scale = false;
+    // Preserve latency hiding when packing independent KV tiles.
+    int min_kv_stages = 1;
 };
 
 struct PagedMqaConfig {
     PagedTile tile;
     int next_n, query_tiles, mma_heads;
-    bool grouped, is_fp8_h8;
+    bool grouped, packed_fp8_queries;
+    int primary_workers;
     bool tune_windows = false;
     int prefetch_max_q_span = 0;
+    int singleton_workers = 0;
+    int compact_workers = 0;
+    bool unroll_kv = false;
+    bool cache_second_q = false;
 
     int block_n() const { return query_tiles * mma_heads; }
 };
 
 struct PagedMetadataConfig {
-    int split_kv, num_workers, num_threads, smem_size, block_q;
+    PagedMqaConfig mqa;
+    int num_workers, num_threads, smem_size;
     bool sample_windows = false;
 };
 
 // Fixed M890 FP4 DSA grouped plan, resolved on the host and passed to JIT kernels.
 // Query capacity is independent of the number of valid rows in a request.
 struct FP4PagedVarlenConfig {
+    static constexpr int kSingleQWorkers = 6;
+
     static constexpr uint32_t kQueryHeadRows = 128;
     static constexpr uint32_t kBlockKV = 64;
     static constexpr uint32_t kWarpKV = 64;
@@ -154,7 +204,7 @@ struct FP4PagedVarlenConfig {
 
     // Keep eight math warps per CTA for both supported head counts: H32
     // uses split128, H64 split256. The default tiles fit five/three
-    // resident blocks respectively. The 39-CU H32 override below uses six.
+    // resident blocks respectively. Single-page H32 tiles use four warps.
     static constexpr uint32_t split_kv(uint32_t num_heads) {
         return kMathWarps * kWarpKV * num_heads / kQueryHeadRows;
     }
@@ -167,30 +217,49 @@ struct FP4PagedVarlenConfig {
     static constexpr uint32_t kSingletonCostMultiplier = 2;
 };
 
-static PagedTile get_fp4_varlen_tile(int num_heads, int page_kv, int rows, int num_sms) {
+static PagedTile get_fp4_varlen_tile(bool tune_h32, int num_heads, int page_kv, int rows) {
     using Config = FP4PagedVarlenConfig;
-    // The builder has no KV cache or page table. Pick one grid using only
-    // arguments shared by metadata and compute, including during graph replay.
-    if (num_sms == kM890PIndexerCUs && num_heads == 32) {
+    // The builder and scorer must agree on the primary grid and split size.
+    if (tune_h32) {
+        // A single Q tile needs finer KV splits. One math group per CTA
+        // leaves space for six resident two-Q, four-KV pipelines.
+        if (page_kv == Config::kBlockKV && rows <= static_cast<int>(Config::kQueryHeadRows) / num_heads)
+            return {Config::kQStages, Config::kKVSlots, page_kv, Config::kWarpKV, Config::kSplitMBlock, Config::kSingleQWorkers};
         // The P128 single-stage plan is calibrated for power-of-two VERIFY
         // grids from 8 to 1024 four-row requests. Six workers leave room
         // for two in-flight pairs of KV pages.
         // A singleton needs both pages per step to fill the math warps.
-        // Keep two Q stages for other P128 grids to reuse KV across query blocks.
+        // Keep two Q stages elsewhere so adjacent Q blocks can share KV.
         if (page_kv == 128 && rows >= 32 && rows <= 4096 && (rows & (rows - 1)) == 0)
             return {1, 4, 128, Config::kWarpKV, Config::kSplitMBlock, 6};
-        if (page_kv == 64) {
-            constexpr int workers = 6;
-            const bool single_tile = rows <= static_cast<int>(Config::kQueryHeadRows) / num_heads;
-            // A single query tile can split work at page granularity. Use the
-            // short pipeline for larger batches until the grid fills.
-            const int stages = single_tile || rows > workers * num_sms ? 4 : 2;
-            return {1, stages, single_tile ? page_kv : 2 * page_kv, Config::kWarpKV, Config::kSplitMBlock, workers};
-        }
     }
     return {Config::kQStages, Config::kKVSlots, static_cast<int>(Config::split_kv(num_heads)), Config::kWarpKV,
             Config::kSplitMBlock, static_cast<int>(Config::blocks_per_cu(num_heads))};
 }
+
+struct FP8PagedVarlenConfig {
+    // Q/pipeline startup cost, measured in packed KV iterations.
+    static constexpr int kSingletonSetupSteps = 2;
+    // Measured crossover: shorter KV cannot amortize the pending FP32 fragment.
+    static constexpr int kPipelinedEpilogueMinContext = 32768;
+
+    static bool pipeline_epilogue(int context, int heads, int mma_heads) {
+        return context >= kPipelinedEpilogueMinContext and heads == mma_heads;
+    }
+
+    static int query_capacity(torch::ScalarType dtype, int heads) {
+        if (get_ppu_arch() != AC_PPU0015 or dtype != torch::kFloat8_e4m3fn)
+            return 0;
+        // Calibrated capacities share the same scheduler and compute kernel.
+        // Wider groups for H64 regress singleton latency.
+        switch (heads) {
+            case 8: return 6;
+            case 32: return 5;
+            case 64: return 1;
+            default: return 0;
+        }
+    }
+};
 
 // Dynamic shared memory of the paged kernel, mirroring `PPU0010_PagedMqaLogits::SharedStorage`.
 // NOTES: the M extent is `split_kv` (all math warp groups), not `block_kv` -- verified against
@@ -214,6 +283,31 @@ static int get_paged_num_threads(int query_tiles, int split_kv, int warp_kv) {
     return query_tiles * (split_kv / warp_kv) * 32;
 }
 
+static int get_paged_vreg_hint(int warp_kv, int mma_heads, int head_dim, int datasize,
+                               bool is_fp4, bool grouped_fp8 = false) {
+    const int k_blocks = head_dim * datasize / 32;
+    const int mma_n = mma_heads / 16, mma_m = warp_kv / 16;
+    // Grouped FP8's measured address/epilogue overhead is eight registers lower.
+    const int vreg = 18 - (grouped_fp8 ? 8 : 0) + 4 * mma_n + 8 * mma_m * mma_n +
+                     4 * mma_m * k_blocks + 4 * mma_n * k_blocks + (is_fp4 ? 2 : 0);
+    return ceil_div(vreg, 8) * 8;
+}
+
+static int get_paged_tb_hint(int num_threads, int vreg, int smem) {
+    const int warps_per_we = std::min(512 / vreg, 8);
+    return std::min(8 * warps_per_we / (num_threads / 32), 262144 / smem);
+}
+
+static int get_grouped_fp8_tb_hint(const PagedTile& tile, int query_tiles, int mma_heads,
+                                  int head_dim, int weights_size = sizeof(float)) {
+    const int smem = get_paged_smem_config(tile, query_tiles * mma_heads, mma_heads, head_dim, 1, weights_size, false, true);
+    const int threads = get_paged_num_threads(query_tiles, tile.split_kv, tile.warp_kv);
+    const int vreg = get_paged_vreg_hint(tile.warp_kv, mma_heads, head_dim, 1, false, true);
+    const int tb_per_cu = get_paged_tb_hint(threads, vreg, smem);
+    DG_HOST_ASSERT(tb_per_cu > 0);
+    return std::min(8, tb_per_cu);
+}
+
 // 810E INT8 AVG packs H4/H8 queries into 16-column warp tiles.
 // Metadata and compute use this same plan; three KV stages hide page loads.
 static PagedTile get_int8_avg_paged_tile() {
@@ -223,22 +317,7 @@ static PagedTile get_int8_avg_paged_tile() {
 // Paged tile lookup with resource-based search for unlisted shapes.
 static PagedTile get_paged_mqa_logits_tile(int query_tiles, int mma_heads, int head_dim, int datasize, bool is_fp4) {
     // Preserve the existing FP32 resource estimate for BF16 weights/logits.
-    constexpr int weights_size = 4, logits_size = 4;
-
-    const auto& calc_vreg = [&](int warp_kv) {
-        const int k_block_max = head_dim * datasize / 32;
-        const int mma_n = mma_heads / 16;
-        const int mma_m = warp_kv / 16;
-        const int orig_vreg = 18 + 4 * mma_n * logits_size / 4 + 8 * mma_m * mma_n + 4 * mma_m * k_block_max +
-                               4 * mma_n * k_block_max + (is_fp4 ? 2 : 0);
-        return ceil_div(orig_vreg, 8) * 8;
-    };
-    const auto& calc_tb_per_sm = [&](int num_threads, int vreg, int smem) {
-        // max 8 warp slots per warp engine (64 warps / 8 WEs)
-        const int warps_per_we = std::min(512 / vreg, 8);
-        const int num_warps = 8 * warps_per_we;
-        return std::min(num_warps / (num_threads / 32), 262144 / smem);
-    };
+    constexpr int weights_size = 4;
 
     const auto& search_tile = [&]() {
         std::vector<PagedTile> tile_list;
@@ -253,7 +332,7 @@ static PagedTile get_paged_mqa_logits_tile(int query_tiles, int mma_heads, int h
                 for (bool split_mblock : {false, true}) {
                     if (split_mblock and not(is_fp4 and warp_kv >= 32))
                         continue;
-                    const int vreg = calc_vreg(split_mblock ? 16 : warp_kv);
+                    const int vreg = get_paged_vreg_hint(split_mblock ? 16 : warp_kv, mma_heads, head_dim, datasize, is_fp4);
                     // Compare stage_q=1 and stage_q=2, pick one based on tb_per_sm
                     std::vector<std::pair<int, int>> candidates;
                     for (int stage_q : {1, 2}) {
@@ -263,7 +342,7 @@ static PagedTile get_paged_mqa_logits_tile(int query_tiles, int mma_heads, int h
                         const PagedTile tile{stage_q, stage_k, split_kv, warp_kv, split_mblock, 0};
                         const int smem = get_paged_smem_config(tile, query_tiles * mma_heads, mma_heads, head_dim,
                                                                datasize, weights_size, is_fp4);
-                        const int tb_per_sm = calc_tb_per_sm(num_threads, vreg, smem);
+                        const int tb_per_sm = get_paged_tb_hint(num_threads, vreg, smem);
                         if (tb_per_sm == 0)
                             continue;
                         candidates.emplace_back(stage_q, tb_per_sm);
@@ -306,39 +385,112 @@ static PagedTile get_paged_mqa_logits_tile(int query_tiles, int mma_heads, int h
     return search_tile();
 }
 
+// Preserve thread count while distributing one query over finer KV warps.
+static PagedTile get_paged_mqa_narrow_tile(PagedTile tile) {
+    const int factor = std::max(1, std::min(tile.split_kv / 64, tile.warp_kv / 16));
+    tile.split_kv /= factor;
+    tile.warp_kv /= factor;
+    return tile;
+}
+
 static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_heads, int head_dim, torch::ScalarType qk_dtype,
                                           bool is_fp4, bool has_indices, int query_rows, int num_sms,
-                                          int64_t pool_pages = 0, int64_t table_entries = 0) {
+                                          int64_t pool_pages = 0, int64_t table_entries = 0, int max_context_len = 0) {
     DG_HOST_ASSERT(page_kv == 16 or page_kv == 32 or (page_kv > 0 and page_kv % 64 == 0));
     TORCH_CHECK(page_kv != 16 or (num_heads == 4 and qk_dtype == torch::kFloat8_e4m3fn) or
                 (is_fp4 and (num_heads == 4 or num_heads == 8)),
                 "page_kv=16 requires M890 FP8 AVG (4 heads) or MXFP4 AVG (4 or 8 heads)");
-    const bool is_fp8_h8 = qk_dtype == torch::kFloat8_e4m3fn and num_heads == 8;
-    // H32/H64 FP8 and INT8 already have one block-table row per query.
-    const bool grouped = has_indices and ((is_fp4 and num_heads >= 32) or is_fp8_h8);
-    // Longer FP8 requests span multiple six-query groups.
-    if (grouped) {
-        constexpr int kFP8GroupedBlockQ = 6;
-        next_n = is_fp4 ? FP4PagedVarlenConfig::kQueryHeadRows / num_heads : kFP8GroupedBlockQ;
-    }
-    // H4/H8 pack multiple queries into a 16-column MMA tile.
     const int mma_heads = std::max(16, num_heads);
+    const int queries_per_warp = mma_heads / num_heads;
+    const bool packed_fp8_queries = qk_dtype == torch::kFloat8_e4m3fn and queries_per_warp == 2;
+    const int fp8_capacity = FP8PagedVarlenConfig::query_capacity(qk_dtype, num_heads);
+    const bool grouped = has_indices and ((is_fp4 and num_heads >= 32) or fp8_capacity != 0);
+    if (grouped and not is_fp4) {
+        next_n = fp8_capacity;
+        const int query_tiles = ceil_div(next_n, queries_per_warp);
+        const int warp_kv = std::min(32, 1024 / mma_heads);
+        // Each grouped task loads Q once. Reserve one KV slot per singleton
+        // lane, or three complete stages when two query tiles share a KV load.
+        const int kv_slots = std::max(query_tiles, 3 * (query_tiles / 2));
+        // A single independent query retains the existing bandwidth-oriented tile.
+        PagedTile tile = query_tiles == 1 and queries_per_warp == 1
+            ? get_paged_mqa_logits_tile(query_tiles, mma_heads, head_dim, 1, false)
+            : PagedTile{1, kv_slots, 64, warp_kv, false, 0,
+                        queries_per_warp > 1 and page_kv >= 64, queries_per_warp > 1 ? 3 : 1};
+        tile.tb_per_cu = get_grouped_fp8_tb_hint(tile, query_tiles, mma_heads, head_dim);
+        if (query_tiles == 1 and queries_per_warp == 1) {
+            const auto narrow = get_paged_mqa_narrow_tile(tile);
+            tile.tb_per_cu = std::max(tile.tb_per_cu, get_grouped_fp8_tb_hint(narrow, query_tiles, mma_heads, head_dim));
+        }
+        PagedMqaConfig config{tile, next_n, query_tiles, mma_heads, grouped, packed_fp8_queries, num_sms * tile.tb_per_cu};
+        // Reserve a separate singleton plan only when Q can fill two grouped waves.
+        // Both plans must count work in the same KV units.
+        if (queries_per_warp == 1 && query_tiles > 1 && query_rows >= 2 * num_sms * tile.tb_per_cu) {
+            const auto single = get_paged_mqa_logits_tile(1, mma_heads, head_dim, 1, false);
+            if (single.split_kv == tile.split_kv)
+                config.singleton_workers = num_sms * single.tb_per_cu;
+        }
+        return config;
+    }
+    if (grouped)
+        next_n = FP4PagedVarlenConfig::kQueryHeadRows / num_heads;
+    // H4/H8 pack multiple queries into a 16-column MMA tile.
     const int query_tiles = ceil_div(next_n, mma_heads / num_heads);
     PagedTile tile;
-    if (grouped and is_fp4) {
-        tile = get_fp4_varlen_tile(num_heads, page_kv, query_rows, num_sms);
+    // Grouped FP8 returned above. Keep two Q stages for grouped FP4
+    // when the scheduling budget is smaller than the device.
+    const bool tune_h32 = grouped && num_heads == 32 && num_sms == get_sm_count();
+    if (grouped) {
+        tile = get_fp4_varlen_tile(tune_h32, num_heads, page_kv, query_rows);
     } else if (not is_fp4 and qk_dtype == torch::kInt8 and num_heads <= 8) {
         tile = get_int8_avg_paged_tile();
-    } else if (is_fp8_h8 or (is_fp4 and num_heads == 8)) {
+    } else if (packed_fp8_queries or (is_fp4 and queries_per_warp == 2)) {
         DG_HOST_ASSERT(query_tiles >= 1 and query_tiles <= 3);
         // FP8 uses direct scale loads for three query pairs on pages of 64+ keys.
         tile = is_fp4 ? PagedTile{2, 3, 256, 64, false, query_tiles <= 2 ? 4 : 3}
-                      : PagedTile{1, 3, 64, 32, false, 8, query_tiles == 3 and page_kv >= 64};
+                      : PagedTile{1, 3, 64, 32, false, 8, query_tiles == 3 and page_kv >= 64, 3};
     } else {
         tile = get_paged_mqa_logits_tile(query_tiles, mma_heads, head_dim, c10::elementSize(qk_dtype), is_fp4);
     }
-    PagedMqaConfig config{tile, next_n, query_tiles, mma_heads, grouped, is_fp8_h8};
-    if (is_fp4 && grouped && num_heads == 32 && page_kv == 128 && num_sms == kM890PIndexerCUs) {
+    PagedMqaConfig config{tile, next_n, query_tiles, mma_heads, grouped, packed_fp8_queries, num_sms * tile.tb_per_cu};
+    using Plan = FP4PagedVarlenConfig;
+    if (tune_h32 && page_kv == Plan::kBlockKV && tile.split_kv == 2 * page_kv) {
+        config.compact_workers = num_sms * Plan::kSingleQWorkers;
+        // Bound the addressable work by the logical table and output width.
+        // Allocated KV pages include unrelated requests and unused capacity.
+        const int64_t pages = ceil_div(int64_t(max_context_len), int64_t(page_kv));
+        const int64_t entries = std::min(table_entries, pages * query_rows);
+        const int pages_per_rotation = tile.stage_k * (tile.split_kv / page_kv);
+        // A padded table covering the output range has no information
+        // about page sharing.
+        const bool full_width = entries == pages * query_rows;
+        const int rotation = config.primary_workers * query_tiles * pages_per_rotation;
+        const bool full_grid = query_rows > config.compact_workers * query_tiles;
+        const int64_t window = int64_t(query_rows) * pages_per_rotation * tile.stage_q;
+        const bool long_stream = entries > window * tile.stage_k;
+        // Once a full grid can stream both Q stages, favor the sixth CTA
+        // up to one Q tile per physical page. Longer streams favor KV reuse.
+        const int rows_per_page = full_grid && entries >= window && !long_stream ? query_tiles : tile.stage_q;
+        // A single two-block window fits in shared memory. For short
+        // streams, use the sixth CTA only after every worker has a row.
+        const bool enough_rows = query_rows > (long_stream ? tile.stage_q * query_tiles
+                                                          : config.compact_workers);
+        const bool bandwidth_bound = entries >= rotation * (full_grid ? 1 : tile.stage_q);
+        // Packed starts reserve all ones. Amortize staging the extra
+        // register fragment over a full set of KV rotations.
+        if (max_context_len <= UINT16_MAX * tile.split_kv && enough_rows && bandwidth_bound &&
+            (full_width || rows_per_page * pool_pages >= entries)) {
+            config.tile.stage_q = 1;
+            config.tile.tb_per_cu = Plan::kSingleQWorkers;
+            // Short tables can overestimate reuse. Count pages instead
+            // of splits to amortize the extra Q registers over more work.
+            const int cache_threshold = rotation * (full_width ? tile.stage_k : pages_per_rotation);
+            config.cache_second_q = long_stream && entries >= cache_threshold;
+        } else {
+            config.unroll_kv = entries >= pages_per_rotation * rotation || (full_width && long_stream);
+        }
+    }
+    if (tune_h32 && page_kv == 128) {
         const int workers = num_sms * tile.tb_per_cu;
         if (tile.stage_q == 1) {
             if (query_rows > workers)
@@ -358,21 +510,68 @@ static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_head
     return config;
 }
 
+// Use independent Q workers when short KV cannot amortize grouped startup.
+// Keep the measured two-wave crossover independent of Q buffering depth.
+static PagedMqaConfig get_paged_mqa_compute_config(const PagedMqaConfig& config,
+        int page, int heads, int dim, torch::ScalarType dtype, bool is_fp4,
+        int max_context, int queries, int sms) {
+    if (!config.grouped || is_fp4 || config.next_n == 1 || config.mma_heads != heads)
+        return config;
+    const auto single = get_paged_mqa_config(1, page, heads, dim, dtype, false, false, queries, sms);
+    if (queries >= sms * single.tile.tb_per_cu &&
+        max_context <= 2 * config.tile.split_kv * config.query_tiles)
+        return single;
+    return config;
+}
+
+// Prefer page-sized math groups when the warp tile fits.
+static int get_paged_mqa_block_kv(const PagedTile& tile, int page_kv, int block_kv) {
+    return std::max(tile.warp_kv, std::min(page_kv, block_kv));
+}
+
+// Metadata reserves the finer tile's capacity; execution may coalesce workers.
+static PagedTile get_paged_mqa_compute_tile(const PagedMqaConfig& config, int head_dim,
+                                            int max_context_len, int weights_size, bool is_fp4, int batch_size, int num_sms) {
+    auto tile = config.tile;
+    if (not config.grouped or is_fp4 or config.next_n != 1)
+        return tile;
+    const auto narrow = get_paged_mqa_narrow_tile(tile);
+    // Amortize the finer mainloop only when it removes substantial KV padding.
+    if (max_context_len <= narrow.split_kv or
+        (batch_size >= 2 * num_sms * tile.tb_per_cu and max_context_len <= tile.split_kv * tile.stage_k and
+         align(max_context_len, tile.split_kv) - align(max_context_len, narrow.split_kv) >= tile.split_kv / 2))
+        tile = narrow;
+    tile.tb_per_cu = get_grouped_fp8_tb_hint(tile, config.query_tiles, config.mma_heads, head_dim, weights_size);
+    return tile;
+}
+
 static PagedMetadataConfig get_paged_mqa_logits_metadata_config(
         int next_n, int page_kv, int num_heads, int head_dim, torch::ScalarType qk_dtype, int batch_size, int num_sms,
         bool is_fp4, bool has_indices) {
     const auto config = get_paged_mqa_config(
         next_n, page_kv, num_heads, head_dim, qk_dtype, is_fp4, has_indices, batch_size, num_sms);
-    const int workers = num_sms * config.tile.tb_per_cu;
-    const int block_q = config.grouped ? config.next_n : 0;
+    const int workers = config.primary_workers;
     if (config.grouped and is_fp4)
         // Sampling live lengths pays off only on larger multi-window grids.
-        return {config.tile.split_kv, workers, 256, 0, block_q, config.tune_windows && batch_size > 128};
+        return {config, workers, config.compact_workers ? 512 : 256, 0, config.tune_windows && batch_size > 128};
+    if (config.grouped) {
+        // Cover one scan tile without reducing the CTA width for larger batches.
+        const int scan_rows = std::min(batch_size, 1024);
+        return {config, workers, align(std::min(1024, std::max({256, workers + 1, scan_rows})), 32), 0};
+    }
     int threads = std::min(batch_size, 1024);
-    if (config.is_fp8_h8 or (num_heads == 4 and qk_dtype == torch::kFloat8_e4m3fn))
+    if (config.packed_fp8_queries or (num_heads == 4 and qk_dtype == torch::kFloat8_e4m3fn))
         // Let small batches emit worker_count+1 boundaries in parallel.
         threads = align(std::min(1024, std::max(batch_size, workers + 1)), 32);
-    return {config.tile.split_kv, workers, threads, batch_size * 4, block_q};
+    return {config, workers, threads, batch_size * 4};
+}
+
+static uint32_t get_paged_mqa_metadata_scratch_rows(uint32_t queries, uint32_t threads,
+                                                   uint64_t shared_limit) {
+    const uint32_t rows = align(queries, threads);
+    const uint64_t bytes = uint64_t(rows) * 6 * sizeof(uint32_t)
+        + threads / 32 * sizeof(uint64_t);
+    return bytes <= shared_limit ? rows : 0;
 }
 
 // Resident Q capacity before optional KV balancing. The resident-CTA count is
@@ -525,19 +724,37 @@ static MqaLogitsConfig get_best_configs(torch::ScalarType qk_dtype, int seq_len_
 
     if (is_fp4) {
         // FP4 DSA is BF16-only with H32/H64; AVG returned above.
-        // Compressed DSA uses a wide 512x128 8-stage batched tile (2x KV reuse)
-        // with a 2D (q_block, kv_split) grid; uncompressed retains the 256x256 tile.
+        // Uncompressed logits retain the original 256x256 tile.
         config.warp_qh = 64;
         config.warp_kv = 64;
         config.num_q_stages = 1;
         const int kv_span = std::min(seq_len_k, max_seqlen_k);
-        config.wide_dsa = is_compressed && kv_span >= 8192 &&
+        constexpr int wide_qh = 512;
+        const bool long_kv = kv_span >= 8192;
+        // Short KV lists need two resident waves to amortize the wide tile.
+        // H64 balances output tiles without changing its head reduction.
+        const int wave_rows = get_mqa_q_rows_per_wave(wide_qh / num_heads, num_sms, 2);
+        // In short packed H64 extensions, a Q tile crossing a request
+        // boundary can span both KV windows. Keep the narrower main tile.
+        const bool packed_prefix = num_heads == 64 && kv_span < seq_len_k && seq_len_q < seq_len_k;
+        const bool balance = (!packed_prefix || seq_len_k >= 8192) &&
+            ((long_kv && num_heads == 32) || seq_len_q >= (long_kv ? 1 : 2) * wave_rows);
+        config.wide_dsa = is_compressed && (balance || long_kv) &&
                           logits_dtype == torch::kBFloat16 && (num_heads == 32 || num_heads == 64);
-        config.block_qh = config.wide_dsa ? 512 : 256;
+        config.block_qh = config.wide_dsa ? wide_qh : 256;
         config.block_q = config.block_qh / num_heads;
         config.block_kv = config.wide_dsa ? 128 : 256;
         config.num_kv_stages = config.wide_dsa ? 8 : 3;
         if (config.wide_dsa) {
+            // Uniform KV splits on a reduced grid also benefit from the
+            // balanced K-copy layout when H64 has less than one Q wave.
+            config.balance_output_tiles = balance || num_sms < get_sm_count();
+            if (balance && num_heads == 32) {
+                // At two full waves of four CTAs per CU, split the KV rings.
+                const bool single_ring = long_kv && seq_len_q > 4 * wave_rows;
+                if (single_ring) config.block_kv = config.warp_kv;
+                config.num_kv_stages = single_ring ? config.block_qh / config.warp_qh - 2 : 10;
+            }
             config.kv_partitions = std::max(1, ceil_div(kv_span, config.block_kv));
             config.schedule = MqaLogitsSchedule::QKVGrid;
         } else if (is_compressed && seq_len_k >= 2048 && seq_len_k < 8192 &&

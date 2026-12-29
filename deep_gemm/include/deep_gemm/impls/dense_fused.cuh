@@ -33,4 +33,18 @@ __device__ __forceinline__ void load_bf16_fragment(const BF16* data, int rows, i
     }
 }
 
+// Read a channelwise or blockwise FP32 scale at logical coordinates.
+__device__ __forceinline__ float scale_at(Scales s, int row, int k) {
+    const int row_group = s.gran_rows == 1 ? row : row / s.gran_rows;
+    const int group = s.k_stride == 0 ? 0 : k / s.gran_k;
+    return s.data[int64_t(row_group) * s.row_stride + group * s.k_stride];
+}
+
+// Pack four consecutive E4M3 bytes into one MMA register, padding tail rows.
+__device__ __forceinline__ uint32_t operand(const uint8_t* data, int64_t pitch, int row, int rows, int k) {
+    if (row >= rows) return 0;
+    const auto* ptr = data + row * pitch + k;
+    return uint32_t(ptr[0]) | uint32_t(ptr[1]) << 8 | uint32_t(ptr[2]) << 16 | uint32_t(ptr[3]) << 24;
+}
+
 }  // namespace deep_gemm::dense_fused
