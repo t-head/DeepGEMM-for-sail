@@ -450,6 +450,7 @@ public:
         bool prefetch_c_in_prologue = false;
         DenseBf16Layout layout{};
         bool warp_column_store = false;
+        bool two_atom_tail = false;
     };
 
     struct GemmArguments {
@@ -515,7 +516,7 @@ public:
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, use_packed_store, info.kernel_name, info.overlap_prologue,
                                info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major,
-                               info.warp_column_store);
+                               info.warp_column_store, info.two_atom_tail);
         if constexpr (WithC)
             return std::tuple_cat(key, std::make_tuple(info.prefetch_c_in_prologue));
         else
@@ -562,6 +563,7 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
             std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             use_packed_store ? "true" : "false",
             info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
+            info.two_atom_tail ? ", false, false, false, false, false, true" :
             info.warp_column_store ? ", false, false, false, false, true" :
             info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
                              : kRowBias ? fmt::format(", {}, {}", info.layout.a_m_major, info.layout.b_n_major)
@@ -1733,10 +1735,19 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             n % block_n != 0 && n % warp_n == 0 && n % 2 == 0 &&
             reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
             std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;
+        // Only the last of three 16-column atoms needs a column guard.
+        const bool two_atom_tail = Variant == Bf16GemmVariant::kDefault &&
+            std::is_same_v<ElementOutput, cutlass::bfloat16_t> && use_memory_policies &&
+            !limited && !overlap_on && !nonpersistent && layout.nt() &&
+            block_k == 64 && warp_k == block_k && k > 2048 && num_stages == 4 &&
+            block_m == 4 * warp_m && block_n == 4 * warp_n && warp_n == 48 &&
+            n % warp_n == 32 &&
+            reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
+            std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
-                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout, warp_column_store},
+                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout, warp_column_store, two_atom_tail},
             .launch_args = {grid, block_cute_free, smem_cute_free},
             .kernel_params = params,
         };

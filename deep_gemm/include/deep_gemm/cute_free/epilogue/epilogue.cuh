@@ -30,7 +30,7 @@ namespace epilogue {
 // =============================================================================
 
 template <typename Element, typename CLayoutT, int WARP_M, int WARP_N, bool IsAlignedN, bool UsePackedStore,
-          bool VectorStore = false, bool WarpColumnStore = false>
+          bool VectorStore = false, bool WarpColumnStore = false, bool TwoAtomTail = false>
 struct Epilogue {
   using ElementOutput = Element;
   using CLayout = CLayoutT;
@@ -100,9 +100,10 @@ struct Epilogue {
     // Adjacent pairs packed by ElemTraits::cvt_pack: (d0,d1),(d2,d3),(d4,d5),(d6,d7)
     // Pointer-increment mode: only one multiply for base_ptr, rest are additions.
 
-    if constexpr (WarpColumnStore) {
+    if constexpr (WarpColumnStore || TwoAtomTail) {
+      static_assert(!TwoAtomTail || (!WarpColumnStore && WARP_N == 48 && kMmaN == 16));
       static_assert(UsePackedStore && !WithC && !IsAlignedN && WARP_N % kMmaN == 0);
-      // N is a multiple of WARP_N. Only skip this store, never the next tile.
+      // Skip empty warps only for this tile.
       if (n_offset + warp_col * WARP_N >= max_col) return;
     }
     const int first_row = m_offset + warp_row * WARP_M + t_row;
@@ -146,7 +147,8 @@ struct Epilogue {
           }
         }
       }
-    } else if constexpr (kIsAlignedN || WarpColumnStore) {
+    } else if constexpr (kIsAlignedN || WarpColumnStore || TwoAtomTail) {
+      const bool full_warp = !TwoAtomTail || n_offset + warp_col * WARP_N <= max_col - WARP_N;
       StorageType* mma_m_base = base_ptr;
 
       #pragma unroll
@@ -159,6 +161,7 @@ struct Epilogue {
           StorageType* mma_n_ptr = mma_m_base;
           #pragma unroll
           for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
+            if (!full_warp && mma_n == 2) continue;
             store_pair<WithC>(mma_n_ptr, ptr_D, ptr_C, accum[mma_m][mma_n][1], accum[mma_m][mma_n][0]);
             store_pair<WithC>(mma_n_ptr + kHalfMmaN, ptr_D, ptr_C, accum[mma_m][mma_n][5], accum[mma_m][mma_n][4]);
             mma_n_ptr += kMmaN;
@@ -170,6 +173,7 @@ struct Epilogue {
           StorageType* mma_n_ptr = mma_m_base;
           #pragma unroll
           for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
+            if (!full_warp && mma_n == 2) continue;
             store_pair<WithC>(mma_n_ptr + row_half_stride, ptr_D, ptr_C, accum[mma_m][mma_n][3], accum[mma_m][mma_n][2]);
             store_pair<WithC>(mma_n_ptr + row_half_stride + kHalfMmaN, ptr_D, ptr_C, accum[mma_m][mma_n][7], accum[mma_m][mma_n][6]);
             mma_n_ptr += kMmaN;
