@@ -57,6 +57,7 @@ struct MegaMoEPhaseConfig {
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
+    bool direct_waves = false;
 };
 
 static constexpr int fp4_pre_dispatch_threads(int hidden) {
@@ -344,6 +345,25 @@ static MegaMoEL1Config get_l1_config(
     return {gemm.tile, copy.num_blocks, copy.k_tiles_per_flag};
 }
 
+// Start assigning whole waves once routing variance can push an expert
+// past a full M tile. Keep the dynamic queue for long runs of N tiles.
+static void tune_l1_waves(MegaMoEL1Config& config, int n, int k, int ranks, int rows) {
+    constexpr int copy_blocks = 4;
+    if (ranks < 4 || ranks > 32 || config.num_sms <= copy_blocks || config.block_n != 256 ||
+        config.warp_m != 64 || config.warp_n != 64 || n % 512 || k % 512 || k < 1024 || n < 3072)
+        return;
+
+    // One grid wave should cover the N tiles of at least two M blocks.
+    if (n / config.block_n > config.num_sms / 2)
+        return;
+    const int bm = config.block_m;
+    const bool wide = bm == 256 && config.block_k == 128 && config.num_stages == 3;
+    const int reserve = static_cast<int>(std::ceil(1.5 * std::sqrt(rows)));
+    if (rows <= bm - reserve)
+        return;
+    config.direct_waves = wide;
+}
+
 static int bf16_scatter_smem_size(const MegaMoEPhaseConfig& config) {
     // Two BF16 slabs alternate within the mainloop allocation.
     return 2 * (config.block_m / config.warp_m) * 16 * config.block_n * static_cast<int>(sizeof(cutlass::bfloat16_t));
@@ -392,10 +412,10 @@ static const char* gated_activation_name(GatedActivation activation) {
 static const MegaMoEConfig& get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
     int hidden, int intermediate_hidden, int expected_m, int num_sms,
-    int num_tokens, int num_topk, GatedActivation activation) {
+    int num_tokens, int num_topk, GatedActivation activation, bool replicas, bool split_sync) {
     auto key = std::make_tuple(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                                hidden, intermediate_hidden, expected_m, num_sms,
-                               num_tokens, num_topk, activation);
+                               num_tokens, num_topk, activation, replicas, split_sync);
     static thread_local std::map<decltype(key), MegaMoEConfig> cache;
     if (const auto found = cache.find(key); found != cache.end())
         return found->second;
@@ -411,6 +431,8 @@ static const MegaMoEConfig& get_mega_moe_config(
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms, tuning.gemm2.tile)
     };
+    if (!split_sync && !replicas && activation == GatedActivation::SwiGLU && !tuning.gemm1.pull_ctas)
+        tune_l1_waves(config.l1, intermediate_hidden * 2, hidden / 2, num_ranks, expected_m - 1);
     if (const int pull = tuning.gemm1.pull_ctas.value_or(0); pull > 0 && pull < num_sms)
         config.l1.copy_blocks = pull;
     return cache.emplace(std::move(key), config).first->second;

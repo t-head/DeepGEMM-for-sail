@@ -33,7 +33,7 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
           Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, bool AdaptiveRows = false,
-          int CopyLoadBudget = 16>
+          int CopyLoadBudget = 16, bool DirectWaves = false>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -144,7 +144,7 @@ struct MegaMoEMxfp4Kernel {
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
-        Ranks, CopyBlocks, KTilesPerFlag, TopK>;
+        Ranks, CopyBlocks, KTilesPerFlag, TopK, 2, DirectWaves>;
     struct Kernel {
         static constexpr bool kWaitByRank = Ranks <= 32 && !HasReplicas;
         using ProblemShape = Shape<int, int, int, int>;
@@ -225,7 +225,9 @@ struct MegaMoEMxfp4Kernel {
             uint32_t turn = 0;
             auto next_l1 = [&]() __attribute__((always_inline)) {
                 if constexpr (kPrefetchL1) {
-                    const uint32_t work = __ppu_read_firstlane(tickets[turn]);
+                    const uint32_t work = scheduler.has_direct_work()
+                        ? scheduler.next_direct_work()
+                        : scheduler.queued_work(__ppu_read_firstlane(tickets[turn]));
                     sched::IndexedMegaMoEBlocks blocks{scheduler_params.copy_grouped_layout,
                                                        scheduler.num_aligned_m_blocks};
                     if (!scheduler.template select_work<BM, Scheduler::kNumNBlocks>(work, m_block, n_block, blocks))
@@ -236,6 +238,8 @@ struct MegaMoEMxfp4Kernel {
                     scheduler.curr_cumsum_m = __ppu_read_firstlane(scheduler.curr_cumsum_m);
                     m_block = __ppu_read_firstlane(m_block);
                     n_block = __ppu_read_firstlane(n_block);
+                    // The last direct tile primes the first queued tile.
+                    if (scheduler.has_direct_work()) return true;
                     // GEMM1 barriers publish the next ticket before it is consumed.
                     turn ^= 1;
                     auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + 1);
@@ -246,7 +250,8 @@ struct MegaMoEMxfp4Kernel {
             };
             if constexpr (kPrefetchL1) {
                 auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + 1);
-                sched::MegaMoEWorkQueue{counter, tickets}.prime(tid);
+                if (!scheduler.has_direct_work())
+                    sched::MegaMoEWorkQueue{counter, tickets}.prime(tid);
                 more = next_l1();
             } else if constexpr (kPrefetchStages > 0) {
                 epilogue_smem = smem_buf + kSlabA;
