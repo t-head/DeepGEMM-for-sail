@@ -16,6 +16,7 @@ from . import _C
 # Configs
 from ._C import (
     use_deterministic_algorithms,
+    get_deterministic_algorithms,
     set_num_sms,
     get_num_sms,
     set_tc_util,

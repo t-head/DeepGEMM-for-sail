@@ -76,7 +76,7 @@ DenseGemm,data_type:bf16,m:7,n:16,k:128,device:810e,output_alias:input,expect_er
 DenseGemm,data_type:bf16,m:7,n:16,k:128,device:810e,accumulate:separate,c_stride:32,num_sms:1
 
 # NoTSM: M/N tails in the custom kernel, split-K partials, and standard short-K writes.
-# The same valid NT buffers must be rejected by the three M890-only entry points.
+# Check both determinism settings on NT and reject the three M890-only entry points.
 DenseGemm,data_type:bf16,m:127,n:136,k:128,device:810e,check_api:1,check_contract:1
 DenseGemm,data_type:bf16,m:512,n:48,k:4096,device:810e,check_api:1
 DenseGemm,data_type:bf16,m:1024,n:4096,k:64,device:810e,num_sms:1

@@ -40,6 +40,7 @@ def test_bf16_dense_launches(tmp_path):
         DenseGemm,data_type:bf16_bf16_fp32,layout:nn,m:192,n:256,k:128,accumulate:alias
         DenseGemm,data_type:bf16,m:1,n:12,k:7168,num_sms:12
         DenseGemm,data_type:bf16,m:1,n:12,k:7168,num_sms:4
+        DenseGemm,data_type:bf16,m:160,n:2304,k:64,batch_invariant:1,num_sms:4
         DenseGemm,data_type:bf16,layout:tn,m:128,n:16384,k:7168
         DenseGemm,data_type:bf16,layout:tt,m:152,n:3840,k:7168
         DenseGemm,data_type:bf16,layout:nn,m:450,n:4096,k:1024
@@ -52,12 +53,12 @@ def test_bf16_dense_launches(tmp_path):
     # The profiler reads its environment once per process. Run one launch per valid case.
     runner = os.path.join(os.path.dirname(__file__), 'run_deep_gemm.py')
     env = dict(os.environ, PPU_LIB_SHOW_PARAMS='1', show_log='1', PYTHONPATH=os.pathsep.join(sys.path))
-    cmd = [sys.executable, runner, '--caselist', cases, '--disable_acc', '--require_supported']
+    cmd = [sys.executable, '-u', runner, '--caselist', cases, '--disable_acc', '--require_supported']
     result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, text=True)
     log = result.stdout
     assert result.returncode == 0, log
     records = re.findall(r'\[DeepGemm\] --format=(DenseGemm,.*)', log)
-    assert len(records) == 12, log  # Rejected configs must not produce replay records.
+    assert len(records) == 13, log  # Rejected configs must not produce replay records.
     assert 'data_type:bf16_bf16_fp32' in records[2] and 'accumulate:alias' in records[2], log
     blocks = [int(x) for x in re.findall(r'threadblock_count:(\d+)', log)]
     tiles = [tuple(map(int, dims)) for dims in re.findall(
@@ -65,6 +66,10 @@ def test_bf16_dense_launches(tmp_path):
     bm, bn, _ = tiles[0]
     assert len(blocks) == len(records) and blocks[0] == ceil_div(33, bm) * ceil_div(95, bn), log
     assert blocks[1] == 4 and blocks[3] == 12 and 0 < blocks[4] <= 4, log
+    # The deterministic NT case has enough tiles to fill the four-CU budget.
+    # Check the launched grid separately from the budget in the replay record.
+    assert {'batch_invariant:1', 'num_sms:4'} <= set(records[5].split(',')), log
+    assert blocks[5] == 4, log
     assert any(launch.startswith('[128, 16384, 7168]') and 'waves:1,' in launch
                for launch in log.split('problem:')), log
     # Long-K TT and short-K NN both fit a single wave of square tiles.
@@ -90,7 +95,8 @@ def _bf16_launches(tmp_path, cases, adaptive):
         for layout, m, n, k in cases))
     runner = os.path.join(os.path.dirname(__file__), 'run_deep_gemm.py')
     env = dict(os.environ, DG_BF16_ADAPTIVE=str(adaptive), PYTHONPATH=os.pathsep.join(sys.path))
-    cmd = [sys.executable, runner, '--caselist', path, '--require_supported']
+    # Buffered Python output can split a native launch record in the middle of a field.
+    cmd = [sys.executable, '-u', runner, '--caselist', path, '--require_supported']
     for flags in ([], ['--disable_acc']):
         if flags:
             env['show_log'] = '1'
@@ -126,14 +132,19 @@ def test_bf16_small_k_launches(tmp_path):
 
 def test_bf16_buffered_launches(tmp_path):
     # Positive and negative dispatch checks paired with their own input shapes.
+    # At N=7168, K=4096 the one-wave tile applies only for 96 < M <= 128.
+    wave_tile = 'ThreadblockShape[128, 192, 64], WarpShape[32, 48, 64]'
     selected = {
-        ('nt', 128, 7168, 5376): 'ThreadblockShape[128, 192, 64], WarpShape[32, 48, 64]',
-        ('nn', 128, 5376, 7168): 'ThreadblockShape[128, 192, 64], WarpShape[32, 48, 64]',
+        ('nt', 128, 7168, 4096): wave_tile,
+        ('nt', 128, 7168, 5376): wave_tile,
+        ('nn', 128, 5376, 7168): wave_tile,
         ('nt', 256, 5120, 5120): 'ThreadblockShape[256, 160, 64], WarpShape[32, 80, 64]',
         ('nn', 1025, 4096, 4096): 'ThreadblockShape[160, 256, 64]',
         ('tn', 4096, 2048, 257): 'Buffered:',
     }
     excluded = {
+        ('nt', 96, 7168, 4096): wave_tile,
+        ('nt', 256, 7168, 4096): wave_tile,
         ('nt', 193, 4096, 4096): 'ThreadblockShape[256, 160, 64]',
         ('nn', 640, 4096, 4096): 'ThreadblockShape[160, 256, 64]',
         ('nt', 1025, 2048, 2048): 'ThreadblockShape[160, 256, 64]',
