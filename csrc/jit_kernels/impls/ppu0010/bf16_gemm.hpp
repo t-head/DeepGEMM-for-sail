@@ -1737,12 +1737,14 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             n % block_n != 0 && n % warp_n == 0 && n % 2 == 0 &&
             reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
             std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;
-        // Only the last of three 16-column atoms needs a column guard.
+        // Only full warps write beyond the first two 16-column atoms.
         const bool two_atom_tail = Variant == Bf16GemmVariant::kDefault &&
             std::is_same_v<ElementOutput, cutlass::bfloat16_t> && use_memory_policies &&
             !limited && !overlap_on && !nonpersistent && layout.nt() &&
-            block_k == 64 && warp_k == block_k && k > 2048 && num_stages == 4 &&
-            block_m == 4 * warp_m && block_n == 4 * warp_n && warp_n == 48 &&
+            block_k == 64 && warp_k == block_k && k > 2048 &&
+            ((num_stages == 4 && warp_n == 48) ||
+             (num_stages == 3 && warp_m == 64 && warp_n == 80)) &&
+            block_m == 4 * warp_m && block_n == 4 * warp_n &&
             n % warp_n == 32 &&
             reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
             std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;

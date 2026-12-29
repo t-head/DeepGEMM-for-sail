@@ -102,7 +102,7 @@ struct Epilogue {
 
     if constexpr (WarpColumnStore || TwoAtomTail || ThreeAtomTail) {
       static_assert(!ThreeAtomTail || (!TwoAtomTail && !WarpColumnStore && WARP_N == 80 && kMmaN == 16));
-      static_assert(!TwoAtomTail || (!WarpColumnStore && WARP_N == 48 && kMmaN == 16));
+      static_assert(!TwoAtomTail || (!WarpColumnStore && (WARP_N == 48 || WARP_N == 80) && kMmaN == 16));
       static_assert(UsePackedStore && !WithC && !IsAlignedN && WARP_N % kMmaN == 0);
       // Skip empty warps only for this tile.
       if (n_offset + warp_col * WARP_N >= max_col) return;
