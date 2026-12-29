@@ -60,8 +60,13 @@ struct MegaMoEMxfp4Kernel {
         Arch, uint16_t, true, Int<cute::max(Rows, 16)>, Int<kScaleCols>, true, 0, false>;
 
     // Merge when the busier scale warp saves at least one AIU load per MMA K step.
-    static constexpr int kMaxPanelLoads = cute::max(PanelScale<BM>::InstNum, PanelScale<BN>::InstNum);
-    static constexpr bool kUseLinearScales = kIsLinear1 && kMaxPanelLoads > kScaleCols;
+    static constexpr bool kThreeFragments = kIsLinear1 && WM == 48;
+    static constexpr bool kUseLinearScales = [] {
+        if constexpr (kThreeFragments)
+            return PanelScale<BN>::InstNum > kScaleCols;
+        else
+            return kIsLinear1 && cute::max(PanelScale<BM>::InstNum, PanelScale<BN>::InstNum) > kScaleCols;
+    }();
 
     template <int Rows>
     struct LinearScale {
@@ -104,9 +109,12 @@ struct MegaMoEMxfp4Kernel {
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
         WarpPipeline, AdaptiveRows, kIsLinear1 || kSplitL2Loads, kDirectScatter>;
 
-    template <int Rows>
-    using ScaleOperand = std::conditional_t<kUseLinearScales, LinearScale<Rows>, PanelScale<Rows>>;
-    using Mainloop = MainloopFor<ScaleOperand<BM>, ScaleOperand<BN>>;
+    // BM288 ends in a partial 64-row panel. Use contiguous SFA for both WM48 tiles.
+    template <bool Linear>
+    using StageMainloop = MainloopFor<
+        std::conditional_t<Linear || kThreeFragments, LinearScale<BM>, PanelScale<BM>>,
+        std::conditional_t<Linear, LinearScale<BN>, PanelScale<BN>>>;
+    using Mainloop = StageMainloop<kUseLinearScales>;
 
     static constexpr bool kPrefetchL1 = DG_MEGAMOE_L1_PREFETCH_ONE;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
@@ -140,7 +148,7 @@ struct MegaMoEMxfp4Kernel {
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
         Ranks, WideScatterOffset, WarpPipeline, 0, epilogue::kTokenPanelMask<N>,
-        kPrefetchStages ? kSlabB - kSlabA : 0, kEarlyRoute, TopK, kDirectScatter>;
+        kPrefetchStages ? kSlabB - kSlabA : 0, kEarlyRoute, TopK, kDirectScatter, scatter_pipeline::kFp4Slots>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
@@ -159,8 +167,8 @@ struct MegaMoEMxfp4Kernel {
         union OverlaidStorage {
             typename Mainloop::SharedStorage mainloop;
             typename Epilogue::SharedStorage epilogue;
-            // Fused dispatch still uses the host's padded shared memory budget.
-            typename MainloopFor<PanelScale<BM>, PanelScale<BN>>::SharedStorage dispatch;
+            // Match the host allocation even when SFB panels are merged.
+            typename StageMainloop<false>::SharedStorage dispatch;
         };
         struct PipelineStorage {
             typename Mainloop::SharedStorage mainloop;
@@ -304,6 +312,8 @@ struct MegaMoEMxfp4Kernel {
                     }
                 }
             } else {
+                if constexpr (WarpPipeline)
+                    more = scheduler.fetch_next_work(m_block, n_block);
                 auto make_tile = [&](uint32_t m) {
                     typename Mainloop::Params tile{};
                     tile.problem_shape = {m, n, k};
@@ -353,7 +363,7 @@ struct MegaMoEMxfp4Kernel {
                 }
                 #pragma clang loop licm(disable)
                 while (true) {
-                    if constexpr (kPrefetchL1 || kPrefetchStages > 0) {
+                    if constexpr (kPrefetchL1 || kPrefetchStages > 0 || WarpPipeline) {
                         if (!more) break;
                     } else if constexpr (kIsLinear1) {
                         if (!scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
@@ -392,7 +402,18 @@ struct MegaMoEMxfp4Kernel {
                     if constexpr (kIsLinear1) {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
                     } else if constexpr (WarpPipeline) {
-                        epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
+                        // Independent scatter storage leaves both operand slots free.
+                        // Start the next tile before handing this one to the scatter warps.
+                        const auto previous_m = m_block;
+                        more = scheduler.fetch_next_work(m_block, n_block);
+                        if (more) {
+                            const auto rows = scheduler.curr_problem_m();
+                            auto next = make_tile(rows);
+                            Mainloop::template compute_tile<Stages - 1>(next, ProblemShape{rows, n, k, 1},
+                                make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
+                            pipeline.preloaded_stages = Stages - 1;
+                        }
+                        epilogue.produce(TileShape{}, previous_m, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
                         const uint32_t expert = scheduler.problem_index();
                         const uint32_t offset = scheduler.curr_offset_m();
@@ -432,7 +453,8 @@ struct MegaMoEMxfp4Kernel {
     };
 
     static_assert(is_supported_megamoe_rank_count(Ranks), "unsupported MegaMoE rank count");
-    static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256,
+    static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256 ||
+                  (kThreeFragments && DirectWaves && (BM == 192 || BM == 288)),
                   "unsupported MegaMoE block M");
     static_assert(!kIsLinear1 ||
                   (K > 0 && N > 0 && Groups > 0 && N % 64 == 0 &&

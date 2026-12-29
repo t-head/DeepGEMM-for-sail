@@ -52,6 +52,8 @@ inline constexpr const char* GemmTypeS[] = {
 enum class MegaMoEPhaseKind { Linear1, Linear2 };
 
 namespace scatter_pipeline {
+inline constexpr int kFp4Slots = 4;
+inline constexpr int kRowsPerSlot = 32;
 inline constexpr int kComputeThreads = 256;
 inline constexpr int kScatterThreads = 256;
 inline constexpr int kCtaThreads = kComputeThreads + kScatterThreads;

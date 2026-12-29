@@ -80,7 +80,7 @@ public:
         if constexpr (!kIsLinear1)
             return false;
         auto& info = a.launch_info;
-        if (a.split_sync || a.replica_weights.weights)
+        if (a.split_sync || (a.replica_weights.weights && !info.direct_waves))
             return false;
 
         // One warp owns 64 gate/up columns. Two MXFP4 groups share a scale word.
@@ -97,7 +97,8 @@ public:
     static bool use_l1_prefetch(const Args& a) {
         const auto& info = a.launch_info;
         // Register quantization leaves operand slot zero intact across the epilogue.
-        return a.register_quant && get_env<int>("DG_MEGAMOE_L1_PREFETCH_ONE", 1) != 0 &&
+        // The three-fragment warp spills with a second tile live across the epilogue.
+        return a.register_quant && info.warp_m != 48 && get_env<int>("DG_MEGAMOE_L1_PREFETCH_ONE", 1) != 0 &&
                info.block_m >= 128 && info.num_stages == 3 && info.k_tiles_per_flag > 0 &&
                info.k > info.block_k &&
                FusedSfaPartitionLayout::first_k_tile(ceil_div(info.k, 32), info.block_k, 1) >= 1;
@@ -113,6 +114,8 @@ public:
 
     static bool use_adaptive_rows(const Args& a) {
         const auto& info = a.launch_info;
+        if (kIsLinear1 && info.direct_waves && info.block_m == 192)
+            return true;
         if (a.split_sync || a.replica_weights.weights || info.warp_pipeline)
             return false;
 
@@ -310,13 +313,15 @@ static auto make_linear2_args(
     layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, const MegaMoEL2Config& config) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
+    const int threads = config.warp_pipeline ? scatter_pipeline::kCtaThreads : config.num_warps() * 32;
     return typename Runtime::Args{
         .kernel_name = "ppu0015_fp4_fp4_mega_moe_l2",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
-                        .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX},
-        .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
+                        .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX,
+                        .warp_pipeline = config.warp_pipeline},
+        .launch_args = {dim3(1), dim3(threads), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, m, l2_acts, l2_acts_sf, l2_weights, l2_weights_sf),
         .epilogue = {.src_info = src_info, .masked_m = masked_m,
                      .token_capacity = static_cast<uint32_t>(num_max_tokens_per_rank)},
