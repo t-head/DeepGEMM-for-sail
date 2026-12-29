@@ -382,20 +382,27 @@ public:
                 sf_desc.dim_w = WARP_M;
                 sf_desc.dim_h = full_batch ? kBatchKV : 1;
                 sf_desc.stride_w = full_batch ? BLOCK_KV : WARP_M;
-                #pragma unroll
-                for (uint32_t s = 0; s < kBatchKV; ++s) {
-                    const uint32_t row_off = base_row + s * BLOCK_KV;
-                    if (full_batch || row_off < kv_end) {
-                        if (!full_batch)
-                            k_desc.dim_h = sf_desc.dim_w = static_cast<int>(min(static_cast<uint32_t>(WARP_M), kv_end - row_off));
+                if (full_batch) {
+                    // Keep the common case free of per-panel bounds and descriptor changes.
+                    #pragma unroll
+                    for (uint32_t s = 0; s < kBatchKV; ++s) {
+                        const uint32_t row_off = base_row + s * BLOCK_KV;
                         LoadKPanel::copy(dst_k + s * kPanelKStageStride,
                                          params.ptr_k + static_cast<size_t>(row_off) * BLOCK_K, k_desc, 0, 0);
-                        if (!full_batch)
-                            LoadSFPanel::copy(dst_sf + s * WARP_M, params.k_sf + row_off, sf_desc, 0, 0);
+                    }
+                    LoadSFBatch::copy(dst_sf, params.k_sf + base_row, sf_desc, 0, 0);
+                } else {
+                    #pragma unroll
+                    for (uint32_t s = 0; s < kBatchKV; ++s) {
+                        const uint32_t row_off = base_row + s * BLOCK_KV;
+                        if (row_off >= kv_end) continue;
+                        k_desc.dim_h = sf_desc.dim_w = static_cast<int>(
+                            min(static_cast<uint32_t>(WARP_M), kv_end - row_off));
+                        LoadKPanel::copy(dst_k + s * kPanelKStageStride,
+                                         params.ptr_k + static_cast<size_t>(row_off) * BLOCK_K, k_desc, 0, 0);
+                        LoadSFPanel::copy(dst_sf + s * WARP_M, params.k_sf + row_off, sf_desc, 0, 0);
                     }
                 }
-                if (full_batch)
-                    LoadSFBatch::copy(dst_sf, params.k_sf + base_row, sf_desc, 0, 0);
                 cp_async_fence();
             };
 
