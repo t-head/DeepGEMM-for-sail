@@ -963,7 +963,8 @@ def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
         check_layout(65)
     if mode in (None, 'shifted') and sf_layout is None and arch != (8, 0):
         # Run the full shared-add matrix separately via test_shared_expert_graph().
-        test_shared_expert_graph((65, 81, 97, 256, 2048), ('token_fp4',))
+        test_shared_expert_graph((65, 81, 97, 2048), ('token_fp4',))
+        test_shared_expert_graph((255, 256, 257), ('token', 'token_fp4'))
         test_shared_expert_graph((4096,), ('col',))
         check_fp8_fp4_dump_replay()
         check_non_cooperative_fallback()

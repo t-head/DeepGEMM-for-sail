@@ -4595,6 +4595,15 @@ def test_mega_mhc(args):
         if args.get('case') == 'layout' and get_acc_check():
             from test_mega_mhc import check_layout
             return check_layout(kwargs['tokens'], kwargs['hidden'], mode)
+        if args.get('case') == 'shared_graph':
+            if not (kwargs['shared_expert'] and mode == 'shifted' and kwargs['hidden'] == 5120
+                    and kwargs['num_sinkhorn_iters'] == 20 and sf_layout in ('token', 'token_fp4')):
+                raise ValueError('MegaMhc shared_graph requires shifted shared add, H=5120, 20 iterations and per-token FP8')
+            check(**kwargs)
+            if get_acc_check() and not os.environ.get('HGGC_WARM_UP') and deep_gemm.get_compile_mode() != 1:
+                from test_mega_mhc import test_shared_expert_graph
+                test_shared_expert_graph((kwargs['tokens'],), (sf_layout,), store_bf16=kwargs['store_bf16'])
+            return
         if args.get('case') == 'interface_graph':
             from test_mega_mhc import check_graph
             graph_kwargs = dict(tokens=kwargs['tokens'], hidden=kwargs['hidden'], mode=mode)
