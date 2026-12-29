@@ -262,17 +262,17 @@ public:
         peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
         const uint32_t bits = deep_gemm::epilogue::quant::mxfp4_scale_bits(peak);
         const float inv = deep_gemm::epilogue::quant::mxfp4_inverse(bits);
-        uint32_t p = 0;
+        int p = 0;
         #pragma unroll
-        for (int j = 0; j < 4; ++j)
-          p |= uint32_t(deep_gemm::epilogue::quant::fp4_pair(v[2*j+1] * inv, v[2*j] * inv)) << (8*j);
+        for (int j = 3; j >= 0; --j)
+          p = __ppu_f322f4_rtte(v[2*j] * inv, v[2*j+1] * inv, p, 0);
 
         // Transpose four lanes of four bytes. Each byte still holds two
         // values four columns apart, so deinterleave the nibbles locally.
-        uint32_t q = __byte_perm(p, __shfl_xor_sync(0xffffffffu, p, 1), sel1);
+        uint32_t q = __prmt(p, __shfl_xor_sync(0xffffffffu, p, 1), sel1);
         const uint32_t swap = (q ^ (q >> 4)) & 0x00f000f0u;
         q ^= swap ^ (swap << 4);
-        const uint32_t u = __byte_perm(q, __shfl_xor_sync(0xffffffffu, q, 2), sel2);
+        const uint32_t u = __prmt(q, __shfl_xor_sync(0xffffffffu, q, 2), sel2);
         if (row < valid) {
           constexpr int delta = 16 * WARP_ON_M * decltype(im)::value + 8 * decltype(mm)::value;
           reinterpret_cast<uint32_t*>(out + delta * row_bytes)[c] = u;
