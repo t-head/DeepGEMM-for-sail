@@ -1527,6 +1527,18 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     nst = 4;
                     ns = std::min<int64_t>(num_sms, blocks(bm, bn));
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                } else if (multi_row && bm == 256 && n % bn != 0 && use_memory_policies &&
+                           bf16_overlap_rectangle(m, n, k, 256, waves(320, 256), num_sms) &&
+                           blocks(320, 256) < blocks(bm, bn) &&
+                           panels(320, 256) <= panels(bm, bn)) {
+                    // Rotate the three-stage rectangle to enable store/load overlap
+                    // while reducing CTA count without extra panel traffic.
+                    bm = 320;
+                    bn = 256;
+                    wm = 80;
+                    wn = 64;
+                    ns = std::min<int64_t>(num_sms, blocks(bm, bn));
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 } else if (partial_column && waves(240, 240) <= waves(bm, bn) &&
                            15 * blocks(240, 240) <= 16 * blocks(bm, bn) &&
                            10 * panels(240, 240) <= 11 * panels(bm, bn)) {
