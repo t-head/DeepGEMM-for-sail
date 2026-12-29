@@ -474,9 +474,13 @@ static int fp4_decode_group_m(int expected_m, int hidden, int intermediate, int 
 // Choose the shared M geometry from the two work queues. This is a
 // profitability decision only. Shape and workspace checks live at launch.
 static int fp4_decode_block_m(int expected_m, int hidden, int intermediate, int groups, int sms,
-                              bool dense_fanout) {
+                              int topk, int ranks) {
     constexpr int narrow = 64, wide = 128;
     const int rows = expected_m - 1;
+    // EP64 uses its own density limit, including when the cap is below BM64.
+    const int max_rows = ranks == 64 ? get_env<int>("DG_MEGAMOE_FP4_DECODE_EP64_MAX_AVG_M", 130) : wide;
+    if (max_rows > 0 && rows > max_rows)
+        return 0;
     const int up = 2 * intermediate / 256, down = hidden / 256;
     const bool wide_projections = 2 * std::min(up, down) >= sms;
     // Use sqrt(rows) as a margin for routing variance. A second M panel
@@ -485,12 +489,12 @@ static int fp4_decode_block_m(int expected_m, int hidden, int intermediate, int 
         return rows <= bm && (bm - rows) * (bm - rows) >= rows;
     };
     if (!fits(narrow)) {
-        if (rows > wide || (wide_projections && !fits(wide)))
+        if (wide_projections && !fits(wide))
             return 0;
         // With dense fan-out the fused grid joins after GEMM1. A wide N
         // projection can cover the CUs with two panels, so allow up to
         // two resident CTAs per CU. Leave narrower projections to grouping.
-        const bool dense_grid = dense_fanout && 2 * std::max(up, down) > sms && groups <= 2 * sms;
+        const bool dense_grid = topk >= ranks && 2 * std::max(up, down) > sms && groups <= 2 * sms;
         return groups < sms || dense_grid ? wide : 0;
     }
 

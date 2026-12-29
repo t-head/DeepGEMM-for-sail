@@ -447,7 +447,9 @@ static void ppu0015_fp4_fp4_mega_moe(
         int64_t(num_topk) * num_max_tokens_per_rank * hidden <= UINT32_MAX;
     // Both projections require complete 256-column tiles and 64-byte
     // packed K tiles. Do not inspect the routing buffer before capture.
-    const bool eligible = allow_decode && num_tokens > 0 && num_ranks >= 8 && num_ranks <= 32 &&
+    const bool supported_ranks = (num_ranks >= 8 && num_ranks <= 32) ||
+        (num_ranks == 64 && get_env<int>("DG_MEGAMOE_FP4_DECODE_EP64", 0));
+    const bool eligible = allow_decode && num_tokens > 0 && supported_ranks &&
         hidden % 512 == 0 && intermediate_hidden % 128 == 0 && intermediate_hidden >= 384 &&
         num_topk <= 16 && sms > 4;
     // Keep the existing optional EP32 overrides separate from automatic selection.
@@ -468,7 +470,7 @@ static void ppu0015_fp4_fp4_mega_moe(
             const bool balanced = route == "balanced";
             int bm = balanced ? (int64_t(num_tokens) * num_topk <= 64LL * num_experts_per_rank ? 64 : 128)
                 : fp4_decode_block_m(expected_m, hidden, intermediate_hidden, num_experts_per_rank, sms,
-                                     num_topk >= num_ranks);
+                                     num_topk, num_ranks);
             int group_m = 1;
             if (!bm) {
                 group_m = fp4_decode_group_m(expected_m, hidden, intermediate_hidden,
