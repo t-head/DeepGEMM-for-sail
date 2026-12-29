@@ -228,7 +228,7 @@ __device__ __forceinline__ uint32_t build_balanced_schedule(
 
 template <uint32_t kNumThreads, uint32_t kNumMaxBlocksCap, uint32_t kNumSlots,
           uint32_t SPARSE_BLOCK_KV, bool kUseUnalignedKs, bool kIsPaged, uint32_t PAGE_KV,
-          bool kIndependent, bool kTuned>
+          bool kIndependent, bool kTuned, bool kScatter>
 __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     const uint32_t num_q_tokens, const uint32_t num_kv_tokens,
     const uint32_t* cu_seq_len_k_start, const uint32_t* cu_seq_len_k_end,
@@ -256,13 +256,40 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
         constexpr uint32_t blocks_per_step = kNumKVBlocksPerSplit / kBlockQ;
         const uint32_t dense_span = num_max_sparse_blocks + num_max_sparse_blocks / blocks_per_step;
         const uint32_t sample = (num_q_tokens - 1) * (tid % warpSize) / (warpSize - 1);
-        const bool scattered = context_lens[sample] > dense_span * SPARSE_BLOCK_KV &&
+        // A row pair runs for the longer list. Split by work when a sampled
+        // row has less than half a list of work.
+        const uint32_t length = context_lens[sample];
+        const bool balanced = length >= num_max_sparse_blocks * SPARSE_BLOCK_KV / kBlockQ;
+        const uint32_t peer = sample ^ 1u;
+        const bool shared = peer < num_q_tokens && indices[sample] == indices[peer];
+        const bool scattered = length > dense_span * SPARSE_BLOCK_KV &&
             sparse_kv_block_indices[uint64_t(sample + 1) * num_max_sparse_blocks - 1] >= dense_span;
-        const bool gather = __ballot_sync(0xffffffffu, scattered);
+        const uint32_t mask = __ballot_sync(0xffffffffu, scattered);
+        // A few outliers do not justify independent rows unless request
+        // boundaries break global pairs without leaving singleton queries.
+        const uint32_t other = (sample & 1u) ? sample + 1 : sample - 1;
+        const bool paired = shared || (other < num_q_tokens && indices[sample] == indices[other]);
+        const bool misaligned = !__all_sync(0xffffffffu, shared) && __all_sync(0xffffffffu, paired);
+        // Singleton requests cannot share pages. Keep Row for compact
+        // lists if the last split wave wastes at most one lane per warp
+        // across the grid. Deep tail splits pay off only on short grids.
+        const uint32_t pairs = math::ceil_div(num_q_tokens, kBlockQ);
+        const uint32_t tail = pairs % kNumSlots;
+        const uint32_t parts = kNumSlots / max(tail, 1u);
+        const bool packed = !tail || ((parts <= kNumTbPerCuPPU0015 || pairs < kBlockQ * kNumSlots) &&
+            (kNumSlots - parts * tail) * warpSize <= pairs * parts);
+        const uint32_t compact = __ballot_sync(0xffffffffu, length < num_max_sparse_blocks * SPARSE_BLOCK_KV * kBlockQ);
+        // More resident work also amortizes independent gathers in sparse pools.
+        const uint32_t waves = min(pairs / kNumSlots, kBlockQ);
+        const uint32_t sparse_pages = num_max_sparse_blocks - waves * (num_max_sparse_blocks / blocks_per_step);
+        const bool sparse = __any_sync(0xffffffffu, length >= sparse_pages * PAGE_KV);
+        const bool many = __popc(mask) * blocks_per_step >= warpSize;
+        const bool gather = mask && __all_sync(0xffffffffu, balanced) &&
+            (__any_sync(0xffffffffu, paired) ? misaligned || many :
+             (packed && __popc(compact) * kBlockQ >= warpSize) || (sparse && many));
         // Global pairs match the producer's request-relative pairs only
         // when every request begins on a pair boundary.
         if (gather && num_max_sparse_blocks >= kNumThreads) {
-            const uint32_t tail = math::ceil_div(num_q_tokens, kBlockQ) % kNumSlots;
             const bool near_wave = min(tail, kNumSlots - tail) <= kNumTbPerCuPPU0015;
             // A short tail can already split each pair across a full CU of workers.
             const bool split_tail = !near_wave && tail * kNumTbPerCuPPU0015 <= kNumSlots;
@@ -736,12 +763,12 @@ __device__ __forceinline__ void sparse_mqa_logits_metadata_device(
     const uint32_t total_kv_splits = workspace_state->num_kv_splits;
     const auto schedule_entries = reinterpret_cast<ScheduleEntry*>(kv_splits + total_kv_splits);
     bool scheduled = false;
-    if constexpr (kTuned && !kIsPaged) {
+    if constexpr (kTuned && !kIsPaged && kScatter) {
         // Each query pair owns one disjoint range of splits. Invert the
         // balanced cuts to find the first column, then scatter its entries
         // in parallel instead of chasing split headers down each column.
         // Keep the original walk for small grids and 64-bit cut arithmetic.
-        if (num_q_tokens >= kBlockQ * kNumSlots && total_kv_splits >= kNumSlots &&
+        if (total_kv_splits >= kNumSlots &&
             total_kv_splits <= (UINT32_MAX - kNumSlots) / kNumSlots) {
             for (uint32_t slot = tid; slot < kNumSlots; slot += kNumThreads)
                 smem_max_entries[slot] = 0;

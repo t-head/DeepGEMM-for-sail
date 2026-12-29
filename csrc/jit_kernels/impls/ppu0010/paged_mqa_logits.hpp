@@ -101,12 +101,12 @@ public:
 extern "C" __global__ void {}(
     uint32_t nq, const uint32_t* lengths, const uint32_t* indices,
     uint32_t* metadata, uint32_t* units, uint64_t* suffix) {{
-    deep_gemm::fp4_varlen_metadata<{}, {}, {}, {}, {}, {}, {}, {}>(nq, lengths, indices,
+    deep_gemm::fp4_varlen_metadata<{}, {}, {}, {}, {}, {}, {}, {}, {}>(nq, lengths, indices,
         reinterpret_cast<deep_gemm::FP4VarlenCTAStart*>(metadata),
         units, suffix);
 }}
 )", kKernelName, args.block_q, args.split_kv, args.workers, args.singleton_cost_multiplier,
-            args.shared_rows, args.num_cus, args.tune_windows, args.compact_workers);
+            args.shared_rows, args.num_cus, args.tune_windows, args.compact_workers, args.launch_args.block_dim.x);
     }
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args.nq, args.lengths,
@@ -452,7 +452,8 @@ static torch::Tensor paged_mqa_logits_metadata(const torch::Tensor& context_lens
         const int rows = config.num_workers + 1 + mqa.compact_workers / 2;
         const int metadata_words = rows * 2;
         constexpr int SharedRows = FP4VarlenMetadataRuntime::kSharedWorkspaceRows;
-        const int shared_rows = batch_size <= SharedRows ? SharedRows : 0;
+        const int shared_rows = mqa.compact_workers && batch_size <= 32 ? 32 :
+                                (batch_size <= SharedRows ? SharedRows : 0);
         const int suffix_offset = align(metadata_words + batch_size, 2);
         // Retain the builder workspace through graph capture with the metadata owner.
         // Only the visible two-column view is consumed by the logits kernel.

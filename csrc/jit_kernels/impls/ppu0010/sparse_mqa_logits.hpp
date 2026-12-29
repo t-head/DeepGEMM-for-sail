@@ -129,6 +129,7 @@ constexpr bool kIsPaged = {};
 constexpr uint32_t kPageKV = {};
 constexpr bool kIndependent = {};
 constexpr bool kTuned = {};
+constexpr bool kScatter = {};
 
 extern "C"
 __global__ void {}(
@@ -139,7 +140,7 @@ __global__ void {}(
   const uint32_t* __restrict__ sparse_kv_block_indices, const uint32_t num_max_sparse_blocks,
   uint8_t* __restrict__ metadata, uint8_t* __restrict__ workspace) {{
   sparse_mqa_logits::sparse_mqa_logits_metadata_device<
-      kNumThreads, kNumMaxBlocksCap, kNumSlots, kSparseBlockKV, kUseUnalignedKs, kIsPaged, kPageKV, kIndependent, kTuned>(
+      kNumThreads, kNumMaxBlocksCap, kNumSlots, kSparseBlockKV, kUseUnalignedKs, kIsPaged, kPageKV, kIndependent, kTuned, kScatter>(
       num_q_tokens, num_kv_tokens, cu_seq_len_k_start, cu_seq_len_k_end, context_lens, block_table,
       block_table_width, block_table_stride, indices, sparse_kv_block_indices, num_max_sparse_blocks, metadata, workspace);
 }}
@@ -149,6 +150,7 @@ __global__ void {}(
             args.launch_info.sparse_block_kv, args.launch_info.use_unaligned_ks ? "true" : "false",
             args.launch_info.is_paged ? "true" : "false", args.launch_info.page_kv,
             args.launch_info.independent ? "true" : "false", args.launch_info.tuned ? "true" : "false",
+            !args.launch_info.is_paged && args.kernel_args.num_q_tokens >= kBlockQ * args.launch_info.num_slots,
             args.launch_info.kernel_name);
     }
 
@@ -276,6 +278,7 @@ public:
         bool compact_gather = false;
         bool independent = false;
         bool tight_pages = false;
+        uint32_t pool_stages = 0;
     };
 
     struct Args {
@@ -292,7 +295,7 @@ namespace deep_gemm {{
 
 using AttnKernel = cutlass::gemm::kernel::PPUSparseMqaLogitsFP4<
   uint8_t, float, __ppu_bfloat16, __ppu_bfloat16,
-  64, deep_gemm::sparse_mqa_logits::kSplitKV, 32, {}, 1, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
+  64, deep_gemm::sparse_mqa_logits::kSplitKV, 32, {}, 1, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>;
 
 // The host computes these instead of reading them off the kernel type, so pin them down here
 static_assert(AttnKernel::SharedStorageSize == {}, "host/device shared memory size mismatch");
@@ -316,6 +319,7 @@ __global__ {} void {}(
             args.launch_info.compact_gather ? "true" : "false",
             args.launch_info.independent ? "true" : "false",
             args.launch_info.tight_pages ? "true" : "false",
+            args.launch_info.pool_stages,
             args.launch_info.smem_size, args.launch_info.num_threads,
             args.launch_info.optimized_paged && args.launch_info.kv_stages == 3
                 ? fmt::format("__launch_bounds__({}, {})", args.launch_info.num_threads, kNumTbPerCuPPU0015) : "",
@@ -349,15 +353,23 @@ static void launch_fp4_sparse_mqa_logits_impl(
     // On P128, keep two stages up to one query row per worker for compact
     // pools. For larger pools, switch earlier to hide gather latency.
     uint32_t short_grid_rows = 2048;
+    uint32_t pool_stages = 0;
     if (optimized_paged && page_kv == 128) {
         const auto list_pages = ceil_div<int64_t>(num_max_sparse_blocks, page_kv / sparse_block_kv);
-        short_grid_rows = kv_cache.size(0) <= 2 * list_pages * seq_len_q ? num_slots : num_slots / 2;
+        const bool large_pool = kv_cache.size(0) > 2 * list_pages * seq_len_q;
+        short_grid_rows = large_pool ? num_slots / 2 : num_slots;
+        // At least four list spans per row and per worker. With sparse
+        // reuse the slot load benefits from extra independent memory reads.
+        const bool sparse_wave = !independent && num_max_sparse_blocks > 1024 &&
+            kv_cache.size(0) > kBlockQ * kBlockQ * list_pages * std::max(num_slots, seq_len_q);
+        if (sparse_wave || (independent && large_pool))
+            pool_stages = seq_len_q <= short_grid_rows ? 2 : 3;
     }
-    const uint32_t kKVStages = optimized_paged && seq_len_q <= short_grid_rows ? 2 : 3;
+    const uint32_t kKVStages = optimized_paged && !pool_stages && seq_len_q <= short_grid_rows ? 2 : 3;
     // Keep slot offsets local to each fragment on short P128 lists and
     // on P64 grids with more than two query pairs per worker.
     const bool compact_gather = optimized_paged && (page_kv == 128
-        ? kKVStages == 3 && num_max_sparse_blocks <= 1024
+        ? kKVStages == 3 && (num_max_sparse_blocks <= 1024 || (!independent && pool_stages))
         : kKVStages == 2 && seq_len_q > 2 * kBlockQ * num_slots);
     const deep_gemm_mqa_common::MqaLogitsConfig config{
         .block_q = 2, .block_qh = 64, .block_kv = 128, .warp_qh = 32,
@@ -372,7 +384,7 @@ static void launch_fp4_sparse_mqa_logits_impl(
         static_cast<uint64_t>(kv_cache.size(0)) * page_stride <= (uint64_t{1} << 32) * 32;
     auto args = typename SparseMqaLogitsFP4Runtime::Args{
         .launch_info = {kernel_name, num_slots, sparse_block_kv, is_paged, page_kv, kNumThreads, smem_size,
-                        static_cast<int>(kKVStages), optimized_paged, compact_gather, independent, tight_pages},
+                        static_cast<int>(kKVStages), optimized_paged, compact_gather, independent, tight_pages, pool_stages},
         .launch_args = {dim3(static_cast<int>(num_slots), 1, 1), dim3(kNumThreads, 1, 1), smem_size},
         .kernel_params = {reinterpret_cast<const uint8_t*>(q.data_ptr()),
                           reinterpret_cast<const uint32_t*>(q_sf.data_ptr()),

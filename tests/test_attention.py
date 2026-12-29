@@ -1194,7 +1194,11 @@ def test_paged_fp4_varlen_metadata_scan():
                 startup = setup(counts[request])
                 left = max(0, target - prefix[request] - startup)
                 right = prefix[request + 1] - target
-                if min(left, right) <= min(units[request] // pages_per_split, total // workers // 2):
+                wave = workers * units[request]
+                full_window = (paired_pages and workers != 6 * num_cus and counts[request] == 2 * block_q
+                               and 2 * wave < total <= block_q * wave - wave // pages_per_split)
+                margin = units[request] if full_window else units[request] // pages_per_split
+                if min(left, right) <= min(margin, total // workers // 2):
                     request += int(right < left)
                 else:
                     unit = units[request]
@@ -1221,7 +1225,7 @@ def test_paged_fp4_varlen_metadata_scan():
     ):
         query_counts = (255, 256, 257, 1023, 1024, 1025)
         if heads == 32 and page == 64 and full_grid:
-            query_counts += (5, 6 * sms, 6 * sms + 1, 65536)
+            query_counts += (5, 32, 6 * sms, 6 * sms + 1, 65536)
         if heads == 32 and page == 128:
             query_counts += (31, 32, 33, 64, 127, 128, 129, 2048, 4096)
         for nq in query_counts:
@@ -1235,6 +1239,9 @@ def test_paged_fp4_varlen_metadata_scan():
                 # Straddle warp/tile boundaries with live runs and interleave zero-work runs.
                 stops = (1, 3, 9, 29, 34, 63, 97, 251, 265, 509, 522, 1019)
                 cuts = [0] + [q + phase for q in stops if q + phase < nq] + [nq]
+                windows = heads == 32 and page == 64 and nq == 32
+                if windows:
+                    cuts = range(0, nq + 1, 2 * block_q)
                 host_ids, host_lengths = [], []
                 for run, (start, end) in enumerate(zip(cuts, cuts[1:])):
                     count = end - start
@@ -1244,6 +1251,9 @@ def test_paged_fp4_varlen_metadata_scan():
                     if heads == 32 and page == 128 and phase == 1 and last:
                         # Switch the live-work estimate without recapturing the graph.
                         last += 1 << 20
+                    if windows:
+                        # Cross the short-window threshold without changing the graph.
+                        last = (3 + phase) * selected_workers * sms // (len(cuts) - 1) * split_kv
                     host_ids.extend([3 * phase + run % 3] * count)
                     host_lengths.extend(max(0, last - offset) for offset in range(count - 1, -1, -1))
                 ids.copy_(torch.tensor(host_ids, dtype=torch.int32))
@@ -1578,7 +1588,7 @@ def _check_sparse_fp4_plans(plans, page_padding=0):
         scattered = page == 128 and context >= 2 * capacity * block
         phases = (0, 1, 2)
         if page_padding:
-            phases = (0, 6, 4, 2)
+            phases = (0, 6, 7, 8, 6, 4, 2)
         elif scattered:
             phases = (0, 1, 3, 4, 5, 2) if group >= 4 else (0, 1, 3, 2)
         for phase in phases:
@@ -1608,7 +1618,7 @@ def _check_sparse_fp4_plans(plans, page_padding=0):
                 indices[:] = 2 * torch.arange(capacity, device='cuda') + 1
                 indices[1::2, 0] = 0
                 indices[1::2, 1:] -= 2
-            if phase in (4, 5, 6):
+            if phase in (4, 5, 6, 7, 8):
                 # One list per request, one per pair, or disjoint lists for adjacent rows.
                 lengths.fill_(context)
                 counts[:] = [capacity] * rows
@@ -1616,11 +1626,20 @@ def _check_sparse_fp4_plans(plans, page_padding=0):
                 if phase == 5:
                     owners //= 2
                 indices[:] = 2 * torch.arange(capacity, device='cuda') + (owners[:, None] & 1)
+                if phase == 7:
+                    # Keep the scattered tail while shortening the first request.
+                    short = capacity // 4
+                    lengths[:group] = short * block
+                    counts[:group] = [short] * group
+                    indices[:group, :short] = torch.arange(short, device='cuda')
+                elif phase == 8:
+                    # The same lists no longer share requests across rows.
+                    case.ids.copy_(owners)
             if phase == 2:
                 indices.fill_(2**31 - 1)
             output.fill_(float('nan'))
             graph.replay()
-            if page_padding and phase in (4, 6):
+            if page_padding and phase in (4, 6, 7, 8):
                 assert case.cache.stride(0) == page * 68 + page_padding
                 independent = meta.view(torch.int32)[0].item() == -1
                 assert independent == (phase == 6)
@@ -1664,13 +1683,16 @@ def test_fp4_tuned_decode_rows():
                                        [3, 3, 5, 6, 7] * 8, [31, 32, 33, 64, 96],
                                        mixed * 8 + [3], mixed * 32 + [1])]
     cases = [(page, runs, 16384 if page == 64 else 1025) for page, runs in cases]
+    # Odd page tails, both within a single run and across request boundaries.
+    long_context = 64 * (6 * sms * 4 * 8 + 1) - 1
+    cases.extend((64, runs, long_context) for runs in ([3], [1, 2, 1], [5], [6, 6]))
     # Cover both the folded tail and register reuse in one mixed request batch.
     cases.extend((64, [5, 6, 7, 8, 9] * 8, length) for length in (4096, 16384))
     for page, runs, context in cases:
         at_boundary = page == 64 and sum(runs) in (boundary, boundary + 1)
         case = _PagedFP4VarlenCase(32, page, context=8 * page if at_boundary else context, runs=runs)
         rows = case.nq
-        width = 132096 // page if page == 64 else (8196 if rows in (90, 1024) else case.pages)
+        width = max(case.pages, 132096 // page) if page == 64 else (8196 if rows in (90, 1024) else case.pages)
         if at_boundary:
             width = case.pages
         elif page == 64 and rows > 6 * sms and runs[0] in (1, 5):
