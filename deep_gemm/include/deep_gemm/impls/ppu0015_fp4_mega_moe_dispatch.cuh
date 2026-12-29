@@ -115,8 +115,8 @@ __device__ __forceinline__ void reshape_sfa(
     });
 }
 
-template <class TileScheduler, uint32_t BlockM, uint32_t NumThreads>
-__device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
+template <class TileScheduler, uint32_t BlockM, uint32_t NumThreads, uint32_t LongRunBlockM = 0>
+__device__ __forceinline__ bool prepare_expert_layout_and_reshape_sfa(
     const sched::MegaMoESchedulerArguments& sched, layout::MegaMoESignals* signals,
     char* smem_buf, uint32_t generation, uint32_t capacity) {
     constexpr uint32_t kNumRanks = TileScheduler::kNumRanks;
@@ -136,16 +136,22 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
     auto* smem = reinterpret_cast<uint32_t*>(smem_buf);
     const auto* token_topk = sched.dispatch_token_topk + (generation & 1u) * (sched.staging.tokens / sizeof(uint32_t));
 
-    if (!DG_MEGAMOE_SPLIT_SYNC && blockIdx.x == 0) {
-        prepare_stage1_metadata<TileScheduler, NumThreads>(
+    constexpr bool prepare = !DG_MEGAMOE_SPLIT_SYNC && BlockM != LongRunBlockM;
+    if (prepare && blockIdx.x == 0) {
+        prepare_stage1_metadata<TileScheduler, NumThreads, LongRunBlockM>(
             sched, signals, buffers, smem_buf, generation, capacity,
             gridDim.x - TileScheduler::kNumCopyBlocks);
     } else {
-        if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
+        if constexpr (prepare) {
             if (threadIdx.x == 0) comm::wait_expert_metadata(ready, generation);
         }
-        if (blockIdx.x >= TileScheduler::kNumCopyBlocks) {
+        // Reshape SFA in the selected grid so it can overlap the token copies.
+        if constexpr (LongRunBlockM != 0) {
             __syncthreads();
+            if (__ldbl(sched.copy_grouped_layout + 3) != BlockM) return false;
+        }
+        if (blockIdx.x >= TileScheduler::kNumCopyBlocks) {
+            if constexpr (!LongRunBlockM) __syncthreads();
             const uint32_t work_stride = gridDim.x - TileScheduler::kNumCopyBlocks;
             if (__ldbl(sched.copy_grouped_layout + 2) != 0) {
                 const uint32_t total_m_blocks = __ldbl(sched.copy_grouped_layout);
@@ -199,6 +205,9 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
     // Finish readiness stores before returning.
     __syncthreads();
     __threadfence();
+    if constexpr (prepare && LongRunBlockM != 0)
+        if (blockIdx.x == 0) return __ldbl(sched.copy_grouped_layout + 3) == BlockM;
+    return true;
 }
 
 }  // namespace deep_gemm

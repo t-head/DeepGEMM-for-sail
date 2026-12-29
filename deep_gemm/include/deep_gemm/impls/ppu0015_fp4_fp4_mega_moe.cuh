@@ -33,7 +33,7 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
           Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, bool AdaptiveRows = false,
-          int CopyLoadBudget = 16, bool DirectWaves = false>
+          int CopyLoadBudget = 16, bool DirectWaves = false, int LongRunBlockM = 0>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -188,11 +188,12 @@ struct MegaMoEMxfp4Kernel {
                 static_assert(sizeof(CopyRankMetadataShared<BM, Ranks>) <= SharedStorageSize,
                               "copy rank metadata must fit the GEMM shared allocation");
                 const uint32_t capacity = scheduler_params.shape_m / Ranks;
-                if constexpr (!DG_MEGAMOE_SPLIT_SYNC)
+                if constexpr (!DG_MEGAMOE_SPLIT_SYNC && BM != LongRunBlockM)
                     publish_stage1_routes<Scheduler, MaxThreadsPerBlock, SharedStorageSize, Routes, true>(
                         scheduler_params, smem_buf, generation, capacity);
-                prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
-                    scheduler_params, signals, smem_buf, generation, capacity);
+                if (!prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock, LongRunBlockM>(
+                        scheduler_params, signals, smem_buf, generation, capacity))
+                    return;
 
                 // Keep the original SFA assignments. Borrow compute CTAs after SFA
                 // when the copy passes outnumber the ideal GEMM waves.

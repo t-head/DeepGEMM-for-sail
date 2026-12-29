@@ -74,6 +74,7 @@ public:
         int tokens = 0, topk = 0;
         bool split_sync = false;
         bool register_quant = false;
+        int long_run_block_m = 0;
     };
 
     static bool configure_register_quant(Args& a) {
@@ -146,7 +147,7 @@ public:
 #define DG_MEGAMOE_L1_REGISTER_QUANT {}
 #define DG_MEGAMOE_L1_PREFETCH_ONE {}
 #include <deep_gemm/impls/ppu0015_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}, {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -164,7 +165,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), use_adaptive_rows(a), copy_load_budget, info.direct_waves,
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), use_adaptive_rows(a), copy_load_budget, info.direct_waves, a.long_run_block_m,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -275,7 +276,7 @@ static void launch_linear1(
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     uint8_t* l2_acts, uint16_t* l2_acts_sf, int compact_m, int num_topk,
     const sched::MegaMoESchedulerArguments& scheduler, layout::MegaMoESignals* signals,
-    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync) {
+    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync, int long_run_block_m) {
     auto launch = [&](auto activation_tag) {
         constexpr auto kind = decltype(activation_tag)::value;
         using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks, kind>;
@@ -290,6 +291,7 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         args.split_sync = split_sync;
+        args.long_run_block_m = long_run_block_m;
         args.register_quant = Runtime::configure_register_quant(args);
         launch_gemm<Runtime>(args, expected_m);
     };
@@ -375,9 +377,18 @@ static void ppu0015_fp4_fp4_mega_moe(
         l2_args.topk = num_topk;
         l2_args.split_sync = split_sync;
 
-        launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
-                              l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
-                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync);
+        // The first grid publishes routes and selects one G1 tile per rank.
+        // Both launches share a stream so replay can change routes without a host read.
+        const int long_run_block_m = config.long_run ? config.long_run->block_m : 0;
+        auto launch_l1 = [&](const MegaMoEL1Config& tile) {
+            scheduler.num_copy_blocks = tile.copy_blocks;
+            launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
+                                  l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
+                                  l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, tile,
+                                  fast_math, expected_m, split_sync, long_run_block_m);
+        };
+        launch_l1(l1_config);
+        if (config.long_run) launch_l1(*config.long_run);
         if (split_sync) {
             launch_gemm<Linear2Runtime>(l2_args, expected_m);
             launch_scatter_sync(num_ranks, signals);

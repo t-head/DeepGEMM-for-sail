@@ -1150,6 +1150,14 @@ def test_mega_moe_fp4_scale_layout(case, mega_moe_group):
                   reference_tokens=0, verbose=False)
 
 
+def test_mega_moe_packed_decode(mega_moe_group):
+    # Twelve experts per rank, with graph replay alternating random and hot routes.
+    flash = next(c for c in CASES if c.name == "deepseek_v41_flash")
+    case = replace(flash, worlds=(8,), experts=96, tokens=(240, 512), routing="random", capacity=512)
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, edge_cases=True, reference_tokens=case.reference_tokens)
+
+
 def test_mega_moe_replica_prefill(mega_moe_group):
     # 96 masters and two replicas per rank, about 125 rows per expert (BM192, WM48).
     flash = next(c for c in CASES if c.name == "deepseek_v41_flash")

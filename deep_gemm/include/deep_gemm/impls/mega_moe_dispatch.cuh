@@ -46,7 +46,7 @@ struct Stage1RouteLayout {
 };
 
 // The owner builds rank prefixes and expert layouts for copy and compute.
-template <class Scheduler, uint32_t NumThreads>
+template <class Scheduler, uint32_t NumThreads, uint32_t LongRunBlockM = 0>
 __device__ __forceinline__ void prepare_stage1_metadata(
     const typename Scheduler::Arguments& sched, layout::MegaMoESignals* signals,
     const typename Stage1RouteLayout<Scheduler>::Buffers& buffers,
@@ -128,12 +128,28 @@ __device__ __forceinline__ void prepare_stage1_metadata(
         uint32_t block_prefix = 0;
         uint32_t row_prefix = 0;
         uint32_t max_rows = 0;
+        bool long_run = false;
+        if constexpr (LongRunBlockM != 0) {
+            // Two full M tiles from one expert favor the prefetched grid.
+            // The fourth word of the layout header records this rank's selected BM.
+            for (uint32_t e = lane; e < NumLocalExperts; e += 32)
+                long_run |= expert_counts[e] >= 2 * BlockM;
+            long_run = __ballot_sync(0xffffffffu, long_run) != 0;
+            if (lane == 0)
+                copy_grouped_layout[3] = long_run ? LongRunBlockM : BlockM;
+        }
         for (uint32_t base = 0; base < NumLocalExperts; base += 32) {
             uint32_t e = base + lane;
             uint32_t blocks = (e < NumLocalExperts)
                 ? expert_m_blocks[e] : 0u;
             uint32_t rows = (e < NumLocalExperts)
                 ? expert_counts[e] : 0u;
+            if constexpr (LongRunBlockM != 0) {
+                if (long_run && e < NumLocalExperts) {
+                    blocks = math::ceil_div(rows, LongRunBlockM);
+                    expert_m_blocks[e] = blocks;
+                }
+            }
             if constexpr (ReshapeSfa) max_rows = max(max_rows, rows);
             uint32_t block_scan = blocks;
             uint32_t row_scan = rows;

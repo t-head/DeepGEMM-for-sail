@@ -98,6 +98,7 @@ struct MegaMoEL2Config : MegaMoEPhaseConfig {
 struct MegaMoEConfig {
     MegaMoEL1Config l1;
     MegaMoEL2Config l2;
+    std::optional<MegaMoEL1Config> long_run;
 };
 
 struct ReduceConfig {
@@ -364,17 +365,20 @@ static void tune_l1_waves(MegaMoEL1Config& config, int n, int k, int groups, int
     const int reserve = static_cast<int>(std::ceil(1.5 * std::sqrt(rows)));
     if (rows <= bm - reserve)
         return;
-    // Packed weights keep the prefetched tile even near the boundary:
-    // a larger tile helps balanced routing but penalizes hot experts.
-    if (!replicas) {
+    // With fewer experts than CUs a short second M tile can cost a whole
+    // compute wave. Keep enough N tiles to fill the grid after widening.
+    // Separate replica banks also gain register quantization on longer runs.
+    const int compute_blocks = config.num_sms - copy_blocks;
+    if (replicas) {
+        if (ranks > 8 || groups < config.num_sms)
+            return;
+    } else {
         config.direct_waves = wide;
-        return;
+        if (groups >= config.num_sms || groups * (n / config.block_n) < compute_blocks)
+            return;
     }
-
-    // Independent banks also gain register quantization. Allow a wider
-    // tile to absorb a short tail only when there is an expert per CU.
     const bool small = bm == 128 && config.block_k == 64 && config.num_stages == 4;
-    if (ranks > 8 || groups < config.num_sms || (!wide && !small))
+    if (!wide && !small)
         return;
     const int block_m = small ? 192 : 288;
     if (rows > block_m - reserve) {
@@ -389,8 +393,10 @@ static void tune_l1_waves(MegaMoEL1Config& config, int n, int k, int groups, int
     const auto [padded, tail] = deep_gemm_fp4_common::get_sf_per_stage_size(block_m, bk);
     smem -= stages * (padded - block_m * (bk / 32) * int(sizeof(uint16_t))) - tail;
     const MegaMoEPhaseConfig tile{config.num_sms, block_m, config.block_n, bk, 48, config.warp_n, stages, smem};
-    if (fused_tile_fits(tile, ranks, groups) && l1_cta_slots(*device_runtime->get_prop(), tile) > 0)
-        config = {tile, copy_blocks, stripe_ktpf(k, bk, 0), true};
+    if (fused_tile_fits(tile, ranks, groups) && l1_cta_slots(*device_runtime->get_prop(), tile) > 0) {
+        const int ktpf = replicas ? stripe_ktpf(k, bk, 0) : aligned_copy_ktpf(k, bk, 16);
+        config = {tile, copy_blocks, ktpf, true};
+    }
 }
 
 static int bf16_scatter_smem_size(const MegaMoEPhaseConfig& config) {
@@ -460,12 +466,19 @@ static const MegaMoEConfig& get_mega_moe_config(
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms, tuning.gemm2.tile)
     };
+    const auto base_l1 = config.l1;
     if (!split_sync && activation == GatedActivation::SwiGLU && !tuning.gemm1.pull_ctas)
         tune_l1_waves(config.l1, intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
                       num_ranks, expected_m - 1, replicas);
-    // Replica banks cannot use the direct scatter's cross-tile prefetch.
-    // Give the scatter warps a separate ring so the producers can load ahead.
-    if (replicas && config.l1.direct_waves && !tuning.gemm2.tile) {
+    // WM48 absorbs short tails but cannot prefetch the next tile without
+    // spilling. Keep the original WM64 plan for ranks with long expert runs.
+    if (!replicas && config.l1.direct_waves && config.l1.block_m == 288) {
+        config.long_run = base_l1;
+        config.long_run->direct_waves = true;
+    }
+    // A separate scatter ring lets G2 prefetch across tiles even with replica
+    // banks. Keep the narrower G2 tile when G1 widened to absorb short tails.
+    if (config.l1.direct_waves && (replicas || config.l1.warp_m == 48) && !tuning.gemm2.tile) {
         constexpr int bm = 128, bn = 256, bk = 128, wm = 64, wn = 64, stages = 3;
         constexpr int ring = scatter_pipeline::kFp4Slots * scatter_pipeline::kRowsPerSlot * bn * sizeof(uint16_t);
         const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
