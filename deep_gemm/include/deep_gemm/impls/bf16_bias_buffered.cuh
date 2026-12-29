@@ -9,11 +9,12 @@ struct BufferedBf16BiasEpilogue : BufferedBf16Epilogue<WarpM, DoubleBuffered> {
   using Base = BufferedBf16Epilogue<WarpM, DoubleBuffered>;
   using Element = typename Base::Element;
 
-  template <bool CheckRows, bool CheckCols>
+  template <bool CheckRows, bool CheckCols, bool AnyRows = false>
   static __device__ __forceinline__ void store(
       char* scratch, int m, int n, int wr, int wc, int lane, Element* d, int ldd, int rows, int cols,
       float (&acc)[WarpM / 16][4][8], const Element* bias) {
     // All row fragments owned by this lane share the same pairs of columns.
+    uint32_t pairs[4][2];
     constexpr int kWarpCols = 64;
     constexpr int kMmaCols = 16;
     constexpr int kLaneCols = 2;
@@ -25,6 +26,10 @@ struct BufferedBf16BiasEpilogue : BufferedBf16Epilogue<WarpM, DoubleBuffered> {
       for (int half = 0; half < 2; ++half) {
         const int col = first + j * kMmaCols + half * kHalfCols;
         const uint32_t pair = !CheckCols || col < cols ? *reinterpret_cast<const uint32_t*>(bias + col) : 0;
+        if constexpr (AnyRows) {
+          pairs[j][half] = pair;
+          continue;
+        }
         #pragma unroll
         for (int i = 0; i < WarpM / 16; ++i) {
           #pragma unroll
@@ -36,7 +41,8 @@ struct BufferedBf16BiasEpilogue : BufferedBf16Epilogue<WarpM, DoubleBuffered> {
         }
       }
     }
-    Base::template store<CheckRows, CheckCols>(scratch, m, n, wr, wc, lane, d, ldd, rows, cols, acc);
+    Base::template store<CheckRows, CheckCols, AnyRows>(
+        scratch, m, n, wr, wc, lane, d, ldd, rows, cols, acc, nullptr, pairs);
   }
 };
 

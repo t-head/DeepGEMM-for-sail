@@ -48,7 +48,8 @@ using DenseGemmTileSchedulerParams = DenseGemmTileSchedulerArguments;
 
 /// Simplified DenseGemm scheduler.
 /// Uses params.shape_n when the caller leaves FixedN at zero.
-template <uint32_t BLOCK_M_, uint32_t BLOCK_N_, uint32_t kNum1DBlocksPerGroup = 2, uint32_t FixedN = 0>
+template <uint32_t BLOCK_M_, uint32_t BLOCK_N_, uint32_t kNum1DBlocksPerGroup = 2, uint32_t FixedN = 0,
+          bool PairedRows = false>
 struct DenseGemmScheduler {
     constexpr static uint32_t BLOCK_M = BLOCK_M_;
     constexpr static uint32_t BLOCK_N = BLOCK_N_;
@@ -81,6 +82,16 @@ struct DenseGemmScheduler {
 
     CUTLASS_DEVICE void get_swizzled_block_idx(const uint32_t num_m_blocks, int block_idx,
                                                uint32_t& m_block_idx, uint32_t& n_block_idx) {
+        // A final unpaired row uses one tile per column instead of two.
+        if constexpr (PairedRows && kNum1DBlocksPerGroup == 2) {
+            const uint32_t row = (uint32_t(block_idx) >> 1) / num_n_blocks * 2;
+            const uint32_t offset = block_idx - row * num_n_blocks;
+            const bool paired = row + 1 < num_m_blocks;
+            m_block_idx = row + (uint32_t(block_idx) & uint32_t(paired));
+            n_block_idx = paired ? offset >> 1 : offset;
+            return;
+        }
+
         // Swizzle for better L2 usages
         auto primary_num_blocks = num_m_blocks;
         auto secondary_num_blocks = num_n_blocks;

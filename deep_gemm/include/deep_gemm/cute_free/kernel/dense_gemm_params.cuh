@@ -22,4 +22,13 @@ struct DenseGemmParams<Element, Output, true> {
     Output const* ptr_C;  // C has the same leading dimension as D.
 };
 
+// The tail launch carries the parent grid and subdivides only its last wave.
+template <class Element>
+struct DenseGemmTailParams {
+    const Element *a, *b;
+    Element* d;
+    int m, n, k, lda, ldb, ldd;
+    uint32_t start, count, rows, cols, group, reverse, split_m, split_n;
+};
+
 } // namespace deep_gemm::kernel

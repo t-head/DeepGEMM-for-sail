@@ -118,9 +118,12 @@ struct Mainloop {
     constexpr int stride = (UseCPrefetchPipeline ? BLOCK_M + BLOCK_N : BLOCK_M) * BLOCK_K;
     return reinterpret_cast<Element*>(smem) + slot * stride;
   }
+  // A transposed B tile may end in a partial swizzle plane.
+  static constexpr int kBStageN = S2RAtomB::kTrans ? G2SAtomB::kCubeW : BLOCK_N;
+  static_assert(!UseCPrefetchPipeline || kBStageN == BLOCK_N);
   static __device__ __forceinline__ Element* b_slot(char* smem, int slot) {
     if constexpr (UseCPrefetchPipeline) return a_slot(smem, slot) + BLOCK_M * BLOCK_K;
-    return reinterpret_cast<Element*>(smem) + STAGES * BLOCK_M * BLOCK_K + slot * BLOCK_N * BLOCK_K;
+    return reinterpret_cast<Element*>(smem) + STAGES * BLOCK_M * BLOCK_K + slot * kBStageN * BLOCK_K;
   }
 
   struct EmptyCPrefetchParams {};
@@ -141,14 +144,17 @@ struct Mainloop {
 
   static __device__ __forceinline__ void load_ab(
       Element* a, Element* b, Params const& p, int m, int n, int k) {
+    constexpr bool b_first = !UseCPrefetchPipeline && !S2RAtomA::kTrans && S2RAtomB::kTrans &&
+        STAGES == 4 && BLOCK_N > 4 * BLOCK_K && BLOCK_M > 2 * BLOCK_K && BLOCK_N > BLOCK_M && WARP_N >= WARP_M;
+    if constexpr (b_first) G2SAtomB::load(b, p.ptr_B, p.K, p.ldb, k, n);
     if constexpr (S2RAtomA::kTrans)
       G2SAtomA::load(a, p.ptr_A, p.K, p.lda, k, m);
     else
       G2SAtomA::load(a, p.ptr_A, p.M, p.lda, m, k);
-    if constexpr (S2RAtomB::kTrans)
-      G2SAtomB::load(b, p.ptr_B, p.K, p.ldb, k, n);
-    else
+    if constexpr (!S2RAtomB::kTrans)
       G2SAtomB::load(b, p.ptr_B, p.N, p.ldb, n, k);
+    else if constexpr (!b_first)
+      G2SAtomB::load(b, p.ptr_B, p.K, p.ldb, k, n);
   }
 
   // Number of k_pairs: each pair does 2 consecutive k_steps, matching cutlass3's
@@ -170,7 +176,7 @@ struct Mainloop {
   static constexpr bool kUseKPairUnroll = true;
 
   /// Issue the S2R loads for one k_step into the given fragment buffers, grouped
-  /// by operand: all A fragments, then all B. SrcKStep is the source k_step
+  /// by operand. SrcKStep is the source k_step
   /// inside the tile.
   template <int SrcKStep>
   static __device__ __forceinline__ void issue_s2r_pair(
@@ -178,14 +184,22 @@ struct Mainloop {
       arch::TsmBase const (&tsm_add_base_b)[kMmasPerWarpN],
       uint32_t (&a_dst)[kMmasPerWarpM][4],
       uint32_t (&b_dst)[kMmasPerWarpN][4]) {
+    // Load the shorter fragment group first on tall NT warps.
+    constexpr bool b_first =
+        !UseCPrefetchPipeline && !S2RAtomA::kTrans && !S2RAtomB::kTrans &&
+        STAGES == 4 && BLOCK_M > BLOCK_N && WARP_M >= 3 * WARP_N;
+    auto load_b = [&]() {
+      #pragma unroll
+      for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
+        S2RAtomB::load(tsm_add_base_b[mma_n], SrcKStep, b_dst[mma_n]);
+      }
+    };
+    if constexpr (b_first) load_b();
     #pragma unroll
     for (int mma_m = 0; mma_m < kMmasPerWarpM; ++mma_m) {
       S2RAtomA::load(tsm_add_base_a[mma_m], SrcKStep, a_dst[mma_m]);
     }
-    #pragma unroll
-    for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-      S2RAtomB::load(tsm_add_base_b[mma_n], SrcKStep, b_dst[mma_n]);
-    }
+    if constexpr (!b_first) load_b();
   }
 
   // Warp 0 copies C into an unused or retired A/B slot. The caller owns the
@@ -215,7 +229,7 @@ struct Mainloop {
 
   /// G2S issue point, shared by both unroll shapes. Placed after the MMA of step
   /// kKStepsPerWarp-2 and before the cross-tile prefetch of step kKStepsPerWarp-1,
-  /// with the wait schedule kept isomorphic to cutlass3 (see do_k_pair).
+  /// with the wait schedule kept isomorphic to cutlass3 (see run_k_pairs).
   static __device__ __forceinline__ void issue_g2s_and_wait(
       int warp_id,
       bool issue_g2s,
@@ -283,75 +297,30 @@ struct Mainloop {
     }
   }
 
-  /// Execute one k_pair = 2 consecutive k_steps: (2*KPair) and (2*KPair+1).
-  /// This matches cutlass3's "K_ATOM_PER_COPY=2" inner loop that does 2 MMA atoms
-  /// per S2R register-pipe slot, halving the recursion depth from 8 to 4.
-  ///
-  /// Pipeline layout per pair:
-  ///   S2R prefetch step 2*KPair+1 into buf_next (for the SECOND step of this pair)
-  ///   MMA step 2*KPair (consumes buf_curr)
-  ///   S2R prefetch step 2*KPair+2 into buf_curr (for the FIRST step of next pair)
-  ///     ↑ at the last pair this becomes the cross-tile prefetch
-  ///   MMA step 2*KPair+1 (consumes buf_next)
-  ///   [G2S at KPair == kKPairs-1: wait + sync + issue + fence]
-  template <int KPair>
-  static __device__ __forceinline__ void do_k_pair(
-      int warp_id,
-      bool issue_g2s,
-      Element* g2s_smem_a,
-      Element* g2s_smem_b,
-      Params const& params,
-      int m_offset, int n_offset, int k_offset_next,
-      char* smem,
-      int next_stage,
-      WarpCoord warp_coord_a,
-      WarpCoord warp_coord_b,
-      arch::TsmBase const (&tsm_add_base_a)[kMmasPerWarpM],
-      arch::TsmBase const (&tsm_add_base_b)[kMmasPerWarpN],
+  template <bool Buffered>
+  static __device__ __forceinline__ void mma_step(
       float (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
-      uint32_t (&a_buf0)[kMmasPerWarpM][4],
-      uint32_t (&b_buf0)[kMmasPerWarpN][4],
-      uint32_t (&a_buf1)[kMmasPerWarpM][4],
-      uint32_t (&b_buf1)[kMmasPerWarpN][4]) {
-    static constexpr int S0 = 2 * KPair;      // first step of this pair
-    static constexpr int S1 = 2 * KPair + 1;  // second step of this pair
-
-    // --- Step S0: prefetch S1's data into buf1, then MMA with buf0 ---
-    load_next_fragments<S0>(smem, next_stage, warp_coord_a, warp_coord_b,
-                            tsm_add_base_a, tsm_add_base_b, a_buf1, b_buf1);
+      uint32_t (&a)[kMmasPerWarpM][4], uint32_t (&b)[kMmasPerWarpN][4]) {
+    // Buffered and two-stage transposed tiles reuse B across rows.
+    constexpr bool column_first = Buffered || (STAGES == 2 && !UseCPrefetchPipeline &&
+        S2RAtomA::kTrans && S2RAtomB::kTrans && cutlass::platform::is_same_v<Element, cutlass::bfloat16_t>);
     #pragma unroll
-    for (int mma_m = 0; mma_m < kMmasPerWarpM; ++mma_m) {
+    for (int i = 0; i < (column_first ? kMmasPerWarpN : kMmasPerWarpM); ++i) {
       #pragma unroll
-      for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-        MmaAtom::mma(accum[mma_m][mma_n], a_buf0[mma_m], b_buf0[mma_n], accum[mma_m][mma_n]);
-      }
-    }
-    if constexpr (KPair == kKPairs - 1) {
-      issue_g2s_and_wait(warp_id, issue_g2s, g2s_smem_a, g2s_smem_b,
-                         params, m_offset, n_offset, k_offset_next);
-    }
-
-    // --- Step S1: prefetch (S1+1)'s data into buf0, then MMA with buf1 ---
-    // At S1 == kKStepsPerWarp-1 this becomes the cross-tile prefetch (next stage step 0).
-    load_next_fragments<S1>(smem, next_stage, warp_coord_a, warp_coord_b,
-                            tsm_add_base_a, tsm_add_base_b, a_buf0, b_buf0);
-    #pragma unroll
-    for (int mma_m = 0; mma_m < kMmasPerWarpM; ++mma_m) {
-      #pragma unroll
-      for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-        MmaAtom::mma(accum[mma_m][mma_n], a_buf1[mma_m], b_buf1[mma_n], accum[mma_m][mma_n]);
+      for (int j = 0; j < (column_first ? kMmasPerWarpM : kMmasPerWarpN); ++j) {
+        const int n = column_first ? i : j;
+        const int row = column_first ? j : i;
+        const int m = Buffered && S2RAtomA::kTrans && (n & 1) ? kMmasPerWarpM - 1 - row : row;
+        MmaAtom::mma(accum[m][n], a[m], b[n], accum[m][n]);
       }
     }
   }
 
-  template <int KPair>
+  // Each pair alternates register buffers. The producer decides whether to
+  // issue the next copy here or only wait for a previously issued copy.
+  template <int KPair, int Steps, bool Buffered, bool LateWait, class Handoff>
   static __device__ __forceinline__ void run_k_pairs(
-      int warp_id,
-      bool issue_g2s,
-      Element* g2s_smem_a,
-      Element* g2s_smem_b,
-      Params const& params,
-      int m_offset, int n_offset, int k_offset_next,
+      Handoff& handoff,
       char* smem,
       int next_stage,
       WarpCoord warp_coord_a,
@@ -363,17 +332,26 @@ struct Mainloop {
       uint32_t (&b_buf0)[kMmasPerWarpN][4],
       uint32_t (&a_buf1)[kMmasPerWarpM][4],
       uint32_t (&b_buf1)[kMmasPerWarpN][4]) {
-    if constexpr (KPair < kKPairs) {
-      do_k_pair<KPair>(warp_id, issue_g2s, g2s_smem_a, g2s_smem_b,
-                       params, m_offset, n_offset, k_offset_next,
-                       smem, next_stage, warp_coord_a, warp_coord_b,
-                       tsm_add_base_a, tsm_add_base_b, accum,
-                       a_buf0, b_buf0, a_buf1, b_buf1);
-      run_k_pairs<KPair + 1>(warp_id, issue_g2s, g2s_smem_a, g2s_smem_b,
-                             params, m_offset, n_offset, k_offset_next,
-                             smem, next_stage, warp_coord_a, warp_coord_b,
-                             tsm_add_base_a, tsm_add_base_b, accum,
-                             a_buf0, b_buf0, a_buf1, b_buf1);
+    constexpr bool last = 2 * KPair + 2 >= Steps;
+    constexpr bool second = 2 * KPair + 1 < Steps;
+    // Hand off to the next tile even when the last pair has only one step.
+    constexpr int S1 = last ? kKStepsPerWarp - 1 : 2 * KPair + 1;
+    if constexpr (second) {
+      load_next_fragments<2 * KPair>(smem, next_stage, warp_coord_a, warp_coord_b,
+                                     tsm_add_base_a, tsm_add_base_b, a_buf1, b_buf1);
+    }
+    mma_step<Buffered>(accum, a_buf0, b_buf0);
+    if constexpr (last) {
+      if constexpr (LateWait && second) mma_step<Buffered>(accum, a_buf1, b_buf1);
+      handoff();
+    }
+    load_next_fragments<S1>(smem, next_stage, warp_coord_a, warp_coord_b,
+                            tsm_add_base_a, tsm_add_base_b, a_buf0, b_buf0);
+    if constexpr (second && !(last && LateWait)) mma_step<Buffered>(accum, a_buf1, b_buf1);
+    if constexpr (!last) {
+      run_k_pairs<KPair + 1, Steps, Buffered, LateWait>(
+          handoff, smem, next_stage, warp_coord_a, warp_coord_b,
+          tsm_add_base_a, tsm_add_base_b, accum, a_buf0, b_buf0, a_buf1, b_buf1);
     }
   }
 
@@ -461,6 +439,7 @@ struct Mainloop {
   ///
   /// IssueG2S: whether this tile still has a next tile to fetch. Runtime bool -- see
   /// the note in run() for why peeling it into a compile-time constant was rejected.
+  template <int Steps = kKStepsPerWarp>
   static __device__ __forceinline__ void mma_tile(
       int stage, int warp_row, int warp_col, int warp_k,
       char* smem,
@@ -491,11 +470,14 @@ struct Mainloop {
     }
 
     if constexpr (kUseKPairUnroll) {
-      run_k_pairs<0>(warp_id, issue_g2s, g2s_smem_a, g2s_smem_b,
-                     params, m_offset, n_offset, k_offset_next,
-                     smem, next_stage, warp_coord_a, warp_coord_b,
-                     tsm_add_base_a, tsm_add_base_b, accum,
-                     a_reg[0], b_reg[0], a_reg[1], b_reg[1]);
+      static_assert(Steps > 0 && Steps <= kKStepsPerWarp);
+      auto issue = [&]() {
+        issue_g2s_and_wait(warp_id, issue_g2s, g2s_smem_a, g2s_smem_b,
+                           params, m_offset, n_offset, k_offset_next);
+      };
+      run_k_pairs<0, Steps, false, false>(
+          issue, smem, next_stage, warp_coord_a, warp_coord_b,
+          tsm_add_base_a, tsm_add_base_b, accum, a_reg[0], b_reg[0], a_reg[1], b_reg[1]);
     } else {
       run_k_steps<0>(warp_id, issue_g2s, g2s_smem_a, g2s_smem_b,
                      params, m_offset, n_offset, k_offset_next,
@@ -541,7 +523,7 @@ struct Mainloop {
   };
 
   /// Run the whole K-pipeline for one output tile: prologue + mainloop.
-  template <class Progress = NoProgress>
+  template <bool FullPrologue = false, class Progress = NoProgress>
   static __device__ __forceinline__ void run(
       Params const& params,
       char* smem,
@@ -558,6 +540,9 @@ struct Mainloop {
     if constexpr (UseCPrefetchPipeline) {
       k_tile_to_load = issue_prologue(params, smem, warp_id, m_offset, n_offset,
                                      total_k_tiles, first_stage);
+    } else if constexpr (FullPrologue) {
+      static_assert(OverlapPrologue, "a full prologue requires overlap");
+      k_tile_to_load = total_k_tiles < STAGES ? total_k_tiles : STAGES;
     } else {
       // Retain the original noC prologue body for executable-byte stability.
       k_tile_to_load = OverlapPrologue ? 1 : 0;

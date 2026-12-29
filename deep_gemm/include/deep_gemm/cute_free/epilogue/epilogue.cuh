@@ -30,7 +30,7 @@ namespace epilogue {
 // =============================================================================
 
 template <typename Element, typename CLayoutT, int WARP_M, int WARP_N, bool IsAlignedN, bool UsePackedStore,
-          bool VectorStore = false>
+          bool VectorStore = false, bool WriteThrough = false>
 struct Epilogue {
   using ElementOutput = Element;
   using CLayout = CLayoutT;
@@ -277,8 +277,15 @@ struct Epilogue {
           const uint4 value = upper_atom ? uint4{peer.x, peer.y, second.x, second.y}
                                         : uint4{first.x, first.y, peer.x, peer.y};
           const int col = col_origin + j * 16 + (lane & 3) * 8;
-          if (row < m)
-            *reinterpret_cast<uint4*>(d + int64_t(row) * stride + col) = value;
+          if (row < m) {
+            auto* dst = reinterpret_cast<uint4*>(d + int64_t(row) * stride + col);
+            if constexpr (WriteThrough) {
+              asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};" ::
+                           "l"(dst), "r"(value.x), "r"(value.y), "r"(value.z), "r"(value.w));
+            } else {
+              *dst = value;
+            }
+          }
         }
       }
     }

@@ -102,6 +102,60 @@ int bf16_checks() {
     auto args = dense_args<Runtime>();
     args.launch_info.warp_k = 64;
     int count = tile_checks<Runtime>(args) + dynamic_checks<Runtime>(args);
+    if constexpr (Variant == Bf16GemmVariant::kDefault && std::is_same_v<Output, cutlass::bfloat16_t>) {
+        auto tn = args;
+        tn.launch_info.layout = {false, true};
+        tn.launch_info.block_m = 320;
+        tn.launch_info.block_n = 256;
+        tn.kernel_params.problem_shape = cute::make_tuple(8192, 5376, 8192, 1);
+        count += check_change<Runtime>(tn, [](auto& a) { cute::get<2>(a.kernel_params.problem_shape)--; },
+                                       "NN scheduler group");
+        tn.launch_info.layout = {true, true};
+        tn.launch_info.block_m = tn.launch_info.block_n = 256;
+        tn.launch_info.warp_m = tn.launch_info.warp_n = 64;
+        tn.kernel_params.hw_info.cu_count = 39;
+        tn.kernel_params.problem_shape = cute::make_tuple(24 * 256, 39 * 256, 64, 1);
+        auto shape_change = [&](int rows, int cols, int k, const char* label, bool changed = true) {
+            count += check_change<Runtime>(tn, [=](auto& a) {
+                a.kernel_params.problem_shape = cute::make_tuple(rows * 256, cols * 256, k, 1);
+            }, label, changed);
+        };
+        shape_change(25, 39, 64, "single-panel TN store");
+        cute::get<0>(tn.kernel_params.problem_shape) += 256;
+        shape_change(25, 39, 65, "multi-panel TN");
+        shape_change(25, 60, 64, "wide TN store");
+        shape_change(25, 39, 63, "same TN store", false);
+        tn.launch_info.num_stages = 2;
+        tn.launch_info.tile_pipeline = true;
+        cute::get<2>(tn.kernel_params.problem_shape) = 352;
+        shape_change(25, 39, 337, "same tail", false);
+        shape_change(25, 39, 336, "one step");
+        shape_change(25, 39, 369, "full tail");
+        shape_change(25, 39, 353, "three steps");
+        shape_change(25, 39, 513, "long reduction");
+        shape_change(25, 39, 449, "paired eighth panel", false);
+        tn.kernel_params.problem_shape = cute::make_tuple(4 * 4096, 4096, 97, 1);
+        shape_change(64, 16, 113, "tall two-panel reduction", false);
+        tn.launch_info.block_m = 128;
+        tn.kernel_params.problem_shape = cute::make_tuple(4096, 20 * 256, 305, 1);
+        shape_change(16, 21, 305, "row pair exceeds wave");
+        shape_change(16, 19, 320, "same full handoff", false);
+
+        using Buffered = BF16BufferedOutputRuntime<false>;
+        auto row = dense_args<Buffered>();
+        auto idle = [](auto& a) { a.plan.idle_row = true; };
+        count += check_change<Buffered>(row, idle, "partial row on idle CTAs");
+        auto group = [](auto& a) { a.plan.group = 7; };
+        count += check_change<Buffered>(row, group, "static row group");
+        row.launch_info.layout = {true, true};
+        row.plan.carry = true;
+        count += check_change<Buffered>(row, group, "fixed carry group", false);
+
+        BF16BufferedTailRuntime<false>::Args tail{};
+        tail.tile = {128, 256, 64, 64, 4};
+        tail.kernel_name = "ppu0015_bf16_buffered_tail";
+        count += check_change<BF16BufferedTailRuntime<false>>(tail, [](auto& a) { a.pack_row = true; }, "packed row");
+    }
 #define CHECK_BF16(field, value) \
     count += check_change<Runtime>(args, [](auto& a) { a.launch_info.field = value; }, #field)
     CHECK_BF16(warp_k, 32);
