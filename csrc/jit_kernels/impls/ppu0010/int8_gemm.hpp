@@ -132,7 +132,7 @@ public:
     }
 
     static bool needs_fp8_promotion(const Args& args) {
-        return args.type_info == "cutlass::float_e4m3_t" &&
+        return dense_fp8_promotion_enabled() && args.type_info == "cutlass::float_e4m3_t" &&
                fp8_dense_needs_promotion(cute::get<2>(args.kernel_params.problem_shape));
     }
 
@@ -741,7 +741,8 @@ static WorkConfigTuple a8w8_config(const torch::Tensor& lhs, int m, int n, int k
         auto base_config = deep_gemm_int8::get_best_configs(
             m, n, k, 1, num_sms, GemmType::Normal, 256, lut_kind, &from_runtime_lut);
         bool promotion_tile_adjusted = false;
-        if (lhs.scalar_type() == at::ScalarType::Float8_e4m3fn && is_ppu1v5_device() && !from_runtime_lut) {
+        if (dense_fp8_promotion_enabled() && lhs.scalar_type() == at::ScalarType::Float8_e4m3fn &&
+            is_ppu1v5_device() && !from_runtime_lut) {
             const auto adjusted = constrain_fp8_promotion_config(base_config, k, m, n);
             promotion_tile_adjusted = adjusted != base_config;
             base_config = adjusted;

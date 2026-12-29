@@ -651,6 +651,47 @@ inline int mgt512_ovh_k() {
 
 struct Mgt512Tile { int bm, bn, wm, wn; };
 
+// Underfilled-wave tile rescue. The legacy 256x256 pin can leave most CUs idle;
+// a smaller tile fills the machine without adding a wave. Candidates are listed
+// by increasing per-tile MMA work, so the first one whose grid fits a single wave
+// is the cheapest tile that still fills the device.
+//
+// No cost-model comparison against the pin is needed, and none could reject:
+// the pin is also one wave (its grid is smaller than the candidate's), every
+// candidate's work term bm*bn is at most half the pin's 65536, and its traffic
+// term bm+bn is at most 384 against the pin's 512. So the candidate's
+// max(work/ratio, traffic) is at most 0.75x the pin's for any positive ratio.
+// That bound is why BM/BN stay <= 256 here: a 192x256 candidate would reach
+// 0.875 and the ordering argument would no longer hold.
+inline std::optional<Mgt512Tile> select_underfilled_small_tile(int m, int n, int num_sms,
+                                                              bool swizzle_m, bool swizzle_n) {
+    // Measured on M890P for the API-space shape M x 576 x 4352, i.e. m=576 here
+    // because the caller mirrors the axes. The 128x128 grid crosses one wave at
+    // M=897 (40 CTAs of 39), where the pin costs 65.1us against 30.0us at M=896.
+    // 160x128 keeps 32 CTAs there and measures 32.8us; it still fits at M=1152,
+    // where the pin costs 65.1us and this picks 34.9us.
+    static constexpr std::array<Mgt512Tile, 7> CANDIDATES = {{
+        {128, 128, 32, 32},  // 16 warps, work 16384
+        {160, 128, 80, 32},  //  8 warps, work 20480
+        {128, 160, 32, 80},  //  8 warps, work 20480
+        {192, 128, 48, 32},  // 16 warps, work 24576
+        {128, 192, 32, 48},  // 16 warps, work 24576
+        {256, 128, 64, 32},  // 16 warps, work 32768
+        {128, 256, 32, 64},  // 16 warps, work 32768
+    }};
+    for (const auto& t : CANDIDATES) {
+        // A transposed operand needs whole 128-byte planes, which rules out the
+        // 160-wide geometries on that axis. NT keeps both flags false.
+        if ((swizzle_m && !supports_bf16_swizzle(t.bm)) ||
+            (swizzle_n && !supports_bf16_swizzle(t.bn))) continue;
+        const int64_t blocks = ceil_div<int64_t>(m, t.bm) * ceil_div<int64_t>(n, t.bn);
+        // One wave, and at least half of it busy: below that the pin's operand
+        // reuse outweighs the extra SM fill, above it the tile adds a wave.
+        if (blocks <= num_sms && blocks * 2 >= num_sms) return t;
+    }
+    return std::nullopt;
+}
+
 // Returns nullopt when the legacy 256x256x64/w64x64/S4 pin should hold
 // (small N, swapped small-N shapes, or no clearly-better geometry).
 inline std::optional<Mgt512Tile> select_tile_m_gt_512(int m, int n, int /*k*/,
@@ -759,8 +800,11 @@ inline AdaptiveResult get_adaptive_configs_impl(int m, int n, int k, int num_sms
                 res.warp_m, res.warp_n, res.warp_k, res.num_stages};
     } else if (m > 512) {
         // M>512: wave-fit override on top of the legacy 256x256 pin (see
-        // select_tile_m_gt_512). Nullopt keeps the legacy tile.
+        // select_tile_m_gt_512). Nullopt keeps the legacy tile unless the
+        // grid is underfilled and a cheaper tile still fits one wave.
         auto t = select_tile_m_gt_512(m, n, k, num_sms);
+        if (!t.has_value())
+            t = select_underfilled_small_tile(m, n, num_sms, swizzle_m, swizzle_n);
         if (t.has_value()) {
             block_m = t->bm;
             block_n = t->bn;

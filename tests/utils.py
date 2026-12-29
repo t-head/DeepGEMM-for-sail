@@ -3508,6 +3508,16 @@ def test_paged_mqa_logits(args) -> None:
     max_generated_len = context_lens.max().item()
     assert max_generated_len <= max_model_len
     max_block_len = max(1, (max_generated_len + pagesize - 1) // pagesize)
+    pool_pages = args.get('pool_pages')
+    if pool_pages is not None or 'block_table_cols' in args:
+        if not is_varlen or data_type != torch.uint8:
+            raise ValueError("pool_pages and block_table_cols require grouped FP4")
+        if pool_pages is not None and (type(pool_pages) is not int or pool_pages < 1):
+            raise ValueError("pool_pages must be a positive integer")
+        cols = args.get('block_table_cols', max_block_len)
+        if type(cols) is not int or cols < max_block_len:
+            raise ValueError("block_table_cols cannot be smaller than the longest context requires")
+        max_block_len = cols
     request_indices = None
     if is_varlen:
         # Allocate each run's physical KV pages once, then expand its table row.
@@ -3523,7 +3533,8 @@ def test_paged_mqa_logits(args) -> None:
                     "each MXFP4 request's last query must have its maximum context length"
             request_pages.append(ceil_div(longest, pagesize))
             start = end
-        num_blocks = max(1, sum(request_pages))
+        live_pages = max(1, sum(request_pages))
+        num_blocks = min(live_pages, pool_pages) if pool_pages is not None else live_pages
         request_indices = torch.tensor(varlen_indices, device=q.device, dtype=torch.int32)
     else:
         num_blocks = max(1, int(((context_lens + pagesize - 1) // pagesize).sum().item() * 1.3))
@@ -3532,6 +3543,9 @@ def test_paged_mqa_logits(args) -> None:
     block_idx_pool = torch.randperm(num_blocks, device='cuda', dtype=torch.int32)
     counter = 0
     if is_varlen:
+        # A shared pool can be smaller than the sum of the request lengths.
+        if num_blocks < live_pages:
+            block_idx_pool = block_idx_pool.repeat(ceil_div(live_pages, num_blocks))
         start = 0
         for count, nblk in zip(tokens_per_request, request_pages):
             block_tables[start:start + count, :nblk] = block_idx_pool[counter:counter + nblk]
@@ -3600,6 +3614,11 @@ def test_paged_mqa_logits(args) -> None:
         q_in = (q_fp4[0].view(batch_size, next_n, num_heads, head_dim // 2), q_fp4[1].view(batch_size, next_n, num_heads))
         q_dequant = cast_back_from_fp4(q_fp4[0], q_fp4[1], gran_k=32, use_packed_ue8m0=True).view(batch_size, next_n, num_heads, head_dim).to(torch.bfloat16)
         kv_cache_fp4, kv_cache_dequant = kv_cache_cast_to_fp4(kv_cache)
+        if pool_pages is not None and pool_pages > num_blocks:
+            # Only referenced pages need quantization and a BF16 reference.
+            pool = kv_cache_fp4.new_empty((pool_pages, *kv_cache_fp4.shape[1:]))
+            pool[:num_blocks].copy_(kv_cache_fp4)
+            kv_cache_fp4 = pool
         q, kv_cache = q_dequant, kv_cache_dequant
         metadata_extra = (next_n, num_heads, head_dim, torch.int8)
         if not is_avg and request_indices is None:
@@ -3929,6 +3948,26 @@ def verify_sparse_metadata(decoded: dict, ref: dict, total_q_tokens: int) -> Non
         print(f"ERROR: schedule covers [0,{expect_begin}) but total splits = {total}")
         exit(1)
 
+
+def check_paged_sparse_metadata(metadata, indices, counts, lengths, table, requests, page, block):
+    """Verify the complete physical mapping and row lengths in either schedule."""
+    rows, capacity = indices.shape
+    words = metadata.view(torch.int32)
+    if words[0].item() == -1:  # kRowSchedule
+        assert is_ppu1v5_device() and page == 128 and block == 8
+        data = words[4:]
+        expected_counts = indices.new_tensor(counts)
+        assert torch.equal(data[indices.numel():indices.numel() + rows], expected_counts)
+        valid = torch.arange(capacity, device=indices.device) < expected_counts[:, None]
+        logical = indices.masked_fill(~valid, 0)
+        per_page = page // block
+        expected = table.gather(1, (logical // per_page).long()) * per_page + logical % per_page
+        assert torch.equal(data[:indices.numel()].view_as(indices), expected.masked_fill(~valid, 0))
+        return
+    ref = ref_paged_sparse_metadata(indices, counts, lengths, table, requests, page, block, capacity)
+    verify_paged_sparse_metadata(decode_sparse_metadata(metadata, block), ref, rows, requests)
+
+
 def ref_paged_sparse_metadata(sparse_indices: torch.Tensor, num_blocks_per_q: list,
                               context_lens: torch.Tensor, block_table: torch.Tensor,
                               request_ids: torch.Tensor, page_kv: int, sparse_block_kv: int,
@@ -4229,11 +4268,8 @@ def test_sparse_mqa_logits(args) -> None:
             context_lens=context_lens, block_table=block_table, indices=request_ids, page_kv=page_kv,
             sparse_kv_block_indices=sparse_indices, qk_dtype=torch.int8, sparse_block_kv=sparse_block_kv)
         if args.get('check_metadata', 0) and get_acc_check():
-            decoded = decode_sparse_metadata(metadata, sparse_block_kv)
-            ref_meta = ref_paged_sparse_metadata(
-                sparse_indices, num_blocks_per_q, context_lens, block_table, request_ids, page_kv,
-                sparse_block_kv, num_max_sparse_blocks)
-            verify_paged_sparse_metadata(decoded, ref_meta, seq_len_q, request_ids)
+            check_paged_sparse_metadata(metadata, sparse_indices, num_blocks_per_q, context_lens,
+                                        block_table, request_ids, page_kv, sparse_block_kv)
             print("Metadata check passed")
         sparse_kernel = deep_gemm.int8_paged_sparse_mqa_logits if is_int8 else deep_gemm.fp8_fp4_paged_sparse_mqa_logits
         sparse_logits = sparse_kernel(

@@ -36,7 +36,7 @@ public:
     };
 
     static bool promote(const Args& args) {
-        return !kIsBatched && fp8_dense_needs_promotion(args.kernel_params.K);
+        return dense_fp8_promotion_enabled() && !kIsBatched && fp8_dense_needs_promotion(args.kernel_params.K);
     }
 
     static auto compile_key(const Args& args) {

@@ -176,6 +176,12 @@ if __name__ == '__main__':
 
     ppu_sdk_version = get_ppu_sdk_version()
     package_version = get_package_version(ppu_sdk_version)
+    # The host compiler does not define HGCC version macros; share the detected
+    # compiler version so headers select the matching SDK API in host code too.
+    extra_cxx_args.extend([
+        f"-D__HGGCCC_VER_MAJOR__={ppu_sdk_version[0]}",
+        f"-D__HGGCCC_VER_MINOR__={ppu_sdk_version[1]}",
+    ])
     if ppu_sdk_version >= (2, 0, 0):
         extra_cxx_args.append("-DDG_HGGC_SUPPORT_PCH=1")
         extra_hgcc_args.append("-DDG_HGGC_SUPPORT_PCH=1")

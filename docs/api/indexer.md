@@ -118,8 +118,8 @@ int32 `[Q,1]`, and block tables have one int32 row per query with unit column
 stride. On M890, weighted paged MQA supports page size 32 or
 any positive multiple of 64 (for example 192, 256, 512 or 1024). On 810E,
 weighted paged MQA supports positive multiples of 64. There is no fixed
-128-token page-size cap. The compute tile remains 64 rows, so larger
-pages do not increase tile resources.
+128-token page-size cap. For pages of 64 or more tokens, tile loads
+remain within a physical page.
 810E page32 is rejected by metadata generation and compute due to an
 actlize TSM cross-cube addressing issue. Logits have logical shape
 `[Q,max_context_len]`. INT8 and legacy FP8 take Q values directly; MXFP4
@@ -147,17 +147,29 @@ compatibility fallback or automatic shape inference. Pass the same current
 SM count to metadata generation and execution.
 
 Pass matching `indices` to metadata and logits. Weighted MXFP4 requires them.
-FP8 H8 groups queries when IDs are supplied and schedules each query independently
-with `indices=None`. FP8 and INT8 H32/H64 accept optional IDs and always schedule per query.
+FP8 H8/H32/H64 use a shared request-grouped backend when IDs are supplied
+and schedule each query independently with `indices=None`.
+INT8 H32/H64 accept optional IDs and schedule per query.
 Metadata is opaque; do not construct or modify its internal format.
 
 On M890, metadata generated with MXFP4 DSA indices schedules consecutive
-request runs together. The returned int32 tensor has shape
-`[num_sms * tb_per_cu + 1, 2]` with a single schedule and an end sentinel.
-On 39 CUs, H32 uses six CTAs per CU on page64 and on page128 with
-power-of-two query counts from 32 through 4096. All other H32 plans
-use five. H64 uses three. The largest grouped MXFP4 schedule is therefore
-235 rows on 39 CUs, within an `8 * num_sms + 1` allocation (313 rows).
+request runs together. Metadata is an int32 tensor with two columns.
+At full CU budget, H32 page64 uses six CTAs per CU for up to four
+queries. For larger inputs, one scan builds both the five- and six-CTA
+schedules in `8 * num_sms + 1` rows (313 rows on 39 CUs).
+Page64 estimates work from the
+query count and the table width capped at the output range. When the table
+covers that range, resizing the KV pool alone cannot change the schedule.
+For shorter tables, the six-CTA grid normally requires at least one pool
+page per two table entries. When every worker has a full Q tile and each
+row spans two to eight KV rotations, one page per Q tile suffices.
+Long streams on the six-CTA grid can keep a full Q block in registers and
+reuse KV for one additional row in the same request.
+
+At full CU budget, H32 page128 uses six CTAs per CU for power-of-two
+query counts from 32 through 4096. Other H32 configurations, including
+reduced CU budgets, use five. H64 uses three. Single schedules have
+`num_sms * tb_per_cu + 1` rows.
 For a reusable buffer, copy and pass only the slice matching the returned
 shape. Regenerate metadata when query counts, request groups or lengths
 change, and recapture graphs after upgrading. The page table and cache
@@ -169,6 +181,27 @@ The implementation uses a fixed capacity of 128
 query/head rows (four queries for H32, two for H64), masks incomplete blocks,
 and can reuse KV data across query blocks of a run. Use a unique ID per query for
 independent per-query scheduling in weighted MXFP4.
+
+For weighted paged DSA, metadata generation accepts 1 to 65,536 flattened
+query rows per call. This limit applies to Q, independently of the KV length.
+
+For grouped FP8, metadata has shape `[num_workers + 1, 2]`. The worker count
+depends on the SM count, H, D, page size and flattened query count Q.
+Large H32 D128 batches reserve both grouped and single-query worker ranges.
+When every request has one query and all contexts are nonempty, the GPU
+balances KV splits across single-query workers and leaves the grouped range idle.
+Otherwise it leaves the single-query range idle.
+Execution may coalesce adjacent scheduling ranges into fewer CTAs.
+With enough query rows and a small `max_context_len`, H32 may use independent
+query workers while retaining the same metadata interface. Changing this
+capacity can also change the FP8 compute tile or epilogue for the same live
+lengths. Each row still uses its own `context_lens` value.
+Unlike [upstream SM100](https://github.com/deepseek-ai/DeepGEMM/blob/09e7d8e7edfb12b84042526bff814844b2c1dbbf/csrc/apis/attention.hpp), do not assume `[num_sms+1,2]`.
+If preallocating, use `torch.empty_like` on metadata generated with matching
+`metadata_extra`, Q, page size, `num_sms` and presence of `indices`. Copies and
+views passed to logits must preserve its exact shape. Regenerate metadata
+when indices or lengths change; capture generation and any copy before logits
+for graph replay.
 
 ### Request indices and MTP / ragged integration
 
@@ -186,12 +219,13 @@ MTP. For MXFP4, Q is `(int8[Q,1,H,64], int32[Q,1,H])`, weights are BF16 `[Q,H]`,
 context lengths are int32 `[Q,1]`. Do not put the MTP count in Q's second
 dimension or in `metadata_extra[0]`.
 
-For FP8 H8 and weighted MXFP4, consecutive equal IDs identify a request run
-for KV reuse. Separate requests must never be combined just because their context
+For FP8 H8/H32/H64 and weighted MXFP4, consecutive equal IDs identify a request run
+with a shared KV page mapping. Separate requests must never be combined just because their context
 lengths match. Nonconsecutive occurrences of the same ID form separate runs;
 the scheduler does not sort rows. Every block-table row in a request run must
-refer to the same KV page mapping. Each output row uses its own context length.
-FP8 H8 accepts lengths in any order. MXFP4 uses the last length as the run's
+refer to the same KV page mapping through the run's maximum context, including
+pages beyond that query's own context length. Each output row uses its own context length.
+FP8 accepts lengths in any order. MXFP4 uses the last length as the run's
 KV bound, so the caller must place the maximum length last.
 The block table remains **per query**, `[Q,max_pages]`, even with repeated IDs.
 
@@ -392,7 +426,12 @@ Empty windows do not read page-table entries.
 `indices[q]` is a request ID used for query pairing, not a row index into a
 request-level page table: expand the page table to one row per flattened Q.
 
-Adjacent queries in the same contiguous request-ID run are paired. Paired
+On M890, P128 Block8 keeps dense prefixes merged. For scattered IDs,
+the builder uses sampled overlap and the last wave to choose between
+merging pairs and scheduling individual queries. Both schedules process
+every valid candidate.
+
+The merge schedule pairs adjacent queries within each request-ID run. Paired
 queries must have the **same logical-to-physical page mapping**: metadata
 resolves their merged blocks using the first query's page-table row.
 Request IDs may recur in separate runs such as `0,1,0`; pairing does not
@@ -804,6 +843,12 @@ The UT fields describe flattened query rows and their request grouping:
 - `distribution` contains one base context per request, using the first
   query's length. A UT without `context_lens` expands base+j for query j of
   that request. When both fields exist, `context_lens` takes precedence.
+- Grouped MXFP4 dumps include `pool_pages` and `block_table_cols`. These
+  optional fields restore the visible KV pool size and logical table width
+  for replay. Older dumps allocate pages per request and use the
+  longest live context for the table width. Replay generates new page IDs
+  and can reuse pages across requests. It does not reproduce physical page
+  placement or cache locality.
 
 Replay accepts dense consecutive request runs.
 The compute API also supports arbitrary labels and nonconsecutive occurrences;
@@ -821,6 +866,6 @@ PPU_LIB_SHOW_PARAMS=1 python tests/run_deep_gemm.py --format \
 Pass the emitted `--format` value back to `tests/run_deep_gemm.py` for replay.
 These are UT/replay fields; the compute API continues to take GPU `indices`
 and `context_lens` tensors. UTs without varlen fields retain legacy metadata.
-The focused Graph, nonconsecutive-ID, masking and metadata-boundary tests are
-also included in `tests/test_attention.py` as `test_paged_fp4_varlen` and
+In `tests/test_attention.py`, `test_paged_mqa_logits_loop` exercises grouped
+FP8 Graph replay. For MXFP4, see `test_paged_fp4_varlen_metadata_scan` and
 `test_paged_fp4_varlen_replay`.

@@ -544,6 +544,10 @@ struct ScatterConfig {
     w4fa8::ALoadPolicy a_load = w4fa8::ALoadPolicy::Bulk;
 };
 
+inline int channelwise_dispatch_smem(const DispatchConfig& d, int warps) {
+    return align(d.num_experts * 4, 16) + warps * d.token_bytes;
+}
+
 inline int fp8_gemm1_smem_size(const Gemm1Config& c, bool blockwise) {
     if (blockwise) {
         // This fixed BK128/four-stage collective includes aligned block scales.
@@ -553,8 +557,7 @@ inline int fp8_gemm1_smem_size(const Gemm1Config& c, bool blockwise) {
     }
     // GEMM1 uses the mainloop storage, without ordinary GEMM's BF16 output tile.
     const int compute = c.tile.num_stages * (c.tile.block_m + c.tile.block_n) * c.tile.block_k;
-    const int dispatch = ceil_div(c.dispatch.num_experts * 4, 16) * 16 + c.num_threads / 32 * c.dispatch.token_bytes;
-    return std::max(compute, dispatch);
+    return std::max(compute, channelwise_dispatch_smem(c.dispatch, c.num_threads / 32));
 }
 
 inline int64_t w4a16_scatter_smem_size(const deep_gemm_w4a16_common::W4A16Config& c) {
@@ -567,14 +570,15 @@ inline int64_t w4a8_scatter_smem_size(const w4fa8::W4A8Config& c, int k) {
     return std::max<int64_t>(w4fa8::get_smem_size(c, k), scratch);
 }
 
+inline constexpr int kChannelPullTeams = 3;
+
 inline int channel_pull_group_size(const Gemm1Config& c, int expected_rows) {
-    constexpr int default_teams = 3;
     const bool one_batch = std::min(expected_rows, c.tile.block_m) <= c.num_threads / 32;
-    const bool needs_more_blocks = default_teams * ceil_div(c.n, c.tile.block_n) <
+    const bool needs_more_blocks = kChannelPullTeams * ceil_div(c.n, c.tile.block_n) <
                                    c.num_ctas - c.dispatch.pull_ctas;
     // Avoid splitting a single warp batch when three ready M blocks cannot
     // feed the compute grid. Larger blocks retain cooperative row partitioning.
-    return one_batch && needs_more_blocks ? 1 : c.dispatch.pull_ctas / default_teams;
+    return one_batch && needs_more_blocks ? 1 : c.dispatch.pull_ctas / kChannelPullTeams;
 }
 
 using Config = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
@@ -611,36 +615,54 @@ inline Gemm1Config make_gemm1_config(int ranks, int experts, int topk, int capac
     return c;
 }
 
-inline int fp8_dispatch_block_m(std::optional<int> requested, bool blockwise) {
-    const int bm = requested.value_or(blockwise ? 128 : 256);
-    if (blockwise) {
-        TORCH_CHECK(bm == 128, "FP8 blockwise dispatch requires block_m=128; "
-                               "the GEMM1 compute tile is selected separately");
-    } else {
-        TORCH_CHECK(bm == 128 || bm == 256, "FP8 channelwise dispatch/GEMM1 requires block_m=128 or 256");
-    }
-    return bm;
+// Under uniform routing the variance of an expert's row count is bounded
+// by the mean. Reserve two standard deviations before using a single BM32 tile.
+inline bool fits_fp8_bm32(int expected) {
+    return expected + 2 * std::sqrt(expected) <= 32;
 }
 
-inline Gemm1Config make_fp8_gemm1_config(int ranks, int experts, int topk, int hidden, int capacity,
-                                          std::optional<int> requested_block_m, bool blockwise) {
-    TORCH_CHECK(hidden > 0 && hidden % (blockwise ? 128 : 16) == 0);
-    const int bm = fp8_dispatch_block_m(requested_block_m, blockwise);
-    auto c = make_gemm1_config(ranks, experts, topk, capacity, hidden, blockwise ? 4 * hidden / 128 : 4);
-    c.num_threads = blockwise ? 256 : 512;
-    c.dispatch.block_m = bm;
-    return c;
+inline int blockwise_compute_m(std::optional<int> expected_m, int groups, int n, int sms) {
+    TORCH_CHECK(groups > 0 && n > 0 && sms > 0 && (!expected_m || *expected_m >= 0));
+    if (expected_m && fits_fp8_bm32(*expected_m))
+        return 32;
+    if (!expected_m || *expected_m <= 128)
+        return 128;
+    const int m128 = ceil_div(*expected_m, 128), m192 = ceil_div(*expected_m, 192);
+    if (groups * m192 * ceil_div(n, 256) < sms && m128 > m192)
+        return 128;
+    // Empirical fallback: BM192 may trade up to 12.5% more padded rows for
+    // lower per-row overhead. This is a tuning budget, not a kernel constraint.
+    constexpr int padding_budget_numerator = 9, padding_budget_denominator = 8;
+    return int64_t(m192) * 192 * padding_budget_denominator <= int64_t(m128) * 128 * padding_budget_numerator
+               ? 192
+               : 128;
 }
-inline void fp8_gemm1_config(Gemm1Config& c, int tokens, const Gemm1Tuning& tuning,
-                             std::optional<int> block_m = std::nullopt) {
+
+// Use small channelwise tiles only when there is at least one local expert per SM.
+inline bool use_channelwise_small_m(int expected, int groups, int sms) {
+    return groups >= sms && fits_fp8_bm32(expected);
+}
+
+static MegaMoEPhaseConfig select_l1_gemm_config(
+    const Gemm1Config& c, int expected, bool blockwise, const Gemm1Tuning& tuning) {
+    const int num_sms = c.tile.num_sms;
+    if (blockwise) {
+        const int bm = tuning.block_m.value_or(
+            blockwise_compute_m(expected, c.dispatch.num_experts_per_rank, c.n, num_sms));
+        TORCH_CHECK(bm == 128 || bm == 32 || bm == 192,
+                    "FP8 blockwise GEMM1 requires compute block_m=32, 128 or 192");
+        TORCH_CHECK(!tuning.tile, "blockwise GEMM1 accepts block_m, not a full tile override");
+        return {num_sms, bm, 256, 128, std::max(16, bm / 4), 64, 4, 0};
+    }
+
     // Pull reads unpadded source rows; only this rank's landing pool and GEMM
     // metadata use BM. Workspace offsets and peer handshakes are independent
     // of BM, so the same allocation supports per-call and per-rank selection.
-    const auto requested = block_m ? block_m : tuning.block_m;
-    const std::vector<int> allowed = requested ? std::vector<int>{fp8_dispatch_block_m(requested, false)}
+    const auto requested = tuning.block_m;
+    TORCH_CHECK(!requested || *requested == 128 || *requested == 256,
+                "FP8 channelwise dispatch/GEMM1 requires block_m=128 or 256");
+    const std::vector<int> allowed = requested ? std::vector<int>{*requested}
                                               : std::vector<int>{256, 128, 64, 32, 16};
-    const int expected = mega::expected_expert_rows(tokens, c.dispatch.num_topk, c.dispatch.num_experts_per_rank,
-                                                      c.dispatch.num_ranks, c.dispatch.nmtpr);
     const auto supported = [&](const Tile& tile) {
         const auto [bm, bn, bk, wm, wn, stages] = tile;
         return (bm == 16 || bm == 32 || bm == 64 || bm == 128 || bm == 256) && (bn == 128 || bn == 256) &&
@@ -657,76 +679,129 @@ inline void fp8_gemm1_config(Gemm1Config& c, int tokens, const Gemm1Tuning& tuni
     if (!selected) {
         // Validate external LUTs before resource arithmetic or JIT: ordinary
         // GEMM entries need not satisfy this fused epilogue's constraints.
-        if (const auto lut = deep_gemm_lut::get_runtime_config(expected, c.n, c.dispatch.token_bytes,
-                c.dispatch.num_experts_per_rank, GemmType::MGroupedNoPad,
-                deep_gemm_lut::RuntimeLutKind::FP8Channelwise)) {
+        if (const auto lut = deep_gemm_lut::get_runtime_config(
+                expected, c.n, c.dispatch.token_bytes, c.dispatch.num_experts_per_rank,
+                GemmType::MGroupedNoPad, deep_gemm_lut::RuntimeLutKind::FP8Channelwise)) {
             const auto [bm, bn, bk, wm, wn, stages] = *lut;
             const Tile tile{bm, bn, bk, wm, wn, stages};
             if (std::find(allowed.begin(), allowed.end(), bm) != allowed.end() && supported(tile))
                 selected = tile;
         }
     }
+    if (!selected && !requested && use_channelwise_small_m(expected, c.dispatch.num_experts_per_rank, num_sms)) {
+        // One warp pulls one row. Use the narrower CTA while four warps
+        // suffice, then widen both axes to cover up to 16 rows per batch.
+        const Tile tile = expected <= 4 ? Tile{16, 128, 128, 16, 32, 4} : Tile{32, 256, 128, 16, 32, 5};
+        const auto [bm, bn, bk, wm, wn, stages] = tile;
+        const int warps = threads(bm, bn, wm, wn) / 32;
+        if (supported(tile) && c.dispatch.token_bytes / bk >= stages &&
+            channelwise_dispatch_smem(c.dispatch, warps) <= 256 * 1024)
+            selected = tile;
+    }
     if (!selected) {
-        auto generic = deep_gemm_int8::get_best_configs(expected, c.n, c.dispatch.token_bytes,
-            c.dispatch.num_experts_per_rank, c.tile.num_sms, GemmType::MGroupedNoPad, 256,
-            std::nullopt, nullptr, 256, &allowed);
+        auto generic = deep_gemm_int8::get_best_configs(
+            expected, c.n, c.dispatch.token_bytes, c.dispatch.num_experts_per_rank, num_sms,
+            GemmType::MGroupedNoPad, 256, std::nullopt, nullptr, 256, &allowed);
         if (!supported(tile_of(generic)))
-            generic = deep_gemm_int8::get_best_configs_ppu1v5(expected, c.n, c.dispatch.token_bytes,
-                c.dispatch.num_experts_per_rank, c.tile.num_sms, GemmType::MGroupedNoPad, 256, 256, &allowed);
+            generic = deep_gemm_int8::get_best_configs_ppu1v5(
+                expected, c.n, c.dispatch.token_bytes, c.dispatch.num_experts_per_rank, num_sms,
+                GemmType::MGroupedNoPad, 256, 256, &allowed);
         selected = tile_of(generic);
     }
-    const auto& tile = *selected;
-    TORCH_CHECK(supported(tile), "Unsupported FP8 channelwise GEMM1 tile");
-    const auto [tm, tn, tk, twm, twn, ts] = tile;
-    c.dispatch.block_m = tm;
-    c.tile.block_m = c.dispatch.block_m;
-    c.tile.block_n = tn;
-    c.tile.block_k = tk;
-    c.tile.warp_m = twm;
-    c.tile.warp_n = twn;
-    c.tile.num_stages = ts;
-    c.num_threads = threads(c.tile.block_m, c.tile.block_n, c.tile.warp_m, c.tile.warp_n);
-    c.dispatch.pull_ctas = tuning.pull_ctas.value_or(6);
-    TORCH_CHECK(c.dispatch.pull_ctas > 0 && c.dispatch.pull_ctas < c.tile.num_sms && c.dispatch.pull_ctas % 3 == 0,
-                "FP8 channelwise pull CTAs must be a positive multiple of 3 below num_sms");
+    TORCH_CHECK(supported(*selected), "Unsupported FP8 channelwise GEMM1 tile");
+    const auto [bm, bn, bk, wm, wn, stages] = *selected;
+    return {num_sms, bm, bn, bk, wm, wn, stages, 0};
 }
 
-inline int blockwise_compute_m(std::optional<int> expected_m, int groups, int n, int sms) {
-    TORCH_CHECK(groups > 0 && n > 0 && sms > 0 && (!expected_m || *expected_m >= 0));
-    if (!expected_m || *expected_m <= 128)
-        return 128;
-    const int m128 = ceil_div(*expected_m, 128), m192 = ceil_div(*expected_m, 192);
-    if (groups * m192 * ceil_div(n, 256) < sms && m128 > m192)
-        return 128;
-    // Empirical fallback: BM192 may trade up to 12.5% more padded rows for
-    // lower per-row overhead. This is a tuning budget, not a kernel constraint.
-    constexpr int padding_budget_numerator = 9, padding_budget_denominator = 8;
-    return int64_t(m192) * 192 * padding_budget_denominator <= int64_t(m128) * 128 * padding_budget_numerator ? 192
-                                                                                                              : 128;
-}
+// Express FP8 row transfers in equivalent GEMM1 output columns.
+inline constexpr int kFp8PullBalanceColumns = 512;
 
-inline void fp8_blockwise_gemm1_config(Gemm1Config& c, int tokens, int n, const Gemm1Tuning& tuning) {
-    c.dispatch.block_m = fp8_dispatch_block_m(c.dispatch.block_m, true);
-    const int groups = c.dispatch.num_experts_per_rank;
-    const int em = mega::expected_expert_rows(tokens, c.dispatch.num_topk, groups, c.dispatch.num_ranks, c.dispatch.nmtpr);
-    c.tile.block_m = tuning.block_m.value_or(blockwise_compute_m(em, groups, n, c.tile.num_sms));
-    TORCH_CHECK(c.tile.block_m == 128 || c.tile.block_m == 32 || c.tile.block_m == 192,
-                "FP8 blockwise GEMM1 requires compute block_m=32, 128 or 192");
-    TORCH_CHECK(!tuning.tile, "blockwise GEMM1 accepts block_m, not a full tile override");
-    c.tile.block_n = 256;
-    c.tile.block_k = 128;
-    c.tile.warp_m = std::max(16, c.tile.block_m / 4);
-    c.tile.warp_n = c.tile.block_n / 4;
-    c.tile.num_stages = 4;
-    c.num_threads = threads(c.tile.block_m, c.tile.block_n, c.tile.warp_m, c.tile.warp_n);
+inline int fp8_blockwise_pull_ctas(const Gemm1Config& c) {
     // Bound dedicated pull CTAs to a quarter of the grid. Wider GEMMs leave
     // more computation per pulled row, so they need a smaller pull fraction.
-    constexpr int pull_grid_divisor = 4, pull_balance_columns = 512;
+    constexpr int pull_grid_divisor = 4;
     const int limit = std::max(1, c.tile.num_sms / pull_grid_divisor);
-    int pulls = std::min(limit, std::max(1, ceil_div(c.tile.num_sms * pull_balance_columns, n + pull_balance_columns)));
-    pulls = std::min(limit, pulls * std::max(ceil_div(c.dispatch.num_ranks, 32), 2));
-    c.dispatch.pull_ctas = tuning.pull_ctas.value_or(pulls);
-    TORCH_CHECK(c.dispatch.pull_ctas > 0 && c.dispatch.pull_ctas < c.tile.num_sms);
+    const int pulls = ceil_div(c.tile.num_sms * kFp8PullBalanceColumns, c.n + kFp8PullBalanceColumns);
+    return std::min(limit, pulls * std::max(ceil_div(c.dispatch.num_ranks, 32), 2));
+}
+
+inline int fp8_channelwise_pull_ctas(const Gemm1Config& c, int expected, int64_t jobs, int max_ctas) {
+    // Each warp pulls one valid row per batch. Start with two CTAs per
+    // team and reserve half the SMs for compute in steady state.
+    const int sms = c.tile.num_sms;
+    const int warps = c.num_threads / 32;
+    const int rows = std::min(expected, c.tile.block_m);
+    const int batches = ceil_div(rows, warps);
+    const int limit = std::min(batches, sms / (2 * kChannelPullTeams));
+
+    // Remote traffic scales with valid rows. A team publishes a tile only
+    // after its last warp batch, so round local work up to a team batch,
+    // bounded by the full M tile. K cancels against GEMM1 work.
+    const double remote_rows = rows * (1.0 - 1.0 / c.dispatch.num_ranks);
+    const double gemm_cost = double(c.n) * c.tile.block_m;
+    int per_team = 2;
+    double best_cost = std::numeric_limits<double>::max();
+    for (int size = per_team; size <= limit; ++size) {
+        const int pulls = size * kChannelPullTeams;
+        const int staged_rows = std::min(c.tile.block_m, ceil_div(batches, size) * size * warps);
+        const double copy_cost = kFp8PullBalanceColumns * (staged_rows + remote_rows);
+        const double cost = std::max(copy_cost / pulls, gemm_cost / (sms - pulls));
+        if (cost < best_cost) {
+            per_team = size;
+            best_cost = cost;
+        }
+    }
+
+    if (c.dispatch.num_ranks > 1 && batches > 1 && expected <= c.tile.block_m) {
+        // With one M tile per expert, bias short queues toward feeding the
+        // first wave. Pull CTAs join GEMM once the input rows are ready.
+        const int slots = std::min(max_ctas, l1_cta_slots(*device_runtime->get_prop(), c.tile));
+        const double first_wave = std::min(1.0, double(slots) / jobs);
+        const int steady = kChannelPullTeams * per_team;
+        per_team = std::lround((steady + (slots - steady) * first_wave) / kChannelPullTeams);
+    }
+    return kChannelPullTeams * std::min(per_team, (sms - 1) / kChannelPullTeams);
+}
+
+static void select_l1_copy_config(Gemm1Config& c, int expected, bool blockwise, const Gemm1Tuning& tuning) {
+    const auto& tile = c.tile;
+    const int64_t jobs = int64_t(c.dispatch.num_experts_per_rank) * ceil_div(expected, tile.block_m) *
+                         ceil_div(c.n, tile.block_n);
+    const int max_ctas = tile.num_sms * std::clamp(512 / c.num_threads, 1, 4);
+
+    // Measured pull counts must fit even when the caller reduces the SM budget.
+    auto& pulls = c.dispatch.pull_ctas;
+    if (const int tuned = tuning.pull_ctas.value_or(0); tuned > 0 && tuned < tile.num_sms)
+        pulls = tuned;
+    else if (blockwise)
+        pulls = fp8_blockwise_pull_ctas(c);
+    else
+        pulls = fp8_channelwise_pull_ctas(c, expected, jobs, max_ctas);
+    TORCH_CHECK(pulls > 0 && pulls < tile.num_sms, "FP8 pull CTAs must be positive and below num_sms");
+
+    // Round up to a whole number of CTAs per SM. JIT occupancy sets the final grid limit.
+    c.num_ctas = std::min<int64_t>(align<int64_t>(jobs + pulls, tile.num_sms), max_ctas);
+    if (!blockwise) {
+        TORCH_CHECK(pulls % kChannelPullTeams == 0, "FP8 channelwise pull CTAs must form complete teams");
+        c.dispatch.pull_group_size = channel_pull_group_size(c, expected);
+    }
+}
+
+static Gemm1Config get_l1_config(const TuningConfig& tuning, int capacity, int masters, int expected_m) {
+    const auto& w = tuning.workload;
+    const bool blockwise = w.precision == Precision::FP8Blockwise;
+    TORCH_CHECK(w.hidden > 0 && w.hidden % (blockwise ? 128 : 16) == 0);
+    auto c = make_gemm1_config(w.ranks, w.experts, w.topk, capacity, w.hidden, blockwise ? 4 * w.hidden / 128 : 4);
+    c.n = 2 * w.intermediate;
+    c.master_experts = masters;
+    auto& tile = c.tile;
+    tile = select_l1_gemm_config(c, expected_m, blockwise, tuning.gemm1);
+    // Blockwise dispatch always uses 128 rows, independently of the compute tile.
+    c.dispatch.block_m = blockwise ? 128 : tile.block_m;
+    c.num_threads = threads(tile.block_m, tile.block_n, tile.warp_m, tile.warp_n);
+    tile.smem_size = fp8_gemm1_smem_size(c, blockwise);
+    select_l1_copy_config(c, expected_m, blockwise, tuning.gemm1);
+    return c;
 }
 
 inline ScatterConfig fp8_blockwise_scatter_config(int n, int k, int groups, int masters, std::optional<int> expected,
@@ -736,8 +811,10 @@ inline ScatterConfig fp8_blockwise_scatter_config(int n, int k, int groups, int 
     c.k = k;
     c.num_groups = groups;
     c.num_master_groups = masters;
-    c.block_m = blockwise_compute_m(expected, groups, n, get_num_sms());
-    c.num_stages = std::min(4, std::max(2, k / 128));
+    c.num_sms = get_num_sms();
+    c.block_m = blockwise_compute_m(expected, groups, n, c.num_sms);
+    // Three stages let two BM32 scatter CTAs share a CU.
+    c.num_stages = std::clamp(k / 128, 2, c.block_m == 32 ? 3 : 4);
     if (tuning.tile) {
         const auto& t = *tuning.tile;
         TORCH_CHECK(t[1] == 256 && t[2] == 128 && t[3] == std::max(16, t[0] / 4) && t[4] == 64,
@@ -804,7 +881,7 @@ inline Gemm1Config w4a16_gemm1_config(Gemm1Config c, int n, int expected,
 }
 
 inline std::pair<Config, ScatterConfig>
-channel_scatter_policy(int expected_m, int n, int k, int groups, int masters, int capacity, bool padded,
+channel_scatter_policy(int expected_m, int n, int k, int groups, int masters, bool padded,
                        std::optional<Config> requested, std::optional<std::string> kernel_override,
                        std::optional<int> sms_override,
                        const Gemm2Tuning& tuning = {}) {
@@ -816,9 +893,15 @@ channel_scatter_policy(int expected_m, int n, int k, int groups, int masters, in
     TORCH_CHECK(kernel == "Default",
                 "FP8 channelwise MegaMoE supports Default scatter only; "
                 "OverlapPrologue does not implement replica-aware kernel parameters");
-    if (!requested && tuning.tile && (!tuning.capacity || *tuning.capacity == capacity) &&
-        (!tuning.requires_no_replicas || masters == groups)) {
-        const auto& t = *tuning.tile;
+    auto tile = tuning.tile;
+    if (!requested && !tile && use_channelwise_small_m(em, groups, sms) && k >= 4 * 64) {
+        // Both scatter tiles use BK64 to reduce shared memory. Allow one
+        // estimated standard deviation for routing skew before choosing BM16.
+        tile = em + std::sqrt(em) <= 16 ? Tile{16, 256, 64, 16, 32, 3}
+                                        : Tile{32, 256, 64, 32, 64, 4};
+    }
+    if (!requested && tile) {
+        const auto& t = *tile;
         requested = Config{sms,  t[0], t[1], t[2],
                            t[3], t[4], t[5], deep_gemm_int8::get_smem_config(t[5], k, t[0], t[1], t[2], 1)};
     }
@@ -828,6 +911,7 @@ channel_scatter_policy(int expected_m, int n, int k, int groups, int masters, in
     const auto [ns, bm, bn, bk, wm, wn, stages, smem] = *requested;
     TORCH_CHECK(bn == 256 && n % bn == 0, "channelwise scatter requires complete 256-column tiles");
     ScatterConfig c;
+    c.num_sms = sms;
     c.n = n;
     c.k = k;
     c.block_m = bm;
@@ -844,6 +928,15 @@ channel_scatter_policy(int expected_m, int n, int k, int groups, int masters, in
     return {*requested, c};
 }
 
+static ScatterConfig get_l2_config(const TuningConfig& tuning, int masters, int expected_m) {
+    const auto& w = tuning.workload;
+    const int groups = w.experts / w.ranks;
+    if (w.precision == Precision::FP8Blockwise)
+        return fp8_blockwise_scatter_config(w.hidden, w.intermediate, groups, masters, expected_m, tuning.gemm2);
+    return channel_scatter_policy(expected_m, w.hidden, w.intermediate, groups, masters, true,
+                                  std::nullopt, std::nullopt, std::nullopt, tuning.gemm2).second;
+}
+
 inline auto w4a16_scatter_config(int em, int n, int k, std::optional<PPUW4ConfigTuple> configs,
                                  const Gemm2Tuning& tuning = {}) {
     TORCH_CHECK(n > 0 && n % 256 == 0, "W4A16 scatter requires N divisible by 256");
@@ -857,17 +950,6 @@ inline auto w4a16_scatter_config(int em, int n, int k, std::optional<PPUW4Config
     TORCH_CHECK(w4a16_scatter_smem_size(c) <= 256 * 1024,
                 "W4A16 scatter tile exceeds shared memory capacity");
     return c;
-}
-
-inline int fp8_gemm1_ctas(const Gemm1Config& c, int tokens, int pulls) {
-    const int expected = mega::expected_expert_rows(tokens, c.dispatch.num_topk, c.dispatch.num_experts_per_rank,
-                                                      c.dispatch.num_ranks, c.dispatch.nmtpr);
-    const int64_t jobs = int64_t(c.dispatch.num_experts_per_rank) * ceil_div(expected, c.tile.block_m) *
-                         ceil_div(c.n, c.tile.block_n);
-    const int work = std::min<int64_t>(4, ceil_div(jobs + pulls, int64_t(c.tile.num_sms)));
-    // Match the G1 thread/work budget used by W4A4. Compiled occupancy is the
-    // final cap because every CTA participates in the dispatch grid barriers.
-    return c.tile.num_sms * std::clamp(std::min(512 / c.num_threads, work), 1, 4);
 }
 
 inline w4fa8::NativeKernelConfig w4a8_gemm_config(int expected, int n, int k, int groups,
@@ -1112,22 +1194,8 @@ inline const MegaMoEPrecisionConfigs& get_mega_moe_precision_configs(
                                       expected > g2.tile.block_m)))
             scatter.a_load = w4fa8::ALoadPolicy::Ring3;
     } else {
-        const bool blockwise = precision == Precision::FP8Blockwise;
-        auto c = make_fp8_gemm1_config(ranks, experts, topk, hidden, capacity, std::nullopt, blockwise);
-        c.n = 2 * intermediate;
-        c.master_experts = masters;
-        if (blockwise) {
-            fp8_blockwise_gemm1_config(c, tokens, 2 * intermediate, tuning.gemm1);
-            result.l2 = fp8_blockwise_scatter_config(hidden, intermediate, groups, masters, expected, tuning.gemm2);
-        } else {
-            fp8_gemm1_config(c, tokens, tuning.gemm1);
-            result.l2 = channel_scatter_policy(expected, hidden, intermediate, groups, masters, capacity, true,
-                std::nullopt, std::nullopt, std::nullopt, tuning.gemm2).second;
-        }
-        c.tile.smem_size = fp8_gemm1_smem_size(c, blockwise);
-        c.num_ctas = fp8_gemm1_ctas(c, tokens, c.dispatch.pull_ctas);
-        result.l1 = c;
-        result.l2.num_sms = c.tile.num_sms;
+        result.l1 = get_l1_config(tuning, capacity, masters, expected);
+        result.l2 = get_l2_config(tuning, masters, expected);
     }
     auto& g1 = result.l1;
     g1.n = 2 * intermediate;
@@ -1135,8 +1203,6 @@ inline const MegaMoEPrecisionConfigs& get_mega_moe_precision_configs(
     auto& g2 = result.l2;
     g2.n = hidden; g2.k = intermediate;
     g2.num_ranks = ranks; g2.num_groups = groups; g2.num_master_groups = masters;
-    if (precision == Precision::FP8Channelwise)
-        g1.dispatch.pull_group_size = channel_pull_group_size(g1, expected);
     if (groups >= 128) {
         g1.metadata.block_m = g2.block_m;
         g1.metadata.valid_rows = precision == Precision::FP8Blockwise ||

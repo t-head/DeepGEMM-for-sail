@@ -1,5 +1,15 @@
 #pragma once
 
+#ifndef DG_MEGAMOE_L2_WAIT_BY_RANK
+#define DG_MEGAMOE_L2_WAIT_BY_RANK -1
+#endif
+#ifndef DG_MEGAMOE_L2_SCATTER_SWIZZLE
+#define DG_MEGAMOE_L2_SCATTER_SWIZZLE 0
+#endif
+#ifndef DG_MEGAMOE_L2_SCATTER_WAIT_KIB
+#define DG_MEGAMOE_L2_SCATTER_WAIT_KIB 0
+#endif
+
 // Include this first to select the Actlize epilogue parameter layout.
 #include <accutlass.hpp>
 #include <cstdint>
@@ -133,20 +143,24 @@ struct MegaMoEMxfp4Kernel {
     static constexpr bool kEarlyRoute = kDirectScatter && BM <= CUTE_STATIC_V(size(Mma{}));
     using ScatterTile = Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>;
     // The 32-byte swizzle preserves each lane's contiguous eight BF16 elements.
-    using ScatterLayout = std::conditional_t<(kPrefetchStages > 0) && BM == 256,
+    static constexpr bool kUseScatterSwizzle =
+        (kPrefetchStages > 0) &&
+        (DG_MEGAMOE_L2_SCATTER_SWIZZLE ? (BM >= 128 && BN == 256) : (BM == 256));
+    using ScatterLayout = std::conditional_t<kUseScatterSwizzle,
         decltype(composition(Swizzle<3, 4, 4>{}, ScatterTile{})), ScatterTile>;
     using ScatterEpilogue = epilogue::MegaMoEScatterEpilogue<
         StrideCD, StrideCD, ScatterLayout,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
-        Ranks, WideScatterOffset, WarpPipeline, 0, epilogue::kTokenPanelMask<N>,
+        Ranks, WideScatterOffset, WarpPipeline, DG_MEGAMOE_L2_SCATTER_WAIT_KIB, epilogue::kTokenPanelMask<N>,
         kPrefetchStages ? kSlabB - kSlabA : 0, kEarlyRoute, TopK, kDirectScatter>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
         Ranks, CopyBlocks, KTilesPerFlag, TopK>;
     struct Kernel {
-        static constexpr bool kWaitByRank = Ranks <= 32 && !HasReplicas;
+        static constexpr bool kWaitByRank =
+            (DG_MEGAMOE_L2_WAIT_BY_RANK == 0) ? false : (Ranks <= 32 && !HasReplicas);
         using ProblemShape = Shape<int, int, int, int>;
         using TileShape = typename Mainloop::TileShape;
         using MainloopArguments = typename Mainloop::ArgumentsBase;
