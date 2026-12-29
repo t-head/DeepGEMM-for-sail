@@ -422,29 +422,15 @@ ConfigResult get_best_configs_dense_ppu1v5(int m, int n, int k, int num_groups, 
                            best_smem_config);
 }
 
-ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, int num_sms,
-                              bool has_bias,
-                              bool enable_act_and_quant_fusing,
-                              GemmType gemm_type = GemmType::Normal,
-                              int max_block_n = 256, int min_block_n = 32) {
-    // C++ layer does not perform device checking; is_ppu1v5_device() assert skipped
-    (void)total_m;
+// BM is selected jointly with BN. Carry the companion dimensions through
+// the small-M and model-specific rules so callers need not repeat the search.
+struct GroupedFP4Shape {
+    int block_m, block_n, block_k, warp_m, warp_n, fixed_stages;
+};
 
-    if (auto tile = deep_gemm_lut::get_runtime_config(
-            m, n, k * 2, num_groups, gemm_type, deep_gemm_lut::RuntimeLutKind::FP4)) {
-        // The FP4 input is packed two elements per byte; LUT keys use logical K.
-        auto [bm, bn, bk, wm, wn, stages] = *tile;
-        // The fused epilogue requires block_n to be a positive multiple of 64.
-        if (!enable_act_and_quant_fusing || (bn >= 64 && bn % 64 == 0)) {
-            return {num_sms, bm, bn, bk, wm, wn, stages,
-                    get_smem_config_fp4(stages, bm, bn, wm, wn, bk, n,
-                                        has_bias, enable_act_and_quant_fusing)};
-        }
-    }
-    if (gemm_type == GemmType::Normal) {
-        return get_best_configs_dense_ppu1v5(m, n, k, num_groups, num_sms, has_bias, enable_act_and_quant_fusing);
-    }
-
+inline GroupedFP4Shape select_fp4_block_m(int m, int n, int k, int num_groups, int num_sms,
+                                         bool has_bias, bool enable_act_and_quant_fusing,
+                                         int max_block_n, int min_block_n) {
     std::vector<int> block_ms = (k > 768) ? std::vector<int>{256, 128, 64, 32, 16} : std::vector<int>{128, 64, 32, 16};
 
     DG_HOST_ASSERT(max_block_n > 0 && (max_block_n & (max_block_n - 1)) == 0);
@@ -661,8 +647,7 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
     auto it = tile_config.find({best_block_m, best_block_n, block_k});
     if (it != tile_config.end()) {
         auto [warp_m, warp_n, num_stages] = it->second;
-        auto best_smem_config = get_smem_config_fp4(num_stages, best_block_m, best_block_n, warp_m, warp_n, block_k, n, has_bias, enable_act_and_quant_fusing);
-        return std::make_tuple(num_sms, best_block_m, best_block_n, block_k, warp_m, warp_n, num_stages, best_smem_config);
+        return {best_block_m, best_block_n, block_k, warp_m, warp_n, num_stages};
     }
 
     // todo: opt this logic
@@ -672,22 +657,20 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
         }
     }
 
-    int num_waves = get_num_waves(best_block_m, best_block_n);
-    int num_min_sms = num_sms;
-    DG_HOST_ASSERT(num_min_sms <= num_sms);
+    const auto [bm, bn, wm, wn] = get_warp_mn_grouped(best_block_m, best_block_n);
+    return {bm, bn, block_k, wm, wn, 0};
+}
 
-    // Use the adjusted block dimensions from get_warp_mn_grouped() when choosing pipeline stages.
-    auto [bm_out, bn_out, warp_m, warp_n] = get_warp_mn_grouped(best_block_m, best_block_n);
+inline ConfigResult finish_grouped_fp4_config(const GroupedFP4Shape& shape, int n, int k, int num_sms,
+                                              bool has_bias, bool enable_act_and_quant_fusing) {
+    const auto [bm_out, bn_out, block_k, warp_m, warp_n, fixed_stages] = shape;
+    if (fixed_stages) {
+        auto smem = get_smem_config_fp4(fixed_stages, bm_out, bn_out, warp_m, warp_n, block_k,
+                                        n, has_bias, enable_act_and_quant_fusing);
+        return {num_sms, bm_out, bn_out, block_k, warp_m, warp_n, fixed_stages, smem};
+    }
 
     std::vector<int> stage_candidates;
-    for (int s : {8, 7, 6, 5, 4, 3, 2}) {
-        if (s <= k / block_k) {
-            stage_candidates.push_back(s);
-        }
-    }
-    if (stage_candidates.empty()) {
-        stage_candidates = {2};
-    }
     if (bm_out <= 32) {
         stage_candidates = {3, 2};
     } else {
@@ -719,8 +702,36 @@ ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, 
     DG_HOST_ASSERT(std::get<0>(best_smem_config) != 0);
     DG_HOST_ASSERT(best_num_stages != 0);
 
-    return std::make_tuple(std::min(num_min_sms, num_sms), bm_out, bn_out, block_k, warp_m, warp_n, best_num_stages,
+    return std::make_tuple(num_sms, bm_out, bn_out, block_k, warp_m, warp_n, best_num_stages,
                            best_smem_config);
+}
+
+ConfigResult get_best_configs(int total_m, int m, int n, int k, int num_groups, int num_sms,
+                              bool has_bias,
+                              bool enable_act_and_quant_fusing,
+                              GemmType gemm_type = GemmType::Normal,
+                              int max_block_n = 256, int min_block_n = 32) {
+    // C++ layer does not perform device checking; is_ppu1v5_device() assert skipped
+    (void)total_m;
+
+    if (auto tile = deep_gemm_lut::get_runtime_config(
+            m, n, k * 2, num_groups, gemm_type, deep_gemm_lut::RuntimeLutKind::FP4)) {
+        // The FP4 input is packed two elements per byte; LUT keys use logical K.
+        auto [bm, bn, bk, wm, wn, stages] = *tile;
+        // The fused epilogue requires block_n to be a positive multiple of 64.
+        if (!enable_act_and_quant_fusing || (bn >= 64 && bn % 64 == 0)) {
+            return {num_sms, bm, bn, bk, wm, wn, stages,
+                    get_smem_config_fp4(stages, bm, bn, wm, wn, bk, n,
+                                        has_bias, enable_act_and_quant_fusing)};
+        }
+    }
+    if (gemm_type == GemmType::Normal) {
+        return get_best_configs_dense_ppu1v5(m, n, k, num_groups, num_sms, has_bias, enable_act_and_quant_fusing);
+    }
+
+    const auto shape = select_fp4_block_m(m, n, k, num_groups, num_sms, has_bias,
+                                          enable_act_and_quant_fusing, max_block_n, min_block_n);
+    return finish_grouped_fp4_config(shape, n, k, num_sms, has_bias, enable_act_and_quant_fusing);
 }
 
 /// Decide whether to enable the MoE dynamic-tile kernel and which variant to use.

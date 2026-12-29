@@ -107,8 +107,8 @@ struct MegaMoEMxfp4Kernel {
 #if DG_MEGAMOE_L1_REGISTER_QUANT
     // Each warp owns 64 consecutive gate/up columns (32 activated values).
     using ContiguousN = Layout<Shape<_16, WarpOnN, _4>, Stride<_1, _64, _16>>;
-    // A single warp along N already owns contiguous columns.
-    using Mma = std::conditional_t<WarpOnN::value == 1, TiledMMA<Atom, WarpLayout>,
+    // Fused decode instantiates both projections in this translation unit.
+    using Mma = std::conditional_t<!kIsLinear1 || WarpOnN::value == 1, TiledMMA<Atom, WarpLayout>,
         TiledMMA<Atom, WarpLayout, Tile<Int<16 * WarpOnM::value>, ContiguousN, _32>>>;
 #else
     using Mma = TiledMMA<Atom, WarpLayout>;
@@ -116,8 +116,19 @@ struct MegaMoEMxfp4Kernel {
     // Keep the default FP4 producer policy for specialized L2 paths.
     static constexpr bool kSplitL2Loads = (WarpPipeline || HasReplicas || DG_MEGAMOE_SPLIT_SYNC)
         ? cutlass::gemm::collective::default_fp4_split_loads(BM, BN) : true;
-    // Direct scatter defers store waits until scatter_release, including replica and split-sync runs.
-    static constexpr bool kDirectScatter = !kIsLinear1 && !WarpPipeline;
+    // The epilogue may defer stores even when the mainloop cannot reserve a scatter slab.
+    static constexpr bool kDeferScatterStores = !kIsLinear1 && !WarpPipeline;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    // The fused consumer reuses the full operand storage for shortened panels.
+    static constexpr bool kDirectScatter = false;
+#else
+    static constexpr bool kDirectScatter = kDeferScatterStores;
+#endif
+#if DG_MEGAMOE_DECODE_GROUP_M > 1
+    static constexpr int kDecodeGroupM = DG_MEGAMOE_DECODE_GROUP_M;
+#else
+    static constexpr int kDecodeGroupM = 1;
+#endif
     template <int Rows,
               class OperandSFA = std::conditional_t<kUseLinearScales<Rows> || (kIsLinear1 && WM == 48),
                                                     LinearScale<Rows>, PanelScale<Rows>>,
@@ -137,18 +148,59 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline, AdaptiveRows, kIsLinear1 || kSplitL2Loads, kDirectScatter,
+        WarpPipeline, AdaptiveRows, kIsLinear1 || kSplitL2Loads, kDirectScatter || (kDecodeGroupM > 1 && kDeferScatterStores),
         // Each merged tile consumes two adjacent sets of copy-ready flags per stripe.
         (Rows > BM ? 2 : 1) * CopyWorkers>;
     using Mainloop = MainloopFor<BM>;
     static constexpr bool kFourStageTail = CopyWorkers > 1 && kUseLinearScales<BM> && Stages == 4 &&
         (BM == 128 || BM == 144) && BN == 256 && BK == 64;
+
+    // The fused projections share a panel index. Only shorten it to a
+    // divisor of BM so its origin is still representable in tile units.
+    template <class Run>
+    CUTLASS_DEVICE static void decode_panel(uint32_t live, const Run& run) {
+        constexpr int atom_rows = 16 * WarpOnM::value;
+        if constexpr (BM > atom_rows && BM % atom_rows == 0) {
+            if (live <= atom_rows) return run(Int<atom_rows>{});
+        }
+        if constexpr (BM > 2 * atom_rows && BM % (2 * atom_rows) == 0) {
+            if (live <= 2 * atom_rows) return run(Int<2 * atom_rows>{});
+        }
+        run(Int<BM>{});
+    }
+
     static constexpr bool kWideTail = BM == 144 && kFourStageTail;
     static constexpr bool kSplitLast = kWideTail && WeightGroupM == 1;
     static constexpr bool kCanSplit = kSplitLast || (kDeepTail && BN == 256 && WeightGroupM > 1);
     static constexpr int kSplitRows = kSplitLast ? 2 * kTailRows : kTailRows;
     static constexpr bool kMergeSuffix = kWideTail && kCanUse192 && AllowMerge && !DG_MEGAMOE_SPLIT_SYNC;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    // Prime the next up tile during register quantization. Each copy
+    // worker must publish the first stripe before the corresponding A load.
+    static constexpr bool kPrefetchL1 = kIsLinear1 && DG_MEGAMOE_L1_REGISTER_QUANT &&
+        WeightGroupM == 1 && KTilesPerFlag > 0 && K > BK &&
+        ((Stages == 4 && CopyWorkers == 2 && BM >= 128) ||
+         (Stages == 3 && CopyWorkers == 1 && BM == 64));
+    // Dense fan-out benefits from a single completion signal beyond the first
+    // down wave, even when panels are consumed in their original order.
+    static constexpr bool kJoinAfterUp = kPrefetchL1 && CopyWorkers > 1 && (kDecodeGroupM > 1 || TopK >= Ranks);
+    // Only preload K tiles covered by the first published stripe.
+    static constexpr int kPrefetchUpStages = KTilesPerFlag >= 2 && K >= 2 * BK ? 2 : 1;
+#else
     static constexpr bool kPrefetchL1 = DG_MEGAMOE_L1_PREFETCH_ONE;
+    static constexpr int kPrefetchUpStages = 1;
+    static constexpr bool kJoinAfterUp = false;
+#endif
+
+    // Publish a down wave individually. Up K counts packed bytes, so down N is 2*K.
+    CUTLASS_DEVICE static bool publish_panel(uint32_t panel) {
+        if constexpr (kJoinAfterUp) {
+            constexpr uint32_t columns = 2 * K / BN;
+            return panel < (gridDim.x + columns - 1) / columns;
+        }
+        return true;
+    }
+
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -170,7 +222,19 @@ struct MegaMoEMxfp4Kernel {
     static_assert(!kPrefetchStages || (kSlabA + kSlabBytes <= offsetof(MainStorage, smem_b) &&
                                       kSlabB + kSlabBytes <= offsetof(MainStorage, smem_sfa)));
     // The same warp must load the route and later scatter its row.
-    static constexpr bool kEarlyRoute = kDirectScatter && BM <= CUTE_STATIC_V(size(Mma{}));
+    static constexpr bool kEarlyRoute = !kIsLinear1 && !WarpPipeline && BM <= CUTE_STATIC_V(size(Mma{}));
+
+    CUTLASS_DEVICE static layout::TokenSrcMetadata load_scatter_route(
+            const layout::TokenSrcMetadata* src, int64_t offset, uint32_t block, uint32_t rows, int tid) {
+        // Warp w scatters rows w, w + num_warps, ... . The final expert has no padding.
+        constexpr int warps = CUTE_STATIC_V(size(Mma{})) / 32;
+        const unsigned lane_row = tid / 32 + (tid % 32) * warps;
+        const unsigned row = block * BM + lane_row;
+        if (lane_row < BM && row < rows)
+            return src[offset + row];
+        return {};
+    }
+
     using ScatterTile = Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>;
     // The 32-byte swizzle preserves each lane's contiguous eight BF16 elements.
     using ScatterLayout = std::conditional_t<(kPrefetchStages > 0) && BM == 256,
@@ -180,7 +244,7 @@ struct MegaMoEMxfp4Kernel {
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
         Ranks, WideScatterOffset, WarpPipeline, 0, epilogue::kTokenPanelMask<N>,
-        kPrefetchStages ? kSlabB - kSlabA : 0, kEarlyRoute, TopK, kDirectScatter>;
+        kPrefetchStages ? kSlabB - kSlabA : 0, kEarlyRoute, TopK, kDeferScatterStores>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
@@ -239,7 +303,7 @@ struct MegaMoEMxfp4Kernel {
                 return UINT32_MAX;
             constexpr uint32_t cols = Scheduler::kNumNBlocks;
             const uint32_t end = scheduler.num_aligned_m_blocks;
-            const auto* entries = reinterpret_cast<const int4*>(scheduler.params.copy_grouped_layout + 4);
+            const auto* entries = reinterpret_cast<const int4*>(scheduler.params.copy_grouped_layout + MegaMoEBlockTable::kHeaderWords);
             if constexpr (kSplitLast) {
                 if (tail > cols) return UINT32_MAX;
                 const uint32_t rows = entries[end - 1].y;
@@ -274,7 +338,7 @@ struct MegaMoEMxfp4Kernel {
                 // Keep the SFA assignments. Only solo producers can borrow individual
                 // compute CTAs after SFA. Cooperative copies need complete teams.
                 if (blockIdx.x < CopyBlocks + (CopyWorkers == 1 ? 2 : 0)) {
-                    const uint32_t blocks = scheduler_params.copy_grouped_layout[0];
+                    const uint32_t blocks = scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kBlockCount];
                     uint32_t active = scheduler_params.num_copy_blocks;
                     if constexpr (CopyWorkers == 1) {
                         if (blocks > CopyBlocks &&
@@ -315,6 +379,9 @@ struct MegaMoEMxfp4Kernel {
             uint32_t sequence = 0, m_block, n_block;
 
             typename Mainloop::PipelineState pipeline{};
+            // A pipelined scatter has separate storage for both operand and output tiles.
+            constexpr int lookahead = WarpPipeline && !HasReplicas && Ranks == 32 && N % 512 == 0 &&
+                BK == 128 && Stages == 3 && K >= Stages * BK && K % BK == 0 ? Stages - 1 : 0;
             bool more = true;
             // Both tickets must survive the next prologue, outside operand storage.
             __shared__ uint32_t tickets[2];
@@ -324,7 +391,7 @@ struct MegaMoEMxfp4Kernel {
                     const uint32_t work = __ppu_read_firstlane(tickets[turn]);
                     sched::IndexedMegaMoEBlocks blocks{scheduler_params.copy_grouped_layout,
                                                        scheduler.num_aligned_m_blocks};
-                    if (!scheduler.template select_work<BM, Scheduler::kNumNBlocks>(work, m_block, n_block, blocks))
+                    if (!scheduler.template select_work<BM, Scheduler::kNumNBlocks, kDecodeGroupM>(work, m_block, n_block, blocks))
                         return false;
                     // All warps decode the same tile. Keep the AIU descriptors scalar.
                     scheduler.curr_group_idx = __ppu_read_firstlane(scheduler.curr_group_idx);
@@ -334,15 +401,36 @@ struct MegaMoEMxfp4Kernel {
                     n_block = __ppu_read_firstlane(n_block);
                     // GEMM1 barriers publish the next ticket before it is consumed.
                     turn ^= 1;
-                    auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + 1);
-                    sched::MegaMoEWorkQueue{counter, tickets + turn}.claim(tid);
+                    auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + MegaMoEBlockTable::kUpQueue);
+                    // Let the last non-producer warp claim while warp 0 waits for A.
+                    constexpr int claimant = kPrefetchUpStages > 1 && MaxThreadsPerBlock > 4 * 32
+                        ? MaxThreadsPerBlock - 32 : 0;
+                    if (tid == claimant) {
+                        sched::MegaMoEWorkQueue{counter, tickets + turn}.claim(0);
+                        if constexpr (kPrefetchUpStages > 1 || kJoinAfterUp) {
+                            const uint32_t panel = __ppu_read_firstlane(tickets[turn]) / Scheduler::kNumNBlocks;
+                            if (panel < scheduler.num_aligned_m_blocks)
+                                __ppu_prefetch_KSD(scheduler_params.copy_grouped_layout +
+                                    MegaMoEBlockTable::kHeaderWords + panel * MegaMoEBlockTable::kEntryWords);
+                        }
+                    }
                     return true;
                 }
                 return false;
             };
             if constexpr (kPrefetchL1) {
-                auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + 1);
+                auto* counter = reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + MegaMoEBlockTable::kUpQueue);
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                // Compute CTAs own their first ticket. Returning copy CTAs join the queue.
+                if (blockIdx.x >= CopyBlocks) {
+                    if (tid == 0) tickets[0] = blockIdx.x - CopyBlocks;
+                } else {
+                    sched::MegaMoEWorkQueue{counter, tickets}.claim(tid);
+                }
+                __syncthreads();
+#else
                 sched::MegaMoEWorkQueue{counter, tickets}.prime(tid);
+#endif
                 more = next_l1();
             } else if constexpr (kPrefetchStages > 0) {
                 epilogue_smem = smem_buf + kSlabA;
@@ -395,6 +483,10 @@ struct MegaMoEMxfp4Kernel {
                     }
                 }
             } else {
+                // Scatter warps fetch their first tile in the consumer loop above.
+                if constexpr (lookahead > 0)
+                    more = scheduler.fetch_next_work(m_block, n_block);
+
                 auto init_tile = [&](auto& tile, uint32_t m) {
                     tile.problem_shape = {m, n, k};
                     tile.dA = mainloop.dA;
@@ -421,10 +513,27 @@ struct MegaMoEMxfp4Kernel {
                         tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
                     }
                 };
-                // Warm slot zero once before the loop, then before each register epilogue.
                 auto prefetch_l1 = [&](int previous_expert) {
                     if constexpr (kPrefetchL1) {
                         const uint32_t rows = scheduler.curr_problem_m();
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                        decode_panel(rows - m_block * BM, [&](auto height) {
+                            constexpr int h = decltype(height)::value;
+                            using Ahead = MainloopFor<h>;
+                            typename Ahead::Params data{};
+                            init_tile(data, rows);
+                            if (tid / 32 == 0) {
+                                if (tid % 32 < CopyWorkers)
+                                    comm::wait_copy_stripe(data.copy_ready_flags + tid % 32, generation, 1);
+                                __syncwarp();
+                            }
+                            if (scheduler.problem_index() != previous_expert)
+                                Ahead::wait_sfa(data, tid / 32, tid % 32);
+                            auto unused = partition_fragment_C(Mma{}, take<0,2>(typename Ahead::TileShape{}));
+                            Ahead::template compute_tile<kPrefetchUpStages>(data, ProblemShape{rows, n, k, 1},
+                                make_coord(m_block * (BM / h), n_block, _, 0), unused, tid, smem_buf);
+                        });
+#else
                         typename Mainloop::Params ahead{};
                         init_tile(ahead, rows);
                         // The same expert keeps its SFA for this generation. A is per M block.
@@ -435,11 +544,12 @@ struct MegaMoEMxfp4Kernel {
                         Tensor unused = partition_fragment_C(Mma{}, take<0,2>(TileShape{}));
                         Mainloop::template compute_tile<1>(ahead, ProblemShape{rows, n, k, 1},
                             make_coord(m_block, n_block, _, 0), unused, tid, smem_buf);
+#endif
                     }
                 };
                 if constexpr (kPrefetchL1) {
                     if (more) prefetch_l1(-1);
-                    pipeline.preloaded_stages = 1;
+                    pipeline.preloaded_stages = kPrefetchUpStages;
                 }
                 auto compute = [&](auto height, auto width) {
                     const uint32_t m = scheduler.curr_problem_m();
@@ -459,18 +569,19 @@ struct MegaMoEMxfp4Kernel {
                     typename Loop::Params tile{};
                     init_tile(tile, m);
                     layout::TokenSrcMetadata route{};
-                    if constexpr (kEarlyRoute) {
-                        // Each warp scatters rows warp_id, warp_id + num_warps, ...
-                        const unsigned row = tid / 32 + (tid % 32) * (MaxThreadsPerBlock / 32);
-                        const unsigned mr = m_block * BM + row;
-                        if (row < BM && mr < m)
-                            route = epilogue_params.src_info[scheduler.curr_offset_m() + mr];
-                    }
+                    if constexpr (kEarlyRoute)
+                        route = load_scatter_route(epilogue_params.src_info, scheduler.curr_offset_m(), m_block, m, tid);
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(ComputeShape{}));
-                    auto residue = Loop::template compute_tile<0, kPrefetchL1 ? KTilesPerFlag : 0>(
+                    constexpr bool whole_row = kDecodeGroupM > 1 && KTilesPerFlag * BK >= K;
+                    constexpr int stripe = kPrefetchL1 && (CopyWorkers == 1 || whole_row) ? KTilesPerFlag : 0;
+                    auto residue = Loop::template compute_tile<0, stripe>(
                         tile, shape, coord, accum, tid, smem_buf, typename Loop::PipelineState{pipeline.preloaded_stages});
                     auto output = epilogue_params;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                    // The next ticket can advance the scheduler before this panel is published.
+                    const auto completed_panel = scheduler.curr_global_block_m_idx;
+#endif
                     if constexpr (kIsLinear1) {
                         output.ptr_D += scheduler.curr_offset_c();
                         output.ptr_SFD += scheduler.curr_offset_c_scales();
@@ -490,8 +601,28 @@ struct MegaMoEMxfp4Kernel {
                         } else {
                             epilogue(shape, ComputeShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
                         }
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                        if (publish_panel(completed_panel)) {
+                            __syncthreads();
+                            if (tid == 0) {
+                                auto* done = scheduler_params.decode_completion(completed_panel);
+                                tix::atomic_add_rel(done, 1);
+                            }
+                        }
+#endif
                     } else if constexpr (WarpPipeline) {
-                        epilogue.produce(ComputeShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
+                        const auto current = m_block;
+                        if constexpr (lookahead > 0) {
+                            more = scheduler.fetch_next_work(m_block, n_block);
+                            if (more) {
+                                const uint32_t next_m = scheduler.curr_problem_m();
+                                init_tile(tile, next_m);
+                                Loop::template compute_tile<lookahead>(tile, ProblemShape{next_m, n, k, 1},
+                                    make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
+                                pipeline.preloaded_stages = lookahead;
+                            }
+                        }
+                        epilogue.produce(ComputeShape{}, current, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
                         const uint32_t expert = scheduler.problem_index();
                         const uint32_t offset = scheduler.curr_offset_m();
@@ -527,7 +658,7 @@ struct MegaMoEMxfp4Kernel {
                             const bool large = lane < Groups && __ldbl(scheduler_params.grouped_layout + lane) > 64;
                             fits = !__ballot_sync(0xffffffffu, large);
                         } else {
-                            fits = scheduler_params.copy_grouped_layout[3];
+                            fits = scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kTailPlan];
                         }
                         if (fits) {
                             // Keep all narrow jobs in the first wave without adding another wave.
@@ -561,14 +692,14 @@ struct MegaMoEMxfp4Kernel {
                 uint32_t ticket = blockIdx.x + (blockIdx.x < CopyBlocks ? gridDim.x : 0) - CopyBlocks;
                 uint32_t merge_begin = UINT32_MAX;
                 if constexpr (kMergeSuffix)
-                    merge_begin = scheduler_params.copy_grouped_layout[3] * n_tiles;
+                    merge_begin = scheduler_params.copy_grouped_layout[MegaMoEBlockTable::kTailPlan] * n_tiles;
                 uint32_t split_begin = UINT32_MAX;
                 if constexpr (kCanSplit)
                     split_begin = split_wave_begin(scheduler);
 
                 #pragma clang loop licm(disable)
                 while (true) {
-                    if constexpr (kPrefetchL1 || kPrefetchStages > 0) {
+                    if constexpr (kPrefetchL1 || kPrefetchStages > 0 || lookahead > 0) {
                         if (!more) break;
                     } else if constexpr (kIsLinear1) {
                         if (two_waves)
@@ -643,6 +774,9 @@ struct MegaMoEMxfp4Kernel {
                             group_tiles(scheduler, m_block, n_block, 0, 2);
                         }
                     }
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                    decode_panel(m - m_block * BM, [&](auto height) { compute(height, Int<BN>{}); });
+#else
                     // A short final block can keep every warp busy with a smaller A tile.
                     // Preserve the original block index for copy flags and the next ticket.
                     if constexpr ((kDeepTail || kFourStageTail) &&
@@ -654,6 +788,7 @@ struct MegaMoEMxfp4Kernel {
                         }
                     }
                     compute(Int<BM>{}, Int<BN>{});
+#endif
                 }
 
                 // Only producers drain, including initially-free slots on CTAs without work.

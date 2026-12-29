@@ -166,11 +166,11 @@ __device__ __forceinline__ void prepare_stage1_metadata(
             constexpr uint32_t saved = 2 * tiles - Scheduler::SHAPE_N / MergeTile;
             const uint32_t jobs = block_prefix * tiles;
             const bool use = jobs > gridDim.x && count * saved > (jobs - 1) % gridDim.x;
-            if (!lane) copy_grouped_layout[3] = use ? block_prefix - count * 2 : block_prefix;
+            if (!lane) copy_grouped_layout[MegaMoEBlockTable::kTailPlan] = use ? block_prefix - count * 2 : block_prefix;
         } else if constexpr (ShortRows > 0) {
             static_assert(ReshapeSfa && PublishLayout && NumLocalExperts <= 32);
             const uint32_t tall = __ballot_sync(0xffffffffu, max_rows > ShortRows);
-            if (!lane) copy_grouped_layout[3] = !tall;
+            if (!lane) copy_grouped_layout[MegaMoEBlockTable::kTailPlan] = !tall;
         }
         const bool multiple_m_blocks = block_prefix > NumLocalExperts;
         if (ReshapeSfa && multiple_m_blocks) {
@@ -179,11 +179,20 @@ __device__ __forceinline__ void prepare_stage1_metadata(
                 max_rows = max(max_rows, __shfl_down_sync(0xffffffffu, max_rows, delta));
         }
         if (lane == 0) {
-            // Share rows only when a K partition exceeds twice the ideal work per CTA.
+            // Split hot experts when a K partition exceeds twice the ideal work per CTA.
             share_rows = ReshapeSfa && multiple_m_blocks &&
                 uint64_t(max_rows) * num_compute_ctas > uint64_t(2) * kSfaPartitions * row_prefix;
-            copy_grouped_layout[0] = block_prefix;
-            if constexpr (ReshapeSfa) copy_grouped_layout[2] = share_rows;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+            // Whole-K row chunks skip empty experts. Use them when all scale
+            // vectors fit in one warp group and the shorter queue saves a wave.
+            if constexpr (ReshapeSfa && Stage1RouteLayout<Scheduler>::kVectors <= NumThreads / 32) {
+                if (block_prefix && num_compute_ctas)
+                    share_rows |= math::ceil_div(block_prefix, num_compute_ctas) <
+                                  math::ceil_div(NumLocalExperts * kSfaPartitions, num_compute_ctas);
+            }
+#endif
+            copy_grouped_layout[MegaMoEBlockTable::kBlockCount] = block_prefix;
+            if constexpr (ReshapeSfa) copy_grouped_layout[MegaMoEBlockTable::kShareRows] = share_rows;
         }
     }
     __syncthreads();
@@ -201,13 +210,26 @@ __device__ __forceinline__ void prepare_stage1_metadata(
         expert_base[e] = entry.w;
         if (e + 1 == NumLocalExperts)
             expert_base[NumLocalExperts] = entry.w + entry.y;
-        for (uint32_t mb = 0; mb < expert_m_blocks[e]; ++mb)
-            reinterpret_cast<uint4*>(copy_grouped_layout + 4)[entry.z + mb] = entry;
+        for (uint32_t mb = 0; mb < expert_m_blocks[e]; ++mb) {
+            reinterpret_cast<uint4*>(copy_grouped_layout + MegaMoEBlockTable::kHeaderWords)[entry.z + mb] = entry;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+            *sched.decode_completion(entry.z + mb) = 0;
+#endif
+        }
     }
 
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    if (threadIdx.x == 0) *sched.decode_queue() = 0;
+#endif
     // FP4 compute CTAs consume a shared tile queue; INT8 traverses expert rows.
-    if constexpr (ReshapeSfa)
-        if (threadIdx.x == 0) copy_grouped_layout[1] = 0;
+    if constexpr (ReshapeSfa) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        // Each compute CTA owns its first ticket. Copy CTAs join the remaining queue.
+        if (threadIdx.x == 0) copy_grouped_layout[MegaMoEBlockTable::kUpQueue] = num_compute_ctas;
+#else
+        if (threadIdx.x == 0) copy_grouped_layout[MegaMoEBlockTable::kUpQueue] = 0;
+#endif
+    }
     // Fused FP4 can start the queue and rank-prefix reads while the
     // sources finish sending token slots and scales.
     if constexpr (PublishLayout) {
@@ -276,8 +298,17 @@ __device__ __forceinline__ void publish_routes_by_peer(
     const uint32_t route_ctas = gridDim.x - MetadataCTAs;
     const uint32_t peer_ctas = route_ctas / Ranks;
     // Spread wide scale writes across all peer CTAs when multiple routes share a row.
-    const uint32_t parts = max(1u, TopK > 1 && Vectors > RowLanes
-        ? peer_ctas : min(peer_ctas, math::ceil_div(n, Threads / RowLanes)));
+#if DG_MEGAMOE_DECODE_GROUP_M > 1
+    // When a token normally visits most peers, send each peer a contiguous
+    // chunk of scales. One part per CTA-sized chunk also limits ID rescans.
+    constexpr bool dense_scales = TopK >= Ranks && Vectors <= RowLanes;
+#else
+    constexpr bool dense_scales = false;
+#endif
+    const uint32_t parts = dense_scales
+        ? max(1u, min(peer_ctas, math::ceil_div(n, Threads / Vectors)))
+        : max(1u, TopK > 1 && Vectors > RowLanes
+            ? peer_ctas : min(peer_ctas, math::ceil_div(n, Threads / RowLanes)));
     const uint32_t source = sched.sym_buffer.rank_idx, parity = generation & 1u;
     const typename RouteLayout::Buffers buffers(Ranks, Ranks * Groups, capacity, TopK, Hidden,
                                                Scheduler::SHAPE_N / 2, sched.staging);
@@ -297,12 +328,17 @@ __device__ __forceinline__ void publish_routes_by_peer(
         auto* dst_scales = sched.sym_buffer.map(buffers.staging_scales[1].template data<Vector>(base), peer)
                            + uint64_t(source * capacity) * Vectors;
         clear_route_counts<Threads>(histogram, expert_begin, expert_end);
+        if constexpr (dense_scales) {
+            for (uint32_t offset = scale_row_begin * Vectors + threadIdx.x;
+                 offset < scale_row_end * Vectors; offset += Threads)
+                __stbl(dst_scales + offset, __ldbl(scales + offset));
+        }
         for (uint32_t row = 0; row < n; row += Threads / RowLanes) {
             const uint32_t token = row + threadIdx.x / RowLanes, route = token * TopK + lane;
             const int id = token < n && lane < TopK ? normalize_expert_id(__ldg(ids + route), Ranks * Groups) : -1;
             const uint32_t expert = id - peer * Groups;
             const uint32_t selected = __ballot_sync(0xffffffffu, expert < Groups) & mask;
-            if (token >= scale_row_begin && token < scale_row_end && selected) {
+            if (!dense_scales && token >= scale_row_begin && token < scale_row_end && selected) {
                 for (uint32_t v = lane; v < Vectors; v += RowLanes) {
                     const uint64_t offset = uint64_t(token) * Vectors + v;
                     __stbl(dst_scales + offset, __ldbl(scales + offset));

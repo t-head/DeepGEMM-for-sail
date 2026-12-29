@@ -201,8 +201,21 @@ struct CollectiveMmaScaleFp4
   static constexpr auto smem_layout_sfa = deduce_smem_layout_sf(SmemLayoutSFA_{}, Int<SwizzlePaddingSFA>{});
   using SmemLayoutSFA = decltype(smem_layout_sfa);
 
+#if defined(DG_MEGAMOE_FP4_DECODE)
+  // Keep the native [K/32, N] weight scale order in shared memory. The
+  // nested 64-column coordinate is also used by cal_ldmat_offset().
+  static constexpr int SfbColumns = size<1>(TileShape{});
+  static constexpr int SfbPanelColumns = 64;
+  static constexpr int SfbPanels = SfbColumns / SfbPanelColumns;
+  static_assert(sizeof(ElementSFB) == sizeof(uint16_t));
+  static_assert(SfbColumns == 128 || SfbColumns == 256);
+  static constexpr auto smem_layout_sfb = make_layout(
+      make_shape(make_shape(Int<SfbPanelColumns>{}, Int<SfbPanels>{}), Int<BlockKSF>{}, Int<DispatchPolicy::Stages>{}),
+      make_stride(make_stride(Int<1>{}, Int<SfbPanelColumns>{}), Int<SfbColumns>{}, Int<SfbColumns * BlockKSF>{}));
+#else
   static constexpr int SwizzlePaddingSFB = deduce_smem_swizzle_padding_sf(shape<1>(TileShape{}));
   static constexpr auto smem_layout_sfb = deduce_smem_layout_sf(SmemLayoutSFB_{}, Int<SwizzlePaddingSFB>{});
+#endif
   using SmemLayoutSFB = decltype(smem_layout_sfb);
 
   static_assert(DispatchPolicy::Stages >= 2, "CpAsync mainloop must have at least 2 stages in the pipeline.");
@@ -248,6 +261,10 @@ struct CollectiveMmaScaleFp4
   // store params to const scale tensor in mainloop
   // avoid modify kernel file for fp4
   Params params_;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+  const uint8_t* weight_tile;
+  int weight_sf_panel;
+#endif
 
   // Copy descriptors are initialized on device rather than passed through Params.
   // put gmem_tiled_copy here and copy desc in kernel to simplify rtc usage
@@ -423,6 +440,11 @@ struct CollectiveMmaScaleFp4
   static CUTLASS_DEVICE auto compute_tile(Params const& params, ProblemShape const& problem,
       BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem, PipelineState pipeline = {}) {
     CollectiveMmaScaleFp4 mma(params, problem);
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    mma.weight_sf_panel = static_cast<int>(get<1>(coord)) * SfbPanels;
+    mma.weight_tile = reinterpret_cast<const uint8_t*>(params.ptr_B)
+        + int64_t(get<1>(coord)) * size<1>(TileShape{}) * get<2>(problem);
+#endif
     auto inputs = mma.load_init(problem, coord, params);
     auto const& a = get<0>(inputs);
     auto const& b = get<1>(inputs);
@@ -530,16 +552,52 @@ struct CollectiveMmaScaleFp4
     Tensor tSFBsSFB = gmem_thr_copy_SFB.partition_D(sSFB);
 
     auto copy_to_tsm = [&](int k_pipe_write, int k_idx, int warp_idx) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+      // Grouped M panels reuse both weight columns and their scales.
+      if (warp_idx == 1) {
+        constexpr int bn = size<1>(TileShape{}), bk = size<2>(TileShape{});
+        static_assert(bk == 64);
+        auto* dst = raw_pointer_cast(tBsB(_,_,_,k_pipe_write).data());
+        asm volatile(
+#if DG_MEGAMOE_DECODE_GROUP_M > 1
+            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b8 "
+#else
+            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b8 "
+#endif
+            "[%0], [%1], {%2,%3,%4}, {%5,%3,%4}, {%6,%7}, {%8,%9,%9}, %4;"
+            :: "r"(dst), "l"(weight_tile), "r"(K), "r"(bn), "r"(1), "r"(bk),
+               "l"(uint64_t(K)), "l"(uint64_t(K) * bn), "r"(k_idx * bk), "r"(0));
+      }
+      if (warp_idx == 0)
+        copy(gmem_tiled_copy_A, tAgA(_,_,_,k_idx), tAsA(_,_,_,k_pipe_write));
+#else
       copy_aiu<SplitAIU>(
         gmem_tiled_copy_A, tAgA(_,_,_,k_idx), tAsA(_,_,_,k_pipe_write),
         gmem_tiled_copy_B, tBgB(_,_,_,k_idx), tBsB(_,_,_,k_pipe_write),
         warp_idx
       );
+#endif
       if (warp_idx == AIU_SFA_WARP) {
         copy(gmem_tiled_copy_SFA, tSFAgSFA(_,_,_,k_idx), tSFAsSFA(_,_,_,k_pipe_write));
       }
       if (warp_idx == AIU_SFB_WARP) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        // Fetch all 64-column panels for one K tile in one AIU operation.
+        auto* dst = storage.smem_sfb.data() + k_pipe_write * SfbColumns * BlockKSF;
+        asm volatile(
+#if DG_MEGAMOE_DECODE_GROUP_M > 1
+            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b16 "
+#else
+            "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.padz.linear.b16 "
+#endif
+            "[%0], [%1], {%2,%3,%4}, {%2,%5,%6}, {%7,%8}, {%9,%10,%11}, %9;"
+            :: "r"(dst), "l"(params_.ptr_scale_B), "r"(SfbPanelColumns), "r"(N / SfbPanelColumns),
+               "r"(K / deep_gemm::kFp4PackedBytesPerScale), "r"(SfbPanels), "r"(BlockKSF),
+               "l"(uint64_t(SfbPanelColumns) * sizeof(ElementSFB)), "l"(uint64_t(N) * sizeof(ElementSFB)),
+               "r"(0), "r"(weight_sf_panel), "r"(k_idx * BlockKSF) : "memory");
+#else
         copy(gmem_tiled_copy_SFB, tSFBgSFB(_,_,_,k_idx), tSFBsSFB(_,_,_,k_pipe_write));
+#endif
       }
     };
 
@@ -563,12 +621,28 @@ struct CollectiveMmaScaleFp4
     int ks_loaded_k = 0;
     int ks_next_bnd = 0;
     uint32_t ks_cur_stripe = 0;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    if constexpr (SfaScaleBlocks > 0 && CopyWorkers > 1) {
+      // K0 has already acquired the first stripe from all producers.
+      if (pipeline.preloaded_stages) {
+        ks_next_bnd = params_.copy_k_tiles_per_flag;
+        ks_cur_stripe = 1;
+      }
+    }
+#endif
     auto wait_stripe = [&]() {
-      static_assert(StripeK == 0 || CopyWorkers == 1);
+      static_assert(StripeK == 0 || CopyWorkers == 1 || StripeK >= SfaTotalKTiles);
       if constexpr (StripeK > 0 && StripeK >= SfaTotalKTiles) {
         // K0 acquires the entire M block when the producer publishes just once.
-        if (warp_idx == 0 && !pipeline.preloaded_stages && ks_loaded_k == 0)
-          deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1);
+        if (warp_idx == 0 && !pipeline.preloaded_stages && ks_loaded_k == 0) {
+          if constexpr (CopyWorkers == 1) {
+            deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1);
+          } else {
+            if (lane_idx < CopyWorkers)
+              deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags + lane_idx, params_.generation, 1);
+            __syncwarp();
+          }
+        }
       } else if constexpr (StripeK > 0) {
         if (warp_idx == 0 && ks_loaded_k >= pipeline.preloaded_stages && ks_loaded_k % StripeK == 0)
           deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation,
@@ -702,11 +776,14 @@ struct CollectiveMmaScaleFp4
     int base_offset_sfb = 0;
     cal_ldmat_offset(base_offset_sfa, SmemLayoutSFA{}, lane_idx, warp_m_idx, Int<warp_iter_num_sfa>{}, Int<warp_iter_stride_sfa>{});
 #if DG_MEGAMOE_L1_REGISTER_QUANT
-    // Match the four consecutive 16-column B fragments owned by this warp.
-    cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx * 4, Int<4>{}, Int<16>{});
-#else
-    cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
+    // Only the up projection consumes fused SFA. Decode also instantiates down.
+    if constexpr (SfaScaleBlocks > 0) {
+      cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx * 4, Int<4>{}, Int<16>{});
+    } else
 #endif
+    {
+      cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
+    }
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
       // Wait until our first prefetched tile is loaded in
@@ -722,7 +799,12 @@ struct CollectiveMmaScaleFp4
 
     // Only MegaMoE L1 supplies a static K extent through its SFA partitions.
     // Leave the first tile in the existing prologue and peel the last one.
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    // Both projections contain at least two K tiles, including short M panels.
+    constexpr bool peel_last = true;
+#else
     constexpr bool peel_last = SfaTotalKTiles > 1 && (BlockM == 128 || BlockM == 256);
+#endif
     auto process_kblock_iterations = [&](auto k_block, auto last) {
       if constexpr (k_block == K_BLOCK_MAX - 1)
       {

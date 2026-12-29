@@ -341,7 +341,7 @@ __device__ void run_copy_block(
     const uint32_t worker = blockIdx.x % Workers;
     for (uint32_t mb = blockIdx.x / Workers; mb < total_m_blocks; ) {
         const bool solo = Workers == 2 && mb >= teams;
-        uint4 gl = (reinterpret_cast<const uint4*>(sched.copy_grouped_layout) + 1)[mb];
+        uint4 gl = reinterpret_cast<const uint4*>(sched.copy_grouped_layout + MegaMoEBlockTable::kHeaderWords)[mb];
         uint32_t m_block_in_expert = mb - gl.z;
 
         build_copy_row_map<BlockM, NumRanks, ShapeK, TopK>(

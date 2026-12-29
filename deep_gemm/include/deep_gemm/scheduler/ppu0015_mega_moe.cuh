@@ -33,7 +33,7 @@ struct IndexedMegaMoEBlocks {
     template <class State>
     CUTLASS_DEVICE bool get_block(uint32_t block, State&, uint4& entry) const {
         if (block >= num_m_blocks) return false;
-        entry = (reinterpret_cast<const uint4*>(layout) + 1)[block];
+        entry = reinterpret_cast<const uint4*>(layout + MegaMoEBlockTable::kHeaderWords)[block];
         return true;
     }
 #endif
@@ -248,7 +248,7 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
         num_aligned_m_blocks = math::ceil_div(params_.shape_m, BLOCK_M);
         if constexpr (kIsFusedDispatch) {
             // Reuse the block-granular metadata already produced for copy CTAs.
-            num_aligned_m_blocks = params_.copy_grouped_layout[0];
+            num_aligned_m_blocks = params_.copy_grouped_layout[MegaMoEBlockTable::kBlockCount];
             num_blocks = num_aligned_m_blocks * kNumNBlocks;
         }
     }
@@ -266,14 +266,26 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
         return select_work<BLOCK_M, Columns>(work, m, n, metadata);
     }
 
-    CUTLASS_DEVICE uint32_t claim_work(uint32_t* ticket_storage) const {
+    CUTLASS_DEVICE uint32_t claim_work(uint32_t* ticket_storage) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        // The metadata producer reserved the first ticket of each compute CTA.
+        if (current_iter++ == 0 && blockIdx.x >= kNumCopyBlocks)
+            return blockIdx.x - kNumCopyBlocks;
+        // Decode joins every warp before publishing each completed up tile.
+        // Keep its ticket outside the MMA scratch so only queue publication needs a barrier.
+        __shared__ uint32_t decode_ticket;
+        ticket_storage = &decode_ticket;
+#else
         // Finish the previous tile before reusing GEMM shared storage for a ticket.
         __syncthreads();
+#endif
         const MegaMoEWorkQueue queue{
-            reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
+            reinterpret_cast<uint32_t*>(params.copy_grouped_layout + MegaMoEBlockTable::kUpQueue), ticket_storage};
         queue.prime(threadIdx.x);
         const auto index = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
+#if !defined(DG_MEGAMOE_FP4_DECODE)
         __syncthreads();
+#endif
         return index;
     }
 
