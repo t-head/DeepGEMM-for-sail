@@ -231,7 +231,10 @@ static void k_grouped_bf16_gemm_tn_nopad_impl(
                             tile.m, tile.n, tile.k, tile.stages, args.launch_args.grid_dim.x, smem);
             }
         };
-        // The address table changes the gradient base, not the reduction or tail layout.
+        if (mode == KGroupedNopadMode::IndirectFP32 && use_short_indirect_wgrad(m, n, num_groups, k_capacity)) {
+            launch_wgrad({256, 128, 32, 3, 2}, PackedWgradRows::Any);
+            return;
+        }
         const bool tall = use_k_grouped_nopad_packed_wgrad(m, n, num_groups, k_capacity);
         const bool fp32_add = mode == KGroupedNopadMode::PackedFP32 || mode == KGroupedNopadMode::IndirectFP32;
         const auto tile = select_k_grouped_nopad_wgrad_tile(m, n, indirect && is_fp32_wgrad(mode), tall);
