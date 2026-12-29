@@ -82,7 +82,7 @@ permissions:
   contents: read
 
 env:
-  SAIL_IMAGE: ${{ inputs.sail_image || 'download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123' }}
+  SAIL_IMAGE: ${{ inputs.sail_image || 'download.t-head.cn/docker_release/pytorch:2.14.1-ubuntu24.04-hggcrt3-py312-sdk2.2.2' }}
 
 jobs:
   # Resolve the target once so every leg builds the same immutable commit.
@@ -257,6 +257,7 @@ jobs:
             set -ex
             # Fix the image's unreachable pip and GitHub mirror settings before cloning sources.
             unset PIP_INDEX_URL
+            pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/
             git config --global --unset-all url.https://ai-gerrit.eng.t-head.cn/Public/Github/.insteadOf 2>/dev/null || true
             git config --global --add safe.directory '*'
             SOURCE_MODE='${{ inputs.source_mode }}'
