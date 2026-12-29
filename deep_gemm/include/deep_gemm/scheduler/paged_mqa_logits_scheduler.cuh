@@ -186,13 +186,13 @@ __device__ __forceinline__ bool fp4_varlen_full_window(uint32_t nq, uint32_t cou
 // Only CTA boundaries are returned. Scan request cost from the end so a
 // single CTA can find the next request head across tiles with bounded storage.
 template <uint32_t BlockQ, uint32_t SplitKV, uint32_t PrimaryWorkers, uint32_t SingletonCostMultiplier,
-          uint32_t SharedRows, uint32_t NumCUs = 0, bool TuneWindows = false, uint32_t CompactWorkers = 0>
+          uint32_t SharedRows, uint32_t NumCUs, bool TuneWindows, uint32_t CompactWorkers, uint32_t Threads>
 __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t *lengths, const uint32_t *indices,
                                                     FP4VarlenCTAStart *metadata, uint32_t *units,
                                                     uint64_t *suffix) {
     static_assert(BlockQ == 2 || BlockQ == 4);
     constexpr bool PairedPages = CompactWorkers != 0;
-    constexpr uint32_t Threads = PairedPages ? 512 : 256, Warps = Threads / 32;
+    constexpr uint32_t Warps = Threads / 32;
     // Scale overheads in pages per split. Full grids of singleton runs
     // still pay the entire setup cost because they cannot reuse KV.
     constexpr uint32_t PagesPerSplit = PairedPages ? 2 : 1;
@@ -225,27 +225,33 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
         units = shared_units;
         suffix = shared_suffix;
     }
-    if (!tid) {
-        carried_cost = 0;
-        next_run = nq;
+    // A single warp sees every request head and its entire suffix.
+    constexpr bool SingleWarp = PairedPages && SharedRows == 32;
+    if constexpr (!SingleWarp) {
+        if (!tid) {
+            carried_cost = 0;
+            next_run = nq;
+        }
+        __syncthreads();
     }
-    __syncthreads();
     for (uint32_t tile = math::ceil_div(nq, Threads); tile > 0; --tile) {
         const uint32_t q = (tile - 1) * Threads + tid;
         const uint32_t id = q < nq ? indices[q] : 0;
         const uint32_t previous = __shfl_up_sync(0xffffffffu, id, 1);
         const bool head = q < nq && (q == 0 || id != (lane ? previous : indices[q - 1]));
         const uint32_t heads = __ballot_sync(0xffffffffu, head);
-        if (!lane)
-            warp_first[warp] = heads ? q + __ffs(heads) - 1 : nq;
-        __syncthreads();
+        if constexpr (!SingleWarp) {
+            if (!lane)
+                warp_first[warp] = heads ? q + __ffs(heads) - 1 : nq;
+            __syncthreads();
+        }
         uint64_t cost = 0;
         if (head) {
             uint32_t end = nq;
             const uint32_t following = heads & (0xfffffffeu << lane);
             if (following) {
                 end = (q & ~31u) + __ffs(following) - 1;
-            } else {
+            } else if constexpr (!SingleWarp) {
                 for (uint32_t w = warp + 1; w < Warps && (!PairedPages || w * 32 < nq) && end == nq; ++w)
                     end = warp_first[w];
                 if (end == nq)
@@ -293,12 +299,17 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
             if (lane + offset < 32)
                 cost += (uint64_t(hi) << 32) | lo;
         }
+        if constexpr (SingleWarp) {
+            if (!tid) carried_cost = cost;
+            if (q < nq) suffix[q] = cost - own_cost;
+            __syncthreads();
+            break;
+        }
         if (!lane)
             warp_cost[warp] = cost;
         __syncthreads();
-        if constexpr (PairedPages) {
-            // The wider CTA has two grids of workers. Scan its warp totals in
-            // one warp rather than serializing twice as many shared loads.
+        if constexpr (Threads == 512) {
+            // One warp scans the wider CTA's warp totals and request heads.
             static_assert(Warps <= 32);
             if (!warp) {
                 const uint64_t own = lane < Warps ? warp_cost[lane] : 0;
@@ -384,7 +395,14 @@ __device__ __forceinline__ void fp4_varlen_metadata(uint32_t nq, const uint32_t 
             const uint64_t tile_work_from_start = from_start > Startup ? from_start - Startup : 0;
             // Keep the full rounding margin for short compact runs to avoid splitting them across CTAs.
             const bool short_run = NumWorkers == CompactWorkers && before - after <= Startup + BlockQ * uint64_t(unit);
-            const uint64_t margin = min(uint64_t(unit) / (short_run ? 1 : PagesPerSplit), total / NumWorkers / 2);
+            // A full two-tile window pays for two Q loads on a request
+            // crossing. Avoid splitting the last page pair on short streams.
+            constexpr uint32_t WindowRows = 2 * BlockQ;
+            constexpr uint32_t Wave = NumWorkers * 12 * WindowRows;
+            const bool short_window = PairedPages && NumWorkers == PrimaryWorkers && run == WindowRows &&
+                                      total > 2 * Wave && total <= BlockQ * Wave - Wave / PagesPerSplit;
+            const uint64_t margin = min(uint64_t(unit) / (short_run || short_window ? 1 : PagesPerSplit),
+                                        total / NumWorkers / 2);
             if (min(tile_work_from_start, to_end) <= margin) {
                 if (to_end < tile_work_from_start) {
                     // A cached run length points at the next head. Search again
@@ -724,7 +742,7 @@ struct FP4GroupedPagedScheduler {
     const uint32_t* indices;
     const uint32_t* lengths;
     uint32_t nq;
-    template <bool PairQBlocks = true, typename RequestFn, typename SingleFn>
+    template <bool PairQBlocks = true, bool PairKVPages = false, typename RequestFn, typename SingleFn>
     __device__ __forceinline__ void for_each_task(RequestFn&& on_request, SingleFn&& on_single) const {
         const uint32_t num_cus = gridDim.x / WorkersPerCU;
         const uint32_t slot = blockIdx.x / num_cus;
@@ -742,6 +760,12 @@ struct FP4GroupedPagedScheduler {
         // those loads through the decoder changes P128 instruction scheduling.
         auto first = PairedPages ? start(worker) : starts[worker * WorkerStride];
         auto last = PairedPages ? start(worker + 1) : starts[(worker + 1) * WorkerStride];
+        if constexpr (PairKVPages) {
+            // The single-tile schedule counts individual pages. Round both
+            // sides of every shared boundary down to the same page pair.
+            first.kv_split /= 2;
+            last.kv_split /= 2;
+        }
         const uint32_t cached = CachedRun && nq <= UINT16_MAX ? first.source_q >> 16 : 0;
         if (CachedRun && nq <= UINT16_MAX) {
             first.source_q &= UINT16_MAX;

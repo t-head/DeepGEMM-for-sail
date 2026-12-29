@@ -478,16 +478,34 @@ static PagedMqaConfig get_paged_mqa_config(int next_n, int page_kv, int num_head
         const bool bandwidth_bound = entries >= rotation * (full_grid ? 1 : tile.stage_q);
         // Packed starts reserve all ones. Amortize staging the extra
         // register fragment over a full set of KV rotations.
-        if (max_context_len <= UINT16_MAX * tile.split_kv && enough_rows && bandwidth_bound &&
-            (full_width || rows_per_page * pool_pages >= entries)) {
+        // On a short grid, both Q stages can reuse a long stream.
+        // A pool too small for independent rows favors reuse earlier.
+        const bool low_reuse = rows_per_page * pool_pages >= entries;
+        const bool compact = full_width ? full_grid || pages * (low_reuse ? 1 : tile.stage_q) < rotation
+                                        : low_reuse;
+        // One extra row fits alongside a register-resident query tile.
+        // A narrow table also permits independent tiles with little KV reuse.
+        const bool register_window = query_rows <= tile.stage_q * query_tiles && entries >= query_rows * rotation &&
+                                     (full_width ? query_rows == query_tiles + 1 : compact);
+        if (max_context_len <= UINT16_MAX * tile.split_kv &&
+            (register_window || (enough_rows && bandwidth_bound && compact))) {
             config.tile.stage_q = 1;
             config.tile.tb_per_cu = Plan::kSingleQWorkers;
             // Short tables can overestimate reuse. Count pages instead
             // of splits to amortize the extra Q registers over more work.
             const int cache_threshold = rotation * (full_width ? tile.stage_k : pages_per_rotation);
-            config.cache_second_q = long_stream && entries >= cache_threshold;
+            config.cache_second_q = register_window || (long_stream && entries >= cache_threshold);
         } else {
             config.unroll_kv = entries >= pages_per_rotation * rotation || (full_width && long_stream);
+        }
+    }
+    if (tune_h32 && page_kv == Plan::kBlockKV && query_rows <= query_tiles && query_rows > query_tiles / 2) {
+        // A single Q tile can trade its spare Q stage for paired KV loads
+        // once each warp can cover the prologue and one more iteration.
+        const int64_t pages = std::min(table_entries / query_rows, ceil_div(int64_t(max_context_len), int64_t(page_kv)));
+        if (pages >= config.primary_workers * query_tiles * (tile.stage_k + 1)) {
+            config.tile.split_kv = 2 * page_kv;
+            config.tile.stage_q = 1;
         }
     }
     if (tune_h32 && page_kv == 128) {
@@ -551,9 +569,11 @@ static PagedMetadataConfig get_paged_mqa_logits_metadata_config(
     const auto config = get_paged_mqa_config(
         next_n, page_kv, num_heads, head_dim, qk_dtype, is_fp4, has_indices, batch_size, num_sms);
     const int workers = config.primary_workers;
-    if (config.grouped and is_fp4)
-        // Sampling live lengths pays off only on larger multi-window grids.
-        return {config, workers, config.compact_workers ? 512 : 256, 0, config.tune_windows && batch_size > 128};
+    if (config.grouped and is_fp4) {
+        // The wider CTA pays off only when it saves a scan iteration.
+        const bool wide = config.compact_workers || (config.next_n == 4 && page_kv == 128 && batch_size > 256);
+        return {config, workers, wide ? 512 : 256, 0, config.tune_windows && batch_size > 128};
+    }
     if (config.grouped) {
         // Cover one scan tile without reducing the CTA width for larger batches.
         const int scan_rows = std::min(batch_size, 1024);

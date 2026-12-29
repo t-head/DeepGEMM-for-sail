@@ -35,7 +35,7 @@ template <typename ElementQK, typename ElementAcc, typename ElementLogits, typen
           int BLOCK_QH, int BLOCK_KV, int WARP_QH, int WARP_KV, int kNumQStages, int kNumKVStages,
           uint32_t SPARSE_BLOCK_KV, uint32_t kNumSlots, bool kIsPaged = false, uint32_t PAGE_KV = 0,
           bool kOptimizedPaged = false, bool kCompactGather = false, bool kMayGatherRows = false,
-          bool kTightLayout = false, bool kIndependent = false>
+          bool kTightLayout = false, uint32_t kPoolStages = 0, bool kIndependent = false>
 class PPUSparseMqaLogitsFP4 {
 public:
     static_assert(cute::is_same_v<ElementQK, uint8_t>, "FP4 sparse MQA logits requires uint8_t ElementQK");
@@ -181,12 +181,23 @@ public:
 
     template <class ArgumentsT>
     CUTLASS_DEVICE void operator()(ArgumentsT const& params, char* smem_buf) {
+        if constexpr (kPoolStages && !kMayGatherRows) {
+            // A merged list can use as few as half the original splits.
+            // Keep shared slot loads while merging saves at least 3/8.
+            using SharedSlots = PPUSparseMqaLogitsFP4<ElementQK, ElementAcc, ElementLogits, ElementWeights,
+                BLOCK_QH, BLOCK_KV, WARP_QH, WARP_KV, kNumQStages, kPoolStages, SPARSE_BLOCK_KV, kNumSlots,
+                kIsPaged, PAGE_KV, kOptimizedPaged>;
+            static_assert(SharedSlots::SharedStorageSize <= SharedStorageSize);
+            const auto splits = reinterpret_cast<const SML::MetadataHeader*>(params.metadata)->num_kv_splits;
+            if (uint64_t(splits) * (BLOCK_KV / SPARSE_BLOCK_KV) * 8 <= uint64_t(params.rows) * params.blocks * 5)
+                return SharedSlots{}(params, smem_buf);
+        }
         if constexpr (kMayGatherRows) {
             // Only the metadata producer sees the page-table width. Read its
             // decision on device so a captured consumer can replay either plan.
             using Rows = PPUSparseMqaLogitsFP4<ElementQK, ElementAcc, ElementLogits, ElementWeights,
                 BLOCK_QH, BLOCK_KV, WARP_QH, WARP_KV, kNumQStages, 2, SPARSE_BLOCK_KV, kNumSlots,
-                kIsPaged, PAGE_KV, kOptimizedPaged, false, false, kTightLayout, true>;
+                kIsPaged, PAGE_KV, kOptimizedPaged, false, false, kTightLayout, 0, true>;
             static_assert(Rows::SharedStorageSize <= SharedStorageSize);
             if (__builtin_expect(reinterpret_cast<const SML::MetadataHeader*>(params.metadata)->num_kv_splits == SML::kRowSchedule, 0))
                 return Rows{}(params, smem_buf);
@@ -641,9 +652,10 @@ public:
                 // Reverse only for scattered entries with >25% shared blocks.
                 // This hint changes issue order, never block membership.
                 constexpr uint32_t kThreshold = kNumKVBlocksPerSplit + kNumKVBlocksPerSplit / 4;
-                // Large grids reach this merge path for dense prefixes. Keep
-                // each pair of producer and consumer groups on its own barrier.
-                independent_halves = kMayGatherRows || SML::KVSplitHeader::is_contiguous(first.packed_num_kv_blocks);
+                // Large pools favor a CTA-wide gather for scattered Wave
+                // entries. Compact pools keep the two producer groups separate.
+                independent_halves = (kMayGatherRows && !kPoolStages) ||
+                                     SML::KVSplitHeader::is_contiguous(first.packed_num_kv_blocks);
                 reverse_gather = selections > kThreshold * full_splits;
                 // Keep all scale copies inside the same barrier as their consumers.
                 // Warps 0 and 2 each supply half a tile, or warp 1 supplies it all.

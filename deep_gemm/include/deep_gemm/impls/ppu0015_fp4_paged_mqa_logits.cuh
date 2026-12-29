@@ -348,8 +348,9 @@ public:
         // needs two KV chunks per step.
         constexpr bool FoldSingleQ = kGrouped && !kReuseRequest && kFixedQSpan == 1 &&
             kNextN == 4 && kNumHeads == 32 && WARP_M == 64 && SPLIT_MBLOCK;
-        // A singleton on the short path always uses the first descriptor.
-        constexpr bool kShortSingleton = kPagePair64 && FoldSingleQ && !UnrollKV;
+        // Both folded paths can use the first descriptor directly.
+        constexpr bool kShortSingleton = FoldSingleQ && ((kPagePair64 && !UnrollKV) ||
+            (kNumQStages == 1 && PAGE_KV == BLOCK_KV && !PairedPages));
         constexpr int StorageQSpan = FoldSingleQ ? 2 : kFixedQSpan;
         static_assert(!kReuseRequest || !WarpInterleaving);
 #if __HGGC_ARCH__ == 100
@@ -997,8 +998,11 @@ public:
             }
         };
 
+        // A three-row tail changes its spare warp's row between steps.
+        // Other fixed two-tile windows can read lengths directly.
+        constexpr bool kFixedWindow = kPagePair64 && kRequestValid1 && kRequestValid1 != 3;
         constexpr bool kWideReduction = kDirectGroupedWeights || kNumHeads == 64 || kFullTile ||
-            (kPagePair64 && UnrollKV && kReuseRequest && !kRequestValid1);
+            (kReuseRequest && (kFixedWindow || (kPagePair64 && UnrollKV && !kRequestValid1)));
         // Outside the multi-window pipeline, let adjacent lanes store both
         // columns. The vector reduction needs the original XOR-2 lane pairing.
         constexpr bool kColumnFirst = kTensorHeadReduction && !TuneWindows;
@@ -1142,8 +1146,8 @@ public:
         // Fixed two-tile windows can read the output row's own length.
         // Keep the distributed lookup for a three-row trailing tile, whose
         // spare warp changes rows as it consumes the cluster.
-        constexpr bool kDirectLength = (TuneWindows || kCacheSecondQ) && kStaticRequest &&
-            kRequestValid1 != 0 && kRequestValid1 != 3;
+        constexpr bool kDirectLength = kStaticRequest && kRequestValid1 != 0 && kRequestValid1 != 3 &&
+            (TuneWindows || kCacheSecondQ || kFixedWindow);
         uint32_t warp_context_lens = 0;
         if constexpr (kReuseRequest && kNumHeads == 32 && !kDirectLength) {
             // Distribute the two Q blocks' context lengths across warp lanes.
@@ -1577,7 +1581,8 @@ public:
             else if (span == 2) run(Int<2>{});
             else if constexpr (BQ == 4) run(Int<4>{});
         };
-        scheduler.for_each_task(
+        constexpr bool pair_kv_pages = Page == BK && Split == 2 * Page && SQ == 1 && !PairedPages;
+        scheduler.template for_each_task<true, pair_kv_pages>(
             [&](deep_gemm::FP4VarlenQBlock first, deep_gemm::FP4VarlenQBlock second,
                 uint32_t begin, uint32_t end) {
                 const uint32_t count0 = first.valid_q, count1 = second.valid_q;
