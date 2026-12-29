@@ -1746,7 +1746,8 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             !limited && !overlap_on && !nonpersistent && layout.nt() &&
             block_k == 64 && warp_k == block_k && k > 2048 &&
             ((num_stages == 4 && warp_n == 48) ||
-             (num_stages == 3 && warp_m == 64 && warp_n == 80)) &&
+             (num_stages == 3 && warp_m == 64 && warp_n == 80) ||
+             (num_stages == 3 && warp_m == 96 && warp_n == 48)) &&
             block_m == 4 * warp_m && block_n == 4 * warp_n &&
             n % warp_n == 32 &&
             reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
