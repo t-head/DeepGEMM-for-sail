@@ -373,6 +373,9 @@ inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_wave_tile(
         bool allow_256x288 = false) {
     using Tile = deep_gemm_adaptive::AdaptiveResult;
     if (sms != 39 || k % 256 || n % 256 || k < 2048 || m > 8192) return std::nullopt;
+    // Narrower tiles use more CUs without adding a second wave.
+    if (nt && !row_bias && k >= 4096 && m > 112 && m <= 128 && n > sms * 128 && n <= sms * 144)
+        return Tile{sms, 128, 144, 64, 32, 48, 64, 4};
     if (k >= 4096 && m > 96 && m <= 128 && n > sms * (nt ? 160 : 128) && n <= sms * 192)
         return Tile{sms, 128, 192, 64, 32, 48, 64, 4};
     if (m <= 192 || (m > 512 && n <= 512)) return std::nullopt;
@@ -433,6 +436,8 @@ inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_wave_tile(
             (!row_bias || blocks > sms || k > n)) continue;
         // For deep reductions, avoid rereading A across a single row of narrow panels.
         if (padded_nn && (blocks > sms || (m <= t.bm && k > 4LL * n))) continue;
+        // Prefer the 256-row tile for two nearly full rows with deep reductions.
+        if (padded_nn && k > 4LL * n && t.bm == 240 && m >= 2 * t.bm - 32) continue;
         // Wide NT panels need full waves and little padding to amortize B traffic.
         if (nt && warps == 15 && t.bn > 2 * t.bm &&
             (blocks % sms || 10LL * m * n < 9LL * blocks * t.bm * t.bn)) continue;
@@ -447,12 +452,23 @@ inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_wave_tile(
         // One B panel per CTA. The last swizzle plane transfers a full 128 bytes.
         const int64_t padding = padded_nn ? 64LL * (64 - t.bn % 64) : 0;
         const int64_t score = (heavy_accumulator ? cost + cost / 16 : cost) + padding;
-        if (score < best_cost || nn_small_tie || fold_nn) {
+        // Reuse B across two rows when a taller NT tile preserves wave occupancy.
+        const bool fold_nt = nt && best && t.bm == 384 && m > 320 && m <= t.bm &&
+            t.bm == 2 * best->bm && 2 * t.bn == best->bn &&
+            blocks == output_tiles(m, n, best->bm, best->bn);
+        if (score < best_cost || nn_small_tie || fold_nn || fold_nt) {
             best = &t;
             best_cost = score;
         }
     }
     if (!best) return std::nullopt;
+    // Keep three nearly full waves when narrower rows add a wave or mask a column.
+    if (nt && refined && m > 3 * 256 && best->bm < 256 && best->bn <= 320) {
+        const auto blocks = output_tiles(m, n, 256, 256);
+        if (10 * blocks >= 27 * sms && blocks <= 3 * sms &&
+            (n % best->bn || output_waves(m, n, best->bm, best->bn, sms) > 3))
+            return std::nullopt;
+    }
     // Fill more CTA slots without adding a wave.
     if (nt && best->bm == 256 && best->bn == 320 && m > 384 && m <= 1024 && n <= sms * 144 &&
         output_tiles(m, n, 512, 144) > output_tiles(m, n, 256, 320) &&
@@ -476,6 +492,9 @@ inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_tn_short_ti
         k <= 0 || k > 2047) return std::nullopt;
     const Tile half{num_sms, 128, 128, 32, 64, 64, 32, 4};
     const Tile full{num_sms, 128, 128, 64, 64, 64, 64, 2};
+    // A taller CTA reuses B when both 64-wide reduction panels are nearly full.
+    if (k > 112 && k <= 128)
+        return Tile{num_sms, 256, 128, 64, 64, 64, 64, 2};
     if (k < 192) return k <= 32 || (k > 128 && k <= 160) ? half : full;
     if (m != n || k == 192) return std::nullopt;
     if (k <= 224) return half;
@@ -587,6 +606,12 @@ ConfigResult get_adaptive_configs_bf16(int m, int n, int k, int num_sms, int* se
                            : std::nullopt;
     auto [sms, bm, bn, bk, wm, wn, wk, selected_stages] =
         wave ? *wave : select_dense_bf16_tile(m, n, k, num_sms, allow_wave);
+    // Balance the warps along both axes without changing the K reduction.
+    if (allow_wave && k > n && (bm == 48 || bm == 64) && bn == 144 && bk == 256 && wk == 128) {
+        bm = 64;
+        wm = 32;
+        wn = 48;
+    }
     // A 128x256 tile has 16 K steps at K=1024. Filling four stages costs more
     // in prologue delay than it hides, so keep the short-K pipeline at three.
     int stages = allow_wave && bm == 128 && bn == 256 && bk == 64 && k <= 1024 && selected_stages > 3

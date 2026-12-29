@@ -205,7 +205,7 @@ struct GemmKernel {
   template <typename Tail = void>
   __device__ __forceinline__ void run(CommonParams const& params, char* smem,
                                       ElementOutput const* ptr_C, Tail* tail = nullptr) {
-    constexpr bool Offsets = !std::is_void_v<Tail>;
+    constexpr bool Offsets = !cutlass::platform::is_void_v<Tail>;
     auto scheduler = [&]() {
       if constexpr (Offsets) return *tail;
       else return DenseGemmScheduler<BLOCK_M, BLOCK_N, SchedulerGroup>(params.scheduler);

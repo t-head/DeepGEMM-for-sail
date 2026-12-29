@@ -100,9 +100,24 @@ def existing_output(a, b, d):
 
 @pytest.mark.parametrize("layout,m,k,n,bias,buffered,expected", [
     # Wave selection, including the short reduction and row-bias boundaries.
+    ("nt", 80, 5120, 13824, True, False, "overlap_on:1"),
     ("nt", 256, 5120, 5120, True, False, "ThreadblockShape[256, 160, 64]"),
     ("nt", 257, 5120, 5120, True, False, "ThreadblockShape[288, 160, 64]"),
+    ("nt", 321, 7168, 5376, False, False, "ThreadblockShape[384, 144, 64]"),
+    ("nt", 384, 5120, 5120, True, False, "ThreadblockShape[384, 144, 64]"),
+    ("nt", 384, 5120, 13824, True, False, "ThreadblockShape[384, 192, 64]"),
+    ("nt", 769, 5376, 7168, False, False, "ThreadblockShape[256, 256, 64]"),
+    ("nt", 960, 5376, 7168, False, False, "ThreadblockShape[256, 256, 64]"),
+    ("nt", 34, 14336, 5376, False, False, "WarpShape[32, 48, 128]"),
+    ("nt", 4208, 14336, 5376, False, False, "ThreadblockShape[384, 192, 64]"),
+    ("tn", 5120, 111, 5120, False, False, "overlap_on:0"),
+    ("nn", 449, 28672, 5376, False, False, "ThreadblockShape[256, 288, 64]"),
+    ("nn", 2433, 5376, 14336, False, True, "stages:3,"),
+    ("nn", 3648, 5376, 14336, False, True, "stages:4,"),
+    ("nn", 4095, 5376, 14336, False, True, "stages:3,"),
+    ("nn", 8017, 5376, 14336, False, True, "stages:4,"),
     ("nn", 1025, 5120, 5120, False, False, "ThreadblockShape[160, 512, 64]"),
+    ("tn", 5376, 128, 14336, False, False, "ThreadblockShape[256, 128, 64]"),
     ("tn", 5120, 129, 5120, False, False, "ThreadblockShape[128, 128, 32]"),
     ("tn", 5120, 257, 5120, False, False, "ThreadblockShape[128, 256, 64]"),
     ("tn", 13824, 577, 5120, False, True, "tn_short_carry:1"),
@@ -123,6 +138,8 @@ def existing_output(a, b, d):
     ("nn", 4424, 5376, 7168, False, True, "tail_split:0"),
     ("nn", 5184, 5376, 14336, False, True, "tail_tile:64x128, split:1x2"),
     ("nn", 5185, 5376, 14336, False, True, "tail_tile:128x128, split:1x2"),
+    ("nt", 127, 14336, 5376, False, False, "ThreadblockShape[128, 144, 64]"),
+    ("nt", 1281, 14336, 5376, False, True, "idle_row:1"),
     ("nn", 23297, 5120, 5120, False, True, "idle_row:1"),
     ("nt", 23424, 5120, 5120, True, True, "idle_row:1"),
 ])

@@ -87,7 +87,7 @@ struct TilePipeline : Base {
             const int row = int(m) * BM, col = int(n) * BN;
             const bool more = fetch();
             typename Base::Accumulator acc = {};
-            constexpr auto full = std::integral_constant<int, Loop::kKStepsPerWarp>{};
+            constexpr auto full = cutlass::platform::integral_constant<int, Loop::kKStepsPerWarp>{};
             auto step = [&](int x, int y, int z, bool issue, auto steps) {
                 const int next = Dense ? (slot + 1) % Stages : (slot + 1 == Stages ? 0 : slot + 1);
                 Loop::template mma_tile<decltype(steps)::value>(slot, wm, wn, 0, smem, acc, warp, issue,
@@ -112,7 +112,7 @@ struct TilePipeline : Base {
                          carry ? load - count : load, !carry || more, full);
                 }
                 if constexpr (Steps)
-                    step(int(m) * BM, int(n) * BN, Stages - 1, more, std::integral_constant<int, Steps>{});
+                    step(int(m) * BM, int(n) * BN, Stages - 1, more, cutlass::platform::integral_constant<int, Steps>{});
             }
             Base::finish_tile(p, bias, smem, row, col, wm, wn, 0, threadIdx.x % 32, acc);
             if (!more) break;

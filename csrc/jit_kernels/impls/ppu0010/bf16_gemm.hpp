@@ -518,8 +518,12 @@ public:
         const auto& p = args.kernel_params;
         const int m = cute::get<0>(p.problem_shape), n = cute::get<1>(p.problem_shape), k = cute::get<2>(p.problem_shape);
         const int sms = p.hw_info.cu_count;
-        const int scheduler_group = bf16_cute_free_scheduler_group(info.block_m, info.block_n, info.layout, m, k);
         const bool tn = info.layout.a_m_major && info.layout.b_n_major;
+        const bool single_row = info.tile_pipeline && (info.layout.nt() ||
+            (tn && !info.overlap_prologue && m == n && m >= 4096 &&
+             info.block_m == 128 && info.block_n == 128 && k <= 128));
+        const int scheduler_group = single_row ? 1 :
+            bf16_cute_free_scheduler_group(info.block_m, info.block_n, info.layout, m, k);
         const bool is_aligned_n = n % info.block_n == 0;
         bool cache_output = false;
         if (tn && !info.tile_pipeline && Variant == Bf16GemmVariant::kDefault &&
@@ -921,6 +925,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
     Config cfg;
     bool use_memory_policies = false;
     bool nn_single_wave_memory_policy = false;
+    bool fold_nt = false;
     const bool allow_wave = Variant == Bf16GemmVariant::kDefault && !WithC &&
         std::is_same_v<ElementOutput, cutlass::bfloat16_t> && ppu1v5 && !limited && is_full_m890p(num_sms);
     if (configs.has_value()) {
@@ -948,6 +953,14 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         int warp_k = selected_warp_k > 0 ? selected_warp_k : bk;
         if (!from_runtime_lut && selected_warp_k > 0) {
             use_memory_policies = memory_policies_enabled();
+        }
+        // Fold only after buffered dispatch, preserving both the grid size and shared memory.
+        fold_nt = allow_wave && !from_runtime_lut && selected_warp_k == bk && k > 2LL * n &&
+                  bm == 192 && bn == 384 && wm == 48 && wn == 96 && bk == 64 && nst == 3 &&
+                  m > 1024 && n % bn == 0 && ceil_div(m, bm) % 2 == 0 && output_tiles(m, n, bm, bn) > num_sms;
+        if (fold_nt) {
+            std::swap(bm, bn);
+            std::swap(wm, wn);
         }
         cfg = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, sc);
         if constexpr (CuteRuntime::kRowBias && std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
@@ -1097,7 +1110,12 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             std::is_same_v<ElementOutput, cutlass::bfloat16_t> &&
             !nonpersistent && block_k == warp_k && waves > 1 &&
             ceil_div(k, block_k) >= num_stages &&
-            layout.b_n_major && (layout.a_m_major || n >= k || (k <= 2LL * n && waves >= 3 && waves <= 4));
+            (fold_nt || (layout.b_n_major &&
+                         (layout.a_m_major || n >= k || (k <= 2LL * n && waves >= 3 && waves <= 4))));
+        // A short square TN reduction can start the next row without a second prologue.
+        if (allow_wave && !configs && tile_pipeline && layout.a_m_major && m == n && m >= 4096 &&
+            block_m == 128 && block_n == 128 && k > 96 && k <= 112)
+            overlap_on = false;
 
         // Step 3: build the kernel name for the matching variant (explicit '='
         // assignment avoids _ovlp_ovlp on re-entry) and compile ONLY that one
@@ -1792,6 +1810,7 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
 
 // Compare against the regular NT tile once, including the long-K fallback.
 static bool bf16_nt_buffered(int m, int n, int k) {
+    if (m < 1024) return false;
     const bool automatic = buffered_output_automatic(m, n, k, false, false, true);
     const int sms = get_num_tensor_sms_810e();
     const bool wave = sms == buffered_ctas && bf16_wave_selector_region(m, n, k);
@@ -1799,11 +1818,14 @@ static bool bf16_nt_buffered(int m, int n, int k) {
     const bool full = sms >= device_runtime->get_prop()->multiProcessorCount;
     const auto tile = get_best_configs(m, n, k, 1, sms, GemmType::Normal, 256, nullptr, nullptr, full);
     const int bm = std::get<1>(tile), bn = std::get<2>(tile);
+    if (wave && bm == 192 && bn == 256 && k > 2LL * n && m % 256 &&
+        buffered_output_plan<false, false, false>(m, n, k, buffered_output_shape_stages(m, n, k)).idle_row)
+        return true;
     if (wave && bm == 320 && bn == 256 &&
         bf16_wave_tile_cost(m, n, bm, bn, sms) * 100 < bf16_wave_tile_cost(m, n, 256, 256, sms) * 85)
         return false;
     if (automatic) return true;
-    if (m >= 1024 && compare_bf16_wave_cost(bm, bn)) {
+    if (compare_bf16_wave_cost(bm, bn)) {
         const auto choice = bf16_wave_choice(m, n, k, bm, bn, sms, false, false, 3);
         return choice == Bf16WaveChoice::Buffered ||
                (choice == Bf16WaveChoice::SplitTail && (m % bm || n % bn));
@@ -1858,7 +1880,8 @@ template <bool RowBias = false, bool TN = false, bool NN = false>
 
     typename Runtime::Params params{reinterpret_cast<const cutlass::bfloat16_t*>(a.data_ptr()),
         reinterpret_cast<const cutlass::bfloat16_t*>(b.data_ptr()),
-        reinterpret_cast<cutlass::bfloat16_t*>(d.data_ptr()),plan.main_m,n,k,k,k,n,
+        reinterpret_cast<cutlass::bfloat16_t*>(d.data_ptr()), plan.main_m, n, k,
+        TN ? m : k, (TN || NN) ? n : k, n,
         {uint32_t(plan.main_m),uint32_t(n),uint32_t(k),nullptr}};
     const auto& tail_plan = plan.tail;
     using Tail = BF16BufferedTailRuntime<RowBias>;
@@ -1879,7 +1902,7 @@ template <bool RowBias = false, bool TN = false, bool NN = false>
         tail_args = {tail_plan, TN, TN || NN, plan.pack_row, row_bias,
             RowBias ? "ppu0015_bf16_buffered_tail_bias" : "ppu0015_bf16_buffered_tail",
             {dim3(tail_grid), dim3(threads), tail_smem},
-            {params.ptr_A, params.ptr_B, params.ptr_D, m, n, k, TN ? m : k, (TN || NN) ? n : k, n,
+            {params.ptr_A, params.ptr_B, params.ptr_D, m, n, k, params.lda, params.ldb, n,
              uint32_t(total_tiles - tail_tiles), uint32_t(tail_tiles), uint32_t(tile_rows), uint32_t(tile_cols),
              uint32_t(plan.short_row ? 1 : plan.group), plan.serpentine, uint32_t(plan.split_m()),
              uint32_t(tail_plan.split_n())}};

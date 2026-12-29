@@ -295,7 +295,8 @@ static Pipeline configure_pipeline(int waves, int n, int k, const Config& cfg, c
     constexpr int kMaxPreloadAccumulators = 128;
     constexpr int kMaxPreloadWarps = 16;
     const int total_warps = (bm / wm) * (bn / wn);
-    const bool preload = waves == 1 && total_warps <= kMaxPreloadWarps &&
+    // Narrow warps need fewer live bias pairs even in a larger CTA.
+    const bool preload = waves == 1 && (total_warps <= kMaxPreloadWarps || wn <= kWarpSize) &&
                          wm * wn <= kWarpSize * kMaxPreloadAccumulators &&
                          n % 2 == 0 && std::is_same_v<Output, cutlass::bfloat16_t> &&
                          reinterpret_cast<uintptr_t>(bias) % sizeof(uint32_t) == 0;

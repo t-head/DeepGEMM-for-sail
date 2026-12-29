@@ -303,7 +303,7 @@ struct Mainloop {
       uint32_t (&a)[kMmasPerWarpM][4], uint32_t (&b)[kMmasPerWarpN][4]) {
     // Buffered and two-stage transposed tiles reuse B across rows.
     constexpr bool column_first = Buffered || (STAGES == 2 && !UseCPrefetchPipeline &&
-        S2RAtomA::kTrans && S2RAtomB::kTrans && std::is_same_v<Element, cutlass::bfloat16_t>);
+        S2RAtomA::kTrans && S2RAtomB::kTrans && cutlass::platform::is_same_v<Element, cutlass::bfloat16_t>);
     #pragma unroll
     for (int i = 0; i < (column_first ? kMmasPerWarpN : kMmasPerWarpM); ++i) {
       #pragma unroll

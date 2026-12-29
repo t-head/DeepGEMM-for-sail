@@ -58,7 +58,7 @@ constexpr int buffered_output_stages(int m, int n, int k, int scheduled_cus,
 }
 
 // Long-K NT/NN benefit from the fourth ring slot when the K tile count fills
-// both three- and four-stage rings. Only use aligned, expanding NN grids.
+// both three- and four-stage rings. Prefer expanding NN grids with no split tail.
 constexpr int buffered_output_ring_stages(int k, int stages, bool prefer_full_ring) {
     if (!stages) return 0;
     return prefer_full_ring && k >= 4096 && ((k - 1) / 64 + 1) % 12 == 0 ? 4 : stages;
@@ -159,7 +159,11 @@ constexpr BufferedOutputPlan buffered_output_plan(int m, int n, int k, int ring_
     // Each idle CTA can process two half-height tiles in the last wave.
     const int idle = sms - full_wave_tail;
     const bool partial = m >= 2048 && rem && n % 256 == 0 && k >= 4096;
-    if (!TN && long_grid && k == n && partial && rem <= 128 && ring_stages && k_tiles % ring_stages == 0 &&
+    // A narrow NT tail can use the idle CTAs without a separate split kernel.
+    const bool narrow_nt = !NN && !RowBias && k > 2LL * n && n % 256 == 0 &&
+                           rem && rem <= 64 && (m / 256 / default_group) % 2 == 0;
+    if (!TN && ((long_grid && k == n && partial && rem <= 128) || narrow_nt) &&
+        ring_stages && k_tiles % ring_stages == 0 &&
         cols <= sms && cols > idle && cols <= 2 * idle) {
         const int stages = buffered_output_ring_stages(k, ring_stages, !NN);
         return {{}, m, default_group, stages, false, false, false, false, false,
@@ -216,8 +220,10 @@ constexpr BufferedOutputPlan buffered_output_plan(int m, int n, int k, int ring_
                        (long_grid || (m >= 4096 && !compact_row));
     const bool write_through = TN && !RowBias && !carry && !wide &&
         !split_tail && k <= 12 * 64 && output_tiles(m, n, 256, 256) <= 16LL * sms;
-    const int stages = wide ? 4 : buffered_output_ring_stages(
-        k, ring_stages, !TN && (!NN || (aligned_m && n > k)));
+    // Keep three stages for noncompact masked rows on short NN grids.
+    const bool full_nn = n > k && (aligned_m || (n > 2LL * k && 2LL * m >= k &&
+                                               !tail_plan.enabled() && (compact_row || any_m)));
+    const int stages = wide ? 4 : buffered_output_ring_stages(k, ring_stages, !TN && (!NN || full_nn));
 
     return {tail_plan, main_m, scheduler_group, stages, wide, carry, aligned_m, any_m,
             write_through, serpentine, short_row, pack_row};
