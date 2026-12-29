@@ -1992,14 +1992,24 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
     const auto* res_tile_ptr = res_ptr + int64_t(row_base) * (4 * H);
     const auto* x_tile_ptr   = x_ptr + int64_t(row_base) * H;
     auto load_res_all = [&](int k_col) { aiu_load_res_all_k64<H, M, K, ASwizzle>(storage.inputs[0], res_tile_ptr, rem_rows, k_col); };
-    auto load_x = [&](int k_col) { aiu_load_x_k64<H, M, K, ASwizzle>(storage.x_scratch, x_tile_ptr, rem_rows, k_col); };
     auto load_b_pair = [&](__ppu_bfloat16* dest, int k_off) { aiu_load_fn_pair_k64<H, K, ASwizzle, false>(dest, fn_ptr, k_off); };
+    auto load_x = [&](int k_col) {
+        aiu_load_x_k64<H, M, K, ASwizzle>(storage.x_scratch, x_tile_ptr, rem_rows, k_col);
+#ifdef DG_MHC_SHARED_ADD
+        // Reuse the first weight slot until the BF16 sum is consumed. Both AIU
+        // tiles have identical swizzle and zero padding, including the last CTA.
+        static_assert(sizeof(storage.weights[0]) >= sizeof(storage.x_scratch));
+        aiu_load_x_k64<H, M, K, ASwizzle>(storage.weights[0], a.shared_expert + int64_t(row_base) * H,
+                                          rem_rows, k_col);
+#else
+        load_b_pair(storage.weights[0], k_col);
+#endif
+    };
 
     // Prologue: launch initial bulk AIU loads from tid==32 (warp 1 queue) overlapped with packing TC-Mix coefficients.
     if (int(threadIdx.x) == 32) {
         load_res_all(begin * K);
         load_x(begin * K);
-        load_b_pair(storage.weights[0], begin * K);
     }
     if ((int(threadIdx.x) >> 5) == 1) cute::cp_async_fence();
 
@@ -2042,6 +2052,17 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
         const int lane = tid & 31;
         if (warp == 1) cute::cp_async_wait<0>();
         asm volatile("ppu.bar.sync 1, 128;" ::: "memory");
+#ifdef DG_MHC_SHARED_ADD
+        #pragma unroll
+        for (int vec = tid; vec < M * K / 8; vec += Threads) {
+            const uint32_t x_addr = smem_u32(storage.x_scratch) + vec * 16;
+            const uint4 sum = primitives::add_bf16x8(
+                ld_smem_v4(x_addr), ld_smem_v4(smem_u32(storage.weights[0]) + vec * 16));
+            st_smem_v4(x_addr, sum.x, sum.y, sum.z, sum.w);
+        }
+        asm volatile("ppu.bar.sync 1, 128;" ::: "memory");
+        if (tid == 0) load_b_pair(storage.weights[0], kb * K);
+#endif
         if (tid == 0) load_b_pair(storage.weights[1], H + kb * K);
         if (warp == 0) cute::cp_async_fence();
 
@@ -2157,6 +2178,9 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
                 }
             }
         }
+#ifdef DG_MHC_SHARED_ADD
+        if (warp == 0) cute::cp_async_wait<0>();
+#endif
         asm volatile("ppu.bar.sync 1, 128;" ::: "memory");
 
         // Stage 2: 2 M-warps x 2 K-warps (2 ki steps/warp) with next-tile bulk AIU prefetch overlapped with route 3.
@@ -2212,7 +2236,6 @@ __device__ __forceinline__ void ppu0015_mega_mhc_prefill_main_device(Args a) {
                         if (tid == 32) {
                             load_res_all((kb + 1) * K);
                             load_x((kb + 1) * K);
-                            load_b_pair(storage.weights[0], (kb + 1) * K);
                         }
                         if (warp == 1) cute::cp_async_fence();
                     }
@@ -3133,6 +3156,9 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
                 x_preload[xp] = (!TailRows || t < tokens)
                     ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_col + k_off)
                     : make_uint4(0, 0, 0, 0);
+#ifdef DG_MHC_SHARED_ADD
+                x_preload[xp] = primitives::add_shared<H, TailRows>(x_preload[xp], a, t, k_col + k_off);
+#endif
             }
         };
         load_x(begin_k * K);
@@ -3633,6 +3659,9 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_device(Args a) {
         x_preload[xp] = (!TailRows || t < tokens)
             ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_base + k_off)
             : make_uint4(0, 0, 0, 0);
+#ifdef DG_MHC_SHARED_ADD
+        x_preload[xp] = primitives::add_shared<H, TailRows>(x_preload[xp], a, t, k_base + k_off);
+#endif
     }
     if constexpr (TileM == 64) {
         if (mw == 0) cute::cp_async_wait<1>();
@@ -4200,6 +4229,9 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
                 x_preload[xp] = (!TailRows || t < tokens)
                     ? *reinterpret_cast<const uint4*>(a.x + int64_t(t) * H + k_col + k_off)
                     : make_uint4(0, 0, 0, 0);
+#ifdef DG_MHC_SHARED_ADD
+                x_preload[xp] = primitives::add_shared<H, TailRows>(x_preload[xp], a, t, k_col + k_off);
+#endif
             }
         };
         load_x_v4(begin_k * K);
@@ -4400,6 +4432,9 @@ __device__ __forceinline__ void ppu0015_mega_mhc_decode_tm64_device(Args a) {
                 x_preload[xp] = (!TailRows || t < tokens)
                     ? *reinterpret_cast<const uint4*>(x_row_base[xp] + k_col + k_off)
                     : make_uint4(0, 0, 0, 0);
+#ifdef DG_MHC_SHARED_ADD
+                x_preload[xp] = primitives::add_shared<H, TailRows>(x_preload[xp], a, t, k_col + k_off);
+#endif
             }
         };
         if constexpr (WarpLocalResidual) load_x(begin_k * K);
@@ -5403,6 +5438,10 @@ __device__ __forceinline__ void ppu0015_mega_mhc_device(Args a) {
                             for(int j=0;j<4;++j)
                                 packed[j]=old_preload[j][half];
                             packed[4]=x_preload[part][half];
+#ifdef DG_MHC_SHARED_ADD
+                            packed[4] = primitives::add_shared<H, TailRows>(
+                                packed[4], a, t, kb * K + k + half * 8);
+#endif
                             #pragma unroll
                             for(int z=0;z<8;z+=2) {
                             float old[5][2];
@@ -5514,6 +5553,12 @@ __device__ __forceinline__ void ppu0015_mega_mhc_device(Args a) {
                             #pragma unroll
                             for(int half=0;half<2;++half) packed[j][half]=*reinterpret_cast<uint4*>(inputs[j]+(offset^(half*8)));
                         }
+#ifdef DG_MHC_SHARED_ADD
+                        #pragma unroll
+                        for (int half = 0; half < 2; ++half)
+                            packed[4][half] = primitives::add_shared<H, !FullRows>(
+                                packed[4][half], a, t, kb * K + k + half * 8);
+#endif
                         float4 coeff_vec[6];
                         #pragma unroll
                         for(int j=Shifted?0:1;j<6;++j) coeff_vec[j]=*reinterpret_cast<const float4*>(storage.coeff[row]+j*4);
@@ -5585,6 +5630,12 @@ __device__ __forceinline__ void ppu0015_mega_mhc_device(Args a) {
                         #pragma unroll
                         for(int half=0;half<2;++half) packed[j][half]=*reinterpret_cast<uint4*>(inputs[j]+(offset^(half*8)));
                     }
+#ifdef DG_MHC_SHARED_ADD
+                    #pragma unroll
+                    for (int half = 0; half < 2; ++half)
+                        packed[4][half] = primitives::add_shared<H, !FullRows>(
+                            packed[4][half], a, t, kb * K + k + half * 8);
+#endif
                     float old[5][16];
                     #pragma unroll
                     for(int j=0;j<5;++j) {

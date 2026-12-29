@@ -28,6 +28,7 @@ struct Args {
     float* y_int8_sf = nullptr;
     int* split_counters = nullptr;
     int stagger_cycles = 0;
+    const __ppu_bfloat16* shared_expert = nullptr;
 };
 
 } // namespace deep_gemm::mhc
@@ -39,6 +40,23 @@ struct Args {
 #include <deep_gemm/tix/ld_st.cuh>
 
 namespace deep_gemm::mhc::primitives {
+
+#ifdef DG_MHC_SHARED_ADD
+// Round x + shared to BF16 before applying the post-mix, as in a separate BF16 add.
+__device__ __forceinline__ uint4 add_bf16x8(uint4 x, const uint4& shared) {
+    auto* xp = reinterpret_cast<__ppu_bfloat162*>(&x);
+    const auto* sp = reinterpret_cast<const __ppu_bfloat162*>(&shared);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) xp[i] = __hadd2(xp[i], sp[i]);
+    return x;
+}
+
+template <int H, bool TailRows>
+__device__ __forceinline__ uint4 add_shared(uint4 x, const Args& a, int row, int col) {
+    if (TailRows && row >= a.tokens) return x;
+    return add_bf16x8(x, *reinterpret_cast<const uint4*>(a.shared_expert + int64_t(row) * H + col));
+}
+#endif
 
 __device__ __forceinline__ void mma_bf16_m16n8k16(
     float& d0, float& d1, float& d2, float& d3,

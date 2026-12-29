@@ -4579,7 +4579,10 @@ def test_mega_mhc(args):
                   benchmark=get_benchmark(), check_accuracy=get_acc_check(),
                   sf_layout=sf_layout,
                   shared_sf_block_m=args.get('shared_sf_block_m', 224),
-                  store_bf16=args.get('store_bf16', 1), mode=mode)
+                  store_bf16=args.get('store_bf16', 1), mode=mode,
+                  shared_expert=args.get('shared_expert', 0))
+    if kwargs['shared_expert'] not in (0, 1):
+        raise ValueError('MegaMhc shared_expert must be 0 or 1')
     if kwargs['store_bf16'] not in (0, 1):
         raise ValueError('MegaMhc store_bf16 must be 0 or 1')
     if dtype == torch.float8_e4m3fn and kwargs['sf_layout'] not in ('col', 'extra', 'token', 'fp4', 'token_fp4', 'col_fp4', 'extra_fp4'):
