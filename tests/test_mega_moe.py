@@ -98,7 +98,7 @@ CASES = (
     MegaMoECase("deepseek_v4_pro", 7168, 3072, 384, 6, 8192, tokens=MODEL_TOKENS, clamp=10.0, worlds=(8,)),
     MegaMoECase("deepseek_v4_flash", 4096, 2048, 256, 6, 4096, tokens=MODEL_TOKENS, clamp=10.0, worlds=(4,)),
     MegaMoECase("deepseek_v41_flash", 5120, 2304, 384, 6, 4096,
-                tokens=MODEL_TOKENS, clamp=10.0, worlds=(8, 16)),
+                tokens=MODEL_TOKENS, clamp=10.0, worlds=(4, 8, 16, 32)),
     MegaMoECase("glm52", 6144, 2048, 256, 8, 4096, tokens=MODEL_TOKENS, worlds=(8,)),
     MegaMoECase("kimi_k3", 3584, 3072, 896, 16, 4096, tokens=MODEL_TOKENS, activation="situ", worlds=(8, 16),
                 situ_beta=4., situ_linear_beta=25.),
@@ -190,7 +190,18 @@ def _replicate_physical_expert(weights):
         tensor[-1].copy_(tensor[0])
 
 
-def _transform_weights(l1_raw, l2_raw, activation, replicas=False):
+def _transform_weights(l1_raw, l2_raw, activation, replicas=False, *, replica_slots=0):
+    if replica_slots:
+        # Keep the physical expert order for the reference, but give the kernel
+        # independently allocated banks, including the otherwise unchanged L2 weights.
+        def transform(part):
+            banks = [tuple(t[part].clone() for t in pair) for pair in (l1_raw, l2_raw)]
+            return deep_gemm.transform_weights_for_mega_moe(*banks, activation=activation)
+
+        l1, l2 = transform(slice(None, -replica_slots))
+        r1, r2 = transform(slice(-replica_slots, None))
+        return l1, l2, dict(l1_weights_replicas=r1, l2_weights_replicas=r2)
+
     if replicas:
         _replicate_physical_expert(l1_raw)
         _replicate_physical_expert(l2_raw)
@@ -1023,7 +1034,7 @@ def test_mega_moe_smoke_nan_slots(mega_moe_smoke):
 
 @torch.inference_mode()
 def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=False,
-                  replicas=False, verbose=True, fast_math=True):
+                  replicas=False, replica_slots=0, verbose=True, fast_math=True):
     """Run the public complete operator against an independent mathematical reference."""
     rank_idx, num_ranks = dist.get_rank(), dist.get_world_size()
     num_experts_per_rank = case.experts // num_ranks
@@ -1032,7 +1043,7 @@ def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=Fal
     l1_weights_raw = _make_weights(num_experts_per_rank, 2 * case.intermediate, case.hidden, .5, rng, case.precision)
     l2_weights_raw = _make_weights(num_experts_per_rank, case.hidden, case.intermediate, .125, rng, case.precision)
     l1_weights, l2_weights, replica_options = _transform_weights(
-        l1_weights_raw, l2_weights_raw, case.activation, replicas)
+        l1_weights_raw, l2_weights_raw, case.activation, replicas, replica_slots=replica_slots)
     sym_buffer = deep_gemm.SymmBuffer(group, case.experts, case.capacity, case.topk,
                                      case.hidden, case.intermediate, activation=case.activation, mma_type=case.mma_type)
     reports = []
@@ -1044,6 +1055,11 @@ def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=Fal
             num_tokens = 0 if empty_rank else requested
             topk_idx = _make_routes(case, case.capacity, rng)
             topk_weights = torch.rand(case.capacity, case.topk, device="cuda", generator=rng).softmax(-1)
+            if replica_slots:
+                # Include both remote replicas in the rows checked against the reference.
+                end = ((rank_idx + 1) % num_ranks + 1) * num_experts_per_rank
+                topk_idx[:reference_tokens] = torch.arange(end - case.topk, end, device="cuda")
+                topk_weights[:reference_tokens].fill_(1 / case.topk)
             topk_idx[num_tokens:], topk_weights[num_tokens:] = -1, 0
             if edge_cases and num_tokens > 1:
                 topk_idx[0, 0] = -1
@@ -1070,7 +1086,7 @@ def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=Fal
                 lambda checked: _reference_mega_moe(case, x_bf16, topk_idx, topk_weights,
                     l1_weights_raw, l2_weights_raw, num_tokens, checked),
                 workspace=sym_buffer, check=check, reference_tokens=reference_tokens,
-                replicas=replicas, edge_cases=edge_cases, verbose=False,
+                replicas=replicas or replica_slots > 0, edge_cases=edge_cases, verbose=False,
                 routing_weights=routed_weights, routing_ids=routed_idx,
                 max_relative_l2=0.015 if case.precision == "int8_channelwise" else None,
                 high_precision_reference=None if case.precision == "int8_channelwise" else lambda checked: _reference_mega_moe(
@@ -1114,6 +1130,8 @@ def test_mega_moe_smoke_int8_a2_rounding(int8_a2_binary, mode):
 ])
 def test_mega_moe(case, fast_math, mega_moe_group):
     case.require_world()
+    if case.name == "deepseek_v41_flash" and dist.get_world_size() == 32:
+        case = replace(case, tokens=(128, 256, 512, *case.tokens))
     _run_mega_moe(case, mega_moe_group, verbose=False,
                   reference_tokens=0 if case.name.startswith("smoke") else case.reference_tokens,
                   fast_math=fast_math)
@@ -1130,6 +1148,56 @@ def test_mega_moe_fp4_scale_layout(case, mega_moe_group):
     case.require_world()
     _run_mega_moe(replace(case, routing="random", clamp=10.0), mega_moe_group,
                   reference_tokens=0, verbose=False)
+
+
+def test_mega_moe_replica_prefill(mega_moe_group):
+    # 96 masters and two replicas per rank, about 125 rows per expert (BM192, WM48).
+    flash = next(c for c in CASES if c.name == "deepseek_v41_flash")
+    case = replace(flash, worlds=(4,), experts=392, tokens=(2048,))
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, replica_slots=2, reference_tokens=case.reference_tokens)
+
+
+def test_mega_moe_fp4_register_packing(mega_moe_group):
+    # One expert per rank. All 257 rows are identical so dispatch order is immaterial.
+    case = MegaMoECase("fp4_register_packing", 2048, 1536, 4, 1, 272, tokens=(257,), worlds=(4,))
+    case.require_world()
+    rows, hidden, width = case.tokens[0], case.hidden, case.intermediate
+    x = torch.zeros(rows, hidden, dtype=torch.bfloat16, device="cuda")
+    x[:, :2] = 1
+    ids = torch.full((rows, 1), (dist.get_rank() + 1) % case.experts, device="cuda", dtype=torch.int64)
+    weights = torch.ones(rows, 1, device="cuda")
+    y = torch.empty_like(x)
+
+    # Exact MXFP4 values. Vary signs and positions across lanes and the scale
+    # between adjacent groups of 32. The gate and up each read one input column.
+    col = torch.arange(width, device="cuda")
+    pattern = x.new_tensor([.5, -1, 1.5, -2, 3, -4, 6, -6, 2, 1, -3])
+    up = pattern[col % len(pattern)] * (1 << ((col // 32) % 4))
+    w1 = x.new_zeros(1, 2 * width, hidden)
+    w1[0, :width, 0] = 8
+    w1[0, width:, 1] = up
+    l1, l2 = deep_gemm.transform_weights_for_mega_moe(
+        _quantize_mxfp4(w1), _quantize_mxfp4(x.new_zeros(1, hidden, width)))
+    buf = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, case.topk, hidden, width)
+    try:
+        def forward():
+            _pre_dispatch(x, ids, weights, buf)
+            deep_gemm.fp4_fp4_mega_moe(y, l1, l2, buf)
+
+        _compile_kernels(forward)
+        graph, _ = _capture_pipeline(forward)
+        gate = torch.full((1, width), 8., device="cuda")
+        # Change both the packed signs and the scale exponents on replay.
+        for factor in (1, -2):
+            x[:, 1] = factor
+            graph.replay()
+            packed, scales = _quantize_mxfp4(F.silu(gate) * (factor * up))
+            actual_sf = buf.l2_acts_sf[:rows].contiguous().view(torch.uint8)
+            torch.testing.assert_close(buf.l2_acts[:rows], packed.expand(rows, -1), rtol=0, atol=0)
+            torch.testing.assert_close(actual_sf, scales.expand(rows, -1), rtol=0, atol=0)
+    finally:
+        buf.destroy()
 
 
 @pytest.mark.parametrize("linear_beta", [0.25, None], ids=["capped", "uncapped"])

@@ -172,14 +172,15 @@ cover W4A4 only; requesting that baseline for another precision is rejected.
 |---|---|---:|---:|---:|---:|---|---:|
 | `deepseek_v4_pro` | 8 | 7168 | 3072 | 384 | 6 | SwiGLU, limit 10 | 8192 |
 | `deepseek_v4_flash` | 4 | 4096 | 2048 | 256 | 6 | SwiGLU, limit 10 | 4096 |
-| `deepseek_v41_flash` | 8,16 | 5120 | 2304 | 384 | 6 | SwiGLU, limit 10 | 4096 |
+| `deepseek_v41_flash` | 4,8,16,32 | 5120 | 2304 | 384 | 6 | SwiGLU, limit 10 | 4096 |
 | `glm52` | 8 | 6144 | 2048 | 256 | 8 | SwiGLU | 4096 |
 | `kimi_k3` | 8,16 | 3584 | 3072 | 896 | 16 | SiTU | 4096 |
 | `qwen38_2_4t` | 8,16 | 8192 | 2048 | 512 | 10 | SwiGLU | 4096 |
 | `mimo_v26_pro` | 8 | 6144 | 2048 | 384 | 8 | SwiGLU | 8192 |
 
 I is the activated intermediate width; GEMM1 has 2I output rows. Primary model
-tokens/rank are 1024, 2048 and 4096; MiMo also includes 8192. CLI overrides can
+tokens/rank are 1024, 2048 and 4096. MiMo also includes 8192. The DeepSeek V4.1 Flash
+EP32 pytest case also checks 128, 256 and 512 tokens/rank. CLI overrides can
 select 32 tokens or other counts within capacity. `--num-tokens` selects
 actual tokens and `--num-max-tokens-per-rank` selects workspace capacity;
 `--tokens` and `--capacity` remain CLI aliases. `--routing` supports
@@ -187,8 +188,10 @@ actual tokens and `--num-max-tokens-per-rank` selects workspace capacity;
 for comparisons with random-route benchmark reports.
 `--fast-math 1` is the default and passes `fast_math=True` to the public call;
 `--fast-math 0` selects the regular activation math path. The three smoke
-activations cover both modes and graph replay. Replica tests duplicate physical
-expert slots within the same rank-local weight bank.
+activations cover both modes and graph replay. The `--replicas` flag duplicates
+physical expert slots within the same rank-local weight bank. The EP4 prefill
+regression uses separate L1 and L2 replica banks and routes checked tokens to both
+replica slots on the next rank.
 
 ```bash
 # Single-device smoke tests, including all three activations and API/workspace regressions.
@@ -197,6 +200,10 @@ python -m pytest -q -s --disable-warnings -x -k smoke tests/test_mega_moe.py
 # Manual multi-device regression on two idle devices.
 torchrun --standalone --nproc-per-node=2 -m pytest -q -s -k smoke \
   tests/test_mega_moe.py
+
+# Check separate replica banks and byte-exact MXFP4 packing on partial tiles.
+torchrun --standalone --nproc-per-node=4 -m pytest -q -s tests/test_mega_moe.py \
+  -k 'replica_prefill or fp4_register_packing'
 
 # Correctness for DeepSeek V4 Pro.
 torchrun --standalone --nproc-per-node=8 tests/test_mega_moe.py \
