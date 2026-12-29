@@ -1489,7 +1489,9 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             }
         }
         if constexpr (Variant == Bf16GemmVariant::kDefault && std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
-            const bool multi_row = bm == 256 && bn == 320 && wm == 64 && wn == 80 && nst == 3 && m > bm;
+            const bool multi_row = nst == 3 && m > bm && wm == bm / 4 && wn == bn / 4 &&
+                                   ((bm == 256 && bn == 320) ||
+                                    (bm == 320 && bn == 256 && n > bn && k > m));
             const bool partial_column = nst == 4 && k > m && std::min(bm, bn) == 192 &&
                                         std::max(bm, bn) == 320 && wm == bm / 4 && wn == bn / 4 && n % bn != 0;
             if ((multi_row || partial_column) && ppu1v5 && !limited && !from_runtime_lut &&
@@ -1509,7 +1511,12 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     bf16_overlap_rectangle(m, n, k, bn, waves(bm, bn), num_sms);
                 // CTA area falls to 7/10. Require at least 5% less wave-padded
                 // MMA work and at most 25% more input elements across CTAs.
-                if (multi_row && !keep_overlap && 14 * waves(224, 256) <= 19 * waves(bm, bn) &&
+                // Keep the taller tile for single-column grids and short
+                // reductions. For long K with unchanged width, require that
+                // the extra CTA rows do not increase total padded height.
+                if (multi_row && !keep_overlap &&
+                    (bn != 256 || 7 * ceil_div<int64_t>(m, 224) <= 10 * ceil_div<int64_t>(m, bm)) &&
+                    14 * waves(224, 256) <= 19 * waves(bm, bn) &&
                     4 * panels(224, 256) <= 5 * panels(bm, bn)) {
                     bm = 224;
                     bn = 256;
