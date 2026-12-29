@@ -449,6 +449,7 @@ public:
         int b_cache_policy = 1;
         bool prefetch_c_in_prologue = false;
         DenseBf16Layout layout{};
+        bool warp_column_store = false;
     };
 
     struct GemmArguments {
@@ -513,7 +514,8 @@ public:
         auto key = std::make_tuple(info.gemm_type, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, use_packed_store, info.kernel_name, info.overlap_prologue,
-                               info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major);
+                               info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major,
+                               info.warp_column_store);
         if constexpr (WithC)
             return std::tuple_cat(key, std::make_tuple(info.prefetch_c_in_prologue));
         else
@@ -560,6 +562,7 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
             std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             use_packed_store ? "true" : "false",
             info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
+            info.warp_column_store ? ", false, false, false, false, true" :
             info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
                              : kRowBias ? fmt::format(", {}, {}", info.layout.a_m_major, info.layout.b_n_major)
                              : fmt::format(", {}, {}, {}, {}", WithC, WithC && info.prefetch_c_in_prologue,
@@ -1718,10 +1721,21 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         std::string cute_free_kernel_name =
             overlap_on ? "ppu0015_bf16_deep_gemm_cute_free_ovlp" : "ppu0015_bf16_deep_gemm_cute_free";
         if constexpr (WithC) cute_free_kernel_name += "_with_c";
+        // A partial CTA can still consist entirely of full and empty warps.
+        // Keep this distinct from CTA alignment in both codegen and the JIT key.
+        const bool warp_column_store = Variant == Bf16GemmVariant::kDefault &&
+            std::is_same_v<ElementOutput, cutlass::bfloat16_t> && use_memory_policies &&
+            !limited && !overlap_on && !nonpersistent && layout.nt() &&
+            num_stages == 4 && block_k == 64 && warp_k == block_k && k > 2048 &&
+            warp_n <= 64 &&
+            block_m == 4 * warp_m && block_n == 4 * warp_n &&
+            n % block_n != 0 && n % warp_n == 0 && n % 2 == 0 &&
+            reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
+            std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
-                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout},
+                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout, warp_column_store},
             .launch_args = {grid, block_cute_free, smem_cute_free},
             .kernel_params = params,
         };

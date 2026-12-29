@@ -30,7 +30,7 @@ namespace epilogue {
 // =============================================================================
 
 template <typename Element, typename CLayoutT, int WARP_M, int WARP_N, bool IsAlignedN, bool UsePackedStore,
-          bool VectorStore = false>
+          bool VectorStore = false, bool WarpColumnStore = false>
 struct Epilogue {
   using ElementOutput = Element;
   using CLayout = CLayoutT;
@@ -100,6 +100,11 @@ struct Epilogue {
     // Adjacent pairs packed by ElemTraits::cvt_pack: (d0,d1),(d2,d3),(d4,d5),(d6,d7)
     // Pointer-increment mode: only one multiply for base_ptr, rest are additions.
 
+    if constexpr (WarpColumnStore) {
+      static_assert(UsePackedStore && !WithC && !IsAlignedN && WARP_N % kMmaN == 0);
+      // N is a multiple of WARP_N. Only skip this store, never the next tile.
+      if (n_offset + warp_col * WARP_N >= max_col) return;
+    }
     const int first_row = m_offset + warp_row * WARP_M + t_row;
     const int first_col = n_offset + warp_col * WARP_N + t_col * kColsPerThread;
 
@@ -141,7 +146,7 @@ struct Epilogue {
           }
         }
       }
-    } else if constexpr (kIsAlignedN) {
+    } else if constexpr (kIsAlignedN || WarpColumnStore) {
       StorageType* mma_m_base = base_ptr;
 
       #pragma unroll
