@@ -1489,11 +1489,11 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             }
         }
         if constexpr (Variant == Bf16GemmVariant::kDefault && std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
-            // With multiple CTA rows, trade some panel reuse for a fourth
-            // pipeline stage and fewer accumulators per warp.
-            if (ppu1v5 && !limited && !from_runtime_lut && bm == 256 && bn == 320 &&
-                wm == 64 && wn == 80 && bk == 64 && warp_k == bk && nst == 3 &&
-                m > bm && k > 2048 && k % bk == 0 && n % 8 == 0 &&
+            const bool multi_row = bm == 256 && bn == 320 && wm == 64 && wn == 80 && nst == 3 && m > bm;
+            const bool partial_column = nst == 4 && k > m && std::min(bm, bn) == 192 &&
+                                        std::max(bm, bn) == 320 && wm == bm / 4 && wn == bn / 4 && n % bn != 0;
+            if ((multi_row || partial_column) && ppu1v5 && !limited && !from_runtime_lut &&
+                bk == 64 && warp_k == bk && k > 2048 && k % bk == 0 && n % 8 == 0 &&
                 std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0) {
                 const auto blocks = [&](int h, int w) {
                     return ceil_div<int64_t>(m, h) * ceil_div<int64_t>(n, w);
@@ -1505,17 +1505,28 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                     return m * ceil_div<int64_t>(n, w) + n * ceil_div<int64_t>(m, h);
                 };
                 // These three-stage tiles have one resident CTA per CU.
-                const bool keep_overlap = use_memory_policies &&
+                const bool keep_overlap = multi_row && use_memory_policies &&
                     bf16_overlap_rectangle(m, n, k, bn, waves(bm, bn), num_sms);
                 // CTA area falls to 7/10. Require at least 5% less wave-padded
                 // MMA work and at most 25% more input elements across CTAs.
-                if (!keep_overlap && 14 * waves(224, 256) <= 19 * waves(bm, bn) &&
+                if (multi_row && !keep_overlap && 14 * waves(224, 256) <= 19 * waves(bm, bn) &&
                     4 * panels(224, 256) <= 5 * panels(bm, bn)) {
                     bm = 224;
                     bn = 256;
                     wm = 112;
                     wn = 32;
                     nst = 4;
+                    ns = std::min<int64_t>(num_sms, blocks(bm, bn));
+                    sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+                } else if (partial_column && waves(240, 240) <= waves(bm, bn) &&
+                           15 * blocks(240, 240) <= 16 * blocks(bm, bn) &&
+                           10 * panels(240, 240) <= 11 * panels(bm, bn)) {
+                    // Each CTA does 15/16 of the work. Keep four stages and
+                    // avoid extra waves or an increase in total padded work.
+                    // Leave fully aligned columns on their existing store path.
+                    bm = bn = 240;
+                    wm = 80;
+                    wn = 48;
                     ns = std::min<int64_t>(num_sms, blocks(bm, bn));
                     sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
                 }
