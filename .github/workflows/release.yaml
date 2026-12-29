@@ -81,6 +81,7 @@ jobs:
       tag_version: ${{ inputs.tag_version || ''}}
       build_command: |
         ${{ inputs.build_command || 'unset PIP_INDEX_URL
+        pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/
         source /usr/local/PPU_SDK/envsetup.sh || true
         which hgcc || true
         echo $PPU_SDK
