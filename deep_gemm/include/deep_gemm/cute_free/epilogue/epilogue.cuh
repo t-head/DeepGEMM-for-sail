@@ -30,7 +30,7 @@ namespace epilogue {
 // =============================================================================
 
 template <typename Element, typename CLayoutT, int WARP_M, int WARP_N, bool IsAlignedN, bool UsePackedStore,
-          bool VectorStore = false, bool WarpColumnStore = false, bool TwoAtomTail = false, bool ThreeAtomTail = false, bool LastWarpSingleAtom = false>
+          bool VectorStore = false, bool WarpColumnStore = false, bool TwoAtomTail = false, int ExtraTailAtoms = 0, bool LastWarpSingleAtom = false>
 struct Epilogue {
   using ElementOutput = Element;
   using CLayout = CLayoutT;
@@ -100,10 +100,11 @@ struct Epilogue {
     // Adjacent pairs packed by ElemTraits::cvt_pack: (d0,d1),(d2,d3),(d4,d5),(d6,d7)
     // Pointer-increment mode: only one multiply for base_ptr, rest are additions.
 
-    static_assert(!LastWarpSingleAtom || (!TwoAtomTail && !ThreeAtomTail && !WarpColumnStore &&
+    static_assert(ExtraTailAtoms >= 0 && ExtraTailAtoms <= 2);
+    static_assert(!LastWarpSingleAtom || (!TwoAtomTail && !ExtraTailAtoms && !WarpColumnStore &&
                   !VectorStore && WARP_N == 80 && kMmaN == 16 && UsePackedStore && !WithC && !IsAlignedN));
-    if constexpr (WarpColumnStore || TwoAtomTail || ThreeAtomTail) {
-      static_assert(!ThreeAtomTail || (!TwoAtomTail && !WarpColumnStore && WARP_N == 80 && kMmaN == 16));
+    if constexpr (WarpColumnStore || TwoAtomTail || ExtraTailAtoms) {
+      static_assert(!ExtraTailAtoms || (!TwoAtomTail && !WarpColumnStore && WARP_N == 80 && kMmaN == 16));
       static_assert(!TwoAtomTail || (!WarpColumnStore && (WARP_N == 48 || WARP_N == 80) && kMmaN == 16));
       static_assert(UsePackedStore && !WithC && !IsAlignedN && WARP_N % kMmaN == 0);
       // Skip empty warps only for this tile.
@@ -150,8 +151,8 @@ struct Epilogue {
           }
         }
       }
-    } else if constexpr (kIsAlignedN || WarpColumnStore || TwoAtomTail || ThreeAtomTail || LastWarpSingleAtom) {
-      const bool full_warp = !(TwoAtomTail || ThreeAtomTail || LastWarpSingleAtom) || n_offset + warp_col * WARP_N <= max_col - WARP_N;
+    } else if constexpr (kIsAlignedN || WarpColumnStore || TwoAtomTail || ExtraTailAtoms || LastWarpSingleAtom) {
+      const bool full_warp = !(TwoAtomTail || ExtraTailAtoms || LastWarpSingleAtom) || n_offset + warp_col * WARP_N <= max_col - WARP_N;
       StorageType* mma_m_base = base_ptr;
 
       #pragma unroll
@@ -164,7 +165,7 @@ struct Epilogue {
           StorageType* mma_n_ptr = mma_m_base;
           #pragma unroll
           for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-            if (!full_warp && mma_n >= (LastWarpSingleAtom ? 1 : (ThreeAtomTail ? 3 : 2))) continue;
+            if (!full_warp && mma_n >= (LastWarpSingleAtom ? 1 : 2 + ExtraTailAtoms)) continue;
             store_pair<WithC>(mma_n_ptr, ptr_D, ptr_C, accum[mma_m][mma_n][1], accum[mma_m][mma_n][0]);
             store_pair<WithC>(mma_n_ptr + kHalfMmaN, ptr_D, ptr_C, accum[mma_m][mma_n][5], accum[mma_m][mma_n][4]);
             mma_n_ptr += kMmaN;
@@ -176,7 +177,7 @@ struct Epilogue {
           StorageType* mma_n_ptr = mma_m_base;
           #pragma unroll
           for (int mma_n = 0; mma_n < kMmasPerWarpN; ++mma_n) {
-            if (!full_warp && mma_n >= (LastWarpSingleAtom ? 1 : (ThreeAtomTail ? 3 : 2))) continue;
+            if (!full_warp && mma_n >= (LastWarpSingleAtom ? 1 : 2 + ExtraTailAtoms)) continue;
             store_pair<WithC>(mma_n_ptr + row_half_stride, ptr_D, ptr_C, accum[mma_m][mma_n][3], accum[mma_m][mma_n][2]);
             store_pair<WithC>(mma_n_ptr + row_half_stride + kHalfMmaN, ptr_D, ptr_C, accum[mma_m][mma_n][7], accum[mma_m][mma_n][6]);
             mma_n_ptr += kMmaN;

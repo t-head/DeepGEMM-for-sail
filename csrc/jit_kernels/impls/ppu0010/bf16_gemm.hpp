@@ -451,7 +451,7 @@ public:
         DenseBf16Layout layout{};
         bool warp_column_store = false;
         bool two_atom_tail = false;
-        bool three_atom_tail = false;
+        int extra_tail_atoms = 0;  // 1 retains the legacy three-atom key, 2 selects four.
         bool last_warp_single_atom = false;
     };
 
@@ -518,7 +518,7 @@ public:
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, use_packed_store, info.kernel_name, info.overlap_prologue,
                                info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major,
-                               info.warp_column_store, info.two_atom_tail, info.three_atom_tail, info.last_warp_single_atom);
+                               info.warp_column_store, info.two_atom_tail, info.extra_tail_atoms, info.last_warp_single_atom);
         if constexpr (WithC)
             return std::tuple_cat(key, std::make_tuple(info.prefetch_c_in_prologue));
         else
@@ -566,7 +566,8 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
             use_packed_store ? "true" : "false",
             info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
             info.last_warp_single_atom ? ", false, false, false, false, false, false, false, true" :
-            info.three_atom_tail ? ", false, false, false, false, false, false, true" :
+            info.extra_tail_atoms == 2 ? ", false, false, false, false, false, false, 2" :
+            info.extra_tail_atoms == 1 ? ", false, false, false, false, false, false, true" :
             info.two_atom_tail ? ", false, false, false, false, false, true" :
             info.warp_column_store ? ", false, false, false, false, true" :
             info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
@@ -1750,15 +1751,16 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             n % warp_n == 32 &&
             reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
             std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;
-        // The last two atoms of a five-atom warp share one guard.
-        const bool three_atom_tail = Variant == Bf16GemmVariant::kDefault && !WithC && !CuteRuntime::kRowBias &&
+        // For a nonempty partial warp, the valid prefix is two atoms plus one or two more.
+        const bool wide_tail = Variant == Bf16GemmVariant::kDefault && !WithC && !CuteRuntime::kRowBias &&
             std::is_same_v<ElementOutput, cutlass::bfloat16_t> && use_memory_policies &&
             !limited && !overlap_on && !nonpersistent && layout.nt() &&
             block_k == 64 && warp_k == block_k && k > 2048 && num_stages == 3 &&
             block_m == 4 * warp_m && block_n == 4 * warp_n && warp_m == 64 && warp_n == 80 &&
-            n % warp_n == 48 &&
+            (n % warp_n == 48 || n % warp_n == 64) &&
             reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
             std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;
+        const int extra_tail_atoms = wide_tail ? (n % warp_n == 48 ? 1 : 2) : 0;
         // No empty warp columns. Only the last warp can be short, with one valid atom.
         const bool last_warp_single_atom = Variant == Bf16GemmVariant::kDefault && !WithC && !CuteRuntime::kRowBias &&
             std::is_same_v<ElementOutput, cutlass::bfloat16_t> && use_memory_policies &&
@@ -1771,7 +1773,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
-                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout, warp_column_store, two_atom_tail, three_atom_tail, last_warp_single_atom},
+                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout, warp_column_store, two_atom_tail, extra_tail_atoms, last_warp_single_atom},
             .launch_args = {grid, block_cute_free, smem_cute_free},
             .kernel_params = params,
         };
