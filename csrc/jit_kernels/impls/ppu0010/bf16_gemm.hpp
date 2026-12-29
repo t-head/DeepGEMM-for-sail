@@ -1765,8 +1765,9 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         const bool last_warp_single_atom = Variant == Bf16GemmVariant::kDefault && !WithC && !CuteRuntime::kRowBias &&
             std::is_same_v<ElementOutput, cutlass::bfloat16_t> && use_memory_policies &&
             !limited && !overlap_on && !nonpersistent && layout.nt() &&
-            block_k == 64 && warp_k == block_k && k > 2048 && num_stages == 3 &&
-            block_m == 4 * warp_m && block_n == 4 * warp_n && warp_m == 64 && warp_n == 80 &&
+            block_k == 64 && warp_k == block_k && k > 2048 &&
+            block_m == 4 * warp_m && block_n == 4 * warp_n && warp_n == 80 &&
+            ((num_stages == 3 && warp_m == 64) || (num_stages == 4 && warp_m == 48)) &&
             n % block_n == block_n - warp_n + 16 &&
             reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
             std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;
