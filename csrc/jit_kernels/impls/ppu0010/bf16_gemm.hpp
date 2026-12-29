@@ -1726,8 +1726,9 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         const bool warp_column_store = Variant == Bf16GemmVariant::kDefault &&
             std::is_same_v<ElementOutput, cutlass::bfloat16_t> && use_memory_policies &&
             !limited && !overlap_on && !nonpersistent && layout.nt() &&
-            num_stages == 4 && block_k == 64 && warp_k == block_k && k > 2048 &&
-            warp_n <= 64 &&
+            block_k == 64 && warp_k == block_k && k > 2048 &&
+            ((num_stages == 4 && warp_n <= 64) ||
+             (num_stages == 3 && warp_m == 80 && warp_n == 64)) &&
             block_m == 4 * warp_m && block_n == 4 * warp_n &&
             n % block_n != 0 && n % warp_n == 0 && n % 2 == 0 &&
             reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
