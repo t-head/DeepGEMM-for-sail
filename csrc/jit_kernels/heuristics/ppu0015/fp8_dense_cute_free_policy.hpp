@@ -57,12 +57,51 @@ inline std::optional<Fp8CuteFreeConfig> make_fp8_cute_free_config(
     return cfg;
 }
 
+// Default automatic gate for extended-M single-wave tiles, tuned from cold-L2 A/B sweeps.
+// Cute-Free wins when one wave of wide tiles amortizes its prologue over enough K work:
+// - one M tile: wide BN (>=160) or a well-occupied BN128 wave wins at any K; otherwise
+//   K >= 2048, or K >= 1536 when the BM96 A tile or >=24 N tiles keep the wave busy;
+//   BM96 BN128 tiles also win from K >= 1024; BN144 K-depth acceptances need the same
+//   >=80% SM occupancy floor as BN128 (half-occupied BN144 waves lose to Cutlass3);
+// - two M tiles: only the wide BN160 tiles win, and only once K >= 1024;
+// - three M tiles: narrow N (<=8 N tiles) always wins; wider N needs the M extent to fill
+//   its tiles (>=90%), otherwise the padded rows waste the single wave;
+// - four M tiles: only narrow-N BN128 with deep K (>=1536) wins, unless Cutlass3's
+//   BM64/BN128 tiling already fits one wave with zero M padding (m % 64 == 0), where
+//   its 64x128x256 path reaches ~90% occupancy and beats the coarser Cute-Free wave;
+// - deeper M tilings keep the Cutlass3 path.
+inline bool cf_med_m_single_wave_auto(int m, int k, int bm, int bn, int tiles_m, int tiles_n, int physical_sms) {
+    const int64_t total_tiles = static_cast<int64_t>(tiles_m) * tiles_n;
+    const bool high_occ = total_tiles * 5 >= static_cast<int64_t>(physical_sms) * 4;
+    const bool m_well_filled = m * 10 >= tiles_m * bm * 9;
+    switch (tiles_m) {
+        case 1:
+            if (bn >= 160 || (bn == 128 && high_occ)) return true;
+            if (bn == 144 && !high_occ) return false;
+            if (k >= 2048) return true;
+            if (k >= 1536 && (bm <= 96 || tiles_n >= 24)) return true;
+            return k >= 1024 && bm <= 96 && bn == 128;
+        case 2:
+            return bn >= 160 && k >= 1024;
+        case 3:
+            return tiles_n <= 8 || m_well_filled;
+        case 4:
+            if (static_cast<int64_t>(cf_ceil_div(m, 64)) * tiles_n <= physical_sms && m % 64 == 0)
+                return false;
+            return bn == 128 && tiles_n <= 8 && k >= 1536;
+        default:
+            return false;
+    }
+}
+
 // Select Cute-Free FP8 PTPC config for dense (G == 1) small/medium-M Decode shapes.
 // When `require_tail_safe` is set (odd N or 2B-aligned D), all in-scope M <= 128 shapes stay on
 // Cute-Free's scalar-safe epilogue instead of falling back to Cutlass3's 32-bit vector store.
+// Extended-M single-wave tiles are selected purely by the measured shape gate below,
+// with no runtime environment lookup.
 inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
     int m, int n, int k, int num_sms, int physical_sms, bool require_tail_safe = false) {
-    if (m <= 0 || m > 128 || n < 64 || k < 128 || (k % 128) != 0 || physical_sms <= 0) return std::nullopt;
+    if (m <= 0 || n < 64 || k < 128 || (k % 128) != 0 || physical_sms <= 0) return std::nullopt;
 
     const bool restricted_sm = (num_sms > 0 && num_sms < physical_sms);
     const bool tail_safe = ((n & 1) != 0) || require_tail_safe;
@@ -126,11 +165,37 @@ inline std::optional<Fp8CuteFreeConfig> select_fp8_dense_cute_free_config(
         return pick(64, 128, 128, 32, 32, 3);
     }
 
-    // Medium-M (64 < M <= 128): short-K shapes where nonpersistent BN=64 beats Cutlass3,
-    // plus a tail-safe fallback whenever odd N or 2B-aligned output prevents 32-bit stores.
-    if (n >= 4096 && n <= 7168 && k >= 2048 && k <= 3072)
-        return pick((m <= 96) ? 96 : 128, 64, 128, 32, 32, (m <= 96) ? 4 : 3);
-    if (tail_safe) return pick((m <= 96) ? 96 : 128, 64, 128, 32, 32, 3);
+    // Medium/extended-M (M > 64): short-K shapes keep the nonpersistent BN=64 tiling.
+    const int bm = (m <= 96) ? 96 : 128;
+    if (m <= 128 && n >= 4096 && n <= 7168 && k >= 2048 && k <= 3072)
+        return pick(bm, 64, 128, 32, 32, (m <= 96) ? 4 : 3);
+
+    // Extended-M single-wave candidates are gated by hardware feasibility (tiles_m * tiles_n
+    // fits one physical-SM wave with an SM utilization floor) plus a measured shape gate.
+    // The small-M and short-K hot paths above return before reaching this loop.
+    if (!tail_safe && m > 64) {
+        const int tiles_m = cf_ceil_div(m, bm);
+        for (int bn : {128, 144, 160}) {
+            if ((n % bn) != 0) continue;
+            const int64_t total_tiles = static_cast<int64_t>(tiles_m) * cf_ceil_div(n, bn);
+            if (total_tiles > physical_sms || total_tiles * 2 < physical_sms) continue;
+            int wm = 32, wn = 16;
+            for (int cand : {64, 48, 32, 16}) {
+                if ((bn % cand) != 0) continue;
+                // 512-thread WN32 fills the CTA better than 256-thread WN64 and
+                // shortens the Shared W1 -> SiLU -> W2 chain at M=128.
+                if (bm == 128 && bn == 128 && cand == 64) continue;
+                const int warps = (bm / wm) * (bn / cand);
+                if (warps >= 8 || cand == 16) { wn = cand; break; }
+            }
+            auto c = pick(bm, bn, 128, wm, wn, 4);
+            if (!c) continue;
+            if (cf_med_m_single_wave_auto(m, k, bm, bn, tiles_m, n / bn, physical_sms)) return c;
+            break;
+        }
+    }
+    // Keep the scalar-safe fallback for tail-unsafe outputs at M <= 128.
+    if (m <= 128 && tail_safe) return pick(bm, 64, 128, 32, 32, 3);
     return std::nullopt;
 }
 

@@ -222,6 +222,7 @@ def test_restricted_sm_grid_occupancy_and_compile_only():
     script = str(Path(__file__).resolve())
     env = {**os.environ, "show_log": "1", "PPU_LIB_SHOW_PARAMS": "1"}
     env.pop("HGGC_WARM_UP", None)
+    env.pop("SAIL_DEEPGEMM_LUT_PATH", None)
     out = subprocess.run([sys.executable, "-P", "-u", script, "--probe-show-log"], env=env, capture_output=True, text=True, check=True).stdout
     pat = re.compile(
         r"\[(DenseGemm_FP8_CuteFree|BatchDenseGemm_FP8_CuteFree):\]\s*"
@@ -275,6 +276,7 @@ def test_fallback_contracts():
     script = str(Path(__file__).resolve())
     env = {**os.environ, "show_log": "1"}
     env.pop("HGGC_WARM_UP", None)
+    env.pop("SAIL_DEEPGEMM_LUT_PATH", None)
     c_out = subprocess.run([sys.executable, "-P", "-u", script, "--probe-c-fallback"], env=env, capture_output=True, text=True, check=True).stdout
     assert "[DenseGemm_INT8:]" in c_out and "[DenseGemm_FP8_CuteFree:]" not in c_out, f"c.has_value() did not fall back to Cutlass3:\n{c_out}"
 
@@ -303,11 +305,245 @@ def _run_probe_c_fallback():
         assert calc_diff(out, ref) <= 1e-4, "Dense c.has_value() fallback accuracy fail"
 
 
+_EXTENDED_M_SHAPES = (
+    (32, 4608, 4096), (32, 5120, 5120),
+    (64, 4608, 5120), (64, 5120, 4096),
+    (192, 2048, 4096), (192, 2560, 4096), (192, 4608, 5120), (192, 5120, 4096),
+    (256, 1280, 4096), (256, 2048, 4096), (256, 2560, 5120), (256, 4608, 4096), (256, 5120, 5120),
+    (384, 1280, 4096),
+    (512, 1024, 4096), (512, 2048, 5120),
+    # BN144 low-occupancy fallbacks and four-M-tile BM64 single-wave fit.
+    (102, 2880, 2048), (448, 640, 4096), (449, 640, 4096), (408, 640, 2560),
+)
+
+_MEDIUM_M_CONFIG_SHAPES = (
+    (32, 4608, 4096), (64, 5120, 4096),
+    (72, 4608, 4096), (72, 5120, 4096), (72, 5184, 512),
+    (96, 4608, 4096), (96, 5120, 4096), (96, 5184, 4096), (96, 5184, 1024),
+    (97, 4608, 4096), (97, 5120, 4096), (97, 5184, 4096),
+    (97, 2560, 1536), (97, 2560, 4096),
+    (128, 4608, 5120), (128, 5120, 5120), (128, 1280, 4096), (128, 5120, 2304),
+    (128, 2560, 4096),
+    (129, 1280, 4096), (129, 2560, 4096),
+    (192, 2048, 4096), (192, 2560, 4096), (192, 4608, 5120), (192, 5120, 4096),
+    (224, 1280, 4096),
+    (256, 1280, 4096), (256, 2048, 4096), (256, 2560, 5120), (256, 4608, 4096), (256, 5120, 5120),
+    (320, 1024, 4096), (320, 1280, 4096),
+    (384, 1280, 4096),
+    (512, 1024, 4096), (512, 2048, 5120), (512, 1280, 5120),
+    (640, 1024, 4096), (768, 1280, 5120),
+    # BN144 low-occupancy single waves fall back;
+    # case-4 m%64==0 BM64 single-wave fit falls back, non-aligned / non-fitting neighbours win.
+    (73, 2880, 2048), (86, 2880, 2048), (102, 2880, 2048), (120, 2880, 2048),
+    (102, 2880, 4096), (120, 2880, 4096),
+    (448, 640, 4096), (449, 640, 4096), (408, 640, 2560), (480, 640, 2560),
+    (449, 768, 7168), (448, 768, 4096), (512, 640, 4096), (448, 512, 4096),
+)
+
+
+def _single_wave_candidate_tile(m: int, n: int, physical_sms: int):
+    bm = 96 if m <= 96 else 128
+    tiles_m = (m + bm - 1) // bm
+    for bn in (128, 144, 160):
+        if n % bn:
+            continue
+        total_tiles = tiles_m * ((n + bn - 1) // bn)
+        if total_tiles > physical_sms or total_tiles * 2 < physical_sms:
+            continue
+        wm, wn = 32, 16
+        for cand in (64, 48, 32, 16):
+            if bn % cand:
+                continue
+            if bm == 128 and bn == 128 and cand == 64:
+                continue
+            if (bm // wm) * (bn // cand) >= 8 or cand == 16:
+                wn = cand
+                break
+        return (bm, bn, wm, wn)
+    return None
+
+
+def _auto_gate(m: int, k: int, bm: int, bn: int, tiles_m: int, tiles_n: int, physical_sms: int) -> bool:
+    # Mirror of cf_med_m_single_wave_auto in fp8_dense_cute_free_policy.hpp.
+    total_tiles = tiles_m * tiles_n
+    high_occ = total_tiles * 5 >= physical_sms * 4
+    m_well_filled = m * 10 >= tiles_m * bm * 9
+    if tiles_m == 1:
+        if bn >= 160 or (bn == 128 and high_occ):
+            return True
+        if bn == 144 and not high_occ:
+            return False
+        if k >= 2048:
+            return True
+        if k >= 1536 and (bm <= 96 or tiles_n >= 24):
+            return True
+        return k >= 1024 and bm <= 96 and bn == 128
+    if tiles_m == 2:
+        return bn >= 160 and k >= 1024
+    if tiles_m == 3:
+        return tiles_n <= 8 or m_well_filled
+    if tiles_m == 4:
+        if ((m + 63) // 64) * tiles_n <= physical_sms and m % 64 == 0:
+            return False
+        return bn == 128 and tiles_n <= 8 and k >= 1536
+    return False
+
+
+def _expected_auto_tile(m: int, n: int, k: int, physical_sms: int):
+    tile = _single_wave_candidate_tile(m, n, physical_sms)
+    if tile is None:
+        return None
+    bm, bn, _wm, _wn = tile
+    tiles_m = (m + bm - 1) // bm
+    if not _auto_gate(m, k, bm, bn, tiles_m, (n + bn - 1) // bn, physical_sms):
+        return None
+    return tile
+
+
+@_skip_non_ppu1v5
+def test_medium_m_auto_selection_accuracy():
+    shapes = [
+        (m, n, k)
+        for m in (72, 96, 128)
+        for n in (4608, 5120, 2560, 3072)
+        for k in (4096, 5120)
+    ]
+    with _restore_num_sms() as phys_sms:
+        deep_gemm.set_num_sms(phys_sms)
+        for idx, (m, n, k) in enumerate(shapes):
+            p0, p1, ref, shape = _make_case(("dense", m, n, k), 1000 + idx)
+            out = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+            deep_gemm.fp8_gemm_nt(p0, p1, out)
+            torch.cuda.synchronize()
+            assert torch.isfinite(out).all(), f"Non-finite output {m}x{n}x{k}"
+            assert calc_diff(out, ref) <= 1e-4, f"Accuracy fail {m}x{n}x{k}"
+
+
+@_skip_non_ppu1v5
+def test_extended_m_hardware_gate_accuracy():
+    with _restore_num_sms() as phys_sms:
+        deep_gemm.set_num_sms(phys_sms)
+        for idx, (m, n, k) in enumerate(_EXTENDED_M_SHAPES):
+            p0, p1, ref, shape = _make_case(("dense", m, n, k), 1400 + idx)
+            out = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+            deep_gemm.fp8_gemm_nt(p0, p1, out)
+            torch.cuda.synchronize()
+            assert torch.isfinite(out).all(), f"Non-finite output {m}x{n}x{k}"
+            assert calc_diff(out, ref) <= 1e-4, f"Accuracy fail {m}x{n}x{k}"
+
+
+@_skip_non_ppu1v5
+def test_extended_m_bn_ladder_full_and_restricted_sm():
+    specs = [
+        ("dense", 96, 5184, 4096), ("dense", 96, 5184, 5120),
+        ("dense", 97, 5184, 4096), ("dense", 97, 5184, 5120),
+        ("dense", 96, 5120, 4096), ("dense", 96, 5120, 5120),
+        ("dense", 97, 5120, 4096), ("dense", 97, 5120, 5120),
+        ("dense", 97, 4608, 4096), ("dense", 97, 4608, 5120),
+        ("dense", 128, 4608, 5120),
+    ]
+    _check_sms_sweep(specs, 1600)
+
+
+@_skip_non_ppu1v5
+def test_medium_m_narrow_n_fallback_and_short_k():
+    shapes = (
+        (72, 1280, 4096), (128, 1280, 5120),
+        (96, 5120, 2304), (128, 5120, 2304),
+    )
+    with _restore_num_sms() as phys_sms:
+        deep_gemm.set_num_sms(phys_sms)
+        for idx, (m, n, k) in enumerate(shapes):
+            p0, p1, ref, shape = _make_case(("dense", m, n, k), 1100 + idx)
+            out = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+            deep_gemm.fp8_gemm_nt(p0, p1, out)
+            torch.cuda.synchronize()
+            assert torch.isfinite(out).all(), f"Non-finite output {m}x{n}x{k}"
+            assert calc_diff(out, ref) <= 1e-4, f"Accuracy fail {m}x{n}x{k}"
+
+
+@_skip_non_ppu1v5
+def test_medium_m_cuda_graph_replay():
+    phys_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    specs = [
+        ("dense", 32, 4608, 4096),
+        ("dense", 64, 5120, 4096),
+        ("dense", 72, 4608, 4096),
+        ("dense", 96, 5120, 5120),
+        ("dense", 128, 2560, 4096),
+        ("dense", 192, 2560, 4096),
+        ("dense", 256, 1280, 4096),
+        ("dense", 256, 4608, 4096),
+        ("dense", 512, 1024, 4096),
+    ]
+    _check_graph_replay(phys_sms, specs, (1200, 1201, 1202))
+
+
+@_skip_non_ppu1v5
+def test_medium_m_policy_auto_config_log():
+    script = str(Path(__file__).resolve())
+    env = {**os.environ, "show_log": "1"}
+    env.pop("HGGC_WARM_UP", None)
+    env.pop("PPU_LIB_SHOW_PARAMS", None)
+    # An external runtime LUT would override heuristic tile selection and break
+    # the config assertions below (see tests/test_bf16_buffered_output.py).
+    env.pop("SAIL_DEEPGEMM_LUT_PATH", None)
+    pattern = re.compile(
+        r"\[(DenseGemm_FP8_CuteFree|DenseGemm_INT8):\]\s*\n"
+        r"group:\d+, problem:\[(\d+), (\d+), (\d+)\]\s*\n"
+        r"[^\n]*\n"
+        r"ThreadblockShape\[(\d+), (\d+), (\d+)\], WarpShape\[(\d+), (\d+), (\d+)\]",
+    )
+
+    out = subprocess.run(
+        [sys.executable, "-P", "-u", script, "--probe-medium-m-config"],
+        env=env, capture_output=True, text=True, check=True,
+    ).stdout
+    recs = {}
+    for match in pattern.finditer(out):
+        kind, m, n, k, bm, bn, _bk, wm, wn, _wk = match.groups()
+        recs[(kind, int(m), int(n), int(k))] = (int(bm), int(bn), int(wm), int(wn))
+    cute_free = "DenseGemm_FP8_CuteFree"
+    cutlass = "DenseGemm_INT8"
+    phys_sms = torch.cuda.get_device_properties(0).multi_processor_count
+
+    # Expectations follow the measured gate for the actual physical SM count,
+    # so devices with a different CU count stay covered without fixed hit lists.
+    for m, n, k in _MEDIUM_M_CONFIG_SHAPES:
+        if m <= 64 or (m == 128 and n == 5120 and k == 2304):
+            continue
+        expected = _expected_auto_tile(m, n, k, phys_sms)
+        if expected is None:
+            assert (cute_free, m, n, k) not in recs, \
+                f"auto gate hit a fallback-region shape {m}x{n}x{k}:\n{out}"
+            assert (cutlass, m, n, k) in recs, \
+                f"auto gate missing Cutlass3 fallback {m}x{n}x{k}:\n{out}"
+        else:
+            assert recs.get((cute_free, m, n, k)) == expected, \
+                f"auto tile mismatch {m}x{n}x{k}: expected {expected}:\n{out}"
+    assert recs.get((cute_free, 128, 5120, 2304)) == (128, 64, 32, 32), "auto gate changed short-K path"
+
+    for m, n, k in ((32, 4608, 4096), (64, 5120, 4096)):
+        assert any((kind, m, n, k) in recs for kind in (cute_free, cutlass))
+
+
+def _run_probe_medium_m_config():
+    with _restore_num_sms() as phys_sms:
+        deep_gemm.set_num_sms(phys_sms)
+        for idx, (m, n, k) in enumerate(_MEDIUM_M_CONFIG_SHAPES):
+            p0, p1, _, shape = _make_case(("dense", m, n, k), 1300 + idx)
+            out = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+            deep_gemm.fp8_gemm_nt(p0, p1, out)
+        torch.cuda.synchronize()
+
+
 if __name__ == "__main__":
     if "--probe-show-log" in sys.argv:
         _run_probe_show_log()
     elif "--probe-c-fallback" in sys.argv:
         _run_probe_c_fallback()
+    elif "--probe-medium-m-config" in sys.argv:
+        _run_probe_medium_m_config()
     elif pytest is not None:
         raise SystemExit(pytest.main([__file__, "-v", "-s"]))
     elif _is_ppu1v5():

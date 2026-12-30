@@ -28,6 +28,7 @@ CPP_SOURCE = r'''
 #include "jit_kernels/impls/ppu0015/fp8_dense_cute_free_runtime.hpp"
 
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -461,7 +462,6 @@ int fp8_cute_free_checks() {
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(256, 4608, 5120, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 32768, 1280, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 8192, 4096, 39, 39) ||
-        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 4096, 1280, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(256, 1024, 4096, 8, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(32, 1 << 24, 128, 1 << 16, 39, 39))
         throw std::runtime_error("FP8 CuteFree policy accepted out-of-scope shape");
@@ -485,6 +485,70 @@ int fp8_cute_free_checks() {
         !restricted_wide || restricted_wide->nonpersistent ||
         !full_sm || !full_sm->nonpersistent || full_sm->b_cache_policy != 3)
         throw std::runtime_error("FP8 CuteFree restricted/full-SM dispatch mismatch");
+
+    {
+        // The measured shape gate auto-selects the stable-win region and keeps Cutlass3
+        // for the fallback region; selection is fully heuristic-managed.
+        const auto auto_tile = [](int m, int n, int k, int num_sms, int physical_sms,
+                                  int bm, int bn, int wn, bool nonpersistent = true) {
+            auto cfg = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(
+                m, n, k, num_sms, physical_sms);
+            if (!cfg || cfg->block_m != bm || cfg->block_n != bn || cfg->warp_n != wn ||
+                cfg->nonpersistent != nonpersistent)
+                throw std::runtime_error("FP8 CuteFree default auto tile mismatch");
+        };
+        // Stable-win auto-hits, including the M=96/97 boundary and M > 128.
+        auto_tile(97, 4096, 1280, 39, 39, 128, 128, 32);
+        auto_tile(96, 4608, 5120, 39, 39, 96, 128, 32);
+        auto_tile(97, 4608, 5120, 39, 39, 128, 128, 32);
+        // BN=144 high-occupancy single waves (36/39 CTAs) across the M=96/97 boundary.
+        auto_tile(96, 5184, 5120, 39, 39, 96, 144, 48);
+        auto_tile(97, 5184, 5120, 39, 39, 128, 144, 48);
+        // BN=160 ladder across the M=96/97 boundary.
+        auto_tile(96, 5120, 5120, 39, 39, 96, 160, 32);
+        auto_tile(97, 5120, 5120, 39, 39, 128, 160, 32);
+        // SM utilization floor/ceiling acceptance.
+        auto_tile(128, 2560, 5120, 39, 39, 128, 128, 32);
+        auto_tile(128, 4992, 5120, 39, 39, 128, 128, 32);
+        auto_tile(128, 2560, 4096, 39, 39, 128, 128, 32);
+        auto_tile(129, 2560, 4096, 39, 39, 128, 160, 32);
+        auto_tile(192, 2560, 4096, 39, 39, 128, 160, 32);
+        auto_tile(320, 1024, 4096, 39, 39, 128, 128, 32);
+        auto_tile(384, 1280, 4096, 39, 39, 128, 128, 32);
+        auto_tile(512, 1024, 4096, 39, 39, 128, 128, 32);
+        // Four-M-tile wins: m%64!=0 or BM64 tiling does not single-wave-fit.
+        auto_tile(449, 640, 4096, 39, 39, 128, 128, 32);
+        auto_tile(408, 640, 2560, 39, 39, 128, 128, 32);
+        auto_tile(449, 768, 7168, 39, 39, 128, 128, 32);
+        auto_tile(448, 768, 4096, 39, 39, 128, 128, 32);
+        auto_tile(512, 640, 4096, 39, 39, 128, 128, 32);
+        // Fallback region stays on Cutlass3 by default (shallow K, narrow-N two-tile M,
+        // underfilled M extent, and wide-BN four-tile M).
+        if (deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 2560, 1536, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 5184, 512, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(72, 5184, 1024, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(129, 1280, 4096, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(256, 2048, 4096, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(320, 1280, 4096, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(512, 1280, 5120, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(512, 1024, 1024, 39, 39) ||
+            // BN144 low-occupancy single waves (20/39 CTAs) keep Cutlass3.
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(73, 2880, 2048, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(102, 2880, 2048, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(120, 2880, 2048, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(102, 2880, 4096, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(120, 2880, 4096, 39, 39) ||
+            // Four-M-tile m%64==0 with BM64/BN128 single-wave fit keeps 64x128x256.
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(448, 640, 4096, 39, 39) ||
+            // SM utilization floor/ceiling: underutilized or oversized waves keep Cutlass3.
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(128, 1280, 5120, 39, 39) ||
+            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(128, 6400, 5120, 39, 39))
+            throw std::runtime_error("FP8 CuteFree default auto accepted fallback-region shape");
+        // Restricted SM keeps persistent scheduling across BN=128/144/160.
+        auto_tile(97, 4608, 5120, 6, 39, 128, 128, 32, false);
+        auto_tile(97, 5184, 5120, 6, 39, 128, 144, 48, false);
+        auto_tile(97, 5120, 5120, 6, 39, 128, 160, 32, false);
+    }
     return count + 1;
 }
 
