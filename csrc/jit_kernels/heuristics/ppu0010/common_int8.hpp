@@ -12,6 +12,7 @@
 #include "gemm_int8_lut.hpp"
 #include "runtime_lut.hpp"
 #include "adaptive_tile_selector.hpp"
+#include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/common/types.cuh>
 using namespace deep_gemm;
 namespace deep_gemm_int8 {
@@ -100,6 +101,119 @@ int get_smem_occ(int block_m, int block_n, int block_k, int num_stages) {
     return ppu_capacity / smem_size;
 }
 
+// Stage ladder for a dense channelwise tile. Shared by the selected tile and
+// any K-tail candidate so both are priced at their own pipeline depth.
+inline std::vector<int> dense_stage_candidates(int k, int block_m, int block_n, int block_k) {
+    std::vector<int> stage_candidates;
+    const int max_stages = k / block_k;
+    for (int stages = 5; stages >= 2; --stages) {
+        if (stages <= max_stages)
+            stage_candidates.push_back(stages);
+    }
+    if (stage_candidates.empty() || (128 % block_n != 0 && 128 / gcd(128, block_n) <= 4))
+        stage_candidates = {3, 2};
+    if (block_m >= 128 && block_n >= 128)
+        stage_candidates = {4};
+    return stage_candidates;
+}
+
+// Warp tile for a dense CTA tile. The BM16 narrow-N pin also narrows BN, so the
+// effective BN is returned alongside the warp shape.
+inline std::tuple<int, int, int> dense_warp_shape(int block_m, int block_n, int n) {
+    int warp_m = block_m / 2;
+    int warp_n = block_n / 2;
+    if (block_m >= 128 && block_n == 256) {
+        warp_m = block_m / 4;
+        warp_n = block_n / 4;
+    } else if (block_m == 32 && block_n >= 64) {
+        warp_m = 32;
+        warp_n = block_n / 4;
+    } else if (block_n == 32 && n <= 128 && block_m >= 64) {
+        warp_m = block_m / 4;
+        warp_n = 32;
+    } else if ((block_m == 128 || block_m == 256 || block_m == 192) && block_n >= 32) {
+        warp_m = block_m / 4;
+        warp_n = (block_n != 32) ? block_n / 2 : block_n;
+    } else if (block_m == 16) {
+        warp_m = 16;
+        block_n = (n < 512) ? 64 : block_n;
+        warp_n = (block_n <= 128) ? block_n / 4 : block_n / 8;
+    } else if (block_n == 128 || block_n == 256) {
+        warp_m = (block_m != 32) ? block_m / 2 : block_m;
+        warp_n = block_n / 4;
+    }
+    return std::make_tuple(warp_m, warp_n, block_n);
+}
+
+// Pipeline depth and SMEM footprint picked from the ladder.
+inline std::pair<int, std::tuple<int, int, int>> dense_pick_stages(
+        int k, int block_m, int block_n, int block_k, const std::vector<int>& stage_candidates) {
+    const int ppu_capacity = 262144;
+    int best_num_stages = 0, best_occ = 0;
+    std::tuple<int, int, int> best_smem_config{};
+    for (int num_stages : stage_candidates) {
+        const auto smem_config = get_smem_config(num_stages, k, block_m, block_n, block_k, 1);
+        const int smem_size = std::get<0>(smem_config);
+        if (smem_size <= ppu_capacity) {
+            const int occ = ppu_capacity / smem_size;
+            best_smem_config = smem_config;
+            if (k < 512 || (block_m > 64 && block_n >= 64) && occ >= best_occ) {
+                // compute block use higher occ rather than large stage
+                best_num_stages = num_stages;
+                best_occ = occ;
+            } else {
+                best_num_stages = num_stages;
+                break;
+            }
+        }
+    }
+    return std::make_pair(best_num_stages, best_smem_config);
+}
+
+// Resident CTAs per CU for a dense channelwise tile: the shared occupancy model
+// combines the SMEM, thread and VREG limits, so a shallow pipeline or a small
+// tile is not forced to the two-CTA budget of a 128KB four-stage BK128 tile.
+inline int dense_resident_ctas(int block_m, int block_n, int block_k, int warp_m, int warp_n,
+                               int num_stages, int smem_bytes) {
+    const auto prop = device_runtime->get_prop();
+    // The dense channelwise kernel keeps 6 extra VREGs per warp for the
+    // scale-A/B cp.async addresses (kVregOverhead in int8_gemm.hpp). Count
+    // them here too so the host residency matches the device launch bounds.
+    return estimate_gemm_occupancy(
+        block_m, block_n, block_k, warp_m, warp_n, block_k, smem_bytes, 8, 8, 32,
+        prop->sharedMemPerMultiprocessor, prop->maxThreadsPerBlock,
+        prop->maxThreadsPerMultiProcessor / prop->warpSize,
+        prop->regsPerMultiprocessor / prop->warpSize, false, 6).occ;
+}
+
+inline int64_t dense_wave_count(int m, int n, int num_groups, int num_sms,
+                                int block_m, int block_n, int resident_ctas) {
+    const int64_t tiles = ceil_div<int64_t>(m, block_m) * ceil_div<int64_t>(n, block_n) * num_groups;
+    return ceil_div<int64_t>(tiles, static_cast<int64_t>(num_sms) * std::max(resident_ctas, 1));
+}
+
+struct DenseBK64Candidate {
+    int block_m, block_n, warp_m, warp_n, num_stages;
+    std::tuple<int, int, int> smem_config;
+    int64_t waves;
+};
+
+// Price a BK64 version of `block_m x block_n` with its own ladder, warp shape
+// and residency. Nullopt when the candidate cannot be staged or placed.
+inline std::optional<DenseBK64Candidate> dense_bk64_candidate(
+        int m, int n, int k, int num_groups, int num_sms, int block_m, int block_n) {
+    const auto [warp_m, warp_n, bn] = dense_warp_shape(block_m, block_n, n);
+    const auto [num_stages, smem_config] = dense_pick_stages(
+        k, block_m, bn, 64, dense_stage_candidates(k, block_m, block_n, 64));
+    if (num_stages == 0)
+        return std::nullopt;
+    const int resident = dense_resident_ctas(block_m, bn, 64, warp_m, warp_n,
+                                             num_stages, std::get<0>(smem_config));
+    if (resident <= 0)
+        return std::nullopt;
+    return DenseBK64Candidate{block_m, bn, warp_m, warp_n, num_stages, smem_config,
+                              dense_wave_count(m, n, num_groups, num_sms, block_m, bn, resident)};
+}
 
 std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>
 get_best_configs_dense_ppu1v5(int m, int n, int k, int num_groups, int num_sms) {
@@ -225,12 +339,6 @@ get_best_configs_dense_ppu1v5(int m, int n, int k, int num_groups, int num_sms) 
 
     assert(best_block_m != 0 && best_block_n != 0);
 
-    // Always pick the longest one
-    // NOTES: for double B scales, the best number of stages may be reduced
-    int best_num_stages = 0;
-    std::tuple<int, int, int> best_smem_config;
-    const int ppu_capacity = 262144;
-
     int block_k = 128;
     if (k <= 256) {
         block_k = 64;
@@ -239,24 +347,60 @@ get_best_configs_dense_ppu1v5(int m, int n, int k, int num_groups, int num_sms) 
         block_k = 256;
     }
 
-    std::vector<int> stage_candidates;
-    int max_stages = k / block_k;
-    if (5 <= max_stages)
-        stage_candidates.push_back(5);
-    if (4 <= max_stages)
-        stage_candidates.push_back(4);
-    if (3 <= max_stages)
-        stage_candidates.push_back(3);
-    if (2 <= max_stages)
-        stage_candidates.push_back(2);
+    const auto stage_candidates = dense_stage_candidates(k, best_block_m, best_block_n, block_k);
+    auto [warp_m, warp_n, warp_block_n] = dense_warp_shape(best_block_m, best_block_n, n);
+    best_block_n = warp_block_n;
+    // Always pick the longest one
+    // NOTES: for double B scales, the best number of stages may be reduced
+    auto [best_num_stages, best_smem_config] = dense_pick_stages(
+        k, best_block_m, best_block_n, block_k, stage_candidates);
+    assert(best_num_stages != 0);
 
-    // if not stage_candidates or (128 % best_block_n != 0 and 128 // gcd(128, best_block_n) <= 4):
-    if (stage_candidates.empty() || (128 % best_block_n != 0 && 128 / gcd(128, best_block_n) <= 4)) {
-        stage_candidates = {3, 2};
-    }
-
-    if (best_block_m >= 128 && best_block_n >= 128) {
-        stage_candidates = {4};
+    // A 64-aligned K that misses 128 alignment pays a padded BK128 tail on every
+    // CTA. Halving BK to 64 removes that tail but doubles the mainloop trip
+    // count, so it only pays when the smaller footprint buys enough residency to
+    // actually drop a wave. Residency is derived per config from its own stages
+    // and the SMEM/thread/VREG limits: a shallow pipeline or a small tile can
+    // already place more than two CTAs per CU at BK128, and a register-limited
+    // wide tile can place only one. The CTA tile is kept: quartering a 256x256
+    // tile halves operand reuse, and the measured cost of that grows with K
+    // depth and the M/N aspect ratio in ways no wave-count guard separated, so
+    // wide tiles never switch here.
+    //
+    // The branch is also bounded to short/medium K tails (k <= 1024). The tail
+    // BK64 removes is a fixed 64 elements, so its share of the padded K loop is
+    // 64 / (ceil(k/128)*128): at least 6.25% for k <= 960 but shrinking toward
+    // zero as K grows. Past that the doubled mainloop trip count outweighs the
+    // vanishing tail saving at extreme aspect ratios (paired A/B measured up to
+    // ~1.7% slower at deep K), so deep K keeps BK128 and never switches.
+    if (block_k == 128 && k % 128 != 0 && k % 64 == 0 && k <= 1024 &&
+        best_block_m <= 128 && best_block_n <= 128) {
+        const int base_resident = dense_resident_ctas(best_block_m, best_block_n, block_k, warp_m, warp_n,
+                                                      best_num_stages, std::get<0>(best_smem_config));
+        const int64_t base_waves = dense_wave_count(m, n, num_groups, num_sms,
+                                                   best_block_m, best_block_n, base_resident);
+        const auto candidate = dense_bk64_candidate(m, n, k, num_groups, num_sms, best_block_m, best_block_n);
+        // Halving the wave count keeps the doubled BK64 mainloop break-even:
+        // cand_waves * 2 BK64 trips cover the same K as base_waves BK128 trips,
+        // so a halving drop (2 -> 1, 4 -> 2) is a win on any tile. A partial drop
+        // (cand_waves * 2 > base_waves, e.g. 3 -> 2) leaves the mainloop strictly
+        // worse and only amortizes when the padded-K tail saving is large enough:
+        // a square 128x128 tile (operand-reuse intensity 64) wins on partial drops
+        // only for short tails (k <= 768, tail fraction >= ~8%); a partial 3 -> 2
+        // drop at k=832/960 measured up to ~1.4% slower. A narrow tile (intensity
+        // 42.7) needs the full halving even at short K: its partial 3 -> 2 drop at
+        // K=960 measured up to ~1.6% slower while its 2 -> 1 drop stayed a win.
+        const bool square_tile = best_block_m == 128 && best_block_n == 128;
+        if (candidate.has_value() && candidate->waves < base_waves &&
+            (candidate->waves * 2 <= base_waves || (square_tile && k <= 768))) {
+            best_block_m = candidate->block_m;
+            best_block_n = candidate->block_n;
+            block_k = 64;
+            warp_m = candidate->warp_m;
+            warp_n = candidate->warp_n;
+            best_num_stages = candidate->num_stages;
+            best_smem_config = candidate->smem_config;
+        }
     }
 
     // Recompute the minimal number of SMs required
@@ -270,50 +414,6 @@ get_best_configs_dense_ppu1v5(int m, int n, int k, int num_groups, int num_sms) 
     }
 
     assert(num_min_sms <= num_sms);
-
-    int warp_m = best_block_m / 2;
-    int warp_n = best_block_n / 2;
-
-    if (best_block_m >= 128 && best_block_n == 256) {
-        warp_m = best_block_m / 4;
-        warp_n = best_block_n / 4;
-    } else if (best_block_m == 32 && best_block_n >= 64) {
-        warp_m = 32;
-        warp_n = best_block_n / 4;
-    } else if (best_block_n == 32 && n <= 128 && best_block_m >= 64) {
-        warp_m = best_block_m / 4;
-        warp_n = 32;
-    } else if ((best_block_m == 128 || best_block_m == 256 || best_block_m == 192) && best_block_n >= 32) {
-        warp_m = best_block_m / 4;
-        warp_n = (best_block_n != 32) ? best_block_n / 2 : best_block_n;
-    } else if (best_block_m == 16) {
-        warp_m = 16;
-        best_block_n = (n < 512) ? 64 : best_block_n;
-        warp_n = (best_block_n <= 128) ? best_block_n / 4 : best_block_n / 8;
-    } else if (best_block_n == 128 || best_block_n == 256) {
-        warp_m = (best_block_m != 32) ? best_block_m / 2 : best_block_m;
-        warp_n = best_block_n / 4;
-    }
-
-    int best_occ = 0;
-    for (int num_stages : stage_candidates) {
-        const auto smem_config = get_smem_config(num_stages, k, best_block_m, best_block_n, block_k, 1);
-        const int smem_size = std::get<0>(smem_config);
-        if (smem_size <= ppu_capacity) {
-            const int occ = ppu_capacity / smem_size;
-            best_smem_config = smem_config;
-            if (k < 512 || (best_block_m > 64 && best_block_n >= 64) && occ >= best_occ) {
-                // compute block use higher occ rather than large stage
-                best_num_stages = num_stages;
-                best_occ = occ;
-            } else {
-                best_num_stages = num_stages;
-                break;
-            }
-        }
-    }
-
-    assert(best_num_stages != 0);
 
     return std::make_tuple(std::min(num_min_sms, num_sms), best_block_m, best_block_n, block_k, warp_m, warp_n,
                            best_num_stages, best_smem_config);

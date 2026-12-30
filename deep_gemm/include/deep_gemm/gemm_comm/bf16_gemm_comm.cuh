@@ -447,6 +447,14 @@ struct Bf16GemmCommMainloop : public Mainloop<Element, G2SAtomA, G2SAtomB, S2RAt
     Barrier::sync();
   }
 
+  static __device__ __forceinline__ void issue_weight(
+      Element* dst, Params const& p, int n, int k) {
+    if constexpr (S2RAtomB::kTrans)
+      G2SAtomB::load(dst, p.ptr_B, p.K, p.ldb, k, n);
+    else
+      G2SAtomB::load(dst, p.ptr_B, p.N, p.ldb, n, k);
+  }
+
   static __device__ __forceinline__ void issue_weight_prologue(
       char* smem, int warp_id, Params const& params, int n_offset) {
     static_assert(PrefetchedBStages <= STAGES);
@@ -456,8 +464,7 @@ struct Bf16GemmCommMainloop : public Mainloop<Element, G2SAtomA, G2SAtomB, S2RAt
         #pragma unroll
         for (int stage = 0; stage < PrefetchedBStages; ++stage) {
           if (stage * BLOCK_K < params.K)
-            G2SAtomB::load(smem_b + stage * BLOCK_N * BLOCK_K, params.ptr_B,
-                           params.N, params.ldb, n_offset, stage * BLOCK_K);
+            issue_weight(smem_b + stage * BLOCK_N * BLOCK_K, params, n_offset, stage * BLOCK_K);
         }
       }
       cutlass::arch::cp_async_fence();
@@ -469,11 +476,11 @@ struct Bf16GemmCommMainloop : public Mainloop<Element, G2SAtomA, G2SAtomB, S2RAt
     // B is independent of arriving A. Issue it before a readiness wait in
     // every K stage, rather than only in the initial weight prologue.
     if constexpr (Readiness::kEnabled)
-      if (load_b) G2SAtomB::load(b, params.ptr_B, params.N, params.ldb, n, k);
+      if (load_b) issue_weight(b, params, n, k);
     params.readiness.before_load(k);
     G2SAtomA::load(a, params.ptr_A, params.M, params.lda, m, k);
     if constexpr (!Readiness::kEnabled)
-      if (load_b) G2SAtomB::load(b, params.ptr_B, params.N, params.ldb, n, k);
+      if (load_b) issue_weight(b, params, n, k);
   }
 
   /// Issue stage-0 G2S for a single tile. Called by the kernel's overlap loop.
@@ -743,7 +750,8 @@ struct Bf16PacketStorage {
 template <int BM, int BN, int BK, int WM, int WN, int WK, int Stages,
           bool DenseS2Opt, bool InputOverlap, bool AlignedN, bool PackedStore,
           class GemmTypeTag, class ElementOutput = cutlass::bfloat16_t,
-          int BCachePolicy = 1, bool NonPersistent = false>
+          int BCachePolicy = 1, bool NonPersistent = false, bool WithC = false,
+          bool PrefetchCInPrologue = false, bool AMajorM = false, bool BMajorN = false>
 #else
 template <class ProblemShape_, class Mainloop_, class Epilogue_, class Scheduler_, bool Overlap = false>
 #endif
@@ -751,7 +759,9 @@ class Bf16GemmRS {
   public:
 #if __HGGC_ARCH__ == 150
     using Base = deep_gemm::BF16GemmCuteFreeKernel<BM, BN, BK, WM, WN, WK, Stages,
-        DenseS2Opt, InputOverlap, AlignedN, PackedStore, GemmTypeTag, ElementOutput, BCachePolicy, NonPersistent>;
+        DenseS2Opt, InputOverlap, AlignedN, PackedStore, GemmTypeTag, ElementOutput, BCachePolicy,
+        NonPersistent, WithC, PrefetchCInPrologue, AMajorM, BMajorN>;
+    static_assert(!WithC && !PrefetchCInPrologue && !AMajorM);
     static_assert(std::is_same_v<ElementOutput, cutlass::bfloat16_t>);
     static_assert(!NonPersistent || !InputOverlap);
     using Params = Bf16GemmRSParams;
@@ -837,7 +847,8 @@ class Bf16GemmRS {
         if constexpr (SendPipeline)
             sender.staging = reinterpret_cast<uint4*>(smem + Base::SharedStorageSize);
         typename Mainloop::Params ml{static_cast<const cutlass::bfloat16_t*>(params.ptr_A) + int64_t(InputRow) * K,
-                                     static_cast<const cutlass::bfloat16_t*>(params.ptr_B), Rows, N, K, K, K};
+                                     static_cast<const cutlass::bfloat16_t*>(params.ptr_B), Rows, N, K, K,
+                                     BMajorN ? N : K};
         const auto owner_input = [&](uint32_t tile) {
             auto input = ml;
             input.ptr_A += int64_t(tile / OwnerTiles) * LM * K;
@@ -1150,13 +1161,15 @@ template <class Native> struct AllGatherMath : Native {
 
 enum class AgGemmRows { All, Local, Remote, Sibling, RemotePairs };
 
-template <int M, int N, int K, int BM, int BN, int BK, int WM, int WN, int WK, int Stages, int World, int ChunkRows,
+template <bool BMajorN, int M, int N, int K, int BM, int BN, int BK, int WM, int WN, int WK, int Stages, int World, int ChunkRows,
           bool WaitData, int ScheduleN = N, int ColumnOffset = 0, typename BlockSync = mainloop::Bf16GemmCommBlockSync,
           bool DedicatedAiuProducer = false, AgGemmRows Rows = AgGemmRows::All, int PrefetchedBStages = 0, bool LocalFirst = false, bool DeferredRetire = false, bool VectorStore = false>
 struct Bf16AGGemm {
     using Tag = std::integral_constant<GemmType, GemmType::Normal>;
-    using Native = AllGatherMath<BF16GemmCuteFreeKernel<BM, BN, BK, WM, WN, WK, Stages, true, true, ScheduleN % BN == 0, true, Tag,
-                                          cutlass::bfloat16_t, (M <= BM ? 3 : 1)>>;
+    template <int TileM, int WarpM, int WarpN, int WarpK, int CachePolicy>
+    using MathKernel = BF16GemmCuteFreeKernel<TileM, BN, BK, WarpM, WarpN, WarpK, Stages,
+        true, true, ScheduleN % BN == 0, true, Tag, cutlass::bfloat16_t, CachePolicy, false, false, false, false, BMajorN>;
+    using Native = AllGatherMath<MathKernel<BM, WM, WN, WK, (M <= BM ? 3 : 1)>>;
     using Mainloop = mainloop::Bf16GemmCommMainloop<cutlass::bfloat16_t, typename Native::G2SAtomA, typename Native::G2SAtomB,
                                         typename Native::S2RAtomA, typename Native::S2RAtomB, typename Native::MmaAtom,
                                         BM, BN, BK, WM, WN, WK, Stages, true, true, BlockSync, DedicatedAiuProducer, PrefetchedBStages>;
@@ -1187,8 +1200,7 @@ struct Bf16AGGemm {
     static constexpr int TailBM = SmallFoldedTail ? RankTail.block_m : BM;
     static constexpr int TailWM = SmallFoldedTail ? 16 : WM;
     static constexpr int TailWN = SmallFoldedTail ? RankTail.warp_n : WN;
-    using TailNative = BF16GemmCuteFreeKernel<TailBM, BN, BK, TailWM, TailWN, BK, Stages,
-        true, true, ScheduleN % BN == 0, true, Tag, cutlass::bfloat16_t, 1>;
+    using TailNative = MathKernel<TailBM, TailWM, TailWN, BK, 1>;
     using TailMainloop = mainloop::Bf16GemmCommMainloop<cutlass::bfloat16_t,
         typename TailNative::G2SAtomA, typename TailNative::G2SAtomB,
         typename TailNative::S2RAtomA, typename TailNative::S2RAtomB, typename TailNative::MmaAtom,
@@ -1222,9 +1234,8 @@ struct Bf16AGGemm {
     };
     static constexpr LastTileLayout LastTile{};
     static constexpr int LastRow = M / BM * BM;
-    using LastNative = AllGatherMath<BF16GemmCuteFreeKernel<LastTile.block_m, BN, BK,
-        (LastTile.enabled ? 16 : WM), LastTile.warp_n, WK, Stages, true, true,
-        ScheduleN % BN == 0, true, Tag, cutlass::bfloat16_t, (M <= BM ? 3 : 1)>>;
+    using LastNative = AllGatherMath<MathKernel<LastTile.block_m, (LastTile.enabled ? 16 : WM),
+                                              LastTile.warp_n, WK, (M <= BM ? 3 : 1)>>;
     using LastMainloop = mainloop::Bf16GemmCommMainloop<cutlass::bfloat16_t,
         typename LastNative::G2SAtomA, typename LastNative::G2SAtomB,
         typename LastNative::S2RAtomA, typename LastNative::S2RAtomB, typename LastNative::MmaAtom,
@@ -1337,11 +1348,11 @@ struct Bf16AGGemm {
                                            N,
                                            K,
                                            K,
-                                           K};
+                                           BMajorN ? N : K};
             if constexpr (FoldRankTails) {
                 if (is_rank_tail(row))
                     ml = typename Mainloop::Params{gathered + row * K,
-                        static_cast<const Element *>(p.weight), World, N, K, LM * K, K};
+                        static_cast<const Element *>(p.weight), World, N, K, LM * K, BMajorN ? N : K};
             }
             if constexpr (SmallFoldedTail) {
                 if (is_rank_tail(row))
@@ -1499,7 +1510,7 @@ struct Bf16AGGemm {
 
 // The CE consumer follows one readiness-aware native GEMM schedule. All
 // geometry and publication decisions are made by the host resource planner.
-template <int M, int N, int K, int BM, int BN, int BK, int WM, int WN, int WK, int Stages, int World, int ChunkRows,
+template <bool BMajorN, int M, int N, int K, int BM, int BN, int BK, int WM, int WN, int WK, int Stages, int World, int ChunkRows,
           bool WaitData, bool LocalFirst = false, bool DeferredRetire = false, bool VectorStore = false, int Sms = 1>
 struct AgGemm {
     // Prefetch B while a complete M tile or narrow rank window waits on CE.
@@ -1507,7 +1518,7 @@ struct AgGemm {
         ? (Stages > 2 ? 2 : 1) : WaitData && DeferredRetire && N <= 2 * BN &&
         (M / World) / BM >= Stages && K / BK >= 4 * Stages
         ? (Stages < 2 ? Stages : 2) : 0;
-    using Ordinary = Bf16AGGemm<M, N, K, BM, BN, BK, WM, WN, WK, Stages, World, ChunkRows, WaitData,
+    using Ordinary = Bf16AGGemm<BMajorN, M, N, K, BM, BN, BK, WM, WN, WK, Stages, World, ChunkRows, WaitData,
         N, 0, mainloop::Bf16GemmCommBlockSync, false, AgGemmRows::All, WeightStages, LocalFirst, DeferredRetire, VectorStore>;
     using Params = typename Ordinary::Params;
     static constexpr int MaxThreadsPerBlock = Ordinary::MaxThreadsPerBlock;
@@ -1523,10 +1534,10 @@ struct AgGemm {
         if constexpr (!RankWave) {
             Ordinary{}(p, smem);
         } else if constexpr (Layout.split_owner) {
-            using Local = Bf16AGGemm<M, N, K, BM, Layout.owner_bn, BK, WM, Layout.owner_bn / 4,
+            using Local = Bf16AGGemm<BMajorN, M, N, K, BM, Layout.owner_bn, BK, WM, Layout.owner_bn / 4,
                 WK, Stages, World, ChunkRows, false, N, 0, mainloop::Bf16GemmCommBlockSync,
                 false, AgGemmRows::Local>;
-            using Remote = Bf16AGGemm<M, N, K, BM, BN, BK, WM, WN, WK, Stages, World, ChunkRows,
+            using Remote = Bf16AGGemm<BMajorN, M, N, K, BM, BN, BK, WM, WN, WK, Stages, World, ChunkRows,
                 true, N, 0, mainloop::Bf16GemmCommBlockSync, false, AgGemmRows::Remote,
                 0, false, DeferredRetire>;
             static_assert(Local::MaxThreadsPerBlock == MaxThreadsPerBlock);
@@ -1548,18 +1559,18 @@ struct AgGemm {
                 Remote{}(p, smem);
             }
         } else {
-            using Prefix = Bf16AGGemm<M, N, K, LM, PrefixBN, BK,
+            using Prefix = Bf16AGGemm<BMajorN, M, N, K, LM, PrefixBN, BK,
                 PrefixBN == 32 ? LM / 8 : LM / 4, PrefixBN == 32 ? 16 : PrefixBN / 4,
                 WK, Stages, World, ChunkRows, false, PrefixN, 0, mainloop::Bf16GemmCommBlockSync,
                 false, AgGemmRows::Local>;
-            using Tail = Bf16AGGemm<M, N, K, LM, TailBN, BK,
+            using Tail = Bf16AGGemm<BMajorN, M, N, K, LM, TailBN, BK,
                 TailBN == 32 ? LM / 8 : LM / 4, TailBN == 32 ? 16 : TailBN / 4,
                 WK, Stages, World, ChunkRows, false, N - PrefixN, PrefixN,
                 mainloop::Bf16GemmCommBlockSync, false, AgGemmRows::Local>;
-            using Pair = Bf16AGGemm<M, N, K, BM, PairBN, BK, WM, PairBN / 4, WK,
+            using Pair = Bf16AGGemm<BMajorN, M, N, K, BM, PairBN, BK, WM, PairBN / 4, WK,
                 Stages, World, ChunkRows, true, N, 0, mainloop::Bf16GemmCommBlockSync,
                 false, AgGemmRows::RemotePairs, 0, false, DeferredRetire>;
-            using Sibling = Bf16AGGemm<M, N, K, LM, SiblingBN, BK, LM / 4, SiblingBN / 4,
+            using Sibling = Bf16AGGemm<BMajorN, M, N, K, LM, SiblingBN, BK, LM / 4, SiblingBN / 4,
                 WK, Stages, World, ChunkRows, true, N, 0, mainloop::Bf16GemmCommBlockSync,
                 false, AgGemmRows::Sibling, 0, false, DeferredRetire>;
             static_assert(Prefix::MaxThreadsPerBlock == MaxThreadsPerBlock &&
@@ -1700,7 +1711,7 @@ struct ResidentTinyBf16Math {
     }
 };
 
-template <int M, int N, int K, int World, int BM, int BN, int WM, int WN, int Stages, int CopyCtas, int WeightStages,
+template <bool BMajorN, int M, int N, int K, int World, int BM, int BN, int WM, int WN, int Stages, int CopyCtas, int WeightStages,
           int CuBudget, int BlockK = 64, bool VectorStore = false, int PersistentGrid = 0,
           int WK = resident_bf16_warp_k((BM / WM) * (BN / WN), BlockK, WM, WN)>
 struct ResidentSerialAgGemm {
@@ -1714,7 +1725,7 @@ struct ResidentSerialAgGemm {
     static constexpr int Grid = PersistentGrid > 0 ? PersistentGrid : RowTiles * ColumnTiles * Parts;
     static_assert(PersistentGrid == 0 || !Tiny);
     using TinyMath = ResidentTinyBf16Math<M, N, K>;
-    using Math = Bf16AGGemm<M, N, K, BM, Tiny ? 16 : BN, Tiny ? 64 : BlockK, WM, WN,
+    using Math = Bf16AGGemm<BMajorN, M, N, K, BM, Tiny ? 16 : BN, Tiny ? 64 : BlockK, WM, WN,
                             Tiny ? 64 : WK, Stages, World, LM, false,
                             N, 0, mainloop::Bf16GemmCommBlockSync, false, AgGemmRows::All, WeightStages>;
     using Native = typename Math::Native;
@@ -1843,7 +1854,7 @@ struct ResidentSerialAgGemm {
         const int64_t phase = int64_t((iteration - 1) & 1u) * M * K;
 
         const auto gathered = reinterpret_cast<const E *>(peers[p.rank]) + phase;
-        const typename Mainloop::Params ml{gathered, static_cast<const E *>(p.weight), M, N, K, K, K};
+        const typename Mainloop::Params ml{gathered, static_cast<const E *>(p.weight), M, N, K, K, BMajorN ? N : K};
         const int index = int(blockIdx.x);
         const int row = RowTiles == 1 ? 0 : (index / ColumnTiles) * BM;
         const int col = (RowTiles == 1 && Parts == 1 ? index : index % ColumnTiles) * BN;

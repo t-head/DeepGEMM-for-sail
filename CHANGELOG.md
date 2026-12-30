@@ -11,6 +11,12 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 - Experimental [EP8 MXFP4 decode](docs/api/ep8_decode.md) on PPU0015
   shares expert computation across eight matching input packets.
 
+- **M890 BF16 sequence parallelism** adds
+  [`bf16_all_gather_gemm_nn`](docs/ALL_GATHER_GEMM.md#bf16-input) for row-parallel
+  input gradients and [`bf16_gemm_nn_reduce_scatter`](README.md#bf16-and-fp8-gemm--reducescatter)
+  for column-parallel input gradients. Both reuse the packed forward weights
+  and the corresponding NT workspace.
+
 - **M890 M-grouped BF16 GEMM** adds `m_grouped_bf16_gemm_nn_contiguous`
   for input gradients using the original forward weights, with optional BF16 accumulation.
 
@@ -63,6 +69,10 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   consecutive Q blocks. On 39 CUs the schedule now has 235 rows for up to
   four queries and 313 rows for larger inputs. Regenerate
   metadata and recapture graphs after upgrading.
+
+- BF16 AllGather + GEMM selects a compatible K tile for widths such as 320
+  and 448. Fused BF16 AllGather and ReduceScatter GEMMs respect lazy negative
+  inputs, reject lazy negative outputs and track eager output writes for autograd.
 
 - Dense BF16 GEMM respects lazy negative inputs, rejects lazy negative
   outputs and tracks writes to the output for PyTorch autograd.

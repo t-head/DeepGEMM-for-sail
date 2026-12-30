@@ -335,12 +335,17 @@ inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_wave_tile(
 }
 
 inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
-        int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c, bool limited, bool allow_wave = false) {
+        int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c, bool limited,
+        bool allow_wave = false, deep_gemm_adaptive::AdaptiveResult* initial_tile = nullptr) {
     const bool adaptive = allow_wave && layout.b_n_major && deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k);
     if (adaptive && !layout.a_m_major) {
-        if (auto tile = select_bf16_wave_tile(m, n, k, num_sms, false)) return *tile;
+        if (auto tile = select_bf16_wave_tile(m, n, k, num_sms, false)) {
+            if (initial_tile) *initial_tile = *tile;
+            return *tile;
+        }
     }
     auto tile = deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms, layout.a_m_major, layout.b_n_major);
+    if (initial_tile) *initial_tile = tile;
     // Apply the cap after the final tile selection, including NN equal-wave reselection.
     auto finalize = [&]() {
         const auto [ns, bm, bn, bk, wm, wn, wk, stages] = tile;

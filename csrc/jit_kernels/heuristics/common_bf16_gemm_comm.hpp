@@ -9,10 +9,28 @@
 namespace deep_gemm::gemm_comm {
 using Bf16GemmRSConfig = std::pair<GemmCommTileConfig, int>;
 
-inline bool can_pipeline_bf16_gemm_rs(const GemmCommTileConfig& config, int m, int n, int k, int world) {
+inline int get_bf16_gemm_rs_packet_capacity(const GemmCommTileConfig& config, int64_t capacity) {
+    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    const int output_threads = (bm / wm) * (bn / wn) * 32;
+    return std::min(wm * wn / 256, int((capacity - std::get<0>(smem)) / (output_threads * 16))) / 2 * 2;
+}
+
+// Each output packet outside shared memory holds four registers across the next K loop.
+inline int bf16_gemm_rs_sender_regs(const GemmCommTileConfig& config, int64_t capacity) {
+    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+    const int pending = wm * wn / 256 - get_bf16_gemm_rs_packet_capacity(config, capacity);
+    return wm * wn / 32 + (wm + wn) / 2 + 4 * pending;
+}
+
+inline bool can_pipeline_bf16_gemm_rs(const GemmCommTileConfig& config, int m, int n, int k, int world, bool b_n_major) {
     const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
     const int local_m = m / world;
     const bool native_owners = m % bm == 0 && local_m % wm == 0;
+    const int64_t tiles = int64_t(ceil_div(m, bm)) * ceil_div(n, bn);
+    // A short NN grid can send directly instead of shrinking the tile to hold pending packets.
+    if (b_n_major && !native_owners && tiles <= 2 * sms &&
+        bf16_gemm_rs_sender_regs(config, gemm_comm_smem_capacity()) > 256)
+        return false;
     // Preserve staged sends when rebasing keeps whole owner tiles, or
     // when the owner has enough full tiles to amortize crossing boundaries.
     const int owner_rows = local_m / bm;
@@ -23,20 +41,14 @@ inline bool can_pipeline_bf16_gemm_rs(const GemmCommTileConfig& config, int m, i
         int64_t(n) * k * sizeof(cutlass::bfloat16_t) > 4LL * at::cuda::getCurrentDeviceProperties()->l2CacheSize;
     const bool multiple_owner_tiles = partial_two_source_tail ||
         (world > 2 && (owner_rows >= 2 || can_align_owner_rows(m, world, bm)));
-    return world > 1 && local_m >= 16 && (native_owners || multiple_owner_tiles) &&
-           int64_t(ceil_div(m, bm)) * ceil_div(n, bn) > sms;
-}
-
-inline int get_bf16_gemm_rs_packet_capacity(const GemmCommTileConfig& config, int64_t capacity) {
-    const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
-    const int output_threads = (bm / wm) * (bn / wn) * 32;
-    return std::min(wm * wn / 256, int((capacity - std::get<0>(smem)) / (output_threads * 16))) / 2 * 2;
+    return world > 1 && local_m >= 16 && (native_owners || multiple_owner_tiles) && tiles > sms;
 }
 
 // A native warp rectangle has one reduce-scatter owner. Use subsequent
 // native work as the sender progress window.
-inline int get_bf16_gemm_rs_shared_packets(const GemmCommTileConfig& config, int m, int n, int k, int world) {
-    return can_pipeline_bf16_gemm_rs(config, m, n, k, world)
+inline int get_bf16_gemm_rs_shared_packets(const GemmCommTileConfig& config, int m, int n, int k, int world,
+                                           bool b_n_major) {
+    return can_pipeline_bf16_gemm_rs(config, m, n, k, world, b_n_major)
         ? get_bf16_gemm_rs_packet_capacity(config, gemm_comm_smem_capacity()) : 0;
 }
 
@@ -48,11 +60,16 @@ inline bool has_bf16_gemm_rs_owner_waves(const GemmCommTileConfig& config, int l
            int64_t(rows) * (n / bn) >= int64_t(input_stages) * sms;
 }
 
-inline void validate_bf16_gemm_rs_config(const GemmCommTileConfig &config, bool require_smem = true) {
+// Both layouts use K-major A. Only NN loads B in swizzled N planes.
+inline auto bf16_comm_n_filter(bool b_n_major) {
+    return b_n_major ? deep_gemm_adaptive::supports_bf16_swizzle : +[](int bn) { return bn % 16 == 0; };
+}
+
+inline void validate_bf16_gemm_rs_config(const GemmCommTileConfig &config, bool b_n_major, bool require_smem = true) {
     const auto &[sms, bm, bn, bk, wm, wn, stages, smem] = config;
     TORCH_CHECK(sms > 0 && sms <= get_num_sms() && bm > 0 && bn > 0 && wm > 0 && wn > 0 && bm % wm == 0 &&
                     bn % wn == 0 && wm % 16 == 0 && wn % 16 == 0 && (bk == 64 || bk == 128 || bk == 256 || bk == 512) &&
-                    stages >= 2,
+                    stages >= 2 && bf16_comm_n_filter(b_n_major)(bn),
                 "invalid BF16 GEMM/RS tile geometry");
     const int64_t threads = int64_t(bm / wm) * (bn / wn) * 32;
     const int64_t capacity = gemm_comm_smem_capacity();
@@ -64,15 +81,75 @@ inline void validate_bf16_gemm_rs_config(const GemmCommTileConfig &config, bool 
                 "invalid BF16 GEMM/RS resource budget");
 }
 
-inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, std::optional<GemmCommTileConfig> configs) {
+inline GemmCommTileConfig get_bf16_gemm_comm_tile(int m, int n, int k, bool b_n_major, int& warp_k,
+                                                 int owner_rows, bool fold_tail) {
+    const int sms = get_num_sms();
+    if (!b_n_major)
+        return deep_gemm_bf16_common::get_best_configs(m, n, k, 1, sms, GemmType::Normal, 256, nullptr, &warp_k);
+
+    deep_gemm_adaptive::AdaptiveResult initial;
+    const bool limited = sms < device_runtime->get_prop()->multiProcessorCount;
+    auto selected = deep_gemm_bf16_common::select_transposed_bf16_tile(
+        m, n, k, sms, {false, true}, false, limited, /*allow_wave=*/false, &initial);
+    // AG can fold one trailing row per rank.
+    const auto aligned = [&](const auto& tile) {
+        const int rows = std::get<1>(tile);
+        return owner_rows >= rows && (owner_rows % rows == 0 || (fold_tail && owner_rows % rows == 1));
+    };
+    auto& [ns, bm, bn, bk, wm, wn, wk, stages] = selected;
+    const bool crosses_owner = !aligned(selected) && aligned(initial);
+    const bool scatter = !fold_tail && owner_rows > 0 && owner_rows < m;
+    // Keep a full-M wave when the refined tile would need another wave for RS.
+    const bool keep_wave = scatter && m == std::get<1>(initial) && bm < m &&
+        ceil_div(n, std::get<2>(initial)) <= sms && int64_t(ceil_div(m, bm)) * ceil_div(n, bn) > sms;
+    // Keep a two-wave dense grid if alignment adds a wave and the weight is at least
+    // as large as the remote output sent and received by this rank.
+    const bool keep_two_waves = scatter && k >= 2LL * (m - owner_rows) &&
+        int64_t(ceil_div(m, bm)) * ceil_div(n, bn) <= 2 * sms &&
+        int64_t(ceil_div(m, std::get<1>(initial))) * ceil_div(n, std::get<2>(initial)) > 2 * sms;
+    // A rotated tile can preserve a single wave and keep each RS tile on one rank.
+    if (scatter && crosses_owner && owner_rows % bn == 0 && n % bm == 0 &&
+        deep_gemm_adaptive::supports_bf16_swizzle(bm) && int64_t(m / bn) * (n / bm) <= sms) {
+        std::swap(bm, bn);
+        std::swap(wm, wn);
+    } else if ((crosses_owner && !keep_two_waves) || keep_wave) {
+        selected = initial;
+    }
+    warp_k = wk;
+    return {ns, bm, bn, bk, wm, wn, stages, {}};
+}
+
+// Compare against the final communication grid. A smaller dense tile can
+// fill idle CUs, but it must not turn a single wave into two.
+inline void adapt_bf16_nn_comm_wave(GemmCommTileConfig& config, int& warp_k, int m, int n, int k, int ag_rows = 0) {
+    const int budget = get_num_sms();
+    if (!deep_gemm_bf16_common::is_full_m890p(budget) || !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
+        return;
+    const auto wave = deep_gemm_bf16_common::select_bf16_wave_tile(m, n, k, budget, false);
+    if (!wave) return;
+    const auto& [sms, bm, bn, bk, wm, wn, wk, stages] = *wave;
+    // AG must be able to start an entire tile from a single rank's rows.
+    if (ag_rows % bm) return;
+    const auto current = gemm_rs_tile_resources(config);
+    const GemmRSTileResources candidate{{bm, bn, bk, wm, wn, stages},
+        deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk)};
+    const int tiles = current.tiles(m, n), next = candidate.tiles(m, n);
+    // In a single wave, extra blocks must reduce the A+B input per K step.
+    const bool fill = tiles < next && next <= sms && bm + bn < current.tile.bm + current.tile.bn;
+    if (fill || candidate.waves(next, sms) < current.waves(tiles, std::get<0>(config))) {
+        config = candidate.config(sms);
+        warp_k = wk;
+    }
+}
+
+inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, std::optional<GemmCommTileConfig> configs,
+                                               bool b_n_major) {
     validate_gemm_rs_shape(m, n, k, world, false);
     const int budget = get_num_sms();
     int warp_k = 0;
-    auto config = configs ? *configs
-                          : deep_gemm_bf16_common::get_best_configs(m, n, k, 1, budget, GemmType::Normal, 256,
-                                                                    nullptr, &warp_k);
+    auto config = configs ? *configs : get_bf16_gemm_comm_tile(m, n, k, b_n_major, warp_k, world > 1 ? m / world : 0, false);
     auto &[sms, bm, bn, bk, wm, wn, stages, smem] = config;
-    validate_bf16_gemm_rs_config(config, false);
+    validate_bf16_gemm_rs_config(config, b_n_major, false);
     if (warp_k == 0)
         warp_k = bk;
     TORCH_CHECK(warp_k >= 64 && warp_k % 64 == 0 && bk % warp_k == 0, "invalid BF16 GEMM/RS config");
@@ -90,12 +167,13 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
     smem = current_size(stages);
     const auto finish = [&] {
         TORCH_CHECK(memory.fits(smem), "BF16 GEMM/RS shared-memory capacity exceeded");
-        validate_bf16_gemm_rs_config(config);
+        validate_bf16_gemm_rs_config(config, b_n_major);
         return Bf16GemmRSConfig{config, warp_k};
     };
     if (configs || world == 1 || !is_ppu1v5_device())
         return finish();
 
+    const auto supports_n = bf16_comm_n_filter(b_n_major);
     const int local_m = m / world, packet_rows = get_gemm_rs_packet_rows(local_m);
     const bool owner_tail = local_m >= 3 && local_m % packet_rows != 0;
     const bool compact_owner = !owner_tail && local_m <= packet_rows && m <= wm && bm == wm;
@@ -142,7 +220,17 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
         stages *= 2;
         smem = current_size(stages);
     }
-    if (can_pipeline_bf16_gemm_rs(config, m, n, k, world)) {
+    if (can_pipeline_bf16_gemm_rs(config, m, n, k, world, b_n_major)) {
+        // Trim an NN warp to a square only if its grid still covers whole rows and columns.
+        if (b_n_major && warp_k == bk && wm != wn) {
+            const int regs = bf16_gemm_rs_sender_regs(config, memory.capacity);
+            const int side = std::min(wm, wn), rows = (bm / wm) * side, cols = (bn / wn) * side;
+            if (regs > 256 && m % rows == 0 && local_m % side == 0 && n % cols == 0 && supports_n(cols)) {
+                const auto square = estimate({rows, cols, bk, side, side, stages}).config(sms);
+                if (get_bf16_gemm_rs_packet_capacity(square, memory.capacity) > 0)
+                    config = square;
+            }
+        }
         // Keep input depth for sustained streaming weights when owner
         // tiles cannot be isolated by rebasing.
         const bool full_owner_columns = local_m / bm > 2 * stages &&
@@ -164,7 +252,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
         // input box already balanced against its sender storage.
         const int64_t input_box = int64_t(bm + bn) * stages;
         // A grid below two rounds may add at most one sender-progress round.
-        adapt_gemm_rs_n_grid(config, m, n, 2 * sms, false, nullptr, 3 * sms);
+        adapt_gemm_rs_n_grid(config, m, n, 2 * sms, false, supports_n, 3 * sms);
         stages = int(input_box / (bm + bn));
         smem = current_size(stages);
     }
@@ -185,6 +273,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
                 continue;
             const int alignment = column_warp == 64 && !narrow_input ? 2 * column_warp : column_warp;
             const int columns = ceil_div(ceil_div(n, budget), alignment) * alignment;
+            if (!supports_n(columns)) continue;
             const int warps = rows / row_warp * (columns / column_warp);
             if (warps > (narrow_input ? 3 : 2) * deep_gemm_adaptive::WE_PER_CU ||
                     !deep_gemm_adaptive::tile_spill_ok(row_warp, column_warp, warps))
@@ -237,7 +326,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
             const int waves = gemm_rs_column_rounds(n, bn, sms);
             const int columns = ceil_div(n, budget * wn) * wn;
             const auto split = estimate({bm / 2, columns, bk, wm, wn, stages + 1});
-            if (waves == 2 && columns > bn && columns < waves * bn &&
+            if (waves == 2 && columns > bn && columns < waves * bn && supports_n(columns) &&
                     split.warps() <= gemm_rs_tile_resources(config).warps() && split.fits(memory))
                 config = split.config(budget);
         }
@@ -266,7 +355,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
                    cached_weights) {
             // Resident weights can sustain a second tile wave for communication.
             const int native_bn = bn;
-            adapt_gemm_rs_n_grid(config, m, n, 2 * sms, false);
+            adapt_gemm_rs_n_grid(config, m, n, 2 * sms, false, supports_n);
             if (bn != native_bn) {
                 stages = std::min(stages, 3);
                 sms = budget;
@@ -286,7 +375,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
         const int64_t cache_elements = l2 / (2 * sizeof(cutlass::bfloat16_t));
         if (world > 2 && bm / wm >= 4 && wm / 2 > 2 * 16 && 2 * tiles > budget && tiles <= budget &&
                 int64_t(n) * k < cache_elements &&
-                get_bf16_gemm_rs_shared_packets(split, m, n, k, world) > 0) {
+                get_bf16_gemm_rs_shared_packets(split, m, n, k, world, b_n_major) > 0) {
             config = split;
         } else {
             wm /= 2;
@@ -295,7 +384,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
     }
     if (wm == wn && wn % 64 == 0 && bm % (2 * wm) == 0) {
         const bool staged_sender = (local_m % (2 * wm) == 0 || can_align_owner_rows(m, world, bm)) &&
-            get_bf16_gemm_rs_shared_packets(config, m, n, k, world) > 0;
+            get_bf16_gemm_rs_shared_packets(config, m, n, k, world, b_n_major) > 0;
         const int64_t tiles = int64_t(ceil_div(m, bm)) * ceil_div(n, bn);
         const bool short_owner_tail = owner_tail && m > bm && warp_k == bk && stages == 4 &&
             tiles <= int64_t(sms) * stages && ceil_div(k, bk) <= 8 * stages &&
@@ -426,7 +515,8 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
             const int tiles = gemm_rs_tile_resources(config).tiles(m, n), next_tiles = candidate.tiles(m, n);
             const int64_t next_work = int64_t(next_tiles) * next_tile * next_tile * std::min(sms, tiles);
             const int64_t native_work = int64_t(tiles) * bm * bn * budget;
-            if (m % next_tile == 0 && tiles < budget && next_tiles <= 2 * budget && next_work < native_work && candidate.fits(memory))
+            if (supports_n(next_tile) && m % next_tile == 0 && tiles < budget && next_tiles <= 2 * budget &&
+                    next_work < native_work && candidate.fits(memory))
                 config = candidate.config(budget);
         }
         // A ragged owner with multiple row tiles can reduce column work on
@@ -443,7 +533,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
                     3 * deep_gemm_adaptive::WE_PER_CU / warps));
                 return ceil_div(rows * ceil_div(n, columns), sms * resident) * int64_t(columns);
             };
-            if (n % next_bn == 0 && std::get<0>(next_smem) <= capacity &&
+            if (supports_n(next_bn) && n % next_bn == 0 && std::get<0>(next_smem) <= capacity &&
                     work(next_bn, budget, std::get<0>(next_smem)) + (bn - next_bn) <= work(bn, sms, std::get<0>(smem)) &&
                     deep_gemm_adaptive::tile_spill_ok(wm, next_wn, warps)) {
                 config = {budget, bm, next_bn, bk, wm, next_wn, 3, next_smem};
@@ -455,7 +545,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
                 stages == 3 && input_tiles <= 4 * stages && wn >= wm &&
                 2 * ceil_div(n, bn) <= sms) {
             const int columns = bn / 2, warp_n = wn / 32 * 16, depth = stages + 1;
-            if (warp_n > 0 && columns % warp_n == 0 && n % columns == 0 &&
+            if (warp_n > 0 && supports_n(columns) && columns % warp_n == 0 && n % columns == 0 &&
                     2 * ceil_div(n, columns) <= 2 * budget) {
                 const auto narrow = estimate({bm, columns, bk, wm, warp_n, depth});
                 if (32 * narrow.warps() <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock && narrow.fits(memory))
@@ -481,7 +571,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
     }
     // A long row-owner grid reuses each weight tile across more rows.
     const int owner_rows = local_m / bm;
-    const bool partial_streaming = world == 2 && owner_tail && can_pipeline_bf16_gemm_rs(config, m, n, k, world);
+    const bool partial_streaming = world == 2 && owner_tail && can_pipeline_bf16_gemm_rs(config, m, n, k, world, b_n_major);
     const bool enough_streaming_rows = !cached_weights && m / bm >= sms;
     const bool enough_owner_work = partial_streaming ? owner_rows >= world * stages
                                                      : owner_rows >= sms || enough_streaming_rows;
@@ -494,7 +584,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
         // Keep staged sends on the smaller accumulator tile. The taller
         // tile can use its registers for GEMM when sends drain directly.
         if (taller.fits(memory) && (!partial_streaming ||
-                get_bf16_gemm_rs_shared_packets(candidate, m, n, k, world) == 0))
+                get_bf16_gemm_rs_shared_packets(candidate, m, n, k, world, b_n_major) == 0))
             config = candidate;
     }
     // A full short shard already fits in one column wave. Narrow the K
@@ -520,7 +610,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
             k / bk < 3 * stages && cached_weights) {
         constexpr int input_k = 64, depth = 3;
         const int columns = short_r8 ? deep_gemm_adaptive::WE_PER_CU * wn : n / (budget * wn) * wn;
-        if (columns > 0 && columns < bn && n % columns == 0 && k % input_k == 0 &&
+        if (columns > 0 && columns < bn && supports_n(columns) && n % columns == 0 && k % input_k == 0 &&
                 k / input_k >= 3 * depth) {
             const auto candidate = estimate({bm, columns, input_k, wm, wn, depth});
             if (candidate.waves(ceil_div(n, columns), budget) == 1) {
@@ -540,7 +630,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
             // Keep a complete owner in one bulk payload and each N tile
             // on a separate CU when the input is already short.
             const int packet_columns = ceil_div(ceil_div(n, sms), 32) * 32;
-            if (n % packet_columns == 0 && packet_columns % wn == 0 &&
+            if (supports_n(packet_columns) && n % packet_columns == 0 && packet_columns % wn == 0 &&
                     is_single_owner_packet(world, local_m, packet_columns))
                 columns = packet_columns;
         }
@@ -557,7 +647,7 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
             ceil_div(k, bk) <= 4 * stages && 2 * ceil_div(n, bn) <= sms) {
         const int row_warp = wm - 16, columns = bn / 2;
         const int rows = ceil_div(m, row_warp) * row_warp;
-        if (columns % wn == 0 && columns > 0 && ceil_div(n, columns) <= sms &&
+        if (columns % wn == 0 && columns > 0 && supports_n(columns) && ceil_div(n, columns) <= sms &&
                 int64_t(rows) * columns < int64_t(bm) * bn) {
             const auto compact = estimate({rows, columns, bk, row_warp, wn, stages});
             if (32 * compact.warps() <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock && compact.fits(memory))
@@ -586,6 +676,8 @@ inline Bf16GemmRSConfig get_bf16_gemm_rs_config(int m, int n, int k, int world, 
             }
         }
     }
+    if (b_n_major && !owner_tail)
+        adapt_bf16_nn_comm_wave(config, warp_k, m, n, k);
     return finish();
 }
 
@@ -599,14 +691,15 @@ struct Bf16GemmRSKernelConfig {
     bool split_owner_shards = false;
 };
 
-inline Bf16GemmRSKernelConfig get_bf16_gemm_rs_kernel_config(const Bf16GemmRSConfig& selected, int m, int n, int k, int world) {
+inline Bf16GemmRSKernelConfig get_bf16_gemm_rs_kernel_config(
+        const Bf16GemmRSConfig& selected, int m, int n, int k, int world, bool b_n_major) {
     const auto& [config, wk] = selected;
     const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
     const auto resources = gemm_rs_tile_resources(config);
     const int output_warps = resources.warps();
     auto launch = resources.launch_geometry(m, n);
     auto& [tiles, threads, total_smem] = launch;
-    const int shared_packets = get_bf16_gemm_rs_shared_packets(config, m, n, k, world);
+    const int shared_packets = get_bf16_gemm_rs_shared_packets(config, m, n, k, world, b_n_major);
     total_smem += shared_packets * threads * 16;
     threads *= bk / wk;
     const auto& hw = PpuHwParams::instance();
@@ -646,16 +739,17 @@ inline Bf16GemmRSKernelConfig get_bf16_gemm_rs_kernel_config(const Bf16GemmRSCon
             single_tile, split_owner_shards};
 }
 
-inline auto get_bf16_gemm_ag_native_config(int m, int n, int k, std::optional<GemmCommTileConfig> configs) {
+inline auto get_bf16_gemm_ag_native_config(int m, int n, int k, std::optional<GemmCommTileConfig> configs,
+                                           bool b_n_major, int owner_rows = 0) {
     TORCH_CHECK(is_ppu1v5_device(), "AllGather + BF16 GEMM requires PPU0015");
     TORCH_CHECK(m > 0 && n > 0 && n % 2 == 0 && k > 0 && k % 64 == 0, "requires positive M,N,K, even N and K%64=0");
     int wk = 0;
-    auto config = configs ? *configs
-                          : deep_gemm_bf16_common::get_best_configs(m, n, k, 1, get_num_sms(), GemmType::Normal, 256,
-                                                                    nullptr, &wk);
+    auto config = configs ? *configs : get_bf16_gemm_comm_tile(m, n, k, b_n_major, wk, owner_rows, true);
     auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
     if (!wk)
         wk = bk;
+    TORCH_CHECK(bf16_comm_n_filter(b_n_major)(bn) && deep_gemm_adaptive::supports_bf16_swizzle(bk),
+                "invalid BF16 AllGather tile for operand layout");
     TORCH_CHECK(sms > 0 && sms <= get_num_sms() && bm > 0 && bn > 0 && wm > 0 && wn > 0 && bm % wm == 0 &&
                     bn % wn == 0 && wm % 16 == 0 && wn % 16 == 0 && bk > 0 && bk % 32 == 0 && wk > 0 && wk % 32 == 0 &&
                     bk % wk == 0 && stages >= 2,
@@ -678,6 +772,7 @@ inline const char* bf16_ag_route_name(Bf16GemmAGRoute route) {
 
 struct Bf16GemmAGConfig {
     Bf16GemmAGTile selected;
+    bool b_n_major;
     std::optional<ResidentTile> resident;
     int block_k = 64, weight_stages = 0, chunk_rows = 128, warp_k = 0;
     Bf16GemmAGRoute route = Bf16GemmAGRoute::CopyEngine;
@@ -741,17 +836,20 @@ inline int bf16_ag_copy_actors(int rows, int k, int warps, int world, int source
 // follows the longest CU schedule, including local/remote column views and
 // output stores; no model or exact problem shape participates in selection.
 inline bool select_bf16_ag_ce_wave(GemmCommTileConfig& cfg, const GemmCommTileConfig& native, int wk,
-                                     int m, int n, int k, int world) {
+                                     int m, int n, int k, int world, bool b_n_major) {
     const int cus = get_num_sms(), capacity = gemm_comm_smem_capacity(), rows = m / world;
     const int initial_m = std::get<1>(cfg), bk = std::get<3>(cfg);
-    if (bk != wk || n < cus * 32) return false;
+    if (bk != wk) return false;
     const bool cached = int64_t(2) * n * k <= at::cuda::getCurrentDeviceProperties()->l2CacheSize;
     const int native_waves = ceil_div(ceil_div(m, std::get<1>(native)) *
                                      ceil_div(n, std::get<2>(native)), cus);
+    // A narrow NN grid can still overlap remote input with its second wave.
+    if (n < cus * 32 && !(b_n_major && native_waves == 2)) return false;
     std::tuple<double, int, int, int> best{std::numeric_limits<double>::infinity(), 0, 0, 0};
     bool vector = false;
     const auto consider = [&](const GemmCommTileConfig& candidate, bool native_tile) {
         const auto& [sms, tm, tn, tk, rm, rn, depth, smem] = candidate;
+        if (!bf16_comm_n_filter(b_n_major)(tn)) return;
         const int warps = (tm / rm) * (tn / rn);
         // Preserve the folded one-row tail, which shares a compute tile across
         // ranks. Other partial owners can stage locally when reduced GEMM work
@@ -927,9 +1025,9 @@ inline void adapt_bf16_ag_ce_geometry(Bf16GemmAGConfig& plan, int m, int n, int 
             bm = -best.second; wm = bm / 4; wn = bn / 4;
         }
     }
-    const bool vector = select_bf16_ag_ce_wave(cfg, previous, wk, m, n, k, world);
+    const bool vector = select_bf16_ag_ce_wave(cfg, previous, wk, m, n, k, world, plan.b_n_major);
     sms = std::min(cus, ceil_div(m, bm) * ceil_div(n, bn));
-    plan.selected = get_bf16_gemm_ag_native_config(m, n, k, cfg);
+    plan.selected = get_bf16_gemm_ag_native_config(m, n, k, cfg, plan.b_n_major);
     plan.selected.second = wk;
     plan.vector_store = vector;
     plan.chunk_rows = bf16_ag_ce_chunk_rows(rows, k, ceil_div(n, bn), cus);
@@ -941,9 +1039,9 @@ inline void adapt_bf16_ag_ce_geometry(Bf16GemmAGConfig& plan, int m, int n, int 
     if (rows <= bm || (ceil_div(n, bn) <= 2 && shard <= 2 * 1024 * 1024)) {
         plan.chunk_rows = rows;
     } else if (rows >= 128 && shard >= 512 * 1024 && tiles <= 2 * cus) {
-        // Compact consumers benefit from two balanced transfers, one per die.
-        // Long row grids retain byte-bounded streaming publication above.
-        plan.chunk_rows = ceil_div(rows, 2);
+        // Let both copy engines feed the first panel when narrow NN consumers have a successor.
+        const bool stream = plan.b_n_major && n < cus * 32 && tiles > cus && plan.chunk_rows < bm;
+        if (!stream) plan.chunk_rows = ceil_div(rows, 2);
     }
     // A balanced warp rectangle can avoid descriptor spills at an owner
     // boundary. Keep the communication window and the number of output warps.
@@ -965,7 +1063,7 @@ inline void adapt_bf16_ag_ce_geometry(Bf16GemmAGConfig& plan, int m, int n, int 
                 work(tm, tn) < 0.97 * work(bm, bn)) {
             bm = tm; bn = tn; wm = rm; wn = rn; stages = depth;
             sms = std::min(cus, ceil_div(m, bm) * ceil_div(n, bn));
-            plan.selected = get_bf16_gemm_ag_native_config(m, n, k, cfg);
+            plan.selected = get_bf16_gemm_ag_native_config(m, n, k, cfg, plan.b_n_major);
             plan.selected.second = wk;
         }
     }
@@ -1011,13 +1109,14 @@ inline void balance_bf16_ag_ce_waves(Bf16GemmAGConfig& plan, int m, int n, int k
             wm < 4 * wn || waves <= 1 || k / bk < 4 * stages) return;
     const int tm = 2 * gemm_comm_floor_power_of_two(bm - 1);
     const int tn = ceil_div(n, 16) * 16;
+    if (!bf16_comm_n_filter(plan.b_n_major)(tn)) return;
     const int rm = tm / 2, rn = tn / deep_gemm_adaptive::WE_PER_CU;
     const int depth = std::min(stages, int(gemm_comm_smem_capacity() / (2 * (tm + tn) * bk)));
     const int next_waves = ceil_div(ceil_div(m, tm) * ceil_div(n, tn), cus);
     if (rm > 128 || rm % 16 || rn % 16 || tn % rn || depth < 2 ||
             next_waves >= waves || next_waves * (tm + 2 * tn) >= waves * (bm + 2 * bn)) return;
     plan.selected = get_bf16_gemm_ag_native_config(m, n, k,
-        GemmCommTileConfig{cus, tm, tn, bk, rm, rn, depth, {}});
+        GemmCommTileConfig{cus, tm, tn, bk, rm, rn, depth, {}}, plan.b_n_major);
 }
 
 inline void select_bf16_ag_ce(Bf16GemmAGConfig& plan, int m, int n, int k, int world) {
@@ -1054,7 +1153,8 @@ inline void select_bf16_ag_resident(Bf16GemmAGConfig& plan, int m, int n, int k,
     const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = cfg;
     const Bf16AgWaveLayout layout(m, n, k, world, sms, bm, bn, bk, wm, wn, wk, stages, plan.vector_store);
     if (layout.paired && world - 1 > stages) return;
-    if (m <= 16 && k % 128 == 0) {
+    // The tiny kernel stages contiguous K rows of B directly.
+    if (!plan.b_n_major && m <= 16 && k % 128 == 0) {
         const int tile = tiny_bf16_rows(m), parts = tiny_bf16_parts(m);
         const int count = ceil_div(n, tile) * parts, spare = cus - count;
         if (n % tile == 0 && tiny_bf16_counters_fit(m, n) &&
@@ -1076,6 +1176,10 @@ inline void select_bf16_ag_resident(Bf16GemmAGConfig& plan, int m, int n, int k,
     for (int quantum : {16, 32, 64, 128})
         for (int split : {1, 2, 4, world, 2 * world})
             row_tiles.push_back(ceil_div(ceil_div(m, split), quantum) * quantum);
+    // Include the smallest NN row tile that fits the current column grid into one wave.
+    const int row_slots = cus / ceil_div(n, bn);
+    if (plan.b_n_major && row_slots)
+        row_tiles.push_back(align(ceil_div(m, row_slots), 16));
     std::sort(row_tiles.begin(), row_tiles.end());
     row_tiles.erase(std::unique(row_tiles.begin(), row_tiles.end()), row_tiles.end());
     std::tuple<double, int, int, int> best{std::numeric_limits<double>::infinity(), 0, 0, 0};
@@ -1154,6 +1258,7 @@ inline void select_bf16_ag_resident(Bf16GemmAGConfig& plan, int m, int n, int k,
         std::sort(widths.begin(), widths.end());
         widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
         for (int tn : widths) {
+            if (!bf16_comm_n_filter(plan.b_n_major)(tn)) continue;
             if (tn > 384 || (!can_iterate && n > cus * tn) || (narrow && n % tn)) continue;
             const int count = row_count * ceil_div(n, tn);
             if (count > max_tiles) continue;
@@ -1170,7 +1275,7 @@ inline void select_bf16_ag_resident(Bf16GemmAGConfig& plan, int m, int n, int k,
     auto& [tm, tn, resident_wm, resident_wn, depth, copies] = *plan.resident;
     const int output_warps = (tm / resident_wm) * (tn / resident_wn);
     // Merge short BK64 stages without changing storage or introducing a K reduction.
-    if (plan.block_k == 64 && plan.warp_k == 64 && depth >= 4 && depth % 2 == 0 &&
+    if (plan.block_k == 64 && plan.warp_k == 64 && k % 128 == 0 && depth >= 4 && depth % 2 == 0 &&
             k <= 2 * depth * plan.block_k && output_warps >= 4) {
         plan.block_k = plan.warp_k = 128;
         depth /= 2;
@@ -1201,13 +1306,13 @@ inline void select_bf16_ag_resident(Bf16GemmAGConfig& plan, int m, int n, int k,
 // Explicit tiles use CE directly. Automatic selection starts from one native
 // query, then chooses a single transport and schedule before compilation.
 inline Bf16GemmAGConfig select_bf16_gemm_ag_config(int m, int n, int k, int world,
-                                                   const Bf16GemmAGTile& native, bool ce_available) {
-    Bf16GemmAGConfig plan{native};
+                                                   const Bf16GemmAGTile& native, bool ce_available, bool b_n_major) {
+    Bf16GemmAGConfig plan{native, b_n_major};
     const int rows = m / world, cus = get_num_sms();
     const int64_t cache = at::cuda::getCurrentDeviceProperties()->l2CacheSize;
     const int64_t activation_bytes = int64_t(m) * k * 2;
     const bool phase_fits = activation_bytes <= cache - int64_t(n) * k * 2;
-    if (ce_available && !phase_fits && prefer_bf16_ag_weight_exchange(rows, n, k, world, cus)) {
+    if (!b_n_major && ce_available && !phase_fits && prefer_bf16_ag_weight_exchange(rows, n, k, world, cus)) {
         plan.route = Bf16GemmAGRoute::WeightExchange;
         return plan;
     }
@@ -1219,6 +1324,8 @@ inline Bf16GemmAGConfig select_bf16_gemm_ag_config(int m, int n, int k, int worl
         (k >= 512 && activation_bytes <= cache && (n > cus * 16 || phase_fits));
     if (bounded_shard && (bounded_grid || !ce_available))
         select_bf16_ag_resident(plan, m, n, k, world);
+    if (b_n_major && plan.route == Bf16GemmAGRoute::CopyEngine)
+        adapt_bf16_nn_comm_wave(plan.selected.first, plan.selected.second, m, n, k, rows);
     return plan;
 }
 
