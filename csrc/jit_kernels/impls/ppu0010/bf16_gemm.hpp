@@ -453,6 +453,7 @@ public:
         bool two_atom_tail = false;
         int extra_tail_atoms = 0;  // 1 retains the legacy three-atom key, 2 selects four.
         bool last_warp_single_atom = false;
+        bool half_row = false;
     };
 
     struct GemmArguments {
@@ -518,15 +519,20 @@ public:
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, use_packed_store, info.kernel_name, info.overlap_prologue,
                                info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major,
-                               info.warp_column_store, info.two_atom_tail, info.extra_tail_atoms, info.last_warp_single_atom);
+                               info.warp_column_store, info.two_atom_tail, info.extra_tail_atoms, info.last_warp_single_atom, info.half_row);
         if constexpr (WithC)
             return std::tuple_cat(key, std::make_tuple(info.prefetch_c_in_prologue));
         else
             return key;
     }
 
+    // LaunchRuntime caches the include hash per specialization. Both row
+    // heights must use the same header regardless of the first launch.
     static std::string generate_impl(const Args& args,
-                                     const char* header = kRowBias ? "deep_gemm/impls/bf16_bias_pipeline.cuh" : "deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh",
+                                     const char* header = kRowBias ? "deep_gemm/impls/bf16_bias_pipeline.cuh" :
+                                         Variant == Bf16GemmVariant::kDefault && !WithC && std::is_same_v<ElementOutput, cutlass::bfloat16_t>
+                                             ? "deep_gemm/impls/bf16_half_row.cuh"
+                                             : "deep_gemm/impls/ppu0015_bf16_gemm_cute_free.cuh",
                                      const char* kernel = kRowBias ? "BF16RowBias" : "BF16GemmCuteFreeKernel") {
         const auto& info = args.launch_info;
         const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
@@ -542,7 +548,7 @@ namespace deep_gemm {{
 
 using GemmTypeTag = cutlass::platform::integral_constant<GemmType, GemmType::{0}>;
 
-using Kernel = {17}<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}{18}>;
+using Kernel = {22}{17}<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}{18}>{23};
 
 }} // namespace deep_gemm
 
@@ -576,7 +582,8 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
                                            info.layout.a_m_major, info.layout.b_n_major),
             kRowBias ? ", const deep_gemm::Kernel::ElementOutput* bias" : "",
             kRowBias ? ", bias" : "",
-            kSplitKPartial ? bf16_bias::kPartialOffsets : "");
+            kSplitKPartial ? bf16_bias::kPartialOffsets : "",
+            info.half_row ? "Bf16HalfRow<" : "", info.half_row ? ">" : "");
     }
 
 };
@@ -1779,6 +1786,19 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             tiles_n <= 2 * blocks_per_wave)
             overlap_on = true;
 
+        // A final unpaired tile row can use half the MMA height if it
+        // determines the wave count. Keep the preceding swizzle unchanged.
+        const bool half_row = Variant == Bf16GemmVariant::kDefault && !WithC && !CuteRuntime::kRowBias &&
+            std::is_same_v<ElementOutput, cutlass::bfloat16_t> && use_memory_policies &&
+            !limited && !overlap_on && !nonpersistent && layout.nt() && ppu1v5 &&
+            block_m == 256 && block_n == 256 && block_k == 64 && num_stages == 4 &&
+            warp_m == 64 && warp_n == 64 && warp_k == block_k &&
+            k > 8192 && k % 256 == 0 && m >= 4096 && m % 512 > 0 && m % 512 <= 128 &&
+            blocks_per_wave > 0 && n % 256 == 0 && tiles_n <= blocks_per_wave && blocks_per_wave == num_sms &&
+            (num_tiles - 1) % blocks_per_wave < tiles_n && memory_policy.b_cache_policy == 1 &&
+            reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
+            std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;
+
         // Step 3: build the kernel name for the matching variant (explicit '='
         // assignment avoids _ovlp_ovlp on re-entry) and compile ONLY that one
         // kernel. Single compilation, single launch.
@@ -1788,7 +1808,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
-                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout, warp_column_store, two_atom_tail, extra_tail_atoms, last_warp_single_atom},
+                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout, warp_column_store, two_atom_tail, extra_tail_atoms, last_warp_single_atom, half_row},
             .launch_args = {grid, block_cute_free, smem_cute_free},
             .kernel_params = params,
         };
