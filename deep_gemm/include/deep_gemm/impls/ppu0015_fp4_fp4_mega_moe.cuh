@@ -15,6 +15,7 @@
 #include <cutlass/gemm/config/gemm_configs.hpp>
 #include <cutlass/gemm/config/gemm_operands.hpp>
 #include <deep_gemm/mma/ppu0015_fp4_mma.cuh>
+#include <deep_gemm/mma/ppu0015_fp4_mma_overlap_prologue.cuh>
 #include <deep_gemm/epilogue/ppu0015_fp4_epilogue_silu_and_mul_post_quant.cuh>
 #include <deep_gemm/epilogue/ppu0010_mega_moe_l2_epilogue.cuh>
 #include <deep_gemm/impls/ppu0015_fp4_mega_moe_dispatch.cuh>
@@ -38,8 +39,10 @@ struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
-    static_assert(!WarpPipeline || (!kIsLinear1 && BM == 128 && BN == 256 &&
-                  BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N % BN == 0),
+    static constexpr bool kOverlapL2 = WarpPipeline && N == 5120 && K == 1152;
+    static_assert(!WarpPipeline || (!kIsLinear1 && BN == 256 && WN == 64 && N % BN == 0 &&
+                  ((kOverlapL2 && BM == 64 && BK == 64 && WM == 32 && Stages == 4) ||
+                   (BM == 128 && BK == 128 && WM == 64 && Stages == 3))),
                   "unsupported scatter warp pipeline geometry");
     using WarpOnM = Int<BM / WM>;
     using WarpOnN = Int<BN / WN>;
@@ -107,6 +110,8 @@ struct MegaMoEMxfp4Kernel {
     template <int Rows>
     using ScaleOperand = std::conditional_t<kUseLinearScales, LinearScale<Rows>, PanelScale<Rows>>;
     using Mainloop = MainloopFor<ScaleOperand<BM>, ScaleOperand<BN>>;
+    using OverlapMainloop = cutlass::gemm::collective::CollectiveMmaScaleFp4OverlapPrologue<Mainloop>;
+    static_assert(!kOverlapL2 || math::ceil_div(K, BK) > Stages);
 
     static constexpr bool kPrefetchL1 = DG_MEGAMOE_L1_PREFETCH_ONE;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
@@ -140,7 +145,8 @@ struct MegaMoEMxfp4Kernel {
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
         Ranks, WideScatterOffset, WarpPipeline, 0, epilogue::kTokenPanelMask<N>,
-        kPrefetchStages ? kSlabB - kSlabA : 0, kEarlyRoute, TopK, kDirectScatter>;
+        kPrefetchStages ? kSlabB - kSlabA : 0, kEarlyRoute, TopK, kDirectScatter,
+        kOverlapL2 ? (BM == 64 ? 2 : 4) : 3>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
@@ -218,7 +224,7 @@ struct MegaMoEMxfp4Kernel {
             const int tid = threadIdx.x;
             uint32_t sequence = 0, m_block, n_block;
 
-            typename Mainloop::PipelineState pipeline{};
+            typename std::conditional_t<kOverlapL2, OverlapMainloop, Mainloop>::PipelineState pipeline{};
             bool more = true;
             // Both tickets must survive the next prologue, outside operand storage.
             __shared__ uint32_t tickets[2];
@@ -345,10 +351,13 @@ struct MegaMoEMxfp4Kernel {
                 if constexpr (kPrefetchL1) {
                     if (more) prefetch_l1(-1);
                     pipeline.preloaded_stages = 1;
+                } else if constexpr (kOverlapL2) {
+                    // Only the producer looks ahead; the consumer walks the same queue independently.
+                    more = scheduler.fetch_next_work(m_block, n_block);
                 }
                 #pragma clang loop licm(disable)
                 while (true) {
-                    if constexpr (kPrefetchL1 || kPrefetchStages > 0) {
+                    if constexpr (kPrefetchL1 || kPrefetchStages > 0 || kOverlapL2) {
                         if (!more) break;
                     } else if constexpr (kIsLinear1) {
                         if (!scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
@@ -370,43 +379,57 @@ struct MegaMoEMxfp4Kernel {
                     }
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
-                    auto residue = Mainloop::template compute_tile<0, kPrefetchL1 ? KTilesPerFlag : 0>(
-                        tile, shape, coord, accum, tid, smem_buf, pipeline);
-                    auto output = epilogue_params;
-                    if constexpr (kIsLinear1) {
-                        output.ptr_D += scheduler.curr_offset_c();
-                        output.ptr_SFD += scheduler.curr_offset_c_scales();
-                        if constexpr (kPrefetchL1) {
-                            // The current coordinates and output offsets are already captured.
-                            const int previous_expert = scheduler.problem_index();
-                            more = next_l1();
-                            if (more) prefetch_l1(previous_expert);
-                        }
-                    }
-                    Epilogue epilogue{output, shared.epilogue};
-                    if constexpr (kIsLinear1) {
-                        epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
-                    } else if constexpr (WarpPipeline) {
-                        epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
+                    if constexpr (kOverlapL2) {
+                        more = scheduler.fetch_next_work(m_block, n_block);
+                        auto next_tile = [&]() __attribute__((always_inline)) {
+                            if (!more) return make_tuple(tile, shape, coord);
+                            const uint32_t rows = scheduler.curr_problem_m();
+                            return make_tuple(make_tile(rows), ProblemShape{rows, n, k, 1},
+                                              make_coord(m_block, n_block, _, 0));
+                        };
+                        OverlapMainloop::compute_tile(
+                            tile, shape, coord, accum, tid, smem_buf, &pipeline, next_tile, more);
+                        Epilogue epilogue{epilogue_params, shared.epilogue};
+                        epilogue.produce(TileShape{}, get<0>(coord), accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
-                        const uint32_t expert = scheduler.problem_index();
-                        const uint32_t offset = scheduler.curr_offset_m();
-                        if constexpr (kPrefetchStages > 0) {
-                            more = scheduler.fetch_next_work(m_block, n_block);
-                            if (more) {
-                                const uint32_t rows = scheduler.curr_problem_m();
-                                tile.problem_shape = {rows, n, k};
-                                tile.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
-                                tile.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
-                                tile.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
-                                tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
-                                Mainloop::template compute_tile<kPrefetchStages>(tile, ProblemShape{rows, n, k, 1},
-                                    make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
-                                pipeline.preloaded_stages = kPrefetchStages;
+                        auto residue = Mainloop::template compute_tile<0, kPrefetchL1 ? KTilesPerFlag : 0>(
+                            tile, shape, coord, accum, tid, smem_buf, pipeline);
+                        auto output = epilogue_params;
+                        if constexpr (kIsLinear1) {
+                            output.ptr_D += scheduler.curr_offset_c();
+                            output.ptr_SFD += scheduler.curr_offset_c_scales();
+                            if constexpr (kPrefetchL1) {
+                                // The current coordinates and output offsets are already captured.
+                                const int previous_expert = scheduler.problem_index();
+                                more = next_l1();
+                                if (more) prefetch_l1(previous_expert);
                             }
                         }
-                        epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
-                            expert, offset, *scatter_buffer, route);
+                        Epilogue epilogue{output, shared.epilogue};
+                        if constexpr (kIsLinear1) {
+                            epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+                        } else if constexpr (WarpPipeline) {
+                            epilogue.produce(TileShape{}, get<0>(coord), accum, tiled_mma, tid, epilogue_smem, m, sequence);
+                        } else {
+                            const uint32_t expert = scheduler.problem_index();
+                            const uint32_t offset = scheduler.curr_offset_m();
+                            if constexpr (kPrefetchStages > 0) {
+                                more = scheduler.fetch_next_work(m_block, n_block);
+                                if (more) {
+                                    const uint32_t rows = scheduler.curr_problem_m();
+                                    tile.problem_shape = {rows, n, k};
+                                    tile.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
+                                    tile.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
+                                    tile.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
+                                    tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
+                                    Mainloop::template compute_tile<kPrefetchStages>(tile, ProblemShape{rows, n, k, 1},
+                                        make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
+                                    pipeline.preloaded_stages = kPrefetchStages;
+                                }
+                            }
+                            epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
+                                expert, offset, *scatter_buffer, route);
+                        }
                     }
                 }
 

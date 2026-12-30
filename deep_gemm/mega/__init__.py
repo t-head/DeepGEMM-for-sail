@@ -15,12 +15,27 @@ from ..utils.math import align, ceil_div
 
 __all__ = [
     "SymmBuffer", "get_symm_buffer_for_mega_moe", "transform_weights_for_mega_moe",
-    "fp4_fp4_mega_moe", "mega_moe_pre_dispatch",
+    "fp4_fp4_mega_moe", "mega_moe_pre_dispatch", "set_mega_moe_phase_config",
     "transform_weights_for_fp8_mega_moe", "transform_weights_for_w4a16_mega_moe",
     "fp8_fp8_mega_moe", "bf16_fp4_mega_moe",
     "transform_weights_for_w4a8_mega_moe", "fp8_fp4_mega_moe",
     "int8_int8_mega_moe",
 ]
+
+def set_mega_moe_phase_config(phase: int = 0, l2_sms: int = 0) -> None:
+    """Select a W4A4 launch phase for this thread. Zero restores the full path.
+
+    After pre-dispatch, all EP ranks must enqueue 7 (L1), 8 (scatter and
+    sync), then 4 (reduce) with matching arguments on the same workspace.
+    Only phase 8 takes a positive l2_sms: it scales the occupancy-based CTA
+    grid, not a reservation of physical CUs. Phases 7 and 4 ignore set_num_sms().
+    Keep buffers alive and order streams through reduction before reading y.
+
+    Restore phase 0 in finally. This does not reset workspace generation or
+    readiness tags. After interruption, finish the sequence on all ranks or
+    quiesce outstanding work and collectively recreate the workspace.
+    """
+    _C.set_mega_moe_phase_config(phase=phase, l2_sms=l2_sms)
 
 def _normalize_activation(activation: str) -> str:
     if activation not in ('swiglu', 'swiglu_step', 'situ', 'swiglu_oai'):
