@@ -191,7 +191,7 @@ template <uint32_t SHAPE_N_, uint32_t SHAPE_K_,
           MegaMoEPhaseKind Stage, uint32_t kNumRanks_,
           uint32_t kNumCopyBlocks_ = 0, uint32_t kKTilesPerFlag_ = 0,
           uint32_t kNumTopK_ = 1,
-          uint32_t kGroupSpan = 2>
+          uint32_t kGroupSpan = 2, bool kDirectWaves = false>
 struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
     static constexpr uint32_t SHAPE_N = SHAPE_N_;
     static constexpr uint32_t SHAPE_K = SHAPE_K_;
@@ -253,6 +253,25 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
         }
     }
 
+    // Compute CTAs take a dense prefix of whole waves. Copy CTAs can
+    // immediately steal from the remaining work when their copies finish.
+    CUTLASS_DEVICE uint32_t direct_waves() const {
+        if constexpr (kDirectWaves) return num_blocks / gridDim.x;
+        return 0;
+    }
+
+    CUTLASS_DEVICE bool has_direct_work() const {
+        return blockIdx.x >= kNumCopyBlocks && uint32_t(current_iter) < direct_waves();
+    }
+
+    CUTLASS_DEVICE uint32_t next_direct_work() {
+        return current_iter++ * (gridDim.x - kNumCopyBlocks) + blockIdx.x - kNumCopyBlocks;
+    }
+
+    CUTLASS_DEVICE uint32_t queued_work(uint32_t ticket) const {
+        return direct_waves() * (gridDim.x - kNumCopyBlocks) + ticket;
+    }
+
     CUTLASS_DEVICE void get_swizzled_block_idx(
         const uint32_t num_m_blocks, int block_idx,
         uint32_t& m_block_idx, uint32_t& n_block_idx) {
@@ -266,12 +285,16 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
         if constexpr (kIsFusedDispatch && kNumCopyBlocks > 0) {
             // Finish the previous tile before reusing GEMM shared storage for a ticket.
             __syncthreads();
-            const MegaMoEWorkQueue queue{
-                reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
-            queue.claim(threadIdx.x);
-            __syncthreads();
-            next_block_idx = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
-            __syncthreads();
+            if (has_direct_work()) {
+                next_block_idx = next_direct_work();
+            } else {
+                const MegaMoEWorkQueue queue{
+                    reinterpret_cast<uint32_t*>(params.copy_grouped_layout + 1), ticket_storage};
+                queue.claim(threadIdx.x);
+                __syncthreads();
+                next_block_idx = queued_work(*reinterpret_cast<volatile uint32_t*>(ticket_storage));
+                __syncthreads();
+            }
         } else {
             next_block_idx = current_iter++ * gridDim.x + blockIdx.x;
         }

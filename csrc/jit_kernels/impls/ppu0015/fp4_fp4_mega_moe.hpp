@@ -54,7 +54,7 @@ public:
         int copy_blocks = 0, k_tiles_per_flag = 0, topk = 1;
         bool apply_clamp = false, wide_offsets = false, warp_pipeline = false;
         bool has_linear_beta = true;
-        bool fast_math = true;
+        bool fast_math = true, direct_waves = false;
         Stage1RoutePolicy routes = Stage1RoutePolicy::PerToken;
     };
 
@@ -74,13 +74,14 @@ public:
         int tokens = 0, topk = 0;
         bool split_sync = false;
         bool register_quant = false;
+        int long_run_block_m = 0;
     };
 
     static bool configure_register_quant(Args& a) {
         if constexpr (!kIsLinear1)
             return false;
         auto& info = a.launch_info;
-        if (a.split_sync || a.replica_weights.weights)
+        if (a.split_sync || (a.replica_weights.weights && !info.direct_waves))
             return false;
 
         // One warp owns 64 gate/up columns. Two MXFP4 groups share a scale word.
@@ -97,7 +98,8 @@ public:
     static bool use_l1_prefetch(const Args& a) {
         const auto& info = a.launch_info;
         // Register quantization leaves operand slot zero intact across the epilogue.
-        return a.register_quant && get_env<int>("DG_MEGAMOE_L1_PREFETCH_ONE", 1) != 0 &&
+        // The three-fragment warp spills with a second tile live across the epilogue.
+        return a.register_quant && info.warp_m != 48 && get_env<int>("DG_MEGAMOE_L1_PREFETCH_ONE", 1) != 0 &&
                info.block_m >= 128 && info.num_stages == 3 && info.k_tiles_per_flag > 0 &&
                info.k > info.block_k &&
                FusedSfaPartitionLayout::first_k_tile(ceil_div(info.k, 32), info.block_k, 1) >= 1;
@@ -113,6 +115,8 @@ public:
 
     static bool use_adaptive_rows(const Args& a) {
         const auto& info = a.launch_info;
+        if (kIsLinear1 && info.direct_waves && info.block_m == 192)
+            return true;
         if (a.split_sync || a.replica_weights.weights || info.warp_pipeline)
             return false;
 
@@ -143,7 +147,7 @@ public:
 #define DG_MEGAMOE_L1_REGISTER_QUANT {}
 #define DG_MEGAMOE_L1_PREFETCH_ONE {}
 #include <deep_gemm/impls/ppu0015_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}, {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -161,7 +165,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), use_adaptive_rows(a), copy_load_budget,
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), use_adaptive_rows(a), copy_load_budget, info.direct_waves, a.long_run_block_m,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -250,6 +254,7 @@ static auto make_linear1_args(
                         .copy_blocks = config.copy_blocks, .k_tiles_per_flag = config.k_tiles_per_flag,
                         .topk = num_topk,
                         .apply_clamp = apply_clamp, .has_linear_beta = has_linear_beta, .fast_math = fast_math,
+                        .direct_waves = config.direct_waves,
                         .routes = select_stage1_routes(scheduler.num_source_tokens, Ranks, num_topk, k / 256, config, true)},
         .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, compact_m,
@@ -271,7 +276,7 @@ static void launch_linear1(
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     uint8_t* l2_acts, uint16_t* l2_acts_sf, int compact_m, int num_topk,
     const sched::MegaMoESchedulerArguments& scheduler, layout::MegaMoESignals* signals,
-    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync) {
+    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync, int long_run_block_m) {
     auto launch = [&](auto activation_tag) {
         constexpr auto kind = decltype(activation_tag)::value;
         using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks, kind>;
@@ -286,6 +291,7 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         args.split_sync = split_sync;
+        args.long_run_block_m = long_run_block_m;
         args.register_quant = Runtime::configure_register_quant(args);
         launch_gemm<Runtime>(args, expected_m);
     };
@@ -309,13 +315,15 @@ static auto make_linear2_args(
     layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, const MegaMoEL2Config& config) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
+    const int threads = config.warp_pipeline ? scatter_pipeline::kCtaThreads : config.num_warps() * 32;
     return typename Runtime::Args{
         .kernel_name = "ppu0015_fp4_fp4_mega_moe_l2",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
-                        .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX},
-        .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
+                        .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX,
+                        .warp_pipeline = config.warp_pipeline},
+        .launch_args = {dim3(1), dim3(threads), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, m, l2_acts, l2_acts_sf, l2_weights, l2_weights_sf),
         .epilogue = {.src_info = src_info, .masked_m = masked_m,
                      .token_capacity = static_cast<uint32_t>(num_max_tokens_per_rank)},
@@ -336,12 +344,12 @@ static void ppu0015_fp4_fp4_mega_moe(
     float activation_clamp, int expected_m, GatedActivation activation,
     float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
+    const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
     const auto& config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                                              hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
-                                             num_tokens, num_topk, activation);
+                                             num_tokens, num_topk, activation, l1_replicas.weights != nullptr, split_sync);
     const auto& l1_config = config.l1;
     const auto& l2_config = config.l2;
-    const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
 
     auto scheduler = make_mega_moe_scheduler<uint16_t>(mega_buffer, base, num_ranks * num_max_tokens_per_rank);
     auto* masked_m = scheduler.grouped_layout;
@@ -369,9 +377,18 @@ static void ppu0015_fp4_fp4_mega_moe(
         l2_args.topk = num_topk;
         l2_args.split_sync = split_sync;
 
-        launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
-                              l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
-                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync);
+        // The first grid publishes routes and selects one G1 tile per rank.
+        // Both launches share a stream so replay can change routes without a host read.
+        const int long_run_block_m = config.long_run ? config.long_run->block_m : 0;
+        auto launch_l1 = [&](const MegaMoEL1Config& tile) {
+            scheduler.num_copy_blocks = tile.copy_blocks;
+            launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
+                                  l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
+                                  l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, tile,
+                                  fast_math, expected_m, split_sync, long_run_block_m);
+        };
+        launch_l1(l1_config);
+        if (config.long_run) launch_l1(*config.long_run);
         if (split_sync) {
             launch_gemm<Linear2Runtime>(l2_args, expected_m);
             launch_scatter_sync(num_ranks, signals);

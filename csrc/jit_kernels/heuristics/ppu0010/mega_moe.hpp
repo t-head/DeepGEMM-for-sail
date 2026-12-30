@@ -57,6 +57,7 @@ struct MegaMoEPhaseConfig {
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
+    bool direct_waves = false;
 };
 
 static constexpr int fp4_pre_dispatch_threads(int hidden) {
@@ -90,11 +91,14 @@ static Stage1RoutePolicy select_stage1_routes(
     return token_waves_fit && !spread_peer_work ? Stage1RoutePolicy::PerToken : Stage1RoutePolicy::PerPeer;
 }
 
-struct MegaMoEL2Config : MegaMoEPhaseConfig {};
+struct MegaMoEL2Config : MegaMoEPhaseConfig {
+    bool warp_pipeline = false;
+};
 
 struct MegaMoEConfig {
     MegaMoEL1Config l1;
     MegaMoEL2Config l2;
+    std::optional<MegaMoEL1Config> long_run;
 };
 
 struct ReduceConfig {
@@ -344,6 +348,57 @@ static MegaMoEL1Config get_l1_config(
     return {gemm.tile, copy.num_blocks, copy.k_tiles_per_flag};
 }
 
+// Start assigning whole waves once routing variance can push an expert
+// past a full M tile. Keep the dynamic queue for long runs of N tiles.
+static void tune_l1_waves(MegaMoEL1Config& config, int n, int k, int groups, int ranks,
+                          int rows, bool replicas) {
+    constexpr int copy_blocks = 4;
+    if (ranks < 4 || ranks > 32 || config.num_sms <= copy_blocks || config.block_n != 256 ||
+        config.warp_m != 64 || config.warp_n != 64 || n % 512 || k % 512 || k < 1024 || n < 3072)
+        return;
+
+    // One grid wave should cover the N tiles of at least two M blocks.
+    if (n / config.block_n > config.num_sms / 2)
+        return;
+    const int bm = config.block_m;
+    const bool wide = bm == 256 && config.block_k == 128 && config.num_stages == 3;
+    const int reserve = static_cast<int>(std::ceil(1.5 * std::sqrt(rows)));
+    if (rows <= bm - reserve)
+        return;
+    // With fewer experts than CUs a short second M tile can cost a whole
+    // compute wave. Keep enough N tiles to fill the grid after widening.
+    // Separate replica banks also gain register quantization on longer runs.
+    const int compute_blocks = config.num_sms - copy_blocks;
+    if (replicas) {
+        if (ranks > 8 || groups < config.num_sms)
+            return;
+    } else {
+        config.direct_waves = wide;
+        if (groups >= config.num_sms || groups * (n / config.block_n) < compute_blocks)
+            return;
+    }
+    const bool small = bm == 128 && config.block_k == 64 && config.num_stages == 4;
+    if (!wide && !small)
+        return;
+    const int block_m = small ? 192 : 288;
+    if (rows > block_m - reserve) {
+        config.direct_waves = wide;
+        return;
+    }
+
+    constexpr int stages = 3, bk = 128;
+    auto smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        stages, block_m, config.block_n, 48, config.warp_n, bk, n, false, false));
+    // WM48 loads SFA as one contiguous operand instead of padded panels.
+    const auto [padded, tail] = deep_gemm_fp4_common::get_sf_per_stage_size(block_m, bk);
+    smem -= stages * (padded - block_m * (bk / 32) * int(sizeof(uint16_t))) - tail;
+    const MegaMoEPhaseConfig tile{config.num_sms, block_m, config.block_n, bk, 48, config.warp_n, stages, smem};
+    if (fused_tile_fits(tile, ranks, groups) && l1_cta_slots(*device_runtime->get_prop(), tile) > 0) {
+        const int ktpf = replicas ? stripe_ktpf(k, bk, 0) : aligned_copy_ktpf(k, bk, 16);
+        config = {tile, copy_blocks, ktpf, true};
+    }
+}
+
 static int bf16_scatter_smem_size(const MegaMoEPhaseConfig& config) {
     // Two BF16 slabs alternate within the mainloop allocation.
     return 2 * (config.block_m / config.warp_m) * 16 * config.block_n * static_cast<int>(sizeof(cutlass::bfloat16_t));
@@ -392,10 +447,10 @@ static const char* gated_activation_name(GatedActivation activation) {
 static const MegaMoEConfig& get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
     int hidden, int intermediate_hidden, int expected_m, int num_sms,
-    int num_tokens, int num_topk, GatedActivation activation) {
+    int num_tokens, int num_topk, GatedActivation activation, bool replicas, bool split_sync) {
     auto key = std::make_tuple(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                                hidden, intermediate_hidden, expected_m, num_sms,
-                               num_tokens, num_topk, activation);
+                               num_tokens, num_topk, activation, replicas, split_sync);
     static thread_local std::map<decltype(key), MegaMoEConfig> cache;
     if (const auto found = cache.find(key); found != cache.end())
         return found->second;
@@ -411,6 +466,26 @@ static const MegaMoEConfig& get_mega_moe_config(
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms, tuning.gemm2.tile)
     };
+    const auto base_l1 = config.l1;
+    if (!split_sync && activation == GatedActivation::SwiGLU && !tuning.gemm1.pull_ctas)
+        tune_l1_waves(config.l1, intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
+                      num_ranks, expected_m - 1, replicas);
+    // WM48 absorbs short tails but cannot prefetch the next tile without
+    // spilling. Keep the original WM64 plan for ranks with long expert runs.
+    if (!replicas && config.l1.direct_waves && config.l1.block_m == 288) {
+        config.long_run = base_l1;
+        config.long_run->direct_waves = true;
+    }
+    // A separate scatter ring lets G2 prefetch across tiles even with replica
+    // banks. Keep the narrower G2 tile when G1 widened to absorb short tails.
+    if (config.l1.direct_waves && (replicas || config.l1.warp_m == 48) && !tuning.gemm2.tile) {
+        constexpr int bm = 128, bn = 256, bk = 128, wm = 64, wn = 64, stages = 3;
+        constexpr int ring = scatter_pipeline::kFp4Slots * scatter_pipeline::kRowsPerSlot * bn * sizeof(uint16_t);
+        const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            stages, bm, bn, wm, wn, bk, hidden, false, false)) + ring;
+        if (smem <= device_runtime->get_prop()->sharedMemPerMultiprocessor)
+            config.l2 = {{num_sms, bm, bn, bk, wm, wn, stages, smem}, true};
+    }
     if (const int pull = tuning.gemm1.pull_ctas.value_or(0); pull > 0 && pull < num_sms)
         config.l1.copy_blocks = pull;
     return cache.emplace(std::move(key), config).first->second;
