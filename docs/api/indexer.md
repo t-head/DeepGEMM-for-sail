@@ -157,9 +157,19 @@ request runs together. Metadata is an int32 tensor with two columns.
 At full CU budget, H32 page64 uses six CTAs per CU for up to four
 queries. For larger inputs, one scan builds both the five- and six-CTA
 schedules in `8 * num_sms + 1` rows (313 rows on 39 CUs).
-Page64 estimates work from the
-query count and the table width capped at the output range. When the table
-covers that range, resizing the KV pool alone cannot change the schedule.
+
+For these larger H32 page64 inputs, the scorer estimates work from the
+query count and the table width capped at the output range. Even with a
+full-width table, the scorer uses allocated KV pool capacity to estimate
+page reuse when there are too few queries to fill the six-CTA grid with
+full Q tiles. Increasing the pool to one page per two effective table
+entries can then switch the scorer from two Q stages to one without
+changing the live pages or metadata shape.
+
+For example, with 39 CUs, 32 query rows, 4,096 columns per row and
+`max_context_len=262144`, 65,535 pool pages select two Q stages and
+195 workers. At 65,536 pages the scorer selects one Q stage and 234 workers.
+
 For shorter tables, the six-CTA grid normally requires at least one pool
 page per two table entries. When every worker has a full Q tile and each
 row spans two to eight KV rotations, one page per Q tile suffices.
