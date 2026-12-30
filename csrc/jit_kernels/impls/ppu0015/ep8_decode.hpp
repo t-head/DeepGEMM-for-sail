@@ -87,6 +87,13 @@ class EP8DecodePlan final : public LaunchRuntime<EP8DecodePlan> {
         check(b[13], torch::kInt64, {14});
         if (is_compile_only())
             return;
+        // Shape metadata only. Never inspect device routing data during capture.
+        DgProfParam params;
+        if (profiling_enabled()) {
+            params = DgProfParam("EP8Decode", "bf16");
+            params.add_params("tokens", int(n)).add_params("bucket", rows);
+        }
+        const auto profiling_guard = show_gemm_ut(params);
         // Same ABI as the device DispatchArgs (12 addresses, two u32 scalars).
         struct {
             void *ptr[12];

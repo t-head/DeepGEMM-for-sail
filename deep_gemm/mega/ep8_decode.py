@@ -15,18 +15,56 @@ class EP8Decode:
     serially in lockstep. Retain this object until the last replay completes.
     """
 
+    @staticmethod
+    def supports_device() -> bool:
+        """Check the host extension and current architecture without allocating."""
+        return (hasattr(_C, "_EP8DecodePlan") and torch.cuda.is_available()
+                and torch.cuda.get_device_capability() == (8, 9))
+
+    @staticmethod
+    def select_graph(group, x, ids, *, standard, replicated):
+        """Collective admission for unknown layouts, once outside capture.
+
+        Compare raw BF16 and slot IDs, conservatively rejecting even differences
+        that quantization would erase. Weights are applied by each source.
+        Return the same graph choice on all ranks, defaulting to standard.
+        """
+        if group.size() != 8:
+            return standard
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("sample EP8 inputs before graph capture")
+        valid = (x.ndim == 2 and x.size(1) == 6144 and 1 <= x.size(0) <= 128
+                 and x.dtype == torch.bfloat16 and ids.dtype == torch.int64
+                 and ids.shape == (x.size(0), 8) and x.is_cuda and ids.device == x.device
+                 and x.device.index == torch.cuda.current_device())
+        device = torch.device("cuda", torch.cuda.current_device())
+        rows = torch.tensor([x.size(0) if valid else 0], device=device, dtype=torch.int32)
+        counts = [torch.empty_like(rows) for _ in range(8)]
+        dist.all_gather(counts, rows, group=group)
+        sizes = torch.cat(counts).tolist()
+        if not sizes[0] or len(set(sizes)) != 1:
+            return standard
+        # Exact comparison, no hash collisions or floating point reduction.
+        packet = torch.cat((x.contiguous().view(torch.uint8), ids.contiguous().view(torch.uint8)), 1)
+        reference = packet.clone()
+        dist.broadcast(reference, src=dist.get_global_rank(group, 0), group=group)
+        mismatch = torch.any(packet != reference).to(torch.int32)
+        dist.all_reduce(mismatch, op=dist.ReduceOp.MAX, group=group)
+        return standard if mismatch.item() else replicated
+
     def __init__(self, group: dist.ProcessGroup, max_tokens: int):
-        if group.size() != 8 or not 1 <= max_tokens <= 128:
+        if group.size() != 8:
             raise ValueError("expected EP8 and 1..128 tokens per rank")
         self.group, self.rank, self.max_tokens = group, group.rank(), max_tokens
         rows = (max_tokens + 31) // 32 * 32
-        self._plan = _C._EP8DecodePlan(rows)
         device = torch.device("cuda", torch.cuda.current_device())
-        capacity = torch.tensor([max_tokens], dtype=torch.int32, device=device)
+        capacity = torch.tensor([max_tokens if 1 <= max_tokens <= 128 else 0], dtype=torch.int32, device=device)
         capacities = [torch.empty_like(capacity) for _ in range(8)]
         dist.all_gather(capacities, capacity, group=group)
-        if torch.cat(capacities).tolist() != [max_tokens] * 8:
-            raise ValueError("EP8 capacities must match across ranks")
+        sizes = torch.cat(capacities).tolist()
+        if not sizes[0] or len(set(sizes)) != 1:
+            raise ValueError("EP8 capacities must match across ranks and be in 1..128")
+        self._plan = _C._EP8DecodePlan(rows)
 
         # Eight epochs of dispatch counters. Return data alternates between
         # two banks, followed by one cache line of completion flags per peer.

@@ -5,6 +5,30 @@ for 256 routed experts, Top-8, hidden size 6144 and intermediate size 2048.
 Each of the eight local ranks owns a contiguous range of 32 experts. It
 implements unclamped SwiGLU. The existing MegaMoE API is unchanged.
 
+## Choosing a graph
+
+Use this path for replicated decode inputs. When input placement is unknown,
+use a representative batch to select between two pre-captured graphs.
+Call the helper on every rank with the same group. Select the standard
+pipeline for independent, partially replicated or changing layouts.
+
+```python
+from deep_gemm.mega.ep8_decode import EP8Decode
+
+graph = EP8Decode.select_graph(
+    group, x, topk_ids, standard=standard_graph, replicated=replicated_graph
+)
+graph.replay()
+```
+
+This optional probe compares all input and ID bytes against the first rank.
+It synchronizes across ranks and with the host once during selection. Do not
+call it in the decode loop. A changed layout requires a new decision outside
+capture. The probe is conservative and ignores source-specific weights.
+The low-level plan always checks actual packets on device. If they differ,
+the plan computes the rows separately, which can be slower than the standard
+API. The plan does not switch collective sequences during replay.
+
 ## Usage
 
 Select one device per rank and initialize a peer-accessible process group
@@ -24,6 +48,8 @@ out = torch.empty_like(x)
 plan(x, topk_ids, topk_weights, w1, w2, out)
 ```
 
+- All input, output and transformed weight pointers must be 16-byte aligned.
+  A contiguous view with a nonzero storage offset can violate this condition.
 - Supply contiguous BF16 input and output of shape `[T,6144]`, int64 IDs
   and FP32 weights of shape `[T,8]`. Use distinct expert IDs 0–255 per row.
   Use -1 in masked slots. The caller is responsible for valid ID values.
@@ -72,3 +98,16 @@ paths. Each sample is the slowest rank's mean graph replay time over the
 requested iteration count. The run alternates order and reports all samples
 and the median in microseconds. Model loading, JIT compilation, routing,
 attention and request scheduling are outside this measurement.
+
+## Parameter recording and replay
+
+Set `PPU_LIB_SHOW_PARAMS=1` to record BF16 token counts and capacity buckets.
+No activations, weights, routing values or peer addresses are recorded.
+Replay uses seeded weights and all route patterns for the recorded shape.
+Use the same record on all eight ranks. This replays uniform per-rank shapes.
+
+```bash
+torchrun --standalone --nproc-per-node=8 tests/run_deep_gemm.py \
+  --format 'EP8Decode,data_type:bf16,tokens:33,bucket:64' --require_supported
+python tests/checkin/run_checkin.py --suite ZW-M890P-EP8Decode
+```

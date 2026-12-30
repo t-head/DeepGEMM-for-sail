@@ -108,8 +108,8 @@ def report(**fields):
         print("RESULT", json.dumps(fields), flush=True)
 
 
-def run_rows(n, raw, prepared, workspace, rounds, iters, checked):
-    plan = EP8Decode(dist.group.WORLD, n)
+def run_rows(n, raw, prepared, workspace, rounds, iters, checked, capacity=None):
+    plan = EP8Decode(dist.group.WORLD, capacity or n)
     x, ids, weights = inputs(n, "shared")
     ref_out, out = torch.empty_like(x), torch.empty_like(x)
 
@@ -130,15 +130,53 @@ def run_rows(n, raw, prepared, workspace, rounds, iters, checked):
             assert "invalid EP8 decode tensor" in str(exc)
         else:
             raise AssertionError("invalid ID layout was accepted")
+    misaligned = torch.empty(n * 6144 + 1, device=x.device, dtype=x.dtype)[1:].view_as(x)
+    assert misaligned.is_contiguous() and misaligned.data_ptr() % 16
+    try:
+        plan(misaligned, ids, weights, *prepared, out)
+    except RuntimeError as exc:
+        assert "invalid EP8 decode tensor" in str(exc)
+    else:
+        raise AssertionError("misaligned BF16 storage was accepted")
+
     graphs = {name: _capture_pipeline(fn)[0] for name, fn in
               (("upstream", baseline), ("plan15", candidate))}
+    def select_graph():
+        return EP8Decode.select_graph(dist.group.WORLD, x, ids,
+                                      standard=graphs["upstream"], replicated=graphs["plan15"])
+
+    # Change graph inputs on every step across the eight-epoch ring. Poison
+    # both destinations so stale eager writes cannot hide an incomplete replay.
+    for mode in ("shared", "random", "different_weights", "padding", "empty",
+                 "half", "one_owner", "last_scale", "different_x", "shared"):
+        for dst, src in zip((x, ids, weights), inputs(n, mode)):
+            dst.copy_(src)
+        baseline()
+        expected = ref_out.clone()
+        ref_out.fill_(float("nan"))
+        out.fill_(float("nan"))
+        graphs["upstream"].replay()
+        graphs["plan15"].replay()
+        torch.testing.assert_close(ref_out, expected, rtol=0, atol=0)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
     for mode in ROUTES + GUARDS:
         for dst, src in zip((x, ids, weights), inputs(n, mode)):
             dst.copy_(src)
+        selected = select_graph()
+        reuse = selected is graphs["plan15"]
+        if mode in ("shared", "different_weights", "empty"):
+            assert reuse, mode
+        if mode in ("different_x", "different_ids", "random", "half", "skew", "last_scale", "one_owner"):
+            assert not reuse, mode
         baseline()
         candidate()
         eager = errors(out, ref_out)
         saved = out.clone()
+        destination = out if reuse else ref_out
+        destination.fill_(float("nan"))
+        selected.replay()
+        torch.testing.assert_close(destination, saved, rtol=0, atol=0)
         for _ in range(10):  # Includes a wrap of the dispatch counter ring.
             graphs["upstream"].replay()
             graphs["plan15"].replay()
@@ -168,19 +206,48 @@ def run_rows(n, raw, prepared, workspace, rounds, iters, checked):
         if "plan15_math" in metrics:
             assert all(metrics[key]["diff"] < MAX_DIFF for key in ("upstream_math", "plan15_math")), metrics
         if rounds and mode in ROUTES:
-            report(n=n, mode=mode, iters=iters, **compare(graphs, rounds, iters))
+            report(n=n, mode=mode, iters=iters, selected="plan15" if reuse else "upstream",
+                   **compare(graphs, rounds, iters))
     torch.cuda.synchronize()
     dist.barrier()
 
 
-def run(rows, rounds=0, iters=100, checked=2):
+def run(rows, rounds=0, iters=100, checked=2, capacity=None):
+    # A local shape or capacity error must not strand peers in allocation.
+    group = dist.group.WORLD
+    if group.size() != 8:
+        raise ValueError("EP8 decode requires eight ranks")
+    if not EP8Decode.supports_device():
+        raise RuntimeError("missing EP8 extension or PPU0015 support")
+    for bad_capacity in (0, 65):
+        try:
+            EP8Decode(group, bad_capacity if group.rank() == 7 else 64)
+        except ValueError as exc:
+            assert "must match" in str(exc)
+        else:
+            raise AssertionError("inconsistent capacity accepted")
+    x, ids, _ = inputs(2, "shared")
+    assert EP8Decode.select_graph(group, x[:1] if group.rank() == 7 else x, ids,
+                                  standard=False, replicated=True) is False
     rng = torch.Generator(device="cuda").manual_seed(20261229 + dist.get_rank())
     raw = (_make_weights(32, 4096, 6144, .02, rng), _make_weights(32, 6144, 2048, .02, rng))
     prepared = dg.transform_weights_for_mega_moe(*raw)
     workspace = dg.SymmBuffer(dist.group.WORLD, 256, 128, 8, 6144, 2048)
     for n in rows:
-        run_rows(n, raw, prepared, workspace, rounds, iters, checked)
+        run_rows(n, raw, prepared, workspace, rounds, iters, checked, capacity)
     report(status="passed", rows=rows, rounds=rounds, checked=checked)
+
+
+def replay_case(args, benchmark=False):
+    """Replay a shape with seeded data. Payload values are never dumped."""
+    n = args["tokens"]
+    if (args["data_type"] != torch.bfloat16 or not isinstance(n, int)
+            or args["bucket"] not in (32, 64, 96, 128) or not 1 <= n <= args["bucket"]):
+        raise ValueError("expected BF16 EP8 tokens 1..128 and matching capture bucket")
+    with _process_group() as group:
+        if group.size() != 8:
+            raise ValueError("launch EP8Decode replay with eight ranks")
+        run([n], rounds=5 if benchmark else 0, capacity=args["bucket"])
 
 
 def test_ep8_decode(mega_moe_group):

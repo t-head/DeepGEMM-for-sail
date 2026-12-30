@@ -74,6 +74,14 @@ torchrun --standalone --nproc-per-node=2 --max-restarts=0 \
   -m pytest -q -s --disable-warnings -x -k smoke tests/test_mega_moe.py
 ```
 
+On a host with eight peer-accessible M890P devices, use the dedicated EP8
+suite. It runs the same shape records as parameter replay, including bucket
+tails, all-rank parity and changed inputs across a full counter wrap.
+
+```bash
+python tests/checkin/run_checkin.py --suite ZW-M890P-EP8Decode
+```
+
 ## Additional functional specifications
 
 The unified entry point calls `test_activation.py` and `test_fp4_core.py` directly for the corresponding regressions. Their warm-up and accuracy phases share the same test functions.

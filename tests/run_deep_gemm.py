@@ -25,7 +25,7 @@ def device_version_supported(one_case):
     if (gemm_type in ('DenseGemm', 'Normal') and one_case.get('layout') in ('nn', 'tn', 'tt')
             and get_arch_version() != 89):
         return False, 'Transposed BF16 dense layouts require M890'
-    if gemm_type in ('V41fQkvLora', 'V41fWvOProj', 'MegaHC', 'DenseFused', 'AllGatherGemm') and get_arch_version() != 89:
+    if gemm_type in ('EP8Decode', 'V41fQkvLora', 'V41fWvOProj', 'MegaHC', 'DenseFused', 'AllGatherGemm') and get_arch_version() != 89:
         return False, f'{gemm_type} requires M890'
     if data_type == 'bf16xfp32' and get_arch_version() not in (80, 89):
         return False, 'BF16xFP32 requires a supported PPU architecture'
@@ -79,6 +79,11 @@ def device_sync_at_exit():
         torch.cuda.synchronize()
         print("Device synchronized on exit.")
 atexit.register(device_sync_at_exit)
+
+
+def run_ep8_decode(args):
+    from test_ep8_decode import replay_case
+    return replay_case(args, benchmark=get_benchmark())
 
 
 def run_attention_regression(args):
@@ -158,6 +163,7 @@ def call_test_func(gemm_type, func_args):
         "Activation": run_activation_regression,
         "MoeAlign": run_moe_align,
         "MegaGate": test_mega_gate,
+        "EP8Decode": run_ep8_decode,
         "V41fQkvLora": run_v41f_qkv_lora,
         "V41fWvOProj": run_v41f_wv_o_proj,
         "GemmReduceScatter": run_gemm_reduce_scatter,

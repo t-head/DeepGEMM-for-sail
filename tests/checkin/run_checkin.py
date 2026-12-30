@@ -57,6 +57,12 @@ SCRIPT_SUITES = {
         'tests/test_mega_gate.py::test_mega_gate_sigmoid_partial_scores '
         'tests/test_mega_gate.py::test_mega_gate_api_contract',
     ],
+    'ZW-M890P-EP8Decode': [
+        '-m torch.distributed.run --standalone --nproc-per-node=8 '
+        'tests/run_deep_gemm.py --require_supported '
+        f'--format "EP8Decode,data_type:bf16,tokens:{n},bucket:{bucket}"'
+        for n, bucket in ((1, 32), (33, 64), (64, 64), (95, 96), (128, 128))
+    ],
     'ZW-M890P-GemmAG': [
         f'-m torch.distributed.run --standalone --nproc-per-node={tp} '
         f'tests/test_all_gather_gemm.py --smoke --output results/gemm_ag_tp{tp}.json'
