@@ -56,7 +56,7 @@ __device__ __forceinline__ void ppu0015_mega_mhc_large_tsm_device(Args a) {
 
     struct __align__(1024) Phase1Smem {
         __ppu_bfloat16 inputs[2][4][M * K];     // 32,768 B (100% double-buffered inputs!)
-        __ppu_bfloat16 x_scratch[2][M * K];     //  8,192 B (100% double-buffered x/u!)
+        __ppu_bfloat16 x_scratch[2][M * K];     //  8,192 B (double-buffered x, or x + shared tiles)
         __ppu_bfloat16 weights[4][2 * 24 * K];  // 24,576 B (all 4 routes!)
     }; // 65,536 B EXACT
 
@@ -342,6 +342,14 @@ __device__ __forceinline__ void ppu0015_mega_mhc_large_tsm_device(Args a) {
 
             auto load_res_all = [&](int buf, int k_col) { aiu_load_res_all_k64<H, M, K, ASwizzle>(smem.p1.inputs[buf][0], res_tile_ptr, rem_rows, k_col); };
             auto load_x = [&](int buf, int k_col) { aiu_load_x_k64<H, M, K, ASwizzle>(smem.p1.x_scratch[buf], x_tile_ptr, rem_rows, k_col); };
+#ifdef DG_MHC_SHARED_ADD
+            // On the TC path the two x slots hold a pair, not alternating K tiles.
+            auto load_pair = [&](int k_col) {
+                load_x(0, k_col);
+                aiu_load_x_k64<H, M, K, ASwizzle>(smem.p1.x_scratch[1],
+                    a.shared_expert + int64_t(row_base) * H, rem_rows, k_col);
+            };
+#endif
             auto load_b_pair = [&](__ppu_bfloat16* dest, int k_off) { aiu_load_fn_pair_k64<H, K, ASwizzle, true>(dest, fn_ptr, k_off); };
 
             // =========================================================================
@@ -349,7 +357,15 @@ __device__ __forceinline__ void ppu0015_mega_mhc_large_tsm_device(Args a) {
             // =========================================================================
             if (tid == 32) {
                 load_res_all(0, begin * K);
+#ifdef DG_MHC_SHARED_ADD
+                if constexpr (!Fp32Res) {
+                    load_pair(begin * K);
+                } else {
+                    load_x(0, begin * K);
+                }
+#else
                 load_x(0, begin * K);
+#endif
             }
             if (warp == 1) tix::LdgStsGroupCommit();
 
@@ -418,7 +434,11 @@ __device__ __forceinline__ void ppu0015_mega_mhc_large_tsm_device(Args a) {
             const uint32_t src1_base0 = smem_u32((s == 1) ? smem.p1.inputs[0][2] : smem.p1.inputs[0][0]);
             const uint32_t dst_e_base0 = smem_u32((s & 1) ? smem.p1.inputs[0][2] : smem.p1.inputs[0][0]);
             const uint32_t dst_o_base0 = smem_u32((s & 1) ? smem.p1.inputs[0][3] : smem.p1.inputs[0][1]);
+#ifdef DG_MHC_SHARED_ADD
+            const uint32_t src0_stride = (s == 0) ? 0u : uint32_t(4 * M * K * 2);
+#else
             const uint32_t src0_stride = (s == 0) ? uint32_t(M * K * 2) : uint32_t(4 * M * K * 2);
+#endif
 
             const int mw = warp >> 2;
             const int kw = warp & 3;
@@ -464,7 +484,10 @@ __device__ __forceinline__ void ppu0015_mega_mhc_large_tsm_device(Args a) {
                     // Exact 24-bit FP32 FMA for new_residual (matching e04c9b1 t<=1024 precision with zero cancellation loss).
                     // Global stores + exact FP32 Pre-Mix + __stbl(u_grp) are overlapped with Stage 2 route==0 below.
                     const uint32_t smem_off = uint32_t(cw_row * K + ((cw_g ^ (cw_row & 7)) * 8)) * 2u;
-                    const uint4 rx = ld_smem_v4(smem_u32(smem.p1.x_scratch[cur]) + smem_off);
+                    uint4 rx = ld_smem_v4(smem_u32(smem.p1.x_scratch[cur]) + smem_off);
+#ifdef DG_MHC_SHARED_ADD
+                    rx = primitives::add_shared<H, TailRows>(rx, a, cw_tok, kb * K + cw_g * 8);
+#endif
                     const uint4 r0 = ld_smem_v4(smem_u32(smem.p1.inputs[cur][0]) + smem_off);
                     const uint4 r1 = ld_smem_v4(smem_u32(smem.p1.inputs[cur][1]) + smem_off);
                     const uint4 r2 = ld_smem_v4(smem_u32(smem.p1.inputs[cur][2]) + smem_off);
@@ -512,6 +535,16 @@ __device__ __forceinline__ void ppu0015_mega_mhc_large_tsm_device(Args a) {
                     st_smem_v4(smem_u32(smem.p1.inputs[cur][3]) + smem_off, v3.x, v3.y, v3.z, v3.w);
                 } else {
                 {
+#ifdef DG_MHC_SHARED_ADD
+                    // All lanes add one vector each; the s=0 readers are in the
+                    // same warp, but not necessarily the lanes that wrote them.
+                    const uint32_t off = uint32_t(cw_row * K + ((cw_g ^ (cw_row & 7)) * 8)) * 2u;
+                    const auto dst = smem_u32(smem.p1.x_scratch[0]) + off;
+                    const auto sum = primitives::add_bf16x8(ld_smem_v4(dst),
+                        ld_smem_v4(smem_u32(smem.p1.x_scratch[1]) + off));
+                    st_smem_v4(dst, sum.x, sum.y, sum.z, sum.w);
+                    __syncwarp();
+#endif
                     const uint32_t cur_in = cur ? uint32_t(4 * M * K * 2) : 0u;
                     const uint32_t tc_src0_base = src0_base0 + (cur ? src0_stride : 0u);
                     const uint32_t tc_src1_base = src1_base0 + cur_in;
@@ -526,10 +559,13 @@ __device__ __forceinline__ void ppu0015_mega_mhc_large_tsm_device(Args a) {
                         const uint4 u0_b = ld_smem_v4(tc_src1_base + ld_o0);
                         const uint4 u1_a = ld_smem_v4(tc_src0_base + ld_o1);
                         const uint4 u1_b = ld_smem_v4(tc_src1_base + ld_o1);
+
                         if (pi == 0 && kb + 1 < end) {
                             if (tid == 32) {
                                 load_res_all(nxt, (kb + 1) * K);
+#ifndef DG_MHC_SHARED_ADD
                                 load_x(nxt, (kb + 1) * K);
+#endif
                             }
                             if (warp == 1) tix::LdgStsGroupCommit();
                         }
@@ -612,6 +648,16 @@ __device__ __forceinline__ void ppu0015_mega_mhc_large_tsm_device(Args a) {
                 if (warp == 0) tix::LdgStsGroupWait<0>();
                 __ppu_barrier_sync_defer(1, 256, 1);
 
+#ifdef DG_MHC_SHARED_ADD
+                if constexpr (!Fp32Res) {
+                    // Barrier 2 retires all x reads. Stage 2 only consumes inputs,
+                    // so warp 1 can now stage the next pair for the loop-top wait.
+                    if (kb + 1 < end && warp == 1) {
+                        if (tid == 32) load_pair((kb + 1) * K);
+                        tix::LdgStsGroupCommit();
+                    }
+                }
+#endif
                 #pragma unroll
                 for (int route = 0; route < 4; ++route) {
                     const __ppu_bfloat16* sA = smem.p1.inputs[cur][route];

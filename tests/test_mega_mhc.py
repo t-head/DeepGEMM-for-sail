@@ -315,6 +315,16 @@ def check_interface(hidden=5120, mode='shifted'):
     rejects('invalid_iterations', dict(arguments, num_sinkhorn_iters=0))
     rejects('invalid_epsilon', dict(arguments, rmsnorm_eps=0.0))
     rejects('nonfinite_scale', dict(arguments, rmsnorm_scale=float('nan')))
+    shared = torch.empty_like(inputs['x'])
+    if mode == 'shifted' and torch.cuda.get_device_capability() == (8, 9):
+        rejects('shared_dtype', dict(arguments, shared_expert=shared.float()))
+        rejects('shared_shape', dict(arguments, shared_expert=shared[:-1]))
+        misaligned = shared.new_empty(shared.numel() + 1)[1:].view_as(shared)
+        rejects('shared_alignment', dict(arguments, shared_expert=misaligned))
+        rejects('shared_output_alias', dict(arguments, shared_expert=outputs['y_bf16']))
+        rejects('shared_iterations', dict(arguments, shared_expert=shared, num_sinkhorn_iters=19))
+    else:
+        rejects('shared_requires_shifted_m890', dict(arguments, shared_expert=shared))
     tokens = inputs['x'].size(0)
     y_fp4 = torch.empty((tokens, hidden // 2), dtype=torch.uint8, device='cuda')
     y_fp4_sf = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device='cuda')
@@ -477,7 +487,7 @@ def run_bf16_baseline(inputs, outputs):
 @torch.no_grad()
 def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
           benchmark=False, check_accuracy=True, sf_layout='bf16', shared_sf_block_m=224,
-          store_bf16=True, mode='shifted'):
+          store_bf16=True, mode='shifted', shared_expert=False):
     inputs, outputs, duplicates = make_case(
         tokens, hidden, seed, num_sinkhorn_iters, sf_layout, shared_sf_block_m, store_bf16, mode)
     idx = None
@@ -498,6 +508,14 @@ def check(tokens, hidden=5120, repeats=30, num_sinkhorn_iters=20, seed=2026,
         }
 
     reference_inputs = {k: v for k, v in inputs.items() if k != 'shared_sf_block_m'}
+    if shared_expert:
+        generator = torch.Generator(device='cuda').manual_seed(seed + 1)
+        shared = torch.empty_like(inputs['x']).normal_(generator=generator)
+        if duplicates:
+            shared[list(duplicates)] = shared[0].clone()
+        inputs['shared_expert'] = shared
+        if check_accuracy:
+            reference_inputs['x'] = inputs['x'] + shared
     expected = mhc_reference(**slice_rows(reference_inputs), sf_layout=sf_layout) if check_accuracy else None
     deep_gemm.mega_mhc(**inputs, **outputs)
     torch.cuda.synchronize()
@@ -755,6 +773,58 @@ def check_int8_nan_rows(mode, hidden):
 
 
 @torch.no_grad()
+def test_shared_expert_graph(tokens_list=(1, 4, 8, 16, 24, 32, 48, 63, 64, 65, 80, 81, 96, 97, 128, 144,
+                                          192, 255, 256, 257, 384, 512, 1024, 2047, 2048, 2049, 4096, 32769, 65536),
+                             layouts=('bf16', 'col', 'token', 'token_fp4'), store_bf16=True):
+    if torch.cuda.get_device_capability() != (8, 9):
+        return
+    assert deep_gemm._C.mega_mhc_supports_shared_expert
+    assert deep_gemm._C.mega_mhc_supports_shared_expert_256
+    generator = torch.Generator(device='cuda').manual_seed(2027)
+
+    def run_case(tokens, layout):
+        inputs, fused, _ = make_case(tokens=tokens, sf_layout=layout, store_bf16=store_bf16)
+        _, reference, _ = make_case(tokens=tokens, sf_layout=layout, store_bf16=store_bf16)
+        x = inputs['x']
+        shared = torch.empty_like(x).normal_(generator=generator)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            deep_gemm.mega_mhc(**inputs, shared_expert=shared, **fused)
+        torch.cuda.current_stream().wait_stream(stream)
+
+        def compare(step):
+            # Use the original API with an explicit BF16 addition for every output.
+            deep_gemm.mega_mhc(**dict(inputs, x=x + shared), **reference)
+            block_m = inputs.get('shared_sf_block_m', 0)
+            actual = logical_outputs(fused, block_m)
+            for name, expected in logical_outputs(reference, block_m).items():
+                label = f'shared add {tokens=} {layout=} {step=} {name}'
+                # The 64K residual alone exceeds 2 GiB; compare every row in bounded chunks.
+                for start in range(0, tokens, 16384):
+                    rows = slice(start, start + 16384)
+                    assert torch.isfinite(expected[rows].float()).all(), label
+                    assert_bitwise_equal(actual[name][rows], expected[rows], f'{label} {start=}')
+
+        compare('eager')
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            deep_gemm.mega_mhc(**inputs, shared_expert=shared, **fused)
+        for sign in (-1, 1):
+            shared.normal_(generator=generator)
+            inputs['residual'][0, :, :4] = 0
+            inputs['post_mix'][0] = 1
+            x[0, :4] = sign
+            shared[0, :4] = x.new_tensor([2**-8, 3 * 2**-8, -sign, -2**-8])
+            graph.replay()
+            compare(f'replay {sign}')
+
+    for tokens in tokens_list:
+        for layout in layouts:
+            run_case(tokens, layout)
+
+
+@torch.no_grad()
 def check_fp8_fp4_dump_replay(tokens=4096, hidden=5120):
     run_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'run_deep_gemm.py')
     test_dir = os.path.dirname(os.path.abspath(__file__))
@@ -795,9 +865,10 @@ def check_non_cooperative_fallback():
     test_dir = os.path.dirname(os.path.abspath(__file__))
     with tempfile.TemporaryDirectory(prefix='dg_mhc_nocoop_') as cache_dir:
         code = (
-            'from test_mega_mhc import check\n'
+            'from test_mega_mhc import check, test_shared_expert_graph\n'
             'check(288, repeats=1, sf_layout="token_fp4", store_bf16=False)\n'
             'check(4096, repeats=1, sf_layout="token_fp4", store_bf16=True)\n'
+            'test_shared_expert_graph((48, 256, 288, 4096), ("token_fp4",), store_bf16=False)\n'
         )
         env = dict(
             os.environ,
@@ -812,13 +883,15 @@ def check_non_cooperative_fallback():
         assert 'ppu0015_mega_mhc_large_tsm' not in combined, (
             f'Unexpected large_tsm JIT/launch when cooperative launch is disabled:\n{combined}'
         )
+        for kernel in ('ppu0015_mega_mhc_single_shared_add', 'ppu0015_mega_mhc_prefill_main_shared_add'):
+            assert f'[MegaMhc] kernel:{kernel} ' in combined, combined
 
 
 @torch.no_grad()
 def check_jit_cache_keys():
     test_dir = os.path.dirname(os.path.abspath(__file__))
 
-    def run_seq(tokens_seq, cache_dir, lib_root=None):
+    def run_seq(tokens_seq, cache_dir, lib_root=None, shared_first=False):
         init_line = f'deep_gemm._C.init({lib_root!r}, deep_gemm.PPU_HOME)\n' if lib_root else ''
         code = (
             'import torch, deep_gemm\n'
@@ -827,13 +900,18 @@ def check_jit_cache_keys():
             'from test_mega_mhc import make_case\n'
             f'for m in {tuple(tokens_seq)!r}:\n'
             '    inp, out, _ = make_case(tokens=m, hidden=5120, sf_layout="token_fp4", store_bf16=True, mode="shifted")\n'
-            '    deep_gemm.mega_mhc(**inp, **out)\n'
+            f'    for shared in {(shared_first, not shared_first)!r}:\n'
+            '        deep_gemm.mega_mhc(**inp, **out, shared_expert=torch.zeros_like(inp["x"]) if shared else None)\n'
         )
-        env = dict(os.environ, DG_JIT_CACHE_DIR=cache_dir, DG_JIT_PRINT_COMPILER_COMMAND='1')
+        env = dict(os.environ, DG_JIT_CACHE_DIR=cache_dir, DG_JIT_PRINT_COMPILER_COMMAND='1', show_log='1')
         env['PYTHONPATH'] = f"{test_dir}:{env.get('PYTHONPATH', '')}"
         res = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, check=True)
         out = res.stdout + '\n' + res.stderr
-        compiled = [l for l in out.splitlines() if 'Running HGCC command:' in l]
+        # A failed residency check still compiles large_tsm but selects the fallback.
+        if deep_gemm.get_num_sms() == 39:
+            for suffix in ('', '_shared_add'):
+                assert f'[MegaMhc] kernel:ppu0015_mega_mhc_large_tsm{suffix} path:large_tsm' in out, out
+        compiled = [line for line in out.splitlines() if 'Running HGCC command:' in line]
         keys = {}
         for root, _, files in os.walk(cache_dir):
             if 'kernel.cu' in files:
@@ -852,12 +930,14 @@ def check_jit_cache_keys():
         keys_a, _ = run_seq((48, 8192), cache_a)
         for name in ('ppu0015_mega_mhc_decode', 'ppu0015_mega_mhc_fn_bf16', 'ppu0015_mega_mhc_large_tsm'):
             assert name in keys_a, keys_a
+        for name in ('ppu0015_mega_mhc_decode', 'ppu0015_mega_mhc_large_tsm'):
+            assert keys_a[name][0] != keys_a[name + '_shared_add'][0], keys_a
         assert len({keys_a[n][1] for n in ('ppu0015_mega_mhc_decode', 'ppu0015_mega_mhc_fn_bf16', 'ppu0015_mega_mhc_large_tsm')}) == 3, keys_a
 
         # Order B: reversed order must produce identical keys and 0 recompiles on shared cache
-        keys_b, _ = run_seq((8192, 48), cache_b)
+        keys_b, _ = run_seq((8192, 48), cache_b, shared_first=True)
         assert keys_b == keys_a, (keys_a, keys_b)
-        _, compiled_reuse = run_seq((8192, 48), cache_a)
+        _, compiled_reuse = run_seq((8192, 48), cache_a, shared_first=True)
         assert len(compiled_reuse) == 0, f'Expected full cache reuse across launch orders, got: {compiled_reuse}'
 
         # Editing only ppu0015_mega_mhc_large_tsm.cuh must invalidate Large TSM key while leaving Decode/FnBf16 intact
@@ -871,6 +951,8 @@ def check_jit_cache_keys():
         assert keys_mod['ppu0015_mega_mhc_decode'] == keys_a['ppu0015_mega_mhc_decode'], (keys_a, keys_mod)
         assert keys_mod['ppu0015_mega_mhc_fn_bf16'] == keys_a['ppu0015_mega_mhc_fn_bf16'], (keys_a, keys_mod)
         assert keys_mod['ppu0015_mega_mhc_large_tsm'] != keys_a['ppu0015_mega_mhc_large_tsm'], (keys_a, keys_mod)
+        assert keys_mod['ppu0015_mega_mhc_decode_shared_add'] == keys_a['ppu0015_mega_mhc_decode_shared_add']
+        assert keys_mod['ppu0015_mega_mhc_large_tsm_shared_add'] != keys_a['ppu0015_mega_mhc_large_tsm_shared_add']
 
 
 def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
@@ -880,6 +962,10 @@ def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
         check_graph()
         check_layout(65)
     if mode in (None, 'shifted') and sf_layout is None and arch != (8, 0):
+        # Run the full shared-add matrix separately via test_shared_expert_graph().
+        test_shared_expert_graph((65, 81, 97, 2048), ('token_fp4',))
+        test_shared_expert_graph((255, 256, 257), ('token', 'token_fp4'))
+        test_shared_expert_graph((4096,), ('col',))
         check_fp8_fp4_dump_replay()
         check_non_cooperative_fallback()
         check_jit_cache_keys()

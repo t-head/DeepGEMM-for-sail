@@ -28,6 +28,9 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 - **810E Mega-mHC**: supports per-token INT8 output in shifted and normal modes.
 
+- **M890 Mega-mHC**: `mega_mhc` adds an optional `shared_expert=None` argument
+  for shifted mode with 20 Sinkhorn iterations. The sum rounds to BF16 before post-mix.
+
 - **M890 dense BF16 GEMM** supports NN, TN and TT with packed inputs,
   BF16 or FP32 output and optional accumulation. All four layouts accept a
   contiguous `[1, N]` row bias through `c` and add it in FP32. 810E remains NT-only.

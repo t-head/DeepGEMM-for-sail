@@ -4579,7 +4579,10 @@ def test_mega_mhc(args):
                   benchmark=get_benchmark(), check_accuracy=get_acc_check(),
                   sf_layout=sf_layout,
                   shared_sf_block_m=args.get('shared_sf_block_m', 224),
-                  store_bf16=args.get('store_bf16', 1), mode=mode)
+                  store_bf16=args.get('store_bf16', 1), mode=mode,
+                  shared_expert=args.get('shared_expert', 0))
+    if kwargs['shared_expert'] not in (0, 1):
+        raise ValueError('MegaMhc shared_expert must be 0 or 1')
     if kwargs['store_bf16'] not in (0, 1):
         raise ValueError('MegaMhc store_bf16 must be 0 or 1')
     if dtype == torch.float8_e4m3fn and kwargs['sf_layout'] not in ('col', 'extra', 'token', 'fp4', 'token_fp4', 'col_fp4', 'extra_fp4'):
@@ -4592,6 +4595,15 @@ def test_mega_mhc(args):
         if args.get('case') == 'layout' and get_acc_check():
             from test_mega_mhc import check_layout
             return check_layout(kwargs['tokens'], kwargs['hidden'], mode)
+        if args.get('case') == 'shared_graph':
+            if not (kwargs['shared_expert'] and mode == 'shifted' and kwargs['hidden'] == 5120
+                    and kwargs['num_sinkhorn_iters'] == 20 and sf_layout in ('token', 'token_fp4')):
+                raise ValueError('MegaMhc shared_graph requires shifted shared add, H=5120, 20 iterations and per-token FP8')
+            check(**kwargs)
+            if get_acc_check() and not os.environ.get('HGGC_WARM_UP') and deep_gemm.get_compile_mode() != 1:
+                from test_mega_mhc import test_shared_expert_graph
+                test_shared_expert_graph((kwargs['tokens'],), (sf_layout,), store_bf16=kwargs['store_bf16'])
+            return
         if args.get('case') == 'interface_graph':
             from test_mega_mhc import check_graph
             graph_kwargs = dict(tokens=kwargs['tokens'], hidden=kwargs['hidden'], mode=mode)

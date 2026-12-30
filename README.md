@@ -953,6 +953,13 @@ mixing, and RMSNorm with `hc_mult=4` into caller-provided output buffers.
   both pre-mix tensors. Input mixing uses `shifted_prev_mix`, and
   `new_prev_mix` receives the coefficients for the next call.
 
+Only shifted mode on M890 with `num_sinkhorn_iters=20` accepts a non-`None`
+`shared_expert`. Pass a contiguous BF16 tensor of shape `[T, 5120]` on the
+same device as `x`, with a 16-byte aligned address and no overlap with any
+output. The kernel rounds `x + shared_expert` to BF16 before applying
+`post_mix`. Omitting this trailing argument or passing `None` preserves the
+original behavior. Output buffers and layouts are unchanged.
+
 810E supports BF16, per-token INT8, or both. For INT8, pass contiguous
 `y_int8` (INT8, `[T, H]`, 8-byte aligned) and `y_int8_sf` (FP32, `[T, 1]`).
 Each row of the BF16-rounded RMSNorm output uses raw scale `amax / 127` in FP32

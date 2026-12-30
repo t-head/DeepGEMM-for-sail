@@ -309,9 +309,12 @@ public:
         // Per-kernel scheduling options.
         std::string per_kernel_flags;
         const bool is_mega_mhc_decode_or_fn =
-            (name == "ppu0015_mega_mhc_decode" || name == "ppu0015_mega_mhc_fn_bf16");
-        const bool is_mega_mhc_large_tsm = (name == "ppu0015_mega_mhc_large_tsm");
-        const bool is_mega_mhc_single = (name == "ppu0015_mega_mhc_single");
+            (name == "ppu0015_mega_mhc_decode" || name == "ppu0015_mega_mhc_decode_shared_add" ||
+             name == "ppu0015_mega_mhc_fn_bf16");
+        const bool is_mega_mhc_large_tsm =
+            (name == "ppu0015_mega_mhc_large_tsm" || name == "ppu0015_mega_mhc_large_tsm_shared_add");
+        const bool is_mega_mhc_single =
+            (name == "ppu0015_mega_mhc_single" || name == "ppu0015_mega_mhc_single_shared_add");
         const bool is_mega_mhc_tuned =
             is_mega_mhc_decode_or_fn || is_mega_mhc_large_tsm || is_mega_mhc_single;
         if (get_ppu_arch() == AC_PPU0015) {
