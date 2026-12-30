@@ -45,7 +45,23 @@ using namespace cute;
 
 namespace cutlass::gemm {
 
-template<int Stages_, typename Schedule_ = KernelAiuMultistage, bool DenseS2Opt_ = false>
+// Ordinary dense tiles have no cross-tile state. A dispatch policy can
+// specialize the drain schedule without changing the load/MMA primitives.
+struct DensePipeline {
+  template<int Rows>
+  struct Tile {
+    static constexpr bool WeightFirst = false, Drain = false, DirectLoad = false;
+    static constexpr bool ReuseBarrier = false;
+    static constexpr int FixedK = 0;
+    static constexpr int InitialStages = 2;
+    CUTLASS_DEVICE static bool first_refill(int) { return true; }
+    CUTLASS_DEVICE static bool filled(int) { return false; }
+    static constexpr bool PeelK = false, UnrollK = false, RefillAfterScale = false;
+  };
+};
+
+template<int Stages_, typename Schedule_ = KernelAiuMultistage, bool DenseS2Opt_ = false,
+         class Pipeline_ = DensePipeline>
 struct MainloopPPUAiuA8W8 {
   constexpr static int Stages = Stages_;
   using ArchTag = arch::PPU0015;
@@ -59,7 +75,7 @@ struct MainloopPPUAiuA8W8 {
 namespace cutlass::gemm::collective {
 
 struct NoDenseNextTilePrefetch {
-  CUTLASS_DEVICE void operator()() const {}
+  CUTLASS_DEVICE void operator()(int = -1) const {}
 };
 
 /////////////////////////////////////////////////////////////////////////////////////////////////
@@ -69,6 +85,7 @@ template <
   int Stages,
   class KernelSchedule,
   bool DenseS2Opt,
+  class Pipeline_,
   class TileShape_,
   class ElementA_,
   class StrideA_,
@@ -85,7 +102,7 @@ template <
   class TransformB_>
 struct CollectiveMma<
     Arch_,
-    MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt>,
+    MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt, Pipeline_>,
     TileShape_,
     ElementA_,
     StrideA_,
@@ -103,7 +120,7 @@ struct CollectiveMma<
   //
   // Type Aliases
   //
-  using DispatchPolicy = MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt>;
+  using DispatchPolicy = MainloopPPUAiuA8W8<Stages, KernelSchedule, DenseS2Opt, Pipeline_>;
   using TileShape = TileShape_;
   using ElementA = ElementA_;
   using StrideA = StrideA_;
@@ -298,11 +315,12 @@ struct CollectiveMma<
   initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, hggcStream_t stream, HostAdapter* host_adapter = nullptr) {
     return cutlass::Status::kSuccess;
   }
-  // Prefetch the first two stages after the current tile's scales have been
-  // read into registers.
+
+  using Pipeline = typename Pipeline_::template Tile<CTA_M>;
+
   template<class... Ts>
   CUTLASS_DEVICE void prefetch_initial_stages(cute::tuple<Ts...> const& inputs,
-                                            int thread_idx, char* smem_buf) {
+                                            int thread_idx, char* smem_buf, int stage = -1) {
     using namespace cute;
     SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem_buf);
     Tensor sA = make_tensor(make_smem_ptr(storage.smem_a.data()), SmemLayoutA{});
@@ -317,14 +335,15 @@ struct CollectiveMma<
     auto bs = b.partition_D(sB);
     auto iter = make_coord_iterator(shape<2>(gA));
     int count = size<2>(gA);
-    int warp_idx = canonical_warp_idx_sync();
+    int warp_idx = Pipeline::ReuseBarrier ? thread_idx / 32 : canonical_warp_idx_sync();
     CUTLASS_PRAGMA_UNROLL
-    for (int pipe = 0; pipe < 2; ++pipe) {
-      if (count > 0) {
+    for (int pipe = 0; pipe < Pipeline::InitialStages; ++pipe) {
+      if (count > 0 && (stage < 0 || pipe == stage)) {
         copy_aiu<SplitAIU>(gmem_tiled_copy_A, ag(_,_,_,*iter), as(_,_,_,pipe),
                            gmem_tiled_copy_B, bg(_,_,_,*iter), bs(_,_,_,pipe), warp_idx);
       }
-      cp_async_fence();
+      // A single stage issued in the K loop uses that iteration's fence.
+      if (stage < 0) cp_async_fence();
       --count; ++iter;
     }
   }
@@ -394,6 +413,8 @@ struct CollectiveMma<
     Tensor cSFA = get<2, 1>(load_inputs);
     Tensor cSFB = get<3, 1>(load_inputs);
 
+    // Keep the runtime count on masked tiles where it benchmarks faster.
+    if constexpr (Pipeline::FixedK) k_tile_count = Pipeline::FixedK / CTA_K;
     int last_stage = k_tile_count % DispatchPolicy::Stages;
     ElementScale * scale_a_smem_ptr = reinterpret_cast<ElementScale*>(tAsA(_,_,_,last_stage).data().get());
     ElementScale * scale_b_smem_ptr = reinterpret_cast<ElementScale*>(tBsB(_,_,_,last_stage).data().get());
@@ -425,7 +446,8 @@ struct CollectiveMma<
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (!initialized || k_pipe >= 2) {
-        if (k_tile_count > 0) {
+        // Preserve the commit order even for stages filled by the previous tile.
+        if (k_tile_count > 0 && !(initialized && Pipeline::filled(k_pipe))) {
           copy_aiu<SplitAIU>(
             gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
             gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
@@ -520,13 +542,20 @@ struct CollectiveMma<
 
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
-      // Wait until our first prefetched tile is loaded in
-      cp_async_wait<DispatchPolicy::Stages-1>();
-      __syncthreads();
+      // For steady-state prefill, the preceding tile already waited for stage 0.
+      if (!Pipeline::ReuseBarrier || !initialized) {
+        cp_async_wait<DispatchPolicy::Stages-1>();
+        __syncthreads();
+      }
 
       // Prefetch the first rmem from the first k-tile
-      copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
-      copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
+      if constexpr (Pipeline::WeightFirst) {
+        copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
+        copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
+      } else {
+        copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
+        copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
+      }
     }
 
     auto process_kblock_iterations = [&](int k_block) {
@@ -542,8 +571,44 @@ struct CollectiveMma<
 
       // Load A, B shmem->regs for k_block+1
       auto k_block_next = (k_block + Int<1>{}) % K_BLOCK_MAX;  // static
-      copy(smem_tiled_copy_A, tCsA_p(_,_,k_block_next), tCrA_copy_view(_,_,k_block_next));
-      copy(smem_tiled_copy_B, tCsB_p(_,_,k_block_next), tCrB_copy_view(_,_,k_block_next));
+      if constexpr (Pipeline::DirectLoad) {
+        static_assert(CTA_M == 256 && CTA_N == 256 && CTA_K == 128);
+        static_assert(sizeof(ElementA) == 1 && sizeof(ElementB) == 1);
+        CUTE_STATIC_ASSERT_V(size<1>(tCrA_copy_view) == Int<4>{});
+        CUTE_STATIC_ASSERT_V(size<1>(tCrB_copy_view) == Int<4>{});
+        CUTE_STATIC_ASSERT_V(size<2>(tCrA_copy_view) == Int<4>{});
+        // This copy primitive stays inline to preserve HGGC issue order.
+        // TSM addresses use 16-byte units. In this 4x4 warp grid, warps
+        // start 16 rows apart, each fragment advances 64 rows and a
+        // K32 step advances two units. B uses the transposed swizzle.
+        constexpr uint32_t stage_stride = CTA_M * CTA_K / 16;
+        constexpr uint32_t fragment_stride = 64 * CTA_K / 16;
+        // Load the upper A fragments first to stagger their reads with B.
+        // The odd schedule computes the signed warp offset independently
+        // of the base. Combining these expressions changes the HGGC schedule.
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < 4; ++i) {
+          const int tile = i ^ (Pipeline::PairedLoads ? 2 : 3);
+          const uint32_t start = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(storage.smem_a.data()) / 16);
+          const uint32_t addr = Pipeline::PairedLoads
+              ? start + (warp_idx & 3) * CTA_K + smem_pipe_read * stage_stride + k_block_next * 2
+              : start + ((warp_idx & 3) * int(CTA_K) + smem_pipe_read * stage_stride + k_block_next * 2);
+          auto* dst = reinterpret_cast<int*>(tCrA_copy_view(_, tile, k_block_next).data());
+          cute::PPU0015_TSM_LD_SWZL_IMPL<ElementA, false, false>{}(dst, addr + tile * fragment_stride, 1, 64, 0);
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int tile = 0; tile < 4; ++tile) {
+          const uint32_t start = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(storage.smem_b.data()) / 16);
+          const uint32_t addr = Pipeline::PairedLoads
+              ? start + (warp_idx >> 2) * CTA_K + smem_pipe_read * stage_stride + k_block_next * 2
+              : start + ((warp_idx >> 2) * int(CTA_K) + smem_pipe_read * stage_stride + k_block_next * 2);
+          auto* dst = reinterpret_cast<int*>(tCrB_copy_view(_, tile, k_block_next).data());
+          cute::PPU0015_TSM_LD_SWZL_IMPL<ElementB, false, false>{}(dst, addr + tile * fragment_stride, 64, 1, 0);
+        }
+      } else {
+        copy(smem_tiled_copy_A, tCsA_p(_,_,k_block_next), tCrA_copy_view(_,_,k_block_next));
+        copy(smem_tiled_copy_B, tCsB_p(_,_,k_block_next), tCrB_copy_view(_,_,k_block_next));
+      }
 
 CUTLASS_PRAGMA_UNROLL
       for (int k_loop = 0; k_loop < K_ATOM_PER_COPY; k_loop++) {
@@ -582,6 +647,7 @@ CUTLASS_PRAGMA_UNROLL
           copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_,_,_,0), tSsSB(_,_,_,0));
           scaleCopySendDone = true;
         }
+        if constexpr (Pipeline::Drain) Pipeline::refill(k_tile_count, prefetch_callback);
         cp_async_fence();
 
         --k_tile_count;
@@ -593,43 +659,76 @@ CUTLASS_PRAGMA_UNROLL
       }
     };
 
-    for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
-      process_kblock_iterations(k_block);
-    }); // for_each
-
-    CUTLASS_PRAGMA_NO_UNROLL
-    while (k_tile_count > -(DispatchPolicy::Stages)) {
-      // Pipeline the outer products with a static for loop.
-      //
-      // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
-      for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
+    const auto step_k = [&]() {
+      for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
         process_kblock_iterations(k_block);
-      }); // for_each
+      });
+    };
+    // Keep issue sites inline: factoring the step loop into a helper
+    // changes HGGC scheduling even when the helper is force-inlined.
+    static_assert(!Pipeline::Drain || (CTA_K == 128 && DispatchPolicy::Stages == 4));
+    step_k();
+    if constexpr (Pipeline::PeelK) {
+      #pragma unroll 2
+      for (int k = 1; k < Pipeline::DrainBegin; ++k) step_k();
+      #pragma unroll
+      for (int k = Pipeline::DrainBegin; k < Pipeline::Steps; ++k) step_k();
+    } else if constexpr (Pipeline::UnrollK) {
+      #pragma unroll 3
+      while (k_tile_count > -DispatchPolicy::Stages) step_k();
+    } else {
+      CUTLASS_PRAGMA_NO_UNROLL
+      while (k_tile_count > -DispatchPolicy::Stages) step_k();
+    }
+    if constexpr (!Pipeline::Drain) {
+      cp_async_wait<0>();
+      __syncthreads();
+      // Q-B can refill here. Dense tiles still need their shared scales.
+      if constexpr (!std::is_same_v<Pipeline_, DensePipeline>) prefetch_callback();
     }
 
-    // TODO: original cutlass3 miss this sync
-    cp_async_wait<0>();
-    __syncthreads();
+    // if (thread0()) {
+    //   print("    gSFA="); print(gSFA); print('\n');
+    //   print("    tSgSA="); print(tSgSA); print('\n');
+    //   print_tensor(tSgSA);
+    //   print("    tSsSA="); print(tSsSA); print('\n');
+    //   print_tensor(tSsSA);
+    // }
     copy(smem_tiled_copy_ScaleA, tCsSA_p(_,_,Int<0>{}), tCrSA_copy_view(_,_,Int<0>{}));
     copy(smem_tiled_copy_ScaleB, tCsSB_p(_,Int<0>{},_), tCrSB_copy_view(_,Int<0>{},_));
-    if constexpr (!std::is_same_v<PrefetchCallback, NoDenseNextTilePrefetch>) {
+    if constexpr (std::is_same_v<Pipeline_, DensePipeline> &&
+                  !std::is_same_v<PrefetchCallback, NoDenseNextTilePrefetch>) {
+      // Finish all scale reads before reusing stages 0 and 1.
       __syncthreads();
+      prefetch_callback();
     }
-    prefetch_callback();
 
     // dequantize
-    CUTLASS_PRAGMA_UNROLL
-    for (int n = 0; n < cute::size<2>(accum); ++n) {
+    if constexpr (Pipeline::WeightFirst) {
       CUTLASS_PRAGMA_UNROLL
-      for (int m = 0; m < cute::size<1>(accum); ++m) {
+      for (int i = 0; i < cute::size<0>(accum); ++i) {
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < cute::size<0>(accum); ++i) {
-          accum(i,m,n) = mma_acc(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
+        for (int n = 0; n < cute::size<2>(accum); ++n) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int m = 0; m < cute::size<1>(accum); ++m)
+            accum(i,m,n) = mma_acc(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
+        }
+      }
+    } else {
+      CUTLASS_PRAGMA_UNROLL
+      for (int n = 0; n < cute::size<2>(accum); ++n) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int m = 0; m < cute::size<1>(accum); ++m) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int i = 0; i < cute::size<0>(accum); ++i) {
+            accum(i,m,n) = mma_acc(i,m,n) * tCrSA(i,m,Int<0>{}) * tCrSB(i,Int<0>{},n);
+          }
         }
       }
     }
-
+    if constexpr (Pipeline::ReuseBarrier) cp_async_wait<1>();
     __syncthreads();
+    if constexpr (Pipeline::RefillAfterScale) prefetch_callback(2);
     // if(thread0()) {
     //   printf("    mainloop with a8w8, mma_acc[0] = %.4f, tCrSA[0] = %.8f, accum[0] = %.8f\n",
     //     (float)mma_acc[0], tCrSA(0,0,0), accum[0]);
@@ -787,8 +886,9 @@ public:
     return dim3(MaxThreadsPerBlock, 1, 1);
   }
 
+  template<class OnLast = cutlass::gemm::collective::NoDenseNextTilePrefetch>
   CUTLASS_DEVICE
-  void operator()(Params const& params, char* smem_buf) {
+  void operator()(Params const& params, char* smem_buf, OnLast on_last = {}) {
     using X = Underscore;
     CUTE_STATIC_ASSERT(is_static<TileShape>::value);
 
@@ -812,8 +912,7 @@ public:
 
     uint32_t m_block_idx, n_block_idx;
     constexpr uint32_t L = 1;
-    // Only the tail kernels opt in. Other dense callers keep the original
-    // tile schedule.
+    // Ordinary dense calls retain the single-tile schedule.
     constexpr bool overlap_next = PrefetchNext_;
     bool prefetched = false;
     bool work_valid = true;
@@ -858,22 +957,23 @@ public:
       auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gA));
       int  k_tile_count = size<2>(gA);
 
-      auto prefetch_callback = [&]() {
+      auto prefetch_callback = [&](int stage = -1) {
         if constexpr (PrefetchNext_) {
           static_assert(WarpOnK == 1 && CollectiveMainloop::CTA_K == 128 && DispatchPolicy::Stages == 4,
-                        "Dense prefetch requires non-split BK128/S4 geometry");
+                        "Next-tile prefetch requires the measured non-split BK128/S4 geometry");
           static_assert(std::is_empty_v<typename CollectiveEpilogue::SharedStorage>,
-                        "Dense prefetch requires an epilogue without shared storage");
-          // The callback runs after the current tile's scales have been loaded
-          // by all threads, so prefetching can reuse stages 0 and 1.
+                        "Next-tile prefetch requires an epilogue without shared storage");
           if (overlap_next) {
-            prefetched = deep_scheduler.fetch_next_work(next_m, next_n);
+            if (CollectiveMainloop::Pipeline::first_refill(stage))
+              prefetched = deep_scheduler.fetch_next_work(next_m, next_n);
             work_valid = prefetched;
             if (prefetched) {
               auto next_coord = make_coord(next_m, next_n, _, l_coord);
               auto next_inputs = collective_mma.load_init(problem_shape_MNKL, next_coord,
                   params.mainloop, M, offset_m, offset_b, ptr_A, ptr_B);
-              collective_mma.prefetch_initial_stages(next_inputs, thread_idx, smem_buf);
+              collective_mma.prefetch_initial_stages(next_inputs, thread_idx, smem_buf, stage);
+            } else if (stage != 0) {
+              on_last();
             }
           }
         }
@@ -884,7 +984,6 @@ public:
         collective_mma(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
                        residue_mnk, thread_idx, smem_buf, prefetched, prefetch_callback);
       } else {
-        // Use the default NoDenseNextTilePrefetch callback: no prefetch barrier.
         collective_mma(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
                        residue_mnk, thread_idx, smem_buf);
       }

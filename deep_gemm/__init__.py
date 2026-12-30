@@ -12,6 +12,8 @@ if not os.path.isfile(os.path.join(PPU_HOME, 'bin', 'hgcc')):
 
 from . import deep_gemm_tuner
 from . import _C
+from ._C import fp8_gemm_nt_q_b
+from .q_b import prepare_q_b_packet_weights
 
 # Configs
 from ._C import (

@@ -16,6 +16,7 @@ struct V41fProjectionArgs {
     const float* b_scale;
     void* output;
     int32_t m;
+    void* index_output;
 };
 
 struct V41fQkvRowsArgs {
@@ -32,6 +33,7 @@ struct V41fQkvRowsArgs {
     int m;
     float eps;
     uint32_t page_divisor_reciprocal;
+    bool skip_slot_zero;
 };
 
 } // namespace deep_gemm::experimental

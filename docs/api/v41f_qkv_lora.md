@@ -90,6 +90,20 @@ output channel. Callers moving from upstream need to prepare operands in
 the FP32 scale layout. The SWA cache retains its packed UE8M0 format, which
 is shared with the attention reader.
 
+## Uniform FP8 SWA variant
+
+`deep_gemm.experimental.v41f_qkv_lora_uniform_fp8` takes the same projection
+arguments, but uses an E4M3FN cache view of shape
+`[pages, slots_per_page, 1, 512]` with a 512-byte slot stride. KV is normalized
+and rotated in FP32, rounded to BF16, and converted to E4M3FN at scale 1. No
+scale bytes are written. This variant uses the supplied Q-A RMSNorm weight
+without doubling it, and rounds the normalized Q-A to BF16 before quantization.
+
+Set `skip_slot_zero=True` for a pool with a reserved dummy slot 0; negative
+and out-of-capacity locations also skip writes. The Q output is unchanged by
+which slots are written. Use this variant only with an attention reader
+configured for uniform FP8.
+
 ## Caller integration
 
 Select Mega-mHC's FP8 output `(y_fp8, y_token_sf)`. For the 64 main Q heads,
@@ -139,6 +153,71 @@ a 48-by-64 warp tile and three pipeline stages.
 At `M=224` on 39 configured tensor CUs, the default Q-B plan uses the
 224-row tile selected by the general heuristic for either supported N.
 
+On the 512-byte uniform-FP8 cache path, call
+`experimental.v41f_qkv_lora_uniform_fp8_packet_q_b` with the same arguments
+when the 32,768 Q-B weight rows and scales were prepared with
+`prepare_q_b_packet_weights`. It uses the packet Q-B GEMM to write BF16
+queries directly in MegaAttention's projected order. No output reindexing is
+needed. For a combined projection, append 4,096 **unpermuted** indexer rows
+and scales to the prepared main weights and pass a separate, contiguous
+BF16 `index_q[M,4096]` output. The same GEMM writes the indexer columns in
+their original order without an intermediate copy. The two output buffers
+must not overlap. The QKV-A projection, row processing, and 512-byte SWA store are
+identical to `v41f_qkv_lora_uniform_fp8`. Pass ordinary projected-order
+weights to the original uniform-FP8 entry point.
+
+For **projected-order weights** at `M=256, N=36864`, the regular
+`experimental.v41f_qkv_lora_uniform_fp8` entry point also accepts
+`index_q=` with a contiguous BF16 `[256,4096]` buffer. Supply a separate
+contiguous BF16 `q[256,32768]`; the two outputs must not overlap.
+Each Q-B tile writes directly to its destination, without a slice copy.
+Omit `index_q` for the original combined output. Do not pass packet-permuted
+weights to this entry point. The two layouts are not interchangeable.
+
+For a native FP8 attention reader, supply a contiguous E4M3FN `q[M,32768]`
+buffer to either uniform-FP8 variant, with the matching weight order.
+Q-B applies interleaved RoPE and writes
+unit-scale E4M3FN directly in MegaAttention's projected order. This mode preserves
+BF16 rounding before and after RoPE. Every Q row reads the supplied position,
+so all `positions` must index `cos_sin`, including rows whose cache writes
+are skipped. The optional `index_q` stays BF16 and unrotated; the uniform
+512-byte KV writes and slot masking are unchanged.
+
+For projected weights at N=36864, both dense outputs can share one allocation.
+Main Q starts at byte 0 with a 32768-byte row stride; Indexer Q starts at
+byte `M * 32768` with an 8192-byte row stride. Both pointers must be 16-byte
+aligned. No packet permutation, output copy or per-row padding is needed.
+
+```python
+storage = torch.empty(m * (32768 + 8192), device=x[0].device, dtype=torch.uint8)
+q = storage[:m * 32768].view(torch.float8_e4m3fn).view(m, 32768)
+index_q = storage[m * 32768:].view(torch.bfloat16).view(m, 4096)
+deep_gemm.experimental.v41f_qkv_lora_uniform_fp8(
+    x, qkv_weight, q_b_weight, q_norm_weight, kv_norm_weight,
+    positions, cos_sin, slots, q, cache, eps, index_q=index_q,
+)
+attention_q = q.view(m, 32, 64, 16)
+indexer_q = index_q.view(m, 32, 128)
+```
+
+For N=32768, allocate only Main Q and omit `index_q`. Never omit the Indexer
+view for N=36864 when Main Q is FP8.
+
+Choose the weight layout before capture. For BF16 combined projections,
+prefer projected views when the consumers accept the row stride, or the
+projected split at M=256 for dense outputs. The combined BF16 packet API
+is for callers that already hold packet weights, not a reason to repack.
+
+The single-tile Q8 scheduler derives the split from the active worker grid.
+For 128 column tiles, let `r = 128 % workers`. If a full wave precedes the
+tail and `0 < 2 * r <= workers`, each remaining column has two workers.
+The scheduler rotates columns by the number of unsplit tiles so prefetch
+and execution agree on columns `0..r-1`. Otherwise the single-tile path
+uses the regular mainloop without split-tail prefetch. With 39 workers,
+11 columns use 22 workers. With 36 workers, the 20 remaining columns
+stay whole. Packet and vector RoPE still require the appropriate layout
+and alignment.
+
 Set `DG_V41F_QKV_LORA_GENERAL=1` to disable tuned tile overrides and dense
 shape-to-tile lookup tables. For Q-B above 128 tokens, the general heuristic
 uses a single M tile where weight loads dominate. At larger M it ranks tiles
@@ -172,6 +251,14 @@ are outside the record's scope.
 The replay device selects its own plan. Both Q widths and the three-kernel
 path can be replayed on M890. Use a cooperative M890 with 39 configured
 tensor CUs and an M in the intervals above to replay the two-kernel path.
+Uniform FP8 records include `cache_slot_bytes:512` and `skip_slot_zero`; a record
+without these fields uses the original 528-byte layout.
+`projected_split:1` selects the regular split store. `packet_q_b:1`
+selects packet weights. Both layouts accept `native_q8:1` for rotated
+E4M3FN output. With projected weights and native Q8, set `projected_split:1`
+only for N=36864. For the projected split benchmark, compare with
+the Indexer copy only when a consumer requires dense rows. The views
+baseline already suffices for a stride-aware consumer.
 The [operator tests](../../tests/test_v41f_qkv_lora.py) cover the general
 plan, Graph replay, a custom cache layout and epsilon, Mega-mHC integration,
 and the FP32 overflow fallback.
