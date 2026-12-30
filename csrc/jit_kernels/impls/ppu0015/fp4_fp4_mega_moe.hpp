@@ -168,10 +168,12 @@ public:
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
-#define DG_MEGAMOE_L1_REGISTER_QUANT {}
 #define DG_MEGAMOE_L1_PREFETCH_ONE {}
 #include <deep_gemm/impls/ppu0015_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}, {}, {}>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<
+    {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+    {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {},
+    static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}, {}, {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -180,11 +182,10 @@ static_assert(sizeof(Kernel::SchedulerParams) == {}, "MegaMoE scheduler size dif
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}>);
 }}
-)", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync), static_cast<int>(a.register_quant),
-            static_cast<int>(prefetch),
+)", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync), static_cast<int>(prefetch),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
-            info.copy_blocks, k_tiles_per_flag, kIsLinear1 ? info.topk : a.topk,
+            a.register_quant, info.copy_blocks, k_tiles_per_flag, kIsLinear1 ? info.topk : a.topk,
             info.apply_clamp, info.wide_offsets, info.warp_pipeline,
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
@@ -319,8 +320,10 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         if (decode_group_m) {
-            args.launch_info.routes = config.copy_workers > 1 ? Stage1RoutePolicy::PerPeer
-                                                              : Stage1RoutePolicy::PerToken;
+            const auto routes = select_stage1_routes(scheduler.num_source_tokens, Ranks, num_topk,
+                                                     args.launch_info.k / 256, config, true);
+            args.launch_info.routes = routes == Stage1RoutePolicy::BroadcastScales ? routes :
+                config.copy_workers > 1 ? Stage1RoutePolicy::PerPeer : Stage1RoutePolicy::PerToken;
             // Both projections share the grid and the activation-specific epilogue ABI.
             args.launch_args.grid_dim.x = config.num_sms;
             const MegaMoEGemmProfile profile{"fp4", num_experts_per_rank, static_cast<int>(scheduler.shape_m),
@@ -401,21 +404,23 @@ struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime<Ranks, Activation
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE 1
 #define DG_MEGAMOE_FP4_DECODE 1
-#define DG_MEGAMOE_DECODE_GROUP_M {}
-#define DG_MEGAMOE_L1_REGISTER_QUANT {}
+#define DG_MEGAMOE_DECODE_GROUP_M {}{}
 #define DG_MEGAMOE_L1_PREFETCH_ONE 0
 #include <deep_gemm/impls/ppu0015_fp4_mega_moe_decode.cuh>
 static void __instantiate_kernel() {{
     auto ptr = &deep_gemm::ppu0015_fp4_mega_moe_decode<{}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}),
-        static_cast<deep_gemm::GatedActivation>({}), {}, {}, {}>;
+        static_cast<deep_gemm::GatedActivation>({}), {}, {}, {}, {}>;
 }}
-)", a.group_m, static_cast<int>(t.copy_workers > 1 || t.block_m == 64), t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
+)", a.group_m, t.topk < Ranks && t.block_m == 128 && t.copy_workers == 2 && t.num_stages == 4
+                ? "\n#define DG_MEGAMOE_DECODE_PAIR 1" : "",
+            t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
             t.block_m, t.block_n, t.block_k, t.warp_m, t.warp_n, t.num_stages,
             t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads,
             d.block_n, d.warp_n, d.num_stages, static_cast<int>(t.routes),
-            static_cast<int>(Activation), t.apply_clamp, t.has_linear_beta, t.copy_workers);
+            static_cast<int>(Activation), t.apply_clamp, t.has_linear_beta,
+            t.copy_workers > 1 || t.block_m == 64, t.copy_workers);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& a) {
@@ -469,12 +474,10 @@ static void ppu0015_fp4_fp4_mega_moe(
             int bm = balanced ? (int64_t(num_tokens) * num_topk <= 64LL * num_experts_per_rank ? 64 : 128)
                 : fp4_decode_block_m(expected_m, hidden, intermediate_hidden, num_experts_per_rank, sms,
                                      num_topk >= num_ranks);
-            int group_m = 1;
-            if (!bm) {
-                group_m = fp4_decode_group_m(expected_m, hidden, intermediate_hidden,
-                                            num_experts_per_rank, num_topk, num_ranks, sms);
-                if (group_m > 1) bm = 128;
-            }
+            const int group_m = !balanced && (!bm || num_experts_per_rank < sms)
+                ? fp4_decode_group_m(expected_m, hidden, intermediate_hidden, num_experts_per_rank,
+                                     num_topk, num_ranks, sms) : 1;
+            if (group_m > 1) bm = 128;
             if (bm && mega_buffer.fits_decode_metadata(bm)) {
                 auto candidate = get_fp4_decode_config(sms, hidden / 2, intermediate_hidden, bm,
                                                        num_experts_per_rank, balanced, group_m);

@@ -1190,7 +1190,8 @@ def test_fp4_mega_moe_decode_graph(model, mega_moe_group, monkeypatch):
     try:
         # Different ranks may choose different BM or fall back to two launches.
         mixed = (8, 32, 128, 512)[dist.get_rank() % 4]
-        for tokens in (*case.tokens, mixed):
+        for uniform in (*case.tokens, None):
+            tokens = mixed if uniform is None else uniform
             def random_inputs():
                 return (torch.randn(tokens, case.hidden, device="cuda", dtype=torch.bfloat16, generator=rng) * .5,
                         _make_routes(case, tokens, rng),
@@ -1203,6 +1204,15 @@ def test_fp4_mega_moe_decode_graph(model, mega_moe_group, monkeypatch):
                           invalid=(original[0], torch.full_like(ids, -1), torch.zeros_like(weights)),
                           rank0=(original[0], torch.arange(case.topk, device="cuda").expand_as(ids), original[2]),
                           random=random_inputs())
+            prefix = (2 * deep_gemm.get_num_sms() - 1) // (case.hidden // 256)
+            if uniform in (128, 192) and world == 32 and local > prefix:
+                # Put the next pair across the first down wave at 74/78 CTAs.
+                # Replay both sides of the 64-row cutoff and a longer queue.
+                row = torch.arange(tokens, device="cuda") + tokens * dist.get_rank()
+                for live in (192, 193, 224, 225, 705):
+                    boundary = torch.full_like(ids, -1)
+                    boundary[:, 0] = row.clamp_max(prefix).masked_fill(row >= prefix + live, -1)
+                    inputs[f"panel_{live}"] = (original[0], boundary, original[2])
 
             def prepare(values):
                 x.copy_(values[0])

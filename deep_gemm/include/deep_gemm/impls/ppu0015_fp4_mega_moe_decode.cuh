@@ -9,13 +9,13 @@ namespace deep_gemm {
 template <int UpN, int UpK, int DownN, int DownK, int Groups, int Ranks, int TopK,
           int BM, int BN, int BK, int WM, int WN, int Stages, int Copies, int Stripe,
           int Smem, int Parts, int Reducers, int DownBN, int DownWN, int DownStages, Stage1RoutePolicy Routes,
-          GatedActivation Activation, bool ApplyClamp, bool HasLinearBeta, int Workers = 1,
+          GatedActivation Activation, bool ApplyClamp, bool HasLinearBeta, bool UpRegisterQuant, int Workers = 1,
           class Up = MegaMoEMxfp4Kernel<UpN, UpK, BM, BN, BK, WM, WN, Groups, Stages, Ranks,
-                                       MegaMoEPhaseKind::Linear1, Copies, Stripe, TopK, ApplyClamp, false, false,
+                                       MegaMoEPhaseKind::Linear1, UpRegisterQuant, Copies, Stripe, TopK, ApplyClamp, false, false,
                                        Activation, HasLinearBeta, true, false, Routes, Workers, 1, false, (Workers > 1)>,
           class Down = MegaMoEMxfp4Kernel<DownN, DownK, BM, DownBN, BK, WM,
                                          DownWN, Groups, DownStages, Ranks,
-                                         MegaMoEPhaseKind::Linear2, 0, 0, TopK>>
+                                         MegaMoEPhaseKind::Linear2, false, 0, 0, TopK>>
 __global__ __launch_bounds__((BM / WM) * (BN / WN) * 32, 1)
 void ppu0015_fp4_mega_moe_decode(
         typename Up::Kernel::MainloopArguments up, typename Up::Kernel::EpilogueParams quant,
@@ -75,6 +75,19 @@ void ppu0015_fp4_mega_moe_decode(
             if (Up::publish_panel(state.curr_global_block_m_idx)) {
                 auto* done = scheduler.decode_completion(state.curr_global_block_m_idx);
                 while (tix::ld_acq(done) != Up::Scheduler::kNumNBlocks) {}
+#if defined(DG_MEGAMOE_DECODE_PAIR)
+                // Each ticket writes half the gated columns of both panels.
+                if (Up::pair_up(m_block, rows)) {
+                    const auto sibling = state.curr_global_block_m_idx + 1u - 2u * (m_block & 1u);
+                    if (Up::publish_panel(sibling)) {
+                        auto* other = scheduler.decode_completion(sibling);
+                        while (tix::ld_acq(other) != Up::Scheduler::kNumNBlocks) {}
+                    } else {
+                        comm::grid_wait(*signals, phase);
+                        pending = 0;
+                    }
+                }
+#endif
             } else {
                 comm::grid_wait(*signals, phase);
                 pending = 0;

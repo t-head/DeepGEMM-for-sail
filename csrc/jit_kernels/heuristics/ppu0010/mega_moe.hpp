@@ -456,16 +456,43 @@ static MegaMoEL1Config get_l1_config(
     return {wider.tile, plan.num_blocks, copy.k_tiles_per_flag, plan.workers};
 }
 
-// Group adjacent M panels of the same expert to reuse B and its scales.
+// Reserve one standard deviation for uniform-routing overflow.
+static bool fp4_decode_rows_fit(int rows, int bm) {
+    return rows <= bm && (bm - rows) * (bm - rows) >= rows;
+}
+
+// Keep adjacent panels of the same expert together while their weights are hot.
 static int fp4_decode_group_m(int expected_m, int hidden, int intermediate, int groups,
                               int topk, int ranks, int sms) {
     constexpr int bm = 128, bn = 256;
     const int rows = expected_m - 1;
-    if (rows > 2 * bm || topk < ranks || groups < sms ||
-        std::max(hidden, 2 * intermediate) / bn > sms / 2 || intermediate < 512)
+    const int up = 2 * intermediate / bn, down = hidden / bn;
+    if (intermediate < 512 || down <= 0 || 2 * up > sms)
         return 1;
-    // Bound the weight reuse window by the CU count, independently of
-    // how many CTAs are copying rows. Keep the span a power of two.
+    if (groups < sms) {
+        if (topk < ranks && 2 * groups <= sms) {
+            // Keep both halves adjacent once an average expert spans two
+            // panels. Bound the live pairs and their column tiles by occupancy.
+            const int pairs = ceil_div(rows, 2 * bm);
+            return rows > bm && down <= sms && int64_t(pairs) * std::max({groups, up, down}) <= 2LL * sms
+                ? 2 : 1;
+        }
+        // Limit the reuse window to a wave of down-projection CTAs.
+        if (2 * down > sms || 2 * topk < ranks || fp4_decode_rows_fit(rows, bm / 2))
+            return 1;
+        if (int64_t(groups) * ceil_div(rows, bm) > 2LL * sms)
+            return int64_t(ceil_div(rows, 2 * bm)) * std::max(up, down) <= 2LL * sms ? 2 : 1;
+        int span = 1;
+        while (span <= sms / down) span *= 2;
+        return span;
+    }
+    // Sparse dispatch can overflow into a second panel even with a low mean.
+    if (topk < ranks) {
+        if (down > sms || !fp4_decode_rows_fit(rows, bm))
+            return 1;
+    } else if (2 * down > sms || rows > (1 + topk / ranks) * bm) {
+        return 1;
+    }
     int span = 1;
     while (2 * span < sms) span *= 2;
     return span;
@@ -479,13 +506,8 @@ static int fp4_decode_block_m(int expected_m, int hidden, int intermediate, int 
     const int rows = expected_m - 1;
     const int up = 2 * intermediate / 256, down = hidden / 256;
     const bool wide_projections = 2 * std::min(up, down) >= sms;
-    // Use sqrt(rows) as a margin for routing variance. A second M panel
-    // reloads both weights, which costs most when both projections are wide.
-    const auto fits = [rows](int bm) {
-        return rows <= bm && (bm - rows) * (bm - rows) >= rows;
-    };
-    if (!fits(narrow)) {
-        if (rows > wide || (wide_projections && !fits(wide)))
+    if (!fp4_decode_rows_fit(rows, narrow)) {
+        if (rows > wide || (wide_projections && !fp4_decode_rows_fit(rows, wide)))
             return 0;
         // With dense fan-out the fused grid joins after GEMM1. A wide N
         // projection can cover the CUs with two panels, so allow up to
@@ -493,6 +515,12 @@ static int fp4_decode_block_m(int expected_m, int hidden, int intermediate, int 
         const bool dense_grid = dense_fanout && 2 * std::max(up, down) > sms && groups <= 2 * sms;
         return groups < sms || dense_grid ? wide : 0;
     }
+
+    // Short queues with sparse fan-out can keep 16-row MMA tails until
+    // the expected row count fills two slots per CU. Beyond that point
+    // use the wider prefetched tile to avoid reloading a hot expert.
+    if (!dense_fanout && 2 * groups <= sms && 2 * up <= sms)
+        return int64_t(rows) * groups <= 2LL * sms ? narrow / 2 : wide;
 
     // Sparse dispatch benefits from a 16-row MMA tail. If a single
     // gate/up panel covers the CUs, favor its cross-tile prefetch instead.
@@ -529,9 +557,10 @@ static MegaMoEConfig get_fp4_decode_config(int sms, int packed_k, int intermedia
     // Budget one grouped-decode copy CTA per four CUs, rounded to whole teams.
     // These CTAs rejoin the up queue after publishing their input stripes.
     const int teams = balanced ? (sms - 1) / workers :
-                      group_m > 1 ? ceil_div(sms, 4 * workers) :
+                      group_m > 1 && groups >= sms ? ceil_div(sms, 4 * workers) :
                       std::min(groups, workers == 1 ? 4 : (sms - 1) / (2 * workers));
-    const int stripe = balanced ? 16 : aligned_copy_ktpf(packed_k, bk, 16);
+    // Avoid a short final copy stripe on cooperative panels.
+    const int stripe = balanced ? 16 : aligned_copy_ktpf(packed_k, bk, 16, workers > 1);
     return {{tile, teams * workers, stripe, workers}, {tile, false}};
 }
 

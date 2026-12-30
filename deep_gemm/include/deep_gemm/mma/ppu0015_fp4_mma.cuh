@@ -78,7 +78,8 @@ template <
   bool AdaptiveRows = false,
   bool SplitOperandLoads = default_fp4_split_loads(size<0>(TileShape_{}), size<1>(TileShape_{})),
   bool DeferScatterStores = false,
-  uint32_t CopyWorkers = 1>
+  uint32_t CopyWorkers = 1,
+  bool RegisterQuant = false>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -775,13 +776,10 @@ struct CollectiveMmaScaleFp4
     int base_offset_sfa = 0;
     int base_offset_sfb = 0;
     cal_ldmat_offset(base_offset_sfa, SmemLayoutSFA{}, lane_idx, warp_m_idx, Int<warp_iter_num_sfa>{}, Int<warp_iter_stride_sfa>{});
-#if DG_MEGAMOE_L1_REGISTER_QUANT
-    // Only the up projection consumes fused SFA. Decode also instantiates down.
-    if constexpr (SfaScaleBlocks > 0) {
+    if constexpr (RegisterQuant) {
+      // Match the four consecutive 16-column fragments owned by this warp.
       cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx * 4, Int<4>{}, Int<16>{});
-    } else
-#endif
-    {
+    } else {
       cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
     }
     // PREFETCH register pipeline
