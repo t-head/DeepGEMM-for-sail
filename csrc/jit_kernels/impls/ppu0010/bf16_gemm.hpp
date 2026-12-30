@@ -2500,9 +2500,30 @@ template <bool RowBias = false, bool TN = false>
             }
         }
         const auto tile = select_dense_bf16_tile(m, n, k, sms);
-        if (std::get<1>(tile) != 256 || std::get<2>(tile) != 256 ||
-            (k >= 2048 && select_bf16_wave_tile(m, n, sms) != std::pair{256, 256}))
+        if (std::get<1>(tile) != 256 || std::get<2>(tile) != 256)
             return false;
+        if (k >= 2048) {
+            const auto wave = select_bf16_wave_tile(m, n, sms);
+            if (wave != std::pair{256, 256}) {
+                // Only compete with full-column rectangles, or short reductions
+                // before the wide-column store and adaptive row overrides.
+                if (m < 4096 || k > m || n < 2048 || n % 256 || k % 256 ||
+                    (wave != std::pair{320, 256} && !(k <= 2048 && wave == std::pair{256, 320})))
+                    return false;
+                // Quarter tiles on the busiest CTA. The compact row is linear
+                // and all full tiles precede it, including split-pair grids.
+                const int64_t cols = n / 256;
+                const int64_t full = (m / 256) * cols;
+                const auto first = ceil_div<int64_t>(full, sms);
+                const auto last = ceil_div<int64_t>(full + (m % 256 ? cols : 0), sms);
+                const auto square = 4 * first + (m % 256 <= 192 ? 3 : 4) * (last - first);
+                const auto rect = 5 * ceil_div<int64_t>(
+                    ceil_div<int64_t>(m, wave.first) * ceil_div<int64_t>(n, wave.second), sms);
+                // Allow at most two BK64 steps of extra work per square tile.
+                if ((square - rect) * (k / 64) > 2 * square)
+                    return false;
+            }
+        }
     }
     if (!ring_stages || (!TN && deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
                                                            deep_gemm_lut::RuntimeLutKind::BF16))) return false;
