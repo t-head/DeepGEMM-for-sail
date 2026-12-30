@@ -1773,7 +1773,8 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         // Count the partial CTA in the two-wave panel reuse budget.
         if (wide_tail && ppu1v5 &&
             num_sms == device_runtime->get_prop()->multiProcessorCount &&
-            k > m && k <= 8192 && k % 64 == 0 && waves > 3 &&
+            // The two-row swizzle revisits B within four waves regardless of M.
+            k <= 8192 && k % 64 == 0 && waves > 3 &&
             tiles_n <= 2 * blocks_per_wave)
             overlap_on = true;
 
