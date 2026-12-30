@@ -1159,15 +1159,14 @@ def test_fp4_mega_moe_ep32_decode_route(route, mega_moe_group, monkeypatch, capf
         assert "tile:[64,256,64] warp:[32,64] stages:3" in log
 
 
-@pytest.mark.parametrize("enabled,cap,tokens,fused", [
-    (False, None, 32, False),
-    (True, None, 32, True),
-    (True, None, 152, True),   # floor(152 * 6 / 7) == 130
-    (True, None, 153, False),  # floor(153 * 6 / 7) == 131
-    (True, 26, 32, False),
-    (True, 0, 153, True),
+@pytest.mark.parametrize("enabled,tokens,fused", [
+    (None, 32, True),
+    (False, 32, False),
+    (True, 32, True),
+    (None, 152, True),  # floor(152 * 6 / 7) == 130
+    (None, 153, True),  # GroupM=2 above the former EP64 cutoff
 ])
-def test_fp4_mega_moe_ep64_decode(enabled, cap, tokens, fused, mega_moe_group, monkeypatch, capfd):
+def test_fp4_mega_moe_ep64_decode(enabled, tokens, fused, mega_moe_group, monkeypatch, capfd):
     model = next(c for c in CASES if c.name == "deepseek_v41_flash")
     case = replace(model, worlds=(64,), experts=448, capacity=160, tokens=(tokens,))
     case.require_world()
@@ -1176,11 +1175,8 @@ def test_fp4_mega_moe_ep64_decode(enabled, cap, tokens, fused, mega_moe_group, m
     monkeypatch.setenv("DG_MEGAMOE_SPLIT_SYNC", "0")
     monkeypatch.setenv("DG_MEGAMOE_FP4_DECODE", "1")
     monkeypatch.delenv("DG_MEGAMOE_FP4_DECODE_EP64", raising=False)
-    if enabled:
-        monkeypatch.setenv("DG_MEGAMOE_FP4_DECODE_EP64", "1")
-    monkeypatch.delenv("DG_MEGAMOE_FP4_DECODE_EP64_MAX_AVG_M", raising=False)
-    if cap is not None:
-        monkeypatch.setenv("DG_MEGAMOE_FP4_DECODE_EP64_MAX_AVG_M", str(cap))
+    if enabled is not None:
+        monkeypatch.setenv("DG_MEGAMOE_FP4_DECODE_EP64", str(int(enabled)))
     monkeypatch.setenv("show_log", "1")
     _run_mega_moe(case, mega_moe_group, reference_tokens=case.reference_tokens, verbose=False)
 
