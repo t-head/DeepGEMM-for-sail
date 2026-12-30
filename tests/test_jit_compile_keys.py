@@ -347,68 +347,246 @@ int dual_b_lut_checks(std::vector<std::string>* sources = nullptr) {
     return count;
 }
 
-int int8_checks() {
-    using Runtime = PPU0015_DenseINT8GemmCutlass3Runtime;
+template <bool kIsBatched>
+int check_dense_int8_runtime() {
+    using Runtime = PPU0015_DenseINT8GemmCutlass3RuntimeT<kIsBatched>;
     auto args = dense_args<Runtime>();
-    args.type_info = "int8_t"; args.launch_info.warp_k = 64;
+    args.type_info = kIsBatched ? "cutlass::float_e4m3_t" : "int8_t";
+    args.launch_info.warp_k = 64;
+    if constexpr (kIsBatched) {
+        args.launch_info.gemm_type = "Batched";
+        args.kernel_params.problem_shape = cute::make_tuple(512, 1024, 4096, 8);
+        args.kernel_params.scheduler.num_groups = 8;
+    }
     int count = tile_checks<Runtime>(args) + dynamic_checks<Runtime>(args);
     count += check_change<Runtime>(args, [](auto& a) {
-        a.type_info = "cutlass::float_e4m3_t";
-    }, "INT8/FP8 channel element type");
+        a.type_info = kIsBatched ? "int8_t" : "cutlass::float_e4m3_t";
+    }, "element type");
     count += check_change<Runtime>(args, [](auto& a) { a.launch_info.warp_k = 32; }, "warp_k");
     count += check_change<Runtime>(args, [](auto& a) { a.launch_info.dense_s2_opt = true; }, "dense_s2_opt");
+    count += check_change<Runtime>(args, [](auto& a) { a.launch_info.overlap_prologue = true; }, "overlap_prologue");
+    count += check_change<Runtime>(args, [](auto& a) { a.launch_info.scalar_epilogue = true; }, "scalar_epilogue");
+    auto overlap_args = args;
+    overlap_args.launch_info.overlap_prologue = true;
+    count += check_change<Runtime>(overlap_args, [](auto& a) { a.launch_info.stream_k = true; }, "stream_k");
     count += check_change<Runtime>(args, [](auto& a) {
-        cute::get<1>(a.kernel_params.problem_shape) = 514;
+        cute::get<1>(a.kernel_params.problem_shape) = kIsBatched ? 1032 : 514;
     }, "N alignment");
     count += check_change<Runtime>(args, [](auto& a) {
-        cute::get<1>(a.kernel_params.problem_shape) = 768;
-        cute::get<2>(a.kernel_params.problem_shape) = 1024;
-    }, "aligned N and runtime K", false);
-    using Bias = Fp8ChannelwiseRuntime<Fp8ChannelwiseBias>;
-    args.type_info = "cutlass::float_e4m3_t";
-    const auto plain = Runtime::generate_impl(args);
-    auto biased = args;
-    biased.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x1000));
-    const auto bias = Bias::generate_impl(biased);
-    if (plain.find("ppu0015_fp8_gemm.cuh") != std::string::npos ||
-        plain.find("fp8_bias_epilogue.cuh") != std::string::npos ||
-        plain.find("Fp8RowBiasEpilogue") != std::string::npos ||
-        bias.find("fp8_bias_epilogue.cuh") == std::string::npos ||
-        bias.find("Fp8RowBiasEpilogue<CollectiveEpilogue, true>") == std::string::npos)
-        throw std::runtime_error("FP8 channelwise row bias leaked into the dense generator or lost its epilogue");
-    ++count;
-    count += check_change<Bias>(biased, [](auto& a) {
-        a.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x2000));
-    }, "runtime FP8 row bias address", false);
-    using Segmented = Fp8ChannelwiseRuntime<dense_fused::Fp8ChannelwiseSegmented>;
-    count += check_change<Segmented>(args, [](auto& a) {
-        using namespace dense_fused::segmented_fp8_config;
-        const auto& shape = a.kernel_params.problem_shape;
-        const auto pitch = cute::get<2>(shape) / kSegmentK * kSegmentStrideBytes;
-        auto& stride = a.kernel_params.collective_mainloop_params.stride_A;
-        cute::get<0>(stride) = pitch;
-        cute::get<2>(stride) = cute::get<0>(shape) * pitch;
-    }, "runtime FP8 segmented A stride", false);
-    const auto segmented = Segmented::generate_impl(args);
-    for (const auto* source : {&plain, &bias}) {
-        if (source->find("fp8_gemm_nt_segmented_k.cuh") != std::string::npos ||
-            source->find("SegmentedFp8Mainloop") != std::string::npos)
-            throw std::runtime_error("FP8 segmented mainloop leaked into a contiguous kernel");
-    }
-    if (segmented.find("SegmentedFp8Mainloop<CollectiveMainloop>") == std::string::npos ||
-        segmented.find("Fp8RowBiasEpilogue") != std::string::npos)
-        throw std::runtime_error("FP8 segmented kernel selected the wrong mainloop or epilogue");
+        cute::get<1>(a.kernel_params.problem_shape) = kIsBatched ? 1280 : 768;
+        cute::get<2>(a.kernel_params.problem_shape) = kIsBatched ? 2048 : 1024;
+        if constexpr (kIsBatched) {
+            cute::get<3>(a.kernel_params.problem_shape) = 16;
+            a.kernel_params.scheduler.num_groups = 16;
+        }
+    }, "aligned N, runtime K and num_groups", false);
+    const auto src = Runtime::generate_impl(overlap_args);
+    auto scalar_args = overlap_args;
+    scalar_args.launch_info.scalar_epilogue = true;
+    const auto scalar_src = Runtime::generate_impl(scalar_args);
+    const std::string expected_sched = kIsBatched
+        ? "DenseGemmScheduler<BLOCK_M, BLOCK_N, 2, 0, true>"
+        : "DenseGemmScheduler<BLOCK_M, BLOCK_N, 2, 0, false>";
+    const auto collect_includes = [](const std::string& code) {
+        std::string out;
+        for (size_t pos = 0; pos < code.size(); ) {
+            const size_t end = code.find('\n', pos);
+            const size_t len = (end == std::string::npos) ? (code.size() - pos) : (end - pos);
+            if (code.compare(pos, 8, "#include") == 0) {
+                out.append(code, pos, len);
+                out.push_back('\n');
+            }
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+        return out;
+    };
+    if (src.find(expected_sched) == std::string::npos ||
+        src.find("static_assert(sizeof(GemmKernel::Params) ==") == std::string::npos ||
+        src.find("#include <deep_gemm/epilogue/bf16_scalar.cuh>") == std::string::npos ||
+        collect_includes(src) != collect_includes(scalar_src) ||
+        src.find("using CollectiveEpilogue = CollectiveEpilogueBase;") == std::string::npos ||
+        src.find("Bf16ScalarEpilogueNoTsm") != std::string::npos ||
+        scalar_src.find("using CollectiveEpilogue = Bf16ScalarEpilogueNoTsm<CollectiveEpilogueBase>;") == std::string::npos)
+        throw std::runtime_error("Unexpected PPU0015_DenseINT8GemmCutlass3RuntimeT generated source");
     ++count;
 
-    const bool promote = get_env<std::string>("DG_FP8_CHANNELWISE_PROMOTION") == "1";
-    count += check_change<Runtime>(args, [](auto& a) {
-        cute::get<2>(a.kernel_params.problem_shape) = 7168;
-    }, "FP8 long-K promotion", promote);
-    cute::get<2>(args.kernel_params.problem_shape) = 7168;
-    const auto long_k = Runtime::generate_impl(args);
-    if ((long_k.find("Fp8ChannelwiseMainloop") != std::string::npos) != promote ||
-        long_k.find("gemm_comm") != std::string::npos)
-        throw std::runtime_error("Unexpected long-K FP8 mainloop or communication code");
+    if constexpr (!kIsBatched) {
+        using Bias = Fp8ChannelwiseRuntime<Fp8ChannelwiseBias>;
+        args.type_info = "cutlass::float_e4m3_t";
+        const auto plain = Runtime::generate_impl(args);
+        auto biased = args;
+        biased.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x1000));
+        const auto bias = Bias::generate_impl(biased);
+        if (plain.find("ppu0015_fp8_gemm.cuh") != std::string::npos ||
+            plain.find("fp8_bias_epilogue.cuh") != std::string::npos ||
+            plain.find("Fp8RowBiasEpilogue") != std::string::npos ||
+            bias.find("fp8_bias_epilogue.cuh") == std::string::npos ||
+            bias.find("Fp8RowBiasEpilogue<CollectiveEpilogue, true>") == std::string::npos)
+            throw std::runtime_error("FP8 channelwise row bias leaked into the dense generator or lost its epilogue");
+        ++count;
+        count += check_change<Bias>(biased, [](auto& a) {
+            a.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x2000));
+        }, "runtime FP8 row bias address", false);
+        using Segmented = Fp8ChannelwiseRuntime<dense_fused::Fp8ChannelwiseSegmented>;
+        count += check_change<Segmented>(args, [](auto& a) {
+            using namespace dense_fused::segmented_fp8_config;
+            const auto& shape = a.kernel_params.problem_shape;
+            const auto pitch = cute::get<2>(shape) / kSegmentK * kSegmentStrideBytes;
+            auto& stride = a.kernel_params.collective_mainloop_params.stride_A;
+            cute::get<0>(stride) = pitch;
+            cute::get<2>(stride) = cute::get<0>(shape) * pitch;
+        }, "runtime FP8 segmented A stride", false);
+        const auto segmented = Segmented::generate_impl(args);
+        for (const auto* source : {&plain, &bias}) {
+            if (source->find("fp8_gemm_nt_segmented_k.cuh") != std::string::npos ||
+                source->find("SegmentedFp8Mainloop") != std::string::npos)
+                throw std::runtime_error("FP8 segmented mainloop leaked into a contiguous kernel");
+        }
+        if (segmented.find("SegmentedFp8Mainloop<CollectiveMainloop>") == std::string::npos ||
+            segmented.find("Fp8RowBiasEpilogue") != std::string::npos)
+            throw std::runtime_error("FP8 segmented kernel selected the wrong mainloop or epilogue");
+        ++count;
+
+        const bool promote = get_env<std::string>("DG_FP8_CHANNELWISE_PROMOTION") == "1";
+        count += check_change<Runtime>(args, [](auto& a) {
+            cute::get<2>(a.kernel_params.problem_shape) = 7168;
+        }, "FP8 long-K promotion", promote);
+        cute::get<2>(args.kernel_params.problem_shape) = 7168;
+        const auto long_k = Runtime::generate_impl(args);
+        if ((long_k.find("Fp8ChannelwiseMainloop") != std::string::npos) != promote ||
+            long_k.find("gemm_comm") != std::string::npos)
+            throw std::runtime_error("Unexpected long-K FP8 mainloop or communication code");
+    }
+    return count;
+}
+
+int int8_checks() {
+    static_assert(sizeof(DenseGemmTileSchedulerArguments) == 24,
+                  "DenseGemmTileSchedulerArguments ABI size mismatch");
+    int count = check_dense_int8_runtime<false>() + check_dense_int8_runtime<true>();
+
+    // PPU0015_StreamKFixupRuntime
+    {
+        using Runtime = PPU0015_StreamKFixupRuntime;
+        Runtime::Args args{};
+        args.block_m = 256; args.block_n = 256; args.is_batched = false; args.grid_stride = false;
+        args.m = 512; args.n = 5120; args.num_groups = 1; args.num_ctas = 39; args.split_k = 8;
+        args.stride_d_m = 5120; args.stride_sa_m = 1; args.stride_sb_n = 1;
+        count += check_change<Runtime>(args, [](auto& a) { a.block_m = 192; }, "fixup block_m");
+        count += check_change<Runtime>(args, [](auto& a) { a.block_n = 192; }, "fixup block_n");
+        count += check_change<Runtime>(args, [](auto& a) { a.is_batched = true; }, "fixup is_batched");
+        count += check_change<Runtime>(args, [](auto& a) { a.grid_stride = true; }, "fixup grid_stride");
+        count += check_change<Runtime>(args, [](auto& a) {
+            a.launch_args.grid_dim = dim3(64, 1, 1);
+            a.partials = reinterpret_cast<const float*>(uintptr_t(0x1000));
+            a.scale_a = reinterpret_cast<const float*>(uintptr_t(0x2000));
+            a.scale_b = reinterpret_cast<const float*>(uintptr_t(0x3000));
+            a.out_d = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x4000));
+            a.m = 1024; a.n = 5128; a.num_groups = 8; a.num_ctas = 33; a.split_k = 4;
+            a.stride_d_m = 5128; a.stride_d_b = 1024 * 5128;
+            a.stride_sa_m = 8; a.stride_sa_b = 1;
+            a.stride_sb_n = 1; a.stride_sb_b = 5128;
+        }, "fixup runtime dims, split_k, pointers and strides", false);
+        const auto fix_src = Runtime::generate_impl(args);
+        auto gs_args = args;
+        gs_args.grid_stride = true;
+        const auto gs_src = Runtime::generate_impl(gs_args);
+        if (fix_src.find("void ppu0015_fp8_dense_streamk_fixup(") == std::string::npos ||
+            fix_src.find("deep_gemm/impls/ppu0015_int8_densegemm_cutlass3.cuh") == std::string::npos ||
+            fix_src.find("streamk_fixup_device<256, 256, false, false, 2u>") == std::string::npos ||
+            gs_src.find("streamk_fixup_device<256, 256, false, true, 2u>") == std::string::npos)
+            throw std::runtime_error("Unexpected PPU0015_StreamKFixupRuntime generated source");
+        ++count;
+    }
+
+    // 4. Converged PPU 1.5 Cutlass3 FP8 policy (LUT isolation, precedence, promotion, Split-K, fixup)
+    using namespace deep_gemm_fp8_cutlass3;
+    for (const auto& [key, tile] : get_fp8_dense_ext_lut_1v5()) {
+        (void)tile;
+        if (std::get<0>(key) < 192)
+            throw std::runtime_error("FP8 extended LUT must not include M <= 128");
+        ++count;
+    }
+    if (get_best_fp8_dense_ext_from_lut(128, 4608, 5120, true).has_value() ||
+        get_best_fp8_dense_ext_from_lut(64, 5120, 8192, true).has_value() ||
+        get_best_fp8_dense_ext_from_lut(177, 5120, 8192, true).has_value() ||
+        get_best_fp8_dense_ext_from_lut(191, 5120, 8192, true).has_value() ||
+        !get_best_fp8_dense_ext_from_lut(192, 5120, 8192, true).has_value() ||
+        get_best_fp8_dense_ext_from_lut(192, 5120, 8192, false).has_value())
+        throw std::runtime_error("FP8 extended LUT M/device gating failed");
+    if (tail_splitk_factor(0u, 39u, 64u, 4u) != 1u ||
+        tail_splitk_factor(39u, 39u, 64u, 4u) != 1u ||
+        tail_splitk_factor(1u, 39u, 64u, 4u) != 8u ||
+        tail_splitk_factor(5u, 39u, 64u, 4u) != 7u ||
+        tail_splitk_factor(17u, 39u, 128u, 4u) != 2u ||
+        tail_splitk_factor(20u, 39u, 64u, 4u) != 1u ||
+        tail_splitk_factor(1u, 39u, 6u, 4u) != 1u)
+        throw std::runtime_error("tail_splitk_factor invariant failed");
+    count += 13;
+
+    if (deep_gemm::is_ppu1v5_device()) {
+        const Cutlass3HwLimits hw39{39, 262144, 48, true};
+        // Small-M isolation (M < 192)
+        for (int m_small : {64, 96, 128, 191}) {
+            const auto s = select_dense_a8w8_cutlass3_schedule(
+                at::ScalarType::Float8_e4m3fn, m_small, 32768, 8192, 39, std::nullopt, true, hw39, false);
+            if (s.use_overlap || s.use_stream_k || s.use_wi || s.split_k != 1u)
+                throw std::runtime_error("Small-M FP8 must not enable large-M Cutlass3 optimizations");
+            ++count;
+        }
+        // INT8 isolation
+        const auto int8_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Char, 512, 5120, 8192, 39, std::nullopt, true, hw39, false);
+        if (int8_s.use_overlap || int8_s.use_stream_k || int8_s.use_wi || int8_s.split_k != 1u)
+            throw std::runtime_error("INT8 dense must not enable FP8 large-M optimizations");
+        // allow_large_m_opt=false isolation (bias/segmented consumers)
+        const auto fused_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 512, 5120, 8192, 39, std::nullopt, false, hw39, false);
+        if (fused_s.block_m == 256 || fused_s.use_overlap || fused_s.use_stream_k || fused_s.use_wi)
+            throw std::runtime_error("allow_large_m_opt=false must skip FP8 Ext LUT, promotion, overlap and Split-K");
+        // Explicit configs override
+        const ConfigTuple explicit_cfg{39, 128, 256, 128, 64, 64, 4, {0, 0, 0}};
+        const auto exp_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 512, 5120, 8192, 39, explicit_cfg, true, hw39, false);
+        if (exp_s.block_m != 128 || exp_s.block_n != 256 || exp_s.dense_s2_opt ||
+            exp_s.use_overlap || exp_s.use_stream_k || exp_s.use_wi)
+            throw std::runtime_error("Explicit configs must disable adaptive/large-M overrides");
+        // Analytical 256x256 Tail-Split-K promotion (512x5120x8192 -> 256x256x128 S=4, tail=1, split_k=8)
+        const auto promo_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 512, 5120, 8192, 39, std::nullopt, true, hw39, false);
+        if (promo_s.block_m != 256 || promo_s.block_n != 256 || promo_s.block_k != 128 || promo_s.num_stages != 4 ||
+            !promo_s.use_overlap || !promo_s.use_stream_k || !promo_s.use_wi ||
+            promo_s.tail_tiles != 1u || promo_s.split_k != 8u ||
+            promo_s.fixup_grid_stride || promo_s.fixup_grid != 32u)
+            throw std::runtime_error("Unexpected analytical 256x256 Tail-Split-K schedule for 512x5120x8192");
+        // FP8 Ext LUT hit (256x5120x8192 -> 256x160x128 S=4, single-wave ov=0)
+        const auto ext_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 256, 5120, 8192, 39, std::nullopt, true, hw39, false);
+        if (ext_s.block_m != 256 || ext_s.block_n != 160 || ext_s.num_stages != 4 ||
+            ext_s.dense_s2_opt || ext_s.use_overlap || ext_s.use_stream_k || ext_s.use_wi)
+            throw std::runtime_error("Unexpected FP8 Ext LUT schedule for 256x5120x8192");
+        // DG_FP8_CHANNELWISE_PROMOTION=1 bypasses large-M opt at K > 4096
+        const auto fp32_promo_s = select_dense_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 512, 5120, 8192, 39, std::nullopt, true, hw39, true);
+        if (fp32_promo_s.use_overlap || fp32_promo_s.use_stream_k || fp32_promo_s.use_wi ||
+            fp32_promo_s.warp_m * fp32_promo_s.warp_n > 2048)
+            throw std::runtime_error("DG_FP8_CHANNELWISE_PROMOTION=1 must bypass large-M opt and constrain warp tile");
+        // Batched Tail-Only Split-K (8x1024x1024x4096) & restricted-SM fixup grid cap (num_sms=6)
+        const auto bmm_s = select_batched_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 8, 1024, 1024, 4096, 39, std::nullopt, true, hw39);
+        const auto bmm_r6 = select_batched_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 8, 1024, 1024, 4096, 6, std::nullopt, true, hw39);
+        const auto bmm_small = select_batched_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 8, 256, 1024, 4096, 39, std::nullopt, true, hw39);
+        const auto bmm_disallowed = select_batched_a8w8_cutlass3_schedule(
+            at::ScalarType::Float8_e4m3fn, 8, 1024, 1024, 4096, 39, std::nullopt, false, hw39);
+        if (!bmm_s.use_stream_k || !bmm_s.use_overlap || bmm_s.use_wi || bmm_s.fixup_grid_stride ||
+            !bmm_r6.use_stream_k || !bmm_r6.fixup_grid_stride || bmm_r6.fixup_grid != 6u ||
+            bmm_small.use_stream_k || bmm_disallowed.use_stream_k)
+            throw std::runtime_error("Unexpected batched Tail-Only Split-K policy schedule");
+        count += 10;
+    }
     return count;
 }
 

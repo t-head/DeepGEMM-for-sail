@@ -174,23 +174,19 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         return;
     }
 
-    ConfigTuple selected_config;
-    if (configs.has_value()) {
-        auto [ns, bm, bn, bk, wm, wn, nst, _sc] = *configs;
-        selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, nst,
-            deep_gemm_int8::get_smem_config(nst, k, bm, bn, bk, 1));
-    } else {
-        if (is_ppu1v5_device()) {
-            selected_config = deep_gemm_int8::get_best_configs_dense_ppu1v5(m, n, k, groups, num_sms);
-        } else {
-            selected_config = deep_gemm_int8::get_best_configs(
-                m, n, k, groups, num_sms, GemmType::Batched);
-        }
+    const bool allow_stream_k = !c.has_value() && d.stride(2) == 1;
+    const auto sched = deep_gemm_fp8_cutlass3::select_batched_a8w8_cutlass3_schedule(
+        a.scalar_type(), groups, m, n, k, num_sms, configs, allow_stream_k);
+    if (sched.use_stream_k) {
+        launch_dense_cutlass3_ppu1v5<true>(a, sfa, b, sfb, d, groups, m, n, k, sched, expr);
+        return;
     }
 
-    auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = selected_config;
+    auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] =
+        sched.to_legacy_config();
     auto SMSIZE = std::get<0>(smem_config);
     uint32_t kNumGroups = groups;
+    torch::Dtype dtype = a.dtype().toScalarType();
 
     using StrideA = cute::Stride<int64_t, cute::Int<1>, int64_t>;
     using StrideB = cute::Stride<int64_t, cute::Int<1>, int64_t>;
@@ -199,7 +195,6 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
     auto stride_B = StrideB{b.stride(1), cute::Int<1>{}, b.stride(0)};
     auto stride_D = StrideA{d.stride(1), cute::Int<1>{}, d.stride(0)};
 
-    torch::Dtype dtype = a.dtype().toScalarType();
     const void* converted_input_a = nullptr;
     const void* converted_input_b = nullptr;
     cutlass::bfloat16_t* converted_output =
