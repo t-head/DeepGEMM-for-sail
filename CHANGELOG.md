@@ -23,6 +23,11 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   paged scheduling metadata generation for small batches.
   See the [AVG indexer](docs/api/indexer.md#avg-indexer).
 
+- **M890 NVFP4 W4A8 MegaMoE**: adds complete routed execution with native K16 scales,
+  blockwise FP8 activation/weight scales, and caller-selected fused or per-call
+  full-weight decoding. Reuses FP8 blockwise transport and supports separate
+  master/replica banks and Graph replay.
+
 - **810E Mega-mHC**: supports per-token INT8 output in shifted and normal modes.
 
 - **M890 Mega-mHC**: `mega_mhc` adds an optional `shared_expert=None` argument
