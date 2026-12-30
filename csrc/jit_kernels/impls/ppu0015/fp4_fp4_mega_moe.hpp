@@ -452,7 +452,13 @@ static void ppu0015_fp4_fp4_mega_moe(
         int64_t(num_topk) * num_max_tokens_per_rank * hidden <= UINT32_MAX;
     // Both projections require complete 256-column tiles and 64-byte
     // packed K tiles. Do not inspect the routing buffer before capture.
-    const bool eligible = allow_decode && num_tokens > 0 && num_ranks >= 8 && num_ranks <= 32 &&
+    // Apply the EP64 limit before either plain or grouped decode can select a tile.
+    bool supported_ranks = num_ranks >= 8 && num_ranks <= 32;
+    if (num_ranks == 64 && get_env<int>("DG_MEGAMOE_FP4_DECODE_EP64", 0)) {
+        const int cap = get_env<int>("DG_MEGAMOE_FP4_DECODE_EP64_MAX_AVG_M", 130);
+        supported_ranks = cap <= 0 || expected_m - 1 <= cap;
+    }
+    const bool eligible = allow_decode && num_tokens > 0 && supported_ranks &&
         hidden % 512 == 0 && intermediate_hidden % 128 == 0 && intermediate_hidden >= 384 &&
         num_topk <= 16 && sms > 4;
     // Keep the existing optional EP32 overrides separate from automatic selection.
