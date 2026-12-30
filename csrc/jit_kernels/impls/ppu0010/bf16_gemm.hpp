@@ -1722,12 +1722,6 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         DG_HOST_ASSERT(!nonpersistent || !overlap_on);
         dim3 grid_cute_free(nonpersistent ? num_tiles : std::min(num_tiles, blocks_per_wave));
 
-        // Step 3: build the kernel name for the matching variant (explicit '='
-        // assignment avoids _ovlp_ovlp on re-entry) and compile ONLY that one
-        // kernel. Single compilation, single launch.
-        std::string cute_free_kernel_name =
-            overlap_on ? "ppu0015_bf16_deep_gemm_cute_free_ovlp" : "ppu0015_bf16_deep_gemm_cute_free";
-        if constexpr (WithC) cute_free_kernel_name += "_with_c";
         // A partial CTA can still consist entirely of full and empty warps.
         // Keep this distinct from CTA alignment in both codegen and the JIT key.
         const bool warp_column_store = Variant == Bf16GemmVariant::kDefault &&
@@ -1772,6 +1766,20 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             n % block_n == block_n - warp_n + 16 &&
             reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
             std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;
+        // Keep the selected packed tail store when preloading the next tile.
+        // Count the partial CTA in the two-wave panel reuse budget.
+        if (wide_tail && ppu1v5 &&
+            num_sms == device_runtime->get_prop()->multiProcessorCount &&
+            k > m && k <= 8192 && k % 64 == 0 && waves > 3 &&
+            tiles_n <= 2 * blocks_per_wave)
+            overlap_on = true;
+
+        // Step 3: build the kernel name for the matching variant (explicit '='
+        // assignment avoids _ovlp_ovlp on re-entry) and compile ONLY that one
+        // kernel. Single compilation, single launch.
+        std::string cute_free_kernel_name =
+            overlap_on ? "ppu0015_bf16_deep_gemm_cute_free_ovlp" : "ppu0015_bf16_deep_gemm_cute_free";
+        if constexpr (WithC) cute_free_kernel_name += "_with_c";
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
