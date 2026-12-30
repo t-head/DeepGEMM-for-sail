@@ -181,7 +181,7 @@ struct BufferedBf16Epilogue {
 // and vector-aligned N. Incomplete K rings restart instead of carrying a
 // prefetched prefix across the epilogue.
 template <int N, int K, int Stages, template <int, bool> class BufferedEpilogue = BufferedBf16Epilogue,
-          bool TN = false, bool SplitLastPair = false, bool TallPartial = false>
+          bool TN = false, bool SplitLastPair = false, bool TallPartial = false, bool PairColumns = false>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
     cutlass::platform::integral_constant<GemmType, GemmType::Normal>> {
@@ -225,6 +225,13 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     static_assert(!SplitLastPair || (!TN && kCarry), "split pairs require a complete NT ring");
     constexpr int group = TN && K >= 4096 ? 7 : 2;
     DenseGemmScheduler<256, 256, group> scheduler(p.scheduler);
+    constexpr int paired_columns = (N / 256 + 1) / 2;
+    if constexpr (PairColumns) {
+      static_assert(!TN && !SplitLastPair && !TallPartial && Stages == 4 && N % 256 == 0);
+      // Keep the original full-tile indices and launch only the first half
+      // of the linear compact row. Each owner advances to its second column.
+      scheduler.num_blocks -= N / 256 - paired_columns;
+    }
     auto fetch = [&](uint32_t& mb, uint32_t& nb) __attribute__((always_inline)) {
       if (!scheduler.fetch_next_work(mb, nb)) return false;
       if constexpr (SplitLastPair) {
@@ -274,7 +281,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
         uint32_t ta[2][3][4], tb[2][4][4];
         bool registers_ready = false;
         while (n < p.N) {
-          const int next_n = n + int(gridDim.x) * 256;
+          const int next_n = n + (PairColumns ? paired_columns : int(gridDim.x)) * 256;
           const bool next = next_n < p.N;
           float acc[3][4][8] = {};
           Loop<48>::run_buffered(tail, smem, warp, warp / 4, warp % 4, m, n, acc,

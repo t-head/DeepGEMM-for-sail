@@ -587,7 +587,7 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
 template <bool RowBias>
 class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime<RowBias>> {
 public:
-    enum class Tail { Generic, SplitPair, TallPartial };
+    enum class Tail { Generic, SplitPair, TallPartial, PairColumns };
     struct Args : PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args {
         bool wide = false;
         Tail tail = Tail::Generic;
@@ -626,6 +626,7 @@ __global__ void {3}(typename Kernel::Params params{6}) {{
                 args.wide ? "Bf16WideNtKernel" : "BufferedBf16Kernel",
             args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major,
             RowBias ? "" : "#include <deep_gemm/impls/bf16_wide_nt.cuh>\n",
+            args.tail == Tail::PairColumns ? ", deep_gemm::BufferedBf16Epilogue, false, false, false, true" :
             args.tail == Tail::SplitPair ? ", deep_gemm::BufferedBf16Epilogue, false, true" :
             args.tail == Tail::TallPartial ? ", deep_gemm::BufferedBf16Epilogue, false, false, true" : "");
     }
@@ -2558,6 +2559,17 @@ template <bool RowBias = false, bool TN = false>
     if (p2 && m >= 1024 && pair_rows > 256 && pair_rows <= 256 + 192 && (k / 64) % stages == 0) {
         args.tail = Runtime::Tail::SplitPair;
         args.launch_info.kernel_name += "_split_pair";
+    } else if (p2 && stages == 4 && m >= 1024 && pair_rows > 0 && pair_rows <= 192 &&
+               n % 256 == 0 && n <= 39 * 256 && k > 4 * 4 * 64 && k % 256 == 0) {
+        // Only pair compact columns when they would otherwise spill into an
+        // extra wave, and the final full wave has room for every pair.
+        const int cols = n / 256;
+        const int full = (m / 256) * cols;
+        const int free_slots = (39 - full % 39) % 39;
+        if (full > 3 * 39 && (cols + 1) / 2 <= free_slots && free_slots < cols) {
+            args.tail = Runtime::Tail::PairColumns;
+            args.launch_info.kernel_name += "_pair_columns";
+        }
     } else if (p2 && m % 256 > 192) {
         // All full and partial rows use the same 256-row loop.
         args.tail = Runtime::Tail::TallPartial;
