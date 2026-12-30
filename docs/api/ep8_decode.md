@@ -1,0 +1,74 @@
+# EP8 MXFP4 decode on PPU0015
+
+`deep_gemm.mega.ep8_decode.EP8Decode` is an experimental opt-in forward
+for 256 routed experts, Top-8, hidden size 6144 and intermediate size 2048.
+Each of the eight local ranks owns a contiguous range of 32 experts. It
+implements unclamped SwiGLU. The existing MegaMoE API is unchanged.
+
+## Usage
+
+Select one device per rank and initialize a peer-accessible process group
+before allocating the plan. Call the constructor on each rank with the
+same capacity. Use 1–128 tokens per rank. For an idle rank, pass a masked
+row and ignore its result. For other shapes use the standard MegaMoE API.
+
+```python
+import torch
+import deep_gemm
+from deep_gemm.mega.ep8_decode import EP8Decode
+
+# Prepare these once, outside graph capture.
+plan = EP8Decode(group, max_tokens=128)
+w1, w2 = deep_gemm.transform_weights_for_mega_moe(raw_gate_up, raw_down)
+out = torch.empty_like(x)
+plan(x, topk_ids, topk_weights, w1, w2, out)
+```
+
+- Supply contiguous BF16 input and output of shape `[T,6144]`, int64 IDs
+  and FP32 weights of shape `[T,8]`. Use distinct expert IDs 0–255 per row.
+  Use -1 in masked slots. The caller is responsible for valid ID values.
+- Prepare the two weight pairs exactly once from the same raw shapes and
+  scale layout as the public W4A4 entry. Input quantization is part of the
+  forward. No separate pre-dispatch call is needed.
+- Keep the plan and all captured tensors alive through the last replay.
+  Submit calls in the same order on every rank, serially on one stream.
+  Replaying a graph uses the captured tensor addresses and row count.
+  Copy fresh inputs into those tensors before the next replay.
+
+## Execution
+
+Dispatch packs each token in MXFP4 and sends one packet to each destination
+that owns a selected expert. For a given destination and row, all eight
+sources must agree on the slot mask, local expert IDs, packed activations
+and scale bytes to share the computation. Otherwise that destination handles
+each source separately. The decision is local to each destination.
+
+The first expert GEMM uses M16 and fuses SwiGLU and requantization. The
+second uses M32 and returns BF16 tiles to their source ranks. A shared tile
+goes to all eight ranks. Each source applies its own routing weights, starting
+with the first two slots. Sharing saves expert computation. Dispatch and the
+eight return destinations still cost time, especially for independent routes.
+
+## Validation
+
+Run on eight otherwise idle PPU0015 devices from the checkout after building
+the host extension. The benchmark uses seeded synthetic weights and inputs.
+
+```bash
+torchrun --standalone --nproc-per-node=8 tests/test_ep8_decode.py \
+    --rows 64 128 --rounds 5 --iters 100 --checked 4
+```
+
+Omit `--rows` for the wider sweep. The test compares every output element
+on every rank against the public implementation, both eagerly and after
+graph replay. It checks selected rows against the distributed quantization-aware
+reference with the repository's difference threshold. Cases include independent,
+half-shared, shared and skewed traffic, plus changed IDs, scales, activations,
+routing weights and masked slots. The skew case routes only to 12 experts on
+rank zero and deliberately stresses imbalance.
+
+The timing includes BF16 pre-dispatch through weighted reduction for both
+paths. Each sample is the slowest rank's mean graph replay time over the
+requested iteration count. The run alternates order and reports all samples
+and the median in microseconds. Model loading, JIT compilation, routing,
+attention and request scheduling are outside this measurement.

@@ -7,6 +7,7 @@
 
 #include "../jit_kernels/impls/ppu0010/int8_int8_mega_moe.hpp"
 #include "../jit_kernels/impls/ppu0015/fp4_fp4_mega_moe.hpp"
+#include "../jit_kernels/impls/ppu0015/ep8_decode.hpp"
 #include "../jit_kernels/impls/ppu0015/fp8_fp8_mega_moe.hpp"
 #include "../jit_kernels/impls/ppu0015/bf16_fp4_mega_moe.hpp"
 #include "../jit_kernels/impls/ppu0015/fp8_fp4_mega_moe.hpp"
@@ -803,6 +804,9 @@ static void int8_int8_mega_moe(
 }
 
 static void register_apis(pybind11::module_& m) {
+    py::class_<EP8DecodePlan>(m, "_EP8DecodePlan")
+        .def(py::init<int>())
+        .def("run", &EP8DecodePlan::run);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe);
     m.def("bf16_fp4_mega_moe", &bf16_fp4_mega_moe);
     m.def("fp8_fp8_mega_moe", &fp8_fp8_mega_moe);
