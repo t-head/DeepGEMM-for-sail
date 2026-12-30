@@ -1643,14 +1643,17 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         const int waves = blocks_per_wave > 0 ? (num_tiles + blocks_per_wave - 1) / blocks_per_wave : 0;
         bool overlap_on = (waves > 3) && (k <= 2048);
         // With at most two waves per row, the M-pair swizzle revisits
-        // a B panel within four waves. On three-stage rectangles start
+        // a B panel within four waves. On eligible rectangular grids start
         // the next tile's first load under the output stores.
         if constexpr (Variant == Bf16GemmVariant::kDefault &&
                       std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
             if (use_memory_policies && !limited &&
-                num_stages == 3 && block_k == 64 && warp_k == block_k &&
-                block_m == 4 * warp_m && block_n == 4 * warp_n &&
-                std::min(block_m, block_n) == 256 && std::max(block_m, block_n) == 320 &&
+                block_k == 64 && warp_k == block_k &&
+                ((num_stages == 3 && block_m == 4 * warp_m && block_n == 4 * warp_n &&
+                  std::min(block_m, block_n) == 256 && std::max(block_m, block_n) == 320) ||
+                 (num_stages == 4 && block_m == 224 && block_n == 256 &&
+                  warp_m == 112 && warp_n == 32 && layout.nt() && !WithC &&
+                  std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0)) &&
                 bf16_overlap_rectangle(m, n, k, block_n, waves, blocks_per_wave))
                 overlap_on = true;
         }
