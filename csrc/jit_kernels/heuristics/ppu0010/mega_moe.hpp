@@ -13,6 +13,7 @@
 #include <tuple>
 #include "adaptive_tile_selector.hpp"
 #include "../ppu0015/common_fp4.hpp"
+#include <deep_gemm/common/types.cuh>
 #include <deep_gemm/layout/ppu0010_dispatch_layout.cuh>
 #include <deep_gemm/epilogue/gated_activation.cuh>
 
@@ -57,6 +58,7 @@ struct MegaMoEPhaseConfig {
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
+    bool trim_mma_rows = false;
 };
 
 static constexpr int fp4_pre_dispatch_threads(int hidden) {
@@ -90,7 +92,9 @@ static Stage1RoutePolicy select_stage1_routes(
     return token_waves_fit && !spread_peer_work ? Stage1RoutePolicy::PerToken : Stage1RoutePolicy::PerPeer;
 }
 
-struct MegaMoEL2Config : MegaMoEPhaseConfig {};
+struct MegaMoEL2Config : MegaMoEPhaseConfig {
+    bool warp_pipeline = false;
+};
 
 struct MegaMoEConfig {
     MegaMoEL1Config l1;
@@ -373,6 +377,35 @@ static MegaMoEL2Config get_l2_config(
     DG_HOST_ASSERT(config.block_n == 128 || config.block_n == 256);
     config.smem_size = std::max(config.smem_size, bf16_scatter_smem_size(config));
     return {config};
+}
+
+// A 2K EP8 chunk routes about 236 rows per physical slot. Allow room for
+// imbalance on one BM288 tile. Longer queues favor the default pipeline.
+static bool use_flash_pipeline(int ranks, int groups, int masters, int topk, int hidden,
+                               int intermediate, int tokens, int num_sms) {
+    return ranks == 8 && num_sms == 39 && groups == 52 && (masters == 52 || masters == 48) &&
+           topk == 6 && hidden == 5120 && intermediate == 2304 && tokens == 2048;
+}
+
+static MegaMoEConfig get_flash_config(int ranks, int groups, int hidden, int intermediate,
+                                      int num_sms, bool has_replicas) {
+    // Compact the input scales only for GEMM1. The final stage omits the tail padding.
+    constexpr int bm = 288, bn = 256, bk = 128, stages = 3;
+    const auto [padding, tail] = deep_gemm_fp4_common::get_sf_padding(bm);
+    const int smem1 = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        stages, bm, bn, 48, 64, bk, intermediate * 2, false, false)) - stages * padding + tail;
+    // Separate replica weights use one full K stripe and one fewer copy CTA.
+    const int k = hidden / 2;
+    const MegaMoEL1Config l1{{num_sms, bm, bn, bk, 48, 64, stages, smem1},
+                             has_replicas ? 3 : 4, has_replicas ? k / bk : aligned_copy_ktpf(k, bk, 16),
+                             has_replicas};
+    constexpr int rows = scatter_pipeline::kBlockM;
+    const int smem2 = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        stages, rows, bn, 64, 64, bk, hidden, false, false)) + rows * bn * sizeof(uint16_t);
+    DG_HOST_ASSERT(smem1 <= deep_gemm_fp4_common::kPpuSmemCapacity &&
+                   smem2 <= deep_gemm_fp4_common::kPpuSmemCapacity &&
+                   fused_tile_fits(l1, ranks, groups));
+    return {l1, {{num_sms, rows, bn, bk, 64, 64, stages, smem2}, true}};
 }
 
 inline TuningConfig tuning_config(const TuningWorkload& workload) {
