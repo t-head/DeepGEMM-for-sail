@@ -2488,6 +2488,11 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
         c ? d.copy_(*c) : d.zero_();
 }
 
+// The S3 prefix consumes exactly two whole BK64 panels.
+static inline bool bf16_prefix_only_grid(int m, int n, int k) {
+    return k == 2 * 64 && m >= 4096 && n % 256 == 0 && buffered_output_grid(m, n);
+}
+
 // Keep the retained strategy out of the legacy dispatcher's stack frame and
 // shortcut cache. The caller checks output dtype and handles C accumulation.
 template <bool RowBias = false, bool TN = false>
@@ -2502,7 +2507,9 @@ template <bool RowBias = false, bool TN = false>
     const auto prop = device_runtime->get_prop();
     const int sms = get_num_tensor_sms_810e();
     const bool p2 = !RowBias && !TN && std::strcmp(prop->name, "ZW-M890P2") == 0;
-    const int ring_stages = buffered_output_stages(m, n, k, sms,
+    const bool prefix_only = p2 && sms == buffered_ctas && prop->multiProcessorCount == buffered_ctas &&
+                             bf16_prefix_only_grid(m, n, k);
+    const int ring_stages = prefix_only ? 3 : buffered_output_stages(m, n, k, sms,
         prop->multiProcessorCount, p2 || std::strcmp(prop->name, "ZW-M890P") == 0, true, TN);
     if (p2) {
         // Preserve the adaptive tile when changing the grid would add padding
@@ -2732,7 +2739,8 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         const bool partial_short_ring = m > 512 && m < 1024 && m % 256 > 192 &&
             k < 2048 && (k % (3 * 64) == 0 || k % (4 * 64) == 0) &&
             1LL * (m / 256) * (n / 256) >= 2 * 39;
-        if (layout.nt() && buffered_output_shape_stages(m, n, k) &&
+        if (layout.nt() && (buffered_output_shape_stages(m, n, k) ||
+                            bf16_prefix_only_grid(m, n, k)) &&
             // A complete ring can prefetch across output tiles even
             // when the reduction extends past the row count on P2.
             (buffered_output_automatic(m, n, k) ||

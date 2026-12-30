@@ -7,7 +7,7 @@ namespace deep_gemm {
 // A distinct early-producer schedule leaves the legacy mainloop header and
 // every fallback JIT dependency untouched. Share its fragment loads, copy/MMA
 // atoms and Params; retain only the different producer/wait/carry orchestration.
-template <int WarpM, int Stages, bool TN = false>
+template <int WarpM, int Stages, bool TN = false, bool PrefixOnly = false>
 struct BufferedBf16Mainloop {
   using Element = cutlass::bfloat16_t;
   using G2S = copy::AiuG2SAtom<Element, TN ? 64 : 256, TN ? 256 : 64>;
@@ -37,12 +37,14 @@ struct BufferedBf16Mainloop {
       float (&acc)[R][4][8], uint32_t (&ar)[2][R][4], uint32_t (&br)[2][4][4]) {
     Legacy::template load_next_fragments<2 * Pair>(smem, next, wa, wb, ba, bb, ar[1], br[1]);
     multiply(acc, ar[0], br[0]);
-    if constexpr (Pair == 1) {
+    if constexpr (Pair == 1 && !PrefixOnly) {
       // Early G2S already fenced the new group into the spare ring slot.
       cutlass::arch::cp_async_wait<Stages - 2>();
       __syncthreads();
     }
-    Legacy::template load_next_fragments<2 * Pair + 1>(smem, next, wa, wb, ba, bb, ar[0], br[0]);
+    // The second prefix tile has no successor. Never read the scratch stage.
+    if (!PrefixOnly || Pair == 0 || next == 1)
+      Legacy::template load_next_fragments<2 * Pair + 1>(smem, next, wa, wb, ba, bb, ar[0], br[0]);
     multiply(acc, ar[1], br[1]);
     if constexpr (Pair == 0) pairs<1>(smem, next, wa, wb, ba, bb, acc, ar, br);
   }
@@ -94,6 +96,16 @@ struct BufferedBf16Mainloop {
       Params const& p, char* smem, int warp, int wr, int wc, int m, int n,
       float (&acc)[R][4][8], uint32_t (&ar)[2][R][4], uint32_t (&br)[2][4][4],
       bool ready, bool reuse, bool prefetch_next, int next_m, int next_n) {
+    if constexpr (PrefixOnly) {
+      static_assert(Stages == 3 && Prefetch == 2 && !TN);
+      // Both input groups are already committed. Drain them before any S2R.
+      cutlass::arch::cp_async_wait<0>();
+      __syncthreads();
+      tile(smem, 0, 1, wr, wc, false, acc, ar, br);
+      tile(smem, 1, 0, wr, wc, true, acc, ar, br);
+      __syncthreads();
+      return;
+    }
     const int tiles = math::ceil_div(p.K, 64);
     if (Stages != 3 || !ready) {
       cutlass::arch::cp_async_wait<Prefetch - 1>();
@@ -189,15 +201,19 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
       true, true, true, true, cutlass::platform::integral_constant<GemmType, GemmType::Normal>>;
   using Element = cutlass::bfloat16_t;
   using Params = typename Base::Params;
+  static constexpr bool kPrefixOnly = Stages == 3 && !TN && !SplitLastPair && !PairColumns &&
+                                      N % 256 == 0 && K == (Stages - 1) * 64;
   template <int WarpM>
-  using Loop = BufferedBf16Mainloop<WarpM, Stages, TN>;
+  using Loop = BufferedBf16Mainloop<WarpM, Stages, TN, kPrefixOnly>;
   static constexpr bool kDouble = Stages == 3;
   static constexpr int kPrefetch = Stages - 1;
   static constexpr int kScratch = kPrefetch * 256 * 64 * sizeof(Element);
   static constexpr bool kCarry = (1 + (K - 1) / 64) % Stages == 0;
+  static_assert(!kPrefixOnly || (!kCarry && kPrefetch == 2 && K / 64 == kPrefetch),
+                "prefix-only reductions must restart after every store");
   static_assert(Stages == 3 || kCarry, "only three-stage rings support a partial fill");
   static_assert(!TN || N % 256 == 0, "TN requires complete output columns");
-  static_assert(N > 0 && N % 8 == 0 && K >= 192 && (TN || K % 64 == 0),
+  static_assert(N > 0 && N % 8 == 0 && (K >= 192 || kPrefixOnly) && (TN || K % 64 == 0),
                 "vector-aligned output and whole NT reduction tiles required");
   static_assert(16 * BufferedEpilogue<64, kDouble>::kWarpBytes <= 256 * 64 * sizeof(Element),
                 "warp scratch fits one unissued A/B stage");
