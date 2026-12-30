@@ -373,8 +373,10 @@ inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_wide_n_tile
         return std::nullopt;
     // Safety cap: the fixed stages must fit the device SMEM budget.
     const int smem_budget = std::min<int>(deep_gemm_adaptive::SMEM_SIZE, prop->sharedMemPerMultiprocessor);
-    while (stages > 2 && std::get<0>(get_smem_config(stages, k, bm, bn, bk)) > smem_budget)
+    while (std::get<0>(get_smem_config(stages, k, bm, bn, bk)) > smem_budget) {
+        if (stages == 2) return std::nullopt;
         --stages;
+    }
     return deep_gemm_adaptive::AdaptiveResult{num_sms, bm, bn, bk, wm, wn, bk, stages};
 }
 

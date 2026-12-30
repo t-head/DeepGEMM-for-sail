@@ -1200,10 +1200,15 @@ def test_fp4_mega_moe_ep64_decode(enabled, tokens, fused, mega_moe_group, monkey
 def test_fp4_mega_moe_decode_graph(model, mega_moe_group, monkeypatch):
     """Exercise graph replays, including ranks crossing the one-kernel cutoff."""
     world = mega_moe_group.size()
-    if world not in (8, 16, 32):
-        pytest.skip("FP4 decode requires EP8, EP16 or EP32")
-    case = replace(model, worlds=(8, 16, 32), routing="random",
-                   tokens=(1, 8, 32, 64, 112, 128, 192, 224, 256, 384, 512, 513, 1024))
+    if world == 64:
+        if model.name not in ("flash_redundant", "kimi_k32"):
+            pytest.skip("EP64 replay covers Flash with 448 experts and Kimi K3.2")
+        monkeypatch.delenv("DG_MEGAMOE_FP4_DECODE_EP64", raising=False)
+        # Flash moves from plain to grouped decode between 150 and 151 tokens.
+        case = replace(model, worlds=(64,), capacity=1024, routing="random", tokens=(32, 150, 151, 256, 1024))
+    else:
+        case = replace(model, worlds=(8, 16, 32), routing="random",
+                       tokens=(1, 8, 32, 64, 112, 128, 192, 224, 256, 384, 512, 513, 1024))
     case.require_world()
     rng = torch.Generator(device="cuda").manual_seed(20261212 + dist.get_rank())
     local = case.experts // mega_moe_group.size()
@@ -1216,7 +1221,8 @@ def test_fp4_mega_moe_decode_graph(model, mega_moe_group, monkeypatch):
     monkeypatch.delenv("DG_MEGAMOE_DECODE_ROUTE", raising=False)
     try:
         # Different ranks may choose different BM or fall back to two launches.
-        mixed = (8, 32, 128, 512)[dist.get_rank() % 4]
+        mixed_sizes = (32, 150, 151, 1024) if world == 64 else (8, 32, 128, 512)
+        mixed = mixed_sizes[dist.get_rank() % 4]
         for uniform in (*case.tokens, None):
             tokens = mixed if uniform is None else uniform
             def random_inputs():

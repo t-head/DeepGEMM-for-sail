@@ -130,9 +130,10 @@ void ppu0015_fp4_mega_moe_decode(
         if (pending) comm::grid_wait(*signals, phase);
     }
     comm::scatter_release<Ranks>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, DownBN == 256);
-    constexpr bool wait_by_rank = Up::kDecodeGroupM > 1 || Up::kJoinAfterUp;
+    // Wider EP groups use the full barrier and its 64-bit writer mask.
+    constexpr bool wait_by_rank = Down::Kernel::kWaitByRank &&
+                                  (Up::kDecodeGroupM > 1 || Up::kJoinAfterUp);
     if constexpr (wait_by_rank) {
-        static_assert(Down::Kernel::kWaitByRank);
         moe_reduce_dispatch<true, TopK, DownN, Ranks, Down::Kernel::MaxThreadsPerBlock,
                             Parts, Reducers, epilogue::kTokenPanelMask<DownN>, true>(
             peers.template get_base_ptr<const __ppu_bfloat16*>(), reduce.ids, reduce.weights,
