@@ -55,6 +55,13 @@ namespace scatter_pipeline {
 inline constexpr int kComputeThreads = 256;
 inline constexpr int kScatterThreads = 256;
 inline constexpr int kCtaThreads = kComputeThreads + kScatterThreads;
+inline constexpr int kBlockM = 128;
+inline constexpr int kRowsPerSlot = 32;
+
+// A deferred writeback can hand off the entire previous tile without waiting for slot reuse.
+constexpr int num_slots(bool overlap) {
+    return overlap ? kBlockM / kRowsPerSlot : 3;
+}
 }  // namespace scatter_pipeline
 
 struct MegaMoEReplicaWeights {

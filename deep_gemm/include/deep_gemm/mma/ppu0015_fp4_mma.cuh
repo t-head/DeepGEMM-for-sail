@@ -77,7 +77,8 @@ template <
   bool WarpSpecialized_ = false,
   bool AdaptiveRows = false,
   bool SplitOperandLoads = default_fp4_split_loads(size<0>(TileShape_{}), size<1>(TileShape_{})),
-  bool DeferScatterStores = false>
+  bool DeferScatterStores = false,
+  bool CompactSFA = false>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -196,7 +197,7 @@ struct CollectiveMmaScaleFp4
     }
   }
 
-  static constexpr int SwizzlePaddingSFA = deduce_smem_swizzle_padding_sf(shape<0>(TileShape{}));
+  static constexpr int SwizzlePaddingSFA = CompactSFA ? 0 : deduce_smem_swizzle_padding_sf(shape<0>(TileShape{}));
   static constexpr auto smem_layout_sfa = deduce_smem_layout_sf(SmemLayoutSFA_{}, Int<SwizzlePaddingSFA>{});
   using SmemLayoutSFA = decltype(smem_layout_sfa);
 
@@ -418,9 +419,9 @@ struct CollectiveMmaScaleFp4
 
   // Compute one scheduled FP4 tile. The caller owns traversal and the epilogue.
   template <int PrefetchOnly = 0, int StripeK = 0,
-            class ProblemShape, class BlockCoord, class Fragment>
+            class ProblemShape, class BlockCoord, class Fragment, class Finish = decltype(nullptr)>
   static CUTLASS_DEVICE auto compute_tile(Params const& params, ProblemShape const& problem,
-      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem, PipelineState pipeline = {}) {
+      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem, PipelineState pipeline = {}, Finish finish = nullptr) {
     CollectiveMmaScaleFp4 mma(params, problem);
     auto inputs = mma.load_init(problem, coord, params);
     auto const& a = get<0>(inputs);
@@ -434,11 +435,11 @@ struct CollectiveMmaScaleFp4
           cute::make_coord_iterator(shape<2>(a)), size<2>(a), residue, thread_idx, smem);
       return residue;
     }
-    clear(accumulators);
+    if constexpr (std::is_same_v<Finish, decltype(nullptr)>) clear(accumulators);
     auto run_math = [&](auto mma_rows) {
       constexpr int Rows = decltype(mma_rows)::value;
       mma.template operator()<Rows, 0, StripeK>(accumulators, inputs, accumulators,
-          cute::make_coord_iterator(shape<2>(a)), size<2>(a), residue, thread_idx, smem, pipeline);
+          cute::make_coord_iterator(shape<2>(a)), size<2>(a), residue, thread_idx, smem, pipeline, finish);
     };
     if constexpr (AdaptiveRows) {
       constexpr int NumGroups = decltype(size<1>(accumulators))::value;
@@ -456,7 +457,7 @@ struct CollectiveMmaScaleFp4
     class FrgTensorD,
     class FrgTensorC,
     class KTileIterator,
-    class ResidueMNK
+    class ResidueMNK, class Finish = decltype(nullptr)
   >
   CUTLASS_DEVICE void
   operator() (
@@ -466,7 +467,7 @@ struct CollectiveMmaScaleFp4
       KTileIterator k_tile_iter, int k_tile_count,
       ResidueMNK residue_mnk,
       int thread_idx,
-      char *smem_buf, PipelineState pipeline = {})
+      char *smem_buf, PipelineState pipeline = {}, Finish finish = nullptr)
   {
     using namespace cute;
 
@@ -597,7 +598,7 @@ struct CollectiveMmaScaleFp4
       }
     };
 
-    // Start async loads for all pipes but the last
+    // Retire the preceding tile after priming two stages for the next one.
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (k_tile_count > 0){
@@ -606,6 +607,13 @@ struct CollectiveMmaScaleFp4
         advance_k_tile();
       }
       if (k_pipe >= pipeline.preloaded_stages) cp_async_fence();
+      if constexpr (!std::is_same_v<Finish, decltype(nullptr)>) {
+        static_assert(DispatchPolicy::Stages >= 2);
+        if (k_pipe == 1) {
+          finish();
+          clear(accum);
+        }
+      }
       --k_tile_count;
     }
 
@@ -714,7 +722,8 @@ struct CollectiveMmaScaleFp4
 
     // Only MegaMoE L1 supplies a static K extent through its SFA partitions.
     // Leave the first tile in the existing prologue and peel the last one.
-    constexpr bool peel_last = SfaTotalKTiles > 1 && (BlockM == 128 || BlockM == 256);
+    constexpr bool peel_last = SfaTotalKTiles > 1 && (CompactSFA || BlockM == 128 || BlockM == 256);
+    if constexpr (CompactSFA && peel_last) k_tile_count = SfaTotalKTiles - DispatchPolicy::Stages;
     auto process_kblock_iterations = [&](auto k_block, auto last) {
       if constexpr (k_block == K_BLOCK_MAX - 1)
       {

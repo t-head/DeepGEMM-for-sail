@@ -95,12 +95,15 @@ inline const TileConfig& get_tile_config_smallK() {
     return config;
 }
 
-// uint16 scale storage, including the AIU bank-conflict padding. cosize omits
-// the unused tail of the last stage, so callers subtract the second result once.
+// AIU padding per stage and the unused tail omitted by cosize on the last stage.
+inline constexpr std::pair<int, int> get_sf_padding(int block_mn) {
+    return block_mn <= 64 ? std::pair{0, 0} : std::pair{32 * ((block_mn + 63) / 64), 32};
+}
+
 inline constexpr std::pair<int, int> get_sf_per_stage_size(int block_mn, int block_k) {
     const int bytes = block_mn * ((block_k + 31) / 32) * 2;
-    return block_mn <= 64 ? std::pair{bytes, 0}
-                         : std::pair{bytes + 32 * ((block_mn + 63) / 64), 32};
+    const auto [padding, tail] = get_sf_padding(block_mn);
+    return {bytes + padding, tail};
 }
 
 std::tuple<int, int, int> get_smem_config_fp4(int num_stages, int block_m, int block_n, int warp_m, int warp_n,

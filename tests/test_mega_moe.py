@@ -98,7 +98,7 @@ CASES = (
     MegaMoECase("deepseek_v4_pro", 7168, 3072, 384, 6, 8192, tokens=MODEL_TOKENS, clamp=10.0, worlds=(8,)),
     MegaMoECase("deepseek_v4_flash", 4096, 2048, 256, 6, 4096, tokens=MODEL_TOKENS, clamp=10.0, worlds=(4,)),
     MegaMoECase("deepseek_v41_flash", 5120, 2304, 384, 6, 4096,
-                tokens=MODEL_TOKENS, clamp=10.0, worlds=(8, 16)),
+                tokens=MODEL_TOKENS, clamp=10.0, worlds=(4, 8, 16, 32)),
     MegaMoECase("glm52", 6144, 2048, 256, 8, 4096, tokens=MODEL_TOKENS, worlds=(8,)),
     MegaMoECase("kimi_k3", 3584, 3072, 896, 16, 4096, tokens=MODEL_TOKENS, activation="situ", worlds=(8, 16),
                 situ_beta=4., situ_linear_beta=25.),
@@ -682,7 +682,7 @@ def _check_mega_moe(case, source, requested, pipeline, reference, *, check=True,
                 reference_tokens=0, max_diff=MAX_DIFF, max_relative_l2=None,
                 replicas=False, edge_cases=False, verbose=True,
                 routing_weights=None, routing_ids=None, workspace=None,
-                high_precision_reference=None):
+                high_precision_reference=None, boundary_reference=None):
     """Check a complete forward, then reuse its workspace with graph replay."""
     rank, world, count = dist.get_rank(), dist.get_world_size(), source.shape[0]
     _compile_kernels(pipeline)
@@ -699,6 +699,8 @@ def _check_mega_moe(case, source, requested, pipeline, reference, *, check=True,
     if check:
         checked = min(requested, reference_tokens) if reference_tokens else requested
         replay_metrics = []
+        boundary_metrics = []
+
         def check_reference(result):
             expected = reference(checked)
             assert result.isfinite().all(), (rank, "nonfinite pipeline output")
@@ -709,6 +711,8 @@ def _check_mega_moe(case, source, requested, pipeline, reference, *, check=True,
             assert metrics[0].item() < max_diff, (case.name, "pipeline diff", metrics.tolist())
             if max_relative_l2 is not None:
                 assert metrics[1].item() < max_relative_l2, (case.name, "pipeline relative L2", metrics.tolist())
+            if boundary_reference is not None:
+                boundary_metrics.append(boundary_reference(result, max_diff))
             replay_metrics.append(metrics.tolist())
             return metrics
 
@@ -743,6 +747,12 @@ def _check_mega_moe(case, source, requested, pipeline, reference, *, check=True,
             torch.cuda.synchronize()
             torch.testing.assert_close(replayed, actual, rtol=0, atol=0)
             check_reference(replayed)
+        if boundary_metrics:
+            rows = [_flash_boundary_rows(n) for n in counts]
+            worst = torch.stack(boundary_metrics).amax(dim=0).tolist()
+            report["correctness"]["boundary"] = dict(
+                checks=len(boundary_metrics), rows_per_rank=rows,
+                max_diff_per_rank_row=[errors[:len(indices)] for errors, indices in zip(worst, rows)])
         report["correctness"]["max_replay_pipeline_diff"] = max(m[0] for m in replay_metrics[1:])
         report["correctness"]["max_replay_relative_l2"] = max(m[1] for m in replay_metrics[1:])
         if workspace is not None:
@@ -1023,7 +1033,8 @@ def test_mega_moe_smoke_nan_slots(mega_moe_smoke):
 
 @torch.inference_mode()
 def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=False,
-                  replicas=False, verbose=True, fast_math=True):
+                  replicas=False, verbose=True, fast_math=True, check_boundaries=False,
+                  separate_replicas=0, rank_tokens=None):
     """Run the public complete operator against an independent mathematical reference."""
     rank_idx, num_ranks = dist.get_rank(), dist.get_world_size()
     num_experts_per_rank = case.experts // num_ranks
@@ -1033,6 +1044,15 @@ def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=Fal
     l2_weights_raw = _make_weights(num_experts_per_rank, case.hidden, case.intermediate, .125, rng, case.precision)
     l1_weights, l2_weights, replica_options = _transform_weights(
         l1_weights_raw, l2_weights_raw, case.activation, replicas)
+    if separate_replicas:
+        assert 0 < separate_replicas < num_experts_per_rank
+        # Keep the raw weights together for the mathematical reference. The
+        # public operator must address the last slots through separate pointers.
+        replica_options = dict(
+            l1_weights_replicas=tuple(t[-separate_replicas:].clone() for t in l1_weights),
+            l2_weights_replicas=tuple(t[-separate_replicas:].clone() for t in l2_weights))
+        l1_weights = tuple(t[:-separate_replicas] for t in l1_weights)
+        l2_weights = tuple(t[:-separate_replicas] for t in l2_weights)
     sym_buffer = deep_gemm.SymmBuffer(group, case.experts, case.capacity, case.topk,
                                      case.hidden, case.intermediate, activation=case.activation, mma_type=case.mma_type)
     reports = []
@@ -1042,6 +1062,10 @@ def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=Fal
         for requested in case.tokens:
             empty_rank = edge_cases and num_ranks > 1 and requested == 1 and rank_idx == num_ranks - 1
             num_tokens = 0 if empty_rank else requested
+            if rank_tokens is not None:
+                assert len(rank_tokens) == num_ranks and min(rank_tokens) >= 0
+                assert max(rank_tokens) == requested <= case.capacity
+                num_tokens = rank_tokens[rank_idx]
             topk_idx = _make_routes(case, case.capacity, rng)
             topk_weights = torch.rand(case.capacity, case.topk, device="cuda", generator=rng).softmax(-1)
             topk_idx[num_tokens:], topk_weights[num_tokens:] = -1, 0
@@ -1065,11 +1089,28 @@ def _run_mega_moe(case, group, *, check=True, reference_tokens=0, edge_cases=Fal
                     activation_alpha=case.activation_alpha, **replica_options)
                 return y
 
+            def boundary_reference(actual, limit):
+                # Re-read the current inputs on every replay. All ranks enter the
+                # same collectives, including those with no live tokens.
+                rows = _flash_boundary_rows(num_tokens)
+                index = torch.tensor(rows, device=x.device, dtype=torch.long)
+                expected = _reference_mega_moe(
+                    case, _flash_pad_rows(x, index), _flash_pad_rows(routed_idx, index, -1),
+                    _flash_pad_rows(routed_weights, index), l1_weights_raw, l2_weights_raw,
+                    len(rows), _FLASH_SAMPLE_SIZE)
+                errors = _flash_row_errors(actual.index_select(0, index), expected)
+                padded = errors.new_zeros(_FLASH_SAMPLE_SIZE)
+                padded[:len(rows)] = errors
+                gathered = _all_gather(padded)
+                assert gathered.max().item() < limit, (case.name, rows, gathered.tolist())
+                return gathered
+
             report = _check_mega_moe(
                 case, x, requested, run_fused,
                 lambda checked: _reference_mega_moe(case, x_bf16, topk_idx, topk_weights,
                     l1_weights_raw, l2_weights_raw, num_tokens, checked),
                 workspace=sym_buffer, check=check, reference_tokens=reference_tokens,
+                boundary_reference=boundary_reference if check_boundaries else None,
                 replicas=replicas, edge_cases=edge_cases, verbose=False,
                 routing_weights=routed_weights, routing_ids=routed_idx,
                 max_relative_l2=0.015 if case.precision == "int8_channelwise" else None,
@@ -1147,6 +1188,107 @@ def test_mega_moe_physical_experts(case, mega_moe_group):
         pytest.skip("requires multiple local physical experts")
     _run_mega_moe(replace(case, routing="random"), mega_moe_group,
                   replicas=True, edge_cases=True, verbose=False)
+
+
+def test_mega_moe_flash_decode_tiles(mega_moe_group):
+    # Hold global verify rows constant across EP sizes. With 448 physical
+    # experts and Top-6 these batches average 27, 55 and 110 rows per slot.
+    flash = next(case for case in CASES if case.name == "deepseek_v41_flash")
+    case = replace(flash, experts=448, worlds=(4, 8, 16, 32), routing="random",
+                   tokens=tuple(rows // dist.get_world_size() for rows in (2048, 4096, 8192)))
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, reference_tokens=0, edge_cases=True, verbose=False)
+
+
+@pytest.mark.parametrize("replicas", [False, True])
+def test_mega_moe_flash_irregular(mega_moe_group, replicas):
+    case = MegaMoECase("flash_irregular", 5120, 2304, 416, 6, 4096,
+                       tokens=(1, 128, 768, 1024, 2048, 4093), clamp=10.0, worlds=(8,), routing="skewed")
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, reference_tokens=32, edge_cases=True,
+                  check_boundaries=True, replicas=replicas, verbose=False)
+
+
+@pytest.mark.parametrize("separate_replicas", [0, 4], ids=["packed", "separate"])
+def test_mega_moe_flash_split_replicas(mega_moe_group, separate_replicas):
+    case = MegaMoECase("flash_split_replicas", 5120, 2304, 416, 6, 4096,
+                       tokens=(2047, 2048, 2049), clamp=10.0, worlds=(8,), routing="random")
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, reference_tokens=32, edge_cases=True, check_boundaries=True,
+                  replicas=True, separate_replicas=separate_replicas, verbose=False)
+
+
+@pytest.mark.parametrize("separate_replicas", [0, 4], ids=["packed", "separate"])
+def test_mega_moe_flash_mixed_counts(mega_moe_group, separate_replicas):
+    # All ranks share a workspace capacity. Live rows can select different kernels.
+    counts = (2048, 2047, 2049, 2048, 2048, 128, 2048, 0)
+    case = MegaMoECase("flash_mixed_counts", 5120, 2304, 416, 6, 4096,
+                       tokens=(max(counts),), clamp=10.0, worlds=(8,), routing="skewed")
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, reference_tokens=32, edge_cases=True, check_boundaries=True,
+                  replicas=True, separate_replicas=separate_replicas, rank_tokens=counts, verbose=False)
+
+
+_FLASH_SAMPLE_SIZE = 6
+
+
+def _flash_boundary_rows(tokens):
+    candidates = (0, tokens // 2, 32767, 32768, tokens - 2, tokens - 1)
+    return sorted({i for i in candidates if 0 <= i < tokens})
+
+
+def _flash_pad_rows(tensor, index, fill=0):
+    padded = tensor.new_full((_FLASH_SAMPLE_SIZE, *tensor.shape[1:]), fill)
+    padded[:index.numel()] = tensor.index_select(0, index)
+    return padded
+
+
+def _flash_row_errors(actual, expected):
+    assert actual.shape == expected.shape
+    return actual.new_tensor([float(calc_diff(x, y)) for x, y in zip(actual, expected)], dtype=torch.float32)
+
+
+def test_mega_moe_flash_boundary_alias():
+    # Losing bit 15 or aliasing the last token leaves the prefix untouched.
+    rows = _flash_boundary_rows(65536)
+    assert rows == [0, 32767, 32768, 65534, 65535]
+    y = torch.arange(65536, dtype=torch.int32).remainder(17).to(torch.bfloat16).view(-1, 1)
+    expected = y[rows]
+    assert _flash_row_errors(expected, expected).max().item() == 0
+    for token in (32768, 65535):
+        aliased = y.clone()
+        aliased[token] = y[token & 0x7fff]
+        assert float(calc_diff(aliased[:32], y[:32])) == 0
+        assert _flash_row_errors(aliased[rows], expected)[rows.index(token)].item() >= MAX_DIFF
+
+
+def test_mega_moe_flash_boundary_padding():
+    for count in (0, 1, 128, 2047, 2048, 2049, 32768, 32769, 65536):
+        rows = _flash_boundary_rows(count)
+        index = torch.tensor(rows, dtype=torch.long)
+        ids = torch.arange(count).view(-1, 1)
+        padded = _flash_pad_rows(ids, index, -1)
+        assert padded.shape == (_FLASH_SAMPLE_SIZE, 1)
+        assert padded[:, 0].tolist() == rows + [-1] * (_FLASH_SAMPLE_SIZE - len(rows))
+        if count:
+            assert {0, count // 2, count - 1}.issubset(rows)
+    # The prefix and a second invocation with the same error can both agree.
+    rows = _flash_boundary_rows(2048)
+    expected = torch.arange(1, 2049).view(-1, 1)
+    for token in (1024, 2047):
+        actual = expected.clone()
+        actual[token] = 0
+        assert float(calc_diff(actual[:32], expected[:32])) == 0
+        assert _flash_row_errors(actual[rows], expected[rows])[rows.index(token)].item() >= MAX_DIFF
+
+
+@pytest.mark.skipif(os.getenv("DG_TEST_LARGE_MOE") != "1", reason="requires large EP8 workspace")
+def test_mega_moe_flash_prefill_boundary(mega_moe_group):
+    case = MegaMoECase("flash_prefill", 5120, 2304, 416, 6, 65536,
+                       tokens=(2048, 32768, 32769, 65536), clamp=10.0, worlds=(8,), routing="random")
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, reference_tokens=32, edge_cases=True,
+                  check_boundaries=True, verbose=True)
 
 
 def test_mega_moe_smoke_grouped_workspace(mega_moe_group):
