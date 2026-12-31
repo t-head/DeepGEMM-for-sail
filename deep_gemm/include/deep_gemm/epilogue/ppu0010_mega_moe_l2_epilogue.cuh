@@ -140,7 +140,8 @@ public:
             cute::Tensor<FrgEngine, FrgLayout> const& accumulators,
             TiledMma tiled_mma, ResidueMNK, int thread_idx, char* smem,
             uint32_t expert, uint32_t offset_m,
-            layout::SymBuffer<kWorldSize> const& scatter_buffer, layout::TokenSrcMetadata route = {}) {
+            layout::SymBuffer<kWorldSize> const& scatter_buffer, layout::TokenSrcMetadata route = {},
+            char* smem_slab1 = nullptr) {
         static_assert(!kWarpPipeline, "use produce/consume for warp pipeline");
         using namespace cute;
 
@@ -153,7 +154,8 @@ public:
         constexpr int stride = kSlabStrideBytes ? kSlabStrideBytes : kSlabBytes;
         static_assert(stride >= kSlabBytes && stride % 16 == 0);
         auto slab = [&](int stage) {
-            return make_tensor(make_smem_ptr(reinterpret_cast<ElementD*>(smem + stage * stride)), SmemLayout{});
+            char* ptr = (stage && smem_slab1 != nullptr) ? smem_slab1 : (smem + stage * stride);
+            return make_tensor(make_smem_ptr(reinterpret_cast<ElementD*>(ptr)), SmemLayout{});
         };
         Tensor shared_accumulator = slab(0);
 

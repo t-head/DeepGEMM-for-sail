@@ -145,7 +145,11 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
+#if defined(DG_MEGAMOE_DECODE_DOWN_OVERLAP)
+        WarpPipeline, AdaptiveRows, kIsLinear1 || kSplitL2Loads, kDeferScatterStores,
+#else
         WarpPipeline, AdaptiveRows, kIsLinear1 || kSplitL2Loads, kDirectScatter || (kDecodeGroupM > 1 && kDeferScatterStores),
+#endif
         // Each merged tile consumes two adjacent sets of copy-ready flags per stripe.
         (Rows > BM ? 2 : 1) * CopyWorkers, RegisterQuant>;
     using Mainloop = MainloopFor<BM>;
