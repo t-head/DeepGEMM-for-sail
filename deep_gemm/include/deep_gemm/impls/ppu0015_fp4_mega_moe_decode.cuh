@@ -16,7 +16,8 @@ template <int UpN, int UpK, int DownN, int DownK, int Groups, int Ranks, int Top
           class Down = MegaMoEMxfp4Kernel<DownN, DownK, BM, DownBN, BK, WM,
                                          DownWN, Groups, DownStages, Ranks,
                                          MegaMoEPhaseKind::Linear2, false, 0, 0, TopK>>
-__global__ __launch_bounds__((BM / WM) * (BN / WN) * 32, 1)
+__global__ __launch_bounds__((BM / WM) * (BN / WN) * 32,
+                             (BM <= 64 && WM == 32 && BK == 64 && BN == 256 && DownBN >= 128) ? 4 : 1)
 void ppu0015_fp4_mega_moe_decode(
         typename Up::Kernel::MainloopArguments up, typename Up::Kernel::EpilogueParams quant,
         sched::MegaMoESchedulerArguments scheduler, typename Down::Kernel::MainloopArguments down,
@@ -53,12 +54,14 @@ void ppu0015_fp4_mega_moe_decode(
     // Avoid holding a down ticket across MMA on short, single-worker queues.
     constexpr bool claim_ahead = (Workers > 1 && Up::kPrefetchL1) || Up::kDecodeGroupM > 1;
     if constexpr (claim_ahead) queue.prime(tid);
+    bool did_scatter = false;
     #pragma clang loop licm(disable)
     while (true) {
         if constexpr (!claim_ahead) queue.prime(tid);
         uint32_t m_block, n_block;
         if (!state.template select_work<BM, Scheduler::kNumNBlocks, Up::kDecodeGroupM>(queue.current(), m_block, n_block, metadata))
             break;
+        did_scatter = true;
         const int rows = state.curr_problem_m();
         typename Down::Mainloop::Params tile = down;
         tile.problem_shape = {rows, DownN, DownK};
@@ -129,12 +132,13 @@ void ppu0015_fp4_mega_moe_decode(
     if constexpr (Up::kJoinAfterUp) {
         if (pending) comm::grid_wait(*signals, phase);
     }
-    comm::scatter_release<Ranks>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, DownBN == 256);
+    comm::scatter_release<Ranks>(*signals, peers, gridDim.x, blockIdx.x, tid, generation, DownBN == 256, did_scatter);
     constexpr bool wait_by_rank = Up::kDecodeGroupM > 1 || Up::kJoinAfterUp;
+    constexpr bool batch_reduce = (BM <= 64 && WM == 32 && BK == 64 && BN == 256 && TopK > 6);
     if constexpr (wait_by_rank) {
         static_assert(Down::Kernel::kWaitByRank);
         moe_reduce_dispatch<true, TopK, DownN, Ranks, Down::Kernel::MaxThreadsPerBlock,
-                            Parts, Reducers, epilogue::kTokenPanelMask<DownN>, true>(
+                            Parts, Reducers, epilogue::kTokenPanelMask<DownN>, true, batch_reduce>(
             peers.template get_base_ptr<const __ppu_bfloat16*>(), reduce.ids, reduce.weights,
             static_cast<__ppu_bfloat16*>(reduce.output), scatter.token_capacity, Groups, reduce.tokens,
             0, signals->scatter_arrivals, generation);
@@ -142,7 +146,7 @@ void ppu0015_fp4_mega_moe_decode(
     // Drain unused ranks before the next dispatch reuses the same workspace.
     comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation, reinterpret_cast<uint32_t*>(scratch));
     if constexpr (!wait_by_rank)
-        mega_moe_reduce<typename Down::Kernel, Ranks, TopK, DownN, Groups, Parts, Reducers, true>(
+        mega_moe_reduce<typename Down::Kernel, Ranks, TopK, DownN, Groups, Parts, Reducers, true, batch_reduce>(
             peers, scheduler.shape_m / Ranks, reduce, *reinterpret_cast<const uint64_t*>(scratch));
 }
 

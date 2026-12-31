@@ -129,11 +129,13 @@ __device__ __forceinline__ void scatter_release(
         layout::MegaMoESignals& signals,
         const layout::SymBuffer<kWorldSize>& sym_buffer,
         uint32_t num_blocks, uint32_t block_idx, uint32_t thread_idx,
-        uint32_t generation, bool bulk_writer) {
+        uint32_t generation, bool bulk_writer, bool did_scatter = true) {
     // Join every writer's release before notifying peers.
-    __syncwarp();
-    if ((thread_idx & 31u) == 0) {
-        __ppu_threadfence_system_uncache();
+    if (did_scatter) {
+        __syncwarp();
+        if ((thread_idx & 31u) == 0) {
+            __ppu_threadfence_system_uncache();
+        }
     }
 
     grid_sync(

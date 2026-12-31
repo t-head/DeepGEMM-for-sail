@@ -178,9 +178,9 @@ struct MegaMoEMxfp4Kernel {
         WeightGroupM == 1 && KTilesPerFlag > 0 && K > BK &&
         ((Stages == 4 && CopyWorkers == 2 && BM >= 128) ||
          (Stages == 3 && CopyWorkers == 1 && BM == 64));
-    // Dense fan-out benefits from a single completion signal beyond the first
-    // down wave, even when panels are consumed in their original order.
-    static constexpr bool kJoinAfterUp = kPrefetchL1 && CopyWorkers > 1 && (kDecodeGroupM > 1 || TopK >= Ranks);
+    // Cooperative copy workers benefit from a single completion signal beyond
+    // the first down wave, even when panels are consumed in their original order.
+    static constexpr bool kJoinAfterUp = kPrefetchL1 && CopyWorkers > 1;
 #if defined(DG_MEGAMOE_DECODE_PAIR)
     CUTLASS_DEVICE static bool pair_up(uint32_t block, uint32_t rows) {
         // Trade at most one 32-row MMA group for weight reuse across both panels.
@@ -892,12 +892,12 @@ void ppu0015_fp4_fp4_mega_moe_l1(typename Kernel::MainloopArguments mainloop, ty
 }
 
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
-          int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned>
+          int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned, bool kBatchReduce = false>
 __device__ __forceinline__ void mega_moe_reduce(
         const layout::SymBuffer<Ranks>& scatter_buffer, uint32_t token_capacity,
         const MegaMoEReduceParams& reduce, uint64_t writer_mask) {
     moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Ranks, Kernel::MaxThreadsPerBlock,
-                        kColumnSplits, kReduceGroupThreads, epilogue::kTokenPanelMask<Hidden>>(
+                        kColumnSplits, kReduceGroupThreads, epilogue::kTokenPanelMask<Hidden>, false, kBatchReduce>(
         scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>(),
         reduce.ids, reduce.weights, static_cast<__ppu_bfloat16*>(reduce.output),
         static_cast<int>(token_capacity), Groups, reduce.tokens, writer_mask);

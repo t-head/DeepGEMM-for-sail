@@ -477,8 +477,10 @@ __device__ __forceinline__ int4 moe_reduce_load(
     return result;
 }
 
-template <bool kOutputAligned, int kTopK, int kHidden, int kThreads, int kColumnSplits, unsigned kPanelMask>
+template <bool kOutputAligned, int kTopK, int kHidden, int kThreads, int kColumnSplits, unsigned kPanelMask,
+          bool kBatchReduce = false>
 struct MegaMoEReduce {
+    static constexpr int kBatch = (kBatchReduce && kTopK > 6) ? 4 : kTopK;
     static_assert(kThreads % 32 == 0);
     static_assert(kHidden % kColumnSplits == 0 && (kHidden / kColumnSplits) % 256 == 0,
                   "each column split must contain complete 256-element warp rows");
@@ -557,6 +559,96 @@ struct MegaMoEReduce {
         }
     }
 
+    template <bool kCheckInvalid, bool kPaired128>
+    static __device__ __forceinline__ void reduce_token_streamed(
+            const __ppu_bfloat16* __restrict__ input,
+            const int64_t* __restrict__ topk_indices,
+            const float* __restrict__ topk_weights,
+            __ppu_bfloat16* __restrict__ output,
+            int token, int column_part, unsigned int reduce_thread, int capacity,
+            int local_experts, int num_experts, uint64_t writer_mask) {
+        constexpr int kVector = sizeof(int4) / sizeof(__ppu_bfloat16);
+        constexpr int kStride = kThreads * kVector;
+        constexpr int kColumns = kHidden / kColumnSplits;
+        constexpr int slot_cols = kPanelMask ? (kPanelMask + 1) * epilogue::kTokenPanelCols : kHidden;
+        const int64_t slot_stride = int64_t(capacity) * slot_cols;
+        const int64_t* id_ptr = topk_indices + token * kTopK;
+        const float* w_ptr = topk_weights + token * kTopK;
+        for (int column = column_part * kColumns + reduce_thread * kVector;
+             column < (column_part + 1) * kColumns; column += kStride) {
+            float accumulator[kVector] = {0.0f};
+            const auto* first = !kCheckInvalid
+                ? input + epilogue::scatter_offset<kTopK, kPanelMask>(
+                      token, int64_t(token), column, capacity, kHidden)
+                : nullptr;
+            #pragma unroll 1
+            for (int base = 0; base < kTopK; base += kBatch) {
+                int4 inputs[kBatch];
+                float w[kBatch];
+                bool active[kBatch];
+                #pragma unroll
+                for (int i = 0; i < kBatch && base + i < kTopK; ++i) {
+                    const int index = base + i;
+                    if constexpr (!kCheckInvalid && !kPaired128) {
+                        inputs[i] = moe_reduce_load<false>(first + index * slot_stride, true);
+                        w[i] = __ldg(w_ptr + index);
+                        active[i] = true;
+                    } else if constexpr (!kCheckInvalid && kPaired128) {
+                        const bool wide = writer_mask &&
+                            ((writer_mask >> (normalize_expert_id(__ldg(id_ptr + index), num_experts) / local_experts)) & 1);
+                        inputs[i] = moe_reduce_load<true>(first + index * slot_stride, wide);
+                        w[i] = __ldg(w_ptr + index);
+                        active[i] = true;
+                    } else {
+                        const int32_t expert = normalize_expert_id(__ldg(id_ptr + index), num_experts);
+                        const bool valid = expert >= 0;
+                        active[i] = valid;
+                        if (valid) {
+                            const bool wide = !kPaired128 || (writer_mask && ((writer_mask >> (expert / local_experts)) & 1));
+                            const int64_t slot = int64_t(index) * capacity + token;
+                            inputs[i] = moe_reduce_load<kPaired128>(
+                                input + epilogue::scatter_offset<kTopK, kPanelMask>(
+                                    token, slot, column, capacity, kHidden), wide);
+                            w[i] = __ldg(w_ptr + index);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < kBatch && base + i < kTopK; ++i) {
+                    if constexpr (kCheckInvalid) {
+                        if (!active[i]) continue;
+                    }
+                    const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&inputs[i]);
+                    #pragma unroll
+                    for (int lane = 0; lane < kVector; ++lane) {
+                        accumulator[lane] += DG_BF162FLOAT(values[lane]) * w[i];
+                    }
+                }
+            }
+            int4 packed_output;
+            auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed_output);
+            #pragma unroll
+            for (int pair = 0; pair < kVector / 2; ++pair) {
+                pairs[pair] = DG_FLOATS2BF162_RN(
+                    accumulator[2 * pair], accumulator[2 * pair + 1]);
+            }
+            auto* dst = output + static_cast<int64_t>(token) * kHidden + column;
+            if constexpr (!kPaired128) {
+                tix::store_bf16x8<kOutputAligned>(dst, packed_output);
+            } else {
+                dst -= (threadIdx.x % 32) * 4;
+                #pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    if constexpr (kOutputAligned)
+                        *reinterpret_cast<int2*>(dst + half * 128) = reinterpret_cast<const int2*>(&packed_output)[half];
+                    else
+                        for (int i = 0; i < 4; ++i)
+                            dst[half * 128 + i] = reinterpret_cast<const __ppu_bfloat16*>(&packed_output)[half * 4 + i];
+                }
+            }
+        }
+    }
+
     template <bool kPaired128>
     static __device__ __forceinline__ void reduce_impl(
             const __ppu_bfloat16* __restrict__ input,
@@ -565,6 +657,22 @@ struct MegaMoEReduce {
             __ppu_bfloat16* __restrict__ output,
             int max_m, int local_experts, int num_experts, int token, int column_part,
             uint64_t writer_mask, unsigned int reduce_thread) {
+        if constexpr (kBatchReduce && kTopK > 6) {
+            bool metadata_valid = true;
+            #pragma unroll
+            for (int index = 0; index < kTopK; ++index)
+                metadata_valid &= normalize_expert_id(__ldg(topk_indices + token * kTopK + index), num_experts) >= 0;
+            if (metadata_valid) {
+                reduce_token_streamed<false, kPaired128>(
+                    input, topk_indices, topk_weights, output, token, column_part, reduce_thread,
+                    max_m, local_experts, num_experts, writer_mask);
+            } else {
+                reduce_token_streamed<true, kPaired128>(
+                    input, topk_indices, topk_weights, output, token, column_part, reduce_thread,
+                    max_m, local_experts, num_experts, writer_mask);
+            }
+            return;
+        }
         int64_t slots[kTopK];
         float weights[kTopK];
         bool wide_slots[kTopK];
@@ -614,14 +722,14 @@ struct MegaMoEReduce {
 // Distribute token/column tasks across warp-aligned groups for every operand type.
 template <bool kOutputAligned, int kTopK, int kHidden, int kRanks, int kCtaThreads,
           int kColumnSplits = 1, int kReduceGroupThreads = 0, unsigned kPanelMask = 0,
-          bool kWaitByRank = false>
+          bool kWaitByRank = false, bool kBatchReduce = false>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
         __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask,
         const volatile uint32_t* arrivals = nullptr, uint32_t generation = 0) {
     constexpr int kReduceThreads = kReduceGroupThreads > 0 ? kReduceGroupThreads : kCtaThreads;
     static_assert(kReduceThreads % 32 == 0 && kCtaThreads % kReduceThreads == 0);
-    using Reduce = MegaMoEReduce<kOutputAligned, kTopK, kHidden, kReduceThreads, kColumnSplits, kPanelMask>;
+    using Reduce = MegaMoEReduce<kOutputAligned, kTopK, kHidden, kReduceThreads, kColumnSplits, kPanelMask, kBatchReduce>;
     constexpr int kTokenGroups = kCtaThreads / kReduceThreads;
     const int num_experts = kRanks * local_experts;
     unsigned int reduce_thread = threadIdx.x;
@@ -677,17 +785,23 @@ __device__ __forceinline__ void moe_reduce_dispatch(
                         input, ids, weights, output, token_capacity, local_experts, num_experts,
                         token, part, wide & ready, reduce_thread);
                 } else if (all_valid & selected) {
-                    int64_t slots[kTopK];
-                    float coeffs[kTopK];
-                    bool flags[kTopK];
-                    #pragma unroll
-                    for (int i = 0; i < kTopK; ++i) {
-                        slots[i] = i * int64_t(token_capacity) + token;
-                        flags[i] = true;
-                        coeffs[i] = __ldg(weights + token * kTopK + i);
+                    if constexpr (kBatchReduce && kTopK > 6) {
+                        Reduce::template reduce_token_streamed<false, false>(
+                            input, ids, weights, output, token, part, reduce_thread,
+                            token_capacity, local_experts, num_experts, 0);
+                    } else {
+                        int64_t slots[kTopK];
+                        float coeffs[kTopK];
+                        bool flags[kTopK];
+                        #pragma unroll
+                        for (int i = 0; i < kTopK; ++i) {
+                            slots[i] = i * int64_t(token_capacity) + token;
+                            flags[i] = true;
+                            coeffs[i] = __ldg(weights + token * kTopK + i);
+                        }
+                        Reduce::template reduce_token<false, false>(
+                            input, output, slots, coeffs, flags, token, part, reduce_thread, token_capacity);
                     }
-                    Reduce::template reduce_token<false, false>(
-                        input, output, slots, coeffs, flags, token, part, reduce_thread, token_capacity);
                 } else {
                     Reduce::template reduce_impl<false>(
                         input, ids, weights, output, token_capacity, local_experts, num_experts,
