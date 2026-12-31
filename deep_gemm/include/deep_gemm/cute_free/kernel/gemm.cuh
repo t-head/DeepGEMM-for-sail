@@ -57,7 +57,7 @@ template <typename Element_,
           int WARP_M, int WARP_N, int WARP_K, int STAGES,
           bool DenseS2Opt, bool OverlapPrologue,
           typename GemmTypeTag, bool NonPersistent = false, bool WithC = false,
-          bool PrefetchCInPrologue = false>
+          bool PrefetchCInPrologue = false, int GroupM = 2, int UnrollLoadWarps = 0>
 struct GemmKernel {
   // ---- Injected atoms / types ----
   using Element  = Element_;
@@ -81,14 +81,15 @@ struct GemmKernel {
                 "Prologue C prefetch requires the staged-C pipeline");
 
   // The bounds-checked N-tail store keeps its original C release schedule.
-  static constexpr bool kReleaseCBeforeReuse = kCanStageC && !NonPersistent &&
-      cutlass::platform::is_same_v<ElementOutput, cutlass::bfloat16_t> && Epilogue::kIsAlignedN;
+  static constexpr bool kReleaseCBeforeReuse = kCanStageC && !NonPersistent && Epilogue::kIsAlignedN &&
+      (cutlass::platform::is_same_v<ElementOutput, cutlass::bfloat16_t> ||
+       (kUseCPrefetchPipeline && BLOCK_K == 64 && STAGES == 4 && CTile::kStorageBytes == STAGES * kAbSlotBytes));
 
   // Collective mainloop assembled from the injected copy / mma atoms.
   using Mainloop = mainloop::Mainloop<
       Element, G2SAtomA, G2SAtomB, S2RAtomA, S2RAtomB, MmaAtom,
       BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, STAGES, DenseS2Opt, OverlapPrologue,
-      mainloop::DefaultBlockSync, kUseCPrefetchPipeline, ElementOutput, PrefetchCInPrologue>;
+      mainloop::DefaultBlockSync, kUseCPrefetchPipeline, ElementOutput, PrefetchCInPrologue, UnrollLoadWarps>;
 
   static constexpr GemmType kGemmType = GemmTypeTag::value;
 
@@ -203,7 +204,8 @@ struct GemmKernel {
   // The no-C specialization retains the original scheduler, mainloop and K reduction.
   __device__ __forceinline__ void run(DenseGemmParams<Element, ElementOutput> const& params,
                                        char* smem, ElementOutput const* ptr_C) {
-    using Scheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
+    static_assert(GroupM > 0 || NonPersistent);
+    using Scheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N, GroupM == 0 ? 2 : GroupM>;
     Scheduler scheduler(params.scheduler);
 
     int warp_id = __shfl_sync(0xFFFFFFFFU, threadIdx.x / 32, 0);
@@ -221,12 +223,14 @@ struct GemmKernel {
 
     if constexpr (NonPersistent) {
       static_assert(!OverlapPrologue, "One-tile CTAs do not overlap the next tile");
-      // Keep the persistent scheduler's M-pair swizzle. Changing to a plain
-      // N-major 2D grid can lose B locality even when all tiles fit one wave.
       // The host launches exactly num_blocks CTAs, so no fetch/loop is needed.
       uint32_t m_block = 0, n_block = 0;
-      scheduler.get_swizzled_block_idx(scheduler.num_aligned_m_blocks,
-                                       int(blockIdx.x), m_block, n_block);
+      if constexpr (GroupM == 0) {
+        m_block = blockIdx.x;
+        n_block = blockIdx.y;
+      } else {
+        scheduler.get_swizzled_block_idx(scheduler.num_aligned_m_blocks, int(blockIdx.x), m_block, n_block);
+      }
       const int m_offset = int(m_block) * BLOCK_M;
       const int n_offset = int(n_block) * BLOCK_N;
       float accum[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread] = {};

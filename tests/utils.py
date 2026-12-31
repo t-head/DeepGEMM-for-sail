@@ -1832,7 +1832,7 @@ def test_dense_gemm_api(args):
                         invoke(overlapping)
                 assert out._version == out_version + version_increment
                 gemm_assert_exact(out, reference)
-            if c is not None and is_ppu1v5_device():
+            if is_ppu1v5_device() and (c is not None or 'repeats' in args or 'graph_replays' in args):
                 if independent_c:
                     assert c._version == c_version
                 # Repeated independent C must ignore old D; alias rounds after
@@ -1845,20 +1845,23 @@ def test_dense_gemm_api(args):
                 for _ in range(1, repeats):
                     before = out._version
                     gemm_call_with_sms(args, invoke)
-                    expected = (product + (expected.float() if accumulation == 'alias' else initial_c.float())).to(output_dtype)
+                    if accumulation == 'alias':
+                        expected = (product + expected.float()).to(output_dtype)
                     gemm_assert_exact(out, expected)
                     assert out._version == before + version_increment
                 if replays:
                     graph = torch.cuda.CUDAGraph()
-                    captured_ptrs = tuple(t.data_ptr() for t in (a, b, c, out))
+                    inputs = (a, b) if c is None else (a, b, c)
+                    captured_ptrs = tuple(t.data_ptr() for t in (*inputs, out))
                     with torch.cuda.graph(graph):
                         for _ in range(repeats):
                             gemm_call_with_sms(args, invoke)
                     for replay in range(replays):
                         # Update one input at a time without changing captured addresses.
                         # Negation preserves the exact-value inputs used by this harness.
-                        if replay % 3 < 2:
-                            (a if replay % 3 == 0 else b).neg_()
+                        operand = replay % len(inputs)
+                        if operand < 2:
+                            inputs[operand].neg_()
                             product = gemm_reference(a, b)
                         else:
                             initial_c.neg_()
@@ -1873,59 +1876,36 @@ def test_dense_gemm_api(args):
                             out.copy_(initial_c)
                         else:
                             out.fill_(float('nan'))
-                        c_version = c._version
-                        expected = initial_c
-                        for _ in range(repeats if accumulation == 'alias' else 1):
-                            expected = (product + expected.float()).to(output_dtype)
-                        assert tuple(t.data_ptr() for t in (a, b, c, out)) == captured_ptrs
+                        expected = product
+                        if c is not None:
+                            c_version = c._version
+                            expected = initial_c
+                            for _ in range(repeats if accumulation == 'alias' else 1):
+                                expected = (product + expected.float()).to(output_dtype)
+                        assert tuple(t.data_ptr() for t in (*inputs, out)) == captured_ptrs
                         graph.replay()
                         gemm_assert_exact(out, expected)
+                        gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
+                        gemm_assert_exact(storage[-64:], torch.full_like(storage[-64:], 8.))
                         if independent_c:
                             gemm_assert_exact(c, initial_c)
                             assert c._version == c_version
                         if c_storage is not None:
                             gemm_assert_exact(c_storage, c_unchanged)
+                        print(f'Passed graph replay {replay + 1}')
                 if independent_c:
                     gemm_assert_exact(c, initial_c)
                     assert c._version == c_version
-                # Also check noC with exactly the same output layout.
-                gemm_call_with_sms(args, lambda: invoke(None))
-                gemm_assert_exact(out, product)
+                if c is not None:
+                    # Also check noC with exactly the same output layout.
+                    gemm_call_with_sms(args, lambda: invoke(None))
+                    gemm_assert_exact(out, product)
                 gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
                 gemm_assert_exact(storage[-64:], torch.full_like(storage[-64:], 8.))
                 if c_storage is not None:
                     gemm_assert_exact(c_storage, c_unchanged)
-                if args.get('check_contract'):
+                if c is not None and args.get('check_contract'):
                     check_dense_contract(gemm, a, b, out, initial_c, product)
-            elif is_ppu1v5_device() and (
-                    'repeats' in args or 'graph_replays' in args):
-                repeats = args.get('repeats', 2)
-                replays = args.get('graph_replays', 0)
-                if repeats < 1 or replays < 0:
-                    raise ValueError('Invalid repeat or graph replay count')
-                expected = product.to(output_dtype)
-                for _ in range(1, repeats):
-                    before = out._version
-                    gemm_call_with_sms(args, invoke)
-                    gemm_assert_exact(out, expected)
-                    assert out._version == before + version_increment
-                gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
-                gemm_assert_exact(storage[-64:], torch.full_like(storage[-64:], 8.))
-                if replays:
-                    graph = torch.cuda.CUDAGraph()
-                    captured_ptrs = tuple(t.data_ptr() for t in (a, b, out))
-                    with torch.cuda.graph(graph):
-                        for _ in range(repeats):
-                            gemm_call_with_sms(args, invoke)
-                    for replay in range(replays):
-                        (a if replay % 2 == 0 else b).neg_()
-                        product = gemm_reference(a, b)
-                        out.fill_(float('nan'))
-                        assert tuple(t.data_ptr() for t in (a, b, out)) == captured_ptrs
-                        graph.replay()
-                        gemm_assert_exact(out, product)
-                        gemm_assert_exact(storage[:output_start], torch.full_like(storage[:output_start], 8.))
-                        gemm_assert_exact(storage[-64:], torch.full_like(storage[-64:], 8.))
             if layout != 'nt':
                 # The logical NT views must give the same product without a layout conversion.
                 out.fill_(float('nan'))

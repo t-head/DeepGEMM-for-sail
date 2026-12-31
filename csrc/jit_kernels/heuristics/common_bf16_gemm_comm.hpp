@@ -90,7 +90,7 @@ inline GemmCommTileConfig get_bf16_gemm_comm_tile(int m, int n, int k, bool b_n_
     deep_gemm_adaptive::AdaptiveResult initial;
     const bool limited = sms < device_runtime->get_prop()->multiProcessorCount;
     auto selected = deep_gemm_bf16_common::select_transposed_bf16_tile(
-        m, n, k, sms, {false, true}, false, limited, /*allow_wave=*/false, &initial);
+        m, n, k, sms, {false, true}, false, limited, /*tune_tn=*/false, &initial);
     // AG can fold one trailing row per rank.
     const auto aligned = [&](const auto& tile) {
         const int rows = std::get<1>(tile);

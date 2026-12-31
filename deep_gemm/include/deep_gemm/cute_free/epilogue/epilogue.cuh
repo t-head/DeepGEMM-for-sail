@@ -78,9 +78,9 @@ struct Epilogue {
       Element const* ptr_C = nullptr) {
     static_assert(!WithC || UsePackedStore, "With-C requires pair-aligned C/D and even N");
     if constexpr (Vector && !WithC && cutlass::platform::is_same_v<Element, cutlass::bfloat16_t> &&
-                  kIsAlignedN && kMmasPerWarpN % 2 == 0) {
+                  kMmasPerWarpN % 2 == 0) {
       if (reinterpret_cast<uintptr_t>(ptr_D) % 16 == 0 && ldd % 8 == 0) {
-        store_bf16_vector(m_offset, n_offset, warp_row, warp_col, lane, ptr_D, ldd, max_row, accum);
+        store_bf16_vector(m_offset, n_offset, warp_row, warp_col, lane, ptr_D, ldd, max_row, max_col, accum);
         return;
       }
     }
@@ -235,7 +235,7 @@ struct Epilogue {
       Element* ptr_D, int ldd, int max_row, int max_col,
       float const (&accum)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread],
       Element const* ptr_C = nullptr) {
-    store<ReadGlobalC, true>(m_offset, n_offset, warp_row, warp_col, lane,
+    store<ReadGlobalC, kIsAlignedN>(m_offset, n_offset, warp_row, warp_col, lane,
                       ptr_D, ldd, max_row, max_col, accum, ptr_C);
   }
 
@@ -249,11 +249,11 @@ struct Epilogue {
     return odd ? uint2{peer, right} : uint2{left, peer};
   }
 
-  // C has been added in FP32. The caller guarantees full N tiles and aligned D rows.
-  // Keep all lanes in the exchange, including lanes outside an M tail.
+  // All lanes must exchange fragments before masking stores. On aligned rows
+  // each eight-element vector is either entirely inside or outside the N tail.
   static __device__ __forceinline__ void store_bf16_vector(
       int m0, int n0, int warp_row, int warp_col, int lane,
-      Element* d, int stride, int m,
+      Element* d, int stride, int m, int n,
       float const (&acc)[kMmasPerWarpM][kMmasPerWarpN][kAccumPerThread]) {
     static_assert(cutlass::platform::is_same_v<Element, cutlass::bfloat16_t>);
     static_assert(kMmaM == 16 && kMmaN == 16 &&
@@ -277,7 +277,7 @@ struct Epilogue {
           const uint4 value = upper_atom ? uint4{peer.x, peer.y, second.x, second.y}
                                         : uint4{first.x, first.y, peer.x, peer.y};
           const int col = col_origin + j * 16 + (lane & 3) * 8;
-          if (row < m)
+          if (row < m && (kIsAlignedN || col < n))
             *reinterpret_cast<uint4*>(d + int64_t(row) * stride + col) = value;
         }
       }

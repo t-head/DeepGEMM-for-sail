@@ -150,6 +150,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("bf16_general_configs", &bf16_general_configs);
     m.def("bf16_policy_defaults", &bf16_policy_defaults);
     m.def("bf16_wide_n_gate", &bf16_wide_n_gate);
+    m.def("bf16_tuned", [](int m, int n, int k, int sms, bool trans_a, bool trans_b, bool with_c) {
+        return deep_gemm_bf16_common::select_tuned_bf16_tile(
+            m, n, k, sms, {trans_a, trans_b}, device_runtime->get_prop()->l2CacheSize, with_c).has_value();
+    });
     m.def("bf16_rescue", &bf16_rescue, pybind11::arg("m"), pybind11::arg("n"),
           pybind11::arg("sms"), pybind11::arg("swizzle_m") = false,
           pybind11::arg("swizzle_n") = false);
@@ -451,6 +455,16 @@ class DenseTileSelectionTests(unittest.TestCase):
         cls.hw = cls.native.hw()
         if cls.hw[0] != FULL_CUS or torch.cuda.get_device_capability() != (8, 9):
             raise unittest.SkipTest('measured boundaries require a full-CU M890P')
+
+    def test_bf16_measured_tiles_require_full_m890p(self):
+        # Probe the selector directly. A reduced public budget bypasses it before the lookup.
+        for m, n, k, layout in [(8192, 640, 2048, 'nt'), (4096, 8192, 256, 'nn'),
+                                (8192, 8192, 256, 'nn'), (2048, 512, 4096, 'tn'), (2048, 512, 8192, 'tn')]:
+            for sms in (32, FULL_CUS - 1, FULL_CUS):
+                for with_c in ((False, True) if layout == 'tn' else (False,)):
+                    with self.subTest(shape=(m, n, k), layout=layout, sms=sms, with_c=with_c):
+                        tuned = self.native.bf16_tuned(m, n, k, sms, layout[0] == 't', layout[1] == 'n', with_c)
+                        self.assertEqual(tuned, sms == FULL_CUS and torch.cuda.get_device_name() == 'ZW-M890P')
 
     def test_bf16_rescue_and_rejection_boundaries(self):
         for m, n, k, bm, bn, bk, wm, wn, stages, why in BF16_CASES:

@@ -8,25 +8,27 @@ daily UT.
 
 ## Execution policies
 
-The default path selects a tile first, then resolves its cache policy and
-scheduling mode. Let `Tm = ceil(M/BM)`, `Tn = ceil(N/BN)` and
-`C = scheduled_sms * blocks_per_cu`. Both policies support BF16 and FP32 output.
+The NT path selects a tile first. The table describes the adaptive memory
+policy for BF16 and FP32 output. Tuned BF16 tiles opt in with `AdaptiveMemory`.
+Let `Tm = ceil(M/BM)`, `Tn = ceil(N/BN)` and `C = scheduled_sms * blocks_per_cu`.
 
 | Policy | Selection rule and purpose |
 | --- | --- |
-| B read-through | Enabled when `Tm == 1`, equivalently `0 < M <= BM`. Each B tile is consumed by one output CTA, so there is no B reuse across M tiles to cache for. There is no B-size or L2-size threshold. Multiple-M-tile problems keep the default policy. |
+| B read-through | Policy `3` applies when `Tm == 1`, equivalently `0 < M <= BM`. Each B tile is consumed by one output CTA, so there is no B reuse across M tiles to cache for. There is no B-size or L2-size threshold. Multiple-M-tile problems keep the default policy. |
 | Non-persistent dispatch | One CTA per output tile. Enabled through one wave (`Tm*Tn <= C`); single-M-tile problems may extend to two waves (`Tm*Tn <= 2*C`). |
 | CU budget | A non-persistent grid spreads over the device, so it is used only when the CTA count fits the caller's budget, or when the caller requested the full physical CU count. |
-| Tile mapping | The non-persistent grid retains the persistent scheduler's M-pair swizzle, including odd M-tile counts. |
+| Tile mapping | The default 1D scheduler groups M tiles in pairs, with a final single tile when `Tm` is odd. |
 
-The policies preserve K traversal and accumulation order. They are selected
-rules, not a per-shape performance guarantee: removing cross-call cache reuse
-does not have to be a win for every shape.
+Tuned tiles without `AdaptiveMemory` keep the default B cache policy (`1`)
+even for a single M tile. `Direct` and `Swizzled` both launch one CTA per
+output tile. `Direct` uses a 2D (M, N) grid. `Swizzled` uses the scheduler's
+1D order. On a 1D grid, `GroupM1` traverses one M tile row at a time.
+These policies preserve K traversal and accumulation order for a given tile.
+Their performance depends on the shape and cache reuse across calls.
 
-`select_dense_bf16_tile` holds four measured tiles ahead of the shared adaptive
-selector. They apply only to ZW-M890P with 39 physical CUs and the full 39-CU
-scheduling budget; other devices, other CU counts and reduced budgets use the
-general selector. Shapes are M,N,K.
+`select_dense_bf16_tile` checks four measured NT tiles in the [built-in table](../../csrc/jit_kernels/heuristics/ppu0015/bf16_dense_lut.hpp)
+before calling the shared adaptive selector. These four entries apply only to
+ZW-M890P with 39 physical CUs and the full 39-CU scheduling budget. Shapes are M,N,K.
 
 | M,N,K | Block | Warp | Stages |
 | --- | --- | --- | ---: |
@@ -41,9 +43,9 @@ imply bitwise equality across tiles.
 
 GEMV keeps dispatch priority. Explicit configurations and external runtime LUT
 entries keep their existing paths and take precedence over automatic selection.
-`DG_BF16_MEMORY_TUNING=0` disables the execution policies while retaining adaptive
-tile selection; `DG_BF16_ADAPTIVE=0` also bypasses adaptive selection, including
-the four measured entries.
+`DG_BF16_MEMORY_TUNING=0` disables `AdaptiveMemory`, `Direct` and `Swizzled`.
+Tile selection and `GroupM1` remain active. `DG_BF16_ADAPTIVE=0` bypasses
+automatic NT tuning, including the four measured entries.
 
 ## Workload and metric
 

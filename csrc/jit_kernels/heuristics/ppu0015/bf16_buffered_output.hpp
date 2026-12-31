@@ -32,6 +32,14 @@ constexpr bool buffered_output_automatic(int m, int n, int k, bool tn = false) {
            1LL * (m / tile_size) * (n / tile_size) >= 2 * buffered_ctas;
 }
 
+constexpr bool buffered_output_use_compact_tile(int m, int n, int k, int num_cus) {
+    constexpr int tiles_n = 2048 / 256;
+    // Compare both tiles at the requested CU budget. The compact tile uses the regular kernel.
+    return n == 2048 && m % 128 == 0 && k >= 2048 && k <= 4096 && k <= m &&
+           (m + 255LL) / 256 * tiles_n > 3LL * num_cus &&
+           (m + 223LL) / 224 * tiles_n <= 4LL * num_cus;
+}
+
 constexpr int buffered_output_stages(int m, int n, int k, int scheduled_cus,
                                     int physical_cus, bool m890, bool eligible, bool tn = false) {
     return eligible && m890 && scheduled_cus == buffered_ctas && physical_cus == buffered_ctas

@@ -134,6 +134,20 @@ int bf16_checks() {
     count += check_change<Runtime>(args, [](auto& a) {
         a.launch_info.prefetch_c_in_prologue = true;
     }, "prefetch_c_in_prologue", kWithC);
+    if constexpr (Variant == Bf16GemmVariant::kDefault && std::is_same_v<Output, cutlass::bfloat16_t>) {
+        auto nn = args;
+        nn.launch_info.layout.b_n_major = true;
+        count += check_change<Runtime>(nn, [](auto& a) {
+            a.launch_info.vector_d = true;
+        }, "vector_d");
+        nn.launch_info.vector_d = true;
+        if (Runtime::generate_impl(nn).find(", false, false, false, true, true, 2, 0>;") == std::string::npos)
+            throw std::runtime_error("Unexpected dense BF16 NN vector-store template arguments");
+        count += check_change<Runtime>(nn, [](auto& a) { a.launch_info.group_m = 1; }, "group_m");
+        nn.launch_info.group_m = 0;
+        nn.launch_info.nonpersistent = true;
+        count += check_change<Runtime>(nn, [](auto& a) { a.launch_info.unroll_load_warps = 2; }, "unroll_load_warps");
+    }
     for (bool prefetch : {false, true}) {
         args.launch_info.prefetch_c_in_prologue = prefetch;
         const std::string output = std::is_same_v<Output, float> ? "float" : "cutlass::bfloat16_t";

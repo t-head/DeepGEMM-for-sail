@@ -1,4 +1,5 @@
 python ./tests/test_core.py
+python -P -m pytest -q ./tests/test_core.py::test_bf16_tn_tail_graph
 python ./tests/test_fp4_core.py
 python ./tests/test_fp8_core.py
 python -P -m pytest ./tests/test_fp8_cute_free_restricted_sm.py -q

@@ -144,6 +144,7 @@ def test_buffered_alignment_boundaries(m, n, k):
     (1025, 3072, 1024, False),
     (3328, 1528, 1024, False),
     (3328, 1536, 1024, True),
+    (8751, 1024, 4096, True),
     (12288, 576, 2048, False),
     (12288, 760, 1024, False),
     (12288, 768, 1024, True),
@@ -270,6 +271,13 @@ static_assert(buffered_output_stages(1025,512,1024,39,39,true,true) == 4);
 static_assert(!buffered_output_automatic(129,128,256));
 static_assert(!buffered_output_automatic(64,7168,8192));
 static_assert(!buffered_output_automatic(4096,7168,16384));
+using deep_gemm_bf16_common::buffered_output_use_compact_tile;
+static_assert(buffered_output_use_compact_tile(4096,2048,4096,39));
+static_assert(!buffered_output_use_compact_tile(4096,2048,4096,36));
+static_assert(buffered_output_use_compact_tile(3840,2048,3840,36));
+static_assert(!buffered_output_use_compact_tile(3584,2048,3584,39));
+static_assert(!buffered_output_use_compact_tile(4096,2112,4096,39));
+static_assert(!buffered_output_use_compact_tile(8192,2048,4096,39));
 '''
 
 

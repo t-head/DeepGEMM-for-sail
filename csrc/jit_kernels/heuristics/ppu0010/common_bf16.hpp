@@ -1,6 +1,5 @@
 #pragma once
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -13,6 +12,7 @@
 #include "gemm_search_space.hpp"
 #include "adaptive_tile_selector.hpp"
 #include "runtime_lut.hpp"
+#include "../ppu0015/bf16_dense_lut.hpp"
 #include <deep_gemm/common/fused_gemm_common.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/common/types.cuh>
@@ -380,26 +380,220 @@ inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_wide_n_tile
     return deep_gemm_adaptive::AdaptiveResult{num_sms, bm, bn, bk, wm, wn, bk, stages};
 }
 
-inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
-        int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c, bool limited,
-        bool allow_wave = false, deep_gemm_adaptive::AdaptiveResult* initial_tile = nullptr) {
-    const bool adaptive = allow_wave && layout.b_n_major && deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k);
-    if (adaptive && !layout.a_m_major) {
-        if (auto tile = select_bf16_wave_tile(m, n, k, num_sms, false)) {
-            if (initial_tile) *initial_tile = *tile;
-            return *tile;
+// Columns per CU distinguish a single row of narrow CTAs from a grid that
+// can amortize wider loads. Keep transposed A on a complete swizzle plane.
+inline std::optional<dense_lut::Tile> select_small_bf16_tile(
+        int m, int n, int k, int cols, DenseBf16Layout layout, int l2_bytes) {
+    using namespace dense_lut;
+    const bool tn = layout.a_m_major;
+    const bool short_k = k <= 2048;
+    const bool tail = n % 64 != 0;
+    // Widen short rows after 40 narrow CTAs in NT. NN needs 28 full 192-column tiles.
+    if (!tn && m < 96 && (layout.nt() ? n > 5120 : n >= 5376)) return std::nullopt;
+    if (layout.nt()) {
+        if (m > 32 && k > 8192) return std::nullopt;
+        // Beyond 40 narrow CTAs, extra rows or K steps favor adaptive tiling.
+        if (n > 1280 && cols <= 48 && (m >= 192 || (m <= 32 && !short_k))) return std::nullopt;
+        if (n > 1280 && cols <= 64 && m > 64 && m % 128 && k > 4096) return std::nullopt;
+    }
+    if (m <= 16 && tn && (!short_k || cols > 64)) return std::nullopt;
+    if (m <= 32 && cols <= 48) {
+        // A single row of CTAs leaves room for a deeper ring. For very
+        // small M let the adaptive selector avoid padding up to 32 rows.
+        if (!short_k && cols <= 32) {
+            if (m <= 16) return std::nullopt;
+            return Tile{32, 32, 256, 16, 16, 4, Direct | ParallelLoads};
+        }
+        return Tile{32, 32, 256, 16, 16, 3, Direct};
+    }
+    if (m <= 16 && !tn) {
+        if (layout.nt() && (!short_k || cols > 64)) return std::nullopt;
+        if (cols <= 64) return Tile{16, 32, 128, 16, 16, 4, Direct | BFirst};
+        if (cols <= 96) return Tile{16, 32, 128, 16, 16, 4, Direct | ParallelLoads};
+        if (cols > 128) return Tile{16, 64, 64, 16, 64, 4};
+        return std::nullopt;
+    }
+    if (m <= 64) {
+        const int bm = m <= 32 ? 32 : 64;
+        if (cols <= 64) {
+            if (cols > 48 && (bm == 64 || !tn)) {
+                // Keep the same bytes per operand as the square tile grows.
+                if (!short_k) return Tile{bm, bm, 8192 / bm, bm / 2, bm / 2, 4, Direct | BFirst | AdaptiveMemory};
+                if (tn) return Tile{64, 64, 128, 32, 32, 3, Direct | BFirst};
+            }
+            if (bm == 32) return Tile{32, tn ? 64 : 32, 128, 16, 32, 4, Direct};
+            return Tile{64, 32, 128, 16, 32, 4, Direct | BFirst};
+        }
+        if (layout.nt() && bm == 32 && !short_k && cols <= 128) return std::nullopt;
+        // Avoid widening a partially filled row across an N tail or a deep reduction.
+        if (layout.nt() && m < bm && (tail || (bm == 64 && k > 4096))) return std::nullopt;
+        if (!tail && cols <= 128) {
+            if (bm == 32) return Tile{32, 32, 128, 16, 16, 3, Direct};
+            return Tile{64, 32, 64, 32, 16, 4, Direct | BFirst};
+        }
+        // Deepen the ring when the small M tile leaves room to stream B.
+        const bool stream = bm == 32 && !tail;
+        return Tile{bm, 128, tail ? 128 : 64, bm / 2, 32, stream ? 5 : 4,
+                    Direct | BFirst | VectorD | (stream ? AdaptiveMemory : 0)};
+    }
+    if (m <= 128) {
+        if (cols <= 32) return Tile{128, 32, 128, 32, 16, 4, Direct | ParallelLoads};
+        if (cols <= 48) return Tile{64, 64, 128, 32, 32, 4, Direct | BFirst};
+        if (cols <= 64) {
+            if (m < 128) return Tile{128, 32, 128, 32, 32, 3, Direct | BFirst};
+            if (short_k) return Tile{128, 64, 64, 32, 32, 4, Direct | BFirst | VectorD};
+            return Tile{128, 64, 128, 32, 32, 4, Direct | ParallelLoads | AdaptiveMemory};
+        }
+        if (layout.nt() && m < 96 && cols <= 80 && !short_k) return std::nullopt;
+        if (cols <= 128)
+            return Tile{128, 64, 64, 32, 32, 4, Direct | BFirst | (tail ? VectorD : AdaptiveMemory)};
+        if (short_k && layout.nt()) return Tile{128, 64, 64, 32, 32, 2, Direct | ParallelLoads | VectorD};
+        return Tile{128, 64, 64, tn ? 64 : 32, 32, 3, Direct | BFirst | (short_k ? 0 : VectorD | AdaptiveMemory)};
+    }
+
+    // With two M tiles, a 64-column grid can spill into a second wave.
+    // Split M further or widen N when the packed B layout permits it.
+    if (m <= 256) {
+        if (cols > 64) {
+            if (layout.nt()) return std::nullopt;
+            if (cols <= 96) {
+                // Three 64-column tiles can share one A load without an N tail.
+                if (!short_k && k <= 4096 && n % 192 == 0)
+                    return Tile{128, 192, 64, 64, 48, 4, SingleWave};
+                return Tile{128, 64, 64, 32, 32, 3, Direct | BFirst | VectorD};
+            }
+            if (cols > 128 && short_k) return Tile{128, 64, 64, 64, 32, 2, Direct | ParallelLoads};
+            return std::nullopt;
+        }
+        if (!tn && m <= 192 && cols > 48) {
+            // Prefer one M tile when B and two 64-row panels of A fit in L2.
+            const bool cached = 2LL * (n + 2 * 64) * k < l2_bytes;
+            const bool single_row = k >= 2048 && k % 64 == 0 && cached;
+            if (layout.nt() && m < 192 ? !short_k : single_row) return std::nullopt;
+        }
+        if (m < 192) return Tile{64, 64, 64, 32, 32, 4, Direct | ParallelLoads};
+        // A full M tile avoids loading B twice for deep, aligned reductions.
+        if (!tn && m == 256 && cols > 48 && k > 4096 && k % 64 == 0)
+            return Tile{256, 64, 64, 64, 32, 5, Direct | ParallelLoads | AdaptiveMemory};
+        if (cols <= 32 || cols > 48) return Tile{128, 64, 64, 32, 32, 4, Direct | BFirst};
+        if (layout.nt() && k >= 4096 && n % 80 == 0)
+            return Tile{128, 80, 128, 16, 80, 3, Direct | BFirst};
+        if (!layout.nt() && !tn && k >= 4096) return Tile{128, 64, 64, 64, 32, 5, Swizzled | BFirst | VectorD};
+        return Tile{64, 64, 64, 32, 32, 4, Swizzled | ParallelLoads | VectorD};
+    }
+    if (cols <= 32) {
+        if (tn || (layout.nt() && m % 256)) return std::nullopt;
+        return Tile{256, 64, 64, 64, 32, 5, VectorD | (short_k && layout.nt() ? Direct : GroupM1)};
+    }
+    if (cols <= 48 && m % 128 == 0) {
+        if (layout.nt() && !short_k) return std::nullopt;
+        return Tile{64, tn ? 64 : 128, tn ? 32 : 64, 32, 32, tn ? 4 : 3, Swizzled | ParallelLoads | VectorD};
+    }
+    if (cols <= 64) {
+        if (cols <= 48 && m <= 384) return std::nullopt;
+        if (m <= 384 || cols <= 48) return Tile{192, 128, 64, 48, 64, 3, Direct};
+        if (short_k) return Tile{256, 64, 64, 64, 32, 3, Direct | BFirst | VectorD};
+        if (layout.nt()) return std::nullopt;
+        return Tile{256, tn ? 128 : 64, 64, 64, tn ? 64 : 32, tn ? 4 : 3, SingleWave};
+    }
+    if (tn && short_k && cols > 96 && cols <= 128)
+        return Tile{256, 128, 64, 64, 64, 2, Direct | ParallelLoads | VectorD};
+    return std::nullopt;
+}
+
+inline std::optional<dense_lut::Tile> select_tuned_bf16_tile(
+        int m, int n, int k, int sms, DenseBf16Layout layout, int l2_bytes, bool with_c) {
+    using namespace dense_lut;
+    if (layout.a_m_major && !layout.b_n_major) return std::nullopt;
+    const auto* tile = layout.nt() ? find(nt, m, n, k) :
+                       layout.a_m_major ? find(tn, m, n, k) : find(nn, m, n, k);
+    if (tile && is_full_m890p(sms)) return *tile;
+    if (with_c) return std::nullopt;
+
+    const bool tn = layout.a_m_major;
+    const int cols = ceil_div(n, sms);
+    if (m <= 2 || n < 1024 || n % 8 || k < 1024 || k % 8 || cols > 160) return std::nullopt;
+    if (m <= 512) return select_small_bf16_tile(m, n, k, cols, layout, l2_bytes);
+
+    auto blocks = [&](int bm, int bn) { return ceil_div(m, bm) * ceil_div(n, bn); };
+    if (cols <= 48 && m <= 1536) {
+        // Take the smallest tile that fills the grid in one wave. Two
+        // three-stage 192x128 blocks can also reside together on a CU.
+        const int mode = layout.nt() ? Swizzled : SingleWave;
+        if (blocks(192, 128) <= sms) return Tile{192, 128, 64, 48, 64, 3, mode};
+        if (blocks(128, 192) <= sms) return Tile{128, 192, 64, 32, 48, 3, mode};
+        if (blocks(256, 128) <= sms) {
+            if (layout.nt())
+                return Tile{256, 128, 64, 64, 64, 4, SingleWave | GroupM1 | VectorD};
+            return Tile{256, 128, 64, 64, 64, 3, mode};
+        }
+        if (blocks(192, 192) <= sms) return Tile{192, 192, 64, 48, 48, 3, mode};
+        // Deep NT reductions favor reuse once square tiles fill half the CUs.
+        if (layout.nt() && k > 2048 && blocks(256, 256) > ceil_div(sms, 2)) return std::nullopt;
+        if (blocks(192, 128) <= 2 * sms) return Tile{192, 128, 64, 48, 64, 3, mode};
+        return std::nullopt;
+    }
+
+    const bool short_k = k <= 1536;
+    if (cols <= 32) {
+        // Leave tall NT grids to the adaptive or buffered path when
+        // widening N introduces a tail or M has a partial 32-row strip.
+        if (layout.nt() && (n % 192 || m % 32)) return std::nullopt;
+        // Widen N as more rows become available to keep the CUs busy.
+        const int grid = blocks(512, 128);
+        if (m % 128 == 0 && grid <= 3 * sms) {
+            const int loads = k > 2048 ? ParallelLoads : layout.nt() ? 0 : BFirst;
+            const int schedule = grid <= sms && k <= 2048 ? Swizzled : 0;
+            return Tile{512, 128, 64, 64, 64, 3, GroupM1 | VectorD | loads | schedule};
+        }
+        if (blocks(320, 192) <= 4 * sms) return Tile{320, 192, 64, 80, 48, 3, GroupM1};
+        if (tn && short_k) return Tile{320, 128, 64, 80, 64, 2, GroupM1 | VectorD};
+        if (!tn || k > 2048) return Tile{256, 384, 64, 64, 96, 3, GroupM1 | VectorD};
+        return std::nullopt;
+    }
+
+    if (layout.nt() && m < 2048 && m % 256) {
+        // Widen N only if it saves a wave over square tiles and keeps the grid busy.
+        const int tiles = blocks(192, 384);
+        const int waves = ceil_div(tiles, sms);
+        if (cols > 64 && waves < ceil_div(blocks(256, 256), sms) && 8 * tiles >= 7 * waves * sms)
+            return Tile{192, 384, 64, 48, 96, 3, VectorD};
+        if (m < 1024 && m % 256 < 128 && n <= 2048 && short_k)
+            return Tile{128, 128, 64, 32, 64, 2, Direct | ParallelLoads | VectorD};
+    }
+    if (short_k) {
+        // Prefer fewer stages for short reductions. Keep regular packed NT
+        // grids on the buffered output path.
+        const bool partial_nt = m <= 4096 && m % 256 && n % 256 == 128;
+        if (m > 2048 && (tn || (layout.b_n_major && m <= 8192) || partial_nt)) {
+            if (m <= 16384 && n % 128 == 0)
+                return Tile{320, 128, 64, 80, 64, 2, GroupM1 | VectorD};
+            return Tile{320, 256, 64, 80, 64, 3, GroupM1 | VectorD};
+        }
+        if (m <= 2048 && n >= 3072) {
+            if (layout.nt() && m % 256 == 0 && m <= 1536)
+                return Tile{256, 128, 64, 64, 64, 2, GroupM1 | VectorD};
+            if (!layout.nt() && m > 1536) {
+                const bool narrow = tn && cols > 96;
+                return Tile{256, narrow ? 128 : 256, 64, 64, 64, narrow ? 2 : 3, GroupM1 | VectorD};
+            }
         }
     }
+    // Leave partial B planes to the standard TN path without a padded copy.
+    if (tn && k > 2048 && (m >= 131072 || (m >= 32768 && n % 64))) {
+        if (m < 131072 || k <= 4096) return Tile{320, 256, 64, 80, 64, 3, GroupM1 | VectorD};
+        if (n % 64) return std::nullopt;
+        if (cols > 128 && n % 320 == 0) return Tile{256, 320, 32, 64, 80, 4};
+        return Tile{320, 256, 32, 80, 64, 4, BFirst | VectorD};
+    }
+    return std::nullopt;
+}
+
+inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
+        int m, int n, int k, int num_sms, DenseBf16Layout layout, bool with_c, bool limited,
+        bool tune_tn, deep_gemm_adaptive::AdaptiveResult* initial_tile = nullptr) {
     auto tile = deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms, layout.a_m_major, layout.b_n_major);
     if (initial_tile) *initial_tile = tile;
-    // Apply the cap after the final tile selection, including NN equal-wave reselection.
-    auto finalize = [&]() {
-        const auto [ns, bm, bn, bk, wm, wn, wk, stages] = tile;
-        if (adaptive && k <= 2048 && stages > 3 && (bm + bn) * bk * 2 >= deep_gemm_adaptive::SMEM_SIZE / 4 &&
-            ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn) <= num_sms)
-            std::get<7>(tile) = 3;
-        return tile;
-    };
     const int small_dim = std::min(m, n);
     if (small_dim <= 512) {
         const int bm = std::get<1>(tile), bn = std::get<2>(tile);
@@ -417,11 +611,22 @@ inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
             (!limited && blocks <= 2 * std::get<0>(tile) && (deep_tt || bm * bn >= 2 * 128 * 128)))
             tile = {std::min<int64_t>(blocks, num_sms), 128, 128, 64, 32, 64, 64, 4};
     }
-    if (with_c || layout.a_m_major || !layout.b_n_major || small_dim <= 160)
-        return finalize();
+    if (with_c) {
+        const bool short_k = m >= 32768 && k >= 64 && k <= 256 && k % 64 == 0;
+        const bool long_k = m >= 131072 && k == 8192;
+        // The BK32 ring stages one FP32 C strip per slot.
+        if (tune_tn && n >= 2048 && n <= 4096 && m % 256 == 0 && n % 256 == 0 && (short_k || long_k))
+            return {num_sms, 256, 256, 32, 64, 64, 32, 8};
+        return tile;
+    }
+    if (!layout.b_n_major || small_dim <= 160)
+        return tile;
 
-    // Keep the large-shape NN policy. On the compute ladder, also compare
-    // equal-wave tiles by estimated math and operand traffic.
+    // The TN cost comparison assumes full swizzle planes and one resident CTA per CU.
+    if (layout.a_m_major && (!tune_tn || small_dim < 2048 || k < 2048 ||
+        m % 64 != 0 || n % 64 != 0 || k % 64 != 0 || std::get<1>(tile) != 256 || std::get<2>(tile) != 256))
+        return tile;
+
     const double overhead = deep_gemm_adaptive::mgt512_ovh_k();
     auto score = [&](int bm, int bn) {
         const auto blocks = ceil_div<int64_t>(m, bm) * ceil_div<int64_t>(n, bn);
@@ -443,7 +648,7 @@ inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
             best_cost = cost;
         }
     }
-    return finalize();
+    return tile;
 }
 
 std::tuple<int, int, int, int, int, int, int, int, std::tuple<int, int, int>>
@@ -452,22 +657,9 @@ get_gemm_best_configs_v2(const std::vector<int>& shape, int dtype, int num_sms);
 // Keep measured dense BF16 tiles in the dtype-specific selector. The shared
 // adaptive selector also serves INT8, so these entries must not live there.
 inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, int k, int num_sms) {
-    struct TileEntry {
-        int m, n, k, bm, bn, bk, wm, wn, stages;
-    };
-    static constexpr std::array<TileEntry, 4> measured_tiles{{
-        {32, 7168, 12288, 32, 192, 64, 16, 32, 6},
-        {32, 7168, 8192,  32, 192, 64, 32, 16, 6},
-        {64, 7168, 8192,  64, 192, 64, 32, 32, 7},
-        {64, 12288, 1536, 64, 320, 64, 64, 32, 4},
-    }};
-    // The measurements use this SKU with its full CU budget. Reduced budgets
-    // and other devices retain the general selector's resource-aware choices.
     if (is_full_m890p(num_sms)) {
-        for (const auto& t : measured_tiles) {
-            if (m == t.m && n == t.n && k == t.k)
-                return {num_sms, t.bm, t.bn, t.bk, t.wm, t.wn, t.bk, t.stages};
-        }
+        if (const auto* t = dense_lut::find(dense_lut::nt_m890p, m, n, k))
+            return {num_sms, t->bm, t->bn, t->bk, t->wm, t->wn, t->bk, t->stages};
     }
     return deep_gemm_adaptive::get_adaptive_configs(m, n, k, num_sms);
 }
@@ -522,6 +714,14 @@ ConfigResult get_adaptive_configs_bf16(int m, int n, int k, int num_sms, int* se
     return std::make_tuple(sms, bm, bn, bk, wm, wn, stages, smem);
 }
 
+inline std::optional<ConfigResult> get_runtime_bf16_config(int m, int n, int k, int num_groups, int num_sms,
+                                                           GemmType gemm_type) {
+    auto tile = deep_gemm_lut::get_runtime_config(m, n, k, num_groups, gemm_type, deep_gemm_lut::RuntimeLutKind::BF16);
+    if (!tile) return std::nullopt;
+    const auto [bm, bn, bk, wm, wn, stages] = *tile;
+    return ConfigResult{num_sms, bm, bn, bk, wm, wn, stages, get_smem_config(stages, k, bm, bn, bk)};
+}
+
 ConfigResult get_best_configs(int m, int n, int k, int num_groups, int num_sms,
                               GemmType gemm_type = GemmType::Normal, int max_block_n = 256,
                               bool* from_runtime_lut = nullptr, int* selected_warp_k = nullptr,
@@ -529,12 +729,9 @@ ConfigResult get_best_configs(int m, int n, int k, int num_groups, int num_sms,
     const bool is_k_grouped = deep_gemm::is_k_grouped_contiguous(gemm_type);
     if (from_runtime_lut) *from_runtime_lut = false;
     if (selected_warp_k) *selected_warp_k = 0; // Non-adaptive callers use block_k.
-    if (auto tile = deep_gemm_lut::get_runtime_config(
-            m, n, k, num_groups, gemm_type, deep_gemm_lut::RuntimeLutKind::BF16)) {
-        auto [bm, bn, bk, wm, wn, stages] = *tile;
+    if (auto config = get_runtime_bf16_config(m, n, k, num_groups, num_sms, gemm_type)) {
         if (from_runtime_lut) *from_runtime_lut = true;
-        return ConfigResult{num_sms, bm, bn, bk, wm, wn, stages,
-                            get_smem_config(stages, k, bm, bn, bk, 2)};
+        return *config;
     }
     if (gemm_type == GemmType::Normal && m >= 4096 && n >= 4096 && k >= 4096 &&
         m % 64 == 0 && n % 64 == 0 && k % 64 == 0) {
