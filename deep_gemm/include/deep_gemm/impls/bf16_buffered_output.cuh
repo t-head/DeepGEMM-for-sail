@@ -7,7 +7,7 @@ namespace deep_gemm {
 // A distinct early-producer schedule leaves the legacy mainloop header and
 // every fallback JIT dependency untouched. Share its fragment loads, copy/MMA
 // atoms and Params; retain only the different producer/wait/carry orchestration.
-template <int WarpM, int Stages, bool TN = false, bool PrefixOnly = false>
+template <int WarpM, int Stages, bool TN = false, bool PrefixOnly = false, bool CarryReady = false>
 struct BufferedBf16Mainloop {
   using Element = cutlass::bfloat16_t;
   using G2S = copy::AiuG2SAtom<Element, TN ? 64 : 256, TN ? 256 : 64>;
@@ -107,7 +107,9 @@ struct BufferedBf16Mainloop {
       return;
     }
     const int tiles = math::ceil_div(p.K, 64);
-    if (Stages != 3 || !ready) {
+    // At ring wrap the last step already waited for the next slot zero
+    // before its CTA barrier. Even a different warp height can reload it.
+    if (!ready || (Stages != 3 && !CarryReady)) {
       cutlass::arch::cp_async_wait<Prefetch - 1>();
       __syncthreads();
     }
@@ -193,7 +195,7 @@ struct BufferedBf16Epilogue {
 // and vector-aligned N. Incomplete K rings restart instead of carrying a
 // prefetched prefix across the epilogue.
 template <int N, int K, int Stages, template <int, bool> class BufferedEpilogue = BufferedBf16Epilogue,
-          bool TN = false, bool SplitLastPair = false, bool TallPartial = false, bool PairColumns = false>
+          bool TN = false, bool SplitLastPair = false, bool TallPartial = false, bool PairColumns = false, bool CarryReady = false>
 struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     256, 256, 64, 64, 64, 64, Stages, true, true, true, true,
     cutlass::platform::integral_constant<GemmType, GemmType::Normal>> {
@@ -204,11 +206,12 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
   static constexpr bool kPrefixOnly = Stages == 3 && !TN && !SplitLastPair && !PairColumns &&
                                       N % 256 == 0 && K == (Stages - 1) * 64;
   template <int WarpM>
-  using Loop = BufferedBf16Mainloop<WarpM, Stages, TN, kPrefixOnly>;
+  using Loop = BufferedBf16Mainloop<WarpM, Stages, TN, kPrefixOnly, CarryReady>;
   static constexpr bool kDouble = Stages == 3;
   static constexpr int kPrefetch = Stages - 1;
   static constexpr int kScratch = kPrefetch * 256 * 64 * sizeof(Element);
   static constexpr bool kCarry = (1 + (K - 1) / 64) % Stages == 0;
+  static_assert(!CarryReady || (!TN && Stages == 4 && kCarry));
   static_assert(!kPrefixOnly || (!kCarry && kPrefetch == 2 && K / 64 == kPrefetch),
                 "prefix-only reductions must restart after every store");
   static_assert(Stages == 3 || kCarry, "only three-stage rings support a partial fill");
@@ -339,6 +342,10 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     }
   }
 };
+
+template <int N, int K, int Stages, template <int, bool> class Epilogue = BufferedBf16Epilogue,
+          bool TN = false, bool Split = false, bool Tall = false, bool Pair = false>
+using ReadyBufferedBf16Kernel = BufferedBf16Kernel<N, K, Stages, Epilogue, TN, Split, Tall, Pair, true>;
 
 template <int N, int K, int Stages>
 using BufferedBf16TnKernel = BufferedBf16Kernel<N, K, Stages, BufferedBf16Epilogue, true>;

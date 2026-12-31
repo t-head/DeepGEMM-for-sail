@@ -598,6 +598,7 @@ public:
     struct Args : PPU0015_DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args {
         bool wide = false;
         Tail tail = Tail::Generic;
+        bool carry_ready = false;
     };
     struct Params {
         const cutlass::bfloat16_t *a, *b;
@@ -608,7 +609,7 @@ public:
     static auto compile_key(const Args& args) {
         return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
             cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages,
-            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major, args.wide, static_cast<int>(args.tail));
+            args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major, args.wide, static_cast<int>(args.tail), args.carry_ready);
     }
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
@@ -630,7 +631,7 @@ __global__ void {3}(typename Kernel::Params params{6}) {{
             RowBias ? ", const cutlass::bfloat16_t* bias" : "", RowBias ? ", bias" : "",
             RowBias ? "BufferedBf16BiasKernel" :
                 args.launch_info.layout.a_m_major && args.launch_info.layout.b_n_major ? "BufferedBf16TnKernel" :
-                args.wide ? "Bf16WideNtKernel" : "BufferedBf16Kernel",
+                args.wide ? "Bf16WideNtKernel" : args.carry_ready ? "ReadyBufferedBf16Kernel" : "BufferedBf16Kernel",
             args.launch_info.layout.a_m_major, args.launch_info.layout.b_n_major,
             RowBias ? "" : "#include <deep_gemm/impls/bf16_wide_nt.cuh>\n",
             args.tail == Tail::PairColumns ? ", deep_gemm::BufferedBf16Epilogue, false, false, false, true" :
@@ -2618,6 +2619,11 @@ template <bool RowBias = false, bool TN = false>
         args.tail = Runtime::Tail::TallPartial;
         args.launch_info.kernel_name += "_tall_partial";
     }
+    // Tail-specialized kernels fix the scheduler path at compile time.
+    // Leave the generic runtime choice of full/compact loops unchanged.
+    args.carry_ready = p2 && stages == 4 && args.tail != Runtime::Tail::Generic &&
+                       k % (stages * 64) == 0 && memory_policies_enabled();
+    if (args.carry_ready) args.launch_info.kernel_name += "_ready";
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";
     auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
     if (is_compile_only()) return true;
