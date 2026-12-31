@@ -9,10 +9,12 @@ Two layers:
 Run on an idle PPU: python tests/test_dense_tile_heuristics.py -v
 Selection checks need the source checkout and the native PPU SDK.
 """
+import functools
 import os
 import random
 import shutil
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import torch
@@ -65,10 +67,43 @@ std::vector<int> fp8_bk64(int m, int n, int k, int sms, int bm, int bn) {
 }
 
 // Automatic dense BF16 NT choice: (bm, bn, bk, wm, wn, stages).
-std::vector<int> bf16_dense(int m, int n, int k, int sms, bool allow_wave) {
+std::vector<int> bf16_dense(int m, int n, int k, int sms, bool allow_wave, bool allow_wide_n) {
     auto [ns, bm, bn, bk, wm, wn, stages, smem] =
-        deep_gemm_bf16_common::get_adaptive_configs_bf16(m, n, k, sms, nullptr, allow_wave);
+        deep_gemm_bf16_common::get_adaptive_configs_bf16(
+            m, n, k, sms, nullptr, deep_gemm_bf16_common::DenseBf16Policy{allow_wave, allow_wide_n});
     return {bm, bn, bk, wm, wn, stages};
+}
+
+// Full public entry point (honors DG_BF16_ADAPTIVE): (bm, bn, bk, wm, wn, stages).
+std::vector<int> bf16_best(int m, int n, int k, int sms, bool allow_wave, bool allow_wide_n) {
+    auto [ns, bm, bn, bk, wm, wn, stages, smem] =
+        deep_gemm_bf16_common::get_best_configs(m, n, k, 1, sms, deep_gemm::GemmType::Normal,
+                                                256, nullptr, nullptr,
+                                                deep_gemm_bf16_common::DenseBf16Policy{allow_wave, allow_wide_n});
+    return {bm, bn, bk, wm, wn, stages};
+}
+
+// General-adaptive NT config as the public 8-tuple, to force the non-wide tile
+// through the explicit-config GEMM path: (sms, bm, bn, bk, wm, wn, stages, smem).
+deep_gemm_bf16_common::ConfigResult bf16_general_configs(int m, int n, int k, int sms) {
+    return deep_gemm_bf16_common::get_adaptive_configs_bf16(
+        m, n, k, sms, nullptr, deep_gemm_bf16_common::DenseBf16Policy{true, false});
+}
+
+// Default policy fields, to pin the conservative opt-in defaults.
+std::vector<int> bf16_policy_defaults() {
+    deep_gemm_bf16_common::DenseBf16Policy policy{};
+    return {policy.allow_wave, policy.allow_wide_n};
+}
+
+// The wide-N tile alone with its SMEM bytes, or an empty vector when rejected.
+std::vector<int> bf16_wide(int m, int n, int k, int sms) {
+    auto t = deep_gemm_bf16_common::select_bf16_wide_n_tile(m, n, k, sms);
+    if (!t.has_value())
+        return {};
+    auto [ns, bm, bn, bk, wm, wn, wk, stages] = *t;
+    return {bm, bn, bk, wm, wn, stages,
+            std::get<0>(deep_gemm_bf16_common::get_smem_config(stages, k, bm, bn, bk))};
 }
 
 // The rescue tile alone, or an empty vector when the legacy pin holds.
@@ -77,6 +112,20 @@ std::vector<int> bf16_rescue(int m, int n, int sms, bool swizzle_m, bool swizzle
     if (!t.has_value())
         return {};
     return {t->bm, t->bn, t->wm, t->wn};
+}
+
+// bf16_gemm_impl's wide-N NT gate per variant/output dtype, in the order
+// (default, WithC, RowBias) x (bf16, fp32).
+std::vector<int> bf16_wide_n_gate() {
+    using cutlass::bfloat16_t;
+    return {
+        wide_n_nt_allowed<PPU0015_DenseBF16GemmCuteFreeRuntimeT<bfloat16_t, Bf16GemmVariant::kDefault>>(),
+        wide_n_nt_allowed<PPU0015_DenseBF16GemmCuteFreeRuntimeT<float, Bf16GemmVariant::kDefault>>(),
+        wide_n_nt_allowed<PPU0015_DenseBF16GemmCuteFreeRuntimeT<bfloat16_t, Bf16GemmVariant::kWithC>>(),
+        wide_n_nt_allowed<PPU0015_DenseBF16GemmCuteFreeRuntimeT<float, Bf16GemmVariant::kWithC>>(),
+        wide_n_nt_allowed<PPU0015_DenseBF16GemmCuteFreeRuntimeT<bfloat16_t, Bf16GemmVariant::kRowBias>>(),
+        wide_n_nt_allowed<PPU0015_DenseBF16GemmCuteFreeRuntimeT<float, Bf16GemmVariant::kRowBias>>(),
+    };
 }
 
 std::vector<int> hw() {
@@ -91,7 +140,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fp8_dense", &fp8_dense);
     m.def("fp8_price", &fp8_price);
     m.def("fp8_bk64", &fp8_bk64);
-    m.def("bf16_dense", &bf16_dense);
+    m.def("bf16_dense", &bf16_dense, pybind11::arg("m"), pybind11::arg("n"),
+          pybind11::arg("k"), pybind11::arg("sms"), pybind11::arg("allow_wave"),
+          pybind11::arg("allow_wide_n") = false);
+    m.def("bf16_wide", &bf16_wide);
+    m.def("bf16_best", &bf16_best, pybind11::arg("m"), pybind11::arg("n"),
+          pybind11::arg("k"), pybind11::arg("sms"), pybind11::arg("allow_wave"),
+          pybind11::arg("allow_wide_n") = false);
+    m.def("bf16_general_configs", &bf16_general_configs);
+    m.def("bf16_policy_defaults", &bf16_policy_defaults);
+    m.def("bf16_wide_n_gate", &bf16_wide_n_gate);
     m.def("bf16_rescue", &bf16_rescue, pybind11::arg("m"), pybind11::arg("n"),
           pybind11::arg("sms"), pybind11::arg("swizzle_m") = false,
           pybind11::arg("swizzle_n") = false);
@@ -271,6 +329,116 @@ FP8_CASES = [
     (64, 5120, 576, 64, 64, 64, 64, 128, 'reject: decode tile already resident'),
 ]
 
+# Wide-N NT projections: (m, n, k, expected bm, wm, stages, why). BN=256,
+# BK=64, WM=WN=64 throughout. The square tile overrides the general streaming
+# selector only in the two measured bands: full 256-row tiles, and 128-row
+# tiles at short K with at least 8 full waves of 256-wide tiles. N must be a
+# whole number of 256-wide tiles.
+WIDE_N_CASES = [
+    (193, 129280, 5120, 256, 64, 3, 'first M past the 192-row tile'),
+    (256, 129280, 5120, 256, 64, 3, 'full 256-row tile'),
+    (256, 65536, 2048, 256, 64, 3, 'gate lower N with short K'),
+    (256, 65536, 7168, 256, 64, 3, 'long K keeps the 256-row win'),
+    (256, 129280, 1024, 256, 64, 3, 'gate lower K bound'),
+    (65, 129280, 2048, 128, 64, 4, 'first M past the 64-row tile, short K'),
+    (96, 129280, 2048, 128, 64, 4, 'short-K prefill'),
+    (128, 129280, 2048, 128, 64, 4, 'short-K prefill upper M'),
+    (96, 79872, 2048, 128, 64, 4, 'short-K band at the N wave gate'),
+    (256, 69888, 4096, 256, 64, 3, 'seven full BN256 waves beat six BN320 waves'),
+    # N = 39*256*8 boundary: aligned K with <=33% M padding passes on a B
+    # gain; heavier padding (BM 80 -> 128, +60%) needs the full K=2048.
+    (96, 79872, 1024, 128, 64, 4, '33% M padding allowed at K=1024'),
+    (65, 79872, 2048, 128, 64, 4, '60% M padding allowed at K=2048'),
+    # A sub-margin B gain or an equal-B tie passes only against a <=2-stage
+    # general tile, where the deeper pipeline adds latency hiding.
+    (102, 124160, 2048, 128, 64, 4, 'sub-2% B gain vs a 2-stage general tile'),
+    (86, 124160, 2048, 128, 64, 4, 'B tie vs a 2-stage general tile'),
+]
+
+# Band shapes where the wide candidate exists but the switch does not pay
+# (measured regressions on M890P): more streamed B (or a sub-margin gain
+# against a >=3-stage general tile), an unaligned K tail, or >33% M padding
+# below K=2048. The gate must keep general.
+WIDE_N_WAVE_REJECTS = [
+    (232, 124160, 2048, '13 BN256 waves vs 10 BN320 waves'),
+    (232, 81920, 7168, '9 BN256 waves vs 7 BN320 waves'),
+    (256, 70144, 4096, '274 CTAs = 7 waves + 1 tail CTA, BN320 stays at 6 waves'),
+    # N = 39*256*8: >33% M padding (BM 80 -> 128, +60%) below the full K=2048.
+    (65, 79872, 1024, '60% M padding at K=1024 cannot amortize the padded rows'),
+    (65, 79872, 1536, '60% M padding below the full K=2048'),
+    (80, 79872, 1024, '60% M padding at K=1024 cannot amortize the padded rows'),
+    # Unaligned K tails drain the 4-stage pipeline poorly.
+    (65, 79872, 1032, 'unaligned K tail with 60% M padding'),
+    (80, 79872, 1032, 'unaligned K tail with 60% M padding'),
+    (96, 79872, 1032, 'unaligned K tail despite a 5% B gain'),
+    (102, 79872, 1032, 'unaligned K tail despite a 5% B gain'),
+    (120, 79872, 1032, 'unaligned K tail on a B tie vs a 3-stage general tile'),
+    # A B tie vs a 3-stage general tile only adds waves.
+    (128, 79872, 1024, 'B tie vs a 3-stage general tile only adds waves'),
+    (128, 79872, 1536, 'B tie vs a 3-stage general tile only adds waves'),
+    (128, 79872, 2048, 'B tie vs a 3-stage general tile only adds waves'),
+]
+
+# Shapes outside the two override bands: the NT choice must be identical with
+# and without the wide-N path (100% legacy selection).
+WIDE_N_REJECTS = [
+    (1, 129280, 5120, 'decode single row keeps the general tile'),
+    (32, 129280, 5120, 'decode batch keeps the general tile'),
+    (64, 129280, 5120, 'M at the streaming region edge'),
+    (128, 129280, 4096, 'K above the short-K band'),
+    (129, 129280, 2048, 'M between the two bands'),
+    (192, 129280, 5120, '192-row region keeps the general tile'),
+    (257, 129280, 5120, 'M one past the 256-row band'),
+    (512, 129280, 5120, 'multi-M-tile region keeps the general tile'),
+    (1024, 129280, 5120, 'gate upper M bound'),
+    (256, 151936, 5120, 'partial final N tile (N%256!=0)'),
+    (128, 151936, 2048, 'partial N tile in the short-K band'),
+    (64, 32768, 5120, 'N below the wide gate'),
+    (64, 65280, 5120, 'N one 256-tile below the gate'),
+    (1025, 129280, 5120, 'M one past the outer gate'),
+    (2048, 129280, 5120, 'M far past the outer gate'),
+    (64, 129280, 512, 'K below the gate'),
+    (256, 129280, 960, 'K just below the gate'),
+    (96, 65536, 1024, 'short-K band below the N wave gate'),
+    (128, 65536, 2048, 'short-K band below the N wave gate'),
+    (96, 79616, 2048, 'one 256-tile below the N wave gate'),
+]
+
+
+@functools.lru_cache(maxsize=None)
+def _load_native():
+    root = Path(__file__).resolve().parents[1]
+    # Match the SDK flavour of this tree: a cudafy-converted tree builds
+    # against the CUDA SDK, a pristine one against the native PPU SDK.
+    # Detect positively on the CUDA include: conversion rewrites PPU tokens
+    # even inside Python string literals, so a PPU-marker check would flip.
+    converted = '#include <cuda_runtime_api.h>' in (root / 'csrc/jit/device_runtime.hpp').read_text()
+    if converted:
+        sdk = Path(os.environ.get('CUDA_HOME') or '/usr/local/PPU_SDK/CUDA_SDK')
+        if not (sdk / 'include/cuda_runtime_api.h').is_file():
+            raise unittest.SkipTest('requires the CUDA SDK headers')
+        link = ['-lcuda', '-lcudart', '-lnvrtc', '-lcublas', '-lcublasLt']
+    else:
+        sdk = Path(os.environ.get('PPU_SDK') or os.environ.get('PPU_HOME') or '/usr/local/PPU_SDK')
+        if not (sdk / 'bin/hgcc').is_file() and shutil.which('hgcc'):
+            sdk = Path(shutil.which('hgcc')).resolve().parents[1]
+        if not (sdk / 'bin/hgcc').is_file():
+            raise unittest.SkipTest('requires the native PPU SDK')
+        link = ['-lhggc', '-lhggcrt1', '-lhgrtc', '-lacblasLt']
+    actlize = root / 'third-party/actlize_v1.0.0'
+    includes = [sdk / 'targets/x86_64-linux/include', sdk / 'targets/aarch64-linux/include',
+                sdk / 'include', sdk / 'include/cccl', root / 'csrc', root / 'deep_gemm/include',
+                actlize, actlize / 'include', actlize / 'tools', root / 'third-party/fmt/include']
+    library_dirs = [sdk / part for part in ('lib', 'lib64', 'lib64/stubs')]
+    return load_inline(
+        name='deep_gemm_dense_tile_heuristics',
+        cpp_sources=CPP_SOURCE,
+        extra_include_paths=[str(path) for path in includes if path.is_dir()],
+        extra_cflags=['-O0', '-std=c++17', '-DUSE_HGGC'],
+        extra_ldflags=[f'-L{path}' for path in library_dirs if path.is_dir()]
+                      + link + ['-lc10_cuda', '-ltorch_cuda'],
+        with_cuda=False)
+
 
 class DenseTileSelectionTests(unittest.TestCase):
     """Automatic-selection assertions against the real host selectors."""
@@ -279,37 +447,7 @@ class DenseTileSelectionTests(unittest.TestCase):
     def setUpClass(cls):
         if not torch.cuda.is_available():
             raise unittest.SkipTest('requires a PPU-enabled PyTorch environment')
-        root = Path(__file__).resolve().parents[1]
-        # Match the SDK flavour of this tree: a cudafy-converted tree builds
-        # against the CUDA SDK, a pristine one against the native PPU SDK.
-        # Detect positively on the CUDA include: conversion rewrites PPU tokens
-        # even inside Python string literals, so a PPU-marker check would flip.
-        converted = '#include <cuda_runtime_api.h>' in (root / 'csrc/jit/device_runtime.hpp').read_text()
-        if converted:
-            sdk = Path(os.environ.get('CUDA_HOME') or '/usr/local/PPU_SDK/CUDA_SDK')
-            if not (sdk / 'include/cuda_runtime_api.h').is_file():
-                raise unittest.SkipTest('requires the CUDA SDK headers')
-            link = ['-lcuda', '-lcudart', '-lnvrtc', '-lcublas', '-lcublasLt']
-        else:
-            sdk = Path(os.environ.get('PPU_SDK') or os.environ.get('PPU_HOME') or '/usr/local/PPU_SDK')
-            if not (sdk / 'bin/hgcc').is_file() and shutil.which('hgcc'):
-                sdk = Path(shutil.which('hgcc')).resolve().parents[1]
-            if not (sdk / 'bin/hgcc').is_file():
-                raise unittest.SkipTest('requires the native PPU SDK')
-            link = ['-lhggc', '-lhggcrt1', '-lhgrtc', '-lacblasLt']
-        actlize = root / 'third-party/actlize_v1.0.0'
-        includes = [sdk / 'targets/x86_64-linux/include', sdk / 'targets/aarch64-linux/include',
-                    sdk / 'include', sdk / 'include/cccl', root / 'csrc', root / 'deep_gemm/include',
-                    actlize, actlize / 'include', actlize / 'tools', root / 'third-party/fmt/include']
-        library_dirs = [sdk / part for part in ('lib', 'lib64', 'lib64/stubs')]
-        cls.native = load_inline(
-            name='deep_gemm_dense_tile_heuristics',
-            cpp_sources=CPP_SOURCE,
-            extra_include_paths=[str(path) for path in includes if path.is_dir()],
-            extra_cflags=['-O0', '-std=c++17', '-DUSE_HGGC'],
-            extra_ldflags=[f'-L{path}' for path in library_dirs if path.is_dir()]
-                          + link + ['-lc10_cuda', '-ltorch_cuda'],
-            with_cuda=False)
+        cls.native = _load_native()
         cls.hw = cls.native.hw()
         if cls.hw[0] != FULL_CUS or torch.cuda.get_device_capability() != (8, 9):
             raise unittest.SkipTest('measured boundaries require a full-CU M890P')
@@ -393,6 +531,75 @@ class DenseTileSelectionTests(unittest.TestCase):
                 self.assertEqual(self.native.bf16_rescue(576, 672, sms), [bm, bn, wm, wn])
                 selected = self.native.bf16_dense(672, 576, 4352, sms, False)
                 self.assertEqual(selected[:2], [bn, bm])
+
+    def test_bf16_policy_defaults_are_conservative(self):
+        self.assertEqual(self.native.bf16_policy_defaults(), [0, 0])
+
+    def test_bf16_wide_n_selection(self):
+        for m, n, k, bm, wm, stages, why in WIDE_N_CASES:
+            for allow_wave in (True, False):
+                with self.subTest(shape=(m, n, k), allow_wave=allow_wave, why=why):
+                    self.assertEqual(self.native.bf16_dense(m, n, k, FULL_CUS, allow_wave, True),
+                                     [bm, 256, 64, wm, 64, stages])
+
+    def test_bf16_wide_n_boundaries_keep_default_path(self):
+        for m, n, k, why in WIDE_N_REJECTS:
+            for allow_wave in (True, False):
+                with self.subTest(shape=(m, n, k), allow_wave=allow_wave, why=why):
+                    self.assertEqual(self.native.bf16_dense(m, n, k, FULL_CUS, allow_wave, True),
+                                     self.native.bf16_dense(m, n, k, FULL_CUS, allow_wave, False))
+                    self.assertEqual(self.native.bf16_wide(m, n, k, FULL_CUS), [])
+
+    def test_bf16_wide_n_wave_tail_keeps_general(self):
+        # Inside the bands the candidate exists, but its wave grid streams
+        # more B per SM than the general tile, so the override must not fire.
+        for m, n, k, why in WIDE_N_WAVE_REJECTS:
+            for allow_wave in (True, False):
+                with self.subTest(shape=(m, n, k), allow_wave=allow_wave, why=why):
+                    self.assertNotEqual(self.native.bf16_wide(m, n, k, FULL_CUS), [])
+                    self.assertEqual(self.native.bf16_dense(m, n, k, FULL_CUS, allow_wave, True),
+                                     self.native.bf16_dense(m, n, k, FULL_CUS, allow_wave, False))
+
+    def test_bf16_wide_n_requires_full_cu_budget(self):
+        for sms in (19, 20, 38):
+            for m, n, k, *_ in WIDE_N_CASES[:4]:
+                with self.subTest(shape=(m, n, k), num_sms=sms):
+                    self.assertEqual(self.native.bf16_wide(m, n, k, sms), [])
+                    self.assertEqual(self.native.bf16_dense(m, n, k, sms, False, True),
+                                     self.native.bf16_dense(m, n, k, sms, False, False))
+
+    def test_bf16_wide_n_global_adaptive_switch(self):
+        # DG_BF16_ADAPTIVE is the single global switch for the adaptive
+        # selector: enabling it picks the wide-N tile inside the bands, and
+        # disabling it drops the whole selector (wide-N included) to legacy.
+        m, n, k, bm, wm, stages, _ = WIDE_N_CASES[0]
+        wide = [bm, 256, 64, wm, 64, stages]
+        with unittest.mock.patch.dict(os.environ, {'DG_BF16_ADAPTIVE': '1'}):
+            self.assertEqual(self.native.bf16_best(m, n, k, FULL_CUS, True, True), wide)
+        with unittest.mock.patch.dict(os.environ, {'DG_BF16_ADAPTIVE': '0'}):
+            self.assertNotEqual(self.native.bf16_best(m, n, k, FULL_CUS, True, True), wide)
+
+    def test_bf16_wide_n_pure_nt_only(self):
+        # bf16_gemm_impl enables the override only for pure NT GEMM: the
+        # per-variant gate excludes WithC and RowBias, and allow_wide_n=False
+        # keeps the general selector even inside the override bands.
+        self.assertEqual(self.native.bf16_wide_n_gate(), [1, 1, 0, 0, 0, 0])
+        for m, n, k, bm, wm, stages, _ in WIDE_N_CASES:
+            for allow_wave in (True, False):
+                with self.subTest(shape=(m, n, k), allow_wave=allow_wave):
+                    self.assertNotEqual(self.native.bf16_dense(m, n, k, FULL_CUS, allow_wave, False),
+                                        [bm, 256, 64, wm, 64, stages])
+
+    def test_bf16_wide_n_default_stages_are_smem_legal(self):
+        # The selector drops stages to 2 under SMEM pressure and returns no
+        # candidate if even 2 stages overflow. On M890P the floor is legal
+        # (2*(256+256)*64*2 = 128 KiB <= 256 KiB), so the guard is unreachable
+        # here; every candidate must still fit the budget.
+        for m, n, k, bm, wm, stages, _ in WIDE_N_CASES:
+            with self.subTest(shape=(m, n, k)):
+                tile = self.native.bf16_wide(m, n, k, FULL_CUS)
+                self.assertEqual(tile[6], max(bm * 256 * 2, stages * (bm + 256) * 64 * 2))
+                self.assertLessEqual(tile[6], 256 * 1024)
 
     def test_fp8_k_tail_selection(self):
         for m, n, k, _bbm, _bbn, bm, bn, bk, why in FP8_CASES:
@@ -605,6 +812,55 @@ class DenseTileAccuracyTests(unittest.TestCase):
                 continue
             with self.subTest(shape=(m, n, k)):
                 self._run(m, n, k, torch.bfloat16)
+
+    def test_bf16_wide_n_accuracy(self):
+        for m, n, k in ((256, 129280, 5120), (193, 129280, 5120), (256, 65536, 7168),
+                        (128, 129280, 2048), (65, 129280, 2048),
+                        # N = 39*256*8 boundary: kept padded-M selections and
+                        # gate-rejected shapes that fall back to general.
+                        (96, 79872, 2048), (96, 79872, 1024), (65, 79872, 2048),
+                        (65, 79872, 1032), (128, 79872, 1024), (128, 79872, 2048)):
+            for dtype in (torch.bfloat16, 'bf16_bf16_fp32'):
+                with self.subTest(shape=(m, n, k), dtype=dtype):
+                    self._run(m, n, k, dtype)
+
+    def test_bf16_wide_n_adaptive_disable_accuracy(self):
+        # With the global adaptive switch off the GEMM falls back to the legacy
+        # selector and must stay accurate on the override-band shapes.
+        with unittest.mock.patch.dict(os.environ, {'DG_BF16_ADAPTIVE': '0'}):
+            for m, n, k in ((256, 129280, 5120), (128, 129280, 2048)):
+                with self.subTest(shape=(m, n, k)):
+                    self._run(m, n, k, torch.bfloat16)
+
+    def test_bf16_wide_n_matches_general_bitwise(self):
+        # Same inputs through the general tile (forced via explicit configs)
+        # and the wide-N tile (default selection): bitwise-identical for both
+        # override bands and both output dtypes, because both accumulate K in
+        # the same order at BK=64 (max_abs_diff = 0, mismatch fraction = 0).
+        import deep_gemm
+        native = _load_native()
+        if native.hw()[0] != FULL_CUS:
+            self.skipTest('bitwise tile comparison requires the full CU budget')
+        # Keep external overrides away from the bitwise assertion: no runtime
+        # LUT, and the adaptive selector must not be disabled.
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop('SAIL_DEEPGEMM_LUT_PATH', None)
+            os.environ.pop('DG_BF16_ADAPTIVE', None)
+            for m, n, k in ((256, 129280, 5120), (128, 129280, 2048), (256, 69888, 4096),
+                            (96, 79872, 2048), (96, 79872, 1024), (65, 79872, 2048)):
+                general = native.bf16_general_configs(m, n, k, FULL_CUS)
+                wide = native.bf16_dense(m, n, k, FULL_CUS, True, True)
+                gen6 = native.bf16_dense(m, n, k, FULL_CUS, True, False)
+                self.assertNotEqual(wide, gen6)  # the two tiles actually differ
+                a = torch.randn(m, k, device='cuda', dtype=torch.bfloat16)
+                b = torch.randn(n, k, device='cuda', dtype=torch.bfloat16)
+                for dtype in (torch.bfloat16, torch.float32):
+                    with self.subTest(shape=(m, n, k), dtype=dtype):
+                        out_general = torch.empty(m, n, device='cuda', dtype=dtype)
+                        deep_gemm.bf16_gemm_nt(a, b, out_general, configs=general)
+                        out_wide = torch.empty(m, n, device='cuda', dtype=dtype)
+                        deep_gemm.bf16_gemm_nt(a, b, out_wide)
+                        self.assertTrue(torch.equal(out_general, out_wide))
 
     def test_fp8_channelwise_k_tail_accuracy(self):
         for m, n, k, *_rest in FP8_CASES:

@@ -292,6 +292,12 @@ struct DenseBf16Layout {
     }
 };
 
+// Opt-in dense BF16 optimizations; both stay off unless the caller asks.
+struct DenseBf16Policy {
+    bool allow_wave = false;
+    bool allow_wide_n = false;
+};
+
 inline bool is_full_m890p(int num_sms) {
     if (num_sms != 39) return false;
     const auto prop = device_runtime->get_prop();
@@ -332,6 +338,46 @@ inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_wave_tile(
             return Tile{sms, 160, 256, 64, 80, 32, 64, 4};
     }
     return std::nullopt;
+}
+
+// Wide-N NT projections (vocab-sized outputs) stream a weight matrix far
+// larger than L2. The general selector already streams B with an M-matched BM
+// and a wave-tuned BN; a square 256x256 tile only beats it in two measured
+// regions: full 256-row tiles, and 128-row tiles at short, aligned K with
+// bounded M padding. Everything else keeps the general
+// choice. The candidate is applied only when its wave grid streams less B per
+// SM than the general choice (get_adaptive_configs_bf16 compares waves * BN,
+// which prices both the wave count and the tail-wave fill). The outer dispatch
+// already restricts this to ppu1v5 devices, so eligibility here is the full CU
+// budget plus the device SMEM/thread limits, not a device-name whitelist.
+// DG_BF16_ADAPTIVE=0 disables the whole adaptive selector, including this tile.
+inline std::optional<deep_gemm_adaptive::AdaptiveResult> select_bf16_wide_n_tile(
+        int m, int n, int k, int num_sms) {
+    const auto prop = device_runtime->get_prop();
+    if (num_sms != prop->multiProcessorCount || m < 1 || m > 1024 || n < 65536 || k < 1024)
+        return std::nullopt;
+    if (n % 256 != 0)
+        return std::nullopt;
+    int bm, stages;
+    if (m > 192 && m <= 256) {
+        bm = 256;
+        stages = 3;
+    } else if (m > 64 && m <= 128 && k <= 2048 && n >= num_sms * 256 * 8) {
+        bm = 128;
+        stages = 4;
+    } else {
+        return std::nullopt;
+    }
+    constexpr int bn = 256, bk = 64, wm = 64, wn = 64;
+    if ((bm / wm) * (bn / wn) * prop->warpSize > prop->maxThreadsPerBlock)
+        return std::nullopt;
+    // Safety cap: the fixed stages must fit the device SMEM budget.
+    const int smem_budget = std::min<int>(deep_gemm_adaptive::SMEM_SIZE, prop->sharedMemPerMultiprocessor);
+    while (stages > 2 && std::get<0>(get_smem_config(stages, k, bm, bn, bk)) > smem_budget)
+        --stages;
+    if (std::get<0>(get_smem_config(stages, k, bm, bn, bk)) > smem_budget)
+        return std::nullopt;
+    return deep_gemm_adaptive::AdaptiveResult{num_sms, bm, bn, bk, wm, wn, bk, stages};
 }
 
 inline deep_gemm_adaptive::AdaptiveResult select_transposed_bf16_tile(
@@ -429,14 +475,48 @@ inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, i
 // Preserve the 8-tuple contract while returning the adaptive warp_k to dense
 // callers, so they can use the same selection without running it a second time.
 ConfigResult get_adaptive_configs_bf16(int m, int n, int k, int num_sms, int* selected_warp_k = nullptr,
-                                       bool allow_wave = false) {
-    auto wave = allow_wave ? select_bf16_wave_tile(m, n, k, num_sms, true) : std::nullopt;
+                                       DenseBf16Policy policy = {}) {
+    auto wide = policy.allow_wide_n ? select_bf16_wide_n_tile(m, n, k, num_sms) : std::nullopt;
+    auto wave = policy.allow_wave ? select_bf16_wave_tile(m, n, k, num_sms, true) : std::nullopt;
     auto [sms, bm, bn, bk, wm, wn, wk, selected_stages] =
         wave ? *wave : select_dense_bf16_tile(m, n, k, num_sms);
     // A 128x256 tile has 16 K steps at K=1024. Filling four stages costs more
     // in prologue delay than it hides, so keep the short-K pipeline at three.
-    int stages = allow_wave && bm == 128 && bn == 256 && bk == 64 && k <= 1024 && selected_stages > 3
+    int stages = policy.allow_wave && bm == 128 && bn == 256 && bk == 64 && k <= 1024 && selected_stages > 3
         ? 3 : selected_stages;
+    if (wide) {
+        // Compare the B volume each SM streams, waves * BN: this prices the
+        // wave count and the tail-wave fill together (a nearly empty tail
+        // wave still costs a full BN pass).
+        auto streamed_b = [&](int block_n) {
+            return ceil_div(ceil_div(n, block_n), num_sms) * block_n;
+        };
+        const int wide_b = streamed_b(std::get<2>(*wide));
+        const int base_b = streamed_b(bn);
+        // Three physical rules price the switch:
+        // - B volume: a >=3-stage general tile already hides latency, so
+        //   demand >=2% less streamed B (all BM256 cases, and BM128 ties like
+        //   128x512 s3). An equal-B tie only pays against a <=2-stage general
+        //   tile, where moving to 4 stages adds the missing latency hiding.
+        // - K alignment: BM128's 4-stage pipeline drains poorly on a partial
+        //   K step, so reject unaligned K tails.
+        // - M padding: widening the M tile by >33% (e.g. BM 80 -> 128, +60%)
+        //   only pays when the full K=2048 (32 K steps) amortizes the padded
+        //   rows over the deeper pipeline.
+        const int wbm = std::get<1>(*wide), wbk = std::get<3>(*wide);
+        const bool b_ok = (wbm == 128 && selected_stages <= 2)
+            ? wide_b <= base_b
+            : wide_b * 50 <= base_b * 49;
+        const bool take = wbm == 128
+            ? b_ok && k % wbk == 0 && (wbm * 3 <= bm * 4 || k >= 2048)
+            : b_ok;
+        if (take) {
+            const auto [wsms, tbm, tbn, tbk, twm, twn, twk, tstages] = *wide;
+            if (selected_warp_k) *selected_warp_k = twk;
+            return std::make_tuple(wsms, tbm, tbn, tbk, twm, twn, tstages,
+                                   get_smem_config(tstages, k, tbm, tbn, tbk));
+        }
+    }
     if (selected_warp_k) *selected_warp_k = wk;
     auto smem = get_smem_config(stages, k, bm, bn, bk);
     return std::make_tuple(sms, bm, bn, bk, wm, wn, stages, smem);
@@ -445,7 +525,7 @@ ConfigResult get_adaptive_configs_bf16(int m, int n, int k, int num_sms, int* se
 ConfigResult get_best_configs(int m, int n, int k, int num_groups, int num_sms,
                               GemmType gemm_type = GemmType::Normal, int max_block_n = 256,
                               bool* from_runtime_lut = nullptr, int* selected_warp_k = nullptr,
-                              bool allow_wave = false) {
+                              DenseBf16Policy policy = {}) {
     const bool is_k_grouped = deep_gemm::is_k_grouped_contiguous(gemm_type);
     if (from_runtime_lut) *from_runtime_lut = false;
     if (selected_warp_k) *selected_warp_k = 0; // Non-adaptive callers use block_k.
@@ -470,7 +550,7 @@ ConfigResult get_best_configs(int m, int n, int k, int num_groups, int num_sms,
     // The dense implementation still derives dense_s2_opt when preparing the launch.
     if (gemm_type == GemmType::Normal && is_ppu1v5_device() &&
         deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k)) {
-        return get_adaptive_configs_bf16(m, n, k, num_sms, selected_warp_k, allow_wave);
+        return get_adaptive_configs_bf16(m, n, k, num_sms, selected_warp_k, policy);
     }
     // Generate block_ms
     std::vector<int> block_ms;

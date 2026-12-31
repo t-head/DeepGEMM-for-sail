@@ -185,6 +185,20 @@ def test_gemm_loop(d: torch.dtype) -> None:
         for k, n in [(576, 7168), (7168, 2112), (1536, 24576), (512, 32768), (16384, 7168), (7168, 4096), (2048, 7168)]:
             args = {"m":m, "n":n, "k":k, "data_type":d}
             test_gemm(args)
+    if d == torch.bfloat16:
+        # Wide-N vocab projections: the two measured override bands plus the
+        # gated fallback regions, with both BF16 and FP32 outputs.
+        for m in (1, 32, 64, 96, 128, 256):
+            for data_type in (torch.bfloat16, 'bf16_bf16_fp32'):
+                test_gemm({"m": m, "n": 129280, "k": 5120, "data_type": data_type})
+        for m in (96, 128, 256):
+            for data_type in (torch.bfloat16, 'bf16_bf16_fp32'):
+                test_gemm({"m": m, "n": 129280, "k": 2048, "data_type": data_type})
+        for args in ({"m": 1024, "n": 65536, "k": 2048, "data_type": torch.bfloat16},
+                     {"m": 64, "n": 65280, "k": 5120, "data_type": torch.bfloat16},
+                     {"m": 1025, "n": 129280, "k": 5120, "data_type": torch.bfloat16},
+                     {"m": 256, "n": 151936, "k": 5120, "data_type": torch.bfloat16}):
+            test_gemm(args)
     print("Passed\n")
 
 def test_m_grouped_gemm_contiguous_loop(d: torch.dtype) -> None:

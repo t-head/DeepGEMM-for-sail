@@ -791,6 +791,14 @@ static bool gemv_dense_bf16(const torch::Tensor& lhs, const torch::Tensor& rhs,
 
 // 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
 using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
+
+// The wide-N NT tile override is measured on pure NT GEMM only: WithC
+// accumulation and row-bias epilogues keep the general selector.
+template <typename CuteRuntime>
+constexpr bool wide_n_nt_allowed() {
+    return !CuteRuntime::WithC && !CuteRuntime::kRowBias;
+}
+
 template <typename ElementOutput, Bf16GemmVariant Variant = Bf16GemmVariant::kDefault>
 static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, const torch::Tensor& out, const int& m,
                            const int& n, const int& k, std::optional<ConfigTuple> configs = std::nullopt,
@@ -835,7 +843,8 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         int selected_warp_k = 0;
         bool from_runtime_lut = false;
         auto best = deep_gemm_bf16_common::get_best_configs(
-            m, n, k, 1, num_sms, kGemmType, 256, &from_runtime_lut, &selected_warp_k, allow_wave);
+            m, n, k, 1, num_sms, kGemmType, 256, &from_runtime_lut, &selected_warp_k,
+            deep_gemm_bf16_common::DenseBf16Policy{allow_wave, wide_n_nt_allowed<CuteRuntime>()});
         auto [ns, bm, bn, bk, wm, wn, nst, sc] = best;
         int warp_k = selected_warp_k > 0 ? selected_warp_k : bk;
         if (!from_runtime_lut && selected_warp_k > 0) {
