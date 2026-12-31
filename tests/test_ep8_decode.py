@@ -1,4 +1,4 @@
-"""EP8 GLM-5.3 MXFP4 parity and paired graph benchmark.
+"""EP8 GLM-5.3, DeepSeek-V4-Flash and Qwen3.8 MXFP4 parity and paired graph benchmark.
 
 torchrun --standalone --nproc-per-node=8 tests/test_ep8_decode.py --rounds 5
 """
@@ -23,19 +23,21 @@ from test_mega_moe import (MAX_DIFF, MegaMoECase, _capture_pipeline, _make_weigh
                            mega_moe_group)
 
 CASE = MegaMoECase("glm53", 6144, 2048, 256, 8, 128, worlds=(8,))
+CASES = (CASE, MegaMoECase("v4flash", 4096, 2048, 256, 6, 128, clamp=10., worlds=(8,)),
+         MegaMoECase("qwen38", 2560, 640, 512, 10, 128, worlds=(8,)))
 ROUTES = ("shared", "half", "random", "skew")
 GUARDS = ("different_x", "different_ids", "different_weights", "last_scale", "one_owner", "padding", "empty")
 
 
-def inputs(n, mode):
+def inputs(n, mode, case=CASE):
     # Stateless seeds keep shared rows identical even after different cases.
     rank = dist.get_rank()
     rng = torch.Generator(device="cuda").manual_seed(5100 + n)
 
     def draw():
-        x = torch.randn(n, 6144, device="cuda", dtype=torch.bfloat16, generator=rng)
-        ids = torch.rand(n, 256, device="cuda", generator=rng).topk(8).indices
-        weights = torch.randn(n, 8, device="cuda", generator=rng).softmax(-1)
+        x = torch.randn(n, case.hidden, device="cuda", dtype=torch.bfloat16, generator=rng)
+        ids = torch.rand(n, case.experts, device="cuda", generator=rng).topk(case.topk).indices
+        weights = torch.randn(n, case.topk, device="cuda", generator=rng).softmax(-1)
         return x, ids, weights
 
     x, ids, weights = draw()
@@ -45,7 +47,7 @@ def inputs(n, mode):
         start = n // 2 if mode == "half" else 0
         x[start:], ids[start:], weights[start:] = other_x[start:], other_ids[start:], other_weights[start:]
         if mode == "skew":
-            ids.copy_(torch.rand(n, 12, device="cuda", generator=rng).topk(8).indices)
+            ids.copy_(torch.rand(n, 12, device="cuda", generator=rng).topk(case.topk).indices)
     elif mode == "different_x":
         x = other_x
     elif mode == "different_ids":
@@ -57,9 +59,11 @@ def inputs(n, mode):
         x[:, -32:] = 1.0 if rank != 7 else 2.0
     elif mode == "one_owner":
         # One destination has a different local ID. The other seven can fan out.
-        ids[:] = torch.arange(8, device=x.device) * 32
+        ids[:] = (torch.arange(case.topk, device=x.device) % 8) * (case.experts // 8)
+        if case.topk == 10:
+            ids[:, -2:] += 2
         if rank == 7:
-            ids[:, -1] += 1
+            ids[:, 5] += 1
     elif mode == "padding":
         ids[::2] = -1
         ids[1::2, 2:] = -1
@@ -108,29 +112,31 @@ def report(**fields):
         print("RESULT", json.dumps(fields), flush=True)
 
 
-def run_rows(n, raw, prepared, workspace, rounds, iters, checked, capacity=None):
-    plan = EP8Decode(dist.group.WORLD, capacity or n)
-    x, ids, weights = inputs(n, "shared")
+def run_rows(n, raw, prepared, workspace, rounds, iters, checked, capacity=None, case=CASE):
+    plan = EP8Decode(dist.group.WORLD, capacity or n, topk=case.topk)
+    x, ids, weights = inputs(n, "shared", case)
     ref_out, out = torch.empty_like(x), torch.empty_like(x)
 
     def baseline():
         _pre_dispatch(x, ids, weights, workspace)
-        dg.fp4_fp4_mega_moe(ref_out, *prepared, workspace)
+        dg.fp4_fp4_mega_moe(ref_out, *prepared, workspace, activation_clamp=case.clamp)
         return ref_out
 
+    raw_ids = ids.int() if case.topk != 8 else ids
+
     def candidate():
-        return plan(x, ids, weights, *prepared, out)
+        return plan(x, raw_ids, weights, *prepared, out)
 
     # Invalid input dtypes and layouts must be rejected before any rank sends.
-    non_contiguous = torch.empty((n, 16), dtype=torch.int64, device=x.device)[:, ::2]
-    for bad_ids in (ids.int(), ids[:, :7], non_contiguous):
+    non_contiguous = torch.empty((n, 2 * case.topk), dtype=torch.int64, device=x.device)[:, ::2]
+    for bad_ids in (ids.short() if case.topk != 8 else ids.int(), ids[:, :-1], non_contiguous):
         try:
             plan(x, bad_ids, weights, *prepared, out)
         except RuntimeError as exc:
             assert "invalid EP8 decode tensor" in str(exc)
         else:
             raise AssertionError("invalid ID layout was accepted")
-    misaligned = torch.empty(n * 6144 + 1, device=x.device, dtype=x.dtype)[1:].view_as(x)
+    misaligned = torch.empty(n * case.hidden + 1, device=x.device, dtype=x.dtype)[1:].view_as(x)
     assert misaligned.is_contiguous() and misaligned.data_ptr() % 16
     try:
         plan(misaligned, ids, weights, *prepared, out)
@@ -149,8 +155,10 @@ def run_rows(n, raw, prepared, workspace, rounds, iters, checked, capacity=None)
     # both destinations so stale eager writes cannot hide an incomplete replay.
     for mode in ("shared", "random", "different_weights", "padding", "empty",
                  "half", "one_owner", "last_scale", "different_x", "shared"):
-        for dst, src in zip((x, ids, weights), inputs(n, mode)):
+        for dst, src in zip((x, ids, weights), inputs(n, mode, case)):
             dst.copy_(src)
+        if case.topk != 8:
+            raw_ids.copy_(ids)
         baseline()
         expected = ref_out.clone()
         ref_out.fill_(float("nan"))
@@ -161,8 +169,10 @@ def run_rows(n, raw, prepared, workspace, rounds, iters, checked, capacity=None)
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     for mode in ROUTES + GUARDS:
-        for dst, src in zip((x, ids, weights), inputs(n, mode)):
+        for dst, src in zip((x, ids, weights), inputs(n, mode, case)):
             dst.copy_(src)
+        if case.topk != 8:
+            raw_ids.copy_(ids)
         selected = select_graph()
         reuse = selected is graphs["plan15"]
         if mode in ("shared", "different_weights", "empty"):
@@ -172,6 +182,9 @@ def run_rows(n, raw, prepared, workspace, rounds, iters, checked, capacity=None)
         baseline()
         candidate()
         eager = errors(out, ref_out)
+        if case.topk != 8:
+            plan(x, ids, weights * 0.5, *prepared, out, routing_scale=2.0)
+            torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
         saved = out.clone()
         destination = out if reuse else ref_out
         destination.fill_(float("nan"))
@@ -189,14 +202,15 @@ def run_rows(n, raw, prepared, workspace, rounds, iters, checked, capacity=None)
                        replay_max_abs=stability["max_abs"])
         if checked and mode in ROUTES:
             k = min(n, checked)
-            expected = _reference_mega_moe(CASE, x, ids, weights, *raw, n, k)
+            expected = _reference_mega_moe(case, x, ids, weights, *raw, n, k)
             metrics["upstream_math"] = errors(ref_out[:k], expected)
             metrics["plan15_math"] = errors(out[:k], expected)
         report(**metrics)
+        k = case.topk
         expected_rows = {
-            "shared": n * 8, "different_weights": n * 8, "different_x": n * 64,
-            "random": n * 64, "skew": n * 64, "half": (n // 2) * 8 + (n - n // 2) * 64,
-            "last_scale": n * 64, "one_owner": n * 15, "empty": 0, "padding": (n // 2) * 2,
+            "shared": n * k, "different_weights": n * k, "different_x": n * k * 8,
+            "random": n * k * 8, "skew": n * k * 8, "half": (n // 2) * k + (n - n // 2) * k * 8,
+            "last_scale": n * k * 8, "one_owner": n * (k + 7), "empty": 0, "padding": (n // 2) * 2,
         }
         assert rows == expected_rows.get(mode, rows), metrics
         assert stability["max_abs"] == 0, metrics
@@ -212,7 +226,7 @@ def run_rows(n, raw, prepared, workspace, rounds, iters, checked, capacity=None)
     dist.barrier()
 
 
-def run(rows, rounds=0, iters=100, checked=2, capacity=None):
+def run(rows, rounds=0, iters=100, checked=2, capacity=None, case=CASE):
     # A local shape or capacity error must not strand peers in allocation.
     group = dist.group.WORLD
     if group.size() != 8:
@@ -226,16 +240,23 @@ def run(rows, rounds=0, iters=100, checked=2, capacity=None):
             assert "must match" in str(exc)
         else:
             raise AssertionError("inconsistent capacity accepted")
+    try:
+        EP8Decode(group, 64, topk=6 if group.rank() == 7 else 10)
+    except ValueError as exc:
+        assert "must match" in str(exc)
+    else:
+        raise AssertionError("inconsistent layout accepted")
     x, ids, _ = inputs(2, "shared")
     assert EP8Decode.select_graph(group, x[:1] if group.rank() == 7 else x, ids,
                                   standard=False, replicated=True) is False
     rng = torch.Generator(device="cuda").manual_seed(20261229 + dist.get_rank())
-    raw = (_make_weights(32, 4096, 6144, .02, rng), _make_weights(32, 6144, 2048, .02, rng))
+    e, h, i = case.experts // 8, case.hidden, case.intermediate
+    raw = (_make_weights(e, 2 * i, h, .02, rng), _make_weights(e, h, i, .02, rng))
     prepared = dg.transform_weights_for_mega_moe(*raw)
-    workspace = dg.SymmBuffer(dist.group.WORLD, 256, 128, 8, 6144, 2048)
+    workspace = dg.SymmBuffer(dist.group.WORLD, case.experts, 128, case.topk, h, i)
     for n in rows:
-        run_rows(n, raw, prepared, workspace, rounds, iters, checked, capacity)
-    report(status="passed", rows=rows, rounds=rounds, checked=checked)
+        run_rows(n, raw, prepared, workspace, rounds, iters, checked, capacity, case)
+    report(status="passed", model=case.name, rows=rows, rounds=rounds, checked=checked)
 
 
 def replay_case(args, benchmark=False):
@@ -244,15 +265,19 @@ def replay_case(args, benchmark=False):
     if (args["data_type"] != torch.bfloat16 or not isinstance(n, int)
             or args["bucket"] not in (32, 64, 96, 128) or not 1 <= n <= args["bucket"]):
         raise ValueError("expected BF16 EP8 tokens 1..128 and matching capture bucket")
+    case = next((c for c in CASES if c.topk == args.get("topk", 8)), None)
+    if case is None:
+        raise ValueError("unknown EP8 layout")
     with _process_group() as group:
         if group.size() != 8:
             raise ValueError("launch EP8Decode replay with eight ranks")
-        run([n], rounds=5 if benchmark else 0, capacity=args["bucket"])
+        run([n], rounds=5 if benchmark else 0, capacity=args["bucket"], case=case)
 
 
 def test_ep8_decode(mega_moe_group):
-    CASE.require_world()
-    run([64, 128])
+    for case in CASES:
+        case.require_world()
+        run([64, 128], case=case)
 
 
 if __name__ == "__main__":
@@ -261,6 +286,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=0)
     parser.add_argument("--iters", type=int, default=100)
     parser.add_argument("--checked", type=int, default=2)
+    parser.add_argument("--model", choices=[c.name for c in CASES], default=CASE.name)
     args = parser.parse_args()
     with _process_group():
-        run(args.rows, args.rounds, args.iters, args.checked)
+        run(args.rows, args.rounds, args.iters, args.checked, case=next(c for c in CASES if c.name == args.model))

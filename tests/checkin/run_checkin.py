@@ -61,7 +61,8 @@ SCRIPT_SUITES = {
     'ZW-M890P-EP8Decode': [
         '-m torch.distributed.run --standalone --nproc-per-node=8 '
         'tests/run_deep_gemm.py --require_supported '
-        f'--format "EP8Decode,data_type:bf16,tokens:{n},bucket:{bucket}"'
+        f'--format "EP8Decode,data_type:bf16,tokens:{n},bucket:{bucket},topk:{topk}"'
+        for topk in (8, 6, 10)
         for n, bucket in ((1, 32), (33, 64), (64, 64), (95, 96), (128, 128))
     ],
     'ZW-M890P-GemmAG': [

@@ -108,9 +108,14 @@ struct DispatchArgs {
     uint32_t *epoch;
     const int64_t *peer_offsets;
     const __ppu_bfloat16 *x;
-    const int64_t *topk_ids;
+    const void *topk_ids;
+    const float *weights;
+    int64_t *ids_out;
+    float *weights_out;
     uint32_t num_tokens;
     uint32_t rank;
+    uint32_t narrow;
+    float scale;
 };
 
 // Every CTA must be resident; KernelRuntime validates the cooperative grid.
@@ -178,61 +183,109 @@ __device__ __forceinline__ void quant_row_mxfp4(const int4 *__restrict__ x_int4,
     }
 }
 
-template <unsigned Rows> __device__ __forceinline__ void dispatch(const DispatchArgs &p) {
+template <unsigned Rows, int K> __device__ __forceinline__ void dispatch(const DispatchArgs &p) {
     static_assert(Rows % 32 == 0 && Rows <= 128);
+    static_assert(K == 6 || K == 8 || K == 10);
+    constexpr unsigned H = K == 8 ? 6144 : K == 6 ? 4096 : 2560;
+    constexpr unsigned Local = K == 10 ? 64 : 32;
+    constexpr unsigned Payload = H / 2 + H / 32; // MXFP4 values and their scale bytes
+    constexpr unsigned Word = Payload / 4;
+    constexpr unsigned Slots = K == 10 ? 5 : K == 6 ? 6 : 4, Bits = K == 10 ? 6 : 5;
+    // The low 24 bits can carry four Top-6 masks or two Top-10
+    // masks. GLM uses one presence bit and stores the mask in the packet.
+    constexpr unsigned Flags = Local * 8;
+    constexpr unsigned FlagBits = K == 8 ? 1 : K;
+    static_assert(FlagBits * ((Rows + Local - 1) / Local) <= 24);
+    constexpr unsigned stride = K == 8 ? 3328 : K == 6 ? 2304 : 1408;
+    constexpr unsigned Stage = K == 8 ? 3584 : K == 6 ? 2560 : 1536;
+    static_assert(Payload + 12 <= stride && Word % 32 <= 30);
     const unsigned b = blockIdx.x, t = threadIdx.x, l = t & 31, w = t / 32;
     const unsigned step = ptx::ld_acq(p.epoch);
-    int *flags = p.message_counts + (step & 7) * 256;
+    int *flags = p.message_counts + (step & 7) * Flags;
     if (b == 0) {
-        p.message_counts[((step + 1) & 7) * 256 + t] = 0;
-        if (t < 32)
+        for (unsigned i = t; i < Flags; i += 256)
+            p.message_counts[((step + 1) & 7) * Flags + i] = 0;
+        if (t < Local)
             p.counts[t] = 0;
         __syncthreads();
         if (!t)
             __threadfence();
     }
-    constexpr unsigned stride = 3328;
-    auto *st = p.send_stage + b * 3584;
+    auto *st = p.send_stage + b * Stage;
     if (b < p.num_tokens)
-        quant_row_mxfp4<6144, 256>(reinterpret_cast<const int4 *>(p.x + b * 6144),
-                                   reinterpret_cast<unsigned *>(st), st + 3072, t, l);
-    const int e = (b < p.num_tokens && l < 8) ? int(__ldg(p.topk_ids + b * 8 + l)) : -1;
-    const bool hit = e >= 0 && unsigned(e) / 32 == w;
+        quant_row_mxfp4<H, 256>(reinterpret_cast<const int4 *>(p.x + b * H), reinterpret_cast<unsigned *>(st),
+                                st + H / 2, t, l);
+    // Top-6 and Top-10 use the raw router output. One warp prepares
+    // the reduction inputs while the other warps send to their owners.
+    int e = -1;
+    if (b < p.num_tokens && l < K) {
+        const unsigned index = b * K + l;
+        e = (K != 8 && p.narrow) ? __ldg(static_cast<const int32_t *>(p.topk_ids) + index)
+                                 : int(__ldg(static_cast<const int64_t *>(p.topk_ids) + index));
+        if (K != 8 && w == 0) {
+            p.ids_out[index] = e;
+            p.weights_out[index] = __fmul_rn(p.weights[index], p.scale);
+        }
+    }
+    const bool hit = e >= 0 && unsigned(e) / Local == w;
     const unsigned mask = __ballot_sync(0xffffffffu, hit);
-    unsigned code = (hit ? (unsigned(e) & 31u) : 0u) << (5 * (l % 4));
-    code |= __shfl_xor_sync(0xffffffffu, code, 1);
-    code |= __shfl_xor_sync(0xffffffffu, code, 2);
+    unsigned code = (hit ? (unsigned(e) & (Local - 1)) : 0u) << (Bits * (l % Slots));
+    unsigned hi = 0;
+    if constexpr (K == 10) {
+        hi = l >= Slots ? code : 0;
+        code = l < Slots ? code : 0;
+#pragma unroll
+        for (int d = 1; d < 16; d *= 2) {
+            code |= __shfl_xor_sync(0xffffffffu, code, d);
+            hi |= __shfl_xor_sync(0xffffffffu, hi, d);
+        }
+    } else {
+        code |= __shfl_xor_sync(0xffffffffu, code, 1);
+        code |= __shfl_xor_sync(0xffffffffu, code, 2);
+        if constexpr (K == 6)
+            code |= __shfl_xor_sync(0xffffffffu, code, 4);
+    }
     __syncthreads();
     if (mask) {
         auto *row = reinterpret_cast<uint8_t *>(
             p.peer_offsets[w] + reinterpret_cast<int64_t>(p.messages + (p.rank * Rows + b) * stride));
-        if (l == 0 || l == 4)
-            *reinterpret_cast<unsigned *>(row + 3264 + l) = code;
-        if (l == 0)
-            *reinterpret_cast<unsigned *>(row + 3272) = mask;
-        move_packet<204>(l, reinterpret_cast<int4 *>(row), reinterpret_cast<int4 *>(st), w != p.rank);
+        if constexpr (K == 10) {
+            if (!l)
+                *reinterpret_cast<uint2 *>(row + Payload) = make_uint2(code, hi);
+        } else if constexpr (K == 6) {
+            if (!l)
+                *reinterpret_cast<unsigned *>(row + Payload) = code;
+        } else if (l == 0 || l == 4) {
+            *reinterpret_cast<unsigned *>(row + Payload + l) = code;
+        }
+        if (K == 8 && l == 0)
+            *reinterpret_cast<unsigned *>(row + Payload + 8) = mask;
+        move_packet<Payload / 16>(l, reinterpret_cast<int4 *>(row), reinterpret_cast<int4 *>(st), w != p.rank);
     }
+    const unsigned shift = FlagBits * (b / Local);
+    const unsigned present = K == 8 ? unsigned(mask != 0) : mask;
     grid_sync<Rows>(p.phase_gate);
     if (!l) {
         auto *f = reinterpret_cast<int *>(p.peer_offsets[w] +
-                                          reinterpret_cast<int64_t>(flags + p.rank * 32 + b % 32));
-        ptx::red_add_rel_sys(f, int((1u << 24) | (unsigned(mask != 0) << (b / 32))));
+                                          reinterpret_cast<int64_t>(flags + p.rank * Local + b % Local));
+        ptx::red_add_rel_sys(f, int((1u << 24) | (present << shift)));
     }
     if (!b && !t)
         ptx::atomic_add_rel(p.epoch, 1u);
     int ready = 0;
     if (!l) {
         unsigned guard = 0;
-        while (((ready = ptx::ld_acq_sys(flags + w * 32 + b % 32)) >> 24) != (Rows / 32))
+        while (((ready = ptx::ld_acq_sys(flags + w * Local + b % Local)) >> 24) !=
+               ((Rows + Local - 1 - b % Local) / Local))
             if (++guard == 200000000u)
                 asm("trap;");
     }
-    const unsigned valid = (__shfl_sync(0xffffffffu, ready, 0) >> (b / 32)) & 1u;
+    const unsigned valid = (__shfl_sync(0xffffffffu, ready, 0) >> shift) & ((1u << FlagBits) - 1);
     auto *row = p.messages + (w * Rows + b) * stride;
     const uint32_t *mine = reinterpret_cast<const uint32_t *>(row);
-    unsigned bits = valid ? mine[818] : 0u;
-    // Compare the mask, packed local expert IDs, all 3072 FP4 bytes and
-    // all 192 scale bytes. Each source applies its own weights in combine.
+    unsigned bits = K == 8 ? (valid ? mine[Word + 2] : 0u) : valid;
+    // Compare the mask, packed local expert IDs, all FP4 values and
+    // all scale bytes. Each source applies its own weights in combine.
     bool same = false;
     {
         __shared__ unsigned masks[8];
@@ -245,10 +298,10 @@ template <unsigned Rows> __device__ __forceinline__ void dispatch(const Dispatch
             const uint32_t *ref = reinterpret_cast<const uint32_t *>(p.messages + b * stride);
             unsigned v = 0;
 #pragma unroll 2
-            for (int j = 0; j < 25; ++j)
+            for (int j = 0; j < Word / 32; ++j)
                 v |= mine[l + 32 * j] ^ ref[l + 32 * j];
-            if (l < 18)
-                v |= mine[l + 800] ^ ref[l + 800];
+            if (l < Word % 32 + (K == 6 ? 1 : 2))
+                v |= mine[l + Word / 32 * 32] ^ ref[l + Word / 32 * 32];
             diff = diff || (v != 0);
         }
         same = !__syncthreads_or(diff);
@@ -261,7 +314,7 @@ template <unsigned Rows> __device__ __forceinline__ void dispatch(const Dispatch
     while (bits) {
         const unsigned k = __ffs(bits) - 1;
         bits &= bits - 1;
-        const unsigned expert = (mine[816 + k / 4] >> (5 * (k % 4))) & 31u;
+        const unsigned expert = (mine[Word + k / Slots] >> (Bits * (k % Slots))) & (Local - 1);
         unsigned pos = 0;
         if (!l)
             pos = atomicAdd(p.counts + expert, 1);
@@ -271,13 +324,13 @@ template <unsigned Rows> __device__ __forceinline__ void dispatch(const Dispatch
         const unsigned off = expert * 1024 + pos;
         if (!l)
             p.source_map[off] = (w << SourceRankShift) | (k << SourceTokenBits) | extra | b;
-        move_packet<192>(l, reinterpret_cast<int4 *>(p.recv_x + off * 3072),
-                         reinterpret_cast<const int4 *>(row), false);
-        auto *sf = reinterpret_cast<const uint16_t *>(row + 3072);
-        const unsigned base = expert * 98304 + off % 1024;
+        move_packet<H / 32>(l, reinterpret_cast<int4 *>(p.recv_x + off * (H / 2)),
+                            reinterpret_cast<const int4 *>(row), false);
+        auto *sf = reinterpret_cast<const uint16_t *>(row + H / 2);
+        const unsigned base = expert * (H / 64) * 1024 + off % 1024;
 #pragma unroll
-        for (int i = 0; i < 3; ++i)
-            p.recv_sf[base + (l + 32 * i) * 1024] = sf[l + 32 * i];
+        for (unsigned i = l; i < H / 64; i += 32)
+            p.recv_sf[base + i * 1024] = sf[i];
     }
 }
 } // namespace deep_gemm::ep8_decode

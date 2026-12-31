@@ -805,7 +805,8 @@ static void int8_int8_mega_moe(
 
 static void register_apis(pybind11::module_& m) {
     py::class_<EP8DecodePlan>(m, "_EP8DecodePlan")
-        .def(py::init<int>())
+        .def(py::init<int, int>(), py::arg("rows"), py::arg("topk") = 8)
+        .def_readonly_static("version", &EP8DecodePlan::version)
         .def("run", &EP8DecodePlan::run);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe);
     m.def("bf16_fp4_mega_moe", &bf16_fp4_mega_moe);

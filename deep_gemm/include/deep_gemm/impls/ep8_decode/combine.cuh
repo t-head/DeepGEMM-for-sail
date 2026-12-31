@@ -17,9 +17,9 @@ __device__ __forceinline__ ReturnContext load_return_context(const int64_t *spec
     c.peer_lane = uint64_t(__ldg(spec + (threadIdx.x & 7))) + slot;
     return c;
 }
-// Register transpose: lane groups initially own different rows and eight N pairs.
-// Transpose the 8x8 pair matrix across the eight four-lane groups; each warp
-// can then publish one contiguous 128-byte row with a native bulk store.
+// Register transpose: lane groups initially own different rows and eight N
+// pairs. Transpose the 8x8 pair matrix across the eight four-lane groups; each
+// warp can then publish one contiguous 128-byte row with a native bulk store.
 template <int BM, int BN, int Hidden, int Topk, class Acc, class MMA, class Context>
 __device__ __forceinline__ void push_return_tile_warp(const Acc &accum, MMA mma, const Context &ctx,
                                                       uint32_t expert, uint32_t m_block, uint32_t n_block,
@@ -114,13 +114,16 @@ __device__ __forceinline__ uint32_t acquire_flag(const uint32_t *p) {
 __device__ __forceinline__ void release_flag(uint32_t *p, uint32_t v) {
     asm volatile("st.release.sys.global.u32 [%0],%1;" ::"l"(p), "r"(v) : "memory");
 }
-template <int First, int Warps>
+template <int K>
 __device__ void prefix_reduce(uint8_t *buf, const int64_t *peers, const int *ep, int rank, const int64_t *ids,
                               const float *weights, __ppu_bfloat16 *out) {
-    constexpr int H = 6144, K = 8, T = 128;
+    constexpr int H = K == 8 ? 6144 : K == 6 ? 4096 : 2560, T = 128;
+    constexpr int Warps = K == 8 ? 12 : 4, First = K == 8 ? 2 : 0;
+    constexpr int Segments = (H + Warps * 256 - 1) / (Warps * 256);
+    constexpr int Experts = K == 10 ? 512 : 256;
     constexpr uint64_t B = uint64_t(K) * T * H * 2;
-    int tid = threadIdx.x, warp = tid / 32, slice = blockIdx.x * Warps + warp;
-    int tok = slice / 24, col = (slice % 24) * 256;
+    int tid = threadIdx.x, warp = tid / 32;
+    int tok = blockIdx.x / Segments, col = (blockIdx.x % Segments * Warps + warp) * 256;
     unsigned epoch = *ep;
     if (blockIdx.x == 0 && tid < 8)
         deep_gemm::ep8_decode::release_flag(reinterpret_cast<uint32_t *>(peers[tid] + B * 2 + rank * 128),
@@ -136,7 +139,7 @@ __device__ void prefix_reduce(uint8_t *buf, const int64_t *peers, const int *ep,
     float sum[8] = {};
     auto consume = [&](int k) {
         int ex = ids[tok * K + k];
-        if (unsigned(ex) < 256) {
+        if (unsigned(ex) < Experts) {
             const auto *row =
                 reinterpret_cast<const __ppu_bfloat16 *>(buf + B * (epoch & 1)) + (k * T + tok) * H + col;
             uint4 packed = __ppu_global_load_bulk_volatile_b32x4(row);
@@ -150,8 +153,8 @@ __device__ void prefix_reduce(uint8_t *buf, const int64_t *peers, const int *ep,
     if constexpr (First) {
         if (tid < First) {
             int ex = ids[tok * K + tid];
-            if (unsigned(ex) < 256)
-                wait(ex / 32);
+            if (unsigned(ex) < Experts)
+                wait(ex / (Experts / 8));
         }
         __syncthreads();
 #pragma unroll
@@ -161,8 +164,10 @@ __device__ void prefix_reduce(uint8_t *buf, const int64_t *peers, const int *ep,
     if (tid < 8)
         wait(tid);
     __syncthreads();
+    if (col >= H)
+        return;
 #pragma unroll
-    for (int k = First; k < 8; ++k)
+    for (int k = First; k < K; ++k)
         consume(k);
     uint4 result;
 #pragma unroll
