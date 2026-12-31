@@ -839,9 +839,9 @@ static bool bf16_compact_square(int m, int n, int sms) {
     return waves > 1 && blocks(240) <= waves * sms;
 }
 
-static bool bf16_overlap_rectangle(int m, int n, int k, int block_n, int64_t waves, int blocks_per_wave) {
+static bool bf16_overlap_rectangle(int m, int n, int k, int block_n, int64_t waves, int blocks_per_wave, int row_wave_limit = 2) {
     return k > m && k > 2048 && k <= 8192 && k % 64 == 0 && waves > 3 &&
-           n % block_n == 0 && n / block_n <= 2 * blocks_per_wave;
+           n % block_n == 0 && n / block_n <= row_wave_limit * blocks_per_wave;
 }
 
 // 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
@@ -1650,9 +1650,11 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         const int blocks_per_wave = num_sms_new * blocks_per_cu;
         const int waves = blocks_per_wave > 0 ? (num_tiles + blocks_per_wave - 1) / blocks_per_wave : 0;
         bool overlap_on = (waves > 3) && (k <= 2048);
-        // With at most two waves per row, the M-pair swizzle revisits
-        // a B panel within four waves. On eligible rectangular grids start
-        // the next tile's first load under the output stores.
+        // Three-stage full rows on P2 may span four waves. Keep the
+        // two-wave limit for explicit configurations and other paths.
+        const int row_wave_limit = num_stages == 3 && !configs.has_value() && layout.nt() &&
+            num_sms_new == 39 && device_runtime->get_prop()->multiProcessorCount == num_sms_new &&
+            std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0 ? 4 : 2;
         if constexpr (Variant == Bf16GemmVariant::kDefault &&
                       std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
             if (use_memory_policies && !limited &&
@@ -1662,7 +1664,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
                  (num_stages == 4 && block_m == 224 && block_n == 256 &&
                   warp_m == 112 && warp_n == 32 && layout.nt() && !WithC &&
                   std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0)) &&
-                bf16_overlap_rectangle(m, n, k, block_n, waves, blocks_per_wave))
+                bf16_overlap_rectangle(m, n, k, block_n, waves, blocks_per_wave, row_wave_limit))
                 overlap_on = true;
         }
         MemoryExecutionPolicy memory_policy;
