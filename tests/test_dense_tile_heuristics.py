@@ -47,8 +47,7 @@ std::vector<int> fp8_price(int m, int n, int k, int sms, int bm, int bn, int bk)
     if (stages == 0)
         return {0, 0, 0, 0};
     const int bytes = std::get<0>(smem);
-    const int resident = deep_gemm_int8::dense_resident_ctas(
-        bm, effective_bn, bk, wm, wn, stages, bytes);
+    const int resident = deep_gemm_int8::dense_occupancy(bm, effective_bn, bk, wm, wn, bytes).occ;
     const auto waves = deep_gemm_int8::dense_wave_count(m, n, 1, sms, bm, effective_bn, resident);
     return {stages, bytes, resident, static_cast<int>(waves)};
 }
@@ -60,9 +59,8 @@ std::vector<int> fp8_bk64(int m, int n, int k, int sms, int bm, int bn) {
         return {};
     return {cand->block_m, cand->block_n, cand->warp_m, cand->warp_n, cand->num_stages,
             std::get<0>(cand->smem_config),
-            deep_gemm_int8::dense_resident_ctas(cand->block_m, cand->block_n, 64,
-                                                cand->warp_m, cand->warp_n, cand->num_stages,
-                                                std::get<0>(cand->smem_config)),
+            deep_gemm_int8::dense_occupancy(cand->block_m, cand->block_n, 64, cand->warp_m, cand->warp_n,
+                                            std::get<0>(cand->smem_config)).occ,
             static_cast<int>(cand->waves)};
 }
 

@@ -367,6 +367,36 @@ int int8_checks() {
     }, "aligned N and runtime K", false);
     using Bias = Fp8ChannelwiseRuntime<Fp8ChannelwiseBias>;
     args.type_info = "cutlass::float_e4m3_t";
+    count += check_change<Runtime>(args, [](auto& a) { a.scalar_store = true; }, "dense FP8 scalar BF16 store");
+    count += check_change<Runtime>(args, [](auto& a) { a.prefetch_next = true; }, "dense FP8 next tile");
+    auto prefetched = args;
+    prefetched.prefetch_next = true;
+    count += check_change<Runtime>(prefetched, [](auto& a) { a.vector_store = true; }, "dense FP8 BF16x4 store");
+    auto vectorized = prefetched;
+    vectorized.vector_store = true;
+    count += check_change<Runtime>(vectorized, [](auto& a) { a.group_m_tiles = 1; }, "dense FP8 N traversal");
+    auto tail = vectorized;
+    tail.launch_info = {256, 256, 128, 64, 64, 128, false, 4, "Normal", "fp8", false};
+    for (int factor : {2, 4}) {
+        count += check_change<Runtime>(tail, [factor](auto& a) { a.tail_factor = factor; }, "FP8 tail factor");
+        tail.tail_factor = factor;
+    }
+    auto panel_args = vectorized;
+    panel_args.launch_info = {224, 256, 64, 112, 32, 64, true, 4, "Normal", "fp8", false};
+    panel_args.launch_args.smem_size = (224 + 256) * 64 * 4;
+    panel_args.kernel_params.hw_info.cu_count = 39;
+    panel_args.kernel_params.problem_shape = cute::make_tuple(224, 16384, 960, 1);
+    if (!Runtime::full_panel_store(panel_args))
+        throw std::runtime_error("Expected full-panel FP8 epilogue");
+    count += check_change<Runtime>(panel_args, [](auto& a) {
+        cute::get<0>(a.kernel_params.problem_shape) = 223;
+    }, "FP8 M tail");
+    count += check_change<Runtime>(panel_args, [](auto& a) {
+        a.kernel_params.problem_shape = cute::make_tuple(224, 15872, 832, 1);
+    }, "FP8 full panel key reuse", false);
+    panel_args.kernel_params.problem_shape = cute::make_tuple(224, 16376, 960, 1);
+    if (Runtime::full_panel_store(panel_args))
+        throw std::runtime_error("FP8 N tail lost its guard");
     const auto plain = Runtime::generate_impl(args);
     auto biased = args;
     biased.kernel_params.collective_epilogue_params.ptr_C = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x1000));
@@ -430,6 +460,7 @@ int fp8_cute_free_checks() {
 #define CHECK_FP8_CF(field, value) \
     count += check_change<Runtime>(args, [](auto& a) { a.launch_info.field = value; }, #field)
     CHECK_FP8_CF(b_cache_policy, 1);
+    CHECK_FP8_CF(warps_k, 4);
     CHECK_FP8_CF(nonpersistent, false);
     CHECK_FP8_CF(is_aligned_n, false);
     CHECK_FP8_CF(min_occ, 4);
@@ -437,7 +468,7 @@ int fp8_cute_free_checks() {
     count += check_change<Runtime>(args, [](auto& a) {
         a.launch_info.grid_x = 30; a.launch_info.smem_bytes = 65536;
         a.launch_args = {dim3(30), dim3(256), 65536};
-        a.kernel_params.M = 24; a.kernel_params.N = 4609; a.kernel_params.G = 16;
+        a.kernel_params.M = 24; a.kernel_params.N = 4609; a.kernel_params.K = 6144; a.kernel_params.G = 16;
         a.kernel_params.stride_d_m = 4609; a.kernel_params.stride_d_g = 4609;
         a.kernel_params.ptr_A = reinterpret_cast<const void*>(uintptr_t(0x1000));
         a.kernel_params.ptr_B = reinterpret_cast<const void*>(uintptr_t(0x2000));
@@ -446,8 +477,30 @@ int fp8_cute_free_checks() {
     const bool promote = get_env<std::string>("DG_FP8_CHANNELWISE_PROMOTION") == "1";
     count += check_change<Runtime>(args, [](auto& a) { a.kernel_params.K = 4096; },
                                    "FP8 CuteFree promotion threshold", !kIsBatched && promote);
+
+    // Only dense, nonpersistent kernels specialize short K and partial MMA pairs.
+    auto panel = args;
+    auto& tile = panel.launch_info;
+    tile.block_k = 128;
+    tile.block_n = 32;
+    tile.warp_n = 16;
+    tile.num_stages = 2;
+    panel.kernel_params.K = 256;
+    count += check_change<Runtime>(panel, [](auto& a) { a.kernel_params.K = 384; },
+                                   "FP8 first refill", !kIsBatched);
+    panel.kernel_params.K = 640;
+    count += check_change<Runtime>(panel, [](auto& a) { a.kernel_params.K = 768; },
+                                   "FP8 dynamic K reuse", false);
+    tile.block_k = 512;
+    tile.warp_m = 16;
+    panel.kernel_params.K = 2880;
+    count += check_change<Runtime>(panel, [](auto& a) { a.kernel_params.K = 2832; },
+                                   "FP8 same partial MMA pair", false);
+    count += check_change<Runtime>(panel, [](auto& a) { a.kernel_params.K = 2896; },
+                                   "FP8 extra MMA pair", !kIsBatched);
     const auto src = Runtime::generate_impl(args);
-    const auto flags = kIsBatched ? "true, false>;" : (promote ? "false, true>;" : "false, false>;");
+    const auto flags = kIsBatched ? "true, true, false, 1, 0, 0>;" :
+        (promote ? "true, false, true, 1, 0, 0>;" : "true, false, false, 1, 0, 0>;");
     if (src.find(flags) == std::string::npos)
         throw std::runtime_error("unexpected batch or promotion flag in FP8 CuteFree codegen");
     if (src.find(kIsBatched ? "void ppu0015_batch_fp8_dense_gemm_cute_free(" : "void ppu0015_fp8_dense_gemm_cute_free(") == std::string::npos)
@@ -458,10 +511,12 @@ int fp8_cute_free_checks() {
     // and restricted-SM persistent fallback.
     if (deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(0, 4608, 5120, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 5120, 39, 0) ||
-        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 192, 39, 39) ||
-        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(256, 4608, 5120, 39, 39) ||
-        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 32768, 1280, 39, 39) ||
-        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 8192, 4096, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 4608, 0, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(129, 4608, 5120, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 0, 1280, 39, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 8192, 4096, 38, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(112, 10240, 4352, 38, 39) ||
+        deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(128, 4080, 1153, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(256, 1024, 4096, 8, 39, 39) ||
         deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(32, 1 << 24, 128, 1 << 16, 39, 39))
         throw std::runtime_error("FP8 CuteFree policy accepted out-of-scope shape");
@@ -473,8 +528,13 @@ int fp8_cute_free_checks() {
         !deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(193, 257, 4096, 8, 39, 39))
         throw std::runtime_error("FP8 CuteFree tail-safe/in-scope policy rejected valid shape");
     auto narrow = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 1792, 5120, 39, 39);
-    if (!narrow || narrow->block_n != 32 || narrow->block_k != 256 || narrow->num_stages != 5 || !narrow->nonpersistent)
+    if (!narrow || narrow->block_n != 48 || narrow->block_k != 512 || narrow->num_stages != 5 || !narrow->nonpersistent)
         throw std::runtime_error("FP8 CuteFree narrow-N long-K dispatch mismatch");
+    // Disable panel reselection to exercise reuse of a split-K tile.
+    auto split = deep_gemm_fp8_cf::select_fp8_dense_medium_config(
+        144, 1536, 6144, 39, {39, 160, 64, 512, 80, 32, 256, 2, true, {}}, false, false);
+    if (!split || split->warps_k != 2 || split->num_warps() != 8)
+        throw std::runtime_error("FP8 CuteFree medium tile lost its K split");
     auto clamped = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(32, 8192, 512, 39, 39);
     if (!clamped || clamped->block_n != 32 || clamped->num_stages != 4 || !clamped->nonpersistent)
         throw std::runtime_error("FP8 CuteFree try_1wave failed to budget clamped stages");
@@ -486,69 +546,15 @@ int fp8_cute_free_checks() {
         !full_sm || !full_sm->nonpersistent || full_sm->b_cache_policy != 3)
         throw std::runtime_error("FP8 CuteFree restricted/full-SM dispatch mismatch");
 
-    {
-        // The measured shape gate auto-selects the stable-win region and keeps Cutlass3
-        // for the fallback region; selection is fully heuristic-managed.
-        const auto auto_tile = [](int m, int n, int k, int num_sms, int physical_sms,
-                                  int bm, int bn, int wn, bool nonpersistent = true) {
-            auto cfg = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(
-                m, n, k, num_sms, physical_sms);
-            if (!cfg || cfg->block_m != bm || cfg->block_n != bn || cfg->warp_n != wn ||
-                cfg->nonpersistent != nonpersistent)
-                throw std::runtime_error("FP8 CuteFree default auto tile mismatch");
-        };
-        // Stable-win auto-hits, including the M=96/97 boundary and M > 128.
-        auto_tile(97, 4096, 1280, 39, 39, 128, 128, 32);
-        auto_tile(96, 4608, 5120, 39, 39, 96, 128, 32);
-        auto_tile(97, 4608, 5120, 39, 39, 128, 128, 32);
-        // BN=144 high-occupancy single waves (36/39 CTAs) across the M=96/97 boundary.
-        auto_tile(96, 5184, 5120, 39, 39, 96, 144, 48);
-        auto_tile(97, 5184, 5120, 39, 39, 128, 144, 48);
-        // BN=160 ladder across the M=96/97 boundary.
-        auto_tile(96, 5120, 5120, 39, 39, 96, 160, 32);
-        auto_tile(97, 5120, 5120, 39, 39, 128, 160, 32);
-        // SM utilization floor/ceiling acceptance.
-        auto_tile(128, 2560, 5120, 39, 39, 128, 128, 32);
-        auto_tile(128, 4992, 5120, 39, 39, 128, 128, 32);
-        auto_tile(128, 2560, 4096, 39, 39, 128, 128, 32);
-        auto_tile(129, 2560, 4096, 39, 39, 128, 160, 32);
-        auto_tile(192, 2560, 4096, 39, 39, 128, 160, 32);
-        auto_tile(320, 1024, 4096, 39, 39, 128, 128, 32);
-        auto_tile(384, 1280, 4096, 39, 39, 128, 128, 32);
-        auto_tile(512, 1024, 4096, 39, 39, 128, 128, 32);
-        // Four-M-tile wins: m%64!=0 or BM64 tiling does not single-wave-fit.
-        auto_tile(449, 640, 4096, 39, 39, 128, 128, 32);
-        auto_tile(408, 640, 2560, 39, 39, 128, 128, 32);
-        auto_tile(449, 768, 7168, 39, 39, 128, 128, 32);
-        auto_tile(448, 768, 4096, 39, 39, 128, 128, 32);
-        auto_tile(512, 640, 4096, 39, 39, 128, 128, 32);
-        // Fallback region stays on Cutlass3 by default (shallow K, narrow-N two-tile M,
-        // underfilled M extent, and wide-BN four-tile M).
-        if (deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 2560, 1536, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(96, 5184, 512, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(72, 5184, 1024, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(129, 1280, 4096, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(256, 2048, 4096, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(320, 1280, 4096, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(512, 1280, 5120, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(512, 1024, 1024, 39, 39) ||
-            // BN144 low-occupancy single waves (20/39 CTAs) keep Cutlass3.
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(73, 2880, 2048, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(102, 2880, 2048, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(120, 2880, 2048, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(102, 2880, 4096, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(120, 2880, 4096, 39, 39) ||
-            // Four-M-tile m%64==0 with BM64/BN128 single-wave fit keeps 64x128x256.
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(448, 640, 4096, 39, 39) ||
-            // SM utilization floor/ceiling: underutilized or oversized waves keep Cutlass3.
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(128, 1280, 5120, 39, 39) ||
-            deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(128, 6400, 5120, 39, 39))
-            throw std::runtime_error("FP8 CuteFree default auto accepted fallback-region shape");
-        // Restricted SM keeps persistent scheduling across BN=128/144/160.
-        auto_tile(97, 4608, 5120, 6, 39, 128, 128, 32, false);
-        auto_tile(97, 5184, 5120, 6, 39, 128, 144, 48, false);
-        auto_tile(97, 5120, 5120, 6, 39, 128, 160, 32, false);
-    }
+    auto wave = deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(97, 5184, 5120, 6, 39);
+    if (!wave || wave->nonpersistent || wave->block_n != 144 || wave->warp_n != 48 ||
+        wave->grid_x > 6 * deep_gemm_fp8_cf::cf_smem_occ(wave->smem_bytes))
+        throw std::runtime_error("FP8 CuteFree restricted wave exceeds the SM budget");
+    // A full device can have a different CU count. Three rows cannot share two CUs in one wave.
+    auto merged = deep_gemm_fp8_cf::select_fp8_short_grid(336, 32 * 144, 512, 32);
+    if (!merged || merged->block_m != 336 || merged->grid_x > 32 ||
+        deep_gemm_int8::fp8_full_panel_tile(3 * 224, 128, 4096, 2))
+        throw std::runtime_error("FP8 panel selection ignored the CU budget");
     return count + 1;
 }
 

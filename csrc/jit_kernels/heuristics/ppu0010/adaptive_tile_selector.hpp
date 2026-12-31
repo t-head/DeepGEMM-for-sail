@@ -31,13 +31,16 @@ inline bool bf16_adaptive_enabled(int m, int n, int k) {
     return true;
 }
 
+// Only exact 0 and 1 override automatic selection.
+inline std::optional<bool> int8_adaptive_override() {
+    const char* value = std::getenv("DG_INT8_ADAPTIVE");
+    if (value && (value[0] == '0' || value[0] == '1') && value[1] == '\0')
+        return value[0] == '1';
+    return std::nullopt;
+}
+
 inline bool int8_adaptive_enabled(int m, int n, int k) {
-    // 0: force disable, 1: force enable, other values: use default
-    const char* e = std::getenv("DG_INT8_ADAPTIVE");
-    if (e != nullptr) {
-        if (std::string(e) == "0") return false;
-        if (std::string(e) == "1") return true;
-    }
+    if (auto mode = int8_adaptive_override()) return *mode;
     // Default adaptive shape gate
     return (m <= 160 && (
         (n >= 10240 && k >= 1024) ||

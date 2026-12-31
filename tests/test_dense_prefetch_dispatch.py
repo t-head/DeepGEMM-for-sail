@@ -32,6 +32,9 @@ def check(m, n, dtype_name, expected, mode):
 
     a, b = operand(m), operand(n)
     sa, sb = [torch.rand(rows, device="cuda") + 0.5 for rows in (m, n)]
+    if dtype == torch.int8:
+        # Poison the padding so a unit-stride read cannot silently pass.
+        sa = torch.stack((sa, torch.full_like(sa, float("nan"))), dim=1)[:, 0]
     out = torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
     if mode == "limited":
         # Each case runs in a fresh process, so no global budget leaks to later tests.
@@ -47,8 +50,10 @@ def check(m, n, dtype_name, expected, mode):
     sources = list(cache.glob("cache/kernel.*.*/kernel.cu"))
     assert len(sources) == 1, sources
     source = sources[0].read_text()
-    names = set(re.findall(r"\bDense(?:GemmKernel|TailKernel[124])\b", source))
+    names = set(re.findall(r"\bDense(?:GemmKernel|TailKernel[24])\b", source))
     assert names == {expected}, names
+    if expected.startswith("DenseTail") or mode in ("prefetch", "limited"):
+        assert re.search(r"\bTileScheduler,\s*true\b", source), "missing next-tile prefetch"
     assert ("Fp8ChannelwiseMainloop" in source) == (mode == "promotion")
     if mode == "lut":
         # Switching strategy in the same process must not alias the JIT key.
@@ -58,6 +63,23 @@ def check(m, n, dtype_name, expected, mode):
         extra = set(cache.glob("cache/kernel.*.*/kernel.cu")) - set(sources)
         assert len(extra) == 1 and "DenseTailKernel4" in extra.pop().read_text()
     print(dtype_name, m, n, k, expected, mode, diff)
+    if mode in ("auto", "promotion"):
+        # Each complete 128-element group cancels exactly. Splitting K across
+        # warps can swallow the final unit before the large partials cancel.
+        for rows, cols, depth in [(1, 640, 6144), (73, 2560, 6144)]:
+            x = torch.full((rows, depth), 256.0, device="cuda")
+            y = torch.zeros((depth // 128, 128), device="cuda")
+            y[:-1, :32], y[:-1, 32:64] = 256, -256
+            x[:, -128:] = 0
+            x[:, -128] = 1
+            x = x.to(dtype)
+            sa, sb = [torch.ones((size, 1), device="cuda") for size in (rows, cols)]
+            for residual in (1, 16):
+                y[-1, 0] = residual
+                rhs = y.view(1, depth).to(dtype).expand(cols, depth).contiguous()
+                result = torch.full((rows, cols), float("nan"), device="cuda", dtype=torch.bfloat16)
+                deep_gemm.fp8_gemm_nt((x, sa), (rhs, sb), result)
+                assert (result == residual).all().item(), (mode, rows, cols, depth, residual)
 
 
 if __name__ == "__main__":
@@ -71,7 +93,6 @@ if __name__ == "__main__":
             (513, 7936, fp8, "DenseTailKernel2"),
             (705, 6912, fp8, "DenseTailKernel4"),
             (705, 7936, fp8, "DenseTailKernel2"),
-            (513, 5120, fp8, "DenseTailKernel1"),
             # A single wave on 39 CUs can split, but has no next tile to prefetch.
             (256, 2048, fp8, "DenseTailKernel4"),
             (256, 4096, fp8, "DenseTailKernel2"),
@@ -82,9 +103,10 @@ if __name__ == "__main__":
         ]
         for m, n, dtype, expected, mode in [
             *((*case, "normal") for case in cases),
+            (513, 5120, fp8, "DenseGemmKernel", "prefetch"),
             # Auto 256x256: 288 tiles leave 15 on 39 CUs, but no tail on 24.
-            (4096, 4608, fp8, "DenseTailKernel2", "auto"),
-            (4096, 4608, fp8, "DenseTailKernel1", "limited"),
+            (3072, 6144, fp8, "DenseTailKernel2", "auto"),
+            (3072, 6144, fp8, "DenseGemmKernel", "limited"),
             (528, 6912, fp8, "DenseGemmKernel", "lut"),
             (528, 6912, fp8, "DenseGemmKernel", "promotion"),
         ]:
