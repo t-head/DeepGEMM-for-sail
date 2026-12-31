@@ -98,9 +98,14 @@ public:
 
     static bool use_l1_prefetch(const Args& a) {
         const auto& info = a.launch_info;
+        // 0: upstream (bm>=128, stages==3); 1: allow stages>=3; 2: revert 128x256x64 s4->s3;
+        // 3: allow stages>=3 and bm>=64.
+        const int mode = get_env<int>("DG_MEGAMOE_L1_PREFETCH_MODE", 0);
+        const bool stage_ok = (mode == 1 || mode == 3) ? (info.num_stages >= 3) : (info.num_stages == 3);
+        const bool bm_ok = (mode == 3) ? (info.block_m >= 64) : (info.block_m >= 128);
         // Register quantization leaves operand slot zero intact across the epilogue.
         return a.register_quant && get_env<int>("DG_MEGAMOE_L1_PREFETCH_ONE", 1) != 0 &&
-               info.block_m >= 128 && info.num_stages == 3 && info.k_tiles_per_flag > 0 &&
+               bm_ok && stage_ok && info.k_tiles_per_flag > 0 &&
                info.k > info.block_k &&
                FusedSfaPartitionLayout::first_k_tile(ceil_div(info.k, 32), info.block_k, 1) >= 1;
     }
@@ -127,11 +132,13 @@ public:
     static std::string generate_impl(const Args& a) {
         const auto& info = a.launch_info;
         const bool prefetch = use_l1_prefetch(a);
-        const bool merge = prefetch && merge_l1_copy_stripes(info);
+        const int ktpf_override = get_env<int>("DG_MEGAMOE_FP4_KTPF", 0);
+        const bool merge = ktpf_override <= 0 && prefetch && merge_l1_copy_stripes(info);
         const int k_tiles_per_flag = merge ? info.k / info.block_k : info.k_tiles_per_flag;
         // Keep the smaller load window on the wide tile without splitting the merged stripe.
         const bool wide_tile = info.block_m == 128 && info.block_n == 512 && info.block_k == 128;
-        const int copy_load_budget = merge && !wide_tile ? 40 : 16;
+        const int budget_override = get_env<int>("DG_MEGAMOE_FP4_COPY_LOAD_BUDGET", 0);
+        const int copy_load_budget = budget_override > 0 ? budget_override : (merge && !wide_tile ? 40 : 16);
         mega::ReduceConfig reduce;
         if constexpr (!kIsLinear1)
             reduce = mega::select_reduce_config(
@@ -139,11 +146,17 @@ public:
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
+        const int l2_wait_by_rank = get_env<int>("DG_MEGAMOE_L2_WAIT_BY_RANK", -1);
+        const int l2_scatter_swizzle = get_env<int>("DG_MEGAMOE_L2_SCATTER_SWIZZLE", 0);
+        const int l2_scatter_wait_kib = std::max(0, get_env<int>("DG_MEGAMOE_L2_SCATTER_WAIT_KIB", 0));
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #define DG_MEGAMOE_L1_REGISTER_QUANT {}
 #define DG_MEGAMOE_L1_PREFETCH_ONE {}
+#define DG_MEGAMOE_L2_WAIT_BY_RANK {}
+#define DG_MEGAMOE_L2_SCATTER_SWIZZLE {}
+#define DG_MEGAMOE_L2_SCATTER_WAIT_KIB {}
 #include <deep_gemm/impls/ppu0015_fp4_fp4_mega_moe.cuh>
 using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}, {}>;
 using Kernel = Builder::Kernel;
@@ -155,7 +168,7 @@ static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}>);
 }}
 )", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync), static_cast<int>(a.register_quant),
-            static_cast<int>(prefetch),
+            static_cast<int>(prefetch), l2_wait_by_rank, l2_scatter_swizzle, l2_scatter_wait_kib,
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
             info.copy_blocks, k_tiles_per_flag, kIsLinear1 ? info.topk : a.topk,
@@ -244,18 +257,33 @@ static auto make_linear1_args(
                    config.num_sms <= device_runtime->get_prop()->multiProcessorCount);
     const int n = l1_weights.size(1), k = l1_weights.size(2);
     const int m = scheduler.shape_m;
+    int num_stages = config.num_stages;
+    int smem_size = config.smem_size;
+    if (get_env<int>("DG_MEGAMOE_L1_PREFETCH_MODE", 0) == 2 &&
+        config.block_m == 128 && config.block_n == 256 && config.block_k == 64 &&
+        num_stages == 4) {
+        num_stages = 3;
+        smem_size = std::max(
+            std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+                num_stages, config.block_m, config.block_n, config.warp_m, config.warp_n,
+                config.block_k, n, false, false)),
+            expert_metadata_smem_bytes(num_experts_per_rank, Ranks));
+    }
+    MegaMoEL1Config eff_config = config;
+    eff_config.num_stages = num_stages;
+    eff_config.smem_size = smem_size;
     using S = cute::Stride<int64_t, cute::Int<1>, int64_t>;
     return typename Runtime::Args{
         .kernel_name = "ppu0015_fp4_fp4_mega_moe_l1",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
-                        .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
+                        .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = num_stages,
                         .num_sms = config.num_sms,
                         .copy_blocks = config.copy_blocks, .k_tiles_per_flag = config.k_tiles_per_flag,
                         .copy_workers = config.copy_workers, .topk = num_topk,
                         .weight_group_m = config.weight_group_m,
                         .apply_clamp = apply_clamp, .has_linear_beta = has_linear_beta, .fast_math = fast_math,
-                        .routes = select_stage1_routes(scheduler.num_source_tokens, Ranks, num_topk, k / 256, config, true)},
-        .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
+                        .routes = select_stage1_routes(scheduler.num_source_tokens, Ranks, num_topk, k / 256, eff_config, true)},
+        .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, compact_m,
             scheduler.local_data_buf, scheduler.local_sfa_buf, l1_weights, l1_weights_sf),
         .epilogue = {
@@ -289,6 +317,19 @@ static void launch_linear1(
 
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
+        if (const int cb = get_env<int>("DG_MEGAMOE_FP4_COPY_BLOCKS", 0); cb > 0) {
+            const int clamped = std::clamp(cb, 1, args.launch_info.num_sms - 1);
+            args.launch_info.copy_blocks = clamped;
+            args.scheduler.num_copy_blocks = static_cast<uint32_t>(clamped);
+        }
+        if (const int ktpf = get_env<int>("DG_MEGAMOE_FP4_KTPF", 0); ktpf > 0) {
+            const int bk = args.launch_info.block_k, k = args.launch_info.k;
+            if (int64_t(ktpf) * bk % 512 == 0 && ceil_div(k / bk, ktpf) <= 7)
+                args.launch_info.k_tiles_per_flag = ktpf;
+        }
+        if (const int rp = get_env<int>("DG_MEGAMOE_FP4_ROUTE_POLICY", 0); rp == 1 || rp == 2) {
+            args.launch_info.routes = rp == 1 ? Stage1RoutePolicy::PerToken : Stage1RoutePolicy::PerPeer;
+        }
         args.split_sync = split_sync;
         args.register_quant = Runtime::configure_register_quant(args);
         launch_gemm<Runtime>(args, expected_m);
@@ -327,6 +368,60 @@ static auto make_linear2_args(
         .scatter_buffer = scatter_buffer, .replica_weights = replicas};
 }
 
+static void apply_fp4_tile_policy_override(
+    MegaMoEL1Config& l1, MegaMoEL2Config& l2,
+    int num_ranks, int num_experts_per_rank,
+    int hidden, int intermediate_hidden, int expected_m) {
+    // 0: upstream default; 1: L1 256x256x128 for em>128 (avoids 2x weight refetch at k==1024);
+    // 2: L1+L2 256x256x128 for em>128; 3: mode 2 plus 32x256x64 for small em<=28.
+    const int policy = get_env<int>("DG_MEGAMOE_FP4_TILE_POLICY", 0);
+    if (policy <= 0) return;
+
+    const int l1_n = intermediate_hidden * 2, l1_k = hidden / 2;
+    const int l2_n = hidden, l2_k = intermediate_hidden / 2;
+    const auto apply_l1_tile = [&](int bm, int bn, int bk, int wm, int wn, int stages) {
+        if (l1_k % bk != 0 || l1_k % 256 != 0 || l1_n % bn != 0) return;
+        MegaMoEPhaseConfig cand{l1.num_sms, bm, bn, bk, wm, wn, stages, 0};
+        cand.smem_size = std::max(
+            std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+                stages, bm, bn, wm, wn, bk, l1_n, false, false)),
+            expert_metadata_smem_bytes(num_experts_per_rank, num_ranks));
+        if (cand.smem_size > 256 * 1024 || !fused_tile_fits(cand, num_ranks, num_experts_per_rank))
+            return;
+        MegaMoEL1GemmConfig gemm{cand, false};
+        gemm.slots = l1_cta_slots(*device_runtime->get_prop(), cand);
+        gemm.m_blocks = int64_t(num_experts_per_rank) * ceil_div(expected_m, cand.block_m);
+        gemm.tasks = gemm.m_blocks * ceil_div(l1_n, cand.block_n);
+        auto copy = select_l1_copy_config(gemm, l1_n, l1_k, num_experts_per_rank, expected_m);
+        const int total_k_tiles = l1_k / bk;
+        if (l1_k % 512 == 0 && copy.k_tiles_per_flag > total_k_tiles)
+            copy.k_tiles_per_flag = total_k_tiles;
+        l1 = {cand, copy.num_blocks, copy.k_tiles_per_flag};
+    };
+    const auto apply_l2_tile = [&](int bm, int bn, int bk, int wm, int wn, int stages) {
+        if (l2_k % bk != 0 || l2_n % bn != 0) return;
+        MegaMoEPhaseConfig cand{l2.num_sms, bm, bn, bk, wm, wn, stages, 0};
+        cand.smem_size = std::max(
+            std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+                stages, bm, bn, wm, wn, bk, l2_n, false, false)),
+            bf16_scatter_smem_size(cand));
+        if (cand.smem_size > 256 * 1024) return;
+        l2 = {cand};
+    };
+
+    if (expected_m > 128) {
+        if (l1_k >= 1024)
+            apply_l1_tile(256, 256, 128, 64, 64, 3);
+        if ((policy == 2 || policy == 3) && l2_k >= 1024)
+            apply_l2_tile(256, 256, 128, 64, 64, 3);
+    } else if (policy == 3 && expected_m <= 28) {
+        if (l1_k >= 256)
+            apply_l1_tile(32, 256, 64, 32, 64, 3);
+        if (l2_k >= 256)
+            apply_l2_tile(32, 256, 64, 32, 64, 3);
+    }
+}
+
 static void ppu0015_fp4_fp4_mega_moe(
     const torch::Tensor& y,
     const torch::Tensor& l1_weights, const torch::Tensor& l2_weights,
@@ -343,8 +438,10 @@ static void ppu0015_fp4_fp4_mega_moe(
     const auto& config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                                              hidden, intermediate_hidden, expected_m, device_runtime->get_num_sms(),
                                              num_tokens, num_topk, activation);
-    const auto& l1_config = config.l1;
-    const auto& l2_config = config.l2;
+    auto l1_config = config.l1;
+    auto l2_config = config.l2;
+    apply_fp4_tile_policy_override(l1_config, l2_config, num_ranks, num_experts_per_rank,
+                                   hidden, intermediate_hidden, expected_m);
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
 
     auto scheduler = make_mega_moe_scheduler<uint16_t>(mega_buffer, base, num_ranks * num_max_tokens_per_rank);
