@@ -21,6 +21,7 @@
 #include "../../heuristics/ppu0015/common_fp4.hpp"
 #include "../../heuristics/ppu0015/common_fp8.hpp"
 #include "../../heuristics/ppu0010/common_int8.hpp"
+#include "../../heuristics/ppu0015/a8w8_grouped_fused_policy.hpp"
 #include "../../heuristics/ppu0010/common_w4a16.hpp"
 #include "../ppu0015/m_grouped_w4a8_gemm.hpp"
 #include "../../heuristics/ppu0015/common_nvfp4_w4a8.hpp"
@@ -351,9 +352,17 @@ static MoeAlignReturn moe_align_block_size_impl(
                 expected_m, static_cast<int>(n), static_cast<int>(k), num_groups, num_sms,
                 GemmType::MGroupedFused));
         } else if (perchannel_quant) {
-            config = take_first_7(deep_gemm_int8::get_best_configs(
+            auto fused_cfg = take_first_7(deep_gemm_int8::get_best_configs(
                 expected_m, static_cast<int>(n), static_cast<int>(k), num_groups, num_sms,
                 GemmType::MGroupedFused));
+            if (is_ppu1v5_device()) {
+                deep_gemm_ppu15_fused::refine_a8w8_grouped_fused_config(
+                    std::get<1>(fused_cfg), std::get<3>(fused_cfg),
+                    static_cast<int>(n), static_cast<int>(k),
+                    std::get<2>(fused_cfg), std::get<4>(fused_cfg),
+                    std::get<5>(fused_cfg), std::get<6>(fused_cfg));
+            }
+            config = fused_cfg;
         } else if (lhs.dtype() == torch::kFloat8_e4m3fn) {
             config = take_first_7(deep_gemm_fp8_common::get_best_configs(
                 expected_m, static_cast<int>(n), static_cast<int>(k), num_groups, num_sms,

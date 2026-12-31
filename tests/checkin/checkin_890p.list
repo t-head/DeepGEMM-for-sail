@@ -645,10 +645,16 @@ GroupedFused,data_type:bf16,groups:256,num_token:64,topk:8,n:256,k:6144
 # --- GroupedFused / int8 ---
 GroupedFused,data_type:int8,groups:256,num_token:2048,topk:8,n:6144,k:128
 GroupedFused,data_type:int8,groups:256,num_token:256,topk:8,n:256,k:6144
+GroupedFused,data_type:int8,groups:128,num_token:4096,topk:8,n:384,k:512,quant_type:channel
+GroupedFused,data_type:int8,groups:128,num_token:4096,topk:8,n:768,k:512,quant_type:channel
 
 # --- GroupedFused / fp8 ---
 GroupedFused,data_type:fp8,groups:256,num_token:1024,topk:8,n:256,k:6144
 GroupedFused,data_type:fp8,groups:16,num_token:17,topk:3,n:256,k:512,quant_type:channel
+GroupedFused,data_type:fp8,groups:128,num_token:4096,topk:8,n:384,k:512,quant_type:channel
+GroupedFused,data_type:fp8,groups:128,num_token:4096,topk:8,n:381,k:512,quant_type:channel
+GroupedFused,data_type:fp8,groups:128,num_token:4096,topk:8,n:64,k:1024,quant_type:channel
+GroupedFused,data_type:fp8,device:m890p,case:ppu15_fused_fast
 
 # --- GroupedFused / fp4 ---
 GroupedFused,data_type:fp4,groups:256,num_token:4096,topk:6,n:512,k:4096,distribution:uniform

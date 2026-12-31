@@ -3032,6 +3032,9 @@ def test_m_grouped_gemm_masked(args) -> None:
     return
 
 def test_m_grouped_gemm_fused(args) -> None:
+    if args.get('case') == 'ppu15_fused_fast':
+        from test_ppu15_grouped_fused_moe import run_regression
+        return run_regression(check_accuracy=bool(_acc_check))
     if args['data_type'] == 'w4a8_nvfp4':
         return run_nvfp4_case(args)
     print('Testing grouped fuse permute GEMM:')

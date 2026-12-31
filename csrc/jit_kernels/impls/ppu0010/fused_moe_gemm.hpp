@@ -16,6 +16,7 @@
 #include "../../../utils/math.hpp"
 #include "../../../utils/utils.hpp"
 #include "../../heuristics/ppu0015/common_fp4.hpp"
+#include "../ppu0015/a8w8_grouped_fused_runtime.hpp"
 #include <deep_gemm/common/fused_gemm_common.cuh>
 #include <deep_gemm/common/profiling_interface.cuh>
 
@@ -434,6 +435,16 @@ static void m_grouped_gemm_perchannel_nt_fused_impl(
 
     // Unpack config
     auto [num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages] = configs;
+
+    if (is_ppu1v5_device() &&
+        try_launch_a8w8_grouped_fused_ppu15(
+            lhs, lhs_scales, rhs, rhs_scales, out, m_rows,
+            expert_ids_and_cumsum, sorted_token_ids, aligned_num_m_blocks,
+            static_cast<int>(num_token), static_cast<int>(m_sum), static_cast<int>(n),
+            static_cast<int>(k), static_cast<int>(num_groups),
+            num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages)) {
+        return;
+    }
 
     // Compute launch parameters
     int block_size = (block_m / warp_m) * (block_n / warp_n) * 32;
