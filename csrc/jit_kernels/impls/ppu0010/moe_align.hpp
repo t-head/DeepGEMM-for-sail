@@ -144,6 +144,38 @@ public:
         DG_HOST_UNREACHABLE("Unknown moe_align phase");
     }
 
+    // MXFP4 owns its padding. A zero fill extent reuses only the shared count logic.
+    struct Fp4Count { LaunchInfo info; };
+    static std::string generate_impl(const Fp4Count& args) {
+        const auto& info = args.info;
+        return fmt::format(R"(
+#include <deep_gemm/impls/ppu0010_fused_gemm_util.cuh>
+namespace deep_gemm {{
+extern "C" __launch_bounds__({0}, 1)
+__global__ void ppu0015_moe_align_p1(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ block_counts,
+    int32_t* __restrict__ m_indices,
+    int numel, int s_total_ub)
+{{
+    const size_t idx = static_cast<size_t>(blockIdx.x) * {0} + threadIdx.x;
+    const int shape_m = numel / {2};
+    const size_t total_vecs = static_cast<size_t>(s_total_ub) / 4;
+    if (idx < total_vecs) {{
+        reinterpret_cast<int4*>(sorted_token_ids)[idx] = make_int4(shape_m, shape_m, shape_m, shape_m);
+    }} else {{
+        const size_t tail_idx = total_vecs * 3 + idx;
+        if (tail_idx < static_cast<size_t>(s_total_ub))
+            sorted_token_ids[tail_idx] = shape_m;
+    }}
+    block_count_with_fill_impl<{0}, {1}, {2}>(
+        topk_ids, sorted_token_ids, block_counts, m_indices, numel, 0, blockIdx.x);
+}}
+}}  // namespace deep_gemm
+)", info.block_size, info.num_groups, info.topk);
+    }
+
     static std::string generate_impl(const Args& args) {
         const auto& info = args.launch_info;
         switch (args.phase) {
@@ -368,6 +400,12 @@ static MoeAlignReturn moe_align_block_size_impl(
                         "(supported: bf16 / int8-perchannel / fp8-e4m3fn / fp4 / w4a16)");
         }
     }
+    const bool fp4 = lhs.scalar_type() == torch::kUInt8 && rhs.scalar_type() == torch::kUInt8;
+    if (fp4) {
+        const auto* tile = std::get_if<FusedCommonConfigTuple>(&config);
+        TORCH_CHECK(tile, "GroupedFused FP4 requires a seven-entry config");
+        check_grouped_fused_fp4_config(*tile, num_groups, n, k, numel, enable_act_and_quant_fusing);
+    }
     const int block_m = std::visit([](const auto& c) { return std::get<1>(c); }, config);
     DG_HOST_ASSERT(num_groups > 0);
     DG_HOST_ASSERT(block_m > 0);
@@ -377,12 +415,18 @@ static MoeAlignReturn moe_align_block_size_impl(
     int max_num_m_blocks = num_groups - 1 + floor_div(numel + 1 - num_groups + block_m - 1, block_m);
     int block_size_pow2  = static_cast<int>(next_power_of_two(static_cast<uint32_t>(num_groups)));
     int s_total_ub       = max_num_m_blocks * block_m;
+    // The base block count equals floor((numel + groups * (BM - 1)) / BM).
+    // Keep the final remainder in the FP4 vector to encode the exact route count.
+    if (fp4) {
+        s_total_ub = deep_gemm_fp4_common::fp4_route_slots(numel, num_groups, block_m);
+    }
     int num_blocks_pad   = ceil_div(s_total_ub, block_size_pow2);
 
     // Allocate output routing tensors.
     auto opt_i32 = at::TensorOptions().dtype(at::kInt).device(topk_ids.device());
     auto expert_ids_and_cumsum = at::empty({max_num_m_blocks, 4},        opt_i32);
-    auto sorted_token_ids      = at::empty({max_num_m_blocks, block_m},  opt_i32);
+    auto sorted_token_ids      = fp4 ? at::empty({s_total_ub}, opt_i32)
+                                     : at::empty({max_num_m_blocks, block_m},  opt_i32);
     auto aligned_num_m_blocks  = at::empty({1},                          opt_i32);
     auto inv_perm              = at::empty({numel},                      opt_i32);
     auto m_rows                = at::empty({num_groups},                 opt_i32);
@@ -469,6 +513,12 @@ static MoeAlignReturn moe_align_block_size_impl(
         // One build per phase, so each HGBIN keeps a single entry symbol. Launches stay
         // ordered K1->K2->K3->K4 because they all go to the same stream.
         for (const auto& phase_args : phases) {
+            if (fp4 && phase_args.phase == Phase::kCount) {
+                const auto code = MoeAlignFallbackRuntime::generate(MoeAlignFallbackRuntime::Fp4Count{info});
+                const auto& runtime = compiler->build("ppu0015_moe_align_p1", code);
+                MoeAlignFallbackRuntime::launch(runtime, phase_args);
+                continue;
+            }
             const auto& code    = MoeAlignFallbackRuntime::generate(phase_args);
             const auto& runtime = compiler->build(MoeAlignFallbackRuntime::symbol_name(phase_args.phase), code);
             MoeAlignFallbackRuntime::launch(runtime, phase_args);

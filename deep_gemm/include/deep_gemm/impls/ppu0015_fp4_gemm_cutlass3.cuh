@@ -678,6 +678,8 @@ public:
   // Mainloop derived types
   using CollectiveMainloop = CollectiveMainloop_;
   using TileShape = typename CollectiveMainloop::TileShape;
+  static_assert(!EpilogueTraits<kEpilogueType>::needs_sfd_offset ||
+                valid_fp4_scale_tile(size<1>(TileShape{})), "Invalid MXFP4 scale tile width");
   using TiledMma  = typename CollectiveMainloop::TiledMma;
   using ElementA  = typename CollectiveMainloop::ElementA;
   using StrideA   = typename CollectiveMainloop::StrideA;
