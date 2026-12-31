@@ -15,6 +15,9 @@ namespace deep_gemm::runtime {
 static void register_apis(pybind11::module_& m) {
     // This PPU port currently applies the deterministic split policy to Mega Gate.
     m.def("use_deterministic_algorithms", [](bool enabled) { heuristics_runtime->use_deterministic_algorithms(enabled); });
+    m.def("set_dsv41_dense_pow2", [](bool enabled) { heuristics_runtime->set_dsv41_dense_pow2(enabled); },
+          "Round per-token FP8 scales in V4.1 QKV, Wv/O and MegaMHC before graph capture.");
+    m.def("get_dsv41_dense_pow2", []() { return heuristics_runtime->get_dsv41_dense_pow2(); });
     m.def("set_num_sms", [&](const int& new_num_sms) {
         device_runtime->set_num_sms(new_num_sms);
     });

@@ -16,6 +16,8 @@ from . import _C
 # Configs
 from ._C import (
     use_deterministic_algorithms,
+    set_dsv41_dense_pow2,
+    get_dsv41_dense_pow2,
     set_num_sms,
     get_num_sms,
     set_tc_util,

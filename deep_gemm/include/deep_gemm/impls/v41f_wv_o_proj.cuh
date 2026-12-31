@@ -96,10 +96,10 @@ CUTLASS_DEVICE void quantize_rows(int first_row, int m, const cutlass::bfloat16_
     if constexpr (RowThreads == 32) {
         float local_inverse = 0.0f;
         if (lane == 0) {
-            const float amax = fmaxf(max_abs, 1e-10f);
+            float scale;
+            compute_token_fp8_scale(max_abs, scale, local_inverse);
             if (row < m)
-                scales[row] = amax * (1.0f / 448.0f);
-            local_inverse = __fdividef(448.0f, amax);
+                scales[row] = scale;
         }
         inverse = __shfl_sync(0xffffffffu, local_inverse, 0);
     } else {
@@ -107,11 +107,13 @@ CUTLASS_DEVICE void quantize_rows(int first_row, int m, const cutlass::bfloat16_
             row_max[row_tid / 32] = max_abs;
         __syncthreads();
         if (row_tid < 32) {
-            const float amax = fmaxf(epilogue::quant::warp_amax(lane < kWarpsPerRow ? row_max[lane] : 0.0f), 1e-10f);
+            const float amax = epilogue::quant::warp_amax(lane < kWarpsPerRow ? row_max[lane] : 0.0f);
             if (lane == 0) {
+                float scale, row_inverse;
+                compute_token_fp8_scale(amax, scale, row_inverse);
                 if (row < m)
-                    scales[row] = amax * (1.0f / 448.0f);
-                row_max[0] = __fdividef(448.0f, amax);
+                    scales[row] = scale;
+                row_max[0] = row_inverse;
             }
         }
         __syncthreads();

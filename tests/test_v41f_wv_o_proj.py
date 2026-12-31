@@ -27,6 +27,9 @@ def torch_quantize(mid):
     amax = values.abs().amax(dim=1, keepdim=True).clamp_min(1e-10)
     scale = amax * (1.0 / 448.0)
     inverse = 448.0 / amax
+    if deep_gemm.get_dsv41_dense_pow2():
+        scale = (amax.clamp_min(1e-4) / 448).log2().ceil().exp2()
+        inverse = scale.reciprocal()
     codes = (values * inverse).clamp(-448, 448).to(torch.float8_e4m3fn)
     return codes, scale
 
