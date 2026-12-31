@@ -204,6 +204,8 @@ DenseGemm,data_type:fp8,m:96,n:5120,k:2304,quant_type:channel
 DenseGemm,data_type:fp4,m:64,n:512,k:512
 # Bias epilogue.
 DenseGemm,data_type:fp4,m:64,n:512,k:512,with_bias:1
+# Single-M-tile BK=128 streaming weight loads (.rt / kp3).
+DenseGemm,data_type:fp4,m:64,n:4608,k:5120
 
 # --- DenseGemm / bf16_bf16_fp32 ---
 DenseGemm,data_type:bf16_bf16_fp32,m:2048,n:4096,k:7168

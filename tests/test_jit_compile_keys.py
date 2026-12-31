@@ -4,10 +4,13 @@ Run on an idle PPU: python tests/test_jit_compile_keys.py -v
 Host checks exercise codegen and keys. The coexistence check compiles generated
 GEMMs in one translation unit without launching them.
 """
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -618,7 +621,80 @@ int fp4_checks() {
     CHECK_FP4(epilogue_type, "SiluAndMulPostQuantFp4");
     CHECK_FP4(apply_swiglu_limit, true);
     CHECK_FP4(swizzle_b, true);
+    CHECK_FP4(b_cache_policy, 3);
 #undef CHECK_FP4
+    auto make_dense_args = [&](int m, int bm, int bk, int stages, bool has_bias = false) {
+        auto a = args;
+        a.launch_info = make_fp4_dense_launch_info(m, 4608, 5120, bm, 128, bk, 32, 32, 1, stages, has_bias, 1);
+        return a;
+    };
+    const auto dense_m1 = make_dense_args(1, 64, 128, 8);
+    const auto dense_m63 = make_dense_args(63, 64, 128, 8);
+    const auto dense_m64_s4 = make_dense_args(64, 64, 128, 4);
+    const auto dense_m64_s3 = make_dense_args(64, 64, 128, 3);
+    const auto dense_m64_s2 = make_dense_args(64, 64, 128, 2);
+    const auto dense_m64_bias = make_dense_args(64, 64, 128, 8, true);
+    const auto dense_m65 = make_dense_args(65, 64, 128, 8);
+    const auto dense_bm16_m16 = make_dense_args(16, 16, 128, 8);
+    const auto dense_bm16_m17 = make_dense_args(17, 16, 128, 8);
+    const auto dense_bm128_m65 = make_dense_args(65, 128, 128, 7);
+    const auto dense_bm128_m128 = make_dense_args(128, 128, 128, 7);
+    const auto dense_bm128_m129 = make_dense_args(129, 128, 128, 7);
+    const auto dense_bk64 = make_dense_args(64, 64, 64, 8);
+    const auto dense_bk256 = make_dense_args(64, 64, 256, 8);
+    const auto dense_m0 = make_dense_args(0, 64, 128, 8);
+    if (dense_m1.launch_info.b_cache_policy != 3 ||
+        dense_m63.launch_info.b_cache_policy != 3 ||
+        dense_m64_s4.launch_info.b_cache_policy != 3 ||
+        dense_m64_s3.launch_info.b_cache_policy != 1 ||
+        dense_m64_s2.launch_info.b_cache_policy != 1 ||
+        dense_m64_bias.launch_info.b_cache_policy != 3 ||
+        dense_m65.launch_info.b_cache_policy != 1 ||
+        dense_bm16_m16.launch_info.b_cache_policy != 3 ||
+        dense_bm16_m17.launch_info.b_cache_policy != 1 ||
+        dense_bm128_m65.launch_info.b_cache_policy != 3 ||
+        dense_bm128_m128.launch_info.b_cache_policy != 3 ||
+        dense_bm128_m129.launch_info.b_cache_policy != 1 ||
+        dense_bk64.launch_info.b_cache_policy != 1 ||
+        dense_bk256.launch_info.b_cache_policy != 1 ||
+        dense_m0.launch_info.b_cache_policy != 1)
+        throw std::runtime_error("make_fp4_dense_launch_info policy boundary mismatch");
+    if (Runtime::compile_key(dense_m1) != Runtime::compile_key(dense_m63) ||
+        Runtime::compile_key(dense_m63) == Runtime::compile_key(dense_m65) ||
+        Runtime::compile_key(dense_bm16_m16) == Runtime::compile_key(dense_bm16_m17) ||
+        Runtime::compile_key(dense_bm128_m65) != Runtime::compile_key(dense_bm128_m128) ||
+        Runtime::compile_key(dense_bm128_m128) == Runtime::compile_key(dense_bm128_m129))
+        throw std::runtime_error("fp4 dense streaming compile_key separation mismatch");
+    const auto default_src = Runtime::generate_impl(dense_m65);
+    const auto rt_src = Runtime::generate_impl(dense_m63);
+    const std::string copy_b_alias =
+        "using GmemTiledCopyB = typename deep_gemm::detail::WithAiuCachePolicy<\n"
+        "    typename GemmOperandB::GmemTiledCopy, kBCachePolicy>::type;";
+    const std::string copy_sfb_alias =
+        "using GmemTiledCopySFB = typename deep_gemm::detail::WithAiuCachePolicy<\n"
+        "    typename GemmOperandSFB::GmemTiledCopy, kBCachePolicy>::type;";
+    auto count_substr = [](const std::string& hay, const std::string& needle) {
+        size_t n = 0, pos = 0;
+        while ((pos = hay.find(needle, pos)) != std::string::npos) {
+            ++n;
+            pos += needle.size();
+        }
+        return n;
+    };
+    if (default_src.find("constexpr int kBCachePolicy = 1;") == std::string::npos ||
+        rt_src.find("constexpr int kBCachePolicy = 3;") == std::string::npos)
+        throw std::runtime_error("fp4 generated kBCachePolicy constant mismatch");
+    for (const auto* src : {&default_src, &rt_src}) {
+        if (src->find(copy_b_alias) == std::string::npos ||
+            src->find(copy_sfb_alias) == std::string::npos ||
+            src->find("typename GemmOperandA::GmemTiledCopy, typename GemmOperandA::SmemLayoutAtom") == std::string::npos ||
+            src->find("typename GemmOperandSFA::GmemTiledCopy, typename GemmOperandSFA::SmemLayoutAtom") == std::string::npos ||
+            src->find("GmemTiledCopyB, typename GemmOperandB::SmemLayoutAtom") == std::string::npos ||
+            src->find("GmemTiledCopySFB, typename GemmOperandSFB::SmemLayoutAtom") == std::string::npos ||
+            count_substr(*src, "WithAiuCachePolicy<") != 2)
+            throw std::runtime_error("fp4 generated GmemTiledCopy policy wiring mismatch");
+    }
+    count += 5;
     count += check_change<Runtime>(args, [](auto& a) { a.launch_args.smem_size += 1024; }, "smem static_assert");
     count += check_change<Runtime>(args, [](auto& a) {
         a.launch_args.grid_dim = dim3(19, 1, 1);
@@ -909,6 +985,91 @@ static_assert(!std::is_same_v<deep_gemm::config_0::Kernel, deep_gemm::config_11:
 
     def test_fp4(self):
         self.assertGreater(self.native.fp4(), 0)
+
+    def test_fp4_b_cache_policy_isa(self):
+        if torch.cuda.get_device_capability() != (8, 9):
+            self.skipTest('FP4 dense AIU cache policy requires PPU1.5')
+        hgobjdump = self.sdk / 'bin/hgobjdump'
+        self.assertTrue(hgobjdump.is_file(), f'expected hgobjdump in native PPU SDK at {hgobjdump}')
+        import deep_gemm
+        expected_pkg = str(Path(deep_gemm.__file__).resolve())
+        expected_ext = str(Path(deep_gemm._C.__file__).resolve())
+        pkg_root = str(Path(expected_pkg).parents[1])
+        # (m, n, k, with_bias, explicit_tile_or_None, expect_kp3)
+        # Explicit tiles isolate boundary checks from CU-count heuristics; default cases cover check-in shapes.
+        cases = (
+            (64, 4608, 5120, False, None, True),
+            (64, 512, 512, False, None, False),
+            (64, 512, 512, True, None, False),
+            (16, 4608, 5120, True, (16, 64, 128, 16, 16, 4), True),
+            (17, 4608, 5120, False, (16, 64, 128, 16, 16, 4), False),
+            (64, 4608, 5120, False, (64, 128, 128, 32, 32, 3), False),
+        )
+        driver = (
+            'from pathlib import Path\n'
+            'import sys, torch\n'
+            'm, n, k, bias = map(int, sys.argv[1:5])\n'
+            'tile_s, pkg_root, exp_pkg, exp_ext = sys.argv[5:9]\n'
+            'if pkg_root not in sys.path:\n'
+            '    sys.path.insert(0, pkg_root)\n'
+            'import deep_gemm\n'
+            'assert str(Path(deep_gemm.__file__).resolve()) == exp_pkg, deep_gemm.__file__\n'
+            'assert str(Path(deep_gemm._C.__file__).resolve()) == exp_ext, deep_gemm._C.__file__\n'
+            'pk, sk = k // 2, (k + 31) // 32\n'
+            'x = (torch.zeros((m, pk), device="cuda", dtype=torch.uint8), '
+            'torch.zeros((m, sk), device="cuda", dtype=torch.uint8))\n'
+            'y = (torch.zeros((n, pk), device="cuda", dtype=torch.uint8), '
+            'torch.zeros((n, sk), device="cuda", dtype=torch.uint8))\n'
+            'b = torch.zeros((1, n), device="cuda", dtype=torch.float32) if bias else None\n'
+            'out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)\n'
+            'cfg = (deep_gemm.get_num_sms(), *map(int, tile_s.split(",")), (0, 0, 0)) if tile_s else None\n'
+            'deep_gemm.gemm_fp4_fp4_bf16_nt(x, y, b, out, configs=cfg)\n'
+        )
+
+        def compile_and_check(case):
+            m, n, k, with_bias, tile, _ = case
+            tile_s = ','.join(map(str, tile)) if tile is not None else ''
+            with tempfile.TemporaryDirectory(prefix='fp4_cache_policy_') as cache_dir:
+                env = dict(os.environ)
+                env.pop('SAIL_DEEPGEMM_LUT_PATH', None)
+                env.pop('SAIL_DEEPGEMM_TUNER_CUSTOM_CONFIG_DIR', None)
+                env['DG_JIT_CACHE_DIR'] = cache_dir
+                env['HGGC_WARM_UP'] = '1'
+                cmd = [sys.executable]
+                if sys.version_info >= (3, 11):
+                    cmd.append('-P')
+                cmd.extend(['-c', driver, str(m), str(n), str(k), str(int(with_bias)),
+                            tile_s, pkg_root, expected_pkg, expected_ext])
+                res = subprocess.run(
+                    cmd,
+                    cwd=cache_dir, env=env, timeout=180,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                if res.returncode != 0:
+                    raise AssertionError(f'{case}: subprocess failed ({res.returncode}):\n{res.stdout}')
+                bins = sorted(Path(cache_dir).glob('cache/kernel.ppu0015_fp4_deep_gemm.*/kernel.hgbin'))
+                if len(bins) != 1:
+                    raise AssertionError(f'{case}: expected 1 dense fp4 kernel.hgbin, got {len(bins)}')
+                isa = subprocess.check_output(
+                    [str(hgobjdump), '--dump-isa', str(bins[0])], text=True, stderr=subprocess.STDOUT, timeout=60,
+                )
+                kp1_b8 = len(re.findall(r'vmem\.aiu\.ld\.tsm\.[^\n]*\.b8\.kp1', isa))
+                kp1_b16 = len(re.findall(r'vmem\.aiu\.ld\.tsm\.[^\n]*\.b16\.kp1', isa))
+                kp3 = len(re.findall(r'vmem\.aiu\.ld\.tsm\.[^\n]*\.kp3', isa))
+                kp3_b8 = len(re.findall(r'vmem\.aiu\.ld\.tsm\.[^\n]*\.b8\.kp3', isa))
+                kp3_b16 = len(re.findall(r'vmem\.aiu\.ld\.tsm\.[^\n]*\.b16\.kp3', isa))
+                return case, kp1_b8, kp1_b16, kp3, kp3_b8, kp3_b16
+
+        with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+            for case, kp1_b8, kp1_b16, kp3, kp3_b8, kp3_b16 in pool.map(compile_and_check, cases):
+                with self.subTest(case=case):
+                    self.assertGreater(kp1_b8, 0)
+                    self.assertGreater(kp1_b16, 0)
+                    if case[5]:
+                        self.assertGreater(kp3_b8, 0)
+                        self.assertGreater(kp3_b16, 0)
+                    else:
+                        self.assertEqual(kp3, 0)
 
     def test_gemv_both_m_and_output_types(self):
         self.assertGreater(self.native.gemv(), 0)
