@@ -6,8 +6,9 @@
 #include <ATen/cuda/CUDAEvent.h>
 #endif
 #include <deep_gemm/common/profiling_interface.cuh>
-#include <c10/cuda/CUDAGraphsC10Utils.h>
+#include <c10/core/thread_pool.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <memory>
 #include <tuple>
 #include <map>
 #include <mutex>
@@ -181,19 +182,62 @@ inline void execute(const Prepared& p, Args a, int h) {
     p.steps[i].run(a);
 }
 
-inline torch::Tensor decode_state(c10::cuda::CUDAStream stream, const torch::TensorOptions& options,
-                                  int h, int splits, bool capture) {
-    constexpr int words = sizeof(DecodeState) / sizeof(unsigned);
-    const auto allocate = [&] { return torch::zeros({words}, options.dtype(torch::kInt)); };
-    // A replay can run concurrently with eager work on the capture stream.
-    if (capture) return allocate();
+using DecodeStates = std::map<std::pair<int, int>, torch::Tensor>;
 
-    // As in MegaMHC, separate producer layouts. With fixed H and splits, every
-    // flag a reducer reads was written in the preceding launch, even at wrap.
-    using States = std::map<std::pair<int, int>, torch::Tensor>;
-    static std::unordered_map<c10::cuda::CUDAStream, States> counters;
-    auto& state = counters[stream][{h, splits}];
-    if (!state.defined()) state = allocate();
+// A graph and its executable retain the owner through the last in-flight
+// replay. The runtime callback must not call device APIs, even indirectly
+// through the tensor allocator.
+inline std::shared_ptr<DecodeStates> make_capture_states(hggcGraph_t graph) {
+    using Owner = std::shared_ptr<DecodeStates>;
+    // Avoid initializing the process-wide inter-op pool at graph teardown.
+    static c10::ThreadPool cleanup(1);
+    auto states = std::make_shared<DecodeStates>();
+    auto owner = std::make_unique<Owner>(states);
+    hggcUserObject_t object{};
+    DG_HGGC_RUNTIME_CHECK(hggcUserObjectCreate(
+        &object, owner.get(), [](void* ptr) {
+            cleanup.run([ptr] { delete static_cast<Owner*>(ptr); });
+        }, 1, hggcUserObjectNoDestructorSync));
+    owner.release();  // The user object now owns the reference.
+    const auto result = hggcGraphRetainUserObject(graph, object, 1, hggcGraphUserObjectMove);
+    if (result != hggcSuccess) {
+        hggcUserObjectRelease(object);
+        DG_HGGC_RUNTIME_CHECK(result);
+    }
+    return states;
+}
+
+inline torch::Tensor decode_state(c10::cuda::CUDAStream stream, const torch::TensorOptions& options,
+                                  int h, int splits) {
+    // With fixed H and splits, every flag read by a reducer was written in
+    // the preceding launch, even when the generation counter wraps.
+    struct StreamStates {
+        DecodeStates eager;
+        std::weak_ptr<DecodeStates> captured;
+        unsigned long long capture_id = 0;
+    };
+    static std::unordered_map<c10::cuda::CUDAStream, StreamStates> counters;
+    auto& cache = counters[stream];
+
+    hggcStreamCaptureStatus status{};
+    unsigned long long id = 0;
+    hggcGraph_t graph{};
+    DG_HGGC_RUNTIME_CHECK(hggcStreamGetCaptureInfo(current_stream(), &status, &id, &graph));
+    TORCH_CHECK(status != hggcStreamCaptureStatusInvalidated, "mega_hc: invalidated stream capture");
+    std::shared_ptr<DecodeStates> captured;
+    if (status == hggcStreamCaptureStatusActive) {
+        if (cache.capture_id == id) captured = cache.captured.lock();
+        if (!captured) {
+            captured = make_capture_states(graph);
+            cache.captured = captured;
+            cache.capture_id = id;
+        }
+    }
+    auto& state = (captured ? *captured : cache.eager)[{h, splits}];
+    if (!state.defined()) {
+        constexpr int words = sizeof(DecodeState) / sizeof(unsigned);
+        state = torch::zeros({words}, options.dtype(torch::kInt));
+    }
     return state;
 }
 
@@ -235,8 +279,7 @@ inline void run_mega_hc(Args a, int h, const BF* decode_up, const BF* prefill_up
 
     torch::Tensor state;
     if (plan.decode()) {
-        const bool capture = c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None;
-        state = decode_state(stream, options, h, plan.splits, capture);
+        state = decode_state(stream, options, h, plan.splits);
         a.state = static_cast<DecodeState*>(state.data_ptr());
     }
 

@@ -87,8 +87,13 @@ M=0 and M=65–32768 are supported. M=1–64 requires all 39 SMs.
 MegaHC requires HGCC for its kernel scheduling options. Set
 `DG_JIT_USE_HGRTC=0` (the default) before calling `mega_hc`.
 Warm up each shape before capture and keep all inputs, packed weights and
-outputs alive for replay. Captured decode counters are private to the graph.
-Serialize replays that share buffers.
+outputs alive for replay. Within a capture, serial decode calls on the same
+stream share counters for each hidden size and split count. The graph resets
+each set once per replay. Separate captures and eager calls use independent
+counters. The graph owns its counters until the graph and its executable
+are destroyed and outstanding replays finish. Release is asynchronous and
+requires no further calls on the capture stream. Serialize replays
+that share buffers.
 
 ## Validation and replay
 
