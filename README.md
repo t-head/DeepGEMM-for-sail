@@ -702,6 +702,10 @@ and [the tests](tests/test_mega_gate.py) for examples.
 
 #### Mega MoE
 
+For PPU0015 MXFP4 decode with eight ranks, 256 experts, Top-8 and
+6144 × 2048 expert layers, see the experimental
+[EP8 decode path](docs/api/ep8_decode.md).
+
 MegaMoE combines expert-parallel dispatch, two expert GEMMs, gated activation
 and reduction on PPU. Allocate the symmetric buffer and transform the local
 weights once, then run pre-dispatch and forward for each batch. The following

@@ -8,6 +8,9 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
+- Experimental [EP8 MXFP4 decode](docs/api/ep8_decode.md) on PPU0015
+  shares expert computation across eight matching input packets.
+
 - **M890 BF16 sequence parallelism** adds
   [`bf16_all_gather_gemm_nn`](docs/ALL_GATHER_GEMM.md#bf16-input) for row-parallel
   input gradients and [`bf16_gemm_nn_reduce_scatter`](README.md#bf16-and-fp8-gemm--reducescatter)
