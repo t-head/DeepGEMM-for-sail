@@ -546,6 +546,15 @@ GroupedNoPad,data_type:w4a8_nvfp4,groups:6,m:512,n:7168,k:5120,distribution:[86,
 GroupedContiguous,data_type:bf16,groups:16,m:4096,n:4096,k:7168,distribution:gaussian
 GroupedContiguous,data_type:bf16,groups:32,m:8192,n:2048,k:2048,distribution:uniform
 
+# Default compact tiles with a single K tile, sparse routing and uneven expert tails.
+GroupedContiguous,data_type:bf16,groups:4,m:1025,n:1024,k:32,distribution:[257,0,256,512],bf16_regression:accumulation,use_psum_layout:1
+GroupedContiguous,data_type:bf16,groups:4,m:63,n:1024,k:1024,distribution:[0,1,55,7],bf16_regression:accumulation,use_psum_layout:1
+GroupedContiguous,data_type:bf16,groups:6,m:641,n:2048,k:1024,distribution:[0,128,1,256,0,256],bf16_regression:accumulation,layout:nn,use_psum_layout:1
+GroupedContiguous,data_type:bf16,groups:2,m:641,n:7168,k:1024,distribution:[257,384],bf16_regression:accumulation,use_psum_layout:1
+GroupedContiguous,data_type:bf16,groups:2,m:769,n:4096,k:4096,distribution:[1,768],bf16_regression:accumulation,use_psum_layout:1
+GroupedContiguous,data_type:bf16,groups:4,m:4095,n:128,k:2048,distribution:[1024,0,127,2944],bf16_regression:accumulation,layout:nn,use_psum_layout:1
+GroupedContiguous,data_type:bf16,groups:4,m:1281,n:3072,k:3072,distribution:[385,0,128,768],bf16_regression:accumulation,use_psum_layout:1
+
 # Optional C with row IDs and prefix sums, including repeated in-place accumulation.
 GroupedContiguous,data_type:bf16,groups:4,m:479,n:256,k:256,distribution:[119,0,247,113],bf16_regression:accumulation,configs:[1,128,128,64,32,32,3],c_offset:1
 GroupedContiguous,data_type:bf16,groups:5,m:143,n:456,k:192,distribution:[0,3,139,1,0],bf16_regression:accumulation,configs:[1,128,256,64,32,64,2],use_psum_layout:1

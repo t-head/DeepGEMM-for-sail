@@ -90,6 +90,7 @@ public:
         bool with_c = false;
         bool stage_c = false;
         bool denseS2Opt = false;
+        bool ordered_ab = false;
     };
 
     struct GemmArguments {
@@ -368,7 +369,7 @@ __global__ void {12}(
 ) {{
   extern __shared__ char smem[];
   GemmKernel op;
-  op(params, smem);
+  op(params, smem{26});
 }}
 }}
 )",
@@ -381,7 +382,8 @@ __global__ void {12}(
             BIsMNMajor ? "cutlass::layout::RowMajor" : "cutlass::layout::ColumnMajor",
             info.denseS2Opt ? "BF16GemmMainloop810E<CollectiveMainloop>" : "CollectiveMainloop",
             ScalarNoC ? "#include <deep_gemm/epilogue/bf16_scalar.cuh>\n" : "", header, kernel,
-            info.stage_c ? "GroupedBf16CStage<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SHAPE_K>" : "void");
+            info.stage_c ? "GroupedBf16CStage<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SHAPE_K>" : "void",
+            info.ordered_ab ? ", std::true_type{}" : "");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {

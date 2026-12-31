@@ -2,6 +2,7 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-attributes"
 
+#include <type_traits>
 
 #include <deep_gemm/common/types.cuh>
 #include <deep_gemm/common/math.cuh>
@@ -756,7 +757,8 @@ struct CollectiveMma<
     class FrgTensorC,
     class KTileIterator,
     class ResidueMNK,
-    class PrefetchC = decltype(nullptr)
+    class PrefetchC = decltype(nullptr),
+    bool OrderedAB = false
   >
   CUTLASS_DEVICE void
   operator() (
@@ -768,7 +770,8 @@ struct CollectiveMma<
       int thread_idx,
       int warp_idx,
       char *smem_buf,
-      PrefetchC prefetch_c = nullptr) {
+      PrefetchC prefetch_c = nullptr,
+      std::bool_constant<OrderedAB> = {}) {
     using namespace cute;
 
     static_assert(is_rmem<FrgTensorD>::value, "D tensor must be rmem resident.");
@@ -804,11 +807,15 @@ struct CollectiveMma<
     Tensor tBsB = gmem_thr_copy_B.partition_D(sB);                             // (BCPY,BCPY_N,BCPY_K,PIPE)
 
     constexpr bool stage_c = !std::is_same_v<PrefetchC, decltype(nullptr)>;
+    // Keep one issuer on large S3 tiles. The compact scheduler can
+    // also request ordered A/B loads for long S4 or wide S3 tiles.
+    constexpr bool wide = size<0>(TileShape{}) >= 256 && size<1>(TileShape{}) >= 256;
+    constexpr bool single_issuer = stage_c && ((DispatchPolicy::Stages == 3 && wide) || OrderedAB);
     // Commit one group per ring position, including slots unused by short K.
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (!stage_c || k_tile_count > 0) {
-        copy_aiu(
+        copy_aiu<!single_issuer>(
           gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
           gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
           warp_idx
@@ -898,6 +905,7 @@ struct CollectiveMma<
     auto process_k_tile = [&](auto phase_tag) {
       constexpr auto phase = decltype(phase_tag)::value;
       const int live_stage = smem_pipe_read;
+      constexpr bool defer_refill = single_issuer && wide && phase == KTilePhase::SteadyAB;
       // Pipeline the outer products with a static for loop.
       //
       // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
@@ -912,6 +920,8 @@ struct CollectiveMma<
           // On the last tile the next-stage register preload is unused. Keep
           // that read on the live A/B stage while the retired slots receive C.
           int next_stage = smem_pipe_read;
+          if constexpr (defer_refill)
+            next_stage = live_stage + 1 == DispatchPolicy::Stages ? 0 : live_stage + 1;
           if constexpr (phase == KTilePhase::FinalC) next_stage = live_stage;
           tCsA_p = tCsA(_,_,_,next_stage);
           tCsB_p = tCsB(_,_,_,next_stage);
@@ -947,9 +957,13 @@ struct CollectiveMma<
             if constexpr (!DelayS2Wait) cp_async_wait<DispatchPolicy::Stages-2>();
             __syncthreads();
           }
+        }
 
+        // Keep the barrier before the next register load. In steady state,
+        // issue the last MMA before reusing the retired A/B slot.
+        if (k_block == K_BLOCK_MAX - (defer_refill ? 1 : 2)) {
           if (phase == KTilePhase::SteadyAB || k_tile_count > 0) {
-            copy_aiu(
+            copy_aiu<!single_issuer>(
               gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,smem_pipe_write),
               gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,smem_pipe_write),
               warp_idx
@@ -1213,9 +1227,10 @@ public:
     return dim3(MaxThreadsPerBlock, 1, 1);
   }
 
+  template <bool OrderedAB = false>
   CUTLASS_DEVICE
   void
-  operator()(Params const& params, char* smem_buf) {
+  operator()(Params const& params, char* smem_buf, std::bool_constant<OrderedAB> ordered_ab = {}) {
     // printf("run ppu aiu deepgemm persistent!!!");
     using X = Underscore;
 
@@ -1335,7 +1350,7 @@ public:
                          CStage::prefetch(smem_buf, group_c,
                                           tile_m * TileScheduler::BLOCK_M,
                                           n_coord * TileScheduler::BLOCK_N, M, N, slot);
-                       });
+                       }, ordered_ab);
       } else {
         collective_mma(accumulators, load_inputs, accumulators, k_tile_iter, k_tile_count,
                        residue_mnk, thread_idx, warp_idx, smem_buf);

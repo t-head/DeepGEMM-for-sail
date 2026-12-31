@@ -2589,6 +2589,18 @@ def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0, d_
             addend = expected if mode == "alias" else initial_valid
             expected = (product + addend.float() if source is not None else product).bfloat16()
             torch.testing.assert_close(d.to(device)[valid], expected, rtol=0, atol=0)
+            if compact and mode == "separate" and configs is None and not benchmark:
+                # Replay a prefix of the same rows at fixed capacity, then restore the full input.
+                ends = layout.clone()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    run()
+                for rows in (m // 2, 0, m):
+                    layout.copy_(ends.clamp_max(rows))
+                    d.fill_(-117)
+                    graph.replay()
+                    torch.testing.assert_close(d[:rows].to(device), expected[:rows], rtol=0, atol=0)
+                    assert (d[rows:] == -117).all()
         if benchmark:
             seconds = bench_kineto(run, 'gemm', suppress_kineto_output=True)
             print(f"Grouped BF16 {mode}: {seconds * 1e6:.2f} us, {2 * sum(lengths) * n * k / seconds / 1e12:.2f} TFLOPS")
