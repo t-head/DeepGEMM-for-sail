@@ -512,7 +512,9 @@ static void launch_linear2(typename GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks
 
 static int parse_wide_tile_threshold() {
     const char* raw = std::getenv("DG_MEGAMOE_WIDE_TILE_THRESHOLD");
-    if (raw == nullptr) return 32;
+    // Default 24 (expected rows per local expert) places the wide 64x256 tile crossover
+    // inside the verified 20-28 plateau for SM80 decode without switching small batches.
+    if (raw == nullptr) return 24;
     char* end = nullptr;
     errno = 0;
     const bool starts_with_digit = raw[0] >= '0' && raw[0] <= '9';
@@ -540,7 +542,20 @@ static void int8_mega_moe_impl(
     const int wide_tile_threshold = parse_wide_tile_threshold();
     const auto config = mega::select_int8_mega_moe(expected_m, hidden, intermediate, groups, num_sms,
         get_env<int>("DG_MEGAMOE_COPY_THREADS", 0), wide_tile_threshold);
-    const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
+    // Explicit DG_MEGAMOE_SPLIT_SYNC=0/1 always wins. When unset on SM80, enable split
+    // scatter/combine only when there is enough parallel work per rank to amortize the
+    // extra split reduce launch/barrier: at least one warp of local tokens (num_tokens >= 32)
+    // and combine fan-in topk >= 16, H <= I, and 8 <= expected_m < wide_tile_threshold
+    // (below the wide-tile crossover). Narrower fan-in or fewer local tokens keep fused
+    // (measured -2%..-4% regressions on topk=6/8 or num_tokens<32 narrow tiles otherwise).
+    // Set DG_MEGAMOE_AUTO_SPLIT_SYNC=0 to force the legacy fused default when env is unset.
+    const bool has_explicit_ss = std::getenv("DG_MEGAMOE_SPLIT_SYNC") != nullptr;
+    const bool auto_ss = !has_explicit_ss && mega::env_int_fresh("DG_MEGAMOE_AUTO_SPLIT_SYNC", 1) != 0;
+    const bool split_sync = has_explicit_ss
+        ? (get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0)
+        : (device_runtime->get_arch_pair() == std::make_pair(8, 0) && auto_ss &&
+           hidden <= intermediate && topk >= 16 && static_cast<int>(y.size(0)) >= 32 &&
+           expected_m >= 8 && expected_m < wide_tile_threshold);
 
     auto l1_args = make_linear1_args<Ranks>(w1, intermediate, buffers, base, layout::SymBuffer<>(pointers, rank),
         capacity, topk, config.l1, num_sms, activation, limit,

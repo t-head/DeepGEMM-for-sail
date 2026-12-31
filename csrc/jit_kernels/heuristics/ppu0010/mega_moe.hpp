@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -36,6 +37,15 @@ inline int expected_expert_rows(int tokens, int topk, int groups, int ranks, int
         ? ceil_div<int64_t>(int64_t(tokens) * topk, groups)
         : int64_t(tokens) * topk / groups + 1;
     return std::max<int64_t>(1, std::min(owner_capacity, rows));
+}
+
+// Fresh (uncached) env lookup for runtime A/B and one-switch rollback controls.
+inline int env_int_fresh(const char* name, int def) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || *raw == '\0') return def;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    return (end != nullptr && *end == '\0') ? static_cast<int>(v) : def;
 }
 
 enum class MmaKind { BF16, MXFP8FP4, MXFP4 };
@@ -185,6 +195,35 @@ static int select_l1_copy_blocks(
     const int64_t gemm_cost = int64_t(config.warp_m) * config.warp_n * k / (16 * 1024);
 
     if (split_copy_warps) {
+        // SM80 ZW810E: the split-copy grid runs on vector CUs outside the 20-TC-CU GEMM
+        // budget (64 total CUs -> 44 free vector CUs), so capping candidates at {2,3,4,6}
+        // serializes peer pulls and starves GEMM1. Choose from a wider geometric
+        // candidate ladder bounded by free vector CUs and copy task count. Set
+        // DG_MEGAMOE_B1_COPY_V2=0 to roll back to the original {2,3,4,6} policy.
+        if (device_runtime->get_arch_pair() == std::make_pair(8, 0) &&
+            env_int_fresh("DG_MEGAMOE_B1_COPY_V2", 1) != 0) {
+            if (cta_slots <= 0) return 2;  // Symmetric guard for the original score() slot check
+            const int total_cus = device_runtime->get_prop()->multiProcessorCount;
+            const int free_vec_cus = std::max(6, total_cus - config.num_sms);
+            const int max_task_ncb = std::max(1, static_cast<int>(
+                std::min<int64_t>(copy_tasks, free_vec_cus)));
+            const int raw_cands[7] = {4, 8, 12, 16, 24, 32, max_task_ncb};
+            int best_v2 = 2;
+            int64_t best_score_v2 = std::numeric_limits<int64_t>::max();
+            for (const int c : raw_cands) {
+                const int ncb = std::max(1, std::min({c, free_vec_cus, max_task_ncb}));
+                const int64_t rounds = ceil_div<int64_t>(copy_tasks, ncb);
+                const int64_t copy_time = rounds * copy_cost + ncb * 8;
+                const int64_t compute_time = ceil_div<int64_t>(
+                    copy_tasks * ceil_div(n, config.block_n), cta_slots) * gemm_cost;
+                const int64_t score = std::max(copy_time, compute_time);
+                if (score < best_score_v2 || (score == best_score_v2 && ncb < best_v2)) {
+                    best_score_v2 = score;
+                    best_v2 = ncb;
+                }
+            }
+            return best_v2;
+        }
         // A separate copy grid does not consume the GEMM grid's CTA slots.
         const auto score = [&](int ncb) -> int64_t {
             if (cta_slots <= 0) return std::numeric_limits<int64_t>::max();

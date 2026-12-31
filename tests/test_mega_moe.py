@@ -1217,10 +1217,11 @@ def test_mega_moe_int8_wide_tile_selection_and_stripes(mega_moe_group, monkeypat
             _compile_kernels(lambda: deep_gemm.int8_int8_mega_moe(
                 y, l1, l2, sym_buffer, activation=case.activation, activation_clamp=case.clamp))
 
-        # Verify threshold boundaries (7/8/9 and 31/32/33) plus mid-range expected_m=16 (unset vs "32" vs "8").
+        # Verify threshold boundaries (7/8/9, default 23/24/25, and override 31/32/33) plus mid-range expected_m=16.
         for threshold, em, expect_wide in (
             (None, 16, False), ("32", 16, False), ("8", 16, True),
-            (None, 31, False), (None, 32, True), (None, 33, True),
+            (None, 23, False), (None, 24, True), (None, 25, True),
+            ("32", 31, False), ("32", 32, True), ("32", 33, True),
             ("8", 7, False), ("8", 8, True), ("8", 9, True),
         ):
             _set_wide_tile_threshold(monkeypatch, threshold)
