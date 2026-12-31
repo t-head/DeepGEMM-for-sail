@@ -52,10 +52,9 @@ struct CompletedScatterKernel : NativeKernel {
     }
 };
 
-// Stage and scatter BF16 rows through one disjoint scratch buffer. Rows spans
-// the full tile or a reusable row segment, depending on the selected capacity.
+// Scatter one complete BF16 tile, reusing the mainloop arena only when needed.
 template <class Native, class MainloopStorage, class Scatter, class Tile,
-          int NumThreads, int Rows, int ShapeN>
+          int NumThreads, int ShapeN>
 class BlockwiseScatterEpilogue {
     using Base = mega_moe::detail::MoeOverlapScatterEpilogue<
         Native, MainloopStorage, Scatter, Tile, NumThreads, ShapeN>;
@@ -76,14 +75,15 @@ public:
     using StrideD = typename Base::StrideD;
     using GmemTiledCopyC = typename Base::GmemTiledCopyC;
     using GmemTiledCopyD = typename Base::GmemTiledCopyD;
-    using SharedStorage = mega_moe::detail::MoeOverlapBf16ScratchStorage<
-        MainloopStorage, typename Native::SharedStorage, Rows * 256>;
+    static constexpr int BlockM = Base::BlockM;
+    static constexpr bool kReuseMainloopSmem = !Base::kUsesDisjointBf16Scratch;
+    struct alignas(128) ScatterStorage {
+        __ppu_bfloat16 scatter_tile[Base::Bf16Elements];
+    };
+    using SharedStorage = cute::conditional_t<kReuseMainloopSmem, ScatterStorage, typename Base::ScratchCandidate>;
     using TensorStorage = SharedStorage;
-    static constexpr bool kUsesDisjointBf16Scratch = true;
-    static constexpr int BlockM = cute::size<0>(Tile{});
-    static_assert(Rows > 0 && BlockM % Rows == 0 && Rows % 16 == 0);
-    static_assert(cute::size<1>(Tile{}) == 256 && ShapeN % 256 == 0);
-    static_assert(sizeof(SharedStorage) <= 256 * 1024);
+    static_assert(Base::BlockN == 256 && ShapeN % 256 == 0);
+    static_assert(sizeof(SharedStorage) <= Base::PpuSharedMemoryCapacity);
 
     template <class Problem>
     static constexpr Params to_underlying_arguments(
@@ -121,8 +121,7 @@ public:
             Shape<Shape<_4, _8>, Shape<_2, _2, _2>>,
             Stride<Stride<_32, _1>, Stride<_16, _8, _128>>>;
         static_assert(cute::is_same_v<typename Mma::AtomLayoutC_TV, ExpectedLayout>);
-        // The innermost fragment is an adjacent N pair, as in the existing
-        // full-tile scatter epilogue; preserve the same BF16 rounding.
+        // Each adjacent N pair must be contiguous for the packed BF16 store.
         constexpr auto probe_coords = Mma{}.get_thread_slice(_0{}).partition_C(
             make_identity_tensor(make_shape(Int<BlockM>{}, _256{})));
         constexpr auto probe_fragment = Mma::make_fragment_C(probe_coords);
@@ -130,49 +129,42 @@ public:
         using Pair = cutlass::Array<float, 2>;
         union Packed { __ppu_bfloat162 bf16; uint32_t bits; };
 
-        // Full-tile scratch uses one compile-time iteration. Keep the valid-row
-        // loop rolled for smaller scratch to avoid BM192 register spills.
-        #pragma unroll 1
-        for (unsigned chunk = 0;
-             chunk < (Rows == BlockM ? unsigned(BlockM) : valid); chunk += Rows) {
-            cute::for_each(cute::make_seq<CUTE_STATIC_V(size<1>(coords))>{}, [&](auto rm) {
-                cute::for_each(cute::make_seq<CUTE_STATIC_V(size<1>(shape<0>(coords)))>{}, [&](auto am) {
-                    auto row_coord = coords(make_coord(_0{}, am, _0{}), rm, _0{});
-                    unsigned row = unsigned(get<0>(row_coord));
-                    if (row >= chunk && row < chunk + Rows && row < valid) {
-                        cute::for_each(cute::make_seq<CUTE_STATIC_V(size<2>(coords))>{}, [&](auto rn) {
-                            cute::for_each(cute::make_seq<CUTE_STATIC_V(size<2>(shape<0>(coords)))>{}, [&](auto an) {
-                                auto coord = coords(make_coord(_0{}, am, an), rm, rn);
-                                const Pair values = *reinterpret_cast<const Pair*>(
-                                    accum(make_coord(_, am, an), rm, rn).data());
-                                Packed packed;
-                                packed.bf16 = DG_FLOATS2BF162_RN(values[0], values[1]);
-                                cutlass::arch::shared_store<4>(
-                                    cutlass::arch::cutlass_get_smem_pointer(
-                                        storage_.scatter_tile + (row - chunk) * 256
-                                        + unsigned(get<1>(coord))), &packed.bits);
-                            });
-                        });
-                    }
-                });
-            });
-#if __HGGC_ARCH__ == 150
-            if constexpr (Rows == BlockM)
-                __ppu_barrier_sync_nocnt(0, 1);
-            else
-                __syncthreads();
-#else
+        if constexpr (kReuseMainloopSmem) {
+            // All warps must retire their mainloop accesses before the first BF16 store.
+            cute::cp_async_wait<0>();
             __syncthreads();
-#endif
-            Scatter::template scatter_staged_bf16<Rows, 256, NumThreads>(
-                params_.scatter, storage_.scatter_tile,
-                valid > chunk ? min(unsigned(Rows), valid - chunk) : 0,
-                n_start, pool_base + chunk);
-            // Finish shared loads before reusing scratch. Remote writes can
-            // remain posted until CompletedScatterKernel drains the CTA.
-            if constexpr (Rows < BlockM)
-                __syncthreads();
         }
+        cute::for_each(cute::make_seq<CUTE_STATIC_V(size<1>(coords))>{}, [&](auto rm) {
+            cute::for_each(cute::make_seq<CUTE_STATIC_V(size<1>(shape<0>(coords)))>{}, [&](auto am) {
+                auto row_coord = coords(make_coord(_0{}, am, _0{}), rm, _0{});
+                unsigned row = unsigned(get<0>(row_coord));
+                if (row < valid) {
+                    cute::for_each(cute::make_seq<CUTE_STATIC_V(size<2>(coords))>{}, [&](auto rn) {
+                        cute::for_each(cute::make_seq<CUTE_STATIC_V(size<2>(shape<0>(coords)))>{}, [&](auto an) {
+                            auto coord = coords(make_coord(_0{}, am, an), rm, rn);
+                            const Pair values = *reinterpret_cast<const Pair*>(
+                                accum(make_coord(_, am, an), rm, rn).data());
+                            Packed packed;
+                            packed.bf16 = DG_FLOATS2BF162_RN(values[0], values[1]);
+                            cutlass::arch::shared_store<4>(
+                                cutlass::arch::cutlass_get_smem_pointer(
+                                    storage_.scatter_tile + row * 256
+                                    + unsigned(get<1>(coord))), &packed.bits);
+                        });
+                    });
+                }
+            });
+        });
+#if __HGGC_ARCH__ == 150
+        __ppu_barrier_sync_nocnt(0, 1);
+#else
+        __syncthreads();
+#endif
+        Scatter::template scatter_staged_bf16<BlockM, 256, NumThreads>(
+            params_.scatter, storage_.scatter_tile, valid, n_start, pool_base);
+        // Finish shared reads before the next mainloop overwrites this tile.
+        if constexpr (kReuseMainloopSmem)
+            __syncthreads();
     }
 private:
     Params params_;
@@ -201,7 +193,7 @@ struct ValidRowsPoolScheduler
     }
 };
 
-template <int N, int K, int Groups, int MasterGroups, int Stages, int BlockM, int ScratchRows, int Ranks = 1>
+template <int N, int K, int Groups, int MasterGroups, int Stages, int BlockM, int Ranks = 1>
 struct Gemm2Scatter {
     // Native blockwise mainloop and GroupedNoPad scheduler, with the existing
     // shared MoE epilogue adapter. The checkpoint scales remain 128x128.
@@ -226,10 +218,7 @@ struct Gemm2Scatter {
     static constexpr int kNumThreads = cute::size(typename Mainloop::TiledMma{});
     using Epilogue = BlockwiseScatterEpilogue<
         NativeEpilogue, typename Mainloop::SharedStorage,
-        BlockwiseScatter, Tile, kNumThreads,
-        (ScratchRows > 0 ? ScratchRows : BlockM), N>;
-    static_assert(Epilogue::kUsesDisjointBf16Scratch,
-                  "blockwise fused scatter must not materialize global D");
+        BlockwiseScatter, Tile, kNumThreads, N>;
     using Scheduler = ValidRowsPoolScheduler<N, K, BlockM, Groups, Ranks>;
     using Kernel = CompletedScatterKernel<DeepGemmUniversal<
         Shape<int, int, int, int>, Mainloop, Epilogue, Scheduler, false, false, true>>;

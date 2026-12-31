@@ -473,6 +473,25 @@ def test_mega_moe_channelwise_worklist_reuse(mega_moe_group):
         run_case(case, mega_moe_group, replicas=replicas)
 
 
+def test_mega_moe_blockwise_activation_tail(mega_moe_group):
+    # On one rank, round-robin top-2 over four experts gives each live
+    # second-slot expert 128, 1, 2, then 3 rows in the same allocation.
+    case = MegaMoECase("blockwise_activation_tail", 512, 512, 4, 2, 256,
+                       tokens=(256, 2, 4, 6), precision="fp8_blockwise",
+                       routing="round_robin", reference_tokens=256, worlds=(1,))
+    run_case(case, mega_moe_group)
+
+
+@pytest.mark.parametrize("hidden,intermediate,full", [(512, 512, 513), (2048, 384, 766)])
+def test_mega_moe_blockwise_scatter_reuse(hidden, intermediate, full, mega_moe_group):
+    # Exercise four-stage and three-stage storage reuse, then revisit the
+    # same pool with partial tiles, an empty rank and changed routes on replay.
+    case = MegaMoECase("blockwise_scatter_reuse", hidden, intermediate, 4 * mega_moe_group.size(), 2, full,
+                       tokens=(full, 33, 257, 0, 1), precision="fp8_blockwise", routing="skewed",
+                       reference_tokens=full, worlds=DISTRIBUTED_WORLDS)
+    run_case(case, mega_moe_group)
+
+
 def test_mega_moe_w4a16_complete_tiles(mega_moe_group):
     # H=768 cannot use a 512-column scatter tile. The narrow GEMM1 must also
     # select complete gate/up tiles rather than inherit ordinary GEMM tails.
