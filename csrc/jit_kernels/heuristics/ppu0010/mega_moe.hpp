@@ -490,7 +490,7 @@ static int fp4_decode_group_m(int expected_m, int hidden, int intermediate, int 
     if (topk < ranks) {
         if (down > sms || !fp4_decode_rows_fit(rows, bm))
             return 1;
-    } else if (2 * down > sms || rows > (1 + topk / ranks) * bm) {
+    } else if (2 * down > sms || rows <= 2 * bm || rows > (1 + topk / ranks) * bm) {
         return 1;
     }
     int span = 1;
@@ -507,6 +507,10 @@ static int fp4_decode_block_m(int expected_m, int hidden, int intermediate, int 
     const int up = 2 * intermediate / 256, down = hidden / 256;
     const bool wide_projections = 2 * std::min(up, down) >= sms;
     if (!fp4_decode_rows_fit(rows, narrow)) {
+        // Dense fan-out with narrow projections stays ungrouped through two panels,
+        // pairing two-panel experts into 256x128 up tiles instead of group_m > 1.
+        if (dense_fanout && groups >= sms && 2 * up <= sms && 2 * down <= sms && rows <= 2 * wide)
+            return wide;
         if (rows > wide || (wide_projections && !fp4_decode_rows_fit(rows, wide)))
             return 0;
         // With dense fan-out the fused grid joins after GEMM1. A wide N
@@ -519,8 +523,12 @@ static int fp4_decode_block_m(int expected_m, int hidden, int intermediate, int 
     // Short queues with sparse fan-out can keep 16-row MMA tails until
     // the expected row count fills two slots per CU. Beyond that point
     // use the wider prefetched tile to avoid reloading a hot expert.
-    if (!dense_fanout && 2 * groups <= sms && 2 * up <= sms)
-        return int64_t(rows) * groups <= 2LL * sms ? narrow / 2 : wide;
+    // Very short queues (<= 2 waves total) cannot amortize fused 4-warp overhead.
+    if (!dense_fanout && 2 * groups <= sms && 2 * up <= sms) {
+        if (int64_t(rows) * groups <= 2LL * sms)
+            return int64_t(groups) * std::max(up, down) <= 2LL * sms ? 0 : narrow / 2;
+        return wide;
+    }
 
     // Sparse dispatch benefits from a 16-row MMA tail. If a single
     // gate/up panel covers the CUs, favor its cross-tile prefetch instead.

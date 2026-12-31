@@ -329,7 +329,7 @@ static void launch_linear1(
             const MegaMoEGemmProfile profile{"fp4", num_experts_per_rank, static_cast<int>(scheduler.shape_m),
                                               args.launch_info.n, args.launch_info.k, expected_m, config};
             launch_mega_moe_kernel<Fp4DecodeRuntime<Ranks, kind>, false, -1>(
-                {"ppu0015_fp4_mega_moe_decode", args.launch_args, args, down, decode_group_m}, profile);
+                {"ppu0015_fp4_mega_moe_decode", args.launch_args, args, down, decode_group_m, expected_m}, profile);
             return;
         }
         args.split_sync = down.split_sync;
@@ -394,6 +394,7 @@ struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime<Ranks, Activation
         typename GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks, Activation>::Args up;
         typename GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>::Args down;
         int group_m;
+        int expected_m;
     };
 
     static std::string generate_impl(const Args& a) {
@@ -401,6 +402,17 @@ struct Fp4DecodeRuntime final : LaunchRuntime<Fp4DecodeRuntime<Ranks, Activation
         const auto& d = a.down.launch_info;
         const auto r = select_reduce_config(a.down.tokens, d.n,
                                             a.launch_args.block_dim.x, t.num_sms);
+        const int rows = a.expected_m - 1;
+        const bool dense_pair = t.topk >= Ranks && !fp4_decode_rows_fit(rows, 64);
+        const bool pair = t.block_m == 128 && t.copy_workers == 2 && t.num_stages == 4 &&
+                          (t.topk < Ranks || dense_pair);
+        const bool pair_all = pair && (dense_pair || rows > t.block_m);
+        const bool down_overlap = t.copy_workers == 2 && d.num_stages >= 4 &&
+                                  d.k >= 1536 && rows <= 32;
+        std::string extra_defs;
+        if (pair) extra_defs += "\n#define DG_MEGAMOE_DECODE_PAIR 1";
+        if (pair_all) extra_defs += "\n#define DG_MEGAMOE_DECODE_PAIR_ALL 1";
+        if (down_overlap) extra_defs += "\n#define DG_MEGAMOE_DECODE_DOWN_OVERLAP 1";
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE 1
 #define DG_MEGAMOE_FP4_DECODE 1
@@ -413,8 +425,7 @@ static void __instantiate_kernel() {{
         {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}),
         static_cast<deep_gemm::GatedActivation>({}), {}, {}, {}, {}>;
 }}
-)", a.group_m, t.topk < Ranks && t.block_m == 128 && t.copy_workers == 2 && t.num_stages == 4
-                ? "\n#define DG_MEGAMOE_DECODE_PAIR 1" : "",
+)", a.group_m, extra_defs,
             t.n, t.k, d.n, d.k, t.num_groups, Ranks, t.topk,
             t.block_m, t.block_n, t.block_k, t.warp_m, t.warp_n, t.num_stages,
             t.copy_blocks, t.k_tiles_per_flag, a.launch_args.smem_size, r.column_splits, r.group_threads,

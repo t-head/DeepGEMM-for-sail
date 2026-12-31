@@ -187,8 +187,13 @@ struct MegaMoEMxfp4Kernel {
     static constexpr bool kJoinAfterUp = kPrefetchL1 && CopyWorkers > 1;
 #if defined(DG_MEGAMOE_DECODE_PAIR)
     CUTLASS_DEVICE static bool pair_up(uint32_t block, uint32_t rows) {
+#if defined(DG_MEGAMOE_DECODE_PAIR_ALL)
+        // Pair any two-panel expert so both panels reuse one 256x128 weight load.
+        return rows - (block & ~1u) * BM > BM;
+#else
         // Trade at most one 32-row MMA group for weight reuse across both panels.
         return rows - (block & ~1u) * BM > BM + BM / 2;
+#endif
     }
 #endif
     // Only preload K tiles covered by the first published stripe.
@@ -261,7 +266,7 @@ struct MegaMoEMxfp4Kernel {
     template <int Cols, int Rows = BM, int WarpRows = WM, int Depth = Stages, int WarpCols = Cols / 4>
     using Resized = MegaMoEMxfp4Kernel<N, K, Rows, Cols, BK, WarpRows, WarpCols, Groups, Depth, Ranks,
         Stage, RegisterQuant, CopyBlocks, KTilesPerFlag, TopK, ApplyClamp, WideScatterOffset,
-        WarpPipeline, Activation, kHasLinearBeta, FastMath, HasReplicas, Routes, CopyWorkers>;
+        WarpPipeline, Activation, kHasLinearBeta, FastMath, HasReplicas, Routes, CopyWorkers, 1, false, AdaptiveRows>;
 
     template <int Cols>
     using Short = Resized<Cols, 64, 32, 4>;
