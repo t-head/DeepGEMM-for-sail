@@ -10,6 +10,7 @@
 
 #include "../../../jit/compiler.hpp"
 #include "../../../jit/kernel_runtime.hpp"
+#include "../../heuristics/runtime.hpp"
 #include "../../heuristics/ppu0015/v41f_qkv_lora.hpp"
 
 namespace deep_gemm::experimental {
@@ -22,22 +23,24 @@ public:
         LaunchArgs launch_args;
         V41fQkvRowsArgs rows;
         bool use_fp32_rows;
+        bool round_sf = heuristics_runtime->get_dsv41_dense_pow2();
     };
 
     static auto compile_key(const Args& args) {
-        return std::make_tuple(args.launch_args.block_dim.x, args.use_fp32_rows);
+        return std::make_tuple(args.launch_args.block_dim.x, args.use_fp32_rows, args.round_sf);
     }
 
     static std::string generate_impl(const Args& args) {
-        const auto [threads, use_fp32_rows] = compile_key(args);
+        const auto [threads, use_fp32_rows, round_sf] = compile_key(args);
         return fmt::format(R"(
+#define DG_DSV41_DENSE_POW2 {}
 #include <deep_gemm/impls/ppu_v41f_qkv_lora.cuh>
 static_assert(sizeof(deep_gemm::experimental::V41fQkvRowsArgs) == {});
 extern "C" __global__ __launch_bounds__({})
 void ppu0015_v41f_qkv_rows(deep_gemm::experimental::V41fQkvRowsArgs args) {{
     deep_gemm::experimental::v41f_qkv_rows<{}>(args);
 }}
-)", sizeof(V41fQkvRowsArgs), threads, use_fp32_rows);
+)", round_sf, sizeof(V41fQkvRowsArgs), threads, use_fp32_rows);
     }
 
     static void launch_impl(const KernelHandle& kernel, LaunchConfigHandle config, const Args& args) {
@@ -97,6 +100,7 @@ public:
         const V41fProjectionPlan& plan;
         int n, k;
         bool use_fp32_rows;
+        bool round_sf = heuristics_runtime->get_dsv41_dense_pow2();
     };
 
     static auto compile_key(const Args& args) {
@@ -107,12 +111,13 @@ public:
                                args.plan.dense_s2, schedule.pipeline != Pipeline::Standard,
                                schedule.pipeline == Pipeline::PrefetchAndFuseScaleStore,
                                schedule.packed_scale_multiply, args.launch_args.block_dim.x, args.launch_args.smem_size,
-                               Cooperative && args.use_fp32_rows, args.k == kV41Hidden && dense_fp8_promotion_enabled());
+                               Cooperative && args.use_fp32_rows, args.k == kV41Hidden && dense_fp8_promotion_enabled(),
+                               Cooperative && args.round_sf);
     }
 
     static std::string generate_impl(const Args& args) {
         const auto [n, k, bm, bn, bk, wm, wn, stages, groups, s2, prefetch, fuse_scale_store,
-                    packed_scale_multiply, threads, smem, use_fp32_rows, promote] = compile_key(args);
+                    packed_scale_multiply, threads, smem, use_fp32_rows, promote, round_sf] = compile_key(args);
         auto code = fmt::format(R"(
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/impls/ppu_v41f_qkv_projection.cuh>
@@ -127,6 +132,7 @@ static_assert(Projection::SharedStorageSize <= {});
         if constexpr (Cooperative) {
             return code + fmt::format(R"(
 #include <deep_gemm/common/api_cooperative_groups.cuh>
+#define DG_DSV41_DENSE_POW2 {}
 #include <deep_gemm/impls/ppu_v41f_qkv_lora.cuh>
 static_assert(sizeof(V41fQkvRowsArgs) == {});
 extern "C" __global__ __launch_bounds__(Projection::MaxThreadsPerBlock, 1)
@@ -139,7 +145,7 @@ void ppu0015_v41f_projection_rows(V41fProjectionArgs projection, V41fQkvRowsArgs
          row < rows.m; row += gridDim.x * rows_per_cta)
         v41f_qkv_row<{}>(rows, row);
 }}
-)", sizeof(V41fQkvRowsArgs), use_fp32_rows);
+)", round_sf, sizeof(V41fQkvRowsArgs), use_fp32_rows);
         } else {
             const auto& hw = PpuHwParams::instance();
             return code + fmt::format(R"(

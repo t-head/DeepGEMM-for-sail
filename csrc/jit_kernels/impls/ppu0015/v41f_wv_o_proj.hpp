@@ -6,6 +6,7 @@
 
 #include "../../../jit/compiler.hpp"
 #include "../../../jit/kernel_runtime.hpp"
+#include "../../heuristics/runtime.hpp"
 #include "../../heuristics/ppu0015/v41f_wv_o_proj.hpp"
 
 namespace deep_gemm::v41f_projection {
@@ -24,6 +25,7 @@ struct ProjectionArgs {
     void* mid_fp8;
     float* mid_scale;
     void* y;
+    bool round_sf = heuristics_runtime->get_dsv41_dense_pow2();
 };
 
 class Runtime final : public LaunchRuntime<Runtime> {
@@ -42,12 +44,13 @@ public:
             wide.n, wide.warp_m, wide.warp_n, wide.stride, wide.single_row, p.register_wv,
             overlap ? p.fixed_rows : 0, overlap, p.wv.extra_weight_stage(), wide.block_m, wide.at_end,
             p.o_schedule == OSchedule::Staggered, p.o_schedule == OSchedule::RegisterPrefetch,
-            p.o_schedule == OSchedule::SplitRows, rows));
+            p.o_schedule == OSchedule::SplitRows, rows, args.round_sf));
     }
 
     static std::string generate_impl(const Args& args) {
         return std::apply([](auto... config) {
             return fmt::format(R"(
+#define DG_DSV41_DENSE_POW2 {37}
 #include <deep_gemm/impls/v41f_wv_o_proj.cuh>
 extern "C" __global__ __launch_bounds__({12})
 void ppu0015_v41f_wv_o_proj(int m, const void* x, const float* x_scale,

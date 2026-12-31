@@ -35,6 +35,7 @@ struct Args {
 
 #ifndef DG_MHC_ARGS_ONLY
 
+#include <deep_gemm/common/token_fp8_scale.cuh>
 #include <deep_gemm/tix/cp_async.cuh>
 #include <deep_gemm/tix/cvt.cuh>
 #include <deep_gemm/tix/ld_st.cuh>
@@ -234,12 +235,6 @@ __device__ __forceinline__ void quantize_mxfp4_word(uint4 output, uint32_t local
     fp4_word = 0u;
     sf_word = 0u;
 #endif
-}
-
-__device__ __forceinline__ void compute_token_fp8_scale(float maximum, float& scale, float& inverse) {
-    const float amax = fmaxf(maximum, 1e-10f);
-    scale = amax * (1.0f / 448.0f);
-    inverse = __fdividef(448.0f, amax);
 }
 
 __device__ __forceinline__ float2 prefill_bf162_to_float2(const __ppu_bfloat162 p) {

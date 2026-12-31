@@ -6,6 +6,7 @@
 #include <type_traits>
 
 #include <deep_gemm/common/api_builtin.cuh>
+#include <deep_gemm/common/token_fp8_scale.cuh>
 #include <deep_gemm/layout/v41f_qkv_lora.cuh>
 
 namespace deep_gemm::experimental {
@@ -116,9 +117,10 @@ __device__ __forceinline__ void v41_store_qa(const V41fQkvRowsArgs& args, int ro
 
         maximum = fmaxf(__uint_as_float(maximum_bits << 16), 1e-10f);
     }
+    float scale, inverse;
+    compute_token_fp8_scale(maximum, scale, inverse);
     if (lane == 0)
-        args.q_a_scale[row_idx] = maximum * (1.f / 448.f);
-    const float inverse = __fdividef(448.f, maximum);
+        args.q_a_scale[row_idx] = scale;
     auto* out = reinterpret_cast<uint2*>(args.q_a + int64_t(row_idx) * kV41QRank);
     #pragma unroll
     for (int i = 0; i < kV41QRank / 256; ++i) {
@@ -247,8 +249,10 @@ __device__ __forceinline__ void v41_store_qa_factored(const V41fQkvRowsArgs& arg
         // RMSNorm gain is common to the row, so fold it into FP8 quantization.
         const float normalized_max = fmaxf(row_max * gain, 1e-10f);
         if (isfinite(row_max) && isfinite(normalized_max)) {
-            args.q_a_scale[row_idx] = normalized_max * (1.f / 448.f);
-            quant_multiplier = gain * __fdividef(448.f, normalized_max);
+            float scale, inverse;
+            compute_token_fp8_scale(normalized_max, scale, inverse);
+            args.q_a_scale[row_idx] = scale;
+            quant_multiplier = gain * inverse;
         } else {
             quant_multiplier = -1.f;
         }

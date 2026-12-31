@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <deep_gemm/common/api_cooperative_groups.cuh>
+#include <deep_gemm/common/token_fp8_scale.cuh>
 
 #include <cute/numeric/numeric_types.hpp>
 #include <cute/algorithm/gemm.hpp>
@@ -556,10 +557,11 @@ public:
             top = max(top, __shfl_xor_sync(0xffffffffu, top, 1, 4));
             top = max(top, __shfl_xor_sync(0xffffffffu, top, 2, 4));
             if (lane == 0 && (FullRows || token < rows)) {
-                const float amax = fmaxf(__uint_as_float(top << 16), 1e-10f);
+                float scale, inverse;
+                compute_token_fp8_scale(__uint_as_float(top << 16), scale, inverse);
                 if (producer == 0)
-                    scales[token] = amax * (1.0f / 448.0f);
-                shared[row] = __fdividef(448.0f, amax);
+                    scales[token] = scale;
+                shared[row] = inverse;
             }
         }
         Config::barrier();

@@ -11,6 +11,7 @@
 
 #include "../../../jit/compiler.hpp"
 #include "../../../jit/kernel_runtime.hpp"
+#include "../../heuristics/runtime.hpp"
 #include "../../../utils/exception.hpp"
 #include "../../../utils/utils.hpp"
 #include "../../heuristics/ppu0010/mega_mhc.hpp"
@@ -82,6 +83,8 @@ public:
     // whenever any header in that group changes.
     static std::string generate(const Args& args) {
         auto code = generate_impl(args);
+        if (args.config.per_token_fp8 && heuristics_runtime->get_dsv41_dense_pow2())
+            code.insert(0, "#define DG_DSV41_DENSE_POW2 1\n");
         static std::array<std::string, 4> include_hashes;
         static std::array<std::once_flag, 4> include_hash_once;
         const int group = include_group(args.config);

@@ -13,6 +13,7 @@ class HeuristicsRuntime {
     static constexpr int kLegacyMKAlignmentForContiguousLayout = 128;
 
     std::atomic<bool> deterministic_algorithms{false};
+    std::atomic<bool> dsv41_dense_pow2{false};
     bool ignore_compile_dims = false;
     int block_m_multiple_of = 1;
     int block_n_multiple_of = 1;
@@ -25,6 +26,14 @@ public:
 
     bool get_deterministic_algorithms() const {
         return deterministic_algorithms.load();
+    }
+
+    void set_dsv41_dense_pow2(bool enabled) {
+        dsv41_dense_pow2.store(enabled);
+    }
+
+    bool get_dsv41_dense_pow2() const {
+        return dsv41_dense_pow2.load();
     }
 
     void set_ignore_compile_dims(const bool& new_value) {
