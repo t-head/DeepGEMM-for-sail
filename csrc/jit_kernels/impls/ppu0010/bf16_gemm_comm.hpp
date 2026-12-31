@@ -522,4 +522,128 @@ inline GemmAGResources Bf16GemmAGWorkspace::run(const torch::Tensor& a, const to
     return result;
 }
 
+template <bool Reduce>
+class Bf16GemmCommRuntime final : public LaunchRuntime<Bf16GemmCommRuntime<Reduce>> {
+  public:
+    static constexpr const char* Name = Reduce ? "ppu0015_bf16_reduce_scatter_gemm_nn" : "ppu0015_bf16_gemm_nt_all_gather";
+    struct Args {
+        LaunchArgs launch_args;
+        Bf16GemmRSParams kernel_params;
+        Bf16GemmCommConfig plan;
+        int m, n, k, world, rank;
+    };
+
+    static auto compile_key(const Args& a) {
+        const auto& [tile, packets, ce_rows, sum_in_registers] = a.plan;
+        return std::make_tuple(tile, a.m, a.n, a.k, a.world, a.rank, packets, ce_rows, sum_in_registers);
+    }
+
+    static std::string generate_impl(const Args& a) {
+        const auto& [config, wk] = a.plan.tile;
+        const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+        return fmt::format(R"(
+#define DG_GEMM_RS_M {}
+#define DG_GEMM_RS_WORLD {}
+#define DG_GEMM_RS_RANK {}
+#define DG_GEMM_RS_SHARED_PACKETS {}
+#define DG_RS_NUM_SMS {}
+#define DG_RS_CE_ROWS {}
+#define DG_RS_SUM_IN_REGISTERS {}
+#include <deep_gemm/gemm_comm/{}.cuh>
+using Kernel = deep_gemm::gemm_comm::{}<{},{},{},{},{},{},{},{},{},{},{},{}>;
+extern "C" __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, 1)
+void {}(Kernel::Params p) {{ extern __shared__ char smem[]; Kernel{{}}(p, smem); }}
+)", a.m * a.world, a.world, a.rank, a.plan.shared_packets, sms, a.plan.ce_rows,
+            a.plan.sum_in_registers, Reduce ? "bf16_reduce_scatter_gemm_nn" : "bf16_gemm_nt_all_gather",
+            Reduce ? "Bf16ReduceScatterGemmNN" : "Bf16GemmNTAllGather",
+            a.m, a.n, a.k, bm, bn, bk, wm, wn, wk, stages, a.world, a.rank, Name);
+    }
+
+    static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, const Args& a) {
+        launch_cooperative_gemm_comm(kernel, config, a);
+    }
+};
+
+template <bool Reduce>
+inline void bf16_gemm_comm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& out,
+                           GemmRSContext& ctx, pybind11::handle owner) {
+    const int world = ctx.world;
+    TORCH_CHECK(is_ppu1v5_device(), "BF16 GEMM communication requires M890");
+    const auto& local = Reduce ? out : a;
+    const auto& global = Reduce ? a : out;
+    TORCH_CHECK(a.dim() == 2 && b.dim() == 2 && out.dim() == 2 && a.size(1) == b.size(Reduce ? 0 : 1) &&
+                    out.size(1) == b.size(Reduce ? 1 : 0) && local.size(0) <= INT_MAX / world &&
+                    global.size(0) == local.size(0) * world && out.size(1) <= INT_MAX - 4096 &&
+                    a.size(1) <= INT_MAX - 4096, "invalid BF16 GEMM communication shapes or row partition");
+    for (auto t : {&a, &b, &out})
+        TORCH_CHECK(t->is_cuda() && t->device() == a.device() && t->is_contiguous() &&
+                        t->scalar_type() == torch::kBFloat16,
+                    "GEMM communication requires contiguous BF16 matrices on one device");
+    const int m = local.size(0), n = out.size(1), k = a.size(1);
+    validate_gemm_rs_shape(m, n, k, 1, false);
+    ctx.validate({m * world, Reduce ? k : n, k}, a);
+    if (world > 1)
+        validate_gemm_rs_output_alignment(out);
+    const bool launch = !is_compile_only();
+    const auto [lhs, rhs, target] = prepare_bf16_comm_operands(a, b, out, launch);
+    auto guard = [&] {
+        if (world == 1 || !launch || !profiling_enabled()) return HgtxRangeGuard{};
+        DgProfParam profile(Reduce ? "ReduceScatterGemm" : "GemmAllGather", "bf16");
+        profile.add_params("quant_type", "non_quantized").add_params("m", m * world)
+            .add_params("n", n).add_params("k", k).add_params("tp", world).add_params("rank", ctx.rank)
+            .add_params("layout", Reduce ? "nn" : "nt").add_params("num_sms", get_num_sms());
+        return show_gemm_ut(profile);
+    }();
+    if (world == 1) {
+        bf16_gemm(lhs, rhs, target, m, n, k, std::nullopt, std::nullopt, {false, Reduce});
+    } else {
+        using Runtime = Bf16GemmCommRuntime<Reduce>;
+        const auto& plan = ctx.shard_configs.get(GemmCommKind::BF16, {m, n, k}, world, Reduce, [&] {
+            // GEMM sees one local shard. Multi-peer NN prefers aligned row tiles.
+            const auto dense = get_bf16_gemm_rs_config(m, n, k, 1, std::nullopt, Reduce,
+                                                        Reduce && world > 2 ? m : 0);
+            if constexpr (!Reduce)
+                return get_bf16_gemm_nt_all_gather_config(dense, m, n, k, world);
+
+            auto selected = get_bf16_reduce_scatter_gemm_nn_config(dense, m, n, k, world);
+            if (!selected.ce_rows) return selected;
+            require_gemm_ag_warmup();
+            auto& ag = owner.attr("_get_ce_context")().cast<GemmAGContext&>();
+            if (!ag.transport || ag.num_sms != get_num_sms()) return Bf16GemmCommConfig{dense};
+            ctx.rs_transport = ag.transport;
+            return selected;
+        });
+        const auto& [tile, packets, ce_rows, sum_in_registers] = plan;
+        const auto& [config, wk] = tile;
+        const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = config;
+        const int threads = bm / wm * (bn / wn) * (bk / wk) * 32;
+        TORCH_CHECK(threads <= at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock,
+                    "GEMM tile exceeds thread capacity");
+        const int64_t tiles = int64_t(ceil_div(m, bm)) * ceil_div(n, bn);
+        TORCH_CHECK(tiles <= INT_MAX, "GEMM scheduler exceeds int32 capacity");
+        const auto& state = ce_rows ? ctx.rs_transport->state : ctx.state;
+        typename Runtime::Args args{{dim3(sms), dim3(threads), std::get<0>(smem) + packets * threads * 16},
+                                    {lhs.data_ptr(), rhs.data_ptr(), target.data_ptr(), state.data_ptr()},
+                                    plan, m, n, k, world, ctx.rank};
+        auto runtime = compiler->build_cached<Runtime>(Runtime::Name, args);
+        args.launch_args.grid_dim.x = get_gemm_comm_grid(runtime, args.launch_args, tiles);
+        TORCH_CHECK(args.launch_args.grid_dim.x, "BF16 GEMM communication cannot reside");
+        if (launch && get_env<int>("show_log", 0)) {
+            printf("[%s] rank:%d, TP:%d, problem:[%d, %d, %d], warp_k:%d, shared_packets:%d, ce_rows:%d, sum_in_registers:%d\n",
+                   Runtime::Name, ctx.rank, world, m * world, n, k, wk, packets, ce_rows, int(sum_in_registers));
+            log_gemm_ag_tile(config);
+        }
+        const auto run = [&] { inspect_or_launch_gemm_ag<Runtime>(runtime, args, launch); };
+        if (ce_rows && launch) {
+            auto& transport = *ctx.rs_transport;
+            const auto pending = transport.enqueue(lhs.view({world, m, k}), 0, ce_rows, false, run);
+            transport.finish(pending, true);
+        } else {
+            if (ce_rows) ctx.rs_transport->prepare(false);
+            run();
+        }
+    }
+    if (launch) finish_bf16_comm_output(out, target);
+}
+
 } // namespace deep_gemm::gemm_comm

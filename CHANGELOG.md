@@ -8,6 +8,10 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Added
 
+- **M890 BF16 context parallelism** adds
+  [`bf16_gemm_nt_all_gather` and `bf16_reduce_scatter_gemm_nn`](README.md#bf16-kv-projection-and-input-gradients)
+  for KV projection and input gradients along the token dimension.
+
 - **M890 BF16 sequence parallelism** adds
   [`bf16_all_gather_gemm_nn`](docs/ALL_GATHER_GEMM.md#bf16-input) for row-parallel
   input gradients and [`bf16_gemm_nn_reduce_scatter`](README.md#bf16-and-fp8-gemm--reducescatter)

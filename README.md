@@ -244,6 +244,100 @@ stream/Graph dependencies are not serialized. TP1 retains native GEMM dump/repla
 TP1 NN `GemmReduceScatter` test cases use automatic tiling and reject
 explicit `configs` or `warp_k` overrides.
 
+#### BF16 KV projection and input gradients
+
+On a single M890 host, context-parallel ranks own equal, contiguous token
+shards. Both collectives operate on dimension 0 in process-group rank order.
+Let `T` be the global token count and `CP` the group size. Each rank runs
+GEMM on `M = T / CP` rows and holds the full forward weight `w[D,H]`.
+`H` is the hidden width. `D` is the width of the projection being communicated.
+For packed GQA it sums the K and V widths. A shared KV vector counts once.
+For compressed KV, include any RoPE columns produced by the same projection.
+The forward call gathers the raw linear output. Normalization, rotary
+embedding and any model-specific token reordering are separate operations.
+
+```python
+# x [M,H], kv [T,D], dkv [T,D], dx [M,H]
+ws = deep_gemm.get_workspace_for_gemm_all_gather(group, num_max_rows=T, num_max_cols=D)
+deep_gemm.bf16_gemm_nt_all_gather(x, w, kv, workspace=ws)
+deep_gemm.bf16_reduce_scatter_gemm_nn(dkv, w, dx, workspace=ws)
+```
+
+Forward computes `AllGather(x @ w.T)`. For dX, ranks sum the contributions
+to each row of `dkv` in FP32, round each local shard to BF16 and compute
+`ReduceScatter(dkv) @ w`. Both calls write the caller's output and return
+`None`. They can share a `GemmKVWorkspace` sequentially. For dX alone,
+`get_workspace_for_reduce_scatter_gemm(group, num_max_rows=T, k=D)` allocates
+the same storage. Capacity covers the communicated tensor `[T,D]`.
+
+Both paths start with the dense BF16 tile for the local GEMM. They can
+reuse a dense candidate that saves a wave or fills idle CUs in a single
+wave with a smaller input footprint per block.
+
+Forward can balance the two input panels for a single wave and send the
+result directly. With more work available, a full tile can send its output
+packets during the next tile's K loop. Partial and final tiles send directly.
+At CP2, the planner can narrow the row tile to fill the last wave and
+keeps three input stages when available. At CP4/8, it accounts for how
+many peer sends the next K loop can cover and how many tiles remain.
+If staging increases the work over a single dense wave, the planner
+requires at least two waves of successor tiles to overlap the transfers.
+
+Large aligned dX calls can use the [AllGather copy engines](docs/ALL_GATHER_GEMM.md#copy-engine-compatibility)
+to send each destination its rows while GEMM consumes earlier chunks. At CP2,
+this requires at least 8 MiB of gradient data per shard and more than two
+waves of GEMM work. For two to four full column blocks, the mainloop can
+load local and peer fragments together and add them in registers before MMA.
+This skips the intermediate global store and lets every block compute GEMM.
+The planner keeps the dense N and K tile sizes and the warp grid, adjusting
+row coverage and stage count to fit both inputs. Wider grids can dedicate
+blocks to reduction when a shard holds at least 16 full transfers.
+
+At CP4/8, column blocks divide each row tile into disjoint sets of whole
+packets. They reduce one row tile ahead when two row tiles exceed the CU
+budget or enough waves remain to cover startup. With one tile per transfer,
+the planner can double the number of column blocks sharing the reduction
+if the new grid still avoids that startup cost.
+
+For short K loops, using two input stages can leave room for concurrent
+reductions. Each copy-engine transfer can group up to four row tiles
+to amortize startup on narrow projections.
+The first such warm-up allocates a separate transfer buffer per rank with
+`num_max_rows` BF16 rows and KV width rounded up to 64, plus readiness
+flags. This preserves captured addresses across changes of operation and
+shape. Other shapes and systems without the copy-engine extension use
+direct peer stores. Set `show_log=1` to inspect `shared_packets`, `ce_rows` and
+`sum_in_registers`.
+
+Use contiguous BF16 matrices on the current device. CP may be 1, 2, 4 or 8.
+CP1 runs dense GEMM. The global token count T must be positive and divisible
+by CP. For each local GEMM, N must be a positive multiple of 16 and K a
+positive multiple of 32. Forward uses
+`(N,K) = (D,H)` and dX uses `(N,K) = (H,D)`. Multi-rank outputs must be
+16-byte aligned. Outputs must be disjoint from inputs and all operands must
+be disjoint from the workspace. Use identical shapes, call order, CU budgets
+and tiling settings (including `DG_BF16_ADAPTIVE`) on all ranks. Different
+settings can select incompatible transfer paths or chunk sizes. Keep the CU
+budget fixed for the lifetime of the workspace and serialize calls that
+share it, including across streams. Warm each operation and shape before
+Graph capture and retain the workspace and tensors through the last replay. Call
+`ws.reset_state()` collectively outside capture before `2**31` calls.
+
+With `PPU_LIB_SHOW_PARAMS=1`, CP1 emits a single native `DenseGemm` record per call.
+CP2/4/8 emit `GemmAllGather` and `ReduceScatterGemm` records with `m=T` and `tp=CP`.
+Replay with `torchrun --standalone --nproc-per-node=<cp> tests/run_deep_gemm.py --format='<record>'`.
+Replay restores the global token count, GEMM N/K, layout, group size and CU budget, rebuilds
+the workspace and checks fresh inputs in eager mode and on Graph replay.
+Run both directions with `python tests/checkin/run_checkin.py --suite ZW-M890P-GemmKV`.
+
+Benchmark with `torchrun --standalone --nproc-per-node=2 tests/test_gemm_kv.py --benchmark`.
+Use 2, 4 or 8 ranks to compare each fused call with separate PCCL and dense
+BF16 GEMM calls at H = 2048, D = 1024 and M = 64, 256, 512, 1K, 2K, 4K,
+8K, 16K and 32K tokens per rank. The log also reports global T = M × CP.
+Pass `--caselist` to measure recorded shapes. Each sample takes the slowest rank over
+20 single-call Graph replays. Speedup is the ratio of the two median times
+over seven alternating rounds.
+
 #### Grouped GEMMs (contiguous layout)
 
 Unlike traditional grouped GEMMs in ACTLIZE, DeepGEMM groups only the M-axis, while N and K must remain fixed. This design is tailored for scenarios where experts in an MoE model share the same shape.
