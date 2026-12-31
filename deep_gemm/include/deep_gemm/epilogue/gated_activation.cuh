@@ -17,13 +17,11 @@ CUTLASS_DEVICE T compose_gated_activation(T gate, T up, const typename Op::Param
     return Op::multiply_up(Op::gate_times_sigmoid(gate, sigmoid, params), up, params);
 }
 
-// Non-SiTU epilogues run sigmoid, gate_times_sigmoid and multiply_up in separate fragment-wide passes.
 template <GatedActivation Kind, bool ApplyClamp = false, bool kHasLinearBeta = true, bool FastMath = false>
 struct GatedActivationOp;
 
 template <bool ApplyClamp, bool FastMath>
 struct GatedActivationOp<GatedActivation::SwiGLU, ApplyClamp, true, FastMath> {
-    static constexpr auto kKind = GatedActivation::SwiGLU;
     // Preserve the existing grouped FP4 epilogue's single-float parameter ABI.
     using Params = float;
 
@@ -59,7 +57,6 @@ struct GatedActivationOp<GatedActivation::SwiGLU, ApplyClamp, true, FastMath> {
 template <bool ApplyClamp, bool FastMath>
 struct GatedActivationOp<GatedActivation::SwiGLUStep, ApplyClamp, true, FastMath>
     : GatedActivationOp<GatedActivation::SwiGLU, ApplyClamp, true, FastMath> {
-    static constexpr auto kKind = GatedActivation::SwiGLUStep;
 
     template <typename T>
     CUTLASS_DEVICE static T apply(T gate, T up, float params) {
@@ -82,7 +79,6 @@ struct GatedActivationOp<GatedActivation::SwiGLUStep, ApplyClamp, true, FastMath
 
 template <bool ApplyClamp, bool kHasLinearBeta, bool FastMath>
 struct GatedActivationOp<GatedActivation::SiTU, ApplyClamp, kHasLinearBeta, FastMath> {
-    static constexpr auto kKind = GatedActivation::SiTU;
     static_assert(!ApplyClamp, "SiTU does not support activation_clamp");
     struct Params {
         float beta;
@@ -120,7 +116,6 @@ struct GatedActivationOp<GatedActivation::SiTU, ApplyClamp, kHasLinearBeta, Fast
 
 template <bool ApplyClamp, bool FastMath>
 struct GatedActivationOp<GatedActivation::SwiGLUOAI, ApplyClamp, true, FastMath> {
-    static constexpr auto kKind = GatedActivation::SwiGLUOAI;
     struct Params {
         float limit;
         float alpha;
