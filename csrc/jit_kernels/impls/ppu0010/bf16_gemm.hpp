@@ -1507,6 +1507,20 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             }
         }
         if constexpr (Variant == Bf16GemmVariant::kDefault && std::is_same_v<ElementOutput, cutlass::bfloat16_t>) {
+            // In one-row grids keep the wave count and trade 28 narrow
+            // warps for 18 wider ones. Keep the packed 16-element tail.
+            if (ppu1v5 && !limited && !from_runtime_lut && use_memory_policies &&
+                num_sms == 39 && device_runtime->get_prop()->multiProcessorCount == num_sms &&
+                bm == 128 && bn == 448 && wm == 64 && wn == 32 && nst == 3 &&
+                bk == 64 && warp_k == bk && m > 96 && m <= bm &&
+                k >= 2048 && k % bk == 0 && n % 16 == 0 &&
+                ceil_div<int64_t>(n, 432LL * num_sms) == ceil_div<int64_t>(n, bn * num_sms) &&
+                std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0) {
+                bn = 432;
+                wn = 48;
+                ns = std::min<int64_t>(num_sms, ceil_div<int64_t>(n, bn));
+                sc = deep_gemm_bf16_common::get_smem_config(nst, k, bm, bn, bk);
+            }
             const bool multi_row = nst == 3 && m > bm && wm == bm / 4 && wn == bn / 4 &&
                                    ((bm == 256 && bn == 320) ||
                                     (bm == 320 && bn == 256 && n > bn && k > m));
