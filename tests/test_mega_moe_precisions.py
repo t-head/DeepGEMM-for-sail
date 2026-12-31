@@ -53,7 +53,7 @@ CASES = (
         precision="fp8_channelwise", routing="random",
     ),
     MegaMoECase(
-        "glm53_flash", 4096, 2048, 288, 8, 4096, tokens=MODEL_TOKENS, worlds=(4,),
+        "glm53_flash", 4096, 2048, 288, 8, 4096, tokens=(32, 64, 128, *MODEL_TOKENS), worlds=(4,),
         precision="fp8_channelwise", routing="random",
     ),
     MegaMoECase(
@@ -67,7 +67,7 @@ CASES = (
         384,
         4,
         4096,
-        tokens=(64, *MODEL_TOKENS),
+        tokens=(64, 65, 66, 131, 132, *MODEL_TOKENS),
         activation="swiglu_oai",
         clamp=7.0,
         worlds=(8, 16, 32, 64),
