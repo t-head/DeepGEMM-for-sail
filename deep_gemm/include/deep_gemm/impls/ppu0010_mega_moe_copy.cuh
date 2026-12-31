@@ -218,7 +218,7 @@ __device__ __forceinline__ void copy_rank_rows(
         if constexpr (Workers > 1) {
             // A short warp range can issue all its rows before the first store.
             constexpr uint32_t kWarpRows = math::ceil_div(BlockM, Workers * (NumThreads / kBulkLanes));
-            constexpr bool kSingleWindow = kWarpRows <= pbulk_row_depth(FullStripeChunks, LoadBudget);
+            constexpr bool kSingleWindow = Workers != 2 && kWarpRows <= pbulk_row_depth(FullStripeChunks, LoadBudget);
             constexpr uint32_t kDepth = kSingleWindow ? kWarpRows : kRowDepth;
 
             // Divide the remote rows followed by the local rows into contiguous warp ranges.
@@ -334,12 +334,14 @@ __device__ void run_copy_block(
 
     static_assert(NumThreads % 32 == 0, "bulk copy requires complete warps");
 
-    // Workers share the rows of each M block and publish one ready flag each.
+    // Pairs share the first M block, then cover independent blocks to avoid
+    // rebuilding the same row map. Larger teams keep sharing the row load.
     static_assert(Workers == 1 || Workers * 16 <= BlockM);
     const uint32_t teams = num_copy / Workers;
     const uint32_t worker = blockIdx.x % Workers;
-    for (uint32_t mb = blockIdx.x / Workers; mb < total_m_blocks; mb += teams) {
-        uint4 gl = (reinterpret_cast<const uint4*>(sched.copy_grouped_layout) + 1)[mb];
+    for (uint32_t mb = blockIdx.x / Workers; mb < total_m_blocks; ) {
+        const bool solo = Workers == 2 && mb >= teams;
+        uint4 gl = reinterpret_cast<const uint4*>(sched.copy_grouped_layout + MegaMoEBlockTable::kHeaderWords)[mb];
         uint32_t m_block_in_expert = mb - gl.z;
 
         build_copy_row_map<BlockM, NumRanks, ShapeK, TopK, Workers>(
@@ -362,7 +364,8 @@ __device__ void run_copy_block(
                     local_block_dst, sched.sym_buffer.rank_idx,
                     stripe_int4s,
                     kRowVectors, stripe_col_start,
-                    kStripeVectors, threadIdx.x + worker * NumThreads, NumThreads * Workers);
+                    kStripeVectors, threadIdx.x + (solo ? 0u : worker * NumThreads),
+                    solo ? NumThreads : NumThreads * Workers);
             // Finish stripe stores before publishing readiness.
             __ppu_threadfence_uncache();
             __syncthreads();
@@ -371,8 +374,13 @@ __device__ void run_copy_block(
                 auto* ready = const_cast<uint32_t*>(sched.copy_ready_flags + mb * Workers);
                 const uint32_t tag = (generation << 3) | (ks + 1u);
                 __stbl(ready + worker, tag);
+                if (solo) __stbl(ready + (1u - worker), tag);
             }
         }
+        if constexpr (Workers == 2)
+            mb = solo ? mb + num_copy : teams + blockIdx.x;
+        else
+            mb += teams;
     }
 }
 

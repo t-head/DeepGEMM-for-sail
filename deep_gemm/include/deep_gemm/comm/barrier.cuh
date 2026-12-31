@@ -60,20 +60,25 @@ __device__ __forceinline__ void wait_copy_stripe(
     while (tix::ld_ready_flag_uncached(flags) - tagged_ready > kLastStripe - stripe) { }
 }
 
+// The CTA leader must wait for this phase before reusing the same counter.
+constexpr uint32_t kGridFinishTag = 0x80000000u;
+
+__device__ __forceinline__ uint32_t grid_arrive(
+        layout::MegaMoESignals& signals, uint32_t num_blocks, uint32_t block_idx) {
+    return tix::atomic_add_rel(&signals.grid_sync_count,
+        block_idx == 0 ? kGridFinishTag - (num_blocks - 1) : 1);
+}
+
+__device__ __forceinline__ void grid_wait(layout::MegaMoESignals& signals, uint32_t phase) {
+    while (((tix::ld_acq(&signals.grid_sync_count) ^ phase) & kGridFinishTag) == 0) {}
+}
+
 __device__ __forceinline__ void grid_sync(
         layout::MegaMoESignals& signals,
         uint32_t num_blocks, uint32_t block_idx, uint32_t thread_idx) {
-    constexpr uint32_t kFinishTag = 0x80000000u;
     __syncthreads();
-    if (thread_idx == 0) {
-        auto* counter = &signals.grid_sync_count;
-        const uint32_t old_value = tix::atomic_add_rel(
-            counter, block_idx == 0 ? kFinishTag - (num_blocks - 1) : 1);
-        uint32_t new_value;
-        do {
-            new_value = tix::ld_acq(counter);
-        } while (((new_value ^ old_value) & kFinishTag) == 0);
-    }
+    if (thread_idx == 0)
+        grid_wait(signals, grid_arrive(signals, num_blocks, block_idx));
     __syncthreads();
 }
 

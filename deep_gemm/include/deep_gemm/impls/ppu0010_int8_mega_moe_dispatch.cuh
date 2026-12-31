@@ -90,7 +90,7 @@ struct Int8FusedDispatch {
         mega_moe_common::run_copy_block<Scheduler::BLOCK_M, Scheduler::kNumRanks,
                        BlockK, Scheduler::kKTilesPerFlag, Scheduler::SHAPE_K, Threads,
                        Scheduler::kNumTopK>(
-            sched, sched.copy_grouped_layout[0], smem, generation, capacity,
+            sched, sched.copy_grouped_layout[MegaMoEBlockTable::kBlockCount], smem, generation, capacity,
             [&](uint32_t expert, bool last_stripe) {
                 // Only the last payload stripe joins per-token scale compaction.
                 if (last_stripe)

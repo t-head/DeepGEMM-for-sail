@@ -50,6 +50,11 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
 
 ### Changed
 
+- **M890P W4A4 MegaMoE** now automatically selects fused decode or two-stage
+  execution on EP8, EP16, EP32 and EP64. Set `DG_MEGAMOE_FP4_DECODE=0` before
+  graph capture to force two stages. See [decode selection](README.md#w4a4-decode-selection-on-m890p)
+  for fallback conditions and the optional EP32 routing hint.
+
 - **M890 paged FP8 DSA**: H8/H32/H64 share request-grouped scheduling when
   `indices` is supplied. H8/H32 reuse KV loads across query rows; FP32
   epilogue pipelining accelerates long-context H32/H64 tiles. Q blocks expose

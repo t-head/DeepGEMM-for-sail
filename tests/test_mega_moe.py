@@ -18,10 +18,12 @@ The legacy --benchmark CLI forwards there.
 
 import argparse
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -1130,6 +1132,159 @@ def test_mega_moe_fp4_scale_layout(case, mega_moe_group):
     case.require_world()
     _run_mega_moe(replace(case, routing="random", clamp=10.0), mega_moe_group,
                   reference_tokens=0, verbose=False)
+
+
+def _kernel_log(capfd):
+    ctypes.CDLL(None).fflush(None)
+    return capfd.readouterr().out
+
+
+@pytest.mark.parametrize("route", ["balanced", "skewed"])
+def test_fp4_mega_moe_ep32_decode_route(route, mega_moe_group, monkeypatch, capfd):
+    """Check the fused and pipelined scatter overrides with changing expert loads."""
+    model = next(c for c in CASES if c.name == "deepseek_v41_flash")
+    case = replace(model, worlds=(32,), capacity=128, tokens=(112,),
+                   routing="round_robin" if route == "balanced" else "skewed")
+    case.require_world()
+    if deep_gemm.get_num_sms() <= 32:
+        pytest.skip("EP32 decode overrides require more than 32 SMs")
+    monkeypatch.setenv("DG_MEGAMOE_SPLIT_SYNC", "0")
+    monkeypatch.setenv("DG_MEGAMOE_FP4_DECODE", "1")
+    monkeypatch.setenv("DG_MEGAMOE_DECODE_ROUTE", route)
+    monkeypatch.setenv("show_log", "1")
+    _run_mega_moe(case, mega_moe_group, edge_cases=True, verbose=False)
+
+    log = _kernel_log(capfd)
+    # BM64 distinguishes the balanced override from auto. BK128/S3 exercises L2 lookahead.
+    if route == "balanced":
+        assert re.search(r"\[ppu0015_fp4_mega_moe_decode\].*\ntile:\[64,", log)
+    else:
+        assert re.search(r"\[ppu0015_fp4_fp4_mega_moe_l2\].*\ntile:\[128,256,128\].* stages:3\b", log)
+
+
+def _capture_decode_paths(forward, tokens, monkeypatch, capfd):
+    # Use two warmups for off/on. Remaining warmups and graph capture use the default.
+    modes = iter(("0", "1"))
+    paths = {}
+
+    def trace(mode=None):
+        _kernel_log(capfd)  # Discard earlier launches and compile-only logs.
+        with monkeypatch.context() as env:
+            env.setenv("show_log", "1")
+            if mode is not None:
+                env.setenv("DG_MEGAMOE_FP4_DECODE", mode)
+            result = forward()
+        kernels = re.findall(r"\[ppu0015_fp4_(?:fp4_)?mega_moe_(decode|l1|l2)\]", _kernel_log(capfd))
+        paths[mode] = {("decode",): 1, ("l1", "l2"): 2}.get(tuple(kernels), 0)
+        return result
+
+    captured = _capture_pipeline(trace, warmup=lambda: trace(next(modes, None)))
+    # Gather before asserting so a mismatch cannot leave peers waiting in replay.
+    local = torch.tensor([deep_gemm.get_num_sms(), tokens, paths["0"], paths["1"], paths[None]], device="cuda")
+    for rank, (sms, rows, off, on, default) in enumerate(_all_gather(local).tolist()):
+        assert off == 2 and on == default and default in (1, 2), (rank, rows, off, on, default)
+        if sms in (37, 39):
+            assert default == (2 if rows in (512, 1024) else 1), (rank, rows, default)
+    return captured
+
+
+@pytest.mark.parametrize("model", [
+    next(c for c in CASES if c.name == "deepseek_v41_flash"),
+    next(c for c in CASES if c.name == "kimi_k3"),
+    MegaMoECase("short_panel", 2048, 1024, 64, 6, 1024),  # BM32 with a single M warp at EP8.
+    MegaMoECase("kimi_k32", 2048, 2048, 576, 16, 4096),
+    MegaMoECase("flash_redundant", 5120, 2304, 448, 6, 4096, clamp=10.0),
+    MegaMoECase("step", 4096, 1536, 352, 8, 1024, activation="swiglu_step", clamp=7.0),
+    MegaMoECase("mini_m3", 6144, 3072, 128, 4, 1024, activation="swiglu_oai", activation_alpha=1.702, clamp=7.0),
+    MegaMoECase("qwen4_max", 8192, 2048, 768, 10, 1024),
+], ids=lambda c: c.name)
+@torch.inference_mode()
+def test_fp4_mega_moe_decode_graph(model, mega_moe_group, monkeypatch, capfd):
+    """Exercise graph replays, including ranks crossing the one-kernel cutoff."""
+    case = replace(model, worlds=(8, 16, 32), routing="random",
+                   tokens=(1, 8, 32, 64, 112, 128, 192, 224, 256, 384, 512, 513, 1024))
+    case.require_world()
+    rng = torch.Generator(device="cuda").manual_seed(20261212 + dist.get_rank())
+    world = mega_moe_group.size()
+    local = case.experts // world
+    w1, w2, _ = _transform_weights(
+        _make_weights(local, 2 * case.intermediate, case.hidden, .5, rng),
+        _make_weights(local, case.hidden, case.intermediate, .125, rng), case.activation)
+    buffer = deep_gemm.SymmBuffer(mega_moe_group, case.experts, case.capacity, case.topk,
+                                  case.hidden, case.intermediate, mma_type=case.mma_type)
+    monkeypatch.setenv("DG_MEGAMOE_SPLIT_SYNC", "0")
+    monkeypatch.delenv("DG_MEGAMOE_DECODE_ROUTE", raising=False)
+    try:
+        # Different ranks may choose different BM or fall back to two launches.
+        mixed = (8, 32, 128, 512)[dist.get_rank() % 4]
+        for uniform in (*case.tokens, None):
+            tokens = mixed if uniform is None else uniform
+            def random_inputs():
+                return (torch.randn(tokens, case.hidden, device="cuda", dtype=torch.bfloat16, generator=rng) * .5,
+                        _make_routes(case, tokens, rng),
+                        torch.rand(tokens, case.topk, device="cuda", generator=rng).softmax(-1))
+
+            original = random_inputs()
+            x, ids, weights = (t.clone() for t in original)
+            y = torch.empty_like(x)
+            inputs = dict(original=original,
+                          invalid=(original[0], torch.full_like(ids, -1), torch.zeros_like(weights)),
+                          rank0=(original[0], torch.arange(case.topk, device="cuda").expand_as(ids), original[2]),
+                          random=random_inputs())
+            prefix = (2 * deep_gemm.get_num_sms() - 1) // (case.hidden // 256)
+            if uniform in (128, 192) and world == 32 and local > prefix:
+                # Put the next pair across the first down wave at 74/78 CTAs.
+                # Replay both sides of the 64-row cutoff and a longer queue.
+                row = torch.arange(tokens, device="cuda") + tokens * dist.get_rank()
+                for live in (192, 193, 224, 225, 705):
+                    boundary = torch.full_like(ids, -1)
+                    boundary[:, 0] = row.clamp_max(prefix).masked_fill(row >= prefix + live, -1)
+                    inputs[f"panel_{live}"] = (original[0], boundary, original[2])
+
+            def prepare(values):
+                x.copy_(values[0])
+                ids.copy_(values[1])
+                weights.copy_(values[2])
+                y.fill_(float("nan"))
+                torch.cuda.synchronize()
+                dist.barrier()
+
+            def forward():
+                _pre_dispatch(x, ids, weights, buffer)
+                deep_gemm.fp4_fp4_mega_moe(y, w1, w2, buffer, activation=case.activation,
+                                           activation_clamp=case.clamp, activation_alpha=case.activation_alpha,
+                                           fast_math=True)
+                return y
+
+            # Collect all references first. Eager calls between replays could refresh stale slots.
+            monkeypatch.setenv("DG_MEGAMOE_FP4_DECODE", "0")
+            _compile_kernels(forward)
+            expected = {}
+            for label, values in inputs.items():
+                prepare(values)
+                expected[label] = forward().clone()
+            inputs["restored"], expected["restored"] = original, expected["original"]
+
+            monkeypatch.delenv("DG_MEGAMOE_FP4_DECODE")
+            _compile_kernels(forward)
+            prepare(original)
+            if case.name == "kimi_k3" and uniform in (32, 1024, None):
+                graph, result = _capture_decode_paths(forward, tokens, monkeypatch, capfd)
+            else:
+                graph, result = _capture_pipeline(forward)
+            for label, values in inputs.items():
+                prepare(values)
+                graph.replay()
+                torch.cuda.synchronize()
+                dist.barrier()
+                bad = (result != expected[label]) | ~result.isfinite()
+                if label == "invalid":
+                    bad |= result != 0
+                count = bad.sum()
+                dist.all_reduce(count)
+                assert count.item() == 0, (tokens, label, "mismatches", count.item())
+    finally:
+        buffer.destroy()
 
 
 @pytest.mark.parametrize("linear_beta", [0.25, None], ids=["capped", "uncapped"])
