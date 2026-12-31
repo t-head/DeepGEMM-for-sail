@@ -2547,13 +2547,13 @@ def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0, d_
         return torch.randint(-4, 5, shape, dtype=torch.int32, device=device, generator=rng).bfloat16().div_(8)
 
     a, b, initial = values((m, k)), values((len(lengths), n, k)), values((m, n))
+    first = next((i for i, length in enumerate(lengths) if length), None)
     if m and k >= 2:
         # Distinguish FP32 accumulation from rounding the product to BF16 before adding C.
-        expert = next(i for i, length in enumerate(lengths) if length)
         a[0].zero_()
         a[0, :2] = a.new_tensor([1, 1 / 256])
-        b[expert, 0].zero_()
-        b[expert, 0, :2] = 1
+        b[first, 0].zero_()
+        b[first, 0, :2] = 1
         initial[0, 0] = 1 / 256
 
     ids = torch.full((m,), -1, dtype=torch.int32, device=device)
@@ -2565,6 +2565,16 @@ def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0, d_
         if check and length:
             products.append(a[rows].float() @ b[expert].float().T)
         start += round_up(length, alignment)
+    check_replay = check and compact and "separate" in modes and configs is None and not benchmark
+    reroute = check_replay and m > 0 and len(lengths) > 1
+    if reroute:
+        # Move one row of the first nonempty expert to its neighbour. Use the
+        # original NT weights for the reference, before any layout conversion.
+        if first == 0:
+            boundary, row, target = 0, lengths[0] - 1, 1
+        else:
+            boundary, row, target = first - 1, 0, first - 1
+        moved = a[row].float() @ b[target].float().T + initial[row].float()
     layout = torch.tensor(lengths, dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32) if compact else ids.cuda()
     a = a.cuda()
     b = b.transpose(1, 2).contiguous().cuda().transpose(1, 2) if transpose_b else b.cuda()
@@ -2589,6 +2599,25 @@ def _exercise_grouped_bf16(lengths, n, k, modes, *, configs=None, c_offset=0, d_
             addend = expected if mode == "alias" else initial_valid
             expected = (product + addend.float() if source is not None else product).bfloat16()
             torch.testing.assert_close(d.to(device)[valid], expected, rtol=0, atol=0)
+            if check_replay and mode == "separate":
+                ends = layout.clone()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    run()
+                if reroute:
+                    layout[boundary] += 1 if target < first else -1
+                    d.fill_(-117)
+                    graph.replay()
+                    rerouted = expected.clone()
+                    rerouted[row] = moved.bfloat16()
+                    torch.testing.assert_close(d.to(device), rerouted, rtol=0, atol=0)
+                # Truncate to a prefix, then restore the original routing.
+                for rows in (m // 2, 0, m):
+                    layout.copy_(ends.clamp_max(rows))
+                    d.fill_(-117)
+                    graph.replay()
+                    torch.testing.assert_close(d[:rows].to(device), expected[:rows], rtol=0, atol=0)
+                    assert (d[rows:] == -117).all()
         if benchmark:
             seconds = bench_kineto(run, 'gemm', suppress_kineto_output=True)
             print(f"Grouped BF16 {mode}: {seconds * 1e6:.2f} us, {2 * sum(lengths) * n * k / seconds / 1e12:.2f} TFLOPS")
@@ -2651,6 +2680,20 @@ def _check_grouped_bf16_layout(args, lengths, configs, check, nn):
     ids = torch.cat((ids.new_full((padding,), -1), ids))
     ends = counts.cumsum(0, dtype=torch.int32)
     d = torch.empty((d_rows, n), device="cuda", dtype=torch.bfloat16)
+
+    # Slice the same storage so that only the launch capacity changes.
+    if "capacities" in args:
+        assert not padding and configs is None
+        c = torch.full_like(d, 256)
+        for capacity in args["capacities"]:
+            assert m <= capacity <= min(a_rows, d_rows)
+            d.fill_(-117)
+            op(a[:capacity], packed, d[:capacity], ends, use_psum_layout=True, c=c[:capacity])
+            if check:
+                expected = ((ids.float() + 1) * k + 256).bfloat16()
+                assert (d[:m] == expected[:, None]).all()
+                assert (d[m:] == -117).all() and (c == 256).all()
+        return
 
     modes = (args.get("accumulate", "none"),) if padding or "accumulate" in args else ("none", "alias")
     layouts = (False,) if padding or n % 8 or k % 8 else (False, True)
