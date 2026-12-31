@@ -72,7 +72,7 @@ inline auto launch_channelwise_gemm_rs(const std::pair<torch::Tensor, torch::Ten
     const auto [tiles, threads, smem_size] = kernel_config.launch;
     const auto native_args = make_channelwise_gemm_args(a, b, out, m, sms);
     const Runtime::Args args{
-        {{bm, bn, bk, wm, wn, bk, kernel_config.dense_s2_opt, stages, "Normal", "Default", "ppu0015_fp8_channelwise_gemm_rs", false},
+        {{bm, bn, bk, wm, wn, bk, kernel_config.dense_s2_opt, stages, "Normal", "ppu0015_fp8_channelwise_gemm_rs", false},
          {dim3(sms), dim3(threads), smem_size},
          Runtime::Native::to_underlying_arguments_rtc(native_args, state.data_ptr()),
          "cutlass::float_e4m3_t"},
@@ -117,7 +117,7 @@ inline auto prepare_channelwise_gemm_ag_kernel(const std::pair<torch::Tensor, to
     // The native two-stage load schedule is valid for complete K tiles.
     // Select it from the pipeline contract, without a second shape policy.
     const bool dense_s2 = !protocol.quantize && stages == 2 && bk >= 128 && k % bk == 0;
-    Native::Args base{.launch_info = {bm, bn, bk, wm, wn, bk / operation.warp_k, dense_s2, stages, "Normal", "Default",
+    Native::Args base{.launch_info = {bm, bn, bk, wm, wn, bk / operation.warp_k, dense_s2, stages, "Normal",
                                       "ppu0015_fp8_channelwise_all_gather_gemm", false},
                       .launch_args = {dim3(geometry.resident_sms), dim3(geometry.warps * 32), std::get<0>(smem)},
                       .kernel_params = Native::to_underlying_arguments_rtc(native_args, state.data_ptr()),

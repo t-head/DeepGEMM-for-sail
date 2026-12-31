@@ -11,11 +11,12 @@
 #include <deep_gemm/cute_free/copy/tsm_s2r_atom.cuh>
 #include <deep_gemm/cute_free/mma/mma_atom.cuh>
 #include <deep_gemm/cute_free/epilogue/epilogue_traits.cuh>
+#include <deep_gemm/cute_free/epilogue/warp_k_reduce.cuh>
 
 namespace deep_gemm {
 namespace fp8_cute_free {
 
-template <int BLOCK_M, int BLOCK_N, bool kIsBatched, uint32_t kSwizzleGroup = 2>
+template <int BLOCK_M, int BLOCK_N, bool kIsBatched, uint32_t kSwizzleGroup = 2, bool kGroupRows = false>
 struct Fp8TileScheduler {
   uint32_t m_blocks, n_blocks, per_group_blocks, total_blocks, curr_iter = 0;
 
@@ -32,6 +33,18 @@ struct Fp8TileScheduler {
       local = idx - static_cast<uint32_t>(g) * per_group_blocks;
     } else {
       g = 0;
+      // Keep B reuse within each pair of rows and move across N for A
+      // reuse. Traverse whole columns if a group would leave a lone row.
+      if ((BLOCK_M > 16 && !kGroupRows) || m_blocks % kSwizzleGroup) {
+        if ((m_blocks & (m_blocks - 1)) == 0) {
+          m_off = static_cast<int>(idx & (m_blocks - 1)) * BLOCK_M;
+          n_off = static_cast<int>(idx >> (__ffs(m_blocks) - 1)) * BLOCK_N;
+        } else {
+          m_off = static_cast<int>(idx % m_blocks) * BLOCK_M;
+          n_off = static_cast<int>(idx / m_blocks) * BLOCK_N;
+        }
+        return;
+      }
     }
     const uint32_t swz_stride = n_blocks * kSwizzleGroup;
     const uint32_t swz_idx = local / swz_stride;
@@ -53,7 +66,7 @@ struct Fp8TileScheduler {
 template <
     int BLOCK_M, int BLOCK_N, int BLOCK_K,
     int WARP_M, int WARP_N,
-    int STAGES, int BCachePolicy, bool OverlapPrologue, bool SplitAiu, bool Promote>
+    int STAGES, int BCachePolicy, bool OverlapPrologue, bool SplitAiu, bool Promote, int WarpsK = 1, int TailPairs = 0, int StaticKTiles = 0>
 struct Fp8Mainloop {
   using Element = cutlass::float_e4m3_t;
   using MmaAtom = mma::Fp8MmaAtom;
@@ -63,13 +76,95 @@ struct Fp8Mainloop {
   using S2RB = copy::TsmS2RAtom<Element, BLOCK_N, BLOCK_K, true>;
 
   static constexpr int kWarpsM = BLOCK_M / WARP_M, kWarpsN = BLOCK_N / WARP_N;
-  static constexpr int kTotalWarps = kWarpsM * kWarpsN;
+  static constexpr int kWarpsMN = kWarpsM * kWarpsN, kTotalWarps = kWarpsMN * WarpsK;
   static constexpr int kMmasM = WARP_M / MmaAtom::kMmaM, kMmasN = WARP_N / MmaAtom::kMmaN;
   static constexpr int kSwzlW = S2RA::kSwzlW, kCoordScale = kSwzlW / 16;
-  static constexpr int kKSteps = BLOCK_K / MmaAtom::kMmaK, kKPairs = kKSteps / 2;
+  static constexpr int kKSteps = BLOCK_K / (WarpsK * MmaAtom::kMmaK), kKPairs = kKSteps / 2;
 
   static_assert(STAGES >= 2 && BLOCK_K % kSwzlW == 0, "Invalid tile/stage geometry");
-  static_assert(kKSteps >= 2 && (kKSteps % 2 == 0), "BLOCK_K / 32 must be even >= 2");
+  static_assert(BLOCK_K % (WarpsK * MmaAtom::kMmaK) == 0, "K groups must contain whole MMA steps");
+  static_assert(kKSteps >= 2 && (kKSteps % 2 == 0), "Each warp needs an even number of K steps");
+
+  // Keep adjacent MMA pairs together so local cancellation happens before warp reduction.
+  // A partial swizzle plane can only be advanced in aligned pairs.
+  static constexpr int kGroupSteps = (BLOCK_K / WarpsK) % kSwzlW == 0 ? kKSteps : 2;
+
+  // Reuse the first released A and B slots for their respective scales during drain.
+  static constexpr bool kSingleRowScales = BLOCK_M == WARP_M &&
+      BLOCK_M <= BLOCK_N && ((BLOCK_K == 64 && WARP_N == 32 && BLOCK_N >= 320) ||
+      (WARP_M > 64 && (BLOCK_K == 128 || BLOCK_K == 256) && (WARP_N == 16 || WARP_N == 32)) ||
+      (WARP_M > 32 && WARP_N == 16 && BLOCK_K == 128 && STAGES >= 3 && !TailPairs));
+  static constexpr bool kCanStageScales = WarpsK == 1 && !OverlapPrologue && SplitAiu;
+  static constexpr bool kWidePanel = kCanStageScales && BLOCK_N > 512;
+  static constexpr bool kPersistentScales = OverlapPrologue && SplitAiu && STAGES >= 3 &&
+      ((WARP_N == 64 && WARP_M >= 48 && WARP_M <= 64 && kWarpsM >= 4) ||
+       (kWarpsM == 1 && WARP_M >= 64 && WARP_N == 32) ||
+       (kWarpsM == 2 && WARP_M == 64 && WARP_N == 64) ||
+       (kWarpsMN > 4 && WARP_M == 32 && WARP_N >= 64));
+  static constexpr bool kMultiRowPanel = kCanStageScales && !kWidePanel &&
+      kWarpsM > 1 && WARP_N >= 48 && (WARP_M >= 48 || (WARP_M == 32 && WARP_N > 64));
+  // Limit live packed values to four fragments per row, two on wide panels.
+  static constexpr bool kPackRows = kPersistentScales || (kWidePanel ? WARP_N == 32 : kCanStageScales &&
+      ((kSingleRowScales && BLOCK_K >= 128 && WARP_N == 32) ||
+       (WARP_M >= 64 && WARP_N == 32 && kWarpsM >= 2) ||
+       (kMultiRowPanel && WARP_N == 64 && (WARP_M <= 64 || kKPairs == 1)) ||
+       (WARP_M == 32 && WARP_N == 64 && kWarpsM >= 4 && kWarpsN >= 2)));
+  // Traverse tall panels by column to reuse B fragments.
+  static constexpr bool kTallPanel = kCanStageScales && kWarpsM > kWarpsN &&
+      WARP_M == 32 && WARP_N == 32 && BLOCK_K >= 256 && STAGES >= 3;
+  // Peel the K drain on tall single-column grids to skip refill checks in the steady loop.
+  static constexpr bool kTallColumn = kCanStageScales && kWarpsN == 1 && kWarpsM > 8 &&
+      WARP_M == 32 && WARP_N == 32 && STAGES >= 3 && !TailPairs;
+  static constexpr bool kMultiRowScales = BCachePolicy == 1 && BLOCK_M == 128 && BLOCK_N == 128 &&
+      BLOCK_K == 256 && WARP_M == 32 && WARP_N == 32 && STAGES == 4;
+  // With 20 accumulator fragments (160 floats), keep scales in registers
+  // unless the short K step leaves room to pack a whole row without spilling.
+  static constexpr bool kStageScales = kPackRows || (kCanStageScales &&
+      (kSingleRowScales || kMultiRowScales || kWidePanel ||
+       (kMultiRowPanel && kMmasM * kMmasN < 20) ||
+       (BCachePolicy == 1 && kWarpsM >= 4 && WARP_N >= 64)));
+  static constexpr bool kTallSplit = WarpsK == 2 && WARP_N == 16 && WARP_M <= 96;
+  static constexpr bool kSmallPanel = OverlapPrologue && SplitAiu &&
+      (STAGES == 2 ? WARP_M == 32 && WARP_N == 64 :
+       (WARP_M == 32 && WARP_N == 32 && kWarpsM == 2) || (WARP_M <= 32 && kWarpsMN == 4));
+  // Large grids of square warp tiles can also peel the K drain and
+  // preload register scales, while retaining the original split AIU warps.
+  static constexpr bool kLargePanel = OverlapPrologue && SplitAiu && STAGES >= 3 &&
+      WARP_M == 32 && WARP_N == 32 && kWarpsM >= 4 && kWarpsN >= 4;
+  static constexpr bool kPersistentPanel = kSmallPanel || kLargePanel;
+  static_assert(TailPairs >= 0 && TailPairs < kKPairs && (!TailPairs || WarpsK == 1));
+  // Peel the drain for a single column of fragments. Two fragments
+  // per warp also fit on panels with at most two warp rows.
+  static constexpr bool kFragmentPanel = kCanStageScales && STAGES >= 3 && kWarpsN > 1 && kMmasN == 1 &&
+      ((BLOCK_K == 512 && kMmasM == 1) || (BLOCK_K >= 128 && BLOCK_K <= 512 && kTotalWarps >= 4 &&
+       !TailPairs && (kMmasM == 1 || (kMmasM == 2 && kWarpsM <= 2))));
+  static constexpr bool kPanelDrain = kFragmentPanel ||
+      (TailPairs && !kStageScales && (STAGES >= 3 || 2 * TailPairs != kKPairs));
+
+  static constexpr int kPrefetch = STAGES >= 4 && kPersistentScales && WARP_M >= 48 ? 2 : 1;
+  static __device__ __forceinline__ int scale_stage(int k) {
+    // Keep the prefetched slots free. The drain releases STAGES - 1 slots,
+    // so slot kPrefetch is available even when the ring wraps back to zero.
+    const int slot = math::ceil_div(k, BLOCK_K) % STAGES;
+    return kPersistentScales && slot < kPrefetch ? kPrefetch : slot;
+  }
+
+  static __device__ __forceinline__ void issue_scales(
+      Fp8DenseCuteFreeParams const& p, Element* slot_a, Element* slot_b, int m_off, int n_off) {
+    // A wide panel may have more scale entries than threads in the CTA.
+    const int t = threadIdx.x;
+    using Copy = cutlass::arch::cp_async_zfill<4, cutlass::arch::CacheOperation::Always>;
+    #pragma unroll
+    for (int row = t; row < BLOCK_M; row += 32 * kTotalWarps) {
+      const int r = m_off + row;
+      Copy(reinterpret_cast<float*>(slot_a) + row, p.ptr_scale_A + (r < p.M ? r * p.stride_sa_m : 0), r < p.M);
+    }
+    #pragma unroll
+    for (int j = t; j < BLOCK_N; j += 32 * kTotalWarps) {
+      const int col = n_off + j;
+      Copy(reinterpret_cast<float*>(slot_b) + j, p.ptr_scale_B + (col < p.N ? col * p.stride_sb_n : 0), col < p.N);
+    }
+  }
 
   struct LoopCtx {
     Fp8DenseCuteFreeParams const& p;
@@ -82,19 +177,28 @@ struct Fp8Mainloop {
       int warp_id, Element* sa, Element* sb, Element const* A_g, Element const* B_g,
       Fp8DenseCuteFreeParams const& p, int m_off, int n_off, int k_off) {
     if constexpr (SplitAiu && kTotalWarps >= 2) {
+      // On larger CTAs issue the two AIU loads from different warp pairs.
+      constexpr bool kSeparatePair = kSmallPanel || (kPersistentScales && WARP_M == 32);
+      constexpr bool kShortStep = kPersistentScales && BLOCK_K == 64 && WARP_M >= 64;
+      constexpr int kPanelWarp = (kFragmentPanel || kShortStep) ? 3 : (kSeparatePair ? 2 : 1);
+      constexpr int kBLoadWarp = kTotalWarps >= 4 ? kPanelWarp : 1;
       if (warp_id == 0) G2SA::load(sa, A_g, p.M, p.K, p.stride_a_m, m_off, k_off);
-      if (warp_id == 1) G2SB::load(sb, B_g, p.N, p.K, p.stride_b_n, n_off, k_off);
+      if (warp_id == kBLoadWarp) G2SB::load(sb, B_g, p.N, p.K, p.stride_b_n, n_off, k_off);
     } else if (warp_id == 0) {
       G2SA::load(sa, A_g, p.M, p.K, p.stride_a_m, m_off, k_off);
       G2SB::load(sb, B_g, p.N, p.K, p.stride_b_n, n_off, k_off);
     }
   }
 
-  static __device__ __forceinline__ void issue_stage0(
+  static __device__ __forceinline__ void prefetch(
       int warp_id, Element* smem_a, Element* smem_b, Element const* A_g, Element const* B_g,
       Fp8DenseCuteFreeParams const& p, int m_off, int n_off) {
-    issue_g2s(warp_id, smem_a, smem_b, A_g, B_g, p, m_off, n_off, 0);
-    cutlass::arch::cp_async_fence();
+    #pragma unroll
+    for (int t = 0; t < kPrefetch; ++t) {
+      issue_g2s(warp_id, smem_a + t * BLOCK_M * BLOCK_K, smem_b + t * BLOCK_N * BLOCK_K,
+                A_g, B_g, p, m_off, n_off, t * BLOCK_K);
+      cutlass::arch::cp_async_fence();
+    }
   }
 
   static __device__ __forceinline__ void compute_bases(
@@ -112,19 +216,32 @@ struct Fp8Mainloop {
   static __device__ __forceinline__ void issue_s2r_pair(
       int const (&base_a)[kMmasM], int const (&base_b)[kMmasN],
       uint32_t (&a_dst)[kMmasM][4], uint32_t (&b_dst)[kMmasN][4]) {
+    constexpr int step = (SrcKStep / kGroupSteps) * kGroupSteps * WarpsK + SrcKStep % kGroupSteps;
     #pragma unroll
-    for (int im = 0; im < kMmasM; ++im) S2RA::load(base_a[im], SrcKStep, a_dst[im]);
+    for (int im = 0; im < kMmasM; ++im) S2RA::load(base_a[im], step, a_dst[im]);
     #pragma unroll
-    for (int in = 0; in < kMmasN; ++in) S2RB::load(base_b[in], SrcKStep, b_dst[in]);
+    for (int in = 0; in < kMmasN; ++in) S2RB::load(base_b[in], step, b_dst[in]);
   }
 
   static __device__ __forceinline__ void mma_step(
       float (&acc)[kMmasM][kMmasN][8],
       uint32_t const (&a_f)[kMmasM][4], uint32_t const (&b_f)[kMmasN][4]) {
-    #pragma unroll
-    for (int im = 0; im < kMmasM; ++im) {
+    if constexpr (kWidePanel || kPackRows || kMultiRowPanel || kPersistentPanel || kTallPanel) {
+      // Match CUTLASS3's column-wise serpentine traversal.
       #pragma unroll
-      for (int in = 0; in < kMmasN; ++in) MmaAtom::mma(acc[im][in], a_f[im], b_f[in], acc[im][in]);
+      for (int in = 0; in < kMmasN; ++in) {
+        #pragma unroll
+        for (int row = 0; row < kMmasM; ++row) {
+          const int im = (in & 1) ? kMmasM - 1 - row : row;
+          MmaAtom::mma(acc[im][in], a_f[im], b_f[in], acc[im][in]);
+        }
+      }
+    } else {
+      #pragma unroll
+      for (int im = 0; im < kMmasM; ++im) {
+        #pragma unroll
+        for (int in = 0; in < kMmasN; ++in) MmaAtom::mma(acc[im][in], a_f[im], b_f[in], acc[im][in]);
+      }
     }
   }
 
@@ -152,14 +269,20 @@ struct Fp8Mainloop {
       float (&acc)[kMmasM][kMmasN][8],
       uint32_t (&a_buf0)[kMmasM][4], uint32_t (&b_buf0)[kMmasN][4],
       uint32_t (&a_buf1)[kMmasM][4], uint32_t (&b_buf1)[kMmasN][4]) {
-    if constexpr (KPair < kKPairs) {
+    constexpr int pairs = kIsLastK && TailPairs ? TailPairs : kKPairs;
+    if constexpr (KPair < pairs) {
       load_next_fragments<2 * KPair>(ctx, next_stage, base_a, base_b, a_buf1, b_buf1);
       mma_step(acc, a_buf0, b_buf0);
 
       if constexpr (KPair == kKPairs - 1 && !kIsLastK) {
         if constexpr (STAGES != 2) cutlass::arch::cp_async_wait<STAGES - 2>();
         __syncthreads();
-        if (do_g2s) issue_g2s(ctx.warp_id, cur_a, cur_b, ctx.A_g, ctx.B_g, ctx.p, ctx.m_off, ctx.n_off, k_off_next);
+        if (do_g2s) {
+          issue_g2s(ctx.warp_id, cur_a, cur_b, ctx.A_g, ctx.B_g, ctx.p, ctx.m_off, ctx.n_off, k_off_next);
+        } else if constexpr (kStageScales) {
+          if (cur_b == ctx.smem_b + scale_stage(ctx.p.K) * BLOCK_N * BLOCK_K)
+            issue_scales(ctx.p, cur_a, cur_b, ctx.m_off, ctx.n_off);
+        }
         cutlass::arch::cp_async_fence();
         if constexpr (STAGES == 2) {
           cutlass::arch::cp_async_wait<1>();
@@ -167,7 +290,7 @@ struct Fp8Mainloop {
         }
       }
 
-      if constexpr (!(KPair == kKPairs - 1 && kIsLastK)) {
+      if constexpr (!(KPair == pairs - 1 && kIsLastK)) {
         load_next_fragments<2 * KPair + 1>(ctx, next_stage, base_a, base_b, a_buf0, b_buf0);
       }
       mma_step(acc, a_buf1, b_buf1);
@@ -186,23 +309,48 @@ struct Fp8Mainloop {
       int warp_id, int warp_row, int warp_col,
       Element const* A_g, Element const* B_g, int m_off, int n_off,
       float (&acc)[kMmasM][kMmasN][8], AfterPrologueFn const& after_prologue = NoHook{}) {
-    const int n_kt = math::ceil_div(p.K, BLOCK_K);
-    int kt_load = OverlapPrologue ? 1 : 0;
+    constexpr bool kTwoWarpPanel = kCanStageScales && STAGES >= 3 && BLOCK_K == 128 &&
+        kTotalWarps == 2 && kWarpsN == 2 && kMmasM == 1 && kMmasN == 1;
+    // Keep the drain in the K loop for persistent scale panels that
+    // fit twice per CU. Unrolling the drain extends register lifetimes.
+    constexpr bool kPeelDrain = kPanelDrain || kTallColumn || (kPersistentPanel && STAGES >= 3) || kTwoWarpPanel ||
+        (kPersistentScales && STAGES * (BLOCK_M + BLOCK_N) * BLOCK_K > 128 * 1024);
+    // The host clamps the stage count to ceil(K / BK), with a minimum of two.
+    // Keep the guarded prologue on single-row or single-column warp
+    // fragments. Unconditional loads can increase register pressure there.
+    constexpr bool kFullRing = kPeelDrain ||
+        (STAGES >= 3 && (OverlapPrologue || (kMmasM > 1 && kMmasN > 1)));
+    const int n_kt = StaticKTiles ? StaticKTiles : math::ceil_div(p.K, BLOCK_K);
+    int kt_load = OverlapPrologue ? kPrefetch : 0;
     #pragma unroll
-    for (int s = OverlapPrologue ? 1 : 0; s < STAGES && kt_load < n_kt; ++s) {
+    for (int s = OverlapPrologue ? kPrefetch : 0; s < STAGES && (kFullRing || kt_load < n_kt); ++s) {
       issue_g2s(warp_id, smem_a + s * BLOCK_M * BLOCK_K, smem_b + s * BLOCK_N * BLOCK_K,
                 A_g, B_g, p, m_off, n_off, kt_load * BLOCK_K);
       cutlass::arch::cp_async_fence();
       ++kt_load;
     }
+    // A single K tile has no drain iteration. Its second slot is already free.
+    if constexpr (kStageScales && STAGES == 2) {
+      if (n_kt == 1) {
+        issue_scales(p, smem_a + BLOCK_M * BLOCK_K, smem_b + BLOCK_N * BLOCK_K, m_off, n_off);
+        cutlass::arch::cp_async_fence();
+      }
+    }
+    // With two stages, one empty commit keeps wait_group 1 valid for a single K tile.
+    constexpr bool kPad = !OverlapPrologue && SplitAiu && STAGES == 2 && kTotalWarps == 2;
+    if constexpr (kPad) {
+      if (kt_load < STAGES) cutlass::arch::cp_async_fence();
+    }
     after_prologue();
-    if (kt_load >= STAGES) cutlass::arch::cp_async_wait<STAGES - 1>();
+    if (kFullRing || kPad || kt_load >= STAGES) cutlass::arch::cp_async_wait<STAGES - 1>();
     else cutlass::arch::cp_async_wait<0>();
     __syncthreads();
 
+    const int k_origin = WarpsK == 1 ? 0 : (warp_id / kWarpsMN) * kGroupSteps * MmaAtom::kMmaK;
     const LoopCtx ctx{
         p, smem_a, smem_b, A_g, B_g, warp_id, m_off, n_off,
-        warp_row * WARP_M * kCoordScale, warp_col * WARP_N * kCoordScale};
+        warp_row * WARP_M * kCoordScale + S2RA::k_offset(k_origin),
+        warp_col * WARP_N * kCoordScale + S2RB::k_offset(k_origin)};
 
     int read_stage = 0, base_a[kMmasM], base_b[kMmasN];
     uint32_t a_reg[2][kMmasM][4], b_reg[2][kMmasN][4];
@@ -226,8 +374,7 @@ struct Fp8Mainloop {
       }
     };
 
-    for (int ki = 0; ki < n_kt - 1; ++ki) {
-      const bool do_g2s = (kt_load < n_kt);
+    auto step = [&](int ki, bool do_g2s) {
       const int next_stage = (read_stage + 1 >= STAGES) ? 0 : (read_stage + 1);
       Element* cur_a = smem_a + read_stage * BLOCK_M * BLOCK_K;
       Element* cur_b = smem_b + read_stage * BLOCK_N * BLOCK_K;
@@ -237,8 +384,31 @@ struct Fp8Mainloop {
       if constexpr (Promote) {
         if ((ki + 1) % (512 / BLOCK_K) == 0) accumulate(false);
       }
-      if (do_g2s) ++kt_load;
       read_stage = next_stage;
+    };
+    const int steady = kPeelDrain ? n_kt - STAGES : n_kt - 1;
+    int ki = 0;
+    // Keep the first step in the loop on two-stage wide panels. Peeling it
+    // extends live ranges enough to spill the largest accumulator fragments.
+    if constexpr (kTallSplit || (kPersistentPanel && WARP_M >= 32) ||
+                  kMultiRowPanel || (kStageScales && !(kWidePanel && STAGES == 2))) {
+      // Expose the zero accumulator to the first MMA without peeling into the scale drain.
+      if (steady > 0 && kt_load < n_kt) {
+        step(0, true);
+        ++kt_load;
+        ++ki;
+      }
+    }
+    for (; ki < steady; ++ki) {
+      const bool do_g2s = kPeelDrain || kt_load < n_kt;
+      step(ki, do_g2s);
+      if (do_g2s) ++kt_load;
+    }
+
+    if constexpr (kPeelDrain) {
+      // Limit live fragments during the drain on persistent wide K tiles.
+      #pragma unroll (OverlapPrologue && BLOCK_K >= 128 ? 1 : 2)
+      for (int i = 0; i < STAGES - 1; ++i) step(steady + i, false);
     }
 
     // Final K iteration: skip further G2S, waits, and next-stage fragment preloads.
@@ -260,20 +430,26 @@ template <
     int BLOCK_M, int BLOCK_N, int BLOCK_K,
     int WARP_M, int WARP_N,
     int STAGES, int BCachePolicy,
-    bool NonPersistent, bool IsAlignedN, bool kIsBatched, bool Promote = false>
+    bool NonPersistent, bool IsAlignedN, bool kIsBatched, bool Promote = false, int WarpsK = 1, int TailPairs = 0, int StaticKTiles = 0>
 struct Fp8DenseCuteFreeKernel {
   using Element = cutlass::float_e4m3_t;
   using EpilogueTraits = epilogue::EpilogueElementTraits<cutlass::bfloat16_t>;
   using ML = Fp8Mainloop<
       BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N,
-      STAGES, BCachePolicy, !NonPersistent, !kIsBatched, Promote>;
-  using Scheduler = Fp8TileScheduler<BLOCK_M, BLOCK_N, kIsBatched, 2>;
+      STAGES, BCachePolicy, !NonPersistent, !kIsBatched, Promote, WarpsK, TailPairs, StaticKTiles>;
+  using Scheduler = Fp8TileScheduler<BLOCK_M, BLOCK_N, kIsBatched, 2, ML::kLargePanel>;
 
   static constexpr int kWarpsN = ML::kWarpsN;
-  static constexpr int kWarpsMN = ML::kWarpsM * kWarpsN;
+  static constexpr int kWarpsMN = ML::kWarpsMN;
   static constexpr int kMmasM = ML::kMmasM, kMmasN = ML::kMmasN;
-  static constexpr int MaxThreadsPerBlock = kWarpsMN * 32;
+  // Keep the packed path on wide single-pass tiles where most warps are full.
+  static constexpr bool kFragmentStore = !IsAlignedN &&
+      (ML::kPersistentScales || (ML::kPersistentPanel && STAGES == 2) ||
+       (ML::kMultiRowPanel && (!ML::kPackRows || kWarpsN <= 2)));
+  static constexpr int MaxThreadsPerBlock = ML::kTotalWarps * 32;
   static constexpr int SharedStorageSize = STAGES * (BLOCK_M + BLOCK_N) * BLOCK_K;
+  static_assert(WarpsK == 1 || (NonPersistent && !kIsBatched && !Promote && !ML::kStageScales),
+                "WarpOnK requires a drained dense CTA with register scales");
 
   template <bool kFastAligned>
   static __device__ __forceinline__ void store_pair(
@@ -292,10 +468,22 @@ struct Fp8DenseCuteFreeKernel {
     }
   }
 
-  // Preload per-token/per-channel scales after prologue AIU issue to hide scale latency
-  // inside the prologue wait when per-warp scale register footprint is small.
-  static constexpr bool kPreloadScales = NonPersistent && (2 * kMmasM + kMmasN <= 6);
-  struct ScaleCache { float sa_lo[kMmasM], sa_hi[kMmasM], sb[kMmasN]; };
+  // Limit the nine-scale preload on 32x80 warp tiles to CTAs with at most 16 warps.
+  static constexpr bool kPreloadWideScales =
+      !kIsBatched && kMmasM == 2 &&
+      ((BLOCK_K == 128 && (kMmasN == 4 || (kMmasN == 5 && kWarpsMN <= 16))) ||
+       (BLOCK_K == 64 && BLOCK_M == 128 && BLOCK_N == 128 && kMmasN == 4));
+  // Up to nine scale registers fit on 48x16 and 64x16 warps at
+  // 30 warps per CTA. Issue the loads before the initial AIU wait.
+  static constexpr bool kPreloadTallScales =
+      !kIsBatched && BLOCK_K == 128 && WARP_N == 16 &&
+      (WARP_M == 48 || WARP_M == 64) && kWarpsMN <= 30;
+  static constexpr bool kPreloadScales =
+      NonPersistent && !ML::kStageScales && (2 * kMmasM + kMmasN <= 6 || kPreloadWideScales || kPreloadTallScales || ML::kTallSplit);
+  struct ScaleCache {
+    float sa_lo[kMmasM], sa_hi[kMmasM], sb[kMmasN];
+    float const* panel_b;
+  };
 
   __device__ __forceinline__ void load_scales(
       Fp8DenseCuteFreeParams const& p, int g_idx, int m_off, int n_off,
@@ -327,24 +515,76 @@ struct Fp8DenseCuteFreeKernel {
       int r_start, int n_warp, int lane, bool d_aligned_4b,
       ScaleCache const& sc, float const (&acc)[kMmasM][kMmasN][8]) const {
     const int t0 = lane & 3;
+    // Pack both lane rows of each 16-row fragment before the M-tail checks.
+    // The shared scale panel is zero-filled for rows outside M.
+    // A partial warp can still store complete 16-column fragments below.
+    if (kFastAligned && ML::kPackRows && (!kFragmentStore || p.N - n_warp >= WARP_N)) {
+      #pragma unroll
+      for (int im = 0; im < kMmasM; ++im) {
+        uint32_t packed[2][2 * kMmasN];
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const float sa = h ? sc.sa_hi[im] : sc.sa_lo[im];
+          #pragma unroll
+          for (int j = 0; j < 2 * kMmasN; ++j) {
+            const float* sb = sc.panel_b + 2 * t0 + 8 * j;
+            const float* a = &acc[im][j / 2][h * 2 + (j % 2) * 4];
+            packed[h][j] = EpilogueTraits::cvt_pack(a[1] * sa * sb[1], a[0] * sa * sb[0]);
+          }
+        }
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int r = r_start + im * 16 + h * 8;
+          if (r < p.M) {
+            auto* dst = D_g + static_cast<int64_t>(r) * p.stride_d_m + n_warp + 2 * t0;
+            #pragma unroll
+            for (int j = 0; j < 2 * kMmasN; ++j)
+              *reinterpret_cast<uint32_t*>(dst + 8 * j) = packed[h][j];
+          }
+        }
+      }
+      return;
+    }
+
     #pragma unroll
     for (int in = 0; in < kMmasN; ++in) {
       const int n_base = n_warp + in * 16;
-      const float sb_lane = sc.sb[in];
-      const float sb0 = __shfl_sync(0xFFFFFFFFu, sb_lane, 2 * t0);
-      const float sb1 = __shfl_sync(0xFFFFFFFFu, sb_lane, 2 * t0 + 1);
-      const float sb2 = __shfl_sync(0xFFFFFFFFu, sb_lane, 2 * t0 + 8);
-      const float sb3 = __shfl_sync(0xFFFFFFFFu, sb_lane, 2 * t0 + 9);
+      if constexpr (kFastAligned && kFragmentStore) {
+        if (n_base >= p.N) continue;
+      }
+      auto scale_b = [&](int j) {
+        if constexpr (WarpsK > 1) return 1.0f;
+        else if constexpr (ML::kStageScales) return sc.panel_b[in * 16 + j];
+        else return __shfl_sync(0xFFFFFFFFu, sc.sb[in], j);
+      };
+      const float sb0 = scale_b(2 * t0), sb1 = scale_b(2 * t0 + 1);
+      const float sb2 = scale_b(2 * t0 + 8), sb3 = scale_b(2 * t0 + 9);
 
       const int c0 = n_base + 2 * t0, c2 = c0 + 8;
       const bool c0_vec = kFastAligned || (d_aligned_4b && (IsAlignedN || (c0 + 1 < p.N)));
       const bool c2_vec = kFastAligned || (d_aligned_4b && (IsAlignedN || (c2 + 1 < p.N)));
 
+      const int64_t first_row = static_cast<int64_t>(r_start) * p.stride_d_m + c0;
       auto store_row = [&](int r, float s, float a0, float a1, float a2, float a3) {
-        if (r < p.M) {
+        if constexpr (kFastAligned && (ML::kStageScales || ML::kPersistentPanel ||
+                                       (ML::kFragmentPanel && kMmasM == 2))) {
+          const uint32_t lo = EpilogueTraits::cvt_pack(a1 * s * sb1, a0 * s * sb0);
+          const uint32_t hi = EpilogueTraits::cvt_pack(a3 * s * sb3, a2 * s * sb2);
+          if (r < p.M && (!ML::kWidePanel || IsAlignedN || c0 < p.N)) {
+            auto* dst = D_g + first_row + static_cast<int64_t>(r - r_start) * p.stride_d_m;
+            *reinterpret_cast<uint32_t*>(dst) = lo;
+            if (!ML::kWidePanel || IsAlignedN || c2 < p.N) *reinterpret_cast<uint32_t*>(dst + 8) = hi;
+          }
+        } else if (r < p.M) {
           uint16_t* dst = reinterpret_cast<uint16_t*>(D_g + static_cast<int64_t>(r) * p.stride_d_m);
-          store_pair<kFastAligned>(dst, c0, p.N, c0_vec, a0 * s * sb0, a1 * s * sb1);
-          store_pair<kFastAligned>(dst, c2, p.N, c2_vec, a2 * s * sb2, a3 * s * sb3);
+          if constexpr (WarpsK == 1) {
+            a0 = a0 * s * sb0;
+            a1 = a1 * s * sb1;
+            a2 = a2 * s * sb2;
+            a3 = a3 * s * sb3;
+          }
+          store_pair<kFastAligned>(dst, c0, p.N, c0_vec, a0, a1);
+          store_pair<kFastAligned>(dst, c2, p.N, c2_vec, a2, a3);
         }
       };
       #pragma unroll
@@ -365,7 +605,32 @@ struct Fp8DenseCuteFreeKernel {
     const int r_start = m_off + warp_row * WARP_M + (lane >> 2);
     const int n_warp  = n_off + warp_col * WARP_N;
     const bool d_aligned_4b = ((reinterpret_cast<uintptr_t>(D_g) & 3u) == 0u) && ((p.stride_d_m & 1) == 0);
-    if constexpr (IsAlignedN) {
+    // Both column offsets are even. For an even N each pair is wholly in or out of bounds.
+    if constexpr (ML::kWidePanel && !ML::kPackRows && !IsAlignedN) {
+      if (d_aligned_4b && p.N % 2 == 0) {
+        store_epilogue_impl<true>(p, D_g, r_start, n_warp, lane, true, sc, acc);
+        return;
+      }
+    }
+    // A partial warp may still consist of complete 16-column MMA fragments.
+    if constexpr (kFragmentStore) {
+      if (d_aligned_4b && p.N % 16 == 0) {
+        store_epilogue_impl<true>(p, D_g, r_start, n_warp, lane, true, sc, acc);
+        return;
+      }
+    }
+    // In a warp-aligned tail tile every warp owns either a full vector span or no columns.
+    if constexpr (!IsAlignedN && (ML::kStageScales || ML::kPanelDrain || ML::kPersistentPanel)) {
+      if (d_aligned_4b && p.N % WARP_N == 0) {
+        if (n_warp < p.N) store_epilogue_impl<true>(p, D_g, r_start, n_warp, lane, true, sc, acc);
+        return;
+      }
+    }
+    // In a partial N tile, complete 32- or 64-column warps can skip per-column checks.
+    // Keep the original stores for 80-column warps, which regressed on single-wave grids.
+    constexpr bool kCheckFullWarp = ML::kPersistentPanel ||
+        (NonPersistent && !kIsBatched && BLOCK_K == 128 && (WARP_N == 32 || WARP_N == 64));
+    if (IsAlignedN || (kCheckFullWarp && p.N - n_warp >= WARP_N)) {
       if (d_aligned_4b) { store_epilogue_impl<true>(p, D_g, r_start, n_warp, lane, true, sc, acc); return; }
     }
     store_epilogue_impl<false>(p, D_g, r_start, n_warp, lane, d_aligned_4b, sc, acc);
@@ -379,21 +644,36 @@ struct Fp8DenseCuteFreeKernel {
 
     const int warp_id = __shfl_sync(0xFFFFFFFFu, threadIdx.x >> 5, 0);
     const int lane = threadIdx.x & 31;
-    const int warp_row = warp_id / kWarpsN, warp_col = warp_id % kWarpsN;
+    const int warp_mn = WarpsK == 1 ? warp_id : warp_id % kWarpsMN;
+    const int warp_row = warp_mn / kWarpsN, warp_col = warp_mn % kWarpsN;
 
     auto ptr_a = [&](int g) { return base_A + (kIsBatched ? static_cast<int64_t>(g) * p.stride_a_g : 0); };
     auto ptr_b = [&](int g) { return base_B + (kIsBatched ? static_cast<int64_t>(g) * p.stride_b_g : 0); };
 
+    auto read_scales = [&](ScaleCache& sc) {
+      const int stage = ML::scale_stage(p.K);
+      const float* row_scales = reinterpret_cast<const float*>(smem_a + stage * BLOCK_M * BLOCK_K) + warp_row * WARP_M;
+      #pragma unroll
+      for (int im = 0; im < kMmasM; ++im) {
+        sc.sa_lo[im] = row_scales[im * 16 + (lane >> 2)];
+        sc.sa_hi[im] = row_scales[im * 16 + (lane >> 2) + 8];
+      }
+      sc.panel_b = reinterpret_cast<const float*>(smem_b + stage * BLOCK_N * BLOCK_K) + warp_col * WARP_N;
+    };
+
     if constexpr (NonPersistent) {
       int g_idx = 0, m_off = 0, n_off = 0;
       bool valid = false;
-      if (p.M <= BLOCK_M) {
+      if constexpr (!kIsBatched) {
+        // The dense selector guarantees one M tile per nonpersistent grid.
+        n_off = static_cast<int>(blockIdx.x) * BLOCK_N;
+        valid = n_off < p.N;
+      } else if (p.M <= BLOCK_M) {
         const int n_blocks = math::ceil_div(p.N, BLOCK_N);
-        const int total_tiles = kIsBatched ? (p.G * n_blocks) : n_blocks;
         const int bid = static_cast<int>(blockIdx.x);
-        if ((valid = (bid < total_tiles))) {
-          if constexpr (kIsBatched) { g_idx = bid / n_blocks; n_off = (bid - g_idx * n_blocks) * BLOCK_N; }
-          else { n_off = bid * BLOCK_N; }
+        if ((valid = (bid < p.G * n_blocks))) {
+          g_idx = bid / n_blocks;
+          n_off = (bid - g_idx * n_blocks) * BLOCK_N;
         }
       } else {
         Scheduler scheduler(p);
@@ -405,9 +685,33 @@ struct Fp8DenseCuteFreeKernel {
           if constexpr (kPreloadScales) load_scales(p, g_idx, m_off, n_off, warp_row, warp_col, lane, sc);
         };
         float acc[kMmasM][kMmasN][8] = {};
-        ML::template run<false>(p, smem_a, smem_b, warp_id, warp_row, warp_col,
-                                ptr_a(g_idx), ptr_b(g_idx), m_off, n_off, acc, preload);
-        if constexpr (!kPreloadScales) load_scales(p, g_idx, m_off, n_off, warp_row, warp_col, lane, sc);
+        // Drain all A/B loads before reusing the ring for inter-warp partials.
+        ML::template run<ML::kStageScales || (WarpsK > 1)>(
+            p, smem_a, smem_b, warp_id, warp_row, warp_col, ptr_a(g_idx), ptr_b(g_idx), m_off, n_off, acc, preload);
+        if constexpr (ML::kStageScales) {
+          read_scales(sc);
+        } else if constexpr (!kPreloadScales) {
+          load_scales(p, g_idx, m_off, n_off, warp_row, warp_col, lane, sc);
+        }
+        if constexpr (WarpsK > 1) {
+          // CUTLASS3 dequantizes each partial before the ordered FP32 sum.
+          #pragma unroll
+          for (int im = 0; im < kMmasM; ++im) {
+            #pragma unroll
+            for (int in = 0; in < kMmasN; ++in) {
+              #pragma unroll
+              for (int i = 0; i < 8; ++i) {
+                const float sa = (i & 2) ? sc.sa_hi[im] : sc.sa_lo[im];
+                const int col = 2 * (lane & 3) + (i & 1) + (i / 4) * 8;
+                acc[im][in][i] = acc[im][in][i] * sa * __shfl_sync(0xFFFFFFFFu, sc.sb[in], col);
+              }
+            }
+          }
+          const int warp_k = warp_id / kWarpsMN;
+          using Reduce = epilogue::WarpKReduce<WarpsK, kWarpsMN, kMmasM, kMmasN, 8, SharedStorageSize / sizeof(float)>;
+          Reduce::run(acc, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
+          if (warp_k != 0) return;
+        }
         store_epilogue(p, g_idx, m_off, n_off, warp_row, warp_col, lane, sc, acc);
       }
       return;
@@ -416,17 +720,27 @@ struct Fp8DenseCuteFreeKernel {
     Scheduler scheduler(p);
     int g_cur = 0, m_cur = 0, n_cur = 0;
     bool valid = scheduler.fetch_next(g_cur, m_cur, n_cur);
-    if (valid) ML::issue_stage0(warp_id, smem_a, smem_b, ptr_a(g_cur), ptr_b(g_cur), p, m_cur, n_cur);
+    if (valid) ML::prefetch(warp_id, smem_a, smem_b, ptr_a(g_cur), ptr_b(g_cur), p, m_cur, n_cur);
     while (valid) {
       float acc[kMmasM][kMmasN][8] = {};
-      ML::run(p, smem_a, smem_b, warp_id, warp_row, warp_col,
-              ptr_a(g_cur), ptr_b(g_cur), m_cur, n_cur, acc);
+      ScaleCache sc;
+      auto preload = [&]() {
+        if constexpr (ML::kPersistentPanel)
+          load_scales(p, g_cur, m_cur, n_cur, warp_row, warp_col, lane, sc);
+      };
+      ML::template run<true>(p, smem_a, smem_b, warp_id, warp_row, warp_col,
+                             ptr_a(g_cur), ptr_b(g_cur), m_cur, n_cur, acc, preload);
       int g_nxt = 0, m_nxt = 0, n_nxt = 0;
       valid = scheduler.fetch_next(g_nxt, m_nxt, n_nxt);
-      if (valid) ML::issue_stage0(warp_id, smem_a, smem_b, ptr_a(g_nxt), ptr_b(g_nxt), p, m_nxt, n_nxt);
-      ScaleCache sc;
-      load_scales(p, g_cur, m_cur, n_cur, warp_row, warp_col, lane, sc);
+      if (valid) ML::prefetch(warp_id, smem_a, smem_b, ptr_a(g_nxt), ptr_b(g_nxt), p, m_nxt, n_nxt);
+      if constexpr (ML::kPersistentScales) read_scales(sc);
+      else if constexpr (!ML::kPersistentPanel)
+        load_scales(p, g_cur, m_cur, n_cur, warp_row, warp_col, lane, sc);
       store_epilogue(p, g_cur, m_cur, n_cur, warp_row, warp_col, lane, sc, acc);
+      if constexpr (ML::kPersistentScales) {
+        // All warps must finish reading SB before the next prologue fills the rest of the ring.
+        if (valid) __syncthreads();
+      }
       g_cur = g_nxt; m_cur = m_nxt; n_cur = n_nxt;
     }
   }

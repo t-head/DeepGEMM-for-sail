@@ -75,7 +75,7 @@ public:
         int warp_k;           // WARP_K tile size for K-dim split (= block_k / WarpOnK). Used in WarpShape as Int<WARP_K>.
         bool dense_s2_opt;
         int num_stages;
-        std::string gemm_type, kernel_strategy, kernel_name;
+        std::string gemm_type, kernel_name;
         bool enable_sbo_overlap;
     };
 
@@ -109,6 +109,11 @@ public:
         LaunchArgs launch_args;
         GemmKernelParams kernel_params;
         std::string type_info;
+        bool prefetch_next = false;
+        bool vector_store = false;
+        int group_m_tiles = 0;
+        bool scalar_store = false;
+        int tail_factor = 0;  // 2/4 split the last wave along M, 0 keeps full tiles.
     };
 
     static GemmKernelParams to_underlying_arguments_rtc(GemmArguments args, void* workspace) {
@@ -132,26 +137,44 @@ public:
     }
 
     static bool needs_fp8_promotion(const Args& args) {
-        return dense_fp8_promotion_enabled() && args.type_info == "cutlass::float_e4m3_t" &&
-               fp8_dense_needs_promotion(cute::get<2>(args.kernel_params.problem_shape));
+        return args.type_info == "cutlass::float_e4m3_t" &&
+               use_dense_fp8_promotion(cute::get<2>(args.kernel_params.problem_shape));
     }
 
-    // Keep this key in sync with the arguments formatted by generate_impl below.
-    // N affects tile alignment; K selects long-dot FP8 promotion. The tail
-    // strategy captures any M-dependent specialization without keying on M.
+    static bool full_panel_store(const Args& args) {
+        const auto& info = args.launch_info;
+        const auto& shape = args.kernel_params.problem_shape;
+        const int m = cute::get<0>(shape), n = cute::get<1>(shape), k = cute::get<2>(shape);
+        const int sms = args.kernel_params.hw_info.cu_count;
+        if (!args.vector_store || info.block_k != deep_gemm_adaptive::BASE_BLOCK_K ||
+            info.warp_n != 32 || !fp8_short_panels(m, n, k, sms) ||
+            m % info.block_m || n % info.block_n)
+            return false;
+        const int occ = fp8_panel_occupancy(info.block_m, info.block_n, info.block_k,
+                                            info.warp_m, info.warp_n, args.launch_args.smem_size);
+        return int64_t(m / info.block_m) * (n / info.block_n) <= int64_t(kShortPanelWaves) * sms * occ;
+    }
+
+    // Key shape-dependent specializations without adding the full runtime shape.
     static auto compile_key(const Args& args) {
         const auto& info = args.launch_info;
         const bool is_aligned_n = cute::get<1>(args.kernel_params.problem_shape) % info.block_n == 0;
         return std::make_tuple(args.type_info, info.block_m, info.block_n, info.block_k,
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, info.kernel_name, needs_fp8_promotion(args),
-                               info.kernel_strategy);
+                               args.tail_factor, args.prefetch_next, args.vector_store, args.group_m_tiles,
+                               full_panel_store(args), args.scalar_store);
     }
 
     struct Components {
         static constexpr const char* extra_header = "";
         static constexpr const char* epilogue = "CollectiveEpilogue";
         static constexpr const char* mainloop = "CollectiveMainloop";
+    };
+
+    struct ScalarComponents : Components {
+        static constexpr const char* extra_header = "#include <deep_gemm/epilogue/bf16_scalar.cuh>\n";
+        static constexpr const char* epilogue = "Bf16ScalarEpilogueNoTsm<CollectiveEpilogue>";
     };
 
     // Native defaults; communication policies are supplied by derived runtimes.
@@ -258,16 +281,16 @@ using CollectiveEpilogue = cutlass::epilogue::collective::DefaultEpilogueNoTsm<
     IsAlignedN>;
 static_assert(sizeof(typename CollectiveEpilogue::Params) == {25}, "Dense A8W8 epilogue ABI differs from host");
 
-using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N>;
+using TileScheduler = DenseGemmScheduler<BLOCK_M, BLOCK_N{27}>;
 using GemmKernel = {17}<{18}
     Shape<int,int,int,int>,
     {23},
     {24},
-    TileScheduler>;
+    TileScheduler{26}>;
 
 // scale-A/B cp.async addresses: each stream keeps a 64-bit global address and a
 // 32-bit shared address, for 2 * 3 = 6 VREGs; A/B use the AIU load path.
-constexpr int kVregOverhead = 6;
+constexpr int kVregOverhead = {28};
 using GemmOcc = GemmOccModel<BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, GemmKernel::SharedStorageSize,
                             cute::sizeof_bits_v<ElementA>, cute::sizeof_bits_v<ElementB>,
                             cute::sizeof_bits_v<ElementCompute>,
@@ -291,7 +314,10 @@ __global__ void {10}(
                            args.launch_info.kernel_name, hw.tsm_per_cu, hw.max_threads_per_cta, hw.max_warps_per_cu,
                            hw.total_vreg_per_cu, source.header, source.declarations, source.kernel,
                            source.kernel_arguments, source.dispatch, source.dispatch_arguments, source.min_blocks,
-                           Kernel::extra_header, Kernel::mainloop, Kernel::epilogue, sizeof(EpilogueArgs));
+                           Kernel::extra_header, Kernel::mainloop, Kernel::epilogue, sizeof(EpilogueArgs),
+                           full_panel_store(args) ? ", true, true, true" :
+                           args.vector_store ? ", true, true" : args.prefetch_next ? ", true" : "",
+                           args.group_m_tiles ? fmt::format(", {}", args.group_m_tiles) : "", kChannelScaleRegs);
     }
 
     template <class Kernel = Components>
@@ -302,12 +328,10 @@ __global__ void {10}(
             if (needs_fp8_promotion(args)) {
                 source.header = "deep_gemm/impls/ppu0015_fp8_channelwise_mainloop.cuh";
                 source.dispatch = "cutlass::gemm::Fp8ChannelwiseMainloop";
-            } else if (args.launch_info.kernel_strategy == "PrefetchTail4")
-                source.kernel = "cutlass::gemm::kernel::DenseTailKernel4";
-            else if (args.launch_info.kernel_strategy == "PrefetchTail2")
-                source.kernel = "cutlass::gemm::kernel::DenseTailKernel2";
-            else if (args.launch_info.kernel_strategy == "PrefetchTail1")
-                source.kernel = "cutlass::gemm::kernel::DenseTailKernel1";
+            } else if (args.tail_factor) {
+                source.kernel = fmt::format("cutlass::gemm::kernel::DenseTailKernel{}", args.tail_factor);
+            }
+            if (args.scalar_store) return generate_base_impl<ScalarComponents>(args, source);
         }
         return generate_base_impl<Kernel>(args, source);
     }
@@ -728,12 +752,10 @@ using INT8GemmCutlass3Runtime = INT8GemmCutlass3RuntimeT<false>;
 using INT8BatchGemmCutlass3Runtime = INT8GemmCutlass3RuntimeT<true>;
 
 // 8-element public boundary ConfigTuple (matches Python/vLLM stable contract).
-using ConfigTuple = std::tuple<int, int, int, int, int, int, int, std::tuple<int, int, int>>;
-// 10-element internal working config: adds warp_k and dense_s2_opt (never exposed via pybind).
-using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool, std::tuple<int, int, int>>;
+using ConfigTuple = deep_gemm_int8::DenseTile;
 
 static WorkConfigTuple a8w8_config(const torch::Tensor& lhs, int m, int n, int k, int num_sms,
-                                    const std::optional<ConfigTuple>& configs) {
+                                    const std::optional<ConfigTuple>& configs, bool plain_dense = false) {
     WorkConfigTuple selected_config;
     if (configs.has_value()) {
         // Explicit config path: unpack the 8-element public tuple; force warp_k = block_k and
@@ -746,24 +768,39 @@ static WorkConfigTuple a8w8_config(const torch::Tensor& lhs, int m, int n, int k
         // warp_k/dense_s2_opt selection is applied here.
         const auto lut_kind = deep_gemm_int8::get_a8w8_lut_kind(lhs.scalar_type());
         bool from_runtime_lut = false;
-        auto base_config = deep_gemm_int8::get_best_configs(
+        const auto base_config = deep_gemm_int8::get_best_configs(
             m, n, k, 1, num_sms, GemmType::Normal, 256, lut_kind, &from_runtime_lut);
-        bool promotion_tile_adjusted = false;
-        if (dense_fp8_promotion_enabled() && lhs.scalar_type() == at::ScalarType::Float8_e4m3fn &&
-            is_ppu1v5_device() && !from_runtime_lut) {
-            const auto adjusted = constrain_fp8_promotion_config(base_config, k, m, n);
-            promotion_tile_adjusted = adjusted != base_config;
-            base_config = adjusted;
-        }
-        auto [ns, bm, bn, bk, wm, wn, nst, sc] = base_config;
-        int warp_k = bk;  // default: WarpOnK=1
+        auto config = base_config;
+        int warp_k = 0;
         bool dense_s2_opt = false;
-        if (!from_runtime_lut && !promotion_tile_adjusted && is_ppu1v5_device() &&
-            deep_gemm_adaptive::int8_adaptive_enabled(m, n, k)) {
-            dense_s2_opt = true;
-            // warp_k remains = block_k (WarpOnK=1 for INT8; adaptive warp_k TODO)
+        if (!from_runtime_lut && is_ppu1v5_device()) {
+            dense_s2_opt = deep_gemm_adaptive::int8_adaptive_enabled(m, n, k);
+            if (plain_dense && lut_kind == deep_gemm_lut::RuntimeLutKind::FP8Channelwise &&
+                num_sms == device_runtime->get_prop()->multiProcessorCount) {
+                if (deep_gemm_int8::refine_fp8_dense_panel(m, n, k, num_sms, dense_s2_opt, config, warp_k))
+                    dense_s2_opt = true;
+            }
+            if (lhs.scalar_type() == at::ScalarType::Float8_e4m3fn && dense_fp8_promotion_enabled()) {
+                // The CTA thread limit applies even below the promotion threshold.
+                const auto adjusted = constrain_fp8_promotion_config(config, k, m, n);
+                const bool promote = fp8_dense_needs_promotion(k);
+                const bool split_k = warp_k && warp_k != std::get<3>(config);
+                if (adjusted != config || (promote && split_k)) {
+                    config = config == base_config ? adjusted : constrain_fp8_promotion_config(base_config, k, m, n);
+                    dense_s2_opt = false;
+                    warp_k = 0;
+                }
+                // Reducing WM alone can leave a wide N warp on an adaptive base tile.
+                if (promote && std::get<4>(config) * std::get<5>(config) > kFp8PromotionMaxWarpArea) {
+                    config = constrain_fp8_promotion_config(
+                        deep_gemm_int8::get_best_configs_dense_ppu1v5(m, n, k, 1, num_sms), k, m, n);
+                    dense_s2_opt = false;
+                    warp_k = 0;
+                }
+            }
         }
-        selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k, nst, dense_s2_opt, sc);
+        const auto& [ns, bm, bn, bk, wm, wn, nst, sc] = config;
+        selected_config = std::make_tuple(ns, bm, bn, bk, wm, wn, warp_k ? warp_k : bk, nst, dense_s2_opt, sc);
     }
 
     return selected_config;
@@ -775,8 +812,55 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
                                        const torch::Tensor& rhs, const torch::Tensor& rhs_scales,
                                        const torch::Tensor& out, int m, int n, int k,
                                        const WorkConfigTuple& selected_config, Launch launch = nullptr,
-                                       bool allow_prefetch = false) {
+                                       bool allow_dense_opt = false, bool allow_prefetch = false) {
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, warp_k, num_stages, dense_s2_opt, smem_config] = selected_config;
+    if (allow_dense_opt && dense_s2_opt && num_stages == 2 && block_k == 128 && warp_k == block_k &&
+        apply_fp8_s2_two_rows(m, n, k, num_sms_new, block_m, block_n, warp_m, warp_n)) {
+        smem_config = deep_gemm_int8::get_smem_config(num_stages, k, block_m, block_n, block_k, 1);
+    }
+    const bool wide_tile = allow_dense_opt && !dense_s2_opt && block_m == 128 && block_n == 256 &&
+        block_k == 128 && warp_m == 32 && warp_n == 64 && warp_k == block_k && num_stages == 4;
+    const bool rotate = wide_tile && prefer_tall_fp8_tile(m, n, k, num_sms_new);
+    const bool three_panels = rotate && prefer_fp8_three_panels(m, n, k, num_sms_new);
+    const bool tall_tile = rotate && !three_panels;
+    if (tall_tile) {
+        std::swap(block_m, block_n);
+        std::swap(warp_m, warp_n);
+    }
+    int compact_m = wide_tile ? compact_fp8_block_m(m, n, k, num_sms_new, block_m, block_n) : 0;
+    const auto [trim_m, trim_n] = tall_tile && !compact_m ?
+        trim_tall_fp8_tile(m, n, num_sms_new) : std::pair{0, 0};
+    // The two 48 x 48 warp rewrites exceed the promoted accumulator budget.
+    const bool promoted = wide_tile && use_dense_fp8_promotion(k);
+    const bool two_row_fit = wide_tile && !promoted && !compact_m && !trim_m &&
+        prefer_fp8_two_row_fit(m, n, k, num_sms_new, block_m, block_n);
+    const bool compact_three_rows = wide_tile && !tall_tile && !two_row_fit &&
+        prefer_fp8_compact_three_rows(m, n, k, num_sms_new);
+    if (compact_three_rows)
+        compact_m = 160;
+    if (two_row_fit) {
+        // BM + BN stays at 384, preserving the 192 KiB shared memory allocation.
+        block_m = 240;
+        block_n = 144;
+        warp_m = warp_n = 48;
+    } else if (compact_m) {
+        block_m = compact_m;
+        block_n = block_m == 96 ? 320 : (block_m == 160 ? 192 : 160);
+        warp_m = block_m == 192 ? 64 : 32;
+        warp_n = block_m == 192 ? 32 : 64;
+    } else if (trim_m) {
+        block_m = trim_m;
+        block_n = trim_n;
+        warp_m = 32;
+        warp_n = trim_n == 128 ? 64 : 48;
+    }
+    if (compact_m || trim_m) {
+        if (!promoted && prefer_two_row_fp8_square(m, n, num_sms_new, block_m, block_n)) {
+            block_n = block_m;
+            warp_m = warp_n = 48;
+        }
+        smem_config = deep_gemm_int8::get_smem_config(num_stages, k, block_m, block_n, block_k, 1);
+    }
     auto SMSIZE = std::get<0>(smem_config);
     // std::cout << "num_sms_new is " << num_sms_new << " block_m is " << block_m << " block_n is " << block_n << "
     // block_k is " << block_k << std::endl; std::cout << " warp_m is " << warp_m << " warp_n is " << warp_n << "
@@ -801,7 +885,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
     cutlass::KernelHardwareInfo hw_info;
     hw_info.device_id = 0;
     hw_info.cu_count = num_sms_new;
-    dim3 const block = (block_m / warp_m) * (block_n / warp_n) * 32;
+    dim3 const block = (block_m / warp_m) * (block_n / warp_n) * (block_k / warp_k) * 32;
     dim3 grid = get_grid_shape(hw_info.cu_count);
     torch::Dtype dtype = lhs.dtype().toScalarType();
 
@@ -849,8 +933,8 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
             PPU0015_DenseINT8GemmCutlass3Runtime::to_underlying_arguments_rtc(gemm_args, nullptr);
 
         auto args = PPU0015_DenseINT8GemmCutlass3Runtime::Args{
-            .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, dense_s2_opt, num_stages, "Normal", "Default",
-                            dense_kernel_name, false},
+            .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, dense_s2_opt, num_stages,
+                            "Normal", dense_kernel_name, false},
             .launch_args = {grid, block, SMSIZE},
             .kernel_params = params,
             .type_info = type_info,
@@ -858,20 +942,68 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         if constexpr (!std::is_same_v<Launch, std::nullptr_t>)
             return launch(args);
 
+        // A fully resident grid has no subsequent wave to reuse B.
+        const int64_t tiles = int64_t(ceil_div(m, block_m)) * ceil_div(n, block_n);
+        args.group_m_tiles = wide_tile && !tall_tile &&
+            ((tiles > num_sms_new && prefer_fp8_b_reuse(m, n, k)) || compact_m == 96 ||
+             (!compact_m && prefer_fp8_three_rows(m, n, k, num_sms_new, block_m, block_n))) ? 16 : 0;
+        if (three_panels)
+            args.group_m_tiles = num_sms_new / 3;
+        const bool prefetch_decode = dense_s2_opt && m <= 128 && m <= block_m && tiles > num_sms_new &&
+            ((num_stages == 2 && prefer_fp8_s2_prefetch(n, k, block_n, warp_m, warp_n)) ||
+             (num_stages == 3 && prefer_fp8_s3_prefetch(n, k, num_sms_new, block_m, block_n, warp_n)));
+        const bool vector_panel = allow_dense_opt && dense_s2_opt &&
+            prefer_fp8_panel_store(m, n, k, num_sms_new, block_m, block_n, num_stages);
+        const bool prefetch_large = (num_stages == 3 || num_stages == 4) &&
+            block_m >= 192 && block_n >= 192 && tiles > 2 * num_sms_new;
+        args.prefetch_next = allow_dense_opt && warp_k == block_k && k % block_k == 0 &&
+            k >= num_stages * block_k && n % 16 == 0 &&
+            (vector_panel || (block_k == 128 && (prefetch_decode || prefetch_large)));
+        if (args.group_m_tiles && tiles > 2LL * num_sms_new)
+            args.prefetch_next = three_panels || prefer_fp8_panel_prefetch(m, k, num_sms_new, tiles, num_stages);
+        if (args.group_m_tiles == 16 && args.prefetch_next) {
+            if (prefer_fp8_streamed_groups(k, num_sms_new))
+                args.group_m_tiles = num_sms_new / 3;
+        } else if (wide_tile && !rotate && prefer_fp8_single_m_group(m, n, k, num_sms_new, tiles, num_stages)) {
+            args.group_m_tiles = 16;
+            args.prefetch_next = true;
+        }
+        if (compact_three_rows)
+            args.prefetch_next = fp8_has_prefetch_waves(tiles, num_stages, num_sms_new);
+        // Only the native mainloop accepts next-tile inputs.
+        if (args.prefetch_next && PPU0015_DenseINT8GemmCutlass3Runtime::needs_fp8_promotion(args))
+            args.prefetch_next = false;
+        // Keep the two-stage vector epilogue to one warp row and at most
+        // 64 accumulators per thread. Taller fragments spill on wide grids.
+        // Three-stage prefetch benefits from wider stores on predicated N tails.
+        const bool vector_decode = prefetch_decode && tiles <= 2LL * num_sms_new && warp_n == 32 &&
+            ((num_stages == 2 && block_m == warp_m && warp_m <= 64) ||
+             (num_stages == 3 && warp_m <= 112 && n % block_n != 0));
+        const bool vector_square = block_m == 256 && block_n == 256 &&
+            warp_m == 64 && warp_n == 64 && num_stages == 4;
+        // DefaultEpilogueNoTsm also writes BF16 pairs. A one-element view offset
+        // or an odd row stride requires scalar stores even on complete tiles.
+        args.scalar_store = dtype == torch::kFloat8_e4m3fn &&
+            ((reinterpret_cast<uintptr_t>(converted_output) & 3u) || (n & 1));
+        args.vector_store = !args.scalar_store && args.prefetch_next && (vector_decode || vector_square || vector_panel) &&
+            out.is_contiguous() && reinterpret_cast<uintptr_t>(converted_output) % 8 == 0;
+        // Traverse N first if B fits, or if two waves of full B tiles and
+        // the two A tiles they can span fit the same LLC reuse budget.
+        constexpr int64_t reuse_budget = 32LL << 20;
+        if (args.vector_store && !vector_panel && tiles > 8 * num_sms_new && n % block_n == 0 &&
+            (int64_t(n) * k <= reuse_budget || 2LL * (num_sms_new * block_n + block_m) * k <= reuse_budget))
+            args.group_m_tiles = 1;
         // Preserve automatic tile selection. Only split an underfilled last
         // wave, or prefetch when a full CTA has another tile to consume.
-        if (allow_prefetch && !PPU0015_DenseINT8GemmCutlass3Runtime::needs_fp8_promotion(args) &&
-            m >= 192 && k >= 512 && block_m == 256 && block_n == 256 && block_k == 128 &&
-            warp_m == 64 && warp_n == 64 && warp_k == 128 && num_stages == 4 &&
-            n % block_n == 0 && num_sms_new > 0) {
-            const int64_t blocks = ((int64_t(m) + block_m - 1) / block_m) * (n / block_n);
-            const auto rem = blocks % num_sms_new;
-            if (rem > 0 && rem * 4 <= num_sms_new)
-                args.launch_info.kernel_strategy = "PrefetchTail4";
-            else if (rem > 0 && rem * 2 <= num_sms_new)
-                args.launch_info.kernel_strategy = "PrefetchTail2";
-            else if (blocks > num_sms_new)
-                args.launch_info.kernel_strategy = "PrefetchTail1";
+        if (allow_prefetch && vector_square && block_k == 128 && warp_k == block_k &&
+            m >= 192 && k >= 512 && n % block_n == 0 && num_sms_new > 0 &&
+            !PPU0015_DenseINT8GemmCutlass3Runtime::needs_fp8_promotion(args)) {
+            const auto rem = tiles % num_sms_new;
+            if (rem > 0 && rem * 2 <= num_sms_new)
+                args.tail_factor = rem * 4 <= num_sms_new ? 4 : 2;
+            // DenseTailKernel defaults to prefetch. Use one key and source for both entry paths.
+            if (args.tail_factor || tiles > num_sms_new)
+                args.prefetch_next = true;
         }
 
         const auto& runtime = compiler->build_cached<PPU0015_DenseINT8GemmCutlass3Runtime>(dense_kernel_name, args);
@@ -879,6 +1011,9 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
         int blocks_per_cu = 0;
         HGresult result = hgOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_cu, kernel, block.x, SMSIZE);
         args.launch_args.grid_dim.x *= blocks_per_cu;
+        // Skip CTAs that would exhaust the dense scheduler on their first fetch.
+        if (allow_dense_opt && m <= 16 && (num_stages == 2 || block_k == 4 * warp_k))
+            args.launch_args.grid_dim.x = static_cast<unsigned>(std::min<int64_t>(args.launch_args.grid_dim.x, tiles));
 
         DgProfParam dg_prof_params;
         if (deep_gemm::profiling_enabled()) {
@@ -900,7 +1035,7 @@ static void launch_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Te
             printf("num_sms:%d, max_active_tb_num:%d, threadblock_count:%d\n", num_sms_new, blocks_per_cu,
                    args.launch_args.grid_dim.x);
             printf("ThreadblockShape[%d, %d, %d], WarpShape[%d, %d, %d], num_stages:%d\n", block_m, block_n, block_k,
-                   warp_m, warp_n, block_k, num_stages);
+                   warp_m, warp_n, warp_k, num_stages);
             printf("SMSIZE:%d, vreg:%d, stack:%d\n",int(SMSIZE), int(numRegs), int(localSize));
         }
 
@@ -982,13 +1117,56 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         lhs.scalar_type() == torch::kFloat8_e4m3fn &&
         (configs.has_value() || !deep_gemm_lut::get_runtime_config(
             m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value());
-    if (allow_prefetch && !configs.has_value() &&
-        try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
-        return;
+    const bool plain_fp8 = allow_prefetch && !configs.has_value();
+    const bool default_dense = plain_fp8 && num_sms == device_runtime->get_prop()->multiProcessorCount &&
+        !deep_gemm_adaptive::int8_adaptive_override().has_value();
+    // The narrow grid uses four K groups on both backends.
+    if (default_dense && m <= 16 && !use_dense_fp8_promotion(k)) {
+        int warp_k = 0;
+        const auto split = deep_gemm_int8::fp8_dense_narrow_k(m, n, k, num_sms, warp_k);
+        // CUTLASS3 uses packed scales and a pairwise BF16 store.
+        if (split && lhs_scales.stride(0) == 1 && rhs_scales.stride(0) == 1 &&
+            lhs.stride(0) == k && rhs.stride(0) == k && out.stride(0) == n &&
+            ((reinterpret_cast<uintptr_t>(lhs.data_ptr()) | reinterpret_cast<uintptr_t>(rhs.data_ptr())) & 15u) == 0 &&
+            (reinterpret_cast<uintptr_t>(out.data_ptr()) & 3u) == 0) {
+            const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = *split;
+            auto cfg = deep_gemm_fp8_cf::make_fp8_cute_free_config(
+                bm, bn, bk, wm, wn, stages, m, n, k, 1, num_sms, num_sms, true, bk / warp_k);
+            if (cfg && try_launch_fp8_cute_free<false>(
+                    lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms, "", cfg))
+                return;
+            return launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k,
+                WorkConfigTuple{sms, bm, bn, bk, wm, wn, warp_k, stages, true, smem}, nullptr, bn == 16);
+        }
     }
+    // Only restricted grids and explicit adaptive overrides use this selector above M128.
+    if (plain_fp8 && m <= (default_dense ? 128 : 512) &&
+        try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms))
+        return;
 
-    const auto config = a8w8_config(lhs, m, n, k, num_sms, configs);
-    launch_a8w8_per_channel_nt(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, config, nullptr, allow_prefetch);
+    const bool allow_dense_opt = default_dense && !deep_gemm_int8_lut::get_best_configs_from_lut(m, n, k, GemmType::Normal);
+    const bool medium = default_dense && m > 128;
+    auto launch_panel = [&](const auto& cfg) {
+        return cfg && try_launch_fp8_cute_free<false>(
+            lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms, "", cfg);
+    };
+    // Short K grids do not depend on the dense tile.
+    if (medium && allow_dense_opt) {
+        auto cfg = deep_gemm_fp8_cf::select_fp8_short_decode(m, n, k, num_sms);
+        if (!cfg) cfg = deep_gemm_fp8_cf::select_fp8_short_grid(m, n, k, num_sms);
+        if (launch_panel(cfg)) return;
+    }
+    const auto config = a8w8_config(lhs, m, n, k, num_sms, configs, !has_c);
+    if (medium) {
+        const auto cfg = deep_gemm_fp8_cf::select_fp8_dense_medium_config(
+            m, n, k, num_sms, config, allow_dense_opt,
+            (reinterpret_cast<uintptr_t>(out.data_ptr()) & 3u) || (out.stride(0) & 1));
+        if (launch_panel(cfg)) return;
+    }
+    // Unlike CuTe-Free, the dense CUTLASS3 mainloop indexes scales with unit stride.
+    const bool pack_scales = !lhs_scales.is_contiguous() && !is_compile_only();
+    launch_a8w8_per_channel_nt(lhs, pack_scales ? lhs_scales.contiguous() : lhs_scales,
+                               rhs, rhs_scales, out, m, n, k, config, nullptr, allow_dense_opt, allow_prefetch);
 }
 
 static void int8_gemm(const torch::Tensor& lhs, const torch::Tensor& lhs_scales, const torch::Tensor& rhs,

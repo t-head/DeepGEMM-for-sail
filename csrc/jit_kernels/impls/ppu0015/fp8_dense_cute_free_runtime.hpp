@@ -36,15 +36,48 @@ public:
     };
 
     static bool promote(const Args& args) {
-        return dense_fp8_promotion_enabled() && !kIsBatched && fp8_dense_needs_promotion(args.kernel_params.K);
+        return !kIsBatched && use_dense_fp8_promotion(args.kernel_params.K);
+    }
+
+    // A zero key uses the full final tile. Include a partially valid pair
+    // in the count so the AIU can zero-fill its unused elements.
+    static int tail_pairs(const Args& args) {
+        const auto& i = args.launch_info;
+        constexpr int pair_k = 2 * 32;
+        if (kIsBatched || !i.nonpersistent || i.warps_k != 1 || i.block_k <= 0) return 0;
+        const int k = args.kernel_params.K;
+        const int tail = k % i.block_k;
+        if (!tail) return 0;
+        if (i.block_k % (2 * pair_k) == 0 && tail == i.block_k / 2) return tail / pair_k;
+        // Only split the long, single-fragment drain for multi-row CTAs.
+        // A two-stage drain must start with both stages populated.
+        if (i.block_k != 512 || k <= i.block_k || i.block_m <= i.warp_m ||
+            i.warp_m != 16 || i.warp_n != 16) return 0;
+        const int pairs = (tail + pair_k - 1) / pair_k;
+        return pairs * pair_k < i.block_k ? pairs : 0;
+    }
+
+    // Specialize compact panels for a full preload. Multi-row fragments
+    // can also amortize one refill of the ring, except with small K steps.
+    static int static_k_tiles(const Args& args) {
+        const auto& i = args.launch_info;
+        const int k = args.kernel_params.K;
+        if (kIsBatched || !i.nonpersistent || i.warps_k != 1 || i.block_k <= 0 || k <= 0 || k > 12 * 128 ||
+            i.block_n > 64 || i.warp_m * i.warp_n > 32 * 32) return 0;
+        const int tiles = 1 + (k - 1) / i.block_k;
+        // A single MMA pair per load already has a short instruction
+        // sequence. Avoid increasing live registers for one fragment.
+        if (i.block_k < 128 && i.warp_m * i.warp_n == 16 * 16 && tiles > 1) return 0;
+        const int passes = i.warp_m >= 32 && i.block_k >= 128 ? 2 : 1;
+        return tiles <= passes * i.num_stages ? tiles : 0;
     }
 
     static auto compile_key(const Args& args) {
         const auto& i = args.launch_info;
         return std::make_tuple(
-            i.block_m, i.block_n, i.block_k, i.warp_m, i.warp_n,
+            i.block_m, i.block_n, i.block_k, i.warp_m, i.warp_n, i.warps_k,
             i.num_stages, i.b_cache_policy, i.nonpersistent, i.is_aligned_n,
-            i.min_occ, i.kernel_name, promote(args));
+            i.min_occ, i.kernel_name, promote(args), tail_pairs(args), static_k_tiles(args));
     }
 
     static std::string generate_impl(const Args& args) {
@@ -54,7 +87,7 @@ public:
 
 namespace deep_gemm {{
 using KernelT = fp8_cute_free::Fp8DenseCuteFreeKernel<
-    {0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {13}>;
+    {0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {13}, {14}, {15}, {16}>;
 static_assert(sizeof(Fp8DenseCuteFreeParams) == {11}, "Fp8DenseCuteFreeParams size mismatch");
 }} // namespace deep_gemm
 
@@ -70,7 +103,8 @@ __global__ void {12}(deep_gemm::Fp8DenseCuteFreeParams params) {{
             i.nonpersistent ? "true" : "false",
             i.is_aligned_n ? "true" : "false",
             kIsBatched ? "true" : "false",
-            i.min_occ, sizeof(Fp8DenseCuteFreeParams), i.kernel_name, promote(args));
+            i.min_occ, sizeof(Fp8DenseCuteFreeParams), i.kernel_name, promote(args), i.warps_k,
+            tail_pairs(args), static_k_tiles(args));
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -89,7 +123,8 @@ inline bool try_launch_fp8_cute_free(
     const torch::Tensor& b, const torch::Tensor& sfb,
     const torch::Tensor& d,
     int m, int n, int k, int groups, int num_sms,
-    const std::string& expr = "") {
+    const std::string& expr = "",
+    std::optional<deep_gemm_fp8_cf::Fp8CuteFreeConfig> maybe_cfg = std::nullopt) {
     if (a.scalar_type() != torch::kFloat8_e4m3fn || b.scalar_type() != torch::kFloat8_e4m3fn ||
         sfa.scalar_type() != torch::kFloat32 || sfb.scalar_type() != torch::kFloat32 ||
         d.scalar_type() != torch::kBFloat16 ||
@@ -112,13 +147,19 @@ inline bool try_launch_fp8_cute_free(
     const int64_t stride_d_g = kIsBatched ? d.stride(0) : 0;
     const bool tail_safe = ((reinterpret_cast<uintptr_t>(d.data_ptr<at::BFloat16>()) & 3u) != 0u) ||
                            ((stride_d_m & 1) != 0) || (kIsBatched && ((stride_d_g & 1) != 0));
-    auto maybe_cfg = kIsBatched
-        ? deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(m, n, k, groups, num_sms, physical_sms, tail_safe)
-        : deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(m, n, k, num_sms, physical_sms, tail_safe);
+    if (!maybe_cfg) {
+        maybe_cfg = kIsBatched
+            ? deep_gemm_fp8_cf::select_fp8_batched_cute_free_config(m, n, k, groups, num_sms, physical_sms, tail_safe)
+            : deep_gemm_fp8_cf::select_fp8_dense_cute_free_config(m, n, k, num_sms, physical_sms, tail_safe);
+    }
     if (!maybe_cfg) return false;
 
     const auto& cfg = *maybe_cfg;
-    const int threads = (cfg.block_m / cfg.warp_m) * (cfg.block_n / cfg.warp_n) * 32;
+    // Only the sequential K loop supports periodic FP32 promotion.
+    if (!kIsBatched && use_dense_fp8_promotion(k) &&
+        (cfg.warps_k != 1 || cfg.warp_m * cfg.warp_n > kFp8PromotionMaxWarpArea || 512 % cfg.block_k != 0))
+        return false;
+    const int threads = cfg.num_warps() * 32;
 
     Fp8DenseCuteFreeParams params{
         a.data_ptr<at::Float8_e4m3fn>(), b.data_ptr<at::Float8_e4m3fn>(),
@@ -200,7 +241,7 @@ inline bool try_launch_fp8_cute_free(
                kIsBatched ? "BatchDenseGemm_FP8_CuteFree" : "DenseGemm_FP8_CuteFree",
                groups, m, n, k, num_sms, blocks_per_cu, args.launch_args.grid_dim.x,
                int(cfg.nonpersistent), cfg.b_cache_policy,
-               cfg.block_m, cfg.block_n, cfg.block_k, cfg.warp_m, cfg.warp_n, cfg.block_k,
+               cfg.block_m, cfg.block_n, cfg.block_k, cfg.warp_m, cfg.warp_n, cfg.block_k / cfg.warps_k,
                cfg.num_stages, cfg.smem_bytes, numRegs, localSize);
     }
     return true;
