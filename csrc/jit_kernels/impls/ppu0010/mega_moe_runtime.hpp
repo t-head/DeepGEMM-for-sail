@@ -228,7 +228,7 @@ static auto make_mega_moe_scheduler(
     sched::MegaMoESchedulerArgumentsT<Scale> scheduler;
     scheduler.shape_m = shape_m;
     scheduler.copy_grouped_layout = buffers.grouped_layout.template data<int>(base);
-    scheduler.grouped_layout = scheduler.copy_grouped_layout + (1 + buffers.blocks) * 4;
+    scheduler.grouped_layout = scheduler.copy_grouped_layout + MegaMoEBlockTable::words(buffers.blocks);
     scheduler.staging = buffers.staging;
     scheduler.expert_rank_prefix = buffers.expert_rank_prefix.template data<uint32_t>(base);
     scheduler.expert_base = buffers.expert_base.template data<uint32_t>(base);

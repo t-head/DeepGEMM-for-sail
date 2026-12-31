@@ -346,6 +346,23 @@ private:
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
         auto* local_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>();
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        // Each lane already owns the route for one row. Resolve its full
+        // destination once, then broadcast it when that row is scattered.
+        constexpr bool tagged = kEarlyRoute && !kWideScatterOffset && kSmemN == kTokenPanelCols;
+#else
+        constexpr bool tagged = false;
+#endif
+        uint64_t address = 0;
+        if constexpr (tagged) {
+            const uint32_t slot = route.topk_idx * params_.token_capacity + route.token_idx;
+            const uint32_t index = scatter_offset<kScatterTopK, kPanelMask>(
+                route.token_idx, slot, n_base, params_.token_capacity, N);
+            // Both local and remote bases are aligned. Carry the store kind in bit 0.
+            address = reinterpret_cast<uint64_t>(scatter_buffer.map(local_base, route.rank_idx) + index)
+                    | (route.rank_idx != scatter_buffer.rank_idx);
+        }
+        uint64_t pointers[kRowsPerSubtile];
         layout::TokenSrcMetadata metadata[kRowsPerSubtile];
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < kRowsPerSubtile; ++i) {
@@ -353,7 +370,11 @@ private:
             // Compact metadata has no padding after the last expert.
             // Mask the load itself, not only the later scatter store.
             metadata[i] = {};
-            if constexpr (kEarlyRoute) {
+            if constexpr (tagged) {
+                const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(address), first_lane + i);
+                const uint32_t hi = __shfl_sync(0xffffffffu, uint32_t(address >> 32), first_lane + i);
+                pointers[i] = (uint64_t(hi) << 32) | lo;
+            } else if constexpr (kEarlyRoute) {
                 const int lane = first_lane + i;
                 metadata[i].rank_idx = __shfl_sync(0xffffffffu, route.rank_idx, lane);
                 metadata[i].token_idx = __shfl_sync(0xffffffffu, route.token_idx, lane);
@@ -377,30 +398,37 @@ private:
                 const uint32_t expert_row = subtile_m_begin + row;
                 const uint32_t destination_rank = token_info.rank_idx;
                 if (row < kSmemM && expert_row < valid_rows) {
-                    __ppu_bfloat16* destination = scatter_buffer.map(
-                        local_base, destination_rank);
-                    using Offset = std::conditional_t<kWideScatterOffset, uint64_t, uint32_t>;
-                    const Offset slot_token =
-                        Offset(token_info.topk_idx) * params_.token_capacity + token_info.token_idx;
-                    destination += scatter_offset<kScatterTopK, kPanelMask>(
-                        token_info.token_idx, slot_token, n_base, params_.token_capacity, N);
+                    __ppu_bfloat16* destination;
+                    bool local;
+                    if constexpr (tagged) {
+                        destination = reinterpret_cast<__ppu_bfloat16*>(pointers[i] & ~uint64_t(1));
+                        local = !(pointers[i] & 1);
+                    } else {
+                        destination = scatter_buffer.map(local_base, destination_rank);
+                        local = destination_rank == scatter_buffer.rank_idx;
+                        using Offset = std::conditional_t<kWideScatterOffset, uint64_t, uint32_t>;
+                        const Offset slot_token =
+                            Offset(token_info.topk_idx) * params_.token_capacity + token_info.token_idx;
+                        destination += scatter_offset<kScatterTopK, kPanelMask>(
+                            token_info.token_idx, slot_token, n_base, params_.token_capacity, N);
+                    }
 
                     const auto* source = &shared_accumulator_stage(row, column);
                     if constexpr (kVector == 8) {
                         const auto packed = *reinterpret_cast<const uint4*>(source);
-                        if (destination_rank == scatter_buffer.rank_idx)
+                        if (local)
                             __ppu_global_stbl_bulk_b32x4(destination, packed);
                         else
                             __ppu_remote_store_bulk_volatile_b32x4(destination, packed);
                     } else {
                         const auto packed = *reinterpret_cast<const uint2*>(source);
-                        if (destination_rank == scatter_buffer.rank_idx)
+                        if (local)
                             __ppu_global_stbl_bulk_b32x2(destination, packed);
                         else
                             __ppu_remote_store_bulk_volatile_b32x2(destination, packed);
                     }
                     if constexpr (kScatterWaitKiB > 0)
-                        pending_remote |= destination_rank != scatter_buffer.rank_idx;
+                        pending_remote |= !local;
                 }
             }
             if constexpr (kScatterWaitKiB > 0) {
@@ -469,14 +497,28 @@ struct MegaMoEReduce {
             int4 inputs[kTopK];
             // The fused GEMM grid has fewer resident warps. Overlap TopK
             // reads before consuming them, preserving the original sum order.
-            #pragma unroll
-            for (int index = 0; index < kTopK; ++index) {
-                if constexpr (kCheckInvalid) {
-                    if (slots[index] < 0) continue;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+            if constexpr (!kCheckInvalid && !kPaired128) {
+                // For a fixed token and column the permutation is constant across slots.
+                constexpr int slot_cols = kPanelMask ? (kPanelMask + 1) * epilogue::kTokenPanelCols : kHidden;
+                const int64_t stride = int64_t(capacity) * slot_cols;
+                const auto* first = input + epilogue::scatter_offset<kTopK, kPanelMask>(
+                    token, int64_t(token), column, capacity, kHidden);
+                #pragma unroll
+                for (int index = 0; index < kTopK; ++index)
+                    inputs[index] = moe_reduce_load<false>(first + index * stride, true);
+            } else
+#endif
+            {
+                #pragma unroll
+                for (int index = 0; index < kTopK; ++index) {
+                    if constexpr (kCheckInvalid) {
+                        if (slots[index] < 0) continue;
+                    }
+                    inputs[index] = moe_reduce_load<kPaired128>(
+                        input + epilogue::scatter_offset<kTopK, kPanelMask>(
+                            token, slots[index], column, capacity, kHidden), wide_slots[index]);
                 }
-                inputs[index] = moe_reduce_load<kPaired128>(
-                    input + epilogue::scatter_offset<kTopK, kPanelMask>(
-                        token, slots[index], column, capacity, kHidden), wide_slots[index]);
             }
             float accumulator[kVector] = {0.0f};
             #pragma unroll

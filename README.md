@@ -735,6 +735,29 @@ deep_gemm.mega_moe_pre_dispatch(
 deep_gemm.fp4_fp4_mega_moe(output, l1_weights, l2_weights, buffer)
 ```
 
+##### W4A4 decode selection on M890P
+
+Leave `DG_MEGAMOE_FP4_DECODE` unset or set it to `1` for automatic selection
+by shape and available resources. Set it to `0` to force this build's two-stage
+path. Benchmark older revisions separately. Set controls before the call or
+graph capture and recapture after changing them.
+
+Fused decode requires all of the following.
+
+- EP8, EP16, EP32 or EP64, a nonempty batch, top-k at most 16 and more than four available CUs.
+- `hidden` divisible by 512 and `intermediate_hidden` at least 384 and divisible by 128.
+- `fast_math=True`, 16-byte-aligned BF16 output, no replicas and `DG_MEGAMOE_SPLIT_SYNC` unset or `0`.
+- `num_topk * num_max_tokens_per_rank * hidden` fitting in an unsigned 32-bit integer.
+
+Other valid calls use two stages, as do calls without a suitable fused tile
+or enough workspace for its metadata and readiness flags.
+
+Leave `DG_MEGAMOE_DECODE_ROUTE` unset for normal use. In automatic mode, only
+[eligible EP32 SwiGLU workloads](csrc/jit_kernels/impls/ppu0015/fp4_fp4_mega_moe.hpp#L423-L426)
+accept `balanced` (try fusion) or `skewed` (try tuned two-stage execution).
+Both fall back to standard two-stage execution if resources are insufficient.
+The selector neither reads nor changes routing IDs.
+
 For UltraEP, pass `l1_weights_replicas` and `l2_weights_replicas` together.
 
 See [test_mega_moe.py](tests/test_mega_moe.py) for a complete example.
