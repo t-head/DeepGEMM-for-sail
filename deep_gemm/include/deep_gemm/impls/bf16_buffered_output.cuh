@@ -246,7 +246,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     DenseGemmScheduler<256, 256, group> scheduler(p.scheduler);
     constexpr int paired_columns = (N / 256 + 1) / 2;
     if constexpr (PairColumns) {
-      static_assert(!TN && !SplitLastPair && !TallPartial && Stages == 4 && N % 256 == 0);
+      static_assert(!TN && !SplitLastPair && !TallPartial && kCarry && N % 256 == 0);
       // Keep the original full-tile indices and launch only the first half
       // of the linear compact row. Each owner advances to its second column.
       scheduler.num_blocks -= N / 256 - paired_columns;
@@ -279,7 +279,10 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     const bool linear_tail = !TN && p.M >= 1024 &&
         (p.M % 256 == 0 || (((p.M + 255) / 256) % 2 == 1 && p.M % 256 <= 192));
     // TN always has full output tiles. Only NT can advance a tail by gridDim.x.
-    if (!TallPartial && kCarry && (TN || SplitLastPair || linear_tail)) {
+    // Three-stage paired columns are dispatched only for a single compact
+    // row after complete row pairs. Drop the unreachable mixed-height loop.
+    constexpr bool paired_tail = PairColumns && Stages == 3;
+    if (!TallPartial && kCarry && (TN || SplitLastPair || paired_tail || linear_tail)) {
       bool ready = false;
       uint32_t ar[2][4][4], br[2][4][4];
       while (valid && m + 256 <= p.M) {

@@ -2603,8 +2603,11 @@ template <bool RowBias = false, bool TN = false>
     if (p2 && m >= 1024 && pair_rows > 256 && pair_rows <= 256 + 192 && (k / 64) % stages == 0) {
         args.tail = Runtime::Tail::SplitPair;
         args.launch_info.kernel_name += "_split_pair";
-    } else if (p2 && stages == 4 && m >= 1024 && pair_rows > 0 && pair_rows <= 192 &&
-               n % 256 == 0 && n <= 39 * 256 && k > 4 * 4 * 64 && k % 256 == 0) {
+    } else if (p2 && m >= 1024 && pair_rows > 0 && pair_rows <= 192 &&
+               n % 256 == 0 && n <= 39 * 256 && k > 4 * stages * 64 &&
+               k % (stages * 64) == 0 && (stages == 4 || (stages == 3 && memory_policies_enabled()))) {
+        // Both pipelines can carry the next column across a complete ring.
+        // Keep at least four full rings to amortize the second store.
         // Only pair compact columns when they would otherwise spill into an
         // extra wave, and the final full wave has room for every pair.
         const int cols = n / 256;
