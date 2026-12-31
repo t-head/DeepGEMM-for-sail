@@ -19,6 +19,7 @@ enum class GemmType {
     MGroupedFused                       = 8,
     MegaMoE                             = 9,
     KGroupedNopad                      = 10,
+    MGroupedIndirect                   = 11,
 };
 
 constexpr CUTLASS_HOST_DEVICE bool is_m_grouped_contiguous(const GemmType& gemm_type) {
@@ -46,7 +47,7 @@ struct KGroupedGemmArgs {
 
 inline constexpr const char* GemmTypeS[] = {
     "DenseGemm", "GroupedContiguous", "GroupedMasked", "KGroupedContiguous", "BatchGemm",
-    "GroupedContiguous", "KGroupedContiguous", "GroupedNoPad", "GroupedFused", "MegaMoE", "KGroupedNopad"
+    "GroupedContiguous", "KGroupedContiguous", "GroupedNoPad", "GroupedFused", "MegaMoE", "KGroupedNopad", "MGroupedIndirect"
 };
 
 enum class MegaMoEPhaseKind { Linear1, Linear2 };

@@ -61,7 +61,8 @@ template <GemmType kLayout,
           bool kInterleaveM = false>
 struct DeepGemmScheduler {
     // Compact prefix ends use the NoPad scheduler's group-local coordinates.
-    static constexpr bool kUsesGroupEnds = kLayout == GemmType::MGroupedContiguousWithPsumLayout;
+    static constexpr bool kIndirectB = kLayout == GemmType::MGroupedIndirect;
+    static constexpr bool kUsesGroupEnds = kIndirectB || kLayout == GemmType::MGroupedContiguousWithPsumLayout;
     static constexpr GemmType kGemmType = kUsesGroupEnds ? GemmType::MGroupedNoPad : kLayout;
     constexpr static uint32_t SHAPE_N = SHAPE_N_;
     constexpr static uint32_t SHAPE_K = SHAPE_K_;

@@ -541,7 +541,7 @@ struct Mainloop {
   };
 
   /// Run the whole K-pipeline for one output tile: prologue + mainloop.
-  template <class Progress = NoProgress>
+  template <class Progress = NoProgress, int PrefetchedStages = 1>
   static __device__ __forceinline__ void run(
       Params const& params,
       char* smem,
@@ -560,8 +560,8 @@ struct Mainloop {
                                      total_k_tiles, first_stage);
     } else {
       // Retain the original noC prologue body for executable-byte stability.
-      k_tile_to_load = OverlapPrologue ? 1 : 0;
-      int s_start = OverlapPrologue ? 1 : 0;
+      k_tile_to_load = OverlapPrologue ? PrefetchedStages : 0;
+      int s_start = OverlapPrologue ? PrefetchedStages : 0;
       #pragma unroll
       for (int s = s_start; s < STAGES && k_tile_to_load < total_k_tiles; ++s) {
         if (warp_id == 0) {

@@ -984,6 +984,13 @@ def read_detail_from_nculog(filename):
 #     "ppu":  ["ppu__time_duration.sum","ce__cycles_elapsed.max", "cu__we_pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed", "launch__waves_per_cu"],
 # }
 
+_GROUPED_KERNELS = (
+    "ppu0015_k_grouped_bf16_nopad_wgrad",
+    "ppu0015_m_grouped_bf16_nt_indirect",
+    "ppu0015_m_grouped_bf16_nn_nopad",
+)
+
+
 def read_cycle_from_nculog(filename, include_nvfp4_decode=False):
     # kernel_pattern = r"(.*)deep_gemm(.*)"
     # kernel_pattern = r"(.*)kernel(.*)Device(.*)"
@@ -1016,7 +1023,7 @@ def read_cycle_from_nculog(filename, include_nvfp4_decode=False):
                     fwd_time = fwd_time/1000
                 time_list.append(round(fwd_time,4))
 
-    if (len(kernel_list) != len(cycles_list)) or (len(kernel_list) != len(tc_list)) or (len(kernel_list) != len(hbm_list)):
+    if (len(kernel_list) != len(cycles_list)) or (len(kernel_list) != len(tc_list)) or (len(kernel_list) != len(hbm_list)) or len(kernel_list) != len(time_list):
         print(f"assert len(kernel_list){len(kernel_list)} == len(cycles_list){len(cycles_list)} == len(tc_list){len(tc_list)} == len(hbm_list){len(hbm_list)} failed!!")
         return 0, 0, [], 0, 0
     # assert(len(kernel_list) == len(cycles_list))
@@ -1032,20 +1039,21 @@ def read_cycle_from_nculog(filename, include_nvfp4_decode=False):
     for i in range(len(kernel_list)):
         op = kernel_list[i]
         cycle = cycles_list[i]
-        op_cycles[op] = cycle
+        grouped = any(name in op.lower() for name in _GROUPED_KERNELS)
+        op_cycles[op] = op_cycles.get(op, 0) + cycle if grouped else cycle
         # The C++ JIT names its kernels by dtype tag (e.g. `ppu0010_attention_mqa_logits_int8`), so
         # include attention and MHC kernels in the totals. Metadata scheduling kernels are
         # reported in `op_cycles` but excluded from the totals.
         is_nvfp4_kernel = include_nvfp4_decode and any(
             name in op.lower() for name in ('w4a8_nvfp4', 'dequantize_nvfp4_fp8'))
-        if ("gemm" in op.lower() or "attention" in op.lower() or "mhc" in op.lower() or is_nvfp4_kernel) and "metadata" not in op.lower():
+        if (grouped or "gemm" in op.lower() or "attention" in op.lower() or "mhc" in op.lower() or is_nvfp4_kernel) and "metadata" not in op.lower():
             fwd_cycle_sum += cycle
             # Decoder contributes time/cycles; efficiency metrics describe the GEMM.
             if not (include_nvfp4_decode and "dequantize_nvfp4_fp8" in op.lower()):
                 fwd_tc_sum = tc_list[i]
                 fwd_hbm_sum = hbm_list[i]
-            # NVFP4 prefill is a decoder followed by GEMM; report their combined time.
-            fwd_time = fwd_time + time_list[i] if include_nvfp4_decode else time_list[i]
+            # One tall wgrad call launches both row routes; count both, even with identical names.
+            fwd_time = fwd_time + time_list[i] if grouped or include_nvfp4_decode else time_list[i]
     # calculate statistics data
     if fwd_cycle_sum != 0:
         # fwd unit case
@@ -1068,7 +1076,8 @@ def run_cycle_on_device(cases, output_file, dev="gpu", mode="metrics", gpu_id="0
     # Kernel filter for the PPU profiler. `attention_` is needed because the C++ JIT emits
     # `ppu00*_attention_mqa_logits_*` / `ppu00*_attention_paged_mqa_logits_*`, which match none of the other terms.
     # Without it the profiler silently reports 0 for these attention kernels.
-    ppu_kernel_name = "--kernel-name 'regex:Kernel|device_kernel|batched_gemvt*|gemm*|attention_|mhc|w4a8_nvfp4|dequantize_nvfp4_fp8'"
+    grouped_filter = "|".join(_GROUPED_KERNELS)
+    ppu_kernel_name = f"--kernel-name 'regex:{grouped_filter}|Kernel|device_kernel|batched_gemvt*|gemm*|attention_|mhc|w4a8_nvfp4|dequantize_nvfp4_fp8'"
     output_lines = list()
     headers = ["casename","time(us)","cycle","tc efficiency", "hbm efficiency", "dtype", "result", "cmd", "detail"]
     # new_row=["casename"]  metrics.get("name", [])  ["detail"]
@@ -2215,20 +2224,79 @@ def _check_k_grouped_bf16_bad_ends(ks, capacities, m, n, *, warm_up):
         print(f"{name} trapped at synchronize and the worker exited normally", flush=True)
 
 
-def _check_k_grouped_nopad_graph(groups, m, n, capacity, seed):
+def _check_k_grouped_wgrad_output(out, a, b, counts, initial=None):
+    ref_device = "cpu" if get_ref_backend() == "host" else "cuda"
+    expected = torch.empty(out.shape, device=ref_device, dtype=out.dtype)
+    saved_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        start = 0
+        for group, count in enumerate(counts):
+            end = start + count
+            if count:
+                left = a[start:end].to(device=ref_device, dtype=torch.float32)
+                right = b[start:end].to(device=ref_device, dtype=torch.float32)
+                expected[group].copy_(left.T @ right)
+            else:
+                expected[group].zero_()
+                if initial is None:
+                    assert torch.count_nonzero(out[group]).item() == 0, "empty expert was not zeroed"
+            if initial is not None:
+                expected[group].add_(initial[group].to(ref_device))
+            start = end
+        assert torch.isfinite(out).all()
+        assert calc_diff(out.to(ref_device), expected) < 0.001
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = saved_tf32
+
+
+def _benchmark_k_grouped_wgrad_output(launch, m, n, rows, mode):
+    if rows == 0:
+        print("Benchmark skipped: empty operation has no GEMM FLOPs")
+        return
+    for _ in range(5):
+        launch()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    events = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+              for _ in range(20)]
+    rounds = []
+    for _ in range(3):
+        for start, end in events:
+            start.record()
+            graph.replay()
+            end.record()
+        torch.cuda.synchronize()
+        samples = [start.elapsed_time(end) * 1000 for start, end in events]
+        if any(t <= 0 for t in samples):
+            raise RuntimeError("Nonpositive GPU event timing")
+        rounds.append(statistics.median(samples))
+    us = statistics.median(rounds)
+    print(f" > Performance (deepgemm wgrad {mode}, m={m}, n={n}, sum_k={rows}, 60 samples): "
+          f"{us:.3f} us | throughput: {2 * m * n * rows / us / 1e6:.3f} TFLOPS")
+
+
+def _check_k_grouped_nopad_graph(groups, m, n, capacity, seed, *, bf16_output=False):
     torch.manual_seed(seed)
     a = torch.empty((capacity, m), device="cuda", dtype=torch.bfloat16)
     b = torch.empty((capacity, n), device="cuda", dtype=torch.bfloat16)
-    d = torch.empty((groups, m, n), device="cuda", dtype=torch.float32)
+    dtype = torch.bfloat16 if bf16_output else torch.float32
+    d = torch.empty((groups, m, n), device="cuda", dtype=dtype)
     ends = torch.zeros(groups, device="cuda", dtype=torch.int32)
     padded_gemm = deep_gemm.k_grouped_bf16_gemm_tn_contiguous
 
     def nopad():
-        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, d, ends, d)
+        if bf16_output:
+            deep_gemm.k_grouped_bf16_wgrad_nopad(a, b, d, ends)
+        else:
+            deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, d, ends, d)
 
     if not get_acc_check() or os.environ.get("HGGC_WARM_UP") or deep_gemm.get_compile_mode() == 1:
         nopad()
-        padded_gemm(a, b, d, None, ends, d, use_psum_layout=True)
+        if not bf16_output:
+            padded_gemm(a, b, d, None, ends, d, use_psum_layout=True)
         return
 
     # Warm the capacity-selected kernel before capture. All-zero ends avoid
@@ -2243,7 +2311,7 @@ def _check_k_grouped_nopad_graph(groups, m, n, capacity, seed):
     with torch.cuda.graph(graph):
         nopad()
 
-    expected = torch.empty_like(d)
+    expected = None if bf16_output else torch.empty_like(d)
     mixed = [0] * groups
     boundary_counts = (1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511)
     stride = max(1, groups // (len(boundary_counts) + 1))
@@ -2260,6 +2328,12 @@ def _check_k_grouped_nopad_graph(groups, m, n, capacity, seed):
         for x in (a, b):
             x[:rows].normal_(std=0.125)
             x[rows:].fill_(float("nan"))
+        if bf16_output:
+            d.fill_(float("nan"))
+            graph.replay()
+            _check_k_grouped_wgrad_output(d, a, b, counts)
+            print(f"Nopad K BF16 overwrite graph capacity={capacity}, route={route}, rows={rows}: passed")
+            continue
         d.fill_(0.25)
         empty = [group for group, count in enumerate(counts) if count == 0]
         if empty:
@@ -2285,8 +2359,376 @@ def _check_k_grouped_nopad_graph(groups, m, n, capacity, seed):
         print(f"Nopad K graph capacity={capacity}, route={route}, rows={rows}: bitwise match")
 
 
+def _wgrad_expert_ends(counts):
+    return torch.tensor(counts, device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
+
+
+def _expect_wgrad_error(call, message):
+    try:
+        call()
+    except RuntimeError as error:
+        assert message in str(error), str(error)
+    else:
+        raise AssertionError(f"Expected RuntimeError containing {message!r}")
+
+
+def _check_wgrad_bf16_accumulation():
+    counts = [0, 3, 65, 0]
+    a = torch.randn((sum(counts), 128), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((sum(counts), 64), device="cuda", dtype=torch.bfloat16)
+    ends = _wgrad_expert_ends(counts)
+    update = torch.empty((len(counts), 128, 64), device="cuda", dtype=torch.bfloat16)
+    wgrad = deep_gemm.k_grouped_bf16_wgrad_nopad
+    indirect = deep_gemm.k_grouped_bf16_wgrad_indirect_nopad
+    wgrad(a, b, update, ends)
+    source = torch.randn_like(update)
+    out = torch.empty_like(update)
+    wgrad(a, b, out, ends, c=source)
+    expected = source + update
+    assert torch.equal(out, expected)
+    wgrad(a, b, out, ends, c=out)
+    assert torch.equal(out, expected + update)
+    experts = [value.clone() for value in source.unbind()]
+    addresses = torch.tensor([value.data_ptr() for value in experts], dtype=torch.int64, device=a.device)
+    descriptor = experts[0].expand_as(out)
+    indirect(a, b, descriptor, ends, d_ptrs=addresses, c_ptrs=addresses)
+    assert torch.equal(torch.stack(experts), expected)
+    indirect(a, b, descriptor, ends, d_ptrs=addresses)
+    assert torch.equal(torch.stack(experts), update)
+    _expect_wgrad_error(
+        lambda: indirect(a, b, descriptor, ends, d_ptrs=addresses, c_ptrs=addresses.clone()),
+        "only supports c_ptrs=None or c_ptrs=d_ptrs",
+    )
+    wgrad(a[:0], b[:0], out, ends.zero_(), c=source)
+    assert torch.equal(out, source)
+
+
+def _check_wgrad_invalid_output_modes():
+    a = torch.ones((5, 64), device="cuda", dtype=torch.bfloat16)
+    ends = _wgrad_expert_ends([3, 0, 2])
+    c = torch.full((3, 64, 64), 2.0, device="cuda", dtype=torch.float32)
+    out = torch.empty_like(c)
+    _expect_wgrad_error(
+        lambda: deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out.bfloat16(), ends, c=c),
+        "requires matching contiguous BF16 c",
+    )
+    try:
+        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, a, out, ends)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("original GEMM requires C")
+    _expect_wgrad_error(lambda: deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, a, out.bfloat16(), ends, c),
+                        "requires FP32 c and d")
+    out.fill_(float("nan"))
+    deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out, ends)
+    assert torch.equal(out, torch.tensor([3, 0, 2], device=a.device).view(3, 1, 1).expand_as(out))
+    deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out, ends, c=out)
+    assert torch.equal(out, torch.tensor([6, 0, 4], device=a.device).view(3, 1, 1).expand_as(out))
+    deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out, ends, c=None)
+    assert torch.equal(out, torch.tensor([3, 0, 2], device=a.device).view(3, 1, 1).expand_as(out))
+    deep_gemm.k_grouped_bf16_wgrad_nopad(a, a, out, ends, c)
+    assert torch.equal(out, torch.tensor([5, 2, 4], device=a.device).view(3, 1, 1).expand_as(out))
+    assert (c == 2).all()
+
+
+def _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n, counts=None):
+    if counts is None:
+        counts = [0, 3, 65, 0, 257]
+    a = torch.randint(-2, 3, (sum(counts), m), device="cuda").bfloat16()
+    b = torch.randint(-2, 3, (sum(counts), n), device="cuda").bfloat16()
+    storage = [
+        torch.full((m * n + 64,), 10.25 + expert, device="cuda", dtype=torch.float32)
+        for expert in range(len(counts))
+    ]
+    outputs = [item[32:-32].view(m, n) for item in storage]
+    descriptor = outputs[0].expand(len(counts), m, n)
+    ptrs = torch.tensor([item.data_ptr() for item in outputs], device="cuda", dtype=torch.int64)
+    ends = _wgrad_expert_ends(counts)
+    references = [
+        10.25 + expert + 2 * (left.float().T @ right.float())
+        for expert, (left, right) in enumerate(zip(a.split(counts), b.split(counts), strict=True))
+    ]
+
+    packed = torch.stack(outputs)
+    for _ in range(2):
+        deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(a, b, descriptor, ends, d_ptrs=ptrs, c_ptrs=ptrs)
+        deep_gemm.k_grouped_bf16_gemm_tn_nopad(a, b, packed, ends, packed)
+    torch.testing.assert_close(torch.stack(outputs), packed, rtol=0, atol=0)
+    for expert, (output, ref, item) in enumerate(zip(outputs, references, storage, strict=True)):
+        torch.testing.assert_close(output, ref, rtol=0, atol=0)
+        assert bool((item[:32] == 10.25 + expert).all())
+        assert bool((item[-32:] == 10.25 + expert).all())
+    for output in outputs:
+        output.fill_(float("nan"))
+    deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(a, b, descriptor, ends, d_ptrs=ptrs)
+    updates = torch.stack([left.float().T @ right.float()
+                           for left, right in zip(a.split(counts), b.split(counts), strict=True)])
+    torch.testing.assert_close(torch.stack(outputs), updates, rtol=0, atol=0)
+    deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(a, b, descriptor, ends, d_ptrs=ptrs, c_ptrs=ptrs)
+    torch.testing.assert_close(torch.stack(outputs), updates * 2, rtol=0, atol=0)
+
+
+def _check_wgrad_fp32_pointer_table_graph_with_changing_expert_ends():
+    x = torch.ones((129, 64), device="cuda", dtype=torch.bfloat16)
+    ends = _wgrad_expert_ends([1, 0, 128])
+    outputs = [torch.full((64, 64), 0.25, device="cuda", dtype=torch.float32) for _ in range(3)]
+    descriptor = outputs[0].expand(3, 64, 64)
+    ptrs = torch.tensor([item.data_ptr() for item in outputs], device="cuda", dtype=torch.int64)
+    deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs, c_ptrs=ptrs)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs, c_ptrs=ptrs)
+    for output in outputs:
+        output.fill_(0.25)
+    for counts in ([0, 129, 0], [65, 0, 64]):
+        ends.copy_(_wgrad_expert_ends(counts))
+        graph.replay()
+
+    for output, expected in zip(outputs, [65.25, 129.25, 64.25], strict=True):
+        torch.testing.assert_close(output, torch.full_like(output, expected), rtol=0, atol=0)
+
+
+def _check_wgrad_invalid_fp32_pointer_table():
+    x = torch.ones((64, 64), device="cuda", dtype=torch.bfloat16)
+    descriptor = torch.empty((2, 64, 64), device="cuda", dtype=torch.float32)
+    ends = _wgrad_expert_ends([32, 32])
+    ptrs = torch.empty((2,), device="cuda", dtype=torch.int32)
+    _expect_wgrad_error(
+        lambda: deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs, c_ptrs=ptrs),
+        "device int64 vector",
+    )
+    _expect_wgrad_error(
+        lambda: deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, descriptor, ends, d_ptrs=ptrs.long()[:1]),
+        "one pointer per group",
+    )
+
+
+def _check_wgrad_fp32_tall_projection_accumulation(indirect):
+    groups, m, n, capacity = 16, 2048, 640, 16 * 2048
+    counts = [0, 3, 129, 1] + [0] * (groups - 4)
+    rows = sum(counts)
+    a = torch.full((capacity, m), float("nan"), device="cuda", dtype=torch.bfloat16)
+    b = torch.full((capacity, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    a[:rows].fill_(1)
+    b[:rows].fill_(1)
+    ends = _wgrad_expert_ends(counts)
+    initial = torch.arange(groups, device="cuda", dtype=torch.float32) + 0.25
+    initial = initial.view(-1, 1, 1).expand(groups, m, n)
+    storage = torch.full((initial.numel() + 64,), -99.0, device="cuda", dtype=torch.float32)
+    out = storage[32:-32].view_as(initial)
+    expected = initial + 2 * torch.tensor(counts, device="cuda", dtype=torch.float32).view(-1, 1, 1)
+
+    if indirect:
+        # Reversing the pointer order catches kernels that assume a packed destination.
+        addresses = [item.data_ptr() for item in reversed(out.unbind(0))]
+        kwargs = dict(d_ptrs=torch.tensor(addresses, device=a.device, dtype=torch.int64))
+        kwargs["c_ptrs"] = kwargs["d_ptrs"]
+        initial = initial.flip(0)
+    else:
+        kwargs = dict(c=out)
+
+    wgrad = deep_gemm.k_grouped_bf16_wgrad_indirect_nopad if indirect else deep_gemm.k_grouped_bf16_wgrad_nopad
+
+    def update(left, right):
+        wgrad(left, right, out, ends, **kwargs)
+
+    # Both views share the same addresses and device ends. Spare rows cross the
+    # dispatch threshold while valid work and initial gradients stay fixed.
+    for operand_capacity in (capacity - 1, capacity):
+        out.copy_(initial)
+        for _ in range(2):
+            update(a[:operand_capacity], b[:operand_capacity])
+        torch.testing.assert_close(out.flip(0) if indirect else out, expected, rtol=0, atol=0)
+
+    # Check the last 128 columns with the four-stage tile and spare capacity.
+    bf16 = torch.empty_like(out, dtype=torch.bfloat16)
+    destinations = {}
+    if indirect:
+        addresses = [item.data_ptr() for item in reversed(bf16.unbind(0))]
+        destinations = dict(d_ptrs=torch.tensor(addresses, device=a.device, dtype=torch.int64))
+    tokens = torch.tensor(counts, device=a.device, dtype=torch.float32).view(-1, 1, 1)
+    for add in (False, True):
+        bf16.fill_(1)
+        if indirect:
+            destinations["c_ptrs"] = destinations["d_ptrs"] if add else None
+        else:
+            destinations["c"] = bf16 if add else None
+        wgrad(a, b, bf16, ends, **destinations)
+        result = bf16.flip(0) if indirect else bf16
+        torch.testing.assert_close(result, (tokens + int(add)).expand_as(result).bfloat16(), rtol=0, atol=0)
+
+    a.fill_(1)
+    b.fill_(1)
+    b[:, 512:].fill_(2)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for _ in range(2):
+            update(a, b)
+    # Reuse the same addresses and graph across both sides of the live-row threshold.
+    for live_rows in (rows, capacity, capacity - 1):
+        route = counts.copy()
+        route[3] += live_rows - rows
+        ends.copy_(_wgrad_expert_ends(route))
+        out.copy_(initial)
+        graph.replay()
+        tokens = torch.tensor(route, device="cuda", dtype=torch.float32).view(-1, 1, 1)
+        if indirect:
+            tokens = tokens.flip(0)
+        torch.testing.assert_close(out, initial + 2 * tokens * b[0].float(), rtol=0, atol=0)
+        assert bool((storage[:32] == -99.0).all())
+        assert bool((storage[-32:] == -99.0).all())
+
+
+def _check_wgrad_dump_replay():
+    import json
+    import sys
+
+    child = """
+import json, sys, torch
+sys.path[:] = json.loads(sys.argv[1])
+import deep_gemm
+torch.cuda.set_device(int(sys.argv[2]))
+x = torch.ones((3, 64), device="cuda", dtype=torch.bfloat16)
+ends = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
+out = x.new_ones((2, 64, 64))
+ptrs = torch.tensor([t.data_ptr() for t in out], device=x.device, dtype=torch.int64)
+for source in (None, out, out.clone()):
+    deep_gemm.k_grouped_bf16_wgrad_nopad(x, x, out, ends, c=source)
+deep_gemm.k_grouped_bf16_wgrad_indirect_nopad(x, x, out, ends, d_ptrs=ptrs, c_ptrs=ptrs)
+torch.cuda.synchronize()
+"""
+    env = dict(os.environ, PPU_LIB_SHOW_PARAMS="1", PPU_LIB_DUMP_DEVICE="-1")
+    proc = subprocess.run([sys.executable, "-c", child, json.dumps(sys.path), str(torch.cuda.current_device())],
+                          env=env, capture_output=True, text=True, timeout=180, check=True)
+    records = [line for line in proc.stdout.splitlines() if "--format=" in line]
+    assert len(records) == 4 and all("--format=KGroupedNopad," in line for line in records), records
+    for record, mode in zip(records[:3], ("overwrite", "alias", "separate"), strict=True):
+        args = parse_deepgemm_string_re(record)
+        assert args["output_mode"] == mode and args["bf16_output"] == 1, record
+        assert args["distribution"] == [0, 3], record
+        _test_k_grouped_bf16(args, nopad=True)
+    assert "indirect:1" in records[-1] and "replayable:0" in records[-1], records
+    try:
+        parse_deepgemm_string_re(records[-1])
+    except ValueError:
+        return
+    raise AssertionError("indirect pointer record unexpectedly accepted for replay")
+
+
+def _check_k_grouped_nopad_wgrad_contract():
+    if not get_acc_check():
+        return
+    _check_wgrad_dump_replay()
+    previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        _check_wgrad_invalid_output_modes()
+        _check_wgrad_bf16_accumulation()
+        for m, n in ((64, 64), (192, 320), (256, 256), (2560, 640)):
+            _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n)
+        # Mean K=320 with empty experts, partial panels and one longer reduction.
+        for m, n in ((1280, 2560), (2560, 640)):
+            _check_wgrad_fp32_accumulates_into_separate_expert_buffers(m, n, [0, 1, 319, 960] * 4)
+        _check_wgrad_fp32_pointer_table_graph_with_changing_expert_ends()
+        _check_wgrad_invalid_fp32_pointer_table()
+        for indirect in (False, True):
+            _check_wgrad_fp32_tall_projection_accumulation(indirect)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+    print("KGroupedNopad wgrad contract: passed")
+
+
 def test_k_grouped_gemm_contiguous(args) -> None:
     _test_k_grouped_bf16(args, nopad=False)
+
+
+def _check_unstacked_bf16_projections(projection):
+    # Device assertions poison the context. Check the zero-row fast path in a child.
+    import json
+    import sys
+
+    child = """
+import json, sys, torch
+sys.path[:] = json.loads(sys.argv[1])
+import deep_gemm
+torch.cuda.set_device(int(sys.argv[2]))
+x = torch.empty((0, 256), device="cuda", dtype=torch.bfloat16)
+weights = torch.empty((2, 256, 256), device="cuda", dtype=x.dtype)
+ptrs = torch.tensor([w.data_ptr() for w in weights], device="cuda", dtype=torch.int64)
+ends = torch.zeros(2, device="cuda", dtype=torch.int32)
+deep_gemm.m_grouped_bf16_gemm_nn_nopad(x, ptrs, torch.empty_like(x), ends)
+torch.cuda.synchronize()
+print("valid empty projection passed", flush=True)
+ends[1] = 1
+deep_gemm.m_grouped_bf16_gemm_nn_nopad(x, ptrs, torch.empty_like(x), ends)
+torch.cuda.synchronize()
+"""
+    proc = subprocess.run([sys.executable, "-c", child, json.dumps(sys.path), str(torch.cuda.current_device())],
+                          capture_output=True, text=True, timeout=180)
+    log = proc.stdout + proc.stderr
+    assert proc.returncode != 0 and "valid empty projection passed" in log, log
+    assert "cu_seqlens must" in log or "device-side assert" in log, log
+
+    # Adjacent, aligned workspace slices are independent even with shared storage.
+    workspace = torch.randn((512, 256), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn_like(workspace[:256])
+    table = torch.tensor([weight.data_ptr()], device="cuda", dtype=torch.int64)
+    boundary = _wgrad_expert_ends([256])
+
+    def run_slice(dst):
+        if projection == "nn":
+            deep_gemm.m_grouped_bf16_gemm_nn_nopad(workspace[:256], table, dst, boundary)
+        else:
+            deep_gemm.m_grouped_bf16_gemm_nt_nopad(workspace[:256], weight_ptrs=table, out=dst, ends=boundary)
+
+    run_slice(workspace[256:])
+    ref = workspace[:256].float() @ (weight.float() if projection == "nn" else weight.float().T)
+    assert (workspace[256:].float() - ref).norm() < 0.004 * ref.norm()
+    _expect_wgrad_error(lambda: run_slice(workspace[128:384]), "expert projection output overlaps")
+
+    # FC1 and FC2. Empty experts and tails straddling a 256-row boundary.
+    for k, n, counts in ((1280, 2560, [0, 3, 1025, 0]), (2560, 640, [0, 3, 265, 0]),
+                         (640, 1280, [0, 1, 2, 0] * 64)):
+        ends = _wgrad_expert_ends(counts)
+        dy = torch.randn((sum(counts), k), device="cuda", dtype=torch.bfloat16)
+        weights = [torch.randn((k, n), device=dy.device, dtype=dy.dtype) for _ in counts]
+        ptrs = torch.tensor([w.data_ptr() for w in weights], device=dy.device, dtype=torch.int64)
+        if projection == "nn":
+            x = dy
+            y = dy.new_empty((sum(counts), n))
+
+            def project():
+                deep_gemm.m_grouped_bf16_gemm_nn_nopad(x, ptrs, y, ends)
+        else:
+            x = dy.new_empty((sum(counts), n)).normal_()
+            y = torch.empty_like(dy)
+
+            def project():
+                deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs, out=y, ends=ends)
+
+        def check(rows, experts):
+            ref = torch.cat([part.float() @ (w.float() if projection == "nn" else w.float().T)
+                             for part, w in zip(x.split(rows), experts, strict=True)])
+            assert (y.float() - ref).norm() < 0.004 * ref.norm()
+
+        y.fill_(float("nan"))
+        project()
+        check(counts, weights)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            project()
+        ptrs.copy_(ptrs.flip(0))
+        ends.copy_(_wgrad_expert_ends(counts[::-1]))
+        y.fill_(float("nan"))
+        graph.replay()
+        check(counts[::-1], reversed(weights))
+        if projection == "nt":
+            _expect_wgrad_error(
+                lambda: deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs[:-1], out=y, ends=ends),
+                "one device int64 weight address",
+            )
 
 
 def test_k_grouped_gemm_nopad(args) -> None:
@@ -2305,12 +2747,27 @@ def _test_k_grouped_bf16(args, *, nopad):
         raise ValueError("groups, m, n and k must be integers")
     if groups <= 0 or min(m, n, sum_k) < 0 or max(groups, m, n, sum_k) > 2**31 - 1:
         raise ValueError("Invalid K-grouped dimensions")
+    bf16_output = bool(args.get("bf16_output"))
+    default_mode = "overwrite" if bf16_output else "separate" if args.get("separate_c") else "alias"
+    mode = args.get("output_mode", default_mode)
+    if not bf16_output and mode == "overwrite" and (not nopad or m % 64 or n % 64 or args.get("graph_replay")):
+        raise ValueError("FP32 overwrite requires tiled no-pad wgrad without graph replay")
+    if mode not in ("overwrite", "alias", "separate") or args.get("indirect"):
+        raise ValueError("unsupported K-grouped replay mode")
+    if "separate_c" in args and bool(args["separate_c"]) != (mode == "separate"):
+        raise ValueError("inconsistent output_mode and separate_c")
+    if args.get("graph_replay") and bf16_output and mode != "overwrite":
+        raise ValueError("unsupported output_mode for graph replay")
+    if bf16_output and (not nopad or min(m, n) <= 0 or m % 64 or n % 64):
+        raise ValueError("BF16 output requires KGroupedNopad and M/N divisible by 64")
     if args.get("graph_replay"):
         if (not nopad or args.get("separate_c")
                 or sum_k == 0 or min(m, n) == 0 or m % 8 or n % 8):
             raise ValueError("KGroupedNopad graph replay requires positive capacity, M/N divisible by 8, "
-                             "and aliased C/D")
-        _check_k_grouped_nopad_graph(groups, m, n, sum_k, args.get("seed", 0))
+                             "and aliased C/D in FP32 mode")
+        if bf16_output and get_benchmark():
+            raise ValueError("Run BF16 overwrite benchmarks without graph_replay:1 to time the specified workload")
+        _check_k_grouped_nopad_graph(groups, m, n, sum_k, args.get("seed", 0), bf16_output=bf16_output)
         return
     k_alignment = 1 if nopad else 128
     distribution = args.get("distribution", "uniform")
@@ -2334,7 +2791,7 @@ def _test_k_grouped_bf16(args, *, nopad):
                    for k, physical in zip(logical_ks, ks))):
         raise ValueError("logical_ks must fit each physical K segment")
     repeats = args.get("repeats", 2)
-    separate_c = args.get("separate_c", 0)
+    separate_c = args.get("separate_c", int(mode == "separate"))
     if type(repeats) is not int or repeats < 1 or separate_c not in (0, 1):
         raise ValueError("repeats must be positive; separate_c must be 0 or 1")
     a_capacity = args.get("a_capacity", sum_k)
@@ -2358,6 +2815,38 @@ def _test_k_grouped_bf16(args, *, nopad):
         a[begin + logical:begin + physical].zero_()
         b[begin + logical:begin + physical].zero_()
         begin += physical
+    if bf16_output or mode == "overwrite":
+        dtype = torch.bfloat16 if bf16_output else torch.float32
+        ends = _wgrad_expert_ends(ks)
+        shape = (groups, m, n)
+        storage = None
+        if _acc_check and not get_benchmark():
+            # Preserve the 16-byte alignment while checking writes on both sides.
+            storage = torch.full((groups * m * n + 16,), float("nan"), device="cuda", dtype=dtype)
+            out = storage[8:-8].view(shape)
+        else:
+            out = torch.empty(shape, device="cuda", dtype=dtype)
+
+        initial = None if mode == "overwrite" else torch.randn_like(out)
+        if mode == "alias":
+            out.copy_(initial)
+        source = out if mode == "alias" else initial
+
+        def launch_wgrad():
+            deep_gemm.k_grouped_bf16_wgrad_nopad(a, b, out, ends, c=source)
+
+        launch_wgrad()
+        if _acc_check:
+            _check_k_grouped_wgrad_output(out, a, b, ks, initial)
+            if storage is not None:
+                assert storage[:8].isnan().all() and storage[-8:].isnan().all(), "BF16 output guard modified"
+            # The representative unequal-capacity check-in also covers the API contract.
+            if bf16_output and mode == "overwrite" and (m, n, ks, a_capacity, b_capacity) == (256, 256, [0, 1, 65, 0, 257, 15], 383, 447):
+                _check_k_grouped_nopad_wgrad_contract()
+        if get_benchmark():
+            _benchmark_k_grouped_wgrad_output(launch_wgrad, m, n, sum(logical_ks), mode)
+        return
+
     initial = torch.randn((groups, m, n), device="cuda", dtype=torch.float32)
     layout = torch.tensor(ks, device="cuda", dtype=torch.int32)
     if use_psum_layout:
@@ -3101,6 +3590,26 @@ def test_m_grouped_gemm_fused(args) -> None:
 def test_m_grouped_gemm_nopad(args) -> None:
     if args['data_type'] == 'w4a8_nvfp4':
         return run_nvfp4_case(args)
+    if "projection" in args:
+        projection = args["projection"]
+        if args["data_type"] != torch.bfloat16 or projection not in ("nt", "nn") or not is_ppu1v5_device():
+            raise ValueError("expert projection requires PPU1.5 BF16 and projection:nt or nn")
+        if not get_acc_check():
+            # ACU profiles exactly one projection, without references or graph replays.
+            m, n, k, groups = (args[key] for key in ("m", "n", "k", "groups"))
+            x = torch.empty((m, k), device="cuda", dtype=torch.bfloat16)
+            out = x.new_empty((m, n))
+            weights = x.new_empty((groups, n, k) if projection == "nt" else (groups, k, n))
+            ptrs = torch.tensor([w.data_ptr() for w in weights], device=x.device, dtype=torch.int64)
+            ends = torch.arange(1, groups + 1, device=x.device, dtype=torch.int32) * m // groups
+            if projection == "nt":
+                deep_gemm.m_grouped_bf16_gemm_nt_nopad(x, weight_ptrs=ptrs, out=out, ends=ends)
+            else:
+                deep_gemm.m_grouped_bf16_gemm_nn_nopad(x, ptrs, out, ends)
+        else:
+            _check_unstacked_bf16_projections(projection)
+            print(f"BF16 expert projection {projection} passed")
+        return
     print('Testing grouped nopad GEMM:')
     num_groups, m, n, k, d, distribution = args['groups'], args['m'], args['n'], args['k'], args['data_type'], args['distribution']
     UT = f"test_m_grouped_gemm_nopad->test_func: GroupedNoPad,data_type:{d},groups:{num_groups},m:{m},n:{n},k:{k}"
