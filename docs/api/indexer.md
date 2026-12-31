@@ -17,6 +17,7 @@ The weighted MXFP4 entry points do not silently quantize FP8 inputs.
 | Sparse INT8 / MXFP4 | BF16 | Fixed BF16 | 1 (flatten multiple Q per request) |
 | FP8 AVG | none | BF16 by default; optional FP32 | 1–6 |
 | FP4 AVG | none | Fixed BF16 | 1–6 |
+| Paged MoBA (M890) | none | FP32 or selected block IDs and positions | single span or ragged batch |
 | INT8 AVG (810E only) | none; explicit Q quantization scales | Fixed BF16 | 1–6 |
 
 Dense FP8 on M890 and dense INT8 on 810E support logical head dimensions
@@ -24,11 +25,12 @@ Dense FP8 on M890 and dense INT8 on 810E support logical head dimensions
 Logical D32 is unsupported and rejected by the non-paged/paged compute
 entries and explicit paged metadata configuration, including FP8 AVG.
 MXFP4 DSA, AVG and sparse remain restricted to logical D128 (packed D64).
+Paged MoBA uses logical D256 and pools 32 BF16 heads before scoring.
 
 Legacy `clean_logits` parameters default to False and reject True.
 All AVG APIs omit `clean_logits`; nonpaged AVG requires `max_seqlen_k > 0`.
 New weighted MXFP4 APIs have no `clean_logits` or `logits_dtype` parameter.
-Logits outside the per-query valid window are unspecified: mask or supply
+For DSA, AVG and sparse, logits outside the per-query valid window are unspecified. Mask or supply
 valid lengths to top-k. The library does not call DeepSelect internally.
 
 ## Supported head dimensions and head counts
@@ -63,6 +65,10 @@ packed tensor dimension of 64. All other head dimensions are unsupported and rej
 | `fp8_fp4_mqa_avg_logits` | MXFP4 / M890 | 128 | 4, 8 |
 | `fp8_paged_mqa_avg_logits` | FP8 / M890 | 64, 128 | 4 |
 | `fp8_fp4_paged_mqa_avg_logits` | MXFP4 / M890 | 128 | 4, 8 |
+| `fp8_fp4_paged_mqa_moba_logits` | Q8K4 / M890 | 256 | 32 |
+| `fp8_fp4_paged_mqa_moba_logits_topk` | Q8K4 / M890 | 256 | 32 |
+| `fp8_fp4_paged_mqa_moba_logits_ragged` | Q8K4 / M890 | 256 | 32 |
+| `fp8_fp4_paged_mqa_moba_logits_topk_ragged` | Q8K4 / M890 | 256 | 32 |
 
 Compute and explicit paged metadata enforce the head counts above.
 The dense metadata stub performs no validation. Sparse metadata has no D/H
@@ -72,7 +78,9 @@ arguments and targets its fixed-layout compute APIs.
 
 The following signatures match the current pybind exports in
 `csrc/apis/attention.hpp` and are available under `deep_gemm`.
-All functions except `get_mqa_logits_metadata` return `torch.Tensor`.
+Compute functions return `torch.Tensor` by default. Both MoBA TopK functions
+return a pair of tensors. The ragged MoBA logits function returns a list
+of tensors, one per request.
 `get_mqa_logits_metadata` is a compatibility stub returning `None`. Other
 metadata tensors are opaque and must be produced and consumed by the same
 backend/version. Parameter order and
@@ -325,6 +333,415 @@ schedule from the current GPU tensors. Derive `Q`/`output_size` from host-known
 batch planning information when available; avoid GPU `.item()` reads in the
 hot path. Mask invalid logits using each query's own context length before
 Top-K.
+
+## Paged MoBA indexer on M890
+
+```python
+def fp8_fp4_paged_mqa_moba_logits(q, fused_kv_cache, block_table, start_pos) -> torch.Tensor: ...
+def fp8_fp4_paged_mqa_moba_logits_topk(q, fused_kv_cache, block_table, start_pos, tile_size=0, sorted=False) -> tuple[torch.Tensor, torch.Tensor]: ...
+```
+
+These two calls handle one request. Supply the transformed query heads before
+pooling. MoBA averages the 32 heads and computes a **signed** dot product
+with each historical block key. It preserves negative scores and takes
+no per-head weights. The Q8K4 prefill path quantizes the pooled query to
+E4M3 internally. Up to four rows use the direct paged decode path with
+normalized half products and FP32 accumulation.
+
+- `q` is contiguous BF16 with shape `[rows, 32, 256]`.
+- `fused_kv_cache` is a uint8 view of the indexer keys with shape
+  `[pages, 16, 136]`. Each record contains 128 packed MXFP4 bytes and
+  eight scale bytes, one per group of 32 channels. A page covers 16
+  four-token blocks. The last two dimensions are contiguous. The base
+  address and the page stride in bytes must be multiples of eight.
+- `block_table` is a contiguous 1-D int32 map from logical pages to
+  valid physical page IDs. Provide at least `ceil((start_pos + rows) / 64)`
+  entries. All input tensors must reside on the same device.
+- `start_pos` is the zero-based token position of the first query.
+  The span satisfies `0 <= start_pos < start_pos + rows <= 10 * 2**20`.
+
+For row `i`, the eligible logical block IDs are
+`0 <= j < (start_pos + i) // 4`. The current block is handled by the
+attention operator. The logits function returns FP32 scores with shape
+`[rows, (start_pos + rows - 1) // 4]` and a row stride that may include padding. Ineligible
+columns hold negative infinity. Request the full matrix only when needed.
+
+```python
+# Route directly from the paged indexer cache.
+block_ids, positions = deep_gemm.fp8_fp4_paged_mqa_moba_logits_topk(
+    q, fused_kv_cache, block_table, start_pos
+)
+```
+
+Both outputs are int32. `block_ids` has shape `[rows, 511]` with `-1`
+padding for missing history. `positions[i] == start_pos + i`. Both single
+and ragged TopK accept `sorted=True` for decreasing FP32 score with ties
+broken by increasing logical block ID, including ties at rank 511 across
+shards. The default leaves order and tie selection unspecified and uses
+the original dispatch. In that mode prefill uses
+compressed scores and re-evaluates candidates near the cutoff at the
+precision of the logits path. The fused API avoids retaining a dense
+FP32 prefill matrix. With `tile_size=0` it chooses the query tile size
+automatically. An explicit size must be a multiple of 64 from 64 to 4096.
+
+### Ragged batches
+
+```python
+def fp8_fp4_paged_mqa_moba_logits_ragged(
+    q, fused_kv_cache, block_table, cu_seqlens_q, start_positions
+) -> list[torch.Tensor]: ...
+
+def fp8_fp4_paged_mqa_moba_logits_topk_ragged(
+    q, fused_kv_cache, block_table, cu_seqlens_q, start_positions, tile_size=0, sorted=False
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+```
+
+Concatenate the queries in request order. Pass cumulative query offsets
+and starting token positions as integer sequences on the host. For a batch
+of size `B`, `cu_seqlens_q` contains `B + 1` nondecreasing offsets starting
+at zero and ending at `q.size(0)`. Each request must end at or before
+10,485,760 tokens. Empty requests are allowed if at least one query remains.
+
+Use an int32 device page table of shape `[B, max_pages]` with contiguous
+columns. Each row maps the pages of one request. Size the table for the
+longest nonempty request. Physical pages may be shared. Block IDs and
+token positions are relative to each request.
+
+```python
+from deep_gemm.moba_native import RaggedMobaRouter
+
+# Append 512 queries to one request and decode one token for another.
+offsets = [0, 512, 513]
+starts = [65536, 2048]
+router = RaggedMobaRouter(offsets, starts, q.device, tile=512)
+block_ids, positions = router(q, fused_kv_cache, block_table)
+assert block_ids.shape == (513, 511)
+assert positions.shape == (513,)
+```
+
+The reusable router has the same result layout as the ragged TopK function.
+Use one caller stream per router and keep the request metadata fixed.
+Copy the outputs before the next call if they must survive workspace reuse.
+`router.workspace_bytes` excludes inputs and returned tensors.
+
+For equal-size decode batches, set `fused_decode=True` on the reusable
+router to try combined scoring and selection. The fast path handles one
+to eight queries per request, equal start positions of at least 2048 and
+an end position up to 1,048,576. Align the cache base and stride to 16
+bytes. A 128-byte alignment enables additional packed and grouped kernels.
+Check `router.fused_queries` after construction. Zero indicates regular
+dispatch. For a supported batch the plan retains packed bins or bounded
+candidate lists and resolves the cutoff without a dense FP32 score grid.
+
+Pass the original logical page table, even for scattered allocations.
+On long histories producer warps can group reads by physical page range.
+They load each key tile once for the queries in a request and overlap
+the next load with FP4 expansion and FP8 dot products. A consumer warp
+compacts the candidates and restores logical block IDs. Only the read
+schedule changes. The router keeps the causal tail in logical order and
+leaves the page table and cache untouched.
+
+`router.decode_stats` exposes device-side counts, bound bits and fallback
+codes. Code 0 indicates regular selection, 1 a streaming rescan and 2 a
+candidate radix pass. Highly variable key scales can cause frequent
+rescans. Small batches can also be faster on the default path. Measure
+the target distribution before opting in. Keep these statistics on the
+device during graph capture.
+
+For fixed prefill spans up to 1,048,576 tokens, `refine_topk=True` repeats
+the compact cutoff comparison with FP32 products per group of 32 channels.
+This reuses the existing workspace. A candidate already discarded in
+another bin cannot be recovered. Neither option guarantees identical
+membership across floating-point implementations at a tied cutoff.
+
+The ragged logits function returns one FP32 matrix per request, with shape
+`[0, 0]` for empty requests. Dense output size grows with the full history.
+TopK bounds temporary score storage by splitting long histories into shards
+of at most 1,048,576 tokens. It merges candidates across shards and
+recomputes ambiguous boundary scores. On supported prefill shapes, a second
+stream prepares K and finishes earlier selections alongside scoring. Both
+streams rejoin before the caller reuses the workspace.
+
+### Dynamic replay and proposal anchors
+
+`DynamicMobaRouter` keeps the workspace and graph topology fixed. Supply
+contiguous int32 device vectors for all request metadata. The router
+always returns stable rankings for fresh queries. It uses the same BF16
+queries and packed MXFP4 index keys described above.
+
+```python
+from deep_gemm.moba_native import DynamicMobaRouter
+
+# q is [8, 32, 256]. pages is [4, 16384] for four resident request slots.
+router = DynamicMobaRouter(8, 2, 1 << 20, q.device, max_query_len=4, num_slots=4)
+offsets = torch.tensor([0, 4, 5], dtype=torch.int32, device=q.device)
+starts = torch.tensor([8188, 4095], dtype=torch.int32, device=q.device)
+slots = torch.tensor([3, 0], dtype=torch.int32, device=q.device)
+anchors = torch.tensor([3, 4], dtype=torch.int32, device=q.device)
+reuse = torch.zeros_like(starts)
+
+def step():
+    return router(q, fused_kv_cache, pages, offsets, starts,
+                  request_indices=slots, anchor_rows=anchors, reuse=reuse)
+
+stream = torch.cuda.Stream()
+stream.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(stream):
+    step()  # warm up all selected JIT entries before capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        ids, positions = step()
+    graph.replay()  # save the two anchors
+    # Continue each request with one draft query, preserving the addresses.
+    anchors.fill_(-1)
+    reuse.fill_(1)
+    offsets[1:].copy_(torch.arange(1, 3, device=q.device, dtype=torch.int32))
+    starts.add_(torch.tensor([4, 1], device=q.device, dtype=torch.int32))
+    graph.replay()
+torch.cuda.current_stream().wait_stream(stream)
+```
+
+The first three capacities are total query rows, request count and maximum
+context in tokens. Set `max_query_len` to the maximum appended rows per
+request. Values up to four use a flat decode grid, including four-query
+verification. A larger value also supports mixed prefill and short requests.
+Choose a small set of capacity buckets for different context ranges. A
+single 10M-capacity graph can serve shorter requests, but still launches
+grids for its full capacity.
+
+- `cu_seqlens_q` holds `max_requests + 1` nondecreasing offsets starting
+  at zero. Its last entry is at most `max_rows`. Equal offsets denote empty
+  requests. The entire batch may be empty. Unused query rows return -1
+  for both IDs and positions. Each active span must fit the capacities.
+- `start_positions` contains the exact first token position for each
+  request. Update it after speculative rejection. If given exact end
+  lengths, subtract the number of queries per request on the device.
+- `request_indices` maps requests to rows of both the page table and
+  anchor history. It defaults to the identity. Use distinct active slots
+  when saving. Page tables must cover the maximum context and contain
+  valid physical pages for all visible keys.
+- `anchor_rows` contains a flattened query row per request or -1. A live
+  anchor must belong to that request. It saves the position and 511
+  ranked IDs. `reuse` uses nonzero entries to request reuse. Saving takes
+  precedence. A missing anchor or a start before the anchor triggers
+  fresh scoring. A live request starting before its saved position
+  invalidates that anchor even if reuse is disabled. Advancing again
+  does not restore it. Empty spans leave the slot unchanged. Omit both
+  arguments for ordinary stable routing.
+- A reuse step retains the highest-ranked anchor prefix that still fits,
+  then appends newly completed blocks in increasing logical ID order.
+  The result preserves the anchor order for the retained prefix.
+  `router.reuse_anchors(offsets, starts, request_indices=slots)` performs
+  only that operation without Q, K or a page table. It returns -1 IDs
+  and positions for missing or rolled-back requests.
+- To share anchors between separately captured graphs, construct the
+  second router with `history=router.history`. This contiguous int32
+  tensor has shape `[num_slots, 512]` and starts filled with -1. Invalidate
+  released slots with `router.reset(slots)` before reassigning them.
+  Use `router.reset()` for all slots. Keep each layer's history separate.
+
+Capture after warmup. Reuse the same tensor addresses and optional
+argument set. Mutate their contents on the caller stream, including page
+maps, query offsets, slots and anchor actions. Copy results before the
+next call if needed. Order all accesses to shared history on one stream
+or with explicit events.
+
+For pure decode or four-query verification, capture a separate plan with
+`max_query_len=1` or `4`. Mixed plans retain their fixed launch grid.
+Empty requests, reused rows, requests with at most four queries and
+empty K shards bypass the full prefill producer. Dense tiles keep the
+balanced schedule. The explicit-scale handler also checks the live span.
+
+Ordered prefill keeps compressed scores for one query tile and one
+bounded K shard. For fewer than 16384 padded block columns, it uses
+24-bit prefixes (16 bits on the explicit-scale path). It resolves
+ambiguous prefixes among the winners and at the cutoff with exact MMA
+replay. For wider tiles, each 16-key page uses a 16-bit peak and one
+byte per key. A page whose clipping could affect selection contributes
+all its visible keys. Across shards, a certified prefix floor filters
+later pages. The final merge replays surviving candidates from the
+paged cache and ranks by the exact score and the logical block ID.
+
+If a shortlist overflows or the page pilot cannot certify a floor, a
+streaming selector visits the affected shard in 512-key chunks. An
+entire row can require replay in this case. Neither prefill path writes
+a dense FP32 score matrix. Up to four direct decode queries retain their
+existing FP32 scratch. `tile=0` uses up to 1024 rows. `workspace_bytes`
+excludes the returned tensors and persistent 2048 bytes per history slot.
+
+### Split FP8 Verify4 on M890P
+
+Use this entry for four consecutive causal queries per request. It accepts
+a separate E4M3 block cache and one FP32 scale per block. No conversion to
+MXFP4 is required. The other paged MoBA APIs keep their original layouts,
+score ordering and padding conventions.
+
+```python
+from deep_gemm.moba_native import probe_verify4_scan_order
+
+rows, capacity = q.shape[0], 192 * 1024
+# Run once before graph capture, or supply the serving runtime's tile order.
+order = probe_verify4_scan_order(rows, capacity, q.device)
+nbytes = deep_gemm.get_moba_verify4_workspace_size(rows, capacity, compressed=True)
+work = torch.empty(nbytes, dtype=torch.uint8, device=q.device)
+out = torch.empty((rows, 511), dtype=torch.int32, device=q.device)
+
+def verify():
+    return deep_gemm.fp8_split_paged_mqa_moba_topk_verify4(
+        q, route_keys, route_scales, req_to_token, slots, lengths,
+        topk=511, max_context_len=capacity, scan_order=order,
+        compressed=True, workspace=work, out=out,
+    )
+
+verify()  # Warm the three on-demand JIT entries before capture.
+```
+
+| Input | Layout |
+| --- | --- |
+| `q` | BF16 `[R, 32, 256]`, unit feature stride, each head and row 8-byte aligned, R a positive multiple of 4 up to 65532 |
+| `route_keys` | E4M3FN or its raw uint8 bytes `[N, 256]`, 16-byte aligned |
+| `route_scales` | Nonnegative finite FP32 `[N]` |
+| `req_to_token` | int32 `[requests, capacity or larger]`, unit last stride, optional row padding |
+| `slots`, `lengths` | int64 and int32 `[R]` respectively. Same slot for all four rows in a quartet, increasing token lengths including the current token |
+| `scan_order` | Optional int32 permutation of `ceil(capacity / 2048)` tiles. Omit to use the probed DeepSelect order |
+| `workspace`, `out` | Optional disjoint uint8 scratch aligned to 16 bytes and int32 `[R, 511]` result |
+
+All tensors are on the same device. Only Q and the request table may
+have padding. For example, `qk.view(R, 33, 256)[:, :32]` has strides
+`(8448, 256, 1)` and can be passed directly. Provide finite queries and keys. Supply only valid cache
+mappings for completed blocks. Logical block `i` uses physical cache row
+`req_to_token[slot, 4*i + 3] >> 2`. For a length L above 2048 the first
+`(L - 1) // 4` completed blocks are eligible. Dense rows with L at most 2048
+and inactive slots use zero-filled outputs. The result contains logical
+block IDs. Rows outside the configured capacity are unsupported. A zero
+`max_context_len` selects the request table width capped at 196608 tokens.
+
+The Top511 set uses descending FP32 scores, with cutoff ties awarded to
+the earliest positions in scan order. The final list is emitted in that
+same scan order, including the strict winners. Within a tile, IDs increase.
+Unsorted DeepSelect order depends on the wheel, row count and score width.
+When omitted, the order is probed once per device, row count and number
+of 512-column tiles. A final partial tile is padded to 512 scores for the
+probe. Warm up each shape outside graph capture. The probe checks both
+full and partial ties and raises if the installed wheel is incompatible.
+To avoid the dependency or share a serving runtime's validated permutation,
+pass `scan_order` explicitly. For increasing logical tile order, use
+`torch.arange((capacity + 2047) // 2048, device=q.device, dtype=torch.int32)`.
+Keep an explicit permutation alive for the lifetime of its captured graph.
+
+The first kernel reduces the 32 heads in FP32 and packs four E4M3
+residuals per query. The second uses one K load for each quartet, evaluates
+eight K=32 panels and applies the query and block scales. The default V2
+epilogue retains the high 16 bits of each monotone FP32 key. The selection
+kernel locates the boundary with 10+6 radix bits, accepts strict winners
+and replays the original MMA only for a partially selected boundary bin.
+A bin with up to 512 entries uses one round of exact comparisons.
+For a wider sparse bin, the CTA gathers up to 2,048 logical IDs at a
+time. Each warp replays up to 16 candidates together even when their
+original columns are far apart. Up to 1,024 IDs and their exact low
+halves fit in the unused part of the shared histogram. Larger batches
+pack each ID and its low half into two consumed 16-bit score slots.
+If the consumed prefix cannot fit both fields, batches write only the
+low halves in place and keep the bitmap. For bins with at least 4,096
+candidates and an average of at least 20 candidates per occupied
+32-column word, the CTA replays uncached 16-column tiles directly in
+place. The final scan always uses logical column order within the
+specified tile permutation, independent of reservation order.
+No full FP32 score matrix is allocated in V2. Set `compressed=False`
+for V1 with FP32 scratch and a 12+10+10 radix selection.
+
+The scratch size in bytes is `R * (1028 + W * element_size)`, with
+`W = 16 * ceil(capacity / 64)` and `element_size` equal to 2 or 4 for V2
+or V1. The 1028 bytes hold the query fragments and one scale. Reuse the
+same buffers on a single stream. For graph replay, keep all shapes,
+addresses, capacity and mode fixed. Update device contents in place.
+
+
+### MXFP4 Verify4 on M890P
+
+```python
+ids = deep_gemm.fp8_fp4_paged_mqa_moba_topk_verify4(
+    q, route_keys, req_to_token, slots, lengths,
+    topk=511, max_context_len=capacity, scan_order=order,
+    compressed=True, workspace=work, out=out,
+)
+```
+
+This entry uses the Split FP8 Verify4 query and metadata contract above.
+It takes one uint8 key tensor. Each physical row holds 128 packed E2M1
+bytes (even channel in the low nibble) followed by eight E8M0 bytes,
+one per group of 32 channels. Use finite scales and finite FP32 scores.
+Both storage layouts require 8-byte base alignment.
+
+* A contiguous `[N, 136]` block cache.
+* A `[pages, 16, 136]` view with contiguous rows within each page. The
+  page stride may include padding and must be a multiple of 8 bytes.
+
+The mapping `req_to_token[slot, 4*i+3] >> 2` is a physical block ID in
+either layout. Each warp loads packed keys in MMA operand order and
+shares each key across the four query rows. The scoring
+kernel interleaves the FP4 MMA projections used by `fp8_vector_pipe_row`
+with FP8 dots over the four query residuals. When all active exponents
+fit the E4M3 window, the projection already includes the K scale.
+This path exchanges only validity bits for masking and retains the
+same FP32 residual reduction order. If any active exponent is
+outside [122, 133], that warp expands unscaled E2M1 values and applies
+each K32 scale in FP32 before the reduction. For E8M0 bytes 224
+through 254 the kernel accumulates those groups separately at 2^-32
+scale and restores the exponent after applying the query scale. This
+leaves headroom for cancellation between large terms. No expanded cache
+is stored in device workspace.
+
+Use the same `get_moba_verify4_workspace_size` and `probe_verify4_scan_order`
+as for Split FP8. Selection scans the high 16 bits of each sortable score.
+The last query in a quartet sets the visible prefix, rounded up to a
+16-column tile. Spare space at the end of each row holds low bits for
+complete 32-column groups, up to half the score width. The cache shrinks
+gradually as the prefix grows past half capacity. A fully cached row
+requires no replay. Otherwise a bin with up to 512 entries gathers and
+replays its boundary IDs. Wider bins reuse cached low bits for individual
+candidates and replay uncached columns. The layout is chosen on device
+at each replay.
+
+The exact ordering target is the FP32 selection on the given
+MXFP4 cache. Quantizing a different cache to MXFP4 can change the chosen
+set of blocks. Use `compressed=False` to compare against the full FP32
+score workspace with the same MXFP4 keys.
+
+
+### Compilation and profiling
+
+Warm up each required shape before graph capture. Host dispatch selects
+the preparation, scoring and selection kernels for the current tile.
+The offline JIT builds one entry per selected specialization on a cache
+miss. The cache key includes the template arguments, header contents and
+compiler options. Addresses, stream and grid dimensions are launch data.
+The standard compile-only mode populates the cache without launching
+kernels or modifying the workspace.
+
+The optional PPU0015 instruction schedule
+requires a matching compiler and assembler. Set `DG_MOBA_ROW_ISA=0`
+before the first call to use the compiler schedule. Existing callers
+that manage their own buffers can keep using
+`deep_gemm.moba_native.MobaRouter` with `indexer="fp8_vector_pipe_row"`.
+
+Set `PPU_LIB_SHOW_PARAMS=1` to record the public single-span and ragged
+TopK calls, including multi-shard spans. Ragged dense logits produce one
+record per nonempty request. The reusable plans, dynamic metadata and
+Verify4 use separate tests. Set `show_log=1` for the single-shard path
+to print its padded key width, tile, record size and windowing decision.
+Replay a recorded shape with
+
+```bash
+python tests/run_deep_gemm.py --format 'PagedMqaMobaLogits,data_type:fp4,seq_len_q:129,start_pos:4095,page_stride:11776,topk:1,tile_size:64'
+```
+
+The record includes the tile and the cache stride in bytes. Ragged TopK
+adds `cu_seqlens_q` and `start_positions` as host integer lists. The
+`sorted` field defaults to zero for records from the original path.
+`topk:0` selects dense logits and `topk:1` selects block IDs and positions.
+Replay regenerates signed keys and a page map. It does not capture input
+values, physical page IDs, or private workspace timing calls.
 
 ## Sparse indexer
 

@@ -23,6 +23,10 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   paged scheduling metadata generation for small batches.
   See the [AVG indexer](docs/api/indexer.md#avg-indexer).
 
+- [Paged MoBA MQA logits](docs/api/indexer.md#paged-moba-indexer-on-m890)
+  on M890 support signed D256 scores and fused TopK over MXFP4 block keys,
+  including ragged batches with up to 10,485,760 tokens per request.
+
 - **810E Mega-mHC**: supports per-token INT8 output in shifted and normal modes.
 
 - **M890 Mega-mHC**: `mega_mhc` adds an optional `shared_expert=None` argument

@@ -2,6 +2,8 @@
 
 #include "../utils/compatibility.hpp"
 #include <torch/extension.h>
+#include <ATen/MemoryOverlap.h>
+#include <c10/core/DeviceGuard.h>
 
 #include <limits>
 #include <mutex>
@@ -11,6 +13,8 @@
 #include "../jit_kernels/impls/ppu0010/mqa_logits.hpp"
 #include "../jit_kernels/impls/ppu0010/paged_mqa_logits.hpp"
 #include "../jit_kernels/impls/ppu0010/sparse_mqa_logits.hpp"
+#include "../jit_kernels/impls/ppu0015/paged_mqa_moba_logits.hpp"
+#include "../jit_kernels/impls/ppu0015/fp8_split_mqa_moba.hpp"
 
 namespace deep_gemm::attention {
 
@@ -918,7 +922,344 @@ torch::Tensor fp8_fp4_paged_sparse_mqa_logits(const std::pair<torch::Tensor, tor
 
 }
 
+// MoBA uses signed logits after pooling the 32 query heads. Its cache
+// stores one D256 key per four tokens. DSA and AVG use different reductions.
+static void check_moba_tensors(const torch::Tensor& q, const torch::Tensor& fused_kv_cache) {
+    TORCH_CHECK(q.is_cuda() and q.dim() == 3 and q.size(1) == 32 and q.size(2) == 256 and
+                q.scalar_type() == torch::kBFloat16 and q.is_contiguous(), "expected BF16 Q [rows, 32, 256]");
+    check_indexer_arch(q.scalar_type(), true);
+    const auto& cache = fused_kv_cache;
+    TORCH_CHECK(cache.device() == q.device() and cache.scalar_type() == torch::kUInt8 and cache.dim() == 3 and
+                cache.size(0) > 0 and cache.size(1) == 16 and cache.size(2) == 136 and cache.stride(1) == 136 and
+                cache.stride(2) == 1 and cache.stride(0) >= 2176 and cache.stride(0) % 8 == 0 and
+                uintptr_t(cache.data_ptr()) % 8 == 0, "expected paged MoBA MXFP4 cache [pages, 16, 136]");
+}
+
+static void check_paged_mqa_moba_inputs(const torch::Tensor& q, const torch::Tensor& fused_kv_cache,
+                                         const torch::Tensor& block_table, int64_t start_pos) {
+    check_moba_tensors(q, fused_kv_cache);
+    constexpr int64_t limit = paged_mqa_moba_logits::MaxContext;
+    TORCH_CHECK(q.size(0) > 0 && q.size(0) <= limit && start_pos >= 0 && start_pos <= limit - q.size(0),
+                "invalid MoBA query span");
+    TORCH_CHECK(block_table.device() == q.device() and block_table.scalar_type() == torch::kInt32 and
+                block_table.dim() == 1 and block_table.is_contiguous() and
+                block_table.numel() >= (start_pos + q.size(0) + 63) / 64, "invalid MoBA block_table");
+}
+
+using paged_mqa_moba_logits::RaggedMobaPlan;
+
+static void check_moba_page_table(const torch::Tensor& q, const torch::Tensor& table, int64_t batch, int64_t pages) {
+    TORCH_CHECK(table.device() == q.device() && table.scalar_type() == torch::kInt32 && table.dim() == 2 &&
+                    table.size(0) == batch && table.size(1) >= pages && table.stride(1) == 1,
+                "expected MoBA block_table [batch, max_pages]");
+}
+
+using paged_mqa_moba_logits::DynamicMobaPlan;
+
+static std::tuple<torch::Tensor, torch::Tensor>
+run_dynamic_moba(const DynamicMobaPlan& plan, const torch::Tensor& q, const torch::Tensor& cache,
+                 const torch::Tensor& table, const torch::Tensor& offsets, const torch::Tensor& starts,
+                 const std::optional<torch::Tensor>& slots, const std::optional<torch::Tensor>& anchors,
+                 const std::optional<torch::Tensor>& reuse, const torch::Tensor& history) {
+    const c10::DeviceGuard guard(q.device());
+    check_moba_tensors(q, cache);
+    TORCH_CHECK(q.device() == plan.positions.device() && q.size(0) == plan.rows, "invalid dynamic MoBA query batch");
+    int64_t capacity = plan.check_history(history, slots.has_value());
+    check_moba_page_table(q, table, capacity, (plan.limit + 63) / 64);
+    plan.launch(q, cache, table, plan.metadata(offsets, 1), plan.metadata(starts), slots ? plan.metadata(*slots) : nullptr,
+                anchors ? plan.metadata(*anchors) : nullptr, reuse ? plan.metadata(*reuse) : nullptr,
+                history.data_ptr<int>());
+    return {plan.indices, plan.positions};
+}
+
+static std::tuple<torch::Tensor, torch::Tensor> run_ragged_moba(const RaggedMobaPlan& plan, const torch::Tensor& q,
+                                                              const torch::Tensor& cache, const torch::Tensor& table,
+                                                              bool refine = false) {
+    const c10::DeviceGuard guard(q.device());
+    check_moba_tensors(q, cache);
+    TORCH_CHECK(q.device() == plan.positions.device() && q.size(0) == plan.total, "invalid MoBA query batch");
+    check_moba_page_table(q, table, plan.batch_size, plan.max_pages);
+    plan.launch(q, cache, table, nullptr, 0, refine);
+    return {plan.indices, plan.positions};
+}
+
+// The one-shot ordered API accepts the same host spans as the original
+// API. Fill device metadata on the caller stream, including during capture.
+// Repeated callers can instead reuse a DynamicMobaPlan and their own vectors.
+static std::tuple<torch::Tensor, torch::Tensor>
+ordered_moba(const torch::Tensor& q, const torch::Tensor& cache, const torch::Tensor& table,
+             const std::vector<int64_t>& offsets, const std::vector<int64_t>& starts, int64_t tile_size) {
+    const c10::DeviceGuard guard(q.device());
+    check_moba_tensors(q, cache);
+    auto pages = RaggedMobaPlan::validate_spans(offsets, starts);
+    int64_t batch = starts.size(), limit = 0, max_q = 0;
+    check_moba_page_table(q, table, batch, pages);
+    for (int64_t b = 0; b < batch; ++b) {
+        int64_t len = offsets[b + 1] - offsets[b];
+        if (len) limit = std::max(limit, starts[b] + len);
+        max_q = std::max(max_q, len);
+    }
+    DynamicMobaPlan plan(q.size(0), batch, limit, max_q, tile_size, q.device());
+    auto spans = torch::empty({2 * batch + 1}, q.options().dtype(torch::kInt32));
+    if (!is_compile_only()) {
+        spans[0].fill_(0);
+        for (int64_t b = 0; b < batch; ++b) {
+            spans[b + 1].fill_(offsets[b + 1]);
+            spans[b + batch + 1].fill_(starts[b]);
+        }
+    }
+    auto* data = spans.data_ptr<int>();
+    plan.launch(q, cache, table, data, data + batch + 1, nullptr, nullptr, nullptr, nullptr);
+    return {plan.indices, plan.positions};
+}
+
+static std::tuple<torch::Tensor, torch::Tensor> fp8_fp4_paged_mqa_moba_logits_topk_ragged(
+    const torch::Tensor& q, const torch::Tensor& cache, const torch::Tensor& table,
+    const std::vector<int64_t>& cu_seqlens_q, const std::vector<int64_t>& start_positions, int64_t tile_size,
+    bool sorted) {
+    TORCH_CHECK(!cu_seqlens_q.empty() && cu_seqlens_q.back() == q.size(0), "invalid MoBA query offsets");
+    auto profiling_guard = paged_mqa_moba_logits::profile_spans(
+        q.size(0), 0, cache.stride(0), tile_size, true, sorted, &cu_seqlens_q, &start_positions);
+    if (sorted) return ordered_moba(q, cache, table, cu_seqlens_q, start_positions, tile_size);
+    RaggedMobaPlan plan(cu_seqlens_q, start_positions, q.device(), tile_size);
+    return run_ragged_moba(plan, q, cache, table);
+}
+
+// Explicit logits for callers needing all scores. The fused selector below
+// can stream the same query span without retaining the FP32 matrix.
+static torch::Tensor fp8_fp4_paged_mqa_moba_logits(const torch::Tensor& q, const torch::Tensor& fused_kv_cache,
+                                                    const torch::Tensor& block_table, int64_t start_pos) {
+    using namespace paged_mqa_moba_logits;
+    const c10::DeviceGuard guard(q.device());
+    check_paged_mqa_moba_inputs(q, fused_kv_cache, block_table, start_pos);
+    if (start_pos + q.size(0) > ShardTokens) {
+        auto profiling_guard = profile_spans(q.size(0), start_pos, fused_kv_cache.stride(0), 128, false, false);
+        const auto width = (start_pos + q.size(0) - 1) / 4;
+        // Early query tiles leave the unseen suffix untouched.
+        auto scores = torch::full({q.size(0), width}, -std::numeric_limits<float>::infinity(),
+                                  q.options().dtype(torch::kFloat32));
+        RaggedMobaPlan plan({0, q.size(0)}, {start_pos}, q.device(), 128, true);
+        plan.launch(q, fused_kv_cache, block_table, scores.data_ptr<float>(), width);
+        return scores;
+    }
+    const WorkspaceLayout layout(q.size(0), start_pos, 4096, Pipeline);
+    auto work = layout.allocate(q.options(), /*retain=*/true, /*select=*/false);
+    auto profiling_guard = profile_moba(layout, start_pos, fused_kv_cache.stride(0));
+    launch_paged_mqa_moba_logits(q, fused_kv_cache, block_table, work, layout, start_pos, 1, false);
+    return work[4].slice(1, 0, (start_pos + q.size(0) - 1) / 4);
+}
+
+// Keep the logical width of each request instead of padding to the longest one.
+static std::vector<torch::Tensor> fp8_fp4_paged_mqa_moba_logits_ragged(
+    const torch::Tensor& q, const torch::Tensor& cache, const torch::Tensor& table,
+    const std::vector<int64_t>& cu_seqlens_q, const std::vector<int64_t>& start_positions) {
+    const c10::DeviceGuard guard(q.device());
+    check_moba_tensors(q, cache);
+    auto pages = RaggedMobaPlan::validate_spans(cu_seqlens_q, start_positions);
+    TORCH_CHECK(cu_seqlens_q.back() == q.size(0), "invalid MoBA query offsets");
+    check_moba_page_table(q, table, start_positions.size(), pages);
+    std::vector<torch::Tensor> result;
+    result.reserve(start_positions.size());
+    for (size_t i = 0; i < start_positions.size(); ++i) {
+        auto lo = cu_seqlens_q[i], hi = cu_seqlens_q[i + 1];
+        if (lo == hi)
+            result.push_back(torch::empty({0, 0}, q.options().dtype(torch::kFloat32)));
+        else
+            result.push_back(fp8_fp4_paged_mqa_moba_logits(q.slice(0, lo, hi), cache, table[i], start_positions[i]));
+    }
+    return result;
+}
+
+static std::tuple<torch::Tensor, torch::Tensor> fp8_fp4_paged_mqa_moba_logits_topk(
+        const torch::Tensor& q, const torch::Tensor& fused_kv_cache, const torch::Tensor& block_table,
+        int64_t start_pos, int64_t tile_size, bool sorted) {
+    using namespace paged_mqa_moba_logits;
+    const c10::DeviceGuard guard(q.device());
+    check_paged_mqa_moba_inputs(q, fused_kv_cache, block_table, start_pos);
+    if (sorted || start_pos + q.size(0) > ShardTokens) {
+        auto profiling_guard = profile_spans(q.size(0), start_pos, fused_kv_cache.stride(0), tile_size, true, sorted);
+        if (sorted)
+            return ordered_moba(q, fused_kv_cache, block_table.unsqueeze(0), {0, q.size(0)}, {start_pos}, tile_size);
+        RaggedMobaPlan plan({0, q.size(0)}, {start_pos}, q.device(), tile_size);
+        plan.launch(q, fused_kv_cache, block_table);
+        return {plan.indices, plan.positions};
+    }
+    const WorkspaceLayout layout(q.size(0), start_pos, tile_size, Row);
+    auto work = layout.allocate(q.options(), /*retain=*/false);
+    auto profiling_guard = profile_moba(layout, start_pos, fused_kv_cache.stride(0));
+    launch_paged_mqa_moba_logits(q, fused_kv_cache, block_table, work, layout, start_pos, 0, true);
+    return {work[1], work[0]};
+}
+
+// Internal entry points for reusable workspaces and separate phase timings.
+static auto get_paged_mqa_moba_logits_workspace(int64_t rows, int64_t start_pos, int64_t tile_size,
+                                                 int64_t mode, bool retain, const torch::Device& device) {
+    const paged_mqa_moba_logits::WorkspaceLayout layout(rows, start_pos, tile_size, mode, retain);
+    return std::make_tuple(layout.tile, layout.width, layout.windowed,
+                           layout.allocate(torch::TensorOptions().device(device), retain));
+}
+
+static void run_paged_mqa_moba_logits(const torch::Tensor& q, const torch::Tensor& fused_kv_cache,
+                                       const torch::Tensor& block_table, const std::vector<torch::Tensor>& work,
+                                       int64_t start_pos, int64_t tile_size, int64_t stage, bool fuse, int64_t mode) {
+    const c10::DeviceGuard guard(q.device());
+    check_paged_mqa_moba_inputs(q, fused_kv_cache, block_table, start_pos);
+    const paged_mqa_moba_logits::WorkspaceLayout layout(q.size(0), start_pos, tile_size, mode);
+    launch_paged_mqa_moba_logits(q, fused_kv_cache, block_table, work, layout, start_pos, stage, fuse);
+}
+
+static torch::Tensor moba_topk_verify4(
+    const torch::Tensor& q, const torch::Tensor& route_keys, const torch::Tensor* route_scales,
+    const torch::Tensor& req_to_token, const torch::Tensor& slots, const torch::Tensor& lengths, int64_t topk,
+    int64_t max_context_len, std::optional<torch::Tensor> scan_order, bool compressed,
+    const std::optional<torch::Tensor>& workspace, const std::optional<torch::Tensor>& out) {
+    TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.size(1) == 32 && q.size(2) == 256 &&
+                    q.scalar_type() == torch::kBFloat16 && q.stride(2) == 1 && q.stride(1) % 4 == 0 &&
+                    q.stride(0) % 4 == 0 && uintptr_t(q.data_ptr()) % 8 == 0,
+                "expected BF16 q [4*B, 32, 256] with contiguous features and 8-byte aligned heads and rows");
+    const c10::DeviceGuard guard(q.device());
+    TORCH_CHECK(get_ppu_arch() == AC_PPU0015 && topk == 511, "Verify4 requires PPU0015 and topk=511");
+    const int64_t rows = q.size(0);
+    auto matches = [&](const torch::Tensor& x, torch::ScalarType type) {
+        return x.device() == q.device() && x.scalar_type() == type && x.is_contiguous();
+    };
+    if (route_scales) {
+        TORCH_CHECK((matches(route_keys, torch::kUInt8) || matches(route_keys, torch::kFloat8_e4m3fn)) &&
+                        route_keys.dim() == 2 && route_keys.size(0) > 0 && route_keys.size(0) <= INT_MAX &&
+                        route_keys.size(1) == 256 && uintptr_t(route_keys.data_ptr()) % 16 == 0,
+                    "expected row-aligned E4M3 keys [N, 256]");
+        TORCH_CHECK(matches(*route_scales, torch::kFloat) && route_scales->dim() == 1 &&
+                        route_scales->numel() == route_keys.size(0), "expected contiguous FP32 route scales [N]");
+    } else {
+        const bool flat = route_keys.dim() == 2 && route_keys.size(1) == 136 && route_keys.is_contiguous();
+        const bool paged = route_keys.dim() == 3 && route_keys.size(1) == 16 && route_keys.size(2) == 136 &&
+                           route_keys.stride(2) == 1 && route_keys.stride(1) == 136 &&
+                           route_keys.stride(0) >= 16 * 136 && route_keys.stride(0) % 8 == 0;
+        TORCH_CHECK((flat || paged) && route_keys.device() == q.device() &&
+                        route_keys.scalar_type() == torch::kUInt8 && route_keys.numel() > 0 &&
+                        route_keys.numel() / 136 <= INT_MAX && uintptr_t(route_keys.data_ptr()) % 8 == 0,
+                    "expected 8-byte aligned MXFP4 keys [N, 136] or [pages, 16, 136]");
+    }
+    TORCH_CHECK(matches(slots, torch::kLong) && matches(lengths, torch::kInt) && slots.dim() == 1 &&
+                    lengths.dim() == 1 && slots.numel() == rows && lengths.numel() == rows,
+                "expected contiguous int64 slots and int32 lengths, one per query");
+    TORCH_CHECK(req_to_token.device() == q.device() && req_to_token.scalar_type() == torch::kInt &&
+                    req_to_token.dim() == 2 && req_to_token.size(0) > 0 && req_to_token.size(0) <= INT_MAX &&
+                    req_to_token.stride(1) == 1 && req_to_token.stride(0) >= req_to_token.size(1),
+                "expected int32 req_to_token with contiguous rows");
+    if (!max_context_len) max_context_len = std::min<int64_t>(req_to_token.size(1), 196608);
+    TORCH_CHECK(max_context_len <= req_to_token.size(1), "context exceeds request table capacity");
+    const paged_mqa_moba_logits::Verify4Layout layout(rows, max_context_len, compressed);
+    if (!scan_order) {
+        scan_order = py::module_::import("deep_gemm.moba_native").attr("_verify4_scan_order")(
+            rows, (layout.width + 511) / 512, q.get_device()).cast<torch::Tensor>();
+    }
+    TORCH_CHECK(matches(*scan_order, torch::kInt) && scan_order->dim() == 1 &&
+                    scan_order->numel() == (layout.width + 511) / 512,
+                "scan_order must contain one int32 entry per 512 columns");
+    TORCH_CHECK(!out || (matches(*out, torch::kInt) && out->dim() == 2 && out->size(0) == rows && out->size(1) == 511),
+                "expected contiguous int32 out [4*B, 511]");
+    TORCH_CHECK(!workspace || (matches(*workspace, torch::kUInt8) && workspace->numel() >= layout.bytes &&
+                               uintptr_t(workspace->data_ptr()) % 16 == 0), "invalid Verify4 workspace");
+    auto result = out ? *out : torch::empty({rows, 511}, q.options().dtype(torch::kInt));
+    auto work = workspace ? *workspace : torch::empty({layout.bytes}, q.options().dtype(torch::kUInt8));
+    if (workspace || out) {
+        at::assert_no_overlap(result, work);
+        // Include padding when checking overlap of strided tables or cache pages.
+        auto check_input = [&](const torch::Tensor& x) {
+            int64_t span = 1;
+            for (int d = 0; d < x.dim(); ++d) span += (x.size(d) - 1) * x.stride(d);
+            const auto storage = x.as_strided({span}, {1});
+            if (workspace) at::assert_no_overlap(work, storage);
+            if (out) at::assert_no_overlap(result, storage);
+        };
+        for (auto input : {&q, &route_keys, &req_to_token, &slots, &lengths}) check_input(*input);
+        if (route_scales) check_input(*route_scales);
+        at::assert_no_overlap(result, *scan_order);
+        at::assert_no_overlap(work, *scan_order);
+    }
+    auto launch = [&](auto meta) {
+        layout.launch(q, route_keys, meta, req_to_token, slots, lengths,
+                      scan_order->data_ptr<int>(), result.data_ptr<int>(), work, compressed);
+    };
+    if (route_scales)
+        launch(route_scales->data_ptr<float>());
+    else
+        launch(int64_t(route_keys.dim() == 3 ? route_keys.stride(0) / 8 : 16 * 17));
+    return result;
+}
+
+static torch::Tensor fp8_split_paged_mqa_moba_topk_verify4(
+    const torch::Tensor& q, const torch::Tensor& route_keys, const torch::Tensor& route_scales,
+    const torch::Tensor& req_to_token, const torch::Tensor& slots, const torch::Tensor& lengths, int64_t topk,
+    int64_t max_context_len, const std::optional<torch::Tensor>& scan_order, bool compressed,
+    const std::optional<torch::Tensor>& workspace, const std::optional<torch::Tensor>& out) {
+    return moba_topk_verify4(q, route_keys, &route_scales, req_to_token, slots, lengths, topk,
+                             max_context_len, scan_order, compressed, workspace, out);
+}
+
+static torch::Tensor fp8_fp4_paged_mqa_moba_topk_verify4(
+    const torch::Tensor& q, const torch::Tensor& route_keys,
+    const torch::Tensor& req_to_token, const torch::Tensor& slots, const torch::Tensor& lengths, int64_t topk,
+    int64_t max_context_len, const std::optional<torch::Tensor>& scan_order, bool compressed,
+    const std::optional<torch::Tensor>& workspace, const std::optional<torch::Tensor>& out) {
+    return moba_topk_verify4(q, route_keys, nullptr, req_to_token, slots, lengths, topk,
+                             max_context_len, scan_order, compressed, workspace, out);
+}
+
 static void register_apis(pybind11::module_& m) {
+    m.def("fp8_split_paged_mqa_moba_topk_verify4", &fp8_split_paged_mqa_moba_topk_verify4,
+          py::arg("q"), py::arg("route_keys"), py::arg("route_scales"), py::arg("req_to_token"),
+          py::arg("slots"), py::arg("lengths"), py::arg("topk") = 511, py::kw_only(),
+          py::arg("max_context_len") = 0, py::arg("scan_order") = py::none(), py::arg("compressed") = true,
+          py::arg("workspace") = py::none(), py::arg("out") = py::none());
+    m.def("fp8_fp4_paged_mqa_moba_topk_verify4", &fp8_fp4_paged_mqa_moba_topk_verify4,
+          py::arg("q"), py::arg("route_keys"), py::arg("req_to_token"),
+          py::arg("slots"), py::arg("lengths"), py::arg("topk") = 511, py::kw_only(),
+          py::arg("max_context_len") = 0, py::arg("scan_order") = py::none(), py::arg("compressed") = true,
+          py::arg("workspace") = py::none(), py::arg("out") = py::none());
+    m.def("get_moba_verify4_workspace_size", [](int64_t rows, int64_t max_context_len, bool compressed) {
+        return paged_mqa_moba_logits::Verify4Layout(rows, max_context_len, compressed).bytes;
+    }, py::arg("rows"), py::arg("max_context_len"), py::arg("compressed") = true);
+    py::class_<DynamicMobaPlan>(m, "_DynamicMobaPlan", py::module_local())
+        .def(py::init<int64_t, int64_t, int64_t, int64_t, int64_t, const torch::Device&>())
+        .def("run", &run_dynamic_moba)
+        .def("reuse_anchors", &DynamicMobaPlan::reuse_anchors)
+        .def_readonly("blocks", &DynamicMobaPlan::indices)
+        .def_readonly("positions", &DynamicMobaPlan::positions)
+        .def_property_readonly("workspace_bytes", &DynamicMobaPlan::workspace_bytes);
+    py::class_<RaggedMobaPlan>(m, "_RaggedMobaPlan", py::module_local())
+        .def(py::init<const std::vector<int64_t>&, const std::vector<int64_t>&, const torch::Device&, int64_t>())
+        .def(py::init([](const std::vector<int64_t>& offsets, const std::vector<int64_t>& starts,
+                         const torch::Device& device, int64_t tile, int fusion) {
+            return std::make_unique<RaggedMobaPlan>(offsets, starts, device, tile, false, fusion);
+        }))
+        .def_readonly("fused_queries", &RaggedMobaPlan::fused_q)
+        .def_readonly("resident", &RaggedMobaPlan::resident)
+        .def_readonly("candidate_capacity", &RaggedMobaPlan::fused_capacity)
+        .def_property_readonly("decode_stats", [](const RaggedMobaPlan& plan) {
+            // Device view only. The kernel never blocks to inspect these counters.
+            return plan.fused_q ? plan.packed.slice(1, 201, 204) : torch::Tensor{};
+        })
+        .def("run", &run_ragged_moba, py::arg("q"), py::arg("cache"), py::arg("table"),
+             py::arg("refine") = false)
+        .def_readonly("blocks", &RaggedMobaPlan::indices)
+        .def_readonly("positions", &RaggedMobaPlan::positions)
+        .def_property_readonly("workspace_bytes", &RaggedMobaPlan::workspace_bytes);
+    m.def("fp8_fp4_paged_mqa_moba_logits_ragged", &fp8_fp4_paged_mqa_moba_logits_ragged,
+          py::arg("q"), py::arg("fused_kv_cache"), py::arg("block_table"), py::arg("cu_seqlens_q"),
+          py::arg("start_positions"));
+    m.def("fp8_fp4_paged_mqa_moba_logits_topk_ragged", &fp8_fp4_paged_mqa_moba_logits_topk_ragged,
+          py::arg("q"), py::arg("fused_kv_cache"), py::arg("block_table"), py::arg("cu_seqlens_q"),
+          py::arg("start_positions"), py::arg("tile_size") = 0, py::arg("sorted") = false);
+    m.def("fp8_fp4_paged_mqa_moba_logits", &fp8_fp4_paged_mqa_moba_logits,
+          py::arg("q"), py::arg("fused_kv_cache"), py::arg("block_table"), py::arg("start_pos"));
+    m.def("fp8_fp4_paged_mqa_moba_logits_topk", &fp8_fp4_paged_mqa_moba_logits_topk,
+          py::arg("q"), py::arg("fused_kv_cache"), py::arg("block_table"), py::arg("start_pos"),
+          py::arg("tile_size") = 0, py::arg("sorted") = false);
+    m.def("_get_paged_mqa_moba_logits_workspace", &get_paged_mqa_moba_logits_workspace);
+    m.def("_run_paged_mqa_moba_logits", &run_paged_mqa_moba_logits);
+
     m.def("int8_mqa_avg_logits", &int8_mqa_avg_logits, py::arg("q"), py::arg("kv"),
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"), py::arg("max_seqlen_k"));
     m.def("int8_paged_mqa_avg_logits", &int8_paged_mqa_avg_logits, py::arg("q"), py::arg("fused_kv_cache"),
