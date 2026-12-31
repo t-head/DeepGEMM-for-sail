@@ -555,6 +555,14 @@ GroupedContiguous,data_type:bf16,groups:2,m:769,n:4096,k:4096,distribution:[1,76
 GroupedContiguous,data_type:bf16,groups:4,m:4095,n:128,k:2048,distribution:[1024,0,127,2944],bf16_regression:accumulation,layout:nn,use_psum_layout:1
 GroupedContiguous,data_type:bf16,groups:4,m:1281,n:3072,k:3072,distribution:[385,0,128,768],bf16_regression:accumulation,use_psum_layout:1
 
+# Stream A or B on a long reduction, with an empty expert and a partial tile.
+GroupedContiguous,data_type:bf16,groups:3,m:4993,n:8,k:6152,distribution:[1,0,4992],bf16_regression:accumulation,use_psum_layout:1
+GroupedContiguous,data_type:bf16,groups:3,m:15,n:10920,k:6144,distribution:[1,0,14],bf16_regression:accumulation,use_psum_layout:1
+
+# Keep one active expert and identical operands across adjacent compact capacities.
+GroupedContiguous,data_type:bf16,groups:2,m:1,n:8192,k:1024,distribution:[0,1],bf16_regression:layout,a_rows:4097,d_rows:4097,capacities:[4095,4096,4097]
+GroupedContiguous,data_type:bf16,groups:2,m:1,n:8,k:6152,distribution:[0,1],bf16_regression:layout,a_rows:4993,d_rows:4993,capacities:[4991,4992,4993]
+
 # Optional C with row IDs and prefix sums, including repeated in-place accumulation.
 GroupedContiguous,data_type:bf16,groups:4,m:479,n:256,k:256,distribution:[119,0,247,113],bf16_regression:accumulation,configs:[1,128,128,64,32,32,3],c_offset:1
 GroupedContiguous,data_type:bf16,groups:5,m:143,n:456,k:192,distribution:[0,3,139,1,0],bf16_regression:accumulation,configs:[1,128,256,64,32,64,2],use_psum_layout:1

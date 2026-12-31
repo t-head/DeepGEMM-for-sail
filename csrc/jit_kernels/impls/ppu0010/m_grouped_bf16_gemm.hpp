@@ -64,9 +64,9 @@ static Config get_wide_grouped_bf16_config(int m, int n, int k, int groups, int 
         }
     }
 
-    // Compact tiles never cross expert boundaries. Allow a partial M tile
-    // for long reductions when the output spans at least twice L2 and
-    // there is capacity for a full tile per expert on average.
+    // In compact mode m bounds every replay, not the current valid row count.
+    // The ends stay on device. Use the capacity only to estimate tile reuse
+    // and the maximum output footprint, never to infer expert boundaries.
     if (m % bm != 0 && !(full_nt && m >= int64_t(groups) * bm && k >= 16 * bk &&
                          int64_t(m) * n >= prop.l2CacheSize))
         return fallback;
@@ -460,13 +460,13 @@ static void m_grouped_gemm_bf16_bf16_bf16_nt_contiguous_impl(const torch::Tensor
                         "Default", kernel_name, enable_sbo_overlap, with_c, stage_c},
         .launch_args = {grid, block, SMSIZE},
         .kernel_params = params};
-    if (stage_c && use_psum_layout && !BIsMNMajor && block_k == 64 &&
+    if (stage_c && !configs.has_value() && use_psum_layout && !BIsMNMajor && block_k == 64 &&
         num_sms_new == device_runtime->get_prop()->multiProcessorCount) {
-        // Decide once on the host. The K loop sees a compile-time flag.
-        const bool deep_square = block_m == 256 && block_n == 256 && num_stages == 4 &&
-                                 prefer_deep_grouped_square(m, n, k, num_groups);
+        // Only default compact NT tiles opt into ordered A/B issue.
+        const bool deep = num_stages == 4 && prefer_deep_grouped_square(m, n, k, num_groups);
+        const bool square = block_m == 256 && block_n == 256 && (num_stages == 3 || deep);
         const bool wide_n = block_m == 128 && block_n == 512 && num_stages == 3 && n >= k;
-        args.launch_info.ordered_ab = deep_square || wide_n;
+        args.launch_info.ordered_ab = square || wide_n;
     }
     const auto& code = Runtime::generate(args);
     const auto& runtime = compiler->build(kernel_name, code);
