@@ -23,6 +23,7 @@
 #include <deep_gemm/common/profiling_interface.cuh>
 #include "compute_block_info.hpp"
 #include "int8_gemm.hpp"
+#include "../ppu0015/a8w8_grouped_resident_a_runtime.hpp"
 
 using namespace deep_gemm_int8;
 namespace deep_gemm {
@@ -891,6 +892,7 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
     }
 
     ConfigTuple cfg;
+    bool from_runtime_lut = false;
     if (configs.has_value()) {
         auto [ns, bm, bn, bk, wm, wn, nst, _sc] = *configs;
         auto smem_config = deep_gemm_int8::get_smem_config(
@@ -907,12 +909,20 @@ static void m_grouped_gemm_a8w8_per_channel_nt_nopad_impl(const torch::Tensor& l
         cfg = deep_gemm_int8::get_best_configs(
             expected_m, n, k, num_groups, num_sms, GemmType::MGroupedNoPad,
             /*max_block_n=*/256, /*runtime_lut_kind=*/lut_kind,
-            /*from_runtime_lut=*/nullptr);
+            /*from_runtime_lut=*/&from_runtime_lut);
     }
 
     auto [num_sms_new, block_m, block_n, block_k, warp_m, warp_n, num_stages, smem_config] = cfg;
     auto SMSIZE = std::get<0>(smem_config);
     int kNumGroups = num_groups;
+
+    if (is_ppu1v5_device() && !is_a8w4 && !from_runtime_lut && !configs.has_value() &&
+        try_launch_a8w8_grouped_resident_a(
+            lhs, lhs_scales, rhs, rhs_scales, out, m_indices, m_rows,
+            m, n, k, num_groups, num_sms_new,
+            block_m, block_k, SMSIZE)) {
+        return;
+    }
 
     if (is_a8w4) {
         TORCH_CHECK(block_k % 64 == 0, "A8W4 requires BLOCK_K to be a multiple of 64");
