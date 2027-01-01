@@ -4,6 +4,7 @@
 #include <torch/extension.h>
 #include "../utils/utils.hpp"
 #include "../jit_kernels/impls/ppu0010/activation_quant.hpp"
+#include "../jit_kernels/impls/ppu0015/per_token_cast_to_fp4.hpp"
 
 namespace deep_gemm::activation {
 static std::pair<int64_t, int64_t> check_input(const torch::Tensor& input, float swiglu_limit, QuantMode mode) {
@@ -131,6 +132,9 @@ static void register_apis(pybind11::module_& m) {
         .value("MXFP8", QuantMode::MXFP8)
         .value("FP8_BLOCK", QuantMode::FP8_BLOCK)
         .value("INT8_CHANNEL", QuantMode::INT8_CHANNEL);
+    m.def("_try_per_token_cast_to_fp4", &try_per_token_cast_to_fp4);
+    m.def("_try_token_fp4_scale_backward", &try_token_fp4_scale_backward);
+
     using Hint = std::optional<int>;
     using Limit = std::optional<float>;
     using Reorder = std::optional<bool>;
