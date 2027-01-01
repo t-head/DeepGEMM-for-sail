@@ -1564,14 +1564,13 @@ namespace deep_gemm {
 // 10-element internal working config: adds warp_k and dense_s2_opt (never exposed via pybind).
 using WorkConfigTuple = std::tuple<int, int, int, int, int, int, int, int, bool, std::tuple<int, int, int>>;
 
-// Standalone Dense (including TP1 RS) avoids the BM256 -> BM128 promotion
-// penalty on M890P. Cancellation-heavy dots can lose accuracy.
+// Dense, AllGather and ReduceScatter share the process-wide FP8 policy.
+// Native accumulation is faster but can lose accuracy on cancellation-heavy dots.
 inline bool dense_fp8_promotion_enabled() {
     static const bool enabled = get_env<std::string>("DG_FP8_CHANNELWISE_PROMOTION") == "1";
     return enabled;
 }
 
-// Multi-rank collectives still require the original long-K policy.
 inline constexpr bool fp8_dense_needs_promotion(int k) { return k > 4096; }
 
 inline bool use_dense_fp8_promotion(int k) {
@@ -1779,7 +1778,7 @@ template <typename Config>
 inline Config constrain_fp8_promotion_config(Config config, int k, int m, int n) {
     const auto refine = [k](Config candidate) {
         auto& [sms, bm, bn, bk, wm, wn, stages, smem] = candidate;
-        if (fp8_dense_needs_promotion(k) && wm * wn > kFp8PromotionMaxWarpArea) {
+        if (use_dense_fp8_promotion(k) && wm * wn > kFp8PromotionMaxWarpArea) {
             bm = std::min(bm, 128);
             wm = bm % 32 == 0 ? 32 : 16;
             smem = deep_gemm_int8::get_smem_config(stages, k, bm, bn, bk, 1);

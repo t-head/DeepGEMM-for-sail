@@ -21,7 +21,6 @@ template <class AG> struct Fp8ChannelwiseAGPolicy : cutlass::gemm::Fp8Channelwis
     static constexpr int ScaleRowStride = AG::PacketK ? (AG::PacketK + AG::PacketPadding) / sizeof(float) : 0;
     static constexpr bool StaticTiles = AG::CopyEngine;
     static constexpr bool SplitPrologue = AG::CopyEngine && AG::PacketLateWait && AG::World == 8;
-    using Promotion = cutlass::gemm::Fp8Promotion<AG::PromoteFp8, AG::Promotion != 0, AG::Promotion == 2>;
 
     template <class Ready>
     static __device__ __forceinline__ void wait(const Ready& ready, int row, int warp) {

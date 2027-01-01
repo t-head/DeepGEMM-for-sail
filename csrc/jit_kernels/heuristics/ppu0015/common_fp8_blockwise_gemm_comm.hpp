@@ -700,7 +700,7 @@ inline Fp8GemmAGConfig make_blockwise_ag_packed(const Fp8GemmAGResources& r,
         stages == 4 && needed > cus && needed <= 2 * cus;
     const int actors = compact_second_wave ? cus :
         std::min(8 * cus, std::max(cus, ceil_div(needed, cus) * cus));
-    auto plan = Fp8GemmAGConfig::peer(math, Fp8GemmAGProducer::Packed, 1, 0, actors);
+    auto plan = Fp8GemmAGConfig::peer(math, Fp8GemmAGProducer::Packed, 1, actors);
     plan.native_mma = true;
     return plan;
 }
@@ -804,7 +804,7 @@ inline Fp8GemmAGConfig select_blockwise_ag_transport(const Fp8GemmAGResources& r
     if (m <= 256 && n <= 4096 && bk == 128 && warps >= 4 && 2 * count <= cus) {
         const int parts = gemm_comm_floor_power_of_two(std::min({8, cus / count, k / (bk * stages)}));
         if (parts > 1 && (parts > 2 || !peer_wave()) && k % (bk * parts) == 0) {
-            auto plan = Fp8GemmAGConfig::peer(config, Fp8GemmAGProducer::Packed, 1, 0, std::min({cus, 16, std::max(4, r.rows())}));
+            auto plan = Fp8GemmAGConfig::peer(config, Fp8GemmAGProducer::Packed, 1, std::min({cus, 16, std::max(4, r.rows())}));
             plan.split_k_parts = parts;
             return plan;
         }
@@ -942,7 +942,7 @@ inline Fp8GemmAGConfig select_blockwise_gemm_ag_config(int m, int n, int k, int 
             (plan.family != Fp8GemmAGFamily::Peer || plan.native_mma) &&
             fits_pipeline && producer_rounds < std::get<6>(config) &&
             m <= fp8_ag_native_mma_m_limit(world, k)) {
-        plan = Fp8GemmAGConfig::peer(config, Fp8GemmAGProducer::Packed, 1, 0, cus);
+        plan = Fp8GemmAGConfig::peer(config, Fp8GemmAGProducer::Packed, 1, cus);
         plan.native_mma = true;
     } else if (native_competitive && windows <= 3 && (windows > 1 || ragged_native) &&
             int64_t(r.rows()) * (k / 128) >= int64_t(world) * scale_lines * 32 &&

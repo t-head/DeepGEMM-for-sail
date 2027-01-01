@@ -57,6 +57,18 @@ inline GemmAGConfig select_gemm_ag_config(GemmCommKind kind, const GemmCommShape
     }
     const bool channelwise = kind == GemmCommKind::FP8Channelwise;
     if (!quantize) {
+        // Blockwise producers can load existing K128 groups. The Channelwise
+        // peer producer needs BF16, so use a row packet for that case.
+        if (ce_available && backend == "auto" && !configs && k % 512 == 0 && k <= 8192) {
+            if (!channelwise)
+                return select_blockwise_gemm_ag_config(m, n, k, world);
+            auto packet = select_channelwise_gemm_ag_config(m, n, k, world);
+            if (packet.family == Fp8GemmAGFamily::Packet)
+                return packet;
+            if (packet.family == Fp8GemmAGFamily::Peer)
+                return Fp8GemmAGConfig::packet(get_fp8_gemm_ag_native_config(m, n, k, world, true, configs),
+                                              std::min(128, m / world));
+        }
         auto plan = Fp8GemmAGConfig::native(get_fp8_gemm_ag_native_config(m, n, k, world, channelwise, configs), 128);
         if (!ce_available && backend == "auto" && !configs && int64_t(m) * k <= INT_MAX) {
             // The prequantized peer kernel reads one owner chunk at a time.
@@ -93,9 +105,9 @@ inline GemmAGConfig select_gemm_ag_config(GemmCommKind kind, const GemmCommShape
         const auto tile = resolve_fp8_ag_tile(plan, shape, world, channelwise);
         const auto& [sms, bm, bn, bk, wm, wn, stages, smem] = tile;
         const int warps = (bm / wm) * (bn / wn);
-        const bool paired = channelwise && k > 4096;
+        const bool paired = channelwise && channelwise_ag_pair_rows(k);
         if (!paired || (warps % 2 == 0 && warps <= 16))
-            return Fp8GemmAGConfig::peer(tile, Fp8GemmAGProducer::Peer, 1, paired ? 2 : 0);
+            return Fp8GemmAGConfig::peer(tile, Fp8GemmAGProducer::Peer);
     }
     return plan;
 }

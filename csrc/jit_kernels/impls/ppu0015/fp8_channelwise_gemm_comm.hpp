@@ -26,7 +26,7 @@ class Fp8ChannelwiseGemmRSRuntime final : public LaunchRuntime<Fp8ChannelwiseGem
         source.header = "deep_gemm/gemm_comm/fp8_channelwise_gemm_comm.cuh";
         source.kernel = "gemm_comm::Fp8ChannelwiseGemmRS";
         source.min_blocks = "GemmKernel::MinBlocksPerMultiprocessor";
-        if (fp8_dense_needs_promotion(args.k)) {
+        if (Native::needs_fp8_promotion(args)) {
             source.dispatch = "cutlass::gemm::Fp8ChannelwiseMainloop";
             source.dispatch_arguments = ", cutlass::gemm::Fp8Promotion<>, gemm_comm::Fp8ChannelwiseRSPolicy";
         }
