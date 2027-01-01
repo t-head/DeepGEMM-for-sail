@@ -153,6 +153,98 @@ def test_mx_activation():
     print('PASS MXFP4 positive limit rounding to BF16 zero')
 
 
+def test_per_token_cast_to_fp4():
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        _check_per_token_cast_to_fp4(dtype)
+
+
+def _check_per_token_cast_to_fp4(dtype):
+    from unittest.mock import patch
+    from deep_gemm.utils import math
+    from deep_gemm.utils.math import _per_token_cast_to_fp4_ref
+
+    # Scale 1.0 keeps all seven midpoints exact. Include both signs, zeros,
+    # a partial last group, and padding across a block boundary.
+    device = torch.accelerator.current_accelerator()
+    ties = torch.tensor([.25, .75, 1.25, 1.75, 2.5, 3.5, 5.], dtype=dtype)
+    limits = torch.full_like(ties, float('inf'))
+    neighbors = torch.cat((ties, torch.nextafter(ties, limits), torch.nextafter(ties, -limits)))
+    x = torch.randn((5, 520), device=device, dtype=dtype)
+    x[0].zero_()
+    x[1].zero_()
+    for start, sign in [(0, 1), (32, -1)]:
+        x[1, start:start + neighbors.numel()] = sign * neighbors
+        x[1, start + 31] = 6.
+    x[2, :4] = torch.tensor([float('nan'), float('inf'), -float('inf'), -0.0])
+    x[3, :4] = torch.tensor([-0.125, 6.0, -6.0, 0.125])
+    # Both shapes span whole blocks. At width 128 the packed group-128
+    # scale still needs three bytes of padding on every row.
+    dense = x[:, :512].contiguous()
+    short = x[:4, :128].contiguous()
+    for gran_k in (32, 128):
+        for ue8m0, packed in [(False, False), (True, False), (True, True)]:
+            for t in (dense, short, x, x[:, :66], torch._neg_view(dense)):
+                values, scales = deep_gemm.per_token_cast_to_fp4(t, ue8m0, gran_k, packed)
+                ref, sf = _per_token_cast_to_fp4_ref(t, ue8m0, gran_k, packed)
+                torch.testing.assert_close(values, ref, rtol=0, atol=0)
+                torch.testing.assert_close(scales, sf, rtol=0, atol=0, equal_nan=True)
+                assert values.is_contiguous() and scales.is_contiguous()
+                if packed:
+                    groups = (t.size(1) + gran_k - 1) // gran_k
+                    assert (scales.view(torch.uint8)[:, groups:] == 127).all()
+
+    # Vary the base alignment independently of the row stride. A packed
+    # row can end in one, two or three bytes, even with aligned input.
+    if torch.get_device_module(device).get_device_capability() == (8, 9) and not deep_gemm.get_compile_mode():
+        layouts = (x[:, :514], x[:, 4:520], x[:, 2:520], x[:, 1:513],
+                   x[:, :66].contiguous(), x[:, :519].contiguous()[:, :512],
+                   x[:, :132:2], x[:4].T, x[:1, :66].expand(5, -1),
+                   x[:, :1].expand(-1, 66), torch._neg_view(x[:, 1:67]))
+        for view in layouts:
+            t = view.detach().requires_grad_()
+            expected = _per_token_cast_to_fp4_ref(t, True, 32, True)
+            _, sf = _per_token_cast_to_fp4_ref(t, False, 32, False)
+            grad = torch.randn_like(sf)
+            ref_dx, = torch.autograd.grad(sf, t, grad)
+            # An eager fallback would otherwise pass all numerical checks.
+            with patch.object(math, '_fp4_groups_and_scales', side_effect=AssertionError('unexpected fallback')):
+                actual = deep_gemm.per_token_cast_to_fp4(t, True, 32, True)
+                _, scale = deep_gemm.per_token_cast_to_fp4(t, False, 32)
+                dx, = torch.autograd.grad(scale, t, grad)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            torch.testing.assert_close(dx, ref_dx, rtol=0, atol=0, equal_nan=True)
+
+    # Cross-thread ties, clamp_min on both sides, NaNs and partial groups.
+    x[0, :32] = 1e-5
+    x[0, 32:64] = 1e-4
+    x[3, 17] = -6.
+    x[4, -8:] = -2.
+    for gran_k in (32, 128):
+        for t in (x[:, :512].contiguous(), x, x[:, :66]):
+            t = t.detach().requires_grad_()
+            codes, scales = deep_gemm.per_token_cast_to_fp4(t, False, gran_k)
+            ref, sf = _per_token_cast_to_fp4_ref(t, False, gran_k, False)
+            assert not codes.requires_grad and scales.requires_grad
+            torch.testing.assert_close(codes, ref, rtol=0, atol=0)
+            torch.testing.assert_close(scales, sf, rtol=0, atol=0, equal_nan=True)
+            # Cover both zero-stride gradients from sum and arbitrary upstream weights.
+            for grad in (torch.ones((), device=device).expand_as(sf), torch.randn_like(sf.T).T):
+                dx, = torch.autograd.grad(scales, t, grad, retain_graph=True)
+                expected, = torch.autograd.grad(sf, t, grad, retain_graph=True)
+                torch.testing.assert_close(dx, expected, rtol=0, atol=0, equal_nan=True)
+
+    # Higher-order derivatives must retain the dependence on the incoming gradient.
+    t = torch.randn((4, 128), device=device, dtype=dtype, requires_grad=True)
+
+    def second_derivative(sf):
+        grad, = torch.autograd.grad(sf.square().sum(), t, create_graph=True)
+        return torch.autograd.grad(grad.sum(), t)[0]
+
+    _, scales = deep_gemm.per_token_cast_to_fp4(t, False)
+    _, sf = _per_token_cast_to_fp4_ref(t, False, 128, False)
+    torch.testing.assert_close(second_derivative(scales), second_derivative(sf), rtol=0, atol=0)
+
+
 def test_fp4_gemm_consumption():
     # Both scale layouts must be directly accepted by the PPU1.5 FP4 GEMM API.
     from deep_gemm.utils.math import per_token_cast_to_fp4, cast_back_from_fp4
@@ -893,3 +985,4 @@ if __name__ == '__main__':
     test_fp4_gemm_consumption()
     test_masked_activation()
     test_masked_fp4_gemm_consumption()
+    test_per_token_cast_to_fp4()

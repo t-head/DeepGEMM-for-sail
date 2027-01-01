@@ -109,17 +109,74 @@ def _quantize_to_fp4_e2m1(x: torch.Tensor) -> torch.Tensor:
     return code.view(torch.int8)
 
 
+class _FP4WithScaleGrad(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, gran_k):
+        from .. import _C
+        result = _C._try_per_token_cast_to_fp4(x, gran_k, False, False)
+        if result is not None:
+            ctx.save_for_backward(x)
+            ctx.gran_k = gran_k
+            # The integer codes have no derivative. Avoid a full-size zero gradient.
+            ctx.set_materialize_grads(False)
+        return result
+
+    @staticmethod
+    def backward(ctx, _grad_codes, grad_scale):
+        from .. import _C
+        x, = ctx.saved_tensors
+        create_graph = torch.is_grad_enabled()
+        if not create_graph:
+            grad_x = _C._try_token_fp4_scale_backward(x, grad_scale, ctx.gran_k)
+            if grad_x is not None:
+                return grad_x, None
+
+        # Higher-order gradients need a differentiable scale computation.
+        with torch.enable_grad():
+            # Stop the inner grad at a view so hooks on x run only once.
+            source = x.view_as(x)
+            _, sf = _fp4_groups_and_scales(source, ctx.gran_k)
+            grad_x, = torch.autograd.grad(sf, source, grad_scale, create_graph=create_graph)
+        return grad_x, None
+
+
 def per_token_cast_to_fp4(x: torch.Tensor, use_ue8m0: bool, gran_k: int = 128,
                           use_packed_ue8m0: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
-    m, n = x.shape
+    """Quantize rows to E2M1 with the even column in the low nibble.
+
+    M890 supports fused casts of strided BF16, FP16 and FP32 inputs with
+    groups of 32 or 128 and even widths. Other inputs use eager operations.
+    """
+    _, n = x.shape
     assert n % 2 == 0
     assert not use_packed_ue8m0 or use_ue8m0
+    # The raw-pointer kernel supports ordinary reverse-mode autograd.
+    if (x.is_cuda and gran_k in (32, 128) and not torch._C._are_functorch_transforms_active()
+            and (use_ue8m0 or torch.autograd.forward_ad.unpack_dual(x).tangent is None)):
+        from .. import _C
+        if not use_ue8m0 and x.requires_grad and torch.is_grad_enabled():
+            result = _FP4WithScaleGrad.apply(x, gran_k)
+        else:
+            result = _C._try_per_token_cast_to_fp4(x, gran_k, use_ue8m0, use_packed_ue8m0)
+        if result is not None:
+            return result
+    return _per_token_cast_to_fp4_ref(x, use_ue8m0, gran_k, use_packed_ue8m0)
+
+
+def _fp4_groups_and_scales(x, gran_k):
+    m, n = x.shape
     padded_n = align(n, gran_k)
     x_padded = torch.zeros((m, padded_n), dtype=x.dtype, device=x.device)
     x_padded[:, :n] = x
     x_view = x_padded.view(m, -1, gran_k)
     x_amax = x_view.abs().float().amax(dim=2).clamp_min(1e-4)
-    sf = x_amax / 6.0
+    return x_view, x_amax / 6.0
+
+
+def _per_token_cast_to_fp4_ref(x, use_ue8m0, gran_k, use_packed_ue8m0):
+    m, n = x.shape
+    x_view, sf = _fp4_groups_and_scales(x, gran_k)
+    padded_n = x_view.size(1) * gran_k
     sf = ceil_to_ue8m0(sf) if use_ue8m0 else sf
     x_scaled = x_view * (1.0 / sf.unsqueeze(2))
     codes = _quantize_to_fp4_e2m1(x_scaled).view(m, padded_n)  # int8, (m, padded_n)

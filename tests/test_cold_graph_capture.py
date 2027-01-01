@@ -20,9 +20,14 @@ def run_worker(kind, phase, cache):
                    stderr=subprocess.STDOUT, check=True)
 
 
-@pytest.mark.parametrize('kind', ['bf16', 'fp8-channel', 'fp8-channel-cute-free', 'fp8-einsum-cute-free', 'fp8-block'])
+@pytest.mark.parametrize('kind', ['bf16', 'fp8-channel', 'fp8-channel-cute-free', 'fp8-einsum-cute-free', 'fp8-block', 'fp4-cast'])
 @pytest.mark.parametrize('cache_state', ['empty', 'disk'])
 def test_cold_graph_capture(kind, cache_state, tmp_path):
+    if kind == 'fp4-cast':
+        import torch
+        device = torch.accelerator.current_accelerator()
+        if torch.get_device_module(device).get_device_capability() != (8, 9):
+            pytest.skip('Fused FP4 casts require PPU 1.5')
     cache = tmp_path / 'jit'
     if cache_state == 'disk':
         # This process exits before capture, retaining only the disk cache.
@@ -44,8 +49,23 @@ def worker(kind, phase):
     def binaries():
         return {str(path.relative_to(cache)) for path in cache.rglob('kernel.hgbin')}
 
+    def token_bytes(x):
+        outputs = []
+        for t in (x.bfloat16(), x.half(), x):
+            outputs.extend(dg.per_token_cast_to_fp4(t, True, 32, True))
+        # Exercise the first backward launch on the autograd worker during capture.
+        source = x.detach().requires_grad_()
+        _, sf = dg.per_token_cast_to_fp4(source, False, 32)
+        outputs.extend(torch.autograd.grad(sf.sum(), source))
+        # A strided FP4 tail leaves a partial scale word in each row.
+        outputs.extend(dg.per_token_cast_to_fp4(x[:, :66], True, 32, True))
+        return torch.cat([t.view(torch.int8) for t in outputs], dim=1)
+
     def inputs(shape, seed):
         generator = torch.Generator().manual_seed(seed)
+        if kind == 'fp4-cast':
+            x = torch.randn(shape, generator=generator)
+            return (x,), token_bytes(x)
         if kind == 'fp8-einsum-cute-free':
             h, b, d, r = shape
             a = torch.randn((b, h, r), generator=generator).bfloat16()
@@ -71,7 +91,9 @@ def worker(kind, phase):
         return tensors, reference
 
     def launch(tensors, out):
-        if kind == 'bf16':
+        if kind == 'fp4-cast':
+            out.copy_(token_bytes(tensors[0]))
+        elif kind == 'bf16':
             dg.bf16_gemm_nt(*tensors, out)
         elif kind == 'fp8-einsum-cute-free':
             dg.fp8_einsum('bhr,hdr->bhd', (tensors[0], tensors[2]), (tensors[1], tensors[3]), out)
@@ -79,6 +101,9 @@ def worker(kind, phase):
             dg.fp8_gemm_nt((tensors[0], tensors[2]), (tensors[1], tensors[3]), out)
 
     def check(actual, reference):
+        if kind == 'fp4-cast':
+            assert torch.equal(actual, reference)
+            return 0.
         assert torch.isfinite(actual).all()
         actual, reference = actual.double(), reference.double()
         diff = ((actual - reference).square().sum() /
@@ -86,15 +111,19 @@ def worker(kind, phase):
         assert diff < .001, diff
         return diff
 
-    if kind == 'fp8-channel-cute-free':
-        target_shape, out_shape = (32, 256, 512), (32, 256)
+    if kind == 'fp4-cast':
+        target_shape = (32, 4096)
+    elif kind == 'fp8-channel-cute-free':
+        target_shape = (32, 256, 512)
     elif kind == 'fp8-einsum-cute-free':
-        target_shape, out_shape = (8, 32, 128, 512), (32, 8, 128)
+        target_shape = (8, 32, 128, 512)
     else:
-        target_shape, out_shape = (128, 256, 256), (128, 256)
+        target_shape = (128, 256, 256)
     target_cpu, reference = inputs(target_shape, 185)
     target = [tensor.to('cuda') for tensor in target_cpu]
-    out = torch.empty(out_shape, dtype=torch.bfloat16, device='cuda')
+    dtype = torch.int8 if kind == 'fp4-cast' else torch.bfloat16
+    sentinel = 0 if kind == 'fp4-cast' else float('nan')
+    out = torch.empty(reference.shape, dtype=dtype, device=target[0].device)
     if phase == 'seed':
         assert not binaries()
         launch(target, out)
@@ -126,6 +155,8 @@ def worker(kind, phase):
     if phase == 'empty':
         new_bins = after - before
         assert new_bins, 'Target must first compile inside capture'
+        if kind == 'fp4-cast':
+            assert len(new_bins) >= 6, 'Expected three packed casts, scale forward/backward and a strided tail'
         if kind in ('fp8-channel-cute-free', 'fp8-einsum-cute-free') and torch.cuda.get_device_capability(0) == (8, 9):
             expected = 'ppu0015_batch_fp8_dense_gemm_cute_free' if kind == 'fp8-einsum-cute-free' else 'ppu0015_fp8_dense_gemm_cute_free'
             assert any(expected in (cache / Path(b).parent / 'kernel.cu').read_text() for b in new_bins), new_bins
@@ -136,13 +167,13 @@ def worker(kind, phase):
         cpu, reference = inputs(target_shape, seed)
         for destination, source in zip(target, cpu):
             destination.copy_(source)
-        out.fill_(float('nan'))
+        out.fill_(sentinel)
         torch.cuda.synchronize()
         graph.replay()
         torch.cuda.synchronize()
         actual = out.cpu()
         diff = check(actual, reference)
-        out.fill_(float('nan'))
+        out.fill_(sentinel)
         launch(target, out)
         torch.cuda.synchronize()
         assert torch.equal(actual, out.cpu()), 'Graph/eager mismatch'
