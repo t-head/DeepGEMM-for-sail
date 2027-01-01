@@ -268,6 +268,15 @@ def check_config_guards():
             assert gemm_rs_config(kind, 8, 7168, 3072, world)[0] == 1
     finally:
         deep_gemm.set_num_sms(sm_budget)
+    # Wide direct-send tiles must leave room for operands after warp splitting.
+    promotion = os.environ.get('DG_FP8_CHANNELWISE_PROMOTION') == '1'
+    for tp, m, n, k in ((2, 54, 36864, 8192), (4, 112, 26112, 6144), (4, 112, 26112, 4096)):
+        _, bm, bn, _, wm, wn, _, _ = gemm_rs_config('channelwise', m, n, k, tp)
+        warps = (bm // wm) * (bn // wn)
+        warps_per_engine = (warps + 7) // 8
+        fragments = 2 if promotion and k > 4096 else 1
+        limit = min(256, 512 // warps_per_engine // 8 * 8)
+        assert fragments * (wm * wn // 32) < limit, (tp, bm, bn, wm, wn)
     invalid = [
         ('blockwise', (32, 96, 128, 16, 16, 2)),
         ('blockwise', (32, 64, 256, 16, 16, 2)),

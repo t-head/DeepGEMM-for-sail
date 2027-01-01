@@ -114,6 +114,13 @@ inline int gemm_rs_column_rounds(int n, int tile_n, int slots) {
     return ceil_div(ceil_div(n, tile_n), slots);
 }
 
+// Warp engines share a vector register file. At three resident warps
+// per engine the compiler limits each warp to 168 registers.
+inline int gemm_comm_warp_register_limit(int warps) {
+    const int groups = ceil_div(warps, deep_gemm_adaptive::WE_PER_CU);
+    return groups == 3 ? 168 : std::min(256, 512 / std::max(1, groups));
+}
+
 // Reuse the dense estimator unless the fused epilogue or input budget changes its assumptions.
 inline bool gemm_rs_tile_spill_ok(int wm, int wn, int total_warps, int epilogue_regs, int input_buffers = 2) {
     if (epilogue_regs == 0 && input_buffers == 2)
@@ -123,10 +130,7 @@ inline bool gemm_rs_tile_spill_ok(int wm, int wn, int total_warps, int epilogue_
     int min_regs = (wm * wn) / 32 + input_buffers * (wm + wn) / 4 + misc_regs;
     // When estimating residency, the epilogue cannot increase allocation past the per-thread limit.
     min_regs += std::min(epilogue_regs, std::max(0, max_regs - min_regs));
-    int warps_per_we = ceil_div(total_warps, deep_gemm_adaptive::WE_PER_CU);
-    int limit = warps_per_we == 0 ? max_regs : std::min(512 / warps_per_we, max_regs);
-    if (warps_per_we == 3) limit = 168;
-    return min_regs <= limit;
+    return min_regs <= gemm_comm_warp_register_limit(total_warps);
 }
 
 inline int gemm_rs_resident_blocks(int warp_m, int warp_n, int warps, int bytes, int epilogue_regs = 0) {
@@ -382,6 +386,12 @@ struct Fp8GemmAGGeometry {
     int k_tiles() const { return (k + block_k - 1) / block_k; }
     int64_t tiles() const { return int64_t(row_tiles()) * column_tiles(); }
 
+    // A full CU grid of local rows can hide one whole-shard transfer.
+    // With multiple column waves, share weights across three row tiles.
+    static bool wide_prefill(int rows, int n, int bm, int bn, int cus) {
+        return rows / bm >= cus && n / bn >= 2 * cus;
+    }
+
     bool static_native_shape() const {
         // AG already keys M/N/K. Constant strides remove repeated descriptor
         // arithmetic for partial owners without adding shape specializations.
@@ -432,8 +442,7 @@ struct Fp8GemmAGResources {
         return cost(config) * double(ceil_div(count, group) * group) / count;
     }
     bool fits_registers(int wm, int wn, int accumulators = 1, int warps = 8) const {
-        const int groups = ceil_div(warps, deep_gemm_adaptive::WE_PER_CU);
-        const int limit = std::min(256, 512 / groups / 8 * 8);
+        const int limit = gemm_comm_warp_register_limit(warps) / 8 * 8;
         return accumulators * wm * wn / 32 + (wm + wn) / 4 + 20 <= limit;
     }
     template <class Select>
@@ -468,6 +477,10 @@ inline int fp8_ag_native_mma_m_limit(int world, int k) {
         std::max<int64_t>(1, int64_t(world - 1) * k)));
 }
 
+// Quantizing a long activation row needs two producer warps. This only
+// affects producer geometry, independently of GEMM accumulator storage.
+inline constexpr bool channelwise_ag_pair_rows(int k) { return k > 4096; }
+
 // Stateless operation configuration shared by both FP8 precisions. Allocation and
 // execution consume these fields without selecting another transport family.
 
@@ -475,8 +488,9 @@ inline int fp8_ag_native_mma_m_limit(int world, int k) {
 struct Fp8GemmAGKernelConfig {
     Fp8GemmAGTransport transport = Fp8GemmAGTransport::Peer;
     Fp8GemmAGProducer producer = Fp8GemmAGProducer::Ready;
+    bool prequantized = false;
     int producer_ctas = 0, chunk_rows = 0, split_k_parts = 1;
-    int promotion = 0, warp_k = 1;
+    int warp_k = 1;
     bool local_first = false, late_wait = false, local_wave = false, native_mma = false;
 };
 
@@ -485,7 +499,9 @@ struct Fp8GemmAGProtocol {
     // Row packets and scale stripes share padded row storage; tile packets
     // keep the code and scale planes separate within each GEMM tile.
     bool copy_engine, row_packet, tile_packet, scale_stripes, packet;
-    bool quantize, per_peer, split_k, packed_producer, blockwise_prefetch, packed, row_chunks;
+    // Inline producers either quantize BF16 or forward existing FP8 codes and scales.
+    bool inline_producer, quantize, per_peer, split_k, packed_producer;
+    bool blockwise_prefetch, packed, row_chunks;
     bool warp_rows, pair_rows;
     Fp8GemmAGProtocol(const Fp8GemmAGKernelConfig& config, bool channelwise, int k)
         : copy_engine(config.transport != Fp8GemmAGTransport::Peer),
@@ -493,29 +509,31 @@ struct Fp8GemmAGProtocol {
           tile_packet(config.transport == Fp8GemmAGTransport::TilePacket),
           scale_stripes(config.transport == Fp8GemmAGTransport::ScaleStripes),
           packet(row_packet || scale_stripes),
-          quantize(config.producer != Fp8GemmAGProducer::Ready),
+          inline_producer(config.producer != Fp8GemmAGProducer::Ready),
+          quantize(inline_producer && !config.prequantized),
           per_peer(config.producer == Fp8GemmAGProducer::Peer),
           split_k(config.split_k_parts > 1),
           packed_producer(config.producer == Fp8GemmAGProducer::Packed && !split_k),
           blockwise_prefetch(per_peer && !channelwise), packed(packed_producer || split_k || blockwise_prefetch),
           row_chunks(blockwise_prefetch && config.chunk_rows > 0),
-          warp_rows(per_peer && channelwise && k <= 4096), pair_rows(per_peer && channelwise && k > 4096) {}
+          warp_rows(per_peer && channelwise && !channelwise_ag_pair_rows(k)),
+          pair_rows(per_peer && channelwise && channelwise_ag_pair_rows(k)) {}
 };
 
 struct Fp8GemmAGConfig {
     Fp8GemmAGFamily family;
     std::optional<GemmCommTileConfig> config;
-    Fp8GemmAGProducer producer = Fp8GemmAGProducer::Peer;
-    int chunk_rows = 0, actors = 0, warp_k = 1, promotion = 0;
+    Fp8GemmAGProducer producer = Fp8GemmAGProducer::Ready;
+    int chunk_rows = 0, actors = 0, warp_k = 1;
     int padding = 128, split_k_parts = 1;
     bool scale_stripes = false;
     bool late_wait = false, rank_packet = false, local_wave = false;
     bool native_mma = false, bulk_scales = false;
 
     static Fp8GemmAGConfig peer(std::optional<GemmCommTileConfig> config, Fp8GemmAGProducer producer,
-                              int warp_k = 1, int promotion = 0, int actors = 0) {
+                              int warp_k = 1, int actors = 0) {
         Fp8GemmAGConfig plan{Fp8GemmAGFamily::Peer, config};
-        plan.producer = producer; plan.warp_k = warp_k; plan.promotion = promotion; plan.actors = actors;
+        plan.producer = producer; plan.warp_k = warp_k; plan.actors = actors;
         return plan;
     }
     static Fp8GemmAGConfig packet(std::optional<GemmCommTileConfig> config, int rows) {
@@ -604,10 +622,10 @@ inline Fp8GemmAGKernelConfig resolve_fp8_ag_protocol(const Fp8GemmAGConfig& plan
     Fp8GemmAGKernelConfig op;
     op.chunk_rows = plan.chunk_rows;
     op.warp_k = plan.warp_k;
-    op.promotion = plan.promotion;
     if (plan.family == Fp8GemmAGFamily::Peer) {
-        if (!quantize)
+        if (plan.producer == Fp8GemmAGProducer::Ready)
             return op;
+        op.prequantized = !quantize;
         op.producer = plan.producer;
         op.native_mma = plan.native_mma;
         op.split_k_parts = plan.split_k_parts;
@@ -620,7 +638,7 @@ inline Fp8GemmAGKernelConfig resolve_fp8_ag_protocol(const Fp8GemmAGConfig& plan
         op.transport = plan.family == Fp8GemmAGFamily::Native ? Fp8GemmAGTransport::CopyEngine :
                        plan.rank_packet ? Fp8GemmAGTransport::TilePacket :
                        plan.scale_stripes ? Fp8GemmAGTransport::ScaleStripes : Fp8GemmAGTransport::RowPacket;
-        op.local_first = quantize;
+        op.local_first = quantize || !channelwise || plan.family == Fp8GemmAGFamily::Packet;
         op.late_wait = plan.late_wait;
         op.local_wave = plan.local_wave;
     }
