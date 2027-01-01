@@ -8,6 +8,36 @@ import sys
 import pytest
 
 
+@pytest.mark.parametrize('kind', ['fp4', 'fp8'])
+def test_packed_token_scales_graph_capture(kind):
+    import torch
+    import deep_gemm as dg
+
+    cast = dg.per_token_cast_to_fp4 if kind == 'fp4' else dg.per_token_cast_to_fp8
+
+    def quantize(x):
+        return cast(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+
+    # Three scale groups leave one padding byte in every packed word.
+    x = torch.randn((8, 66), device=torch.accelerator.current_accelerator(), dtype=torch.bfloat16)
+    replay = torch.get_device_module(x.device).make_graphed_callables(quantize, (x,))
+    for data in (x * 8, torch.zeros_like(x)):
+        values, scales = replay(data)
+        expected, expected_scales = quantize(data)
+        assert torch.equal(values.view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(scales, expected_scales)
+
+
+def test_packed_scale_eager_validation():
+    import torch
+    import deep_gemm as dg
+
+    for value in (-1.0, 1.5):
+        scales = torch.full((1, 4), value, device=torch.accelerator.current_accelerator())
+        with pytest.raises(AssertionError):
+            dg.pack_ue8m0_to_int(scales)
+
+
 def run_worker(kind, phase, cache):
     compiler_keys = ('DG_JIT_HGCC_COMPILER', 'DG_HGCC_COMPILER')
     env = {key: value for key, value in os.environ.items()
