@@ -2622,9 +2622,12 @@ template <bool RowBias = false, bool TN = false>
         args.tail = Runtime::Tail::TallPartial;
         args.launch_info.kernel_name += "_tall_partial";
     }
-    // Tail-specialized kernels fix the scheduler path at compile time.
-    // Leave the generic runtime choice of full/compact loops unchanged.
-    args.carry_ready = p2 && stages == 4 && args.tail != Runtime::Tail::Generic &&
+    // With no tail tag, a carried prefix certifies that every row tile is full.
+    // The ready bit separates these launches from partial rows in the JIT key.
+    // Peel the first and last rings. Require at least two steady-loop
+    // backedges to avoid the short, folded producer paths.
+    const bool steady_rows = m % 256 == 0 && k > 4 * stages * 64;
+    args.carry_ready = p2 && stages == 4 && (args.tail != Runtime::Tail::Generic || steady_rows) &&
                        k % (stages * 64) == 0 && memory_policies_enabled();
     if (args.carry_ready) args.launch_info.kernel_name += "_ready";
     if constexpr (RowBias) args.launch_info.kernel_name += "_bias";

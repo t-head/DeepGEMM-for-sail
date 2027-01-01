@@ -282,10 +282,12 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
     // Three-stage paired columns are dispatched only for a single compact
     // row after complete row pairs. Drop the unreachable mixed-height loop.
     constexpr bool paired_tail = PairColumns && Stages == 3;
-    if (!TallPartial && kCarry && (TN || SplitLastPair || paired_tail || linear_tail)) {
+    // Only whole row tiles can enter the untagged ready kernel.
+    constexpr bool full_rows = CarryReady && !SplitLastPair && !TallPartial && !PairColumns;
+    if (!TallPartial && kCarry && (TN || SplitLastPair || paired_tail || full_rows || linear_tail)) {
       bool ready = false;
       uint32_t ar[2][4][4], br[2][4][4];
-      while (valid && m + 256 <= p.M) {
+      while (valid && (full_rows || m + 256 <= p.M)) {
         const bool next = fetch(mb, nb);
         const int next_m = int(mb) * 256, next_n = int(nb) * 256;
         float acc[4][4][8] = {};
@@ -296,7 +298,7 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
         write<64, false>(p, smem, warp, lane, m, n, acc, c);
         valid = next; ready = next; m = next_m; n = next_n;
       }
-      if (!TN && valid) {
+      if (!TN && !full_rows && valid) {
         // Four physical warp rows compute 48 rows each for the 144-row tail.
         // All 512 threads still participate in every pipeline/release barrier.
         typename Loop<48>::Params tail{p.ptr_A, p.ptr_B, p.M, p.N, p.K, p.lda, p.ldb};
