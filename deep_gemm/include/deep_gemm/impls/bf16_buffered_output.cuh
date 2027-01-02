@@ -7,7 +7,8 @@ namespace deep_gemm {
 // A distinct early-producer schedule leaves the legacy mainloop header and
 // every fallback JIT dependency untouched. Share its fragment loads, copy/MMA
 // atoms and Params; retain only the different producer/wait/carry orchestration.
-template <int WarpM, int Stages, bool TN = false, bool PrefixOnly = false, bool CarryReady = false>
+template <int WarpM, int Stages, bool TN = false, bool PrefixOnly = false, bool CarryReady = false,
+          bool ReuseLastStage = false>
 struct BufferedBf16Mainloop {
   using Element = cutlass::bfloat16_t;
   using G2S = copy::AiuG2SAtom<Element, TN ? 64 : 256, TN ? 256 : 64>;
@@ -141,7 +142,7 @@ struct BufferedBf16Mainloop {
         cutlass::arch::cp_async_wait<0>();
         __syncthreads();
       }
-    } else {
+    } else if constexpr (!ReuseLastStage) {
       __syncthreads();
     }
   }
@@ -205,8 +206,14 @@ struct BufferedBf16Kernel : BF16GemmCuteFreeKernel<
   using Params = typename Base::Params;
   static constexpr bool kPrefixOnly = Stages == 3 && !TN && !SplitLastPair && !PairColumns &&
                                       N % 256 == 0 && K == (Stages - 1) * 64;
+  // A complete four-stage ring reads stage 3 before the last pairs<1>
+  // barrier. Later reads use stage 0 and the next prefix writes only 0..2.
+  // The plain NT epilogue can reuse A[3] without another block barrier.
+  // release_output still protects scratch before the next AIU overwrite.
+  static constexpr bool kReuseLastStage = Stages == 4 && !TN &&
+      cutlass::platform::is_same<BufferedEpilogue<64, false>, BufferedBf16Epilogue<64, false>>::value;
   template <int WarpM>
-  using Loop = BufferedBf16Mainloop<WarpM, Stages, TN, kPrefixOnly, CarryReady>;
+  using Loop = BufferedBf16Mainloop<WarpM, Stages, TN, kPrefixOnly, CarryReady, kReuseLastStage>;
   static constexpr bool kDouble = Stages == 3;
   static constexpr int kPrefetch = Stages - 1;
   static constexpr int kScratch = kPrefetch * 256 * 64 * sizeof(Element);
