@@ -705,7 +705,10 @@ inline Bf16GemmRSKernelConfig get_bf16_gemm_rs_kernel_config(
     const auto& hw = PpuHwParams::instance();
     const bool input_overlap = tiles > sms && total_smem > hw.tsm_per_cu / 2;
     const auto* properties = at::cuda::getCurrentDeviceProperties();
-    const auto memory_policy = deep_gemm_bf16_common::memory_policies_enabled()
+    const bool tune_memory = deep_gemm_bf16_common::memory_policies_enabled();
+    // Fused GEMM/RS retains its own single-row read-through policy.
+    const int b_cache_policy = tune_memory && m > 0 && m <= bm ? 3 : 1;
+    const auto memory_policy = tune_memory
         ? deep_gemm_bf16_common::get_memory_execution_policy(m, n, bm, bn, sms, 1, sms,
               properties->multiProcessorCount)
         : deep_gemm_bf16_common::MemoryExecutionPolicy{};
@@ -735,7 +738,7 @@ inline Bf16GemmRSKernelConfig get_bf16_gemm_rs_kernel_config(
     if (split_owner_shards)
         tiles = resources.tiles(local_m, n);
     return {launch, shared_packets, input_overlap,
-            memory_policy.b_cache_policy, compact_partial ? 16 : wm,
+            b_cache_policy, compact_partial ? 16 : wm,
             single_tile, split_owner_shards};
 }
 

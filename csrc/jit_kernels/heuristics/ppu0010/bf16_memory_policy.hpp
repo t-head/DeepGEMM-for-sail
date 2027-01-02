@@ -11,8 +11,8 @@ struct MemoryExecutionPolicy {
     bool nonpersistent = false;
 };
 
-// Resolve execution policies after tile selection. A single M tile does not
-// reuse B across output tiles, so use the streaming policy regardless of B size.
+// Resolve execution policies after tile selection. A single M tile has
+// no cross-row B reuse. Use KP2 for that case and keep KP1 for reuse.
 inline MemoryExecutionPolicy get_memory_execution_policy(
     int m, int n, int block_m, int block_n, int scheduled_sms,
     int blocks_per_cu, int num_sms, int physical_sms) {
@@ -22,7 +22,7 @@ inline MemoryExecutionPolicy get_memory_execution_policy(
     const int64_t capacity = int64_t(scheduled_sms) * blocks_per_cu;
     MemoryExecutionPolicy policy;
     if (tiles_m == 1)
-        policy.b_cache_policy = 3;
+        policy.b_cache_policy = 2;
 
     // One-tile CTAs may spread over the whole device. A restricted CU budget
     // is respected only when the total CTA count itself fits that budget.

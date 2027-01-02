@@ -108,7 +108,14 @@ int bf16_checks() {
     CHECK_BF16(warp_k, 32);
     CHECK_BF16(dense_s2_opt, true);
     CHECK_BF16(overlap_prologue, true);
-    CHECK_BF16(b_cache_policy, 3);
+    CHECK_BF16(b_cache_policy, 2);
+    // Single-row grids retain the two-wave scheduling extension with KP2.
+    for (int m : {1, 64, 65}) {
+        const auto policy = deep_gemm_bf16_common::get_memory_execution_policy(
+            m, 8 * 128, 64, 128, 4, 1, 4, 4);
+        if (policy.b_cache_policy != (m <= 64 ? 2 : 1) || policy.nonpersistent != (m <= 64))
+            throw std::runtime_error("BF16 dense cache policy or wave scheduling mismatch");
+    }
     CHECK_BF16(nonpersistent, true);
     CHECK_BF16(layout.a_m_major, true);
     CHECK_BF16(layout.b_n_major, true);

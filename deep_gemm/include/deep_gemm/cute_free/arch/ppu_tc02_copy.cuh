@@ -28,34 +28,30 @@ template <int CUBE_H, int CUBE_W, int Policy = 1>
 __device__ __forceinline__ void aiu_bulk_tensor_load_bf16(
     cutlass::bfloat16_t* smem_dst, cutlass::bfloat16_t const* gmem_base,
     int rows, int ld, int row_offset, int col_offset) {
-  static_assert(Policy == 1 || Policy == 3, "Unsupported BF16 AIU cache policy");
+  static_assert(Policy == 1 || Policy == 2 || Policy == 3, "Unsupported BF16 AIU cache policy");
   uint32_t s = smem_ptr_to_uint(smem_dst);
   uint64_t tensor_stride_w = (uint64_t)ld * sizeof(cutlass::bfloat16_t);
   uint64_t tensor_stride_n = tensor_stride_w * rows;
   static constexpr int swzl_mode = CUBE_W * (int)sizeof(cutlass::bfloat16_t) == 128 ? 0 : 1;
+#define DG_AIU_BF16_LOAD_ASM(CACHE_MOD)                                                     \
+  asm volatile(                                                                             \
+    "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile" CACHE_MOD                          \
+    ".LLC::128B.padz.swzl.b16 "                                                             \
+    "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"             \
+    :: "r"(s), "l"(gmem_base),                                                              \
+      "r"(ld), "r"(rows), "r"(1),                                                           \
+      "r"(CUBE_W), "r"(CUBE_H), "r"(1),                                                     \
+      "l"(tensor_stride_w), "l"(tensor_stride_n),                                           \
+      "r"(col_offset), "r"(row_offset), "r"(0),                                             \
+      "r"(swzl_mode))
   if constexpr (Policy == 1) {
-    asm volatile(
-      "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b16 "
-      "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
-      :: "r"(s), "l"(gmem_base),
-        "r"(ld), "r"(rows), "r"(1),
-        "r"(CUBE_W), "r"(CUBE_H), "r"(1),
-        "l"(tensor_stride_w), "l"(tensor_stride_n),
-        "r"(col_offset), "r"(row_offset), "r"(0),
-        "r"(swzl_mode)
-    );
+    DG_AIU_BF16_LOAD_ASM("");
+  } else if constexpr (Policy == 2) {
+    DG_AIU_BF16_LOAD_ASM(".cg");
   } else {
-    asm volatile(
-      "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.rt.LLC::128B.padz.swzl.b16 "
-      "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
-      :: "r"(s), "l"(gmem_base),
-        "r"(ld), "r"(rows), "r"(1),
-        "r"(CUBE_W), "r"(CUBE_H), "r"(1),
-        "l"(tensor_stride_w), "l"(tensor_stride_n),
-        "r"(col_offset), "r"(row_offset), "r"(0),
-        "r"(swzl_mode)
-    );
+    DG_AIU_BF16_LOAD_ASM(".rt");
   }
+#undef DG_AIU_BF16_LOAD_ASM
 }
 
 /// TSM_LD: hardware fragment load from swizzled shared memory (ldmatrix.swzl).

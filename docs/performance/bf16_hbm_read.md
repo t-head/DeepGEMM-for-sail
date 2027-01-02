@@ -14,14 +14,13 @@ scheduling mode. Let `Tm = ceil(M/BM)`, `Tn = ceil(N/BN)` and
 
 | Policy | Selection rule and purpose |
 | --- | --- |
-| B read-through | Enabled when `Tm == 1`, equivalently `0 < M <= BM`. Each B tile is consumed by one output CTA, so there is no B reuse across M tiles to cache for. There is no B-size or L2-size threshold. Multiple-M-tile problems keep the default policy. |
+| B loads | With memory tuning enabled, BF16 DenseGEMM uses KP2 when `Tm == 1` and KP1 when multiple M tiles reuse B. Disabling memory tuning retains KP1. |
 | Non-persistent dispatch | One CTA per output tile. Enabled through one wave (`Tm*Tn <= C`); single-M-tile problems may extend to two waves (`Tm*Tn <= 2*C`). |
 | CU budget | A non-persistent grid spreads over the device, so it is used only when the CTA count fits the caller's budget, or when the caller requested the full physical CU count. |
 | Tile mapping | The non-persistent grid retains the persistent scheduler's M-pair swizzle, including odd M-tile counts. |
 
-The policies preserve K traversal and accumulation order. They are selected
-rules, not a per-shape performance guarantee: removing cross-call cache reuse
-does not have to be a win for every shape.
+The policies preserve K traversal and accumulation order. The scheduling
+rules do not change the B load policy.
 
 `select_dense_bf16_tile` holds four measured tiles ahead of the shared adaptive
 selector. They apply only to ZW-M890P with 39 physical CUs and the full 39-CU
