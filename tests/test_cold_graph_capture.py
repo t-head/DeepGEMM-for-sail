@@ -19,8 +19,8 @@ def test_packed_token_scales_graph_capture(kind):
         return cast(x, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
 
     # Three scale groups leave one padding byte in every packed word.
-    x = torch.randn((8, 66), device=torch.accelerator.current_accelerator(), dtype=torch.bfloat16)
-    replay = torch.get_device_module(x.device).make_graphed_callables(quantize, (x,))
+    x = torch.randn((8, 66), device='cuda', dtype=torch.bfloat16)
+    replay = torch.cuda.make_graphed_callables(quantize, (x,))
     for data in (x * 8, torch.zeros_like(x)):
         values, scales = replay(data)
         expected, expected_scales = quantize(data)
@@ -33,7 +33,7 @@ def test_packed_scale_eager_validation():
     import deep_gemm as dg
 
     for value in (-1.0, 1.5):
-        scales = torch.full((1, 4), value, device=torch.accelerator.current_accelerator())
+        scales = torch.full((1, 4), value, device='cuda')
         with pytest.raises(AssertionError):
             dg.pack_ue8m0_to_int(scales)
 
