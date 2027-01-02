@@ -454,6 +454,7 @@ public:
         int extra_tail_atoms = 0;  // 1 retains the legacy three-atom key, 2 selects four.
         bool last_warp_single_atom = false;
         bool half_row = false;
+        bool pack_columns = false;
     };
 
     struct GemmArguments {
@@ -519,7 +520,7 @@ public:
                                info.warp_m, info.warp_n, info.warp_k, info.num_stages,
                                info.dense_s2_opt, is_aligned_n, use_packed_store, info.kernel_name, info.overlap_prologue,
                                info.b_cache_policy, info.nonpersistent, info.layout.a_m_major, info.layout.b_n_major,
-                               info.warp_column_store, info.two_atom_tail, info.extra_tail_atoms, info.last_warp_single_atom, info.half_row);
+                               info.warp_column_store, info.two_atom_tail, info.extra_tail_atoms, info.last_warp_single_atom, info.half_row, info.pack_columns);
         if constexpr (WithC)
             return std::tuple_cat(key, std::make_tuple(info.prefetch_c_in_prologue));
         else
@@ -583,7 +584,8 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
             kRowBias ? ", const deep_gemm::Kernel::ElementOutput* bias" : "",
             kRowBias ? ", bias" : "",
             kSplitKPartial ? bf16_bias::kPartialOffsets : "",
-            info.half_row ? "Bf16HalfRow<" : "", info.half_row ? ">" : "");
+            info.pack_columns ? "Bf16PackColumns<" : info.half_row ? "Bf16HalfRow<" : "",
+            (info.half_row || info.pack_columns) ? ">" : "");
     }
 
 };
@@ -1816,6 +1818,21 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
             reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
             std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;
 
+        // Replace one least common multiple of 256 and 192 columns.
+        // The prefix must finish before the last wave, and one extra column must fit.
+        const bool pack_columns = Variant == Bf16GemmVariant::kDefault && !WithC && !CuteRuntime::kRowBias &&
+            std::is_same_v<ElementOutput, cutlass::bfloat16_t> && use_memory_policies &&
+            !configs.has_value() && !limited && !overlap_on && !nonpersistent && !half_row && layout.nt() && ppu1v5 &&
+            block_m == 256 && block_n == 256 && block_k == 64 && num_stages == 4 &&
+            warp_m == 64 && warp_n == 64 && warp_k == block_k && k >= block_k * num_stages && k % block_k == 0 &&
+            n % block_n == 0 && tiles_n > 3 && num_sms == 39 && blocks_per_wave == num_sms &&
+            num_tiles > blocks_per_wave && (num_tiles - 1) % blocks_per_wave < 3LL * tiles_m &&
+            (num_tiles - 1) % blocks_per_wave + 1LL + tiles_m <= blocks_per_wave &&
+            memory_policy.b_cache_policy == 1 && !warp_column_store && !two_atom_tail &&
+            !extra_tail_atoms && !last_warp_single_atom &&
+            reinterpret_cast<uintptr_t>(output) % (2 * sizeof(ElementOutput)) == 0 &&
+            std::strcmp(device_runtime->get_prop()->name, "ZW-M890P2") == 0;
+
         // Step 3: build the kernel name for the matching variant (explicit '='
         // assignment avoids _ovlp_ovlp on re-entry) and compile ONLY that one
         // kernel. Single compilation, single launch.
@@ -1825,7 +1842,7 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,
-                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout, warp_column_store, two_atom_tail, extra_tail_atoms, last_warp_single_atom, half_row},
+                            nonpersistent, memory_policy.b_cache_policy, prefetch_c_in_prologue, layout, warp_column_store, two_atom_tail, extra_tail_atoms, last_warp_single_atom, half_row, pack_columns},
             .launch_args = {grid, block_cute_free, smem_cute_free},
             .kernel_params = params,
         };
