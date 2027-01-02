@@ -19,7 +19,13 @@ def ceil_to_ue8m0(x: torch.Tensor):
 def pack_ue8m0_to_int(x: torch.Tensor):
     assert x.dtype == torch.float and x.size(-1) % 4 == 0
     x_int = x.view(torch.int)
-    assert (x_int >= 0).all() and (x_int & 0x7fffff == 0).all()
+    # Capture state belongs to the current stream on the input device.
+    with torch.cuda.device_of(x):
+        capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+    # Python must read the reduction results on the host. During graph
+    # capture, callers must supply valid UE8M0 scales without this check.
+    if not capturing:
+        assert (x_int >= 0).all() and (x_int & 0x7fffff == 0).all()
     return (x_int >> 23).to(torch.uint8).view(torch.int)
 
 
